@@ -1,0 +1,7 @@
+build/
+out/
+.vs/
+*.svkt
+__pycache__/
+*.pyc
+.cache/
