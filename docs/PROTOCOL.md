@@ -1,214 +1,299 @@
 # SVKT wire protocol & file format — version 1
 
-This document is the single source of truth for every producer (C++ library,
-Python client, future clients in other languages) and every consumer (viewer,
-CLI tools). It is deliberately simple enough to be implemented with nothing but
-a socket and a `struct.pack`-style helper.
+Single source of truth for every producer (C++ library, Python client, future
+clients in other languages) and every consumer (viewer, CLI tools). Simple
+enough to implement with nothing but a socket and a `struct.pack`-style helper.
 
-Shared C++ constants/helpers live in `src/common/svkt/protocol.hpp`. If this
-document and that header disagree, fix the discrepancy — do not guess.
+Shared C++ constants/helpers: `src/common/svkt/protocol.hpp`. If this document
+and that header disagree, that is a bug — fix it, don't guess.
+
+Normative keywords: MUST / SHOULD / MAY.
 
 ## 1. Conventions
 
-* All integers are **little-endian**, byte-packed, no alignment padding.
-* `u8/u16/u32/u64`, `i64` — fixed width integers. `f64` — IEEE-754 double.
-* `str` — `u16 byte_length` followed by that many UTF-8 bytes (no terminator).
-* String ids (`u32`) refer to strings defined earlier in the same stream with
-  `StringDef`. Id `0` means "no string / empty".
-* All ids (string, source location, track) are **scoped to one stream** (one
-  producer connection or one recorded process). They are assigned by the
-  producer, are non-zero, and never re-used within a stream.
+* All integers **little-endian**, byte-packed, no padding.
+* `u8/u16/u32/u64`, `i64`; `f64` = IEEE-754 double.
+* `str` = `u16 byte_length` + UTF-8 bytes (no terminator). Producers MUST
+  truncate on a UTF-8 code-point boundary.
+* **Ids**
+  * String ids and source-location ids (`u32`, non-zero, 0 = none) are scoped
+    to **one connection / one file stream**. A new connection is a new id space.
+    A producer MAY forget interned strings (bounded intern table) and later
+    re-send the same text with a new id; consumers MUST NOT assume one id per
+    text and MUST key per-name aggregation by text.
+  * Track ids (`u64`, non-zero) are stable for the lifetime of a **process
+    instance** (`Hello.instance_id`), across reconnects and snapshots, and are
+    never reused within an instance.
+* Size limits: a message ≤ 16 MiB (producers SHOULD keep `Events` ≤ 256 KiB);
+  a record body ≤ 65535 bytes; any text/string value inside a record ≤ 4096
+  bytes. Producers truncate and set the `TRUNCATED` flag.
 
-## 2. Timestamps and clocks
+## 2. Time
 
-Event timestamps are opaque producer **ticks** (`u64`). The producer tells the
-consumer how to map ticks to time:
+### 2.1 Producer clocks
 
-* `Hello.ns_per_tick` — nominal conversion factor.
-* `ClockSync{ticks, monotonic_ns, realtime_ns}` — a tightly sampled tuple.
-  Sent immediately after `Hello` and then at least once per second while
-  streaming, and written into every saved file.
+Event timestamps are opaque producer **ticks** (`u64`). `monotonic_ns` MUST be
+the platform's system-wide monotonic clock so processes on one boot of one host
+share a time base:
 
-`monotonic_ns` **must** be the platform's system-wide monotonic clock so that
-processes on one host share a time base:
-
-| Platform | monotonic_ns source |
+| Producer | monotonic_ns source |
 |----------|---------------------|
-| Windows  | `QueryPerformanceCounter` scaled to ns (`std::chrono::steady_clock` on MSVC; Python `time.perf_counter_ns()`) |
-| Linux    | `CLOCK_MONOTONIC` (`std::chrono::steady_clock` on libstdc++/libc++; Python `time.perf_counter_ns()`/`time.monotonic_ns()`) |
+| C/C++ on Windows | `QueryPerformanceCounter` c, frequency f: `(c / f) * 1e9 + (c % f) * 1e9 / f` (integer math) — use QPC directly, not a `std::chrono` implementation detail |
+| C/C++ on Linux | `clock_gettime(CLOCK_MONOTONIC)` |
+| Python (all platforms) | `time.perf_counter_ns()` (QPC-based on Windows with the same integer formula; CLOCK_MONOTONIC on Linux). NOT `time.monotonic_ns()` |
 
-`realtime_ns` is wall-clock nanoseconds since the Unix epoch.
+`realtime_ns` = wall clock, ns since Unix epoch.
 
-**Consumer mapping rule.** ticks → monotonic ns via a linear fit through the
-received ClockSync samples (two-point fit between first and latest is
-sufficient). Streams whose `Hello.host_id` are equal and non-empty are aligned on
-`monotonic_ns` (exact). Streams from different hosts are aligned on
-`realtime_ns` (offset = `realtime_ns - monotonic_ns` from the latest sample),
-optionally refined by Ping/Pong round-trip estimation and/or a manual user
-offset (`TimeOffset` record in files).
+A producer with no faster tick source uses `monotonic_ns` as ticks with
+`ns_per_tick = 1.0` (the Python client does this). The C++ library uses `rdtsc`
+when an invariant TSC is available.
 
-A producer that has no fast tick source simply uses `monotonic_ns` as ticks with
-`ns_per_tick = 1.0` (the Python client does this).
+### 2.2 ClockSync samples
+
+`ClockSync{ticks, monotonic_ns, realtime_ns}` is a tightly bracketed sample
+(producers SHOULD take the minimum-latency of several `tick, clock, tick` reads
+and use the midpoint tick).
+
+Producers MUST **retain clock samples independent of any consumer**, covering at
+least the retention period of their buffered history (C++: the init sample +
+one per second for the last minute + one per minute in a bounded ring). On
+connect and in every saved file, **all retained samples** are sent before any
+event data. While streaming, a new sample is sent at least once per second.
+
+**Consumer mapping**: ticks → stream-local monotonic ns by piecewise-linear
+interpolation between the two samples bracketing the tick; extrapolate from the
+nearest segment beyond the ends. A stream with a single sample is mapped with
+`Hello.ns_per_tick` and flagged "unsynchronised".
+
+### 2.3 Cross-stream alignment
+
+The consumer's unified timeline is **the consumer's own monotonic clock**.
+
+* **Same clock domain**: streams whose `Hello.clock_domain_id` equals the
+  consumer's (or each other's, for files) AND whose `(realtime_ns - monotonic_ns)`
+  offsets agree within 50 ms map monotonic_ns 1:1 (offset 0 relative to each
+  other).
+* **Other domains**: offset estimated with Ping/Pong (section 6): the consumer
+  sends `Ping{token, consumer_monotonic_ns}`, records receive time; producer
+  answers `Pong` with its current monotonic_ns. offset = producer_mono −
+  (send+recv)/2 of the minimum-RTT sample. ≥ 4 pings at connect, then ≥ 1/s.
+  The offset is frozen once estimated; later refinements are applied only as an
+  explicit, logged step.
+* If no Ping estimate exists (e.g. some files): fall back to realtime_ns
+  alignment and mark the stream "approximately aligned".
+* Consumers store stream-local times and apply the per-stream offset at
+  query/render time, never baking it into stored data.
+
+`clock_domain_id`: Linux `/proc/sys/kernel/random/boot_id`; Windows
+`MachineGuid + "-" + boot time` where boot time = `(realtime_ns − monotonic_ns)`
+rounded to seconds. Empty if unknown.
 
 ## 3. Transport
 
-* The **producer (instrumented app) listens** on TCP; the viewer/tool connects.
-* Default base port **47474**. If busy, producers try the next ports up to
-  base+15, so several processes can run on one host. The actual port is
-  announced via discovery (section 7).
-* A producer serves **one consumer at a time**. A second connection receives a
-  stream header followed by `Error{code=1 "busy"}` and is closed.
+* The **producer listens** on TCP; the consumer connects.
+* Default base port **47474**; if busy, producers try up to base+15. Windows
+  producers MUST set `SO_EXCLUSIVEADDRUSE` and MUST NOT set `SO_REUSEADDR` on
+  the listener (otherwise two producers can share a port). Linux: `SO_REUSEADDR`
+  is fine.
+* A producer serves **one consumer at a time**. A second connection gets a
+  stream header + `Error{Busy}` and is closed — unless the current consumer has
+  been silent > 5 s, in which case the new connection replaces it.
+* **Liveness**: the consumer MUST send a Ping at least every 2 s (1 s
+  recommended). The producer MUST close a connection with no inbound bytes for
+  10 s. The producer MUST NOT block indefinitely on a dead peer: send with a
+  progress deadline (no bytes accepted for 5 s → close) and enable TCP
+  keepalive.
+* Application threads never wait on the network: only the producer's server
+  thread does socket I/O.
 
 ### 3.1 Handshake
 
 1. Consumer connects and sends the 8-byte stream header:
-   `"SVKT"` (4 bytes) · `u16 version = 1` · `u16 role = 1 (consumer)`.
-2. Producer validates and replies with `"SVKT"` · `u16 version = 1` ·
-   `u16 role = 0 (producer)`, followed by messages:
-   `Hello`, `ClockSync`, definitions, `HistoryBegin`, retained history (oldest
-   tier first), `HistoryEnd`, then live data indefinitely.
-3. On version mismatch the side detecting it sends `Error{code=2}` and closes.
+   `"SVKT"` · `u16 version = 1` · `u16 role = 1 (consumer)`.
+2. Producer replies `"SVKT"` · `u16 version = 1` · `u16 role = 0 (producer)` and then:
+   `Hello` · all retained `ClockSync` · `HistoryBegin` · (`TierCoverage`, definitions,
+   `Events`, `OpenZone` records…) · `HistoryEnd` · live data.
+3. Version mismatch → the detecting side sends `Error{VersionMismatch}` and closes.
+   Feature evolution within version 1 uses `Hello.minor_revision` and
+   `Hello.capabilities`; consumers send only requests the producer advertises.
 
 ### 3.2 Message framing
 
 ```
-u32 size      // number of bytes that follow (type byte + payload), 1..16 MiB
+u32 size      // bytes that follow (type byte + payload), 1 .. 16 MiB
 u8  type
 u8  payload[size-1]
 ```
 
-**Unknown message types MUST be skipped** (this is how the protocol evolves).
-Unknown trailing bytes inside a known message MUST be ignored.
+**Unknown message types MUST be skipped.** Unknown trailing bytes inside a known
+message MUST be ignored.
 
 ## 4. Producer → consumer messages
 
 | type | name | payload |
 |------|------|---------|
-| 0x01 | Hello | `u16 protocol_version` · `u32 pid` · `u64 instance_id` (random per process run) · `f64 ns_per_tick` · `str process_name` · `str host_name` · `str host_id` (machine identity, e.g. Windows MachineGuid / Linux /etc/machine-id; may be empty) · `str client_library` (e.g. `"svkt-cpp 0.1.0"`) |
+| 0x01 | Hello | `u16 protocol_version` · `u32 minor_revision` · `u64 capabilities` · `u32 pid` · `u64 instance_id` (random per process run, non-zero) · `f64 ns_per_tick` · `str process_name` · `str host_name` · `str clock_domain_id` · `str client_library` (e.g. `"svkt-cpp 0.1.0"`) |
 | 0x02 | ClockSync | `u64 ticks` · `u64 monotonic_ns` · `u64 realtime_ns` |
 | 0x03 | StringDef | `u32 id` · `str text` |
 | 0x04 | SourceLocDef | `u32 id` · `u32 name_str` · `u32 function_str` · `u32 file_str` · `u32 line` · `u32 color` (0xRRGGBB, 0 = automatic) · `u8 level` |
-| 0x05 | TrackDef | `u32 track_id` · `u8 track_kind` (0 = OS thread, 1 = fiber/coroutine, 2 = custom/async) · `u64 os_thread_id` (0 if not a thread) · `u32 parent_track` (0 = none) · `str name`. May be re-sent to rename a track. |
-| 0x06 | Events | `u32 track_id` · sequence of event records (section 5) until the end of the message |
-| 0x07 | Dropped | `u32 track_id` · `u64 count` (events lost on this track since the previous Dropped, e.g. because the consumer could not keep up) |
-| 0x08 | HistoryBegin | `u8 reason` (0 = on connect, 1 = snapshot save) |
-| 0x09 | HistoryEnd | — everything after this is live |
-| 0x0A | TrackEnd | `u32 track_id` (thread exited / fiber destroyed) |
+| 0x05 | TrackDef | `u64 track_id` · `u8 track_kind` (0 thread, 1 fiber, 2 custom/async) · `u64 os_thread_id` (0 if n/a) · `u64 parent_track` (0 = none) · `u64 t_create` (ticks, 0 = unknown) · `str name`. May be re-sent (rename). |
+| 0x06 | Events | `u64 track_id` · event records (section 5) until end of message |
+| 0x07 | Dropped | `u64 source_track` (OS-thread track whose buffer lost data) · `u64 count` (records lost) · `u64 t_from` · `u64 t_to` (ticks bounding the gap; 0 = unknown) |
+| 0x08 | HistoryBegin | `u8 reason` (0 = on connect, 1 = snapshot file) |
+| 0x09 | HistoryEnd | — everything after is live |
+| 0x0A | TrackEnd | `u64 track_id` · `u64 t` (ticks; 0 = unknown) |
 | 0x0B | Pong | `u64 token` · `u64 consumer_ns` (echoed) · `u64 ticks` · `u64 monotonic_ns` · `u64 realtime_ns` |
-| 0x0C | Response | `u32 request_id` · `u8 status` (0 = ok) · `str message` |
-| 0x0D | Goodbye | — producer is shutting down |
-| 0x0E | Error | `u32 code` · `str message` |
+| 0x0C | Response | `u32 request_id` · `u8 status` (0 ok, 1 refused, 2 failed) · `str message` (e.g. the saved path) |
+| 0x0D | Goodbye | — producer shutting down |
+| 0x0E | Error | `u32 code` (1 Busy, 2 VersionMismatch, 3 Protocol) · `str message` |
+| 0x0F | TierCoverage | `u64 source_track` · `u8 tier` · `u8 min_level` · `u64 t_first` · `u64 t_last` · `u64 discarded` — describes retained history: in [t_first, t_last] this thread's data only contains events with level ≥ min_level (`discarded` = records that did not qualify for any tier) |
 
-Definitions (`StringDef`, `SourceLocDef`, `TrackDef`) are always sent before the
-first record that references them. Consumers SHOULD still tolerate unknown ids
-(display e.g. `"<str 17>"`, `"track 5"`).
+Capabilities bits (`Hello.capabilities`): bit0 SaveRequest, bit1 SetStreamLevel,
+bit2 OpenZone records, bit3 Ping/Pong (MUST be set by all producers).
+
+Definitions (`StringDef`, `SourceLocDef`, `TrackDef`) SHOULD be sent before the
+first record referencing them. Consumers MUST tolerate unknown ids (display e.g.
+`"<str 17>"`, `"track 0x…"`) and resolve them if a definition arrives later.
 
 ## 5. Event records (inside `Events`)
 
-Each record:
-
 ```
 u8  kind
-u16 body_size       // bytes of body that follow; lets consumers skip unknown kinds
+u16 body_size      // bytes of body that follow (≤ 65535); unknown kinds are skipped
 u8  body[body_size]
 ```
 
-Within one `Events` message all records belong to `track_id`. A track's records
-are sent in the order they were recorded (zones are recorded when they **end**),
-history (oldest tier first) before live. Consumers must nevertheless tolerate
-out-of-order data.
+All records in one `Events` message belong to its `track_id`. Records of a
+track are sent roughly in recording order (zones are recorded when they end;
+history oldest tier first, then live). Consumers MUST tolerate out-of-order and
+duplicate records (see DESIGN, viewer model).
 
-`level`: 0 = Detail, 1 = Normal, 2 = Important, 3 = Critical.
+`level`: 0 Detail, 1 Normal, 2 Important, 3 Critical.
 
 | kind | name | body |
 |------|------|------|
-| 1 | Zone | `u8 level` · `u16 depth` · `u16 flags` · `u32 loc_id` · `u32 name_id` (0 = use the source location's name) · `u64 t_begin` · `u64 t_end` · [args if `flags & HAS_ARGS`] |
-| 2 | Instant | `u8 level` · `u16 flags` · `u32 loc_id` · `u32 name_id` · `u64 t` · [args] |
+| 1 | Zone | `u8 level` · `u16 depth` · `u16 flags` · `u32 loc_id` · `u32 name_id` (0 = loc's name) · `u64 t_begin` · `u64 t_end` · [flows block if HAS_FLOWS] · [args block if HAS_ARGS] |
+| 2 | Instant | `u8 level` · `u16 flags` · `u32 loc_id` · `u32 name_id` · `u64 t` · [flows] · [args] |
 | 3 | Counter | `u8 level` · `u16 flags` · `u32 loc_id` · `u32 name_id` · `u64 t` · `f64 value` |
 | 4 | Message | `u8 level` · `u16 flags` · `u32 loc_id` · `u32 color` · `u64 t` · `str text` |
-| 5 | Frame | `u8 level` · `u16 flags` · `u32 loc_id` · `u32 name_id` · `u64 t` — marks a frame boundary on the named frame set (e.g. one camera image) |
-| 6 | Flow | `u8 phase` (1 = begin/out, 2 = step, 3 = end/in) · `u8 level` · `u16 flags` · `u64 flow_id` · `u32 name_id` · `u64 t` |
-| 7 | FiberSlice | `u32 fiber_track` · `u64 t_begin` · `u64 t_end` — recorded on an OS-thread track: this thread executed `fiber_track` during the interval |
+| 5 | Frame | `u8 level` · `u16 flags` · `u32 loc_id` · `u32 name_id` · `u64 t` — boundary on the named frame set (e.g. one camera image) |
+| 6 | Flow | `u8 phase` (1 begin, 2 step, 3 end) · `u8 level` · `u16 flags` · `u16 depth` (0xFFFF = innermost) · `u64 flow_id` · `u32 name_id` · `u64 t` — a flow point not attached to a zone record |
+| 7 | FiberSlice | `u64 fiber_track` · `u16 depth` · `u64 t_begin` · `u64 t_end` — on an OS-thread track: this thread executed `fiber_track` during the interval, at `depth` in the thread's zone stack |
+| 8 | OpenZone | `u8 level` · `u16 depth` · `u32 loc_id` · `u32 name_id` · `u64 t_begin` — a zone still running when this was sent. Superseded by a later Zone with the same (track, depth, t_begin), or by a newer OpenZone set for the track |
 
-Name resolution for Zone/Instant/Counter/Frame: `name_id != 0` ? `name_id` :
-`SourceLocDef(loc_id).name_str`.
+Name resolution: `name_id != 0` ? `name_id` : `SourceLocDef(loc_id).name_str`.
 
-`depth` is the nesting depth on the record's track at the time the zone began
-(0 = outermost). Zones with equal depth on one track never overlap, which lets
-consumers store them in per-depth arrays sorted by time.
+`depth` = nesting depth on the record's track when the zone began (0 =
+outermost). Well-behaved producers never emit overlapping zones at equal depth on
+one track; consumers MUST nevertheless enforce this (overflow lane), see DESIGN.
 
 ### 5.1 Flags
 
 | bit | name | meaning |
 |-----|------|---------|
-| 0x0001 | HAS_ARGS | an args block follows the fixed body |
-| 0x0002 | TRUNCATED | name/args/text were truncated by the producer |
+| 0x0001 | HAS_ARGS | args block present |
+| 0x0002 | TRUNCATED | producer truncated name/args/text |
+| 0x0004 | HAS_FLOWS | flows block present (precedes args block) |
+| 0x0008 | CROSS_CONTEXT | zone ended in a different execution context than it began (e.g. crossed a `co_await` without a fiber); depth is unreliable — consumers put it in an overflow lane |
 
-### 5.2 Args block (Chrome-tracing-style key/value arguments)
+For OpenZone records, a set of OpenZones sent for a track at one moment is the
+complete set of open zones for that track at that moment (each set begins with
+the outermost depth); a consumer replaces the previous provisional set.
+
+### 5.2 Flows block
 
 ```
 u8 count
-repeat count times:
-    u32 key_str        // StringDef id of the key
-    u8  type
-    value
+repeat count: u8 phase (1 begin, 2 step, 3 end) · u64 flow_id
 ```
 
-| type | value encoding | JSON mapping |
-|------|----------------|--------------|
-| 1 | `i64` | number |
-| 2 | `u64` | number |
+A flow point inside a Zone/Instant record is bound exactly to that record.
+
+### 5.3 Args block (Chrome-style key/value arguments)
+
+```
+u16 block_size      // bytes that follow in this block (lets consumers skip it)
+u8  count
+repeat count:
+    u32 key_str     // StringDef id
+    u8  type
+    u16 value_size  // lets consumers skip unknown types
+    u8  value[value_size]
+```
+
+| type | value | JSON |
+|------|-------|------|
+| 1 | `i64` | number (string if \|v\| > 2^53) |
+| 2 | `u64` | number (string if v > 2^53) |
 | 3 | `f64` | number |
-| 4 | `u8` (0/1) | bool |
-| 5 | `str` (inline) | string |
+| 4 | `u8` 0/1 | bool |
+| 5 | UTF-8 bytes (value_size long; no inner length) | string |
 | 6 | `u32` string id | string |
 
-Keys and names are interned (StringDef); string **values** are inline because
-they tend to be unique. Producers should avoid unbounded-cardinality *names* —
-put varying data into args instead.
+Fields appended to Zone/Instant bodies in future revisions go after the args block.
 
-### 5.3 Flow semantics (program flow)
+### 5.4 Flow semantics (program flow)
 
-A Flow record is a point in time on a track. Consumers bind it to the innermost
-Zone on the same track that encloses `t` (if none, it is drawn as a point).
-Records sharing `flow_id` are connected in time order: `begin → step* → end`.
-`flow_id` is a process-independent u64 chosen by the application (the C++
-library offers `svkt::new_flow_id()` which mixes `instance_id` and a counter, so
-ids from different processes don't collide). Passing a flow id inside your own
-IPC messages links work across processes.
+Points sharing a `flow_id` form a chain: `begin → step* → end`, ordered by phase
+first, then time among steps (cross-host clock error must not reverse arrows).
+Binding: a flow in a zone's flows block binds to that zone. A standalone Flow
+record binds to the zone on the same track at `depth` (or the innermost zone if
+0xFFFF) whose interval contains `t`, including OpenZones; consumers bind lazily
+at query time and never cache failed bindings. If no zone is found the point is
+drawn on its own ("zone not retained") — never silently re-attached to a parent.
 
-Mapped to Chrome JSON as `"ph":"s"/"t"/"f"` with `"bp":"e"` (enclosing slice).
+`flow_id` is a u64. Clients generate ids with the normative function
 
-### 5.4 Fibers / coroutines
+```
+new_flow_id() = splitmix64(instance_id) + counter * 0x9E3779B97F4A7C15   (mod 2^64)
+splitmix64(x): z = x + 0x9E3779B97F4A7C15; z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9;
+               z = (z ^ (z >> 27)) * 0x94D049BB133111EB; return z ^ (z >> 31)
+```
 
-A fiber track (`TrackDef.track_kind = 1`) is a virtual execution context (C++20
-coroutine, asyncio task, green thread). Zones recorded inside a fiber carry the
-fiber's `track_id` and depth even if they start on one OS thread and end on
-another. The OS-thread track records `FiberSlice` entries for the intervals in
-which it ran each fiber.
+where `counter` is a per-process unique non-zero 64-bit integer (C++: per-thread
+blocks `(thread_slot << 40) | local_count`; Python: a global counter). Passing a
+flow id inside your own IPC messages links work across processes.
+
+### 5.5 Fibers / coroutines
+
+A fiber track (`track_kind = 1`) is a virtual execution context (C++20
+coroutine, asyncio task, green thread). Zones recorded in a fiber carry the
+fiber's track id and depth regardless of which OS thread ran them. OS-thread
+tracks carry `FiberSlice` records for the intervals they executed each fiber.
 
 ## 6. Consumer → producer messages
 
 | type | name | payload |
 |------|------|---------|
-| 0x81 | Ping | `u64 token` · `u64 consumer_ns` (consumer realtime) — producer answers with Pong |
-| 0x82 | SaveRequest | `u32 request_id` · `u8 format` (0 = native .svkt, 1 = Chrome JSON) · `str file_name` — producer saves a snapshot of all retained tiers into its configured save directory (only the base name is used; path components are stripped). Answered with Response. Producers may refuse (config). |
-| 0x83 | SetMinLevel | `u8 level` — producer stops recording events below this level |
-| 0x84 | Bye | consumer is disconnecting |
+| 0x81 | Ping | `u64 token` · `u64 consumer_ns` (consumer **monotonic** ns) — producer answers with Pong. Also the heartbeat. |
+| 0x82 | SaveRequest | `u32 request_id` · `u8 format` (0 native, 1 Chrome JSON) · `str tag` — producer saves a snapshot to its save directory. The producer chooses the file name: `<process>_<pid>_<UTC yyyymmdd-hhmmss>[_<tag>].svkt/.json`, `tag` sanitised to `[A-Za-z0-9_-]{0,48}`, created exclusively (never overwrites), subject to quota and rate limit (1 in flight, ≥ 5 s apart). Answered with Response (message = final path). |
+| 0x83 | SetStreamLevel | `u8 level` — streaming filter for this connection only: records below `level` are not sent. Never changes what is recorded; reset on disconnect. |
+| 0x84 | Bye | consumer disconnecting |
 
-## 7. Discovery (UDP)
+## 7. Discovery
 
-Producers (if enabled) send an announcement datagram every second to UDP port
-**47473** — to the IPv4 broadcast address and to 127.0.0.1:
+### 7.1 Multicast announcements
+
+Producers (if enabled) send an announcement every second to IPv4 multicast
+group **239.255.47.73**, UDP port **47473**, TTL 1, `IP_MULTICAST_LOOP` on, on
+every up interface (`IP_MULTICAST_IF`):
 
 ```
 "SVKTANN1" (8 bytes) · u16 protocol_version · u16 tcp_port · u32 pid ·
 u64 instance_id · u8 busy (1 = a consumer is connected) · str process_name ·
-str host_name
+str host_name · str clock_domain_id
 ```
 
-Consumers bind 0.0.0.0:47473 with address reuse enabled so several viewers can
-listen at once.
+Consumers bind 0.0.0.0:47473 with address reuse and join the group on all
+interfaces. Consumers dedupe by `instance_id` (prefer loopback for local hosts).
+
+### 7.2 Local registry (works without any network)
+
+Each producer writes the same announcement bytes to
+`<temp>/svkt-registry/<instance_id as 16 hex digits>.ann` (Windows `%TEMP%`, Linux
+`/tmp`) at startup, rewrites it when its port/busy state changes, and deletes it
+on clean exit. Consumers list the directory, connect to 127.0.0.1:port, and
+delete files whose pid is no longer alive.
 
 ## 8. File format (`.svkt`)
 
@@ -219,20 +304,44 @@ repeat until EOF:
     <one message exactly as on the wire: u32 size · u8 type · payload>
 ```
 
-* A file contains one or more **streams**; each stream is one producer process
-  (its own Hello, ids, clock). A snapshot saved by an application has a single
-  stream (id 0). A viewer session with several connected processes is saved as
-  several streams. Consumers must handle a truncated last record.
-* Additional record type usable only in files:
+* One or more **streams**, each one producer process instance (own Hello, ids,
+  clocks). An application snapshot has one stream (id 0); a viewer session with
+  several processes is saved as several streams. A truncated last record MUST be
+  tolerated.
+* Each stream contains: Hello, all retained ClockSync, HistoryBegin{1},
+  TierCoverage, definitions, Events (including OpenZone records for zones open at
+  save time), HistoryEnd.
+* File-only record types:
 
 | type | name | payload |
 |------|------|---------|
-| 0x20 | TimeOffset | `i64 offset_ns` — user/estimated correction added to this stream's mapped time |
+| 0x20 | TimeOffset | `i64 offset_ns` — additional manual user correction for this stream |
+| 0x21 | StreamAlignment | `u8 method` (0 same clock domain, 1 ping, 2 realtime, 3 manual) · `i64 offset_ns` · `u64 rtt_ns` — maps this stream's monotonic_ns onto the file's reference timeline (written by consumers that save sessions) |
 
-## 9. Versioning rules
+## 9. Chrome Trace Event JSON mapping
 
-* New message types / record kinds / arg types may be added in minor revisions
-  without bumping `version`; consumers skip what they don't know.
-* Appending fields to the end of a message/record body is allowed; consumers
-  ignore unknown trailing bytes.
+Exporters (C++ library, reader library, Python client) MUST follow this mapping:
+
+* One synthetic `pid` per stream (1, 2, …) and one synthetic `tid` per track
+  (1, 2, … within the pid); real pid / OS thread id / track kind go into
+  `"M"` metadata (`process_name`, `thread_name`, `process_sort_index`,
+  `thread_sort_index`) and args.
+* `ts`/`dur` in µs relative to the earliest exported event, written with 3
+  decimals; the absolute origin goes into metadata (`"svkt_origin_realtime_ns"`
+  in a `process_labels`/args metadata event).
+* Zone → `"ph":"X"`; Instant → `"ph":"i"`, `"s":"t"`; Counter → `"ph":"C"`
+  (args `{name: value}`); Message → `"ph":"i"`, `"s":"t"`, `"cat":"message"`,
+  args.text; Frame → `"ph":"i"`, `"s":"p"`, `"cat":"frame"`; OpenZone → `"ph":"B"`
+  without matching `"E"`; FiberSlice → `"ph":"X"` named after the fiber, `"cat":"fiber"`.
+* Flows → `"ph":"s"/"t"/"f"`, `"cat":"svkt.flow"`, `"name":"flow"`,
+  `"id":"0x<16 hex>"` (string), `"bp":"e"` on `f`/`t`; `ts` = the bound zone's
+  begin (s) / the flow point time; the SVKT flow name goes into args.
+* Args map 1:1; 64-bit integers with magnitude > 2^53 are written as strings.
+* Fibers become separate tids named `"fiber: <name>"`.
+
+## 10. Versioning
+
+* New message types / record kinds / arg types / capability bits may be added
+  within version 1 (bump `minor_revision`); consumers skip what they don't know.
+* Appending fields to the end of a message or record body is allowed.
 * Changing or removing existing fields requires a new `version`.

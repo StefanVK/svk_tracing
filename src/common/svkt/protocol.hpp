@@ -3,6 +3,7 @@
 // Normative description: docs/PROTOCOL.md. Keep both in sync.
 #pragma once
 
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -12,6 +13,8 @@
 
 namespace svkt::proto {
 
+static_assert(std::endian::native == std::endian::little, "SVKT assumes a little-endian host");
+
 inline constexpr char kStreamMagic[4] = {'S', 'V', 'K', 'T'};
 inline constexpr char kFileMagic[8] = {'S', 'V', 'K', 'T', 'F', 'I', 'L', 'E'};
 inline constexpr char kAnnounceMagic[8] = {'S', 'V', 'K', 'T', 'A', 'N', 'N', '1'};
@@ -19,6 +22,12 @@ inline constexpr uint16_t kVersion = 1;
 inline constexpr uint16_t kDefaultPort = 47474;
 inline constexpr uint16_t kPortRange = 16;
 inline constexpr uint16_t kDiscoveryPort = 47473;
+inline constexpr char kDiscoveryGroup[] = "239.255.47.73";
+inline constexpr uint32_t kMinorRevision = 0;
+inline constexpr size_t kMaxRecordBody = 0xFFFF;
+inline constexpr size_t kMaxTextBytes = 4096;
+inline constexpr size_t kEventsSplitSize = 256 * 1024;
+inline constexpr uint16_t kFlowDepthInnermost = 0xFFFF;
 inline constexpr uint32_t kMaxMessageSize = 16u * 1024u * 1024u;
 inline constexpr size_t kStreamHeaderSize = 8;
 inline constexpr size_t kFileHeaderSize = 16;
@@ -41,12 +50,14 @@ enum class Msg : uint8_t {
     Response = 0x0C,
     Goodbye = 0x0D,
     Error = 0x0E,
+    TierCoverage = 0x0F,
     // file only
     TimeOffset = 0x20,
+    StreamAlignment = 0x21,
     // consumer -> producer
     Ping = 0x81,
     SaveRequest = 0x82,
-    SetMinLevel = 0x83,
+    SetStreamLevel = 0x83,
     Bye = 0x84,
 };
 
@@ -58,6 +69,7 @@ enum class Rec : uint8_t {
     Frame = 5,
     Flow = 6,
     FiberSlice = 7,
+    OpenZone = 8,
 };
 
 enum class TrackKind : uint8_t { Thread = 0, Fiber = 1, Custom = 2 };
@@ -65,10 +77,21 @@ enum class FlowPhase : uint8_t { Begin = 1, Step = 2, End = 3 };
 enum class ArgType : uint8_t { I64 = 1, U64 = 2, F64 = 3, Bool = 4, StrInline = 5, StrId = 6 };
 enum class SaveFormat : uint8_t { Native = 0, ChromeJson = 1 };
 enum class ErrorCode : uint32_t { Busy = 1, VersionMismatch = 2, Protocol = 3 };
+enum class ResponseStatus : uint8_t { Ok = 0, Refused = 1, Failed = 2 };
+enum class AlignMethod : uint8_t { SameDomain = 0, Ping = 1, Realtime = 2, Manual = 3 };
+
+namespace caps {
+inline constexpr uint64_t SaveRequest = 1ull << 0;
+inline constexpr uint64_t SetStreamLevel = 1ull << 1;
+inline constexpr uint64_t OpenZones = 1ull << 2;
+inline constexpr uint64_t PingPong = 1ull << 3;  // mandatory
+}  // namespace caps
 
 namespace flags {
 inline constexpr uint16_t HasArgs = 0x0001;
 inline constexpr uint16_t Truncated = 0x0002;
+inline constexpr uint16_t HasFlows = 0x0004;
+inline constexpr uint16_t CrossContext = 0x0008;
 }  // namespace flags
 
 // Levels: 0 Detail, 1 Normal, 2 Important, 3 Critical.
@@ -95,11 +118,22 @@ public:
         const auto* b = static_cast<const uint8_t*>(p);
         out_.insert(out_.end(), b, b + n);
     }
-    // str: u16 length + bytes (truncated to 65535 bytes)
-    void str(std::string_view s) {
-        size_t n = s.size() > 0xFFFF ? 0xFFFF : s.size();
+    // str: u16 length + bytes, truncated to max_bytes (<= 65535) on a UTF-8 code-point boundary.
+    // Returns true if truncated.
+    bool str(std::string_view s, size_t max_bytes = 0xFFFF) {
+        size_t n = utf8_truncate_len(s, max_bytes > 0xFFFF ? 0xFFFF : max_bytes);
         u16(static_cast<uint16_t>(n));
         bytes(s.data(), n);
+        return n != s.size();
+    }
+
+    // Largest prefix length <= max_bytes that does not split a UTF-8 sequence.
+    static size_t utf8_truncate_len(std::string_view s, size_t max_bytes) {
+        if (s.size() <= max_bytes) return s.size();
+        size_t n = max_bytes;
+        // step back over continuation bytes (10xxxxxx) so we cut before a lead byte
+        while (n > 0 && (static_cast<uint8_t>(s[n]) & 0xC0) == 0x80) --n;
+        return n;
     }
 
     // Begin a framed message: reserves the u32 size, writes type. Returns a token for end_message.
@@ -109,9 +143,12 @@ public:
         u8(static_cast<uint8_t>(type));
         return pos;
     }
-    void end_message(size_t token) {
-        uint32_t size = static_cast<uint32_t>(out_.size() - token - 4);
-        patch_u32(token, size);
+    // Returns false (and removes the message) if it exceeds kMaxMessageSize.
+    bool end_message(size_t token) {
+        size_t size = out_.size() - token - 4;
+        if (size > kMaxMessageSize) { out_.resize(token); return false; }
+        patch_u32(token, static_cast<uint32_t>(size));
+        return true;
     }
     // Begin an event record inside an Events message.
     size_t begin_record(Rec kind) {
@@ -120,10 +157,13 @@ public:
         u16(0);
         return pos;
     }
-    void end_record(size_t token) {
+    // Returns false (and removes the whole record incl. kind byte) if the body exceeds 65535 bytes.
+    // Producers must truncate payloads beforehand; this is a safety net that keeps the stream parseable.
+    bool end_record(size_t token) {
         size_t body = out_.size() - token - 2;
-        uint16_t b = static_cast<uint16_t>(body > 0xFFFF ? 0xFFFF : body);
-        patch_u16(token, b);
+        if (body > kMaxRecordBody) { out_.resize(token - 1); return false; }
+        patch_u16(token, static_cast<uint16_t>(body));
+        return true;
     }
 
     size_t size() const { return out_.size(); }
@@ -163,7 +203,7 @@ public:
         return s;
     }
     Reader sub(size_t n) {
-        if (!ok_ || remaining() < n) { ok_ = false; return Reader(); }
+        if (!ok_ || remaining() < n) { ok_ = false; p_ = end_; Reader bad; bad.ok_ = false; return bad; }
         Reader r(p_, n);
         p_ += n;
         return r;
@@ -187,6 +227,17 @@ private:
     const uint8_t* end_ = nullptr;
     bool ok_ = true;
 };
+
+// Normative flow id generation (PROTOCOL 5.4).
+constexpr uint64_t splitmix64(uint64_t x) {
+    uint64_t z = x + 0x9E3779B97F4A7C15ull;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return z ^ (z >> 31);
+}
+constexpr uint64_t make_flow_id(uint64_t instance_id, uint64_t counter) {
+    return splitmix64(instance_id) + counter * 0x9E3779B97F4A7C15ull;
+}
 
 // Writes the 8-byte stream header.
 inline void write_stream_header(std::vector<uint8_t>& out, Role role) {
