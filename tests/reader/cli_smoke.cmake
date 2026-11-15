@@ -47,7 +47,7 @@ if(json_size LESS 1000000)
   message(FATAL_ERROR "JSON export suspiciously small: ${json_size}")
 endif()
 file(READ "${WORK}/gen.json" head LIMIT 32)
-if(NOT head MATCHES "^\{\"traceEvents\":\[")
+if(NOT head MATCHES "^{\"traceEvents\":\\[")  # \\[ : the regex must see \[ (CMake 4 rejects a bare [)
   message(FATAL_ERROR "JSON export does not start with traceEvents: ${head}")
 endif()
 

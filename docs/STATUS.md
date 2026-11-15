@@ -1,7 +1,7 @@
 # SVKT status after review round 5
 
-Written at the end of round 5 (round 5 was cut short; its
-changes are **not committed** at the time of writing). Read this first in a new session.
+Written at the end of round 5 (round 5 was cut short; committed
+as 487615b). Toolchain update 2026-11-15: see section 8. Read this first in a new session.
 
 ## 1. What exists
 
@@ -12,10 +12,11 @@ changes are **not committed** at the time of writing). Read this first in a new 
 * `python/svkt`: pure-Python client with the same wire protocol.
 * Contract: `docs/DESIGN.md` (design and rationale), `docs/PROTOCOL.md` (normative wire
   format), `README.md` (usage and measured performance).
-* Platforms: Windows 11 (MSVC 2022, /W4 /permissive-, warning-clean) and Linux via WSL2
-  Ubuntu 22.04 (g++-11 and g++-12, -Wall -Wextra -Wpedantic, warning-clean). macOS and
-  native Linux hardware untested. Docker (`docker/ci.sh`) is only exercised under WSL, not
-  in a real container.
+* Platforms: Windows 11 (MSVC 2026 19.52 with CMake 4.5 as the primary build, MSVC 2022
+  19.38 earlier; /W4 /permissive-, warning-clean) and Linux via WSL2 Ubuntu 22.04 (g++-11
+  and g++-12, -Wall -Wextra -Wpedantic, warning-clean). macOS and native Linux hardware
+  untested. Docker (`docker/ci.sh`) is only exercised under WSL, not in a real container;
+  Docker Desktop works on the dev machine since 2026-11-15, so that is now testable (open item 9).
 * Harnesses kept in the repo, opt-in and out of CI: `tests/soak/` (CV-application soak
   with ground truth, driver and validators) and `tests/stress/` (concurrency stress for
   sanitizers, hot-path and throughput harnesses). Latency: `bench/switch_latency.cpp`
@@ -30,7 +31,7 @@ changes are **not committed** at the time of writing). Read this first in a new 
 | 2 | f7319c1 | 32 findings: sanitizer, fuzzing, concurrency audit, new-user review |
 | 3 | c440e48 | 43 findings: latency, Windows-native, viewer robustness. Criticals: `PoolMutex::lock()` parking = ms stalls on app threads; FLS index never freed (crash on DLL unload) |
 | 4 | 821682b | lock policy (R1 bulk users never park), DLL-teardown use-after-free, hot path, soak findings |
-| 5 | **uncommitted** | see below |
+| 5 | 487615b | see below |
 
 Round 5 (cut short; planned adversarial verification and a 20-minute re-soak NOT done):
 
@@ -92,8 +93,10 @@ See section 7 (final verification log) for the numbers of the last run.
 8. One tracer per DLL/process image (separate copies of the library in two DLLs are not
    supported); Windows concurrent-save tail latency (a save while the app runs shows in the
    p99.9 of the writer threads on the same cores).
-9. Docker image/CI script never run in a real container; macOS untested; no native-Linux
-   hardware numbers.
+9. **Run the Docker image/CI script in a real container** (never done; Docker Desktop
+   29.9.3 works on the dev machine since 2026-11-15, previously its engine was unresponsive):
+   `docker build -t svkt-linux -f docker/Dockerfile .` then `docker run --rm svkt-linux`.
+   macOS untested; no native-Linux hardware numbers.
 10. **Triage the stress harness failures** (section 7): either the harness' accounting is
     too strict for records aged out of the last tier / skipped by a failed snapshot copy
     ("snapshot missed N aged M" in the FAIL lines), or `TierCoverage` over-claims under
@@ -148,6 +151,8 @@ Please confirm or change them.
 ## 6. How to run things
 
 * Default build and tests: see README (`cmake -S . -B build/x`, `ctest --test-dir build/x -C Release`).
+  Windows: `-G "Visual Studio 18 2026" -A x64` needs a CMake 4.x that knows this generator
+  (verified with 4.5; 3.23 does not have it).
   Linux CI script: `docker/ci.sh` (`BUILD=...` to choose the directory).
 * Soak: `tests/soak/README.md` (CV simulation with consumer chaos; fiber ground-truth soak).
 * Stress / sanitizers / hot path / throughput: `tests/stress/README.md`.
@@ -189,3 +194,15 @@ Please confirm or change them.
   harness-side vector leak report (`pure_writer`, stress.cpp:188, 29 MB, harness only).
   The library tests that check the same property (`test_tiers` no-silent-holes with the
   loss hook) pass.
+
+## 8. Toolchain update (2026-11-15)
+
+* Windows dev machine now has Visual Studio 2026 (MSVC 19.52.37029), CMake 4.5, GitHub CLI
+  and a working Docker Desktop (29.9.3). VS 2022 (MSVC 19.38) is still installed.
+* Two fixes were needed for CMake 4: doctest bumped v2.4.11 -> v2.4.12 (older tags declare
+  `cmake_minimum_required(VERSION 3.0)`, which CMake 4 rejects); `tests/reader/cli_smoke.cmake`
+  regex `\[` -> `\\[` (CMake's string escape ate the backslash, CMake 4 rejects the bare `[`).
+* Verified: `-G "Visual Studio 18 2026" -A x64`, Release, full tree: 0 warnings outside
+  `_deps`; ctest 25/25 (`reader_cli_smoke` after the regex fix); Python 105 tests OK (4 skipped).
+* Not re-verified with the new toolchain: VS 2022 + CMake 4.5, WSL builds, Docker container
+  (open item 9), sanitizers, soak/stress, benchmark numbers (README numbers are MSVC 19.38).

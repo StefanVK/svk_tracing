@@ -42,7 +42,7 @@ bench/                      overhead micro-benchmarks
 docker/                     Linux build/test container + CI script
 ```
 
-C++20 everywhere. Third-party via FetchContent pinned tags: doctest 2.4.11,
+C++20 everywhere. Third-party via FetchContent pinned tags: doctest 2.4.12,
 imgui v1.91.5, glfw 3.4. The instrumentation library has **no** dependencies
 beyond the OS (ws2_32 on Windows, pthread on Linux) and is built as a **static**
 library by default (avoids general-dynamic TLS costs).

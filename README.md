@@ -40,13 +40,13 @@ Documentation: [docs/DESIGN.md](docs/DESIGN.md) (components) ·
 
 ### Build
 
-Requirements: CMake ≥ 3.21, a C++20 compiler (MSVC 2022, g++ ≥ 11, clang ≥ 15), Python ≥ 3.8
+Requirements: CMake ≥ 3.21, a C++20 compiler (MSVC 2022 or 2026, g++ ≥ 11, clang ≥ 15), Python ≥ 3.8
 for the integration tests. Third-party code (doctest, Dear ImGui, GLFW) is fetched by CMake
 at pinned versions.
 
 ```bash
-# Windows (Visual Studio 2022)
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+# Windows (Visual Studio 2026; needs CMake 4.x. For VS 2022: -G "Visual Studio 17 2022")
+cmake -S . -B build -G "Visual Studio 18 2026" -A x64
 cmake --build build --config Release -j 8
 ctest --test-dir build -C Release --output-on-failure
 

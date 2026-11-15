@@ -50,7 +50,7 @@ if(SVKT_BUILD_TESTS)
   enable_testing()
   FetchContent_Declare(doctest
     GIT_REPOSITORY https://github.com/doctest/doctest.git
-    GIT_TAG v2.4.11
+    GIT_TAG v2.4.12   # >= 2.4.12: older tags declare cmake_minimum_required(3.0), rejected by CMake 4
     GIT_SHALLOW TRUE)
   FetchContent_MakeAvailable(doctest)
 endif()
