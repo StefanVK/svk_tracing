@@ -71,7 +71,8 @@ int main(int argc, char** argv) {
     svkt::Config cfg;
     cfg.enable_server = false;
     cfg.enable_discovery = false;
-    cfg.tiers = {{64ull << 20, svkt::Level::Detail}, {16ull << 20, svkt::Level::Normal}, {8ull << 20, svkt::Level::Important}};
+    cfg.tiers = {
+        {64ull << 20, svkt::Level::Detail}, {16ull << 20, svkt::Level::Normal}, {8ull << 20, svkt::Level::Important}};
     svkt::init(cfg);
     svkt::register_thread("bench");
     measure("static zone (thread)", iters * 5, reps, [](uint64_t) { SVKT_ZONE("z"); });
@@ -111,7 +112,8 @@ int main(int argc, char** argv) {
     {
         std::vector<std::unique_ptr<svkt::Fiber>> fill;
         for (uint32_t i = 0; i + 1 < cfg.max_fibers; ++i) fill.push_back(std::make_unique<svkt::Fiber>("fill"));
-        measure("nearly full table (n-1 alive): create+destroy", iters / 20, reps, [](uint64_t) { svkt::Fiber f("conn 12345"); });
+        measure("nearly full table (n-1 alive): create+destroy", iters / 20, reps,
+                [](uint64_t) { svkt::Fiber f("conn 12345"); });
         fill.push_back(std::make_unique<svkt::Fiber>("fill"));
         fill.push_back(std::make_unique<svkt::Fiber>("fill"));  // (old code: may still find one within 64 probes)
         measure("full table: create+destroy", iters, reps, [](uint64_t) { svkt::Fiber f("conn 12345"); });

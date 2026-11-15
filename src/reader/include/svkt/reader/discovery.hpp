@@ -34,8 +34,8 @@ std::vector<uint8_t> encode_announcement(const Announcement& a);
 
 struct ProducerInfo {
     Announcement ann;
-    std::string address;       // IPv4 address to connect to (127.0.0.1 for local producers)
-    bool local = false;        // same machine (registry, loopback source or matching clock domain)
+    std::string address;  // IPv4 address to connect to (127.0.0.1 for local producers)
+    bool local = false;   // same machine (registry, loopback source or matching clock domain)
     bool via_multicast = false;
     bool via_registry = false;
     uint64_t last_seen_ns = 0;  // consumer monotonic
@@ -54,7 +54,7 @@ struct DiscoveryOptions {
     std::string registry_dir;  // empty = <temp>/svkt-registry
     bool prune_dead = true;    // delete registry files of processes that no longer exist
     int scan_interval_ms = 1000;
-    int expire_ms = 5000;      // forget producers not seen for this long
+    int expire_ms = 5000;  // forget producers not seen for this long
 };
 
 class Discovery {

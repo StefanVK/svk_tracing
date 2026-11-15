@@ -53,8 +53,8 @@ namespace {
 std::mutex g_hooks_mu;
 ServerTestHooks g_hooks;
 
-constexpr size_t kLowWater = 512u * 1024u;     // generate more output when less than this is pending
-constexpr size_t kHighWater = 4u << 20;        // ... up to about this much per pump
+constexpr size_t kLowWater = 512u * 1024u;  // generate more output when less than this is pending
+constexpr size_t kHighWater = 4u << 20;     // ... up to about this much per pump
 // Consumer -> producer messages are buffered up to this size (covers every known request; the largest is a
 // SaveRequest with a 65535-byte tag). Larger ones (up to the 16 MiB framing limit) are skipped without being
 // buffered, like unknown message types (PROTOCOL 3.2).
@@ -383,8 +383,7 @@ void Server::iterate(std::vector<uint8_t>& rbuf) {
         items[n].want_read = true;
         items[n].want_write = conn_->streaming && streamer_->out().size() > conn_->sent;
         // history: keep generating as soon as the socket drains
-        pump_now = conn_->streaming && streamer_->in_history() &&
-                   streamer_->out().size() - conn_->sent < kLowWater;
+        pump_now = conn_->streaming && streamer_->in_history() && streamer_->out().size() - conn_->sent < kLowWater;
         ++n;
     }
     for (auto& l : lingering_) {
@@ -897,7 +896,8 @@ SaveDone Server::execute_save(const SaveJob& job) {
     const SaveDirUsage use = save_directory_usage(dir_s);
     if (use.files >= cfg.save_max_files || use.bytes >= cfg.save_max_bytes) {
         char msg[160];
-        std::snprintf(msg, sizeof msg, "save quota exceeded (%u files, %" PRIu64 " bytes; limits %u files, %" PRIu64 " bytes)",
+        std::snprintf(msg, sizeof msg,
+                      "save quota exceeded (%u files, %" PRIu64 " bytes; limits %u files, %" PRIu64 " bytes)",
                       use.files, use.bytes, cfg.save_max_files, cfg.save_max_bytes);
         d.status = proto::ResponseStatus::Refused;
         d.message = msg;
@@ -964,8 +964,8 @@ std::string sanitize_save_tag(std::string_view tag) {
     std::string out;
     for (char ch : tag) {
         if (out.size() >= 48) break;
-        const bool ok = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' ||
-                        ch == '-';
+        const bool ok =
+            (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-';
         out.push_back(ok ? ch : '_');
     }
     return out;

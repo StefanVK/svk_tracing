@@ -23,14 +23,19 @@ int main() {
         for (int rep = 0; rep < 7; ++rep) {
             service_pause(true);
             service_run_once();
-            { g.mu.lock(); g.mu.unlock(); }
+            {
+                g.mu.lock();
+                g.mu.unlock();
+            }
             reset_slow_path_stats();
             std::atomic<bool> done{false}, leave{false};
             std::thread w([&] {
                 svkt::register_thread("w");
                 const uint64_t s0 = slow_path_stats().switches;
                 while (slow_path_stats().switches - s0 < K)
-                    for (int i = 0; i < 256; ++i) { SVKT_ZONE("d"); }
+                    for (int i = 0; i < 256; ++i) {
+                        SVKT_ZONE("d");
+                    }
                 done = true;
                 while (!leave.load()) std::this_thread::yield();  // exit takes the lock: after the measurement
             });
@@ -45,7 +50,8 @@ int main() {
             service_pause(false);
         }
         std::sort(us.begin(), us.end());
-        std::printf("K=%u drain_max=%u hold us: min %.1f med %.1f max %.1f\n", K, dm, us.front(), us[us.size() / 2], us.back());
+        std::printf("K=%u drain_max=%u hold us: min %.1f med %.1f max %.1f\n", K, dm, us.front(), us[us.size() / 2],
+                    us.back());
     }
     svkt::shutdown();
     return 0;

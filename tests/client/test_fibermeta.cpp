@@ -63,7 +63,8 @@ svkt::Config fm_config() {
     svkt::Config c = test_config();
     c.process_name = "svkt_fibermeta_test";
     c.chunk_size = kChunk;
-    c.tiers = {{64 * kChunk, svkt::Level::Detail}, {32 * kChunk, svkt::Level::Normal}, {32 * kChunk, svkt::Level::Important}};
+    c.tiers = {
+        {64 * kChunk, svkt::Level::Detail}, {32 * kChunk, svkt::Level::Normal}, {32 * kChunk, svkt::Level::Important}};
     c.reserve_chunks = 4;
     c.max_threads = 64;
     c.max_fibers = kMaxFibers;
@@ -614,7 +615,8 @@ TEST_CASE("property: cross-thread fibers - orphans only from other threads' reco
         sd::Snapshot s;
         const auto s0 = std::chrono::steady_clock::now();
         REQUIRE(sd::take_snapshot(s));
-        max_snap_ms = std::max(max_snap_ms, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s0).count());
+        max_snap_ms = std::max(
+            max_snap_ms, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s0).count());
         ++snaps;
         std::set<uint64_t> ends;
         std::map<uint64_t, std::set<uint64_t>> srcs;  // dead fiber -> sources of its records
@@ -641,9 +643,11 @@ TEST_CASE("property: cross-thread fibers - orphans only from other threads' reco
     }
     stop = true;
     for (auto& t : ths) t.join();
-    MESSAGE("snapshots " << snaps << " (longest " << max_snap_ms << " ms), referenced dead fibers " << dead_refs << ", cross-thread orphans " << cross_orphans
-                         << " (" << (dead_refs ? 100.0 * static_cast<double>(cross_orphans) / static_cast<double>(dead_refs) : 0.0)
-                         << "%), table rescue " << rescued);
+    MESSAGE(
+        "snapshots " << snaps << " (longest " << max_snap_ms << " ms), referenced dead fibers " << dead_refs
+                     << ", cross-thread orphans " << cross_orphans << " ("
+                     << (dead_refs ? 100.0 * static_cast<double>(cross_orphans) / static_cast<double>(dead_refs) : 0.0)
+                     << "%), table rescue " << rescued);
     CHECK(dead_refs > 100);
     CHECK(same_thread_orphans == 0);
 }
@@ -777,7 +781,7 @@ TEST_CASE("Busy entry (metadata write in progress for every read attempt): alive
     }
     CHECK(live.track_end.count(t) == 0);
     CHECK(live.tracks.at(t).name == "preempted renamer");  // not replaced by a fallback name
-    g.fibers[slot].meta_seq.fetch_add(1);  // the write section ends
+    g.fibers[slot].meta_seq.fetch_add(1);                  // the write section ends
     st.track_maintenance();
     feed(live, st.out());
     CHECK(live.track_end.count(t) == 0);
@@ -896,7 +900,9 @@ TEST_CASE("fiber table claim: long-lived fibers never push others out of the tab
     CHECK(g.untracked_fibers.load() == 0);
 }
 
-TEST_CASE("unknown fibers: a real slot that holds another track is ended; a slotless one only once no untracked fiber lives") {
+TEST_CASE(
+    "unknown fibers: a real slot that holds another track is ended; a slotless one only once no untracked fiber "
+    "lives") {
     ensure_init();
     sd::Global& g = *sd::G();
     uint64_t dead = 0;
@@ -927,7 +933,7 @@ TEST_CASE("unknown fibers: a real slot that holds another track is ended; a slot
         REQUIRE(f.track_end.count(dead) == 1);  // provably ended (slot rule), even with untracked fibers alive
         CHECK(f.track_end.at(dead) == 0);
         REQUIRE(f.tracks.count(u_dead) == 1);
-        CHECK(f.track_end.count(u_dead) == 0);   // unknown without a slot: may be alive, not ended
+        CHECK(f.track_end.count(u_dead) == 0);  // unknown without a slot: may be alive, not ended
         REQUIRE(f.tracks.count(u_alive) == 1);
         CHECK(f.track_end.count(u_alive) == 0);  // alive
         CHECK(f.tracks.at(u_alive).name == "fiber " + std::to_string(sd::fiber_track_id(u_alive)));
@@ -952,8 +958,8 @@ TEST_CASE("fiber track id layout: bit 62 set, bit 63 never, slot field, 40-bit i
     sd::ThreadSlot* t = sd::current_slot();
     REQUIRE(t);
     const uint64_t base = (1ull << 41) - 2;  // unmasked, id << 22 would reach bit 63
-    t->fiber_next = t->fiber_end;  // next create takes a new id block ...
-    g.next_fiber_block.store(base);  // ... starting just below 2^41 (its id bits wrap at 2^40)
+    t->fiber_next = t->fiber_end;            // next create takes a new id block ...
+    g.next_fiber_block.store(base);          // ... starting just below 2^41 (its id bits wrap at 2^40)
     std::vector<std::unique_ptr<svkt::Fiber>> fs;
     for (int i = 0; i < 4; ++i) fs.push_back(std::make_unique<svkt::Fiber>("id wrap " + std::to_string(i)));
     std::vector<uint64_t> tracks;

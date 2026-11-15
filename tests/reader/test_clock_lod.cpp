@@ -21,8 +21,8 @@ TEST_CASE("clock: piecewise-linear mapping, extrapolation, single sample, no sam
     CHECK(c.to_ns(1000) == 10000);
     CHECK(c.to_ns(3000) == 11000);  // single sample: anchored, Hello.ns_per_tick
     CHECK(c.to_ns(0) == 9500);
-    c.add({3000, 12000, 0});   // slope 1.0 on [1000, 3000)
-    c.add({5000, 16000, 0});   // slope 2.0 on [3000, 5000)
+    c.add({3000, 12000, 0});  // slope 1.0 on [1000, 3000)
+    c.add({5000, 16000, 0});  // slope 2.0 on [3000, 5000)
     CHECK(c.synchronized());
     CHECK(c.to_ns(1000) == 10000);
     CHECK(c.to_ns(2000) == 11000);
@@ -74,7 +74,8 @@ TEST_CASE("ping estimator: min RTT, freeze after history, explicit refinement") 
     CHECK(p.best().offset_ns == 5000000000ll + 40000);
     CHECK_FALSE(p.frozen());
     p.history_done();
-    for (int i = 0; i < 4; ++i) p.add(3000000 + i * 1000000, 3000000 + i * 1000000 + 200000, 5000000000ull + 3000000 + i * 1000000 + 100000);
+    for (int i = 0; i < 4; ++i)
+        p.add(3000000 + i * 1000000, 3000000 + i * 1000000 + 200000, 5000000000ull + 3000000 + i * 1000000 + 100000);
     CHECK(p.frozen());
     CHECK(p.current().rtt_ns == 100000);
     // A much better sample later is only offered.
@@ -145,7 +146,7 @@ void check_lod(const ZoneLane& lane, const std::vector<Zone>& all, int64_t t0, i
         if (it.count > 1) {
             for (uint64_t c = 0; c < it.count; ++c) {
                 const Zone* z = vis[k + c];
-                CHECK(z->duration() < min_ns);  // only sub-threshold zones are merged
+                CHECK(z->duration() < min_ns);              // only sub-threshold zones are merged
                 if (c > 0) CHECK(z->begin < end + min_ns);  // gaps inside a run are < 1 px
                 end = std::max(end, z->end);
             }

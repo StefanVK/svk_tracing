@@ -161,9 +161,9 @@ struct File {
     std::vector<PongMsg> pongs;
     std::vector<ResponseMsg> responses;
     std::vector<ErrorMsg> error_msgs;
-    std::vector<uint8_t> msg_types;   // first 100000 message types in arrival order
+    std::vector<uint8_t> msg_types;  // first 100000 message types in arrival order
     size_t message_count = 0;
-    size_t trackdefs_received = 0;    // TrackDef messages (incl. re-sends)
+    size_t trackdefs_received = 0;  // TrackDef messages (incl. re-sends)
     bool goodbye = false;
 
     std::string str(uint32_t id) const {

@@ -53,12 +53,14 @@ public:
     StringTable& operator=(const StringTable&) = delete;
     StringTable(StringTable&&) = default;
     StringTable& operator=(StringTable&&) = default;
-    uint32_t intern(std::string_view s);              // returns existing id for equal text
-    uint32_t add_placeholder(std::string_view s);     // always a new id (text may be replaced later)
-    void redefine(uint32_t id, std::string_view s);   // replace a placeholder's text
+    uint32_t intern(std::string_view s);             // returns existing id for equal text
+    uint32_t add_placeholder(std::string_view s);    // always a new id (text may be replaced later)
+    void redefine(uint32_t id, std::string_view s);  // replace a placeholder's text
     // A non-zero id with empty text (canonical 0): a producer string defined as "" is a name, while id 0 means "none".
     uint32_t defined_empty();
-    std::string_view text(uint32_t id) const { return id < texts_.size() ? std::string_view(texts_[id]) : std::string_view(); }
+    std::string_view text(uint32_t id) const {
+        return id < texts_.size() ? std::string_view(texts_[id]) : std::string_view();
+    }
     // Canonical id for the text of `id` (equal texts -> equal canonical ids). Use it to aggregate by name text.
     uint32_t canonical(uint32_t id) const { return id < canon_.size() ? canon_[id] : id; }
     size_t size() const { return texts_.size(); }
@@ -129,16 +131,16 @@ inline uint64_t series_key_hash(const FlowIndexEntry& x) { return series_hash_mi
 
 class Track {
 public:
-    uint32_t index = 0;        // global track index
-    uint32_t stream = 0;       // stream index
-    uint64_t id = 0;           // producer track id
+    uint32_t index = 0;   // global track index
+    uint32_t stream = 0;  // stream index
+    uint64_t id = 0;      // producer track id
     proto::TrackKind kind = proto::TrackKind::Thread;
     uint64_t os_thread_id = 0;
-    uint64_t parent_track = 0;   // producer track id (0 = none)
+    uint64_t parent_track = 0;    // producer track id (0 = none)
     int64_t t_create = kTimeMin;  // local ns, kTimeMin = unknown
     int64_t t_end = kTimeMax;     // TrackEnd time (local ns), kTimeMax = still alive, or ended at an unknown time
     std::string name;
-    bool defined = false;         // TrackDef received
+    bool defined = false;  // TrackDef received
     // TrackEnd received (PROTOCOL 4: TrackEnd t = 0 ends the track at an unknown time, so t_end stays kTimeMax).
     // A later TrackDef (metadata re-sent) does not revive it. Ended tracks are fully evictable.
     bool ended = false;
@@ -310,7 +312,7 @@ private:
     std::unordered_map<uint64_t, uint32_t> track_by_id_;
     BlockSeries<LogMessage> messages_;
     std::vector<FrameSet> frames_;
-    std::unordered_map<uint32_t, uint32_t> frame_by_name_;    // canonical name id -> frames_ index
+    std::unordered_map<uint32_t, uint32_t> frame_by_name_;  // canonical name id -> frames_ index
     std::vector<CounterSeries> counters_;
     // canonical name id -> counters_ index; also aliases (see TraceModel::series_index) so a series keeps receiving
     // samples after a late StringDef / SourceLocDef changed the canonical id of its name.
@@ -362,8 +364,8 @@ struct Payload {
 struct ZoneRef {
     static constexpr int32_t kOpenLane = -1000000;
     uint32_t track = kNone;
-    int32_t lane = 0;      // >= 0: depth lane; < 0: overflow lane (-1 - i); kOpenLane: open zone
-    int64_t begin = 0;     // local ns
+    int32_t lane = 0;   // >= 0: depth lane; < 0: overflow lane (-1 - i); kOpenLane: open zone
+    int64_t begin = 0;  // local ns
     bool valid() const { return track != kNone; }
     bool operator==(const ZoneRef&) const = default;
 };
@@ -373,29 +375,29 @@ struct ZoneRef {
 // ---------------------------------------------------------------------------------------------------------------
 struct FlowPointData {
     uint64_t flow_id = 0;
-    int64_t t = 0;              // local ns: the zone's begin for zone-bound points, else the point's time
-    uint32_t track = 0;         // global track index
-    uint32_t next = kNone;      // next point with the same flow id (append order)
-    uint32_t name = 0;          // flow name (global string), 0 = none
+    int64_t t = 0;          // local ns: the zone's begin for zone-bound points, else the point's time
+    uint32_t track = 0;     // global track index
+    uint32_t next = kNone;  // next point with the same flow id (append order)
+    uint32_t name = 0;      // flow name (global string), 0 = none
     uint16_t depth = proto::kFlowDepthInnermost;
-    uint8_t phase = 0;          // proto::FlowPhase
-    uint8_t bound = 0;          // 0 standalone (bind lazily), 1 bound to a zone, 2 bound to an instant
-    int64_t zone_begin = 0;     // bound == 1: begin of the zone it belongs to; bound == 2: instant time
+    uint8_t phase = 0;       // proto::FlowPhase
+    uint8_t bound = 0;       // 0 standalone (bind lazily), 1 bound to a zone, 2 bound to an instant
+    int64_t zone_begin = 0;  // bound == 1: begin of the zone it belongs to; bound == 2: instant time
     int64_t zone_end = 0;
     uint32_t zone_name = 0, zone_loc = 0;
 };
 struct ResolvedFlowPoint {
-    uint32_t point = kNone;     // index into flow points
+    uint32_t point = kNone;  // index into flow points
     uint64_t flow_id = 0;
     uint8_t phase = 0;
     uint32_t track = 0;
     uint32_t stream = 0;
     int64_t t_local = 0;
-    int64_t t_timeline = 0;     // where to draw the point
-    bool bound = false;         // a zone was found
-    ZoneRef zone;               // valid when bound
+    int64_t t_timeline = 0;  // where to draw the point
+    bool bound = false;      // a zone was found
+    ZoneRef zone;            // valid when bound
     int64_t zone_begin_timeline = 0, zone_end_timeline = 0;
-    uint16_t depth = 0;         // depth of the bound zone (or the requested depth)
+    uint16_t depth = 0;  // depth of the bound zone (or the requested depth)
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -412,7 +414,7 @@ struct StatsOptions {
     bool clip = false;             // clip durations to the range (otherwise full durations of intersecting zones)
     bool contained_only = false;   // only zones fully inside the range
     bool include_fiber_slices = false;
-    std::string filter;            // case-insensitive substring filter on the name (empty = all)
+    std::string filter;  // case-insensitive substring filter on the name (empty = all)
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -423,17 +425,17 @@ enum class SourceKind : uint8_t { File, Live, Manual };
 struct SourceInfo {
     SourceId id = 0;
     SourceKind kind = SourceKind::File;
-    std::string name;            // path or endpoint
-    bool done = false;           // fully read / disconnected and drained
+    std::string name;   // path or endpoint
+    bool done = false;  // fully read / disconnected and drained
     std::string error;
-    uint64_t bytes = 0;          // bytes ingested
-    uint64_t total_bytes = 0;    // file size (0 if unknown)
+    uint64_t bytes = 0;        // bytes ingested
+    uint64_t total_bytes = 0;  // file size (0 if unknown)
     std::vector<uint32_t> streams;
     std::shared_ptr<Connection> connection;  // live sources
 };
 struct IngestBudget {
-    double max_ms = 8.0;               // stop after about this much time (checked between messages)
-    uint64_t max_bytes = ~0ull;        // and/or after this many bytes
+    double max_ms = 8.0;         // stop after about this much time (checked between messages)
+    uint64_t max_bytes = ~0ull;  // and/or after this many bytes
 };
 struct IngestStats {
     uint64_t bytes = 0, messages = 0, events = 0;
@@ -445,7 +447,7 @@ struct ModelOptions {
     int64_t dedupe_tolerance_ns = 1000;  // duplicates: same name/loc, begin and end within this tolerance
     uint32_t max_depth = 1024;           // deeper zones go to the overflow rows
     uint32_t max_overflow_lanes = 32;
-    uint64_t memory_budget_bytes = 0;    // 0 = unlimited. Enforced while live sources are attached.
+    uint64_t memory_budget_bytes = 0;                        // 0 = unlimited. Enforced while live sources are attached.
     uint8_t evict_level_threshold = proto::kLevelImportant;  // evict blocks below this level first
 };
 
@@ -630,7 +632,7 @@ private:
     size_t cached_memory_ = 0;
     uint64_t next_budget_check_ns_ = 0;  // enforce_budget: consumer monotonic time of the next check
     size_t budget_stuck_usage_ = 0;      // usage after an eviction that could not reach the budget (0 = none)
-    size_t rr_next_ = 0;  // round-robin start so one busy source cannot starve the others
+    size_t rr_next_ = 0;                 // round-robin start so one busy source cannot starve the others
     // Depth lanes allocated over all tracks, and zones routed to depth lanes (see add_zone: lane allowance).
     uint64_t lanes_total_ = 0;
     uint64_t lane_zones_ = 0;

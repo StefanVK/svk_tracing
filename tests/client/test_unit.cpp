@@ -41,7 +41,11 @@ bool valid_utf8(std::string_view s) {
     size_t i = 0;
     while (i < s.size()) {
         unsigned char c = static_cast<unsigned char>(s[i]);
-        size_t len = c < 0x80 ? 1 : (c >= 0xC2 && c <= 0xDF) ? 2 : (c >= 0xE0 && c <= 0xEF) ? 3 : (c >= 0xF0 && c <= 0xF4) ? 4 : 0;
+        size_t len = c < 0x80                   ? 1
+                     : (c >= 0xC2 && c <= 0xDF) ? 2
+                     : (c >= 0xE0 && c <= 0xEF) ? 3
+                     : (c >= 0xF0 && c <= 0xF4) ? 4
+                                                : 0;
         if (!len || i + len > s.size()) return false;
         for (size_t k = 1; k < len; ++k)
             if ((static_cast<unsigned char>(s[i + k]) & 0xC0) != 0x80) return false;
@@ -255,7 +259,8 @@ TEST_CASE("record decode: valid records and hostile input") {
 }
 
 TEST_CASE("json_escape produces valid JSON for any input") {
-    std::string in = "quote\" backslash\\ nl\n tab\t ctrl\x01\x1f del\x7f euro\xE2\x82\xAC bad\xFF\xC3 surrogate\xED\xA0\x80 end";
+    std::string in =
+        "quote\" backslash\\ nl\n tab\t ctrl\x01\x1f del\x7f euro\xE2\x82\xAC bad\xFF\xC3 surrogate\xED\xA0\x80 end";
     std::string out;
     json_escape(out, in);
     svkt_test::json::Value v;
@@ -319,8 +324,8 @@ TEST_CASE("clock mapper: piecewise linear interpolation and extrapolation") {
     CHECK(m.to_ns(1500) == 6000);
     CHECK(m.to_ns(3000) == 7500);
     CHECK(m.to_ns(4000) == 8000);
-    CHECK(m.to_ns(0) == 3000);      // extrapolate from the first segment (slope 2)
-    CHECK(m.to_ns(6000) == 9000);   // extrapolate from the last segment (slope 0.5)
+    CHECK(m.to_ns(0) == 3000);     // extrapolate from the first segment (slope 2)
+    CHECK(m.to_ns(6000) == 9000);  // extrapolate from the last segment (slope 0.5)
     clk::Mapper one({{100, 1000, 0}}, 2.0);
     CHECK(one.to_ns(150) == 1100);
     CHECK(one.to_ns(50) == 900);
@@ -337,8 +342,8 @@ TEST_CASE("clock log retention") {
     CHECK(all.size() == 1 + 600 + 34);
     for (size_t i = 1; i < all.size(); ++i) CHECK(all[i].ticks > all[i - 1].ticks);
     CHECK(all.front().ticks == 1);
-    CHECK(all[1].ticks == 1000);       // i = 100: oldest 10 s sample
-    CHECK(all[34].ticks == 34000);     // i = 3400: newest 10 s sample before the fine window
+    CHECK(all[1].ticks == 1000);    // i = 100: oldest 10 s sample
+    CHECK(all[34].ticks == 34000);  // i = 3400: newest 10 s sample before the fine window
     CHECK(all.back().ticks == 40000);
     // Bounded: a very long run keeps at most init + 600 + 360 + 1024 samples.
     for (uint64_t i = 4001; i <= 4000 + 700000; ++i) log.add_periodic({i * 10, i * 100000000ull, 0});
@@ -398,7 +403,9 @@ TEST_CASE("PoolMutex: mutual exclusion between application (lock) and bulk (lock
     CHECK_FALSE(m.app_waiting());
 }
 
-TEST_CASE("PoolMutex: try_lock_until spins until its deadline only, never parks; the acquire hook runs on every acquisition") {
+TEST_CASE(
+    "PoolMutex: try_lock_until spins until its deadline only, never parks; the acquire hook runs on every "
+    "acquisition") {
     svkt::detail::PoolMutex m;
     static std::atomic<int> hooks{0};
     hooks = 0;
@@ -531,7 +538,8 @@ TEST_CASE("lock_pages respects a hard working-set maximum and restores the limit
     DWORD cur_fl = 0;
     REQUIRE(GetProcessWorkingSetSizeEx(proc, &cur_mn, &cur_mx, &cur_fl));
     const SIZE_T cap = cur_mn + (32u << 20);
-    if (SetProcessWorkingSetSizeEx(proc, cur_mn, cap, QUOTA_LIMITS_HARDWS_MAX_ENABLE | QUOTA_LIMITS_HARDWS_MIN_DISABLE)) {
+    if (SetProcessWorkingSetSizeEx(proc, cur_mn, cap,
+                                   QUOTA_LIMITS_HARDWS_MAX_ENABLE | QUOTA_LIMITS_HARDWS_MIN_DISABLE)) {
         SIZE_T mn1 = 0, mx1 = 0;
         DWORD fl1 = 0;
         REQUIRE(GetProcessWorkingSetSizeEx(proc, &mn1, &mx1, &fl1));
@@ -546,11 +554,13 @@ TEST_CASE("lock_pages respects a hard working-set maximum and restores the limit
         MESSAGE("could not set a hard working-set maximum here; skipped");
     }
     // Soft limits (default): locking works, and failure would restore the previous sizes.
-    REQUIRE(SetProcessWorkingSetSizeEx(proc, mn0, mx0, QUOTA_LIMITS_HARDWS_MAX_DISABLE | QUOTA_LIMITS_HARDWS_MIN_DISABLE));
+    REQUIRE(
+        SetProcessWorkingSetSizeEx(proc, mn0, mx0, QUOTA_LIMITS_HARDWS_MAX_DISABLE | QUOTA_LIMITS_HARDWS_MIN_DISABLE));
     const bool locked = svkt::detail::os::lock_pages(p, 16u << 20);
     MESSAGE("soft limits: lock_pages " << locked);
     if (locked) VirtualUnlock(p, 16u << 20);
     svkt::detail::os::free_pages(p, kBytes);
-    SetProcessWorkingSetSizeEx(proc, mn0, mx0, fl0 ? fl0 : (QUOTA_LIMITS_HARDWS_MAX_DISABLE | QUOTA_LIMITS_HARDWS_MIN_DISABLE));
+    SetProcessWorkingSetSizeEx(proc, mn0, mx0,
+                               fl0 ? fl0 : (QUOTA_LIMITS_HARDWS_MAX_DISABLE | QUOTA_LIMITS_HARDWS_MIN_DISABLE));
 }
 #endif

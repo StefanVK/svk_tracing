@@ -41,7 +41,8 @@ svkt::Config pool_config() {
     svkt::Config c = test_config();
     c.process_name = "svkt_pool_test";
     c.chunk_size = kChunk;
-    c.tiers = {{96 * kChunk, svkt::Level::Detail}, {32 * kChunk, svkt::Level::Normal}, {32 * kChunk, svkt::Level::Important}};
+    c.tiers = {
+        {96 * kChunk, svkt::Level::Detail}, {32 * kChunk, svkt::Level::Normal}, {32 * kChunk, svkt::Level::Important}};
     c.reserve_chunks = 16;
     c.max_threads = 64;
     return c;
@@ -93,7 +94,7 @@ void wait_service_pass_done() {
 void check_accounting() {
     Global& g = *G();
     wait_service_pass_done();
-    service_run_once();  // frees limbo chunks nobody pins
+    service_run_once();                   // frees limbo chunks nobody pins
     std::lock_guard<PoolMutex> lk(g.mu);  // drains the closed list
     CHECK(g.fl.closed_head.load() == kNone);
     CHECK(g.limbo_head == kNone);
@@ -102,7 +103,8 @@ void check_accounting() {
     CHECK(used + g.fl.free_count.load() == g.nchunks);
     // the free stack really holds free_count chunks, all Free
     uint32_t n = 0;
-    for (uint32_t i = static_cast<uint32_t>(g.fl.free_head.load()); i != kNone && n <= g.nchunks; i = g.chunks[i].link.load()) {
+    for (uint32_t i = static_cast<uint32_t>(g.fl.free_head.load()); i != kNone && n <= g.nchunks;
+         i = g.chunks[i].link.load()) {
         CHECK(g.chunks[i].state.load() == ChunkState::Free);
         ++n;
     }
@@ -162,7 +164,8 @@ private:
 void exhaust_free_stack() {
     Global& g = *G();
     std::thread([&] {
-        for (int i = 0; i < 400000 && g.fl.free_count.load() != 0; ++i) svkt::detail::instant_args(g_locs[i % 4], "i", i);
+        for (int i = 0; i < 400000 && g.fl.free_count.load() != 0; ++i)
+            svkt::detail::instant_args(g_locs[i % 4], "i", i);
         for (int i = 0; i < 20000; ++i) svkt::detail::instant_args(g_locs[i % 4], "i", i);
     }).join();
     REQUIRE(g.fl.free_count.load() == 0);
@@ -215,7 +218,8 @@ TEST_CASE("chunk switches do not need the pool lock while the free stack is non-
             if (g.chunks[c].close_seq <= last_seq) seq_increasing = false;
             last_seq = g.chunks[c].close_seq;
             if (std::find(closed.begin(), closed.end(), c) != closed.end()) {
-                if (g.chunks[c].owner_track.load() != track || g.chunks[c].state.load() != ChunkState::Closed) owners_ok = false;
+                if (g.chunks[c].owner_track.load() != track || g.chunks[c].state.load() != ChunkState::Closed)
+                    owners_ok = false;
                 order.push_back(c);
             }
         }
@@ -357,14 +361,15 @@ TEST_CASE("chunk switch never waits for a descheduled pool-lock holder; failed s
     w.join();
     // R2 makes no spin inside the backoff window, but still one single try per switch: the drops
     // end as soon as the holder has released the lock, not when the (up to 2 ms) window ends.
-    const double drop_start_after_release_us = std::chrono::duration<double, std::micro>(last_drop_start - released_at).count();
+    const double drop_start_after_release_us =
+        std::chrono::duration<double, std::micro>(last_drop_start - released_at).count();
     const SlowPathStats st1 = slow_path_stats();
     const svkt::Stats s1 = svkt::stats();
-    MESSAGE("hold " << hold_ms << " ms: " << events_during_hold << " events, " << drops_during_hold << " dropped, max emit "
-                    << max_emit_us << " us, time in slow emits " << slow_sum_us / 1000.0 << " ms; lock timeouts "
-                    << st1.lock_timeouts - st0.lock_timeouts << ", backoff drops " << st1.backoff_drops - st0.backoff_drops
-                    << ", last drop " << last_drop_after_release_ms << " ms after release (dropped emit started "
-                    << drop_start_after_release_us << " us after it)");
+    MESSAGE("hold " << hold_ms << " ms: " << events_during_hold << " events, " << drops_during_hold
+                    << " dropped, max emit " << max_emit_us << " us, time in slow emits " << slow_sum_us / 1000.0
+                    << " ms; lock timeouts " << st1.lock_timeouts - st0.lock_timeouts << ", backoff drops "
+                    << st1.backoff_drops - st0.backoff_drops << ", last drop " << last_drop_after_release_ms
+                    << " ms after release (dropped emit started " << drop_start_after_release_us << " us after it)");
     CHECK(max_emit_us < 5000.0);
     CHECK(slow_sum_us < 0.10 * hold_ms * 1000.0);  // duty cycle of spinning for the lock <= 10%
     CHECK(st1.lock_timeouts > st0.lock_timeouts);
@@ -468,7 +473,8 @@ TEST_CASE("a slot naming a chunk its owner closed, that was recycled and re-open
         ThreadSlot* t = current_slot();
         ta = t->ctx.track.load();
         a_slot = t->index;
-        for (int i = 0; i < 20; ++i) svkt::detail::instant_args(g_locs[0], "a", 1000000 + i);  // Detail: unqualified for tier 1
+        for (int i = 0; i < 20; ++i)
+            svkt::detail::instant_args(g_locs[0], "a", 1000000 + i);  // Detail: unqualified for tier 1
         armed = std::this_thread::get_id();
         flush_current_thread();  // parks inside close_writing
     });

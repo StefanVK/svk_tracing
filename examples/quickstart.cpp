@@ -37,8 +37,8 @@ void camera(int seconds) {
     svkt::set_thread_name("camera");
     const auto t_end = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
     for (uint32_t frame = 0; std::chrono::steady_clock::now() < t_end && !example::stop_flag(); ++frame) {
-        SVKT_FRAME("camera0");                               // frame boundary on the "camera0" frame set
-        SVKT_ZONE_NAMED(z, "acquire");                       // zone bound to a variable: args, flows, rename
+        SVKT_FRAME("camera0");          // frame boundary on the "camera0" frame set
+        SVKT_ZONE_NAMED(z, "acquire");  // zone bound to a variable: args, flows, rename
         const uint64_t fid = svkt::new_flow_id();
         z.arg("frame", frame).arg("exposure_us", 800.0).flow_begin(fid);  // arrow starts here
         {
@@ -74,12 +74,12 @@ void worker(int index) {
         SVKT_ZONE_NAMED(z, "process frame");
         z.flow_end(t.flow).arg("frame", t.frame).arg("worker", index);  // arrow ends here (any thread/process)
         {
-            SVKT_ZONE("detect");                           // static zone: ~20-35 ns, no lock, no allocation
+            SVKT_ZONE("detect");  // static zone: ~20-35 ns, no lock, no allocation
             spin_us(1500 + static_cast<int>(t.frame % 7) * 200);
         }
         const std::string stage = t.frame % 2 ? "classify/odd" : "classify/even";
         {
-            SVKT_ZONE_DYN(stage);                          // runtime-named zone
+            SVKT_ZONE_DYN(stage);  // runtime-named zone
             spin_us(400);
         }
         if (t.frame % 50 == 0) SVKT_MESSAGEF(svkt::Level::Important, "frame %u: checkpoint", t.frame);
@@ -94,7 +94,7 @@ void fiber_demo() {
     for (int step = 0; step < 3; ++step) {
         std::thread([&conn, step] {
             svkt::set_thread_name("io " + std::to_string(step));
-            SVKT_FIBER_ZONE(conn, "request step");         // recorded on conn's track, not the thread's
+            SVKT_FIBER_ZONE(conn, "request step");  // recorded on conn's track, not the thread's
             spin_us(200);
         }).join();
     }
@@ -109,10 +109,10 @@ int main(int argc, char** argv) {
     example::install_ctrl_c();
 
     svkt::Config cfg = example::make_config(o, "quickstart");
-    cfg.tiers = {                                  // one shared pool: 32 + 16 + 8 MiB
-        {32ull << 20, svkt::Level::Detail},        // tier 0: the most recent data, every level
-        {16ull << 20, svkt::Level::Normal},        // tier 1: older data, Normal and above
-        {8ull << 20, svkt::Level::Important}};     // tier 2: oldest data, Important and above
+    cfg.tiers = {                                        // one shared pool: 32 + 16 + 8 MiB
+                 {32ull << 20, svkt::Level::Detail},     // tier 0: the most recent data, every level
+                 {16ull << 20, svkt::Level::Normal},     // tier 1: older data, Normal and above
+                 {8ull << 20, svkt::Level::Important}};  // tier 2: oldest data, Important and above
     if (!svkt::init(cfg)) return 1;
     example::print_startup("quickstart");
 
@@ -124,7 +124,7 @@ int main(int argc, char** argv) {
     w2.join();
 
     example::print_stats();
-    example::save_and_report(o.save);              // svkt::save("x.svkt") or svkt::export_chrome_json("x.json")
+    example::save_and_report(o.save);  // svkt::save("x.svkt") or svkt::export_chrome_json("x.json")
     svkt::shutdown();
     return 0;
 }

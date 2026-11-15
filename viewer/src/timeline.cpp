@@ -13,7 +13,7 @@ namespace svkt::viewer {
 using namespace svkt::reader;
 
 namespace {
-constexpr double kMinNsPerPx = 0.002;   // ~500 px per ns
+constexpr double kMinNsPerPx = 0.002;  // ~500 px per ns
 // Large enough that "fit all" can show any timeline range (the whole int64 range, 1.8e19 ns, fits in 50 px): a
 // single outlier timestamp must not leave the fitted view showing only empty padding.
 constexpr double kMaxNsPerPx = 4e17;
@@ -30,9 +30,7 @@ float Timeline::x_of(int64_t t) const {
     return area_x0_ + static_cast<float>(d);
 }
 
-int64_t Timeline::t_of(float x) const {
-    return add_ns(start_, double(x - area_x0_) * npp_);
-}
+int64_t Timeline::t_of(float x) const { return add_ns(start_, double(x - area_x0_) * npp_); }
 
 std::string_view Timeline::fit_text(std::string_view s, float max_w) const {
     if (!(max_w > 0)) return s.substr(0, 0);
@@ -321,8 +319,8 @@ static bool track_has_data(const Track& t) {
 void Timeline::classify_tracks(uint32_t si, GroupState& g) {
     const auto& all = m_.stream(si).tracks();
     const uint64_t now = monotonic_ns();
-    const bool full = g.classified > all.size() ||
-                      now - g.classify_ns >= std::max<uint64_t>(1000000000ull, g.classify_cost_ns * 50);
+    const bool full =
+        g.classified > all.size() || now - g.classify_ns >= std::max<uint64_t>(1000000000ull, g.classify_cost_ns * 50);
     if (full) {
         g.thread_tracks.clear();
         g.fiber_tracks.clear();
@@ -380,7 +378,8 @@ void Timeline::pack_fibers(uint32_t si, GroupState& g) {
     // re-pack is O(fibers log fibers), so under fiber churn with very many fibers it is spaced to keep it below
     // ~10 % of the time (new fibers then appear with a short delay instead of the UI stalling every frame).
     const bool count_changed = (g.pack_sig >> 40) != (sig >> 40) || g.pack_sig == ~0ull;
-    const uint64_t min_gap = count_changed ? g.pack_cost_ns * 10 : std::max<uint64_t>(500000000ull, g.pack_cost_ns * 10);
+    const uint64_t min_gap =
+        count_changed ? g.pack_cost_ns * 10 : std::max<uint64_t>(500000000ull, g.pack_cost_ns * 10);
     if (g.pack_sig != ~0ull && now - g.pack_ns < min_gap) return;
     g.pack_sig = sig;
     g.pack_ns = now;
@@ -423,7 +422,8 @@ void Timeline::pack_fibers(uint32_t si, GroupState& g) {
         const int64_t prev = g.row_prefix_end[r].empty() ? kTimeMin : g.row_prefix_end[r].back();
         g.row_prefix_end[r].push_back(std::max(prev, iv[k].end));
         uint32_t lanes = static_cast<uint32_t>(std::min<size_t>(t.lanes().size() + t.overflow_lanes().size(), 32));
-        if (!t.open_zones().empty()) lanes = std::max<uint32_t>(lanes, std::min<uint32_t>(uint32_t(t.open_zones().back().depth) + 1, 32));
+        if (!t.open_zones().empty())
+            lanes = std::max<uint32_t>(lanes, std::min<uint32_t>(uint32_t(t.open_zones().back().depth) + 1, 32));
         g.row_lanes[r] = std::clamp<uint32_t>(std::max(g.row_lanes[r], lanes), 1, 32);
         g.fiber_life[fibers[k]] = GroupState::FiberLife{iv[k].begin, iv[k].end, r};
     }
@@ -459,7 +459,8 @@ uint64_t Timeline::layout_signature() const {
         mix(uint64_t(g.visible) | uint64_t(g.collapsed) << 1 | uint64_t(g.fibers_collapsed) << 2 |
             uint64_t(g.counters_collapsed) << 3);
     }
-    mix(uint64_t(settings.show_empty_tracks) | uint64_t(settings.max_depth_shown) << 1 | uint64_t(settings.max_fiber_rows) << 33);
+    mix(uint64_t(settings.show_empty_tracks) | uint64_t(settings.max_depth_shown) << 1 |
+        uint64_t(settings.max_fiber_rows) << 33);
     for (float f : {lane_h_, header_h_, proc_h_, frame_h_, counter_h_}) mix(uint64_t(std::lround(f * 16)));
     return h;
 }
@@ -473,7 +474,8 @@ void Timeline::build_layout() {
     const uint64_t sig = layout_signature();
     const bool forced = layout_dirty_ || sig != layout_sig_ || rows_.empty();
     // (Fiber packing and track classification only advance here too, so the rows always match them.)
-    if (!forced && layout_cost_ns_ > 1000000ull && now - layout_ns_ < std::max<uint64_t>(100000000ull, layout_cost_ns_ * 20))
+    if (!forced && layout_cost_ns_ > 1000000ull &&
+        now - layout_ns_ < std::max<uint64_t>(100000000ull, layout_cost_ns_ * 20))
         return;
     layout_dirty_ = false;
     layout_sig_ = sig;
@@ -627,9 +629,9 @@ void Timeline::handle_input(const ImVec2& amin, const ImVec2& amax, bool hovered
         if (!dragging_ && (std::fabs(dx) > 3 || std::fabs(dy) > 3)) dragging_ = true;
         if (!dragging_) return;
         if (offset_drag_stream_ != kNone && offset_drag_stream_ < m_.streams().size()) {
-            m_.set_user_offset(offset_drag_stream_,
-                               sat_add(offset_drag_start_, sat_llround(double(dx) * npp_)));
-            ImGui::SetTooltip("time offset %s", format_duration_precise(m_.stream(offset_drag_stream_).user_offset_ns).c_str());
+            m_.set_user_offset(offset_drag_stream_, sat_add(offset_drag_start_, sat_llround(double(dx) * npp_)));
+            ImGui::SetTooltip("time offset %s",
+                              format_duration_precise(m_.stream(offset_drag_stream_).user_offset_ns).c_str());
         } else if (range_mode) {
             set_range(t_of(drag_start_.x), t_of(std::clamp(mp.x, amin.x, amax.x)));
         } else {

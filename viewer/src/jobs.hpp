@@ -46,7 +46,7 @@ private:
     std::vector<uint32_t> tracks_;
     Range range_;
     size_t ti_ = 0;
-    size_t li_ = 0;            // lane index: [0, lanes) depth lanes, then overflow rows
+    size_t li_ = 0;  // lane index: [0, lanes) depth lanes, then overflow rows
     bool lane_started_ = false;
     int64_t resume_begin_ = 0;
     uint64_t resume_skip_ = 0;  // zones with begin == resume_begin_ already visited
@@ -70,11 +70,11 @@ uint64_t stats_data_version(const reader::TraceModel& m);
 class StatsJob {
 public:
     struct Params {
-        int64_t t0 = 0, t1 = 0;          // timeline range
-        std::vector<uint32_t> tracks;    // empty = all tracks (or all tracks of `stream`)
-        uint32_t stream = reader::kNone; // restrict to one stream (resolved when the job starts; cheap to compare)
+        int64_t t0 = 0, t1 = 0;           // timeline range
+        std::vector<uint32_t> tracks;     // empty = all tracks (or all tracks of `stream`)
+        uint32_t stream = reader::kNone;  // restrict to one stream (resolved when the job starts; cheap to compare)
         bool include_fiber_slices = false;
-        bool clip = false;               // clip durations to the range
+        bool clip = false;  // clip durations to the range
         bool operator==(const Params&) const = default;
     };
     void start(const reader::TraceModel& m, const Params& p);
@@ -83,11 +83,11 @@ public:
     bool running() const { return running_; }
     bool has_results() const { return has_results_; }
     double progress() const { return running_ ? scan_.progress() : 1.0; }
-    const Params& params() const { return params_; }          // of the running / last started job
+    const Params& params() const { return params_; }  // of the running / last started job
     const Params& result_params() const { return result_params_; }
     const std::vector<StatsRow>& results() const { return results_; }
     uint64_t zones_in_results() const { return result_zones_; }
-    uint64_t data_version() const { return data_version_; }   // stats_data_version() when started
+    uint64_t data_version() const { return data_version_; }  // stats_data_version() when started
     double last_duration_ms() const { return last_ms_; }
 
 private:
@@ -114,7 +114,7 @@ struct FindHit {
     reader::ZoneRef ref;
     int64_t begin_tl = 0, end_tl = 0;  // timeline times when found (alignment may change later)
     int64_t duration = 0;
-    uint32_t name = 0;                 // canonical string id (0 for fiber slices: see track)
+    uint32_t name = 0;  // canonical string id (0 for fiber slices: see track)
     uint16_t depth = 0;
 };
 
@@ -189,8 +189,8 @@ private:
     uint64_t last_build_ns_ = 0;
     uint64_t seen_total_ = 0;
     // build state
-    size_t bs_ = 0;      // stream being scanned
-    uint64_t bi_ = 0;    // message index within it
+    size_t bs_ = 0;    // stream being scanned
+    uint64_t bi_ = 0;  // message index within it
     std::vector<std::vector<MessageRow>> per_stream_;
     // Merge phase (also budgeted): k-way merge of the per-stream lists (each sorted by time) into next_rows_.
     bool merging_ = false;

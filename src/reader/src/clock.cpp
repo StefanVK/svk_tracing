@@ -30,7 +30,7 @@ void ClockMap::clear() {
 }
 
 bool ClockMap::add(const ClockSample& s) {
-    auto it = samples_.lower_bound(s);  // first sample with ticks >= s.ticks
+    auto it = samples_.lower_bound(s);                               // first sample with ticks >= s.ticks
     if (it != samples_.end() && it->ticks == s.ticks) return false;  // duplicate (e.g. re-sent on reconnect)
     // Monotonic consistency: monotonic_ns must increase with ticks.
     if (it != samples_.begin() && std::prev(it)->monotonic_ns >= s.monotonic_ns) return false;

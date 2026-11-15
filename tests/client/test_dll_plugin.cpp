@@ -15,7 +15,8 @@ namespace {
 // violation in this process into a distinct exit code the test checks. It is removed by the first
 // object of this file (destroyed last), before the module's code is unmapped.
 LONG WINAPI on_exception(EXCEPTION_POINTERS* e) {
-    if (e->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) TerminateProcess(GetCurrentProcess(), 0xC0000005u);
+    if (e->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION)
+        TerminateProcess(GetCurrentProcess(), 0xC0000005u);
     return EXCEPTION_CONTINUE_SEARCH;
 }
 struct VehGuard {

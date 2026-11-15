@@ -79,8 +79,8 @@ int run_child(const char* self, const char* mode) {
     CloseHandle(wr);
     char buf[64] = {};
     DWORD got = 0, total = 0;
-    while (total < sizeof buf - 1 && ReadFile(rd, buf + total, static_cast<DWORD>(sizeof buf - 1 - total), &got, nullptr) &&
-           got > 0) {
+    while (total < sizeof buf - 1 &&
+           ReadFile(rd, buf + total, static_cast<DWORD>(sizeof buf - 1 - total), &got, nullptr) && got > 0) {
         total += got;
         if (std::memchr(buf, '\n', total)) break;
     }

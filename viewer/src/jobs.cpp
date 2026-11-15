@@ -366,8 +366,8 @@ const LogMessage* MessageIndex::resolve(const TraceModel& m, const MessageRow& r
 
 size_t MessageIndex::row_near(int64_t t_tl) const {
     if (rows_.empty()) return 0;
-    auto it = std::lower_bound(rows_.begin(), rows_.end(), t_tl,
-                               [](const MessageRow& r, int64_t t) { return r.t_tl < t; });
+    auto it =
+        std::lower_bound(rows_.begin(), rows_.end(), t_tl, [](const MessageRow& r, int64_t t) { return r.t_tl < t; });
     if (it == rows_.end()) return rows_.size() - 1;
     return static_cast<size_t>(it - rows_.begin());
 }

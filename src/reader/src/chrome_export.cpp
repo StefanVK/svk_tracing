@@ -282,7 +282,9 @@ bool ChromeJsonExporter::write(std::FILE* f, const ChromeExportOptions& opt, std
             o.raw(",\"track_id\":");
             o.str(tidb);
             o.raw(",\"track_kind\":");
-            o.str(t.kind == proto::TrackKind::Thread ? "thread" : t.kind == proto::TrackKind::Fiber ? "fiber" : "custom");
+            o.str(t.kind == proto::TrackKind::Thread  ? "thread"
+                  : t.kind == proto::TrackKind::Fiber ? "fiber"
+                                                      : "custom");
             o.raw(",\"os_thread_id\":");
             o.u64(t.is_fiber() ? 0 : t.os_thread_id);
             if (t.is_fiber() && t.parent_track) {
@@ -421,13 +423,14 @@ bool ChromeJsonExporter::write(std::FILE* f, const ChromeExportOptions& opt, std
                 if (!in_export[rp.stream]) continue;
                 if (rp.t_timeline < opt.t0 || rp.t_timeline > opt.t1) continue;
                 const char* ph = rp.phase == uint8_t(proto::FlowPhase::Begin) ? "s"
-                                 : rp.phase == uint8_t(proto::FlowPhase::End)  ? "f"
-                                                                               : "t";
+                                 : rp.phase == uint8_t(proto::FlowPhase::End) ? "f"
+                                                                              : "t";
                 // pid of the stream in this export
                 uint32_t ppid = 0;
                 for (size_t k = 0; k < streams.size(); ++k)
                     if (streams[k] == rp.stream) ppid = static_cast<uint32_t>(k + 1);
-                int64_t t = (rp.phase == uint8_t(proto::FlowPhase::Begin) && rp.bound) ? rp.zone_begin_timeline : rp.t_timeline;
+                int64_t t =
+                    (rp.phase == uint8_t(proto::FlowPhase::Begin) && rp.bound) ? rp.zone_begin_timeline : rp.t_timeline;
                 begin_event();
                 o.raw("{\"ph\":\"");
                 o.raw(ph);

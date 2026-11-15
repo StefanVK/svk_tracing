@@ -51,15 +51,16 @@ int validate(const std::string& path, int64_t W) {
     std::string src_err;
     for (const auto& s : m.sources())
         if (!s.error.empty()) src_err += s.error + "; ";
-    std::printf("file %s loaded in %.2f s, streams %zu, zones %llu, events %llu%s%s\n", path.c_str(), load_s, m.streams().size(),
-                (unsigned long long)m.total_zones(), (unsigned long long)m.total_events(), src_err.empty() ? "" : ", SOURCE ERROR: ",
-                src_err.c_str());
+    std::printf("file %s loaded in %.2f s, streams %zu, zones %llu, events %llu%s%s\n", path.c_str(), load_s,
+                m.streams().size(), (unsigned long long)m.total_zones(), (unsigned long long)m.total_events(),
+                src_err.empty() ? "" : ", SOURCE ERROR: ", src_err.c_str());
     if (!src_err.empty()) ++problems;
 
     // ---- edges (timeline) ----
     Edges global;
     std::vector<Edges> per_track(m.tracks().size());
-    std::vector<std::vector<std::pair<int64_t, int64_t>>> reduced(m.tracks().size());  // timeline ranges with min_level > 0
+    std::vector<std::vector<std::pair<int64_t, int64_t>>> reduced(
+        m.tracks().size());  // timeline ranges with min_level > 0
     uint64_t unnamed_fibers = 0, fibers_total = 0, ended_fibers = 0;
     std::vector<std::vector<std::pair<int64_t, int64_t>>> stream_reduced(m.streams().size());
     for (const auto& sp : m.streams()) {
@@ -75,15 +76,19 @@ int validate(const std::string& path, int64_t W) {
                 if (t.t_end != kTimeMax) ++ended_fibers;
             }
         }
-        std::printf("stream %u '%s' pid %u: tracks %zu (fibers %llu) zones %llu overflow %llu open %llu msgs %zu dropped %llu dups %llu "
-                    "malformed %llu span %.1f s align %s\n",
-                    s.index, s.info.process_name.c_str(), s.info.pid, s.tracks().size(), (unsigned long long)fibers,
-                    (unsigned long long)s.zone_count(), (unsigned long long)s.overflow_count(), (unsigned long long)open,
-                    s.messages().size(), (unsigned long long)s.dropped_count(), (unsigned long long)s.duplicates_dropped(),
-                    (unsigned long long)s.malformed_count(), s.first_ns() <= s.last_ns() ? double(s.last_ns() - s.first_ns()) / 1e9 : 0.0,
-                    align_method_name(s.alignment.method));
+        std::printf(
+            "stream %u '%s' pid %u: tracks %zu (fibers %llu) zones %llu overflow %llu open %llu msgs %zu dropped %llu "
+            "dups %llu "
+            "malformed %llu span %.1f s align %s\n",
+            s.index, s.info.process_name.c_str(), s.info.pid, s.tracks().size(), (unsigned long long)fibers,
+            (unsigned long long)s.zone_count(), (unsigned long long)s.overflow_count(), (unsigned long long)open,
+            s.messages().size(), (unsigned long long)s.dropped_count(), (unsigned long long)s.duplicates_dropped(),
+            (unsigned long long)s.malformed_count(),
+            s.first_ns() <= s.last_ns() ? double(s.last_ns() - s.first_ns()) / 1e9 : 0.0,
+            align_method_name(s.alignment.method));
         if (s.malformed_count()) {
-            std::printf("PROBLEM malformed records in stream %u: %llu\n", s.index, (unsigned long long)s.malformed_count());
+            std::printf("PROBLEM malformed records in stream %u: %llu\n", s.index,
+                        (unsigned long long)s.malformed_count());
             ++problems;
         }
         global.add(s.to_timeline(s.first_ns()));
@@ -97,8 +102,9 @@ int validate(const std::string& path, int64_t W) {
                 e.add(tl);
                 global.add(tl);
             };
-            const bool pipeline = !t.is_fiber() && (t.name.rfind("camera", 0) == 0 || t.name.rfind("decode", 0) == 0 ||
-                                                    t.name.rfind("worker", 0) == 0 || t.name.rfind("publisher", 0) == 0);
+            const bool pipeline =
+                !t.is_fiber() && (t.name.rfind("camera", 0) == 0 || t.name.rfind("decode", 0) == 0 ||
+                                  t.name.rfind("worker", 0) == 0 || t.name.rfind("publisher", 0) == 0);
             for (const TierRange& r : t.tier_coverage()) {
                 if (pipeline) {
                     both(r.t_first);
@@ -143,9 +149,11 @@ int validate(const std::string& path, int64_t W) {
     std::vector<std::pair<int64_t, int64_t>> lvl_reduced;
     for (size_t i = 0; i < lvl_changes.size(); ++i)
         if (lvl_changes[i].second > 0)
-            lvl_reduced.push_back({lvl_changes[i].first, i + 1 < lvl_changes.size() ? lvl_changes[i + 1].first + 1000000000 : kTimeMax});
+            lvl_reduced.push_back(
+                {lvl_changes[i].first, i + 1 < lvl_changes.size() ? lvl_changes[i + 1].first + 1000000000 : kTimeMax});
     // a reduced level that was active when the data begins (the "-> N" message aged out): unknown, treat the start as reduced
-    if (!lvl_changes.empty() && lvl_changes.front().second == 0) lvl_reduced.push_back({kTimeMin, lvl_changes.front().first + 1000000000});
+    if (!lvl_changes.empty() && lvl_changes.front().second == 0)
+        lvl_reduced.push_back({kTimeMin, lvl_changes.front().first + 1000000000});
     auto in_reduced = [&](uint32_t ti, int64_t x) {
         // fiber records live in the buffers of whichever OS threads ran them: any thread's reduced range may apply
         const auto& rr = m.track(ti).is_fiber() ? stream_reduced[m.track(ti).stream] : reduced[ti];
@@ -187,7 +195,8 @@ int validate(const std::string& path, int64_t W) {
     for (uint32_t ti = 0; ti < m.tracks().size(); ++ti) {
         const Track& t = m.track(ti);
         if (t.is_fiber() || t.first_ns() > t.last_ns()) continue;
-        if (!(t.name.rfind("camera", 0) == 0 || t.name.rfind("decode", 0) == 0 || t.name.rfind("publisher", 0) == 0)) continue;
+        if (!(t.name.rfind("camera", 0) == 0 || t.name.rfind("decode", 0) == 0 || t.name.rfind("publisher", 0) == 0))
+            continue;
         const Stream& s = m.stream(t.stream);
         head_cut = std::max(head_cut, s.to_timeline(t.first_ns()));
         tail_cut = std::min(tail_cut, s.to_timeline(t.last_ns()));
@@ -218,10 +227,12 @@ int validate(const std::string& path, int64_t W) {
             return false;
         };
         if (a.tmax < sat_add(first_complete, W) || (head_cut != kTimeMin && a.tmin < sat_add(head_cut, W))) ++inc_head;
-        else if (a.tmin > sat_sub(last_complete, W) || (tail_cut != kTimeMax && a.tmax > sat_sub(tail_cut, W))) ++inc_tail;
+        else if (a.tmin > sat_sub(last_complete, W) || (tail_cut != kTimeMax && a.tmax > sat_sub(tail_cut, W)))
+            ++inc_tail;
         else if (in_lvl(a.tmin) || in_lvl(a.tmax)) ++inc_lvl;
         else if (global.near(a.tmin, W) || global.near(a.tmax, W)) ++inc_edge;
-        else if (m.streams().size() == 1 && (a.phases & 0x2) && (a.phases & 0x4) && !(a.phases & 0x8) && a.npts >= 4) ++inc_xproc;
+        else if (m.streams().size() == 1 && (a.phases & 0x2) && (a.phases & 0x4) && !(a.phases & 0x8) && a.npts >= 4)
+            ++inc_xproc;
         else if (!a.thread_pt) {
             ++inc_unexpl_wake;
             if (unexpl_ids.size() < 3) unexpl_ids.push_back(id);
@@ -234,19 +245,22 @@ int validate(const std::string& path, int64_t W) {
             unexpl_kind[k + " streams" + std::to_string(a.streams)]++;
         }
     }
-    std::printf("flows: %zu ids, %zu points, complete %llu (cross-stream %llu), incomplete: before-first-complete %llu, "
-                "after-last-complete %llu, near-edge %llu, in-reduced-level %llu, other-process-end %llu, UNEXPLAINED pipeline %llu, unexplained fiber-only (wake) %llu\n",
-                flows.size(), m.flow_points().size(), (unsigned long long)complete, (unsigned long long)cross_stream,
-                (unsigned long long)inc_head, (unsigned long long)inc_tail, (unsigned long long)inc_edge, (unsigned long long)inc_lvl, (unsigned long long)inc_xproc,
-                (unsigned long long)inc_unexpl,
-                (unsigned long long)inc_unexpl_wake);
-    for (const auto& [k, v] : unexpl_kind) std::printf("  unexplained kind %s: %llu\n", k.c_str(), (unsigned long long)v);
+    std::printf(
+        "flows: %zu ids, %zu points, complete %llu (cross-stream %llu), incomplete: before-first-complete %llu, "
+        "after-last-complete %llu, near-edge %llu, in-reduced-level %llu, other-process-end %llu, UNEXPLAINED pipeline "
+        "%llu, unexplained fiber-only (wake) %llu\n",
+        flows.size(), m.flow_points().size(), (unsigned long long)complete, (unsigned long long)cross_stream,
+        (unsigned long long)inc_head, (unsigned long long)inc_tail, (unsigned long long)inc_edge,
+        (unsigned long long)inc_lvl, (unsigned long long)inc_xproc, (unsigned long long)inc_unexpl,
+        (unsigned long long)inc_unexpl_wake);
+    for (const auto& [k, v] : unexpl_kind)
+        std::printf("  unexplained kind %s: %llu\n", k.c_str(), (unsigned long long)v);
     const int64_t origin = m.timeline_first();
     for (uint64_t id : unexpl_ids) {
         std::printf("  unexplained flow 0x%llx:", (unsigned long long)id);
         for (const ResolvedFlowPoint& rp : m.flow_chain(id))
-            std::printf(" [ph%u %s @%.6f s%s]", rp.phase, m.track(rp.track).name.c_str(), double(rp.t_timeline - origin) / 1e9,
-                        rp.bound ? "" : " unbound");
+            std::printf(" [ph%u %s @%.6f s%s]", rp.phase, m.track(rp.track).name.c_str(),
+                        double(rp.t_timeline - origin) / 1e9, rp.bound ? "" : " unbound");
         std::printf("\n");
     }
     if (inc_unexpl) ++problems;
@@ -294,9 +308,10 @@ int validate(const std::string& path, int64_t W) {
                             ++uncontained;
                             if (samples.size() < 10) {
                                 char b[512];
-                                std::snprintf(b, sizeof b, "uncontained: track '%s' depth %zu zone '%.*s' @%.6f s dur %.1f us", t.name.c_str(),
-                                              d, int(m.zone_name(z).size()), m.zone_name(z).data(), double(tb - origin) / 1e9,
-                                              double(z.end - z.begin) / 1e3);
+                                std::snprintf(b, sizeof b,
+                                              "uncontained: track '%s' depth %zu zone '%.*s' @%.6f s dur %.1f us",
+                                              t.name.c_str(), d, int(m.zone_name(z).size()), m.zone_name(z).data(),
+                                              double(tb - origin) / 1e9, double(z.end - z.begin) / 1e3);
                                 samples.push_back(b);
                             }
                         }
@@ -332,8 +347,9 @@ int validate(const std::string& path, int64_t W) {
                             ++proc_bad;
                             if (samples.size() < 20) {
                                 char b[512];
-                                std::snprintf(b, sizeof b, "process child count: track '%s' @%.6f s want %lld got %lld", t.name.c_str(),
-                                              double(tb - origin) / 1e9, (long long)want, (long long)got);
+                                std::snprintf(b, sizeof b, "process child count: track '%s' @%.6f s want %lld got %lld",
+                                              t.name.c_str(), double(tb - origin) / 1e9, (long long)want,
+                                              (long long)got);
                                 samples.push_back(b);
                             }
                         }
@@ -342,11 +358,12 @@ int validate(const std::string& path, int64_t W) {
             }
         }
     }
-    std::printf("nesting: %llu zones checked (%llu parentless in reduced-level ranges), uncontained %llu (+%llu near edges), "
-                "end<begin %llu; process zones %llu: ok %llu, MISMATCH %llu (+%llu near edges)\n",
-                (unsigned long long)checked, (unsigned long long)reduced_skip, (unsigned long long)uncontained,
-                (unsigned long long)uncontained_edge, (unsigned long long)bad_order, (unsigned long long)proc, (unsigned long long)proc_ok,
-                (unsigned long long)proc_bad, (unsigned long long)proc_bad_edge);
+    std::printf(
+        "nesting: %llu zones checked (%llu parentless in reduced-level ranges), uncontained %llu (+%llu near edges), "
+        "end<begin %llu; process zones %llu: ok %llu, MISMATCH %llu (+%llu near edges)\n",
+        (unsigned long long)checked, (unsigned long long)reduced_skip, (unsigned long long)uncontained,
+        (unsigned long long)uncontained_edge, (unsigned long long)bad_order, (unsigned long long)proc,
+        (unsigned long long)proc_ok, (unsigned long long)proc_bad, (unsigned long long)proc_bad_edge);
     for (const auto& x : samples) std::printf("  %s\n", x.c_str());
     if (uncontained || proc_bad || bad_order) ++problems;
     std::printf("RESULT %s problems=%d\n", problems ? "FAIL" : "OK", problems);
@@ -443,8 +460,9 @@ int zstats(const std::string& path, const std::string& name, double bucket_s) {
         for (const ZoneLane& l : t.overflow_lanes()) visit(l);
     }
     for (const auto& [k, e] : b)
-        std::printf("%8.1f s  n %6llu  mean %8.3f ms  max %9.3f ms (%s)\n", double(k) * bucket_s, (unsigned long long)std::get<0>(e),
-                    std::get<1>(e) / double(std::get<0>(e)), std::get<2>(e), std::get<3>(e).c_str());
+        std::printf("%8.1f s  n %6llu  mean %8.3f ms  max %9.3f ms (%s)\n", double(k) * bucket_s,
+                    (unsigned long long)std::get<0>(e), std::get<1>(e) / double(std::get<0>(e)), std::get<2>(e),
+                    std::get<3>(e).c_str());
     return 0;
 }
 
@@ -481,17 +499,19 @@ int main(int argc, char** argv) {
             const Track& t = m.track(ti);
             if (t.name != argv[3]) continue;
             const Stream& s = m.stream(t.stream);
-            std::printf("track %s first %.6f last %.6f\n", t.name.c_str(), double(s.to_timeline(t.first_ns()) - o) / 1e9,
-                        double(s.to_timeline(t.last_ns()) - o) / 1e9);
+            std::printf("track %s first %.6f last %.6f\n", t.name.c_str(),
+                        double(s.to_timeline(t.first_ns()) - o) / 1e9, double(s.to_timeline(t.last_ns()) - o) / 1e9);
             for (const TierRange& r : t.tier_coverage())
                 std::printf("  tier %u min_level %u  %.6f .. %.6f discarded %llu\n", r.tier, r.min_level,
                             r.t_first == kTimeMin ? -1.0 : double(s.to_timeline(r.t_first) - o) / 1e9,
-                            r.t_last == kTimeMax ? -1.0 : double(s.to_timeline(r.t_last) - o) / 1e9, (unsigned long long)r.discarded);
+                            r.t_last == kTimeMax ? -1.0 : double(s.to_timeline(r.t_last) - o) / 1e9,
+                            (unsigned long long)r.discarded);
             for (const DroppedRange& d : t.dropped()) std::printf("  dropped %llu\n", (unsigned long long)d.count);
             for (size_t d = 0; d < t.lanes().size(); ++d) {
                 const ZoneLane& l = t.lanes()[d];
                 if (l.empty()) continue;
-                std::printf("  lane %zu: %zu zones, first begin %.6f\n", d, l.size(), double(s.to_timeline(l.first_begin()) - o) / 1e9);
+                std::printf("  lane %zu: %zu zones, first begin %.6f\n", d, l.size(),
+                            double(s.to_timeline(l.first_begin()) - o) / 1e9);
             }
         }
         return 0;

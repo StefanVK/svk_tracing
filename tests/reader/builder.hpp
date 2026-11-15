@@ -22,12 +22,48 @@ struct TestArg {
     uint64_t u = 0;
     double f = 0;
     std::string s;
-    static TestArg I(uint32_t k, int64_t v) { TestArg a; a.key = k; a.type = P::ArgType::I64; a.i = v; return a; }
-    static TestArg U(uint32_t k, uint64_t v) { TestArg a; a.key = k; a.type = P::ArgType::U64; a.u = v; return a; }
-    static TestArg F(uint32_t k, double v) { TestArg a; a.key = k; a.type = P::ArgType::F64; a.f = v; return a; }
-    static TestArg B(uint32_t k, bool v) { TestArg a; a.key = k; a.type = P::ArgType::Bool; a.u = v; return a; }
-    static TestArg S(uint32_t k, std::string v) { TestArg a; a.key = k; a.type = P::ArgType::StrInline; a.s = std::move(v); return a; }
-    static TestArg Id(uint32_t k, uint32_t v) { TestArg a; a.key = k; a.type = P::ArgType::StrId; a.u = v; return a; }
+    static TestArg I(uint32_t k, int64_t v) {
+        TestArg a;
+        a.key = k;
+        a.type = P::ArgType::I64;
+        a.i = v;
+        return a;
+    }
+    static TestArg U(uint32_t k, uint64_t v) {
+        TestArg a;
+        a.key = k;
+        a.type = P::ArgType::U64;
+        a.u = v;
+        return a;
+    }
+    static TestArg F(uint32_t k, double v) {
+        TestArg a;
+        a.key = k;
+        a.type = P::ArgType::F64;
+        a.f = v;
+        return a;
+    }
+    static TestArg B(uint32_t k, bool v) {
+        TestArg a;
+        a.key = k;
+        a.type = P::ArgType::Bool;
+        a.u = v;
+        return a;
+    }
+    static TestArg S(uint32_t k, std::string v) {
+        TestArg a;
+        a.key = k;
+        a.type = P::ArgType::StrInline;
+        a.s = std::move(v);
+        return a;
+    }
+    static TestArg Id(uint32_t k, uint32_t v) {
+        TestArg a;
+        a.key = k;
+        a.type = P::ArgType::StrId;
+        a.u = v;
+        return a;
+    }
 };
 struct FlowSpec {
     uint8_t phase;
@@ -41,7 +77,8 @@ public:
 
     void hello(uint64_t instance, double ns_per_tick = 1.0, const std::string& domain = "test-domain",
                uint32_t pid = 1234, const std::string& name = "proc",
-               uint64_t caps = P::caps::PingPong | P::caps::SaveRequest | P::caps::SetStreamLevel | P::caps::OpenZones) {
+               uint64_t caps = P::caps::PingPong | P::caps::SaveRequest | P::caps::SetStreamLevel |
+                               P::caps::OpenZones) {
         size_t t = w.begin_message(P::Msg::Hello);
         w.u16(P::kVersion);
         w.u32(P::kMinorRevision);
@@ -91,33 +128,90 @@ public:
         w.str(name);
         w.end_message(t);
     }
-    void history_begin(uint8_t reason = 1) { simple(P::Msg::HistoryBegin, [&] { w.u8(reason); }); }
-    void history_end() { simple(P::Msg::HistoryEnd, [] {}); }
-    void goodbye() { simple(P::Msg::Goodbye, [] {}); }
-    void dropped(uint64_t track, uint64_t count, uint64_t from, uint64_t to) {
-        simple(P::Msg::Dropped, [&] { w.u64(track); w.u64(count); w.u64(from); w.u64(to); });
+    void history_begin(uint8_t reason = 1) {
+        simple(P::Msg::HistoryBegin, [&] { w.u8(reason); });
     }
-    void track_end(uint64_t track, uint64_t t) { simple(P::Msg::TrackEnd, [&] { w.u64(track); w.u64(t); }); }
+    void history_end() {
+        simple(P::Msg::HistoryEnd, [] {});
+    }
+    void goodbye() {
+        simple(P::Msg::Goodbye, [] {});
+    }
+    void dropped(uint64_t track, uint64_t count, uint64_t from, uint64_t to) {
+        simple(P::Msg::Dropped, [&] {
+            w.u64(track);
+            w.u64(count);
+            w.u64(from);
+            w.u64(to);
+        });
+    }
+    void track_end(uint64_t track, uint64_t t) {
+        simple(P::Msg::TrackEnd, [&] {
+            w.u64(track);
+            w.u64(t);
+        });
+    }
     void tier(uint64_t track, uint8_t tier, uint8_t lvl, uint64_t a, uint64_t b, uint64_t disc) {
-        simple(P::Msg::TierCoverage, [&] { w.u64(track); w.u8(tier); w.u8(lvl); w.u64(a); w.u64(b); w.u64(disc); });
+        simple(P::Msg::TierCoverage, [&] {
+            w.u64(track);
+            w.u8(tier);
+            w.u8(lvl);
+            w.u64(a);
+            w.u64(b);
+            w.u64(disc);
+        });
     }
     void pong(uint64_t token, uint64_t cns, uint64_t ticks, uint64_t mono, uint64_t real) {
-        simple(P::Msg::Pong, [&] { w.u64(token); w.u64(cns); w.u64(ticks); w.u64(mono); w.u64(real); });
+        simple(P::Msg::Pong, [&] {
+            w.u64(token);
+            w.u64(cns);
+            w.u64(ticks);
+            w.u64(mono);
+            w.u64(real);
+        });
     }
     void response(uint32_t id, uint8_t status, std::string_view msg) {
-        simple(P::Msg::Response, [&] { w.u32(id); w.u8(status); w.str(msg); });
+        simple(P::Msg::Response, [&] {
+            w.u32(id);
+            w.u8(status);
+            w.str(msg);
+        });
     }
-    void error(uint32_t code, std::string_view msg) { simple(P::Msg::Error, [&] { w.u32(code); w.str(msg); }); }
-    void time_offset(int64_t off) { simple(P::Msg::TimeOffset, [&] { w.i64(off); }); }
+    void error(uint32_t code, std::string_view msg) {
+        simple(P::Msg::Error, [&] {
+            w.u32(code);
+            w.str(msg);
+        });
+    }
+    void time_offset(int64_t off) {
+        simple(P::Msg::TimeOffset, [&] { w.i64(off); });
+    }
     void stream_alignment(uint8_t method, int64_t off, uint64_t rtt) {
-        simple(P::Msg::StreamAlignment, [&] { w.u8(method); w.i64(off); w.u64(rtt); });
+        simple(P::Msg::StreamAlignment, [&] {
+            w.u8(method);
+            w.i64(off);
+            w.u64(rtt);
+        });
     }
-    void ping(uint64_t token, uint64_t ns) { simple(P::Msg::Ping, [&] { w.u64(token); w.u64(ns); }); }
+    void ping(uint64_t token, uint64_t ns) {
+        simple(P::Msg::Ping, [&] {
+            w.u64(token);
+            w.u64(ns);
+        });
+    }
     void save_request(uint32_t id, uint8_t fmt, std::string_view tag) {
-        simple(P::Msg::SaveRequest, [&] { w.u32(id); w.u8(fmt); w.str(tag); });
+        simple(P::Msg::SaveRequest, [&] {
+            w.u32(id);
+            w.u8(fmt);
+            w.str(tag);
+        });
     }
-    void set_stream_level(uint8_t l) { simple(P::Msg::SetStreamLevel, [&] { w.u8(l); }); }
-    void bye() { simple(P::Msg::Bye, [] {}); }
+    void set_stream_level(uint8_t l) {
+        simple(P::Msg::SetStreamLevel, [&] { w.u8(l); });
+    }
+    void bye() {
+        simple(P::Msg::Bye, [] {});
+    }
     void unknown_message(uint8_t type, std::vector<uint8_t> payload) {
         size_t t = w.begin_message(static_cast<P::Msg>(type));
         w.bytes(payload.data(), payload.size());
@@ -274,15 +368,30 @@ private:
                 aw.u32(x.key);
                 aw.u8(static_cast<uint8_t>(x.type));
                 switch (x.type) {
-                    case P::ArgType::I64: aw.u16(8); aw.i64(x.i); break;
-                    case P::ArgType::U64: aw.u16(8); aw.u64(x.u); break;
-                    case P::ArgType::F64: aw.u16(8); aw.f64(x.f); break;
-                    case P::ArgType::Bool: aw.u16(1); aw.u8(x.u ? 1 : 0); break;
+                    case P::ArgType::I64:
+                        aw.u16(8);
+                        aw.i64(x.i);
+                        break;
+                    case P::ArgType::U64:
+                        aw.u16(8);
+                        aw.u64(x.u);
+                        break;
+                    case P::ArgType::F64:
+                        aw.u16(8);
+                        aw.f64(x.f);
+                        break;
+                    case P::ArgType::Bool:
+                        aw.u16(1);
+                        aw.u8(x.u ? 1 : 0);
+                        break;
                     case P::ArgType::StrInline:
                         aw.u16(static_cast<uint16_t>(x.s.size()));
                         aw.bytes(x.s.data(), x.s.size());
                         break;
-                    case P::ArgType::StrId: aw.u16(4); aw.u32(static_cast<uint32_t>(x.u)); break;
+                    case P::ArgType::StrId:
+                        aw.u16(4);
+                        aw.u32(static_cast<uint32_t>(x.u));
+                        break;
                 }
             }
             w.u16(static_cast<uint16_t>(a.size()));

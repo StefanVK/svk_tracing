@@ -289,7 +289,8 @@ bool load_all(GLFWwindow* window, App& app, double timeout_s, std::vector<FrameT
               const std::vector<int>* fixed = nullptr) {
     const uint64_t t0 = monotonic_ns();
     for (;;) {
-        const FrameTiming ft = render_frame(window, app, nullptr, nullptr, fixed ? (*fixed)[0] : 0, fixed ? (*fixed)[1] : 0);
+        const FrameTiming ft =
+            render_frame(window, app, nullptr, nullptr, fixed ? (*fixed)[0] : 0, fixed ? (*fixed)[1] : 0);
         if (timings) timings->push_back(ft);
         // Live connections never finish: only files / in-memory sources are waited for.
         bool done = true;
@@ -349,11 +350,13 @@ int run_selftest(GLFWwindow* window, App& app, const Options& o) {
     }
     const Pct pi = percentiles(ft_ingest);
     const uint64_t events = m.total_events();
-    std::printf("selftest: ingested %llu events in %.2f s wall over %zu frames (%.2f M events/s wall, %.2f M events/s "
-                "in ingest slices of <= %.1f ms; longest ingest call %.1f ms)\n",
-                static_cast<unsigned long long>(events), ingest_wall, ingest_frames.size(), double(events) / ingest_wall / 1e6,
-                ingest_busy > 0 ? double(events) / (ingest_busy / 1e3) / 1e6 : 0.0, o.ingest_budget_ms, app.max_ingest_ms());
-    std::printf("selftest: frame time while ingesting: p50 %.2f ms, p95 %.2f ms, max %.2f ms\n", pi.p50, pi.p95, pi.max);
+    std::printf(
+        "selftest: ingested %llu events in %.2f s wall over %zu frames (%.2f M events/s wall, %.2f M events/s "
+        "in ingest slices of <= %.1f ms; longest ingest call %.1f ms)\n",
+        static_cast<unsigned long long>(events), ingest_wall, ingest_frames.size(), double(events) / ingest_wall / 1e6,
+        ingest_busy > 0 ? double(events) / (ingest_busy / 1e3) / 1e6 : 0.0, o.ingest_budget_ms, app.max_ingest_ms());
+    std::printf("selftest: frame time while ingesting: p50 %.2f ms, p95 %.2f ms, max %.2f ms\n", pi.p50, pi.p95,
+                pi.max);
     const uint64_t expect = gen.zones() + gen.fiber_slices();
     uint64_t dups = 0;
     for (const auto& s : m.streams()) dups += s->duplicates_dropped();
@@ -389,7 +392,7 @@ int run_selftest(GLFWwindow* window, App& app, const Options& o) {
     for (int i = 0; i < N; ++i) {
         const double u = double(i) / double(std::max(1, N - 1));
         double center = 0.5, width = 1.0;  // fractions of the whole range
-        if (u < 0.25) {  // A: zoom from everything down to 1e-6 of the range around the middle
+        if (u < 0.25) {                    // A: zoom from everything down to 1e-6 of the range around the middle
             const double k = u / 0.25;
             width = std::pow(1e-6, k);
             center = 0.5;
@@ -440,14 +443,19 @@ int run_selftest(GLFWwindow* window, App& app, const Options& o) {
         if (i > 10 && !app.find_job().running() && !app.stats_job().running() && app.stats_job().has_results()) break;
     }
     const Pct pt = percentiles(ft_total), pu = percentiles(ft_ui), pl = percentiles(ft_tl);
-    std::printf("selftest: sweep %d frames (%dx%d): frame time p50 %.2f ms, p95 %.2f ms, max %.2f ms (mean %.2f ms, %.0f fps)\n",
-                N, fbw, fbh, pt.p50, pt.p95, pt.max, pt.mean, pt.mean > 0 ? 1000.0 / pt.mean : 0.0);
-    std::printf("selftest:   UI build (CPU) p50 %.2f / p95 %.2f / max %.2f ms; timeline draw p50 %.2f / p95 %.2f / max %.2f ms\n",
-                pu.p50, pu.p95, pu.max, pl.p50, pl.p95, pl.max);
-    std::printf("selftest:   %.0f items/frame on average; %llu frames hovered a zone; find('infer'): %llu matches; stats: %s\n",
-                double(items) / double(N), static_cast<unsigned long long>(hovers),
-                static_cast<unsigned long long>(app.find_job().total_matches()),
-                app.stats_job().has_results() ? (std::to_string(app.stats_job().results().size()) + " names").c_str() : "none");
+    std::printf(
+        "selftest: sweep %d frames (%dx%d): frame time p50 %.2f ms, p95 %.2f ms, max %.2f ms (mean %.2f ms, %.0f "
+        "fps)\n",
+        N, fbw, fbh, pt.p50, pt.p95, pt.max, pt.mean, pt.mean > 0 ? 1000.0 / pt.mean : 0.0);
+    std::printf(
+        "selftest:   UI build (CPU) p50 %.2f / p95 %.2f / max %.2f ms; timeline draw p50 %.2f / p95 %.2f / max %.2f "
+        "ms\n",
+        pu.p50, pu.p95, pu.max, pl.p50, pl.p95, pl.max);
+    std::printf(
+        "selftest:   %.0f items/frame on average; %llu frames hovered a zone; find('infer'): %llu matches; stats: %s\n",
+        double(items) / double(N), static_cast<unsigned long long>(hovers),
+        static_cast<unsigned long long>(app.find_job().total_matches()),
+        app.stats_job().has_results() ? (std::to_string(app.stats_job().results().size()) + " names").c_str() : "none");
     const uint32_t gl_err = gl::error();
     if (gl_err != 0) fail("OpenGL error reported");
     if (frames_with_items < uint64_t(N) * 9 / 10) fail("too many frames drew nothing");
@@ -465,15 +473,17 @@ int run_screenshot(GLFWwindow* window, App& app, const Options& o) {
     const std::vector<int> fixed{o.width, o.height};
     std::vector<FrameTiming> load_frames;
     const uint64_t t_load = monotonic_ns();
-    if (!load_all(window, app, 900.0, &load_frames, &fixed)) std::fprintf(stderr, "screenshot: loading timed out; capturing anyway\n");
+    if (!load_all(window, app, 900.0, &load_frames, &fixed))
+        std::fprintf(stderr, "screenshot: loading timed out; capturing anyway\n");
     {
         std::vector<double> ft;
         for (const auto& f : load_frames) ft.push_back(f.total_ms);
         const Pct p = percentiles(ft);
-        std::printf("screenshot: loaded %llu events in %.2f s over %zu frames (frame p50 %.1f ms, p95 %.1f ms, max %.1f ms; "
-                    "longest ingest call %.1f ms)\n",
-                    static_cast<unsigned long long>(app.model().total_events()), double(monotonic_ns() - t_load) / 1e9,
-                    load_frames.size(), p.p50, p.p95, p.max, app.max_ingest_ms());
+        std::printf(
+            "screenshot: loaded %llu events in %.2f s over %zu frames (frame p50 %.1f ms, p95 %.1f ms, max %.1f ms; "
+            "longest ingest call %.1f ms)\n",
+            static_cast<unsigned long long>(app.model().total_events()), double(monotonic_ns() - t_load) / 1e9,
+            load_frames.size(), p.p50, p.p95, p.max, app.max_ingest_ms());
     }
     Timeline& tl = app.timeline();
     TraceModel& m = app.model();
@@ -481,7 +491,8 @@ int run_screenshot(GLFWwindow* window, App& app, const Options& o) {
     for (const auto& si : m.sources())
         if (app.is_endless_source(si.id)) live = true;
     const double wait = o.wait_s >= 0 ? o.wait_s : (live ? 3.0 : 0.0);
-    for (uint64_t tw = monotonic_ns(); double(monotonic_ns() - tw) / 1e9 < wait;) render_frame(window, app, nullptr, nullptr, o.width, o.height);
+    for (uint64_t tw = monotonic_ns(); double(monotonic_ns() - tw) / 1e9 < wait;)
+        render_frame(window, app, nullptr, nullptr, o.width, o.height);
     if (!live) tl.set_auto_fit(false);
     tl.settings.all_flows_in_view = o.flows;
     // Settle the layout.

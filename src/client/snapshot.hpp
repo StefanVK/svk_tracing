@@ -66,8 +66,8 @@ struct SnapAllocator {
     static bool paged(size_t bytes) noexcept { return bytes >= kPageMin && bytes <= (~size_t{0} >> 2); }
     // Fallback of a page-sized request when mapping fails (public for tests).
     static T* allocate_fallback(size_t bytes) {
-        unsigned char* base = static_cast<unsigned char*>(
-            ::operator new(bytes + kFallbackOffset, std::align_val_t{kFallbackAlign}));
+        unsigned char* base =
+            static_cast<unsigned char*>(::operator new(bytes + kFallbackOffset, std::align_val_t{kFallbackAlign}));
         return reinterpret_cast<T*>(base + kFallbackOffset);
     }
     static bool is_fallback(const T* p) noexcept {
@@ -88,8 +88,7 @@ struct SnapAllocator {
         }
         if (is_fallback(p))
             ::operator delete(reinterpret_cast<unsigned char*>(p) - kFallbackOffset, std::align_val_t{kFallbackAlign});
-        else
-            snap_free_pages(p, bytes);
+        else snap_free_pages(p, bytes);
     }
     template <class U>
     bool operator==(const SnapAllocator<U>&) const noexcept {
@@ -119,10 +118,10 @@ struct CoverageInfo {
 };
 
 struct Snapshot {
-    std::vector<SnapChunk> chunks;          // emission order (see above)
-    std::vector<OpenZoneInfo> open_zones;   // grouped per track, outermost first
+    std::vector<SnapChunk> chunks;         // emission order (see above)
+    std::vector<OpenZoneInfo> open_zones;  // grouped per track, outermost first
     std::vector<CoverageInfo> coverage;
-    std::vector<clk::Sample> clocks;        // retained clock log + a fresh sample
+    std::vector<clk::Sample> clocks;  // retained clock log + a fresh sample
     // Fiber metadata (DESIGN 1.8), both sorted by track. fibers_at_start: entries alive before the
     // chunk copies (step 1). fibers: alive and ended-not-yet-reused entries after the copies (step 3b);
     // a fiber referenced by the snapshot is alive iff listed alive here (Busy reads count as alive), or,

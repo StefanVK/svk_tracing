@@ -32,7 +32,9 @@ void ensure_init() {
         svkt::Config c = test_config();
         c.process_name = "svkt_tiers_test";
         c.chunk_size = kChunk;
-        c.tiers = {{16 * kChunk, svkt::Level::Detail}, {8 * kChunk, svkt::Level::Normal}, {8 * kChunk, svkt::Level::Important}};
+        c.tiers = {{16 * kChunk, svkt::Level::Detail},
+                   {8 * kChunk, svkt::Level::Normal},
+                   {8 * kChunk, svkt::Level::Important}};
         c.reserve_chunks = 4;
         c.max_threads = 16;
         return svkt::init(c);
@@ -304,7 +306,8 @@ TEST_CASE("application threads never block on tier mutexes (overload fallback dr
         finished.store(true);
     });
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-    while (!finished.load() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    while (!finished.load() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     const bool done_while_locked = finished.load();
     for (uint32_t k = g.ntiers; k-- > 1;) g.tiers[k].mu.unlock();
     t.join();
@@ -425,14 +428,20 @@ TEST_CASE("snapshots under concurrent demotion have no silent holes inside the r
     std::atomic<int> period_us{16};
     static constinit svkt::SourceLoc warm{"warm", "f", "test_tiers.cpp", 10, 0, svkt::Level::Normal};
     std::thread w([&] {
-        { svkt::Zone z(warm); }  // seq 1 (Normal); then Detail = even, Normal = odd seqs
+        {
+            svkt::Zone z(warm);
+        }  // seq 1 (Normal); then Detail = even, Normal = odd seqs
         wtrack = current_track();
         while (!stop.load(std::memory_order_relaxed)) {
             // ~1 us per pair: the reserve keeps up, tier 1 (680 Normal records) lasts ~1.4 ms
             const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(period_us.load());
             for (int i = 0; i < 16; ++i) {
-                { svkt::Zone z(g_locs[0]); }
-                { svkt::Zone z(g_locs[1]); }
+                {
+                    svkt::Zone z(g_locs[0]);
+                }
+                {
+                    svkt::Zone z(g_locs[1]);
+                }
             }
             while (std::chrono::steady_clock::now() < until) {
             }
@@ -537,7 +546,8 @@ TEST_CASE("a pinned FIFO head is demoted at once (no wait under the tier mutex) 
     uint32_t freed = kNone;
     const auto t0 = std::chrono::steady_clock::now();
     const ReclaimResult r = reclaim_step(g, 0, Wait::Block, &freed);
-    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+    const auto us =
+        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
     MESSAGE("reclaim_step with a pinned head took " << us << " us");
     CHECK(r == ReclaimResult::Deferred);
     CHECK(freed == kNone);
@@ -602,9 +612,9 @@ TEST_CASE("TierCoverage never claims history that aged out of the last tier, and
     REQUIRE(w0_records(s) == 0);
     for (const auto& ci : s.coverage) {
         CHECK(ci.t_first <= ci.t_last);
-        if (ci.src == w0) FAIL_CHECK("coverage for a thread with no retained record: tier " << int(ci.tier) << " ["
-                                                                                              << ci.t_first << ", "
-                                                                                              << ci.t_last << "]");
+        if (ci.src == w0)
+            FAIL_CHECK("coverage for a thread with no retained record: tier " << int(ci.tier) << " [" << ci.t_first
+                                                                              << ", " << ci.t_last << "]");
     }
     // Per thread, older tiers cover older time: ranges of different tiers do not overlap.
     std::map<uint64_t, std::map<uint8_t, std::pair<uint64_t, uint64_t>>> per;
@@ -720,7 +730,8 @@ Written write_bracketed(int n, int64_t base) {
 
 // TierCoverage must never claim a span over which a record of the thread at the range's
 // min_level is missing from the snapshot (not dropped at recording time: that is an accounted gap).
-size_t coverage_overclaims(const Snapshot& s, const Written& w, int64_t base, std::string* desc, size_t written = ~size_t{0}) {
+size_t coverage_overclaims(const Snapshot& s, const Written& w, int64_t base, std::string* desc,
+                           size_t written = ~size_t{0}) {
     std::set<int64_t> present;
     for_each_record(s, [&](const rec::View& v) {
         if (v.src == w.track) present.insert(arg_i(v) - base);
@@ -734,8 +745,8 @@ size_t coverage_overclaims(const Snapshot& s, const Written& w, int64_t base, st
             if (ci.t_first <= w.when[i].first && w.when[i].second <= ci.t_last) {
                 if (++bad <= 3 && desc)
                     *desc += "tier " + std::to_string(ci.tier) + " [" + std::to_string(ci.t_first) + ", " +
-                             std::to_string(ci.t_last) + "] claims missing level-" + std::to_string(level) + " record " +
-                             std::to_string(i) + "; ";
+                             std::to_string(ci.t_last) + "] claims missing level-" + std::to_string(level) +
+                             " record " + std::to_string(i) + "; ";
             }
         }
     }
@@ -743,7 +754,8 @@ size_t coverage_overclaims(const Snapshot& s, const Written& w, int64_t base, st
 }
 }  // namespace
 
-TEST_CASE("discard ranges applied without the pool lock (app thread past its spin budget) never let coverage over-claim") {
+TEST_CASE(
+    "discard ranges applied without the pool lock (app thread past its spin budget) never let coverage over-claim") {
     // Application threads demote tier 1's oldest chunk into tier 2 (service paused) and cannot get
     // the pool lock for the discard bookkeeping of the Normal records dropped on entry to tier 2
     // (forced by the test hook; tier 1's own Detail discards were recorded normally). They must
@@ -850,8 +862,8 @@ TEST_CASE("a snapshot does not wait for an in-flight multi-source recycle, and i
     for (const auto& ci : s.coverage)
         if (ci.src == w.track && ci.t_first <= head_tmax) {
             ++claims;
-            MESSAGE("tier " << int(ci.tier) << " [" << ci.t_first << ", " << ci.t_last << "] reaches into the recycled chunk (<= "
-                            << head_tmax << ")");
+            MESSAGE("tier " << int(ci.tier) << " [" << ci.t_first << ", " << ci.t_last
+                            << "] reaches into the recycled chunk (<= " << head_tmax << ")");
         }
     CHECK(claims == 0);
     std::string desc;

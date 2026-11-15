@@ -86,7 +86,8 @@ public:
         if (entered_) detail::fiber_resumed(fiber);
     }
     ~FiberScope() {
-        assert(thread_ == std::this_thread::get_id() && "svkt::FiberScope destroyed on another thread (spanned a co_await?)");
+        assert(thread_ == std::this_thread::get_id() &&
+               "svkt::FiberScope destroyed on another thread (spanned a co_await?)");
         if (entered_) detail::fiber_leave();
     }
     FiberScope(const FiberScope&) = delete;
@@ -231,7 +232,8 @@ class TracedAwaiter {
 public:
     using Aw = decltype(get_awaiter(std::declval<Src&&>()));
 
-    TracedAwaiter(Src&& src, TracedPromiseBase* p) : src_(static_cast<Src&&>(src)), aw_(get_awaiter(static_cast<Src&&>(src_))), p_(p) {}
+    TracedAwaiter(Src&& src, TracedPromiseBase* p)
+        : src_(static_cast<Src&&>(src)), aw_(get_awaiter(static_cast<Src&&>(src_))), p_(p) {}
     TracedAwaiter(const TracedAwaiter&) = delete;
     TracedAwaiter& operator=(const TracedAwaiter&) = delete;
 

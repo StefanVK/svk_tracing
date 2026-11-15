@@ -119,7 +119,7 @@ void current_thread_name(char* out, size_t cap) noexcept {
     using NtQit = LONG(WINAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
     static const NtQit nt = reinterpret_cast<NtQit>(
         reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationThread")));
-    struct NameInfo {  // THREAD_NAME_INFORMATION { UNICODE_STRING ThreadName; }, then the string
+    struct NameInfo {   // THREAD_NAME_INFORMATION { UNICODE_STRING ThreadName; }, then the string
         USHORT length;  // bytes
         USHORT max_length;
         PWSTR buffer;
@@ -281,7 +281,7 @@ void raise_current_thread_priority() noexcept { SetThreadPriority(GetCurrentThre
 ServiceTimer::ServiceTimer() noexcept {
     timer_ = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     if (!timer_) timer_ = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);  // before Windows 10 1803
-    stop_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);                              // auto-reset
+    stop_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);                                 // auto-reset
 }
 ServiceTimer::~ServiceTimer() {
     if (timer_) CloseHandle(static_cast<HANDLE>(timer_));
@@ -303,8 +303,7 @@ void ServiceTimer::sleep_us(uint32_t us) noexcept {
     due.QuadPart = -static_cast<LONGLONG>(us) * 10;
     if (timer_ && SetWaitableTimer(static_cast<HANDLE>(timer_), &due, 0, nullptr, nullptr, FALSE))
         WaitForSingleObject(static_cast<HANDLE>(timer_), INFINITE);
-    else
-        Sleep((us + 999) / 1000);
+    else Sleep((us + 999) / 1000);
 }
 void ServiceTimer::interrupt() noexcept {
     if (stop_) SetEvent(static_cast<HANDLE>(stop_));
@@ -413,7 +412,7 @@ int phdr_find(struct dl_phdr_info* info, size_t, void* data) {
     const uintptr_t a = *static_cast<uintptr_t*>(data);
     bool in_main = false;
     for (int i = 0; i < info->dlpi_phnum; ++i) {
-        const ElfW(Phdr)& ph = info->dlpi_phdr[i];
+        const ElfW(Phdr) & ph = info->dlpi_phdr[i];
         if (ph.p_type != PT_LOAD) continue;
         const uintptr_t lo = info->dlpi_addr + ph.p_vaddr;
         if (a >= lo && a < lo + ph.p_memsz) in_main = true;

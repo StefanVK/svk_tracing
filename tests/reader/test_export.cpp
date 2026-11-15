@@ -101,7 +101,8 @@ struct Json {
                 char e = s[i];
                 if (e == 'u') {
                     for (int k = 1; k <= 4; ++k)
-                        if (i + size_t(k) >= s.size() || !std::isxdigit(static_cast<unsigned char>(s[i + size_t(k)]))) return false;
+                        if (i + size_t(k) >= s.size() || !std::isxdigit(static_cast<unsigned char>(s[i + size_t(k)])))
+                            return false;
                     i += 4;
                 } else if (!std::strchr("\"\\/bfnrt", e)) {
                     return false;
@@ -222,7 +223,8 @@ Summary summarize(const TraceModel& m) {
         for (const auto& f : st->frame_sets()) s.frames += f.marks.size();
     }
     s.flows = m.flow_points().size();
-    for (const auto& st : m.range_statistics(kTimeMin, kTimeMax)) s.names.push_back(st.name + ":" + std::to_string(st.count));
+    for (const auto& st : m.range_statistics(kTimeMin, kTimeMax))
+        s.names.push_back(st.name + ":" + std::to_string(st.count));
     return s;
 }
 
@@ -311,7 +313,7 @@ TEST_CASE("chrome export: valid JSON with all event kinds") {
     CHECK(json.find("\"level\":\"") != std::string::npos);  // message level as its name
     CHECK(json.find("\"level\":0") == std::string::npos);
     CHECK(json.find("\"ts\":-") == std::string::npos);  // relative to the earliest event
-    CHECK(json.find("\\ufffd") == std::string::npos);    // invalid UTF-8 is replaced by the raw U+FFFD bytes
+    CHECK(json.find("\\ufffd") == std::string::npos);   // invalid UTF-8 is replaced by the raw U+FFFD bytes
     CHECK(json.find("\xEF\xBF\xBD") != std::string::npos);
     // Range-limited export.
     ChromeExportOptions o;
@@ -335,8 +337,8 @@ TEST_CASE("chrome export: numbers do not depend on the C locale of the embedding
     // An application embedding the reader may set a comma-decimal LC_NUMERIC; snprintf("%g") would then write
     // "1,5" (invalid JSON). Skipped when no such locale is installed.
     const std::string saved = std::setlocale(LC_NUMERIC, nullptr) ? std::setlocale(LC_NUMERIC, nullptr) : "C";
-    const char* names[] = {"de_DE.UTF-8", "de_DE.utf8", "de_DE", "de-DE", "German_Germany.1252", "nl_NL.UTF-8",
-                           "nl-NL", "fr_FR.UTF-8", "fr-FR"};
+    const char* names[] = {"de_DE.UTF-8", "de_DE.utf8", "de_DE",       "de-DE", "German_Germany.1252",
+                           "nl_NL.UTF-8", "nl-NL",      "fr_FR.UTF-8", "fr-FR"};
     const char* used = nullptr;
     for (const char* n : names) {
         if (!std::setlocale(LC_NUMERIC, n)) continue;
@@ -365,6 +367,6 @@ TEST_CASE("chrome export: numbers do not depend on the C locale of the embedding
     INFO(used);
     Json j(json);
     CHECK(j.parse());
-    CHECK(json.find(":1.5}") != std::string::npos);   // counter value
-    CHECK(json.find(":0.25") != std::string::npos);   // F64 arg
+    CHECK(json.find(":1.5}") != std::string::npos);  // counter value
+    CHECK(json.find(":0.25") != std::string::npos);  // F64 arg
 }

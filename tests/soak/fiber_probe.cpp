@@ -18,7 +18,8 @@ static int check_alive(const char* what, std::vector<std::unique_ptr<svkt::Fiber
         TrackInfo ti = lookup_track(*G(), f->track_id());
         if (!ti.known) ++unknown;
     }
-    std::printf("%-40s alive %zu, metadata unknown %d, stats().fibers %u\n", what, alive.size(), unknown, svkt::stats().fibers);
+    std::printf("%-40s alive %zu, metadata unknown %d, stats().fibers %u\n", what, alive.size(), unknown,
+                svkt::stats().fibers);
     return unknown;
 }
 

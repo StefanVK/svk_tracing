@@ -63,7 +63,7 @@ TEST_CASE("model: live zones out of order are sorted; duplicates dropped") {
     Builder b = preamble();
     // Live (no history): depth 0 zones arrive in reverse order, plus duplicates (exact and 300 ns drift).
     for (int i = 9; i >= 0; --i) b.zone_msg(100, 0, 1, 0, 10000 + i * 1000, 10000 + i * 1000 + 500);
-    b.zone_msg(100, 0, 1, 0, 13000, 13500);            // exact duplicate
+    b.zone_msg(100, 0, 1, 0, 13000, 13500);              // exact duplicate
     b.zone_msg(100, 0, 1, 0, 14000 + 300, 14500 + 300);  // duplicate within tolerance
     TraceModel m;
     ingest(m, b);
@@ -80,9 +80,9 @@ TEST_CASE("model: live zones out of order are sorted; duplicates dropped") {
 TEST_CASE("model: overlaps at equal depth and CROSS_CONTEXT zones go to overflow rows") {
     Builder b = preamble();
     b.zone_msg(100, 0, 1, 0, 1000, 5000);
-    b.zone_msg(100, 0, 1, 0, 4000, 8000);   // overlaps the first
-    b.zone_msg(100, 0, 1, 0, 2500, 4200);   // overlaps both -> second overflow row
-    b.zone_msg(100, 0, 1, 0, 9000, 9500);   // fine
+    b.zone_msg(100, 0, 1, 0, 4000, 8000);  // overlaps the first
+    b.zone_msg(100, 0, 1, 0, 2500, 4200);  // overlaps both -> second overflow row
+    b.zone_msg(100, 0, 1, 0, 9000, 9500);  // fine
     b.zone_msg(100, 1, 2, 0, 1200, 1300, P::flags::CrossContext);
     TraceModel m;
     ingest(m, b);
@@ -179,8 +179,8 @@ TEST_CASE("model: late string / location definitions resolve placeholders") {
     Builder b;
     b.hello(3);
     b.clock(0, 0, kReal);
-    b.zone_msg(100, 0, 7, 0, 100, 200);   // loc 7 unknown yet
-    b.zone_msg(100, 1, 1, 5, 120, 150);   // name 5 unknown yet, loc 1 unknown
+    b.zone_msg(100, 0, 7, 0, 100, 200);  // loc 7 unknown yet
+    b.zone_msg(100, 1, 1, 5, 120, 150);  // name 5 unknown yet, loc 1 unknown
     TraceModel m;
     SourceId s = m.add_manual_source("p");
     m.feed(s, 0, b.out.data(), b.out.size());
@@ -270,13 +270,13 @@ TEST_CASE("model: flows bind lazily (zone-bound, innermost, explicit depth, open
     b.zone(1, 2, 3, 0, 5200, 5300);
     b.zone(1, 1, 2, 0, 5100, 5900);
     b.zone(1, 0, 1, 0, 5000, 6000);
-    b.flow(3, F1, 5250);                // end: innermost -> depth-2 leaf
-    b.flow(2, F1, 5150, 0);             // step: explicit depth 0
-    b.flow(1, F2, 7000);                // outside any zone -> unbound
+    b.flow(3, F1, 5250);     // end: innermost -> depth-2 leaf
+    b.flow(2, F1, 5150, 0);  // step: explicit depth 0
+    b.flow(1, F2, 7000);     // outside any zone -> unbound
     b.open_zone(1, 0, 1, 0, 8000);
     b.end_events();
     b.begin_events(200);
-    b.flow(3, F3, 8500);                // binds to the open zone
+    b.flow(3, F3, 8500);  // binds to the open zone
     b.end_events();
     TraceModel m;
     ingest(m, b);
@@ -327,8 +327,9 @@ TEST_CASE("model: args payloads are stored and decoded") {
     b.str(11, "key_s");
     b.str(12, "interned value");
     b.begin_events(100);
-    b.zone(1, 0, 1, 0, 100, 200, {}, {TestArg::I(10, -42), TestArg::S(11, "inline"), TestArg::Id(11, 12),
-                                      TestArg::F(10, 1.5), TestArg::B(11, true), TestArg::U(10, 1ull << 60)});
+    b.zone(1, 0, 1, 0, 100, 200, {},
+           {TestArg::I(10, -42), TestArg::S(11, "inline"), TestArg::Id(11, 12), TestArg::F(10, 1.5),
+            TestArg::B(11, true), TestArg::U(10, 1ull << 60)});
     b.instant(1, 0, 3, 150, {}, {TestArg::I(10, 7)});
     b.end_events();
     TraceModel m;
@@ -682,7 +683,8 @@ TEST_CASE("model: draining deferred events is budgeted and resumes") {
     b.str(1, "z");
     b.loc(1, 1);
     b.track(100, P::TrackKind::Thread, "main", 1);
-    for (uint64_t i = 0; i < 500; ++i) b.zone_msg(100, 0, 1, 0, 3000000000ull + i * 1000, 3000000000ull + i * 1000 + 500);
+    for (uint64_t i = 0; i < 500; ++i)
+        b.zone_msg(100, 0, 1, 0, 3000000000ull + i * 1000, 3000000000ull + i * 1000 + 500);
     TraceModel m;
     SourceId s = m.add_manual_source("live");
     m.feed(s, 0, b.out.data(), b.out.size());
@@ -840,10 +842,10 @@ TEST_CASE("model: counters and frame sets survive late definitions without split
     b.str(31, "fps");
     b.str(34, "temperature");
     b.begin_events(100);
-    b.frame(31, 10);           // "fps" interned and used by a frame set
-    b.counter(34, 50, 0.5);    // "temperature" interned and used by a counter
-    b.counter(30, 100, 1.0);   // name 30 unknown yet (its text will be "fps")
-    b.counter(0, 100, 5.0, 9); // loc 9 unknown yet
+    b.frame(31, 10);            // "fps" interned and used by a frame set
+    b.counter(34, 50, 0.5);     // "temperature" interned and used by a counter
+    b.counter(30, 100, 1.0);    // name 30 unknown yet (its text will be "fps")
+    b.counter(0, 100, 5.0, 9);  // loc 9 unknown yet
     b.end_events();
     TraceModel m;
     SourceId s = m.add_manual_source("p");
@@ -876,11 +878,11 @@ TEST_CASE("model: counters and frame sets survive late definitions without split
 TEST_CASE("model: Dropped ranges are kept sorted and merged") {
     Builder b = preamble();
     b.dropped(100, 5, 3000, 4000);
-    b.dropped(100, 7, 3500, 4500);     // overlaps -> merged
+    b.dropped(100, 7, 3500, 4500);  // overlaps -> merged
     b.dropped(100, 1, 10000, 11000);
-    b.dropped(100, 2, 0, 0);           // both ends unknown
-    b.dropped(100, 4, 2000, 2500);     // out of order
-    b.dropped(100, 3, 2400, 3100);     // bridges two ranges
+    b.dropped(100, 2, 0, 0);        // both ends unknown
+    b.dropped(100, 4, 2000, 2500);  // out of order
+    b.dropped(100, 3, 2400, 3100);  // bridges two ranges
     b.dropped(100, 1, 0, 0);
     TraceModel m;
     ingest(m, b);

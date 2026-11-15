@@ -26,41 +26,53 @@
 namespace svkt::viewer {
 
 struct TimelineSettings {
-    float lod_px = 2.0f;           // zones narrower than this many pixels are merged into runs
+    float lod_px = 2.0f;            // zones narrower than this many pixels are merged into runs
     bool show_fiber_slices = true;  // FiberSlice zones on OS-thread tracks
     bool show_empty_tracks = false;
     bool all_flows_in_view = false;
-    uint32_t max_fiber_rows = 12;   // bound for the packed fiber rows of one process
+    uint32_t max_fiber_rows = 12;  // bound for the packed fiber rows of one process
     uint32_t max_flows_in_view = 400;
-    uint32_t max_depth_shown = 0;   // 0 = all depths; otherwise deeper rows of a track are hidden ("+N" on its label)
+    uint32_t max_depth_shown = 0;  // 0 = all depths; otherwise deeper rows of a track are hidden ("+N" on its label)
 };
 
 // What the mouse is over (filled while drawing, used for tooltips and clicks).
 struct Hover {
-    enum class Kind : uint8_t { None, Zone, Merged, Instant, Instants, Counter, Frame, Message, Messages, Shading,
-                                ProcessHeader, TrackLabel };
+    enum class Kind : uint8_t {
+        None,
+        Zone,
+        Merged,
+        Instant,
+        Instants,
+        Counter,
+        Frame,
+        Message,
+        Messages,
+        Shading,
+        ProcessHeader,
+        TrackLabel
+    };
     Kind kind = Kind::None;
-    reader::ZoneRef ref;            // Zone
-    reader::Zone zone;              // copy of the hovered zone (Zone) or the first zone of a run (Merged)
+    reader::ZoneRef ref;  // Zone
+    reader::Zone zone;    // copy of the hovered zone (Zone) or the first zone of a run (Merged)
     uint32_t stream = reader::kNone;
     uint32_t track = reader::kNone;
-    uint32_t index = 0;             // frame set / counter index
-    uint64_t count = 0;             // Merged / clusters
-    int64_t t0 = 0, t1 = 0;         // timeline extent of the hovered item
+    uint32_t index = 0;                       // frame set / counter index
+    uint64_t count = 0;                       // Merged / clusters
+    int64_t t0 = 0, t1 = 0;                   // timeline extent of the hovered item
     double v_min = 0, v_max = 0, v_last = 0;  // Counter
-    reader::Instant instant;        // Instant
-    reader::LogMessage message;     // Message
-    std::string text;               // Shading description
-    bool open = false;              // Zone is an open zone
+    reader::Instant instant;                  // Instant
+    reader::LogMessage message;               // Message
+    std::string text;                         // Shading description
+    bool open = false;                        // Zone is an open zone
 };
 
 struct DrawStats {
     uint32_t rows_drawn = 0;
-    uint32_t items = 0;       // zone rects (individual + merged runs)
+    uint32_t items = 0;  // zone rects (individual + merged runs)
     uint32_t merged = 0;
-    uint32_t labels = 0;      // zone names drawn
-    uint32_t flows = 0;       // flow arrows
-    double ms = 0;            // CPU time spent in Timeline::draw
+    uint32_t labels = 0;  // zone names drawn
+    uint32_t flows = 0;   // flow arrows
+    double ms = 0;        // CPU time spent in Timeline::draw
 };
 
 class Timeline {
@@ -76,7 +88,7 @@ public:
     void zoom_to_zone(const reader::ZoneRef& ref, bool animate = true);
     void center_on(int64_t t, bool animate = true);
     void set_view(int64_t start, double ns_per_px);  // immediate, no animation (selftest)
-    void zoom_at(double factor, float x_px);          // factor < 1 zooms in, around x (pixels from area left)
+    void zoom_at(double factor, float x_px);         // factor < 1 zooms in, around x (pixels from area left)
     void pan_px(double dx);
     int64_t view_begin() const { return start_; }
     int64_t view_end() const;
@@ -150,9 +162,9 @@ private:
         uint64_t pack_sig = ~0ull;
         uint64_t pack_ns = 0;
         uint64_t pack_cost_ns = 0;  // duration of the last full re-pack (throttles re-packing under fiber churn)
-        std::vector<std::vector<uint32_t>> fiber_rows;   // per row: fiber track indices sorted by begin
+        std::vector<std::vector<uint32_t>> fiber_rows;     // per row: fiber track indices sorted by begin
         std::vector<std::vector<int64_t>> row_prefix_end;  // per row: running max of lifetime ends
-        std::vector<uint32_t> row_lanes;                  // lanes per fiber row
+        std::vector<uint32_t> row_lanes;                   // lanes per fiber row
         struct FiberLife {
             int64_t first = 0, second = 0;  // lifetime (local ns)
             uint32_t row = 0;               // packed row
@@ -166,16 +178,26 @@ private:
         std::vector<float> row_y;  // content y of each fiber row
     };
     struct TrackGeom {
-        uint32_t frame = 0;  // layout generation stamp when valid
-        float header_y = 0;  // content y (relative to content top) of the track header row center
-        float lanes_y = 0;   // top of lane 0
-        uint32_t lanes = 0;  // rows available for depths
+        uint32_t frame = 0;     // layout generation stamp when valid
+        float header_y = 0;     // content y (relative to content top) of the track header row center
+        float lanes_y = 0;      // top of lane 0
+        uint32_t lanes = 0;     // rows available for depths
         uint32_t overflow = 0;  // overflow rows below them
         bool collapsed = false;
     };
     // Lanes: all lanes of a thread track in one row (only the visible lanes are drawn, as Lane rows); Lane: one lane.
-    enum class RowType : uint8_t { ProcHeader, FrameSet, TrackHeader, Lanes, Lane, FiberHeader, FiberRow, CounterHeader,
-                                   Counter, Gap };
+    enum class RowType : uint8_t {
+        ProcHeader,
+        FrameSet,
+        TrackHeader,
+        Lanes,
+        Lane,
+        FiberHeader,
+        FiberRow,
+        CounterHeader,
+        Counter,
+        Gap
+    };
     struct Row {
         RowType type;
         float y, h;
@@ -220,8 +242,8 @@ private:
     // The part of a label that can be visible in max_w pixels (plus a little, so an ellipsis still triggers): names
     // can be 64 KiB long, and measuring / drawing must not cost more than what fits on screen.
     std::string_view fit_text(std::string_view s, float max_w) const;
-    float x_of(int64_t t_tl) const;           // timeline -> screen x (clamped to a sane range)
-    int64_t t_of(float x) const;              // screen x -> timeline
+    float x_of(int64_t t_tl) const;  // timeline -> screen x (clamped to a sane range)
+    int64_t t_of(float x) const;     // screen x -> timeline
     // Row center of a flow anchor: the zone's row (lane: ZoneRef::lane - a depth lane, an overflow row or an open
     // zone at `depth`), or the track header when that row is not shown.
     bool row_y_for(uint32_t track, int depth, int32_t lane, float content_top, float& y) const;
@@ -267,7 +289,7 @@ private:
 
     reader::ZoneRef selected_;
     bool selection_changed_ = false;
-    reader::ZoneRef ctx_ref_;     // zone of the open context menu
+    reader::ZoneRef ctx_ref_;  // zone of the open context menu
     bool open_ctx_ = false;
     std::string find_request_;
     bool range_valid_ = false;
@@ -290,10 +312,10 @@ private:
     uint32_t reveal_track_ = reader::kNone;
     struct FlowCacheEntry {
         reader::ZoneRef ref;
-        size_t points_seen = 0;    // flow_points().size() covered by ids (newer points are checked incrementally)
-        uint64_t built_ns = 0;     // last full zone_flows() (refreshed rarely: late zones can rebind old points)
-        uint64_t cost_ns = 0;      // its duration
-        uint64_t data_gen = 0;     // TraceModel::data_generation() of the last full scan
+        size_t points_seen = 0;  // flow_points().size() covered by ids (newer points are checked incrementally)
+        uint64_t built_ns = 0;   // last full zone_flows() (refreshed rarely: late zones can rebind old points)
+        uint64_t cost_ns = 0;    // its duration
+        uint64_t data_gen = 0;   // TraceModel::data_generation() of the last full scan
         std::vector<uint64_t> ids;
     };
     FlowCacheEntry flow_cache_[4];
@@ -306,15 +328,15 @@ private:
         int64_t t = 0, zb = 0, ze = 0;  // local times (the point; its zone's begin / end, ze = kTimeMax: open)
         uint32_t track = 0;
         uint32_t stream = 0;
-        int32_t lane = 0;               // ZoneRef::lane of the bound zone (overflow rows are < 0)
-        uint16_t depth = 0;             // depth to draw at (innermost for unbound points)
+        int32_t lane = 0;    // ZoneRef::lane of the bound zone (overflow rows are < 0)
+        uint16_t depth = 0;  // depth to draw at (innermost for unbound points)
         bool bound = false;
     };
     struct ChainCache {
-        std::vector<ChainPoint> pts;    // the first kMaxChainPoints of the chain order
-        uint32_t size_seen = 0;         // flow_chain_size() when built
-        uint64_t offsets_sig = 0;       // alignment when built (it orders points of different processes)
-        uint64_t data_gen = 0;          // TraceModel::data_generation() when built (bindings)
+        std::vector<ChainPoint> pts;  // the first kMaxChainPoints of the chain order
+        uint32_t size_seen = 0;       // flow_chain_size() when built
+        uint64_t offsets_sig = 0;     // alignment when built (it orders points of different processes)
+        uint64_t data_gen = 0;        // TraceModel::data_generation() when built (bindings)
         uint64_t built_ns = 0, cost_ns = 0;
         uint32_t used_frame = 0;
     };

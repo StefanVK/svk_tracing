@@ -77,7 +77,8 @@ Env& env() {
         c.enable_discovery = true;
         c.bind_address = "127.0.0.1";
         c.port = 0;
-        c.tiers = {{4ull << 20, svkt::Level::Detail}, {2ull << 20, svkt::Level::Normal}, {1ull << 20, svkt::Level::Important}};
+        c.tiers = {
+            {4ull << 20, svkt::Level::Detail}, {2ull << 20, svkt::Level::Normal}, {1ull << 20, svkt::Level::Important}};
         c.max_threads = 64;
         c.max_fibers = 256;
         c.save_directory = r.save_dir;
@@ -116,7 +117,8 @@ bool connect_history(Consumer& c) {
 }
 
 void wait_disconnected() {
-    for (int i = 0; i < 300 && svkt::stats().client_connected; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    for (int i = 0; i < 300 && svkt::stats().client_connected; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
 }
 
 void check_clean(const File& f) {
@@ -257,7 +259,8 @@ TEST_CASE("handshake, Hello, clock log, history, live events, definitions, open 
     const uint64_t hung_track = track_by_name(f, "hung thread");
     CHECK(hung_track != 0);
     bool hung_open = false;
-    for (const auto& oz : f.open_zones) hung_open = hung_open || (oz.track == hung_track && f.loc_name(oz.loc) == "hung_zone");
+    for (const auto& oz : f.open_zones)
+        hung_open = hung_open || (oz.track == hung_track && f.loc_name(oz.loc) == "hung_zone");
     CHECK(hung_open);
     check_clean(f);
 
@@ -890,7 +893,7 @@ TEST_CASE("a consumer that floods Pings without reading cannot grow the producer
     }
     const sd::ServerDetails d2 = sd::server_details();
     MESSAGE("read while flooding: " << a.bytes_received - rx0 << " bytes, out_buffer_peak " << d2.out_buffer_peak
-                                     << ", replies dropped " << d2.control_replies_dropped - dropped0);
+                                    << ", replies dropped " << d2.control_replies_dropped - dropped0);
     CHECK(a.bytes_received - rx0 >= (16u << 20));
     CHECK(d2.out_buffer_peak < (28u << 20));
 
@@ -1392,8 +1395,8 @@ TEST_CASE("connect history: a dead fiber without FiberEnd and a reused slot is e
     check_clean(f);
     REQUIRE(f.tracks.count(dead) == 1);
     CHECK(f.tracks.at(dead).name.rfind("fiber ", 0) == 0);  // nothing known: fallback name
-    REQUIRE(f.track_end.count(dead) == 1);  // its slot holds another fiber: provably ended
-    CHECK(f.track_end.at(dead) == 0);       // at an unknown time
+    REQUIRE(f.track_end.count(dead) == 1);                  // its slot holds another fiber: provably ended
+    CHECK(f.track_end.at(dead) == 0);                       // at an unknown time
     st.stop();
 }
 

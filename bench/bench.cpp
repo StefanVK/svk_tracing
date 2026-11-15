@@ -112,8 +112,9 @@ void throughput(unsigned max_threads, double seconds) {
         const auto sp1 = svkt::detail::slow_path_stats();
         std::printf("  %7u %14.1f %16.1f %10" PRIu64 " %14" PRIu64 " %14" PRIu64 " %10.1f\n", n,
                     static_cast<double>(total) / dt / 1e6, static_cast<double>(total) / dt / 1e6 / n,
-                    after.events_dropped_no_chunk - before.events_dropped_no_chunk, sp1.self_recycles - sp0.self_recycles,
-                    sp1.chunks_dropped - sp0.chunks_dropped, sp1.max_switch_ns / 1000.0);
+                    after.events_dropped_no_chunk - before.events_dropped_no_chunk,
+                    sp1.self_recycles - sp0.self_recycles, sp1.chunks_dropped - sp0.chunks_dropped,
+                    sp1.max_switch_ns / 1000.0);
     }
 }
 
@@ -131,7 +132,8 @@ void print_percentiles(const char* label, std::vector<uint32_t>& v, double extra
     size_t over100us = static_cast<size_t>(v.end() - std::upper_bound(v.begin(), v.end(), 100000u));
     size_t over1ms = static_cast<size_t>(v.end() - std::upper_bound(v.begin(), v.end(), 1000000u));
     std::printf("  %-34s n=%9zu p50=%5u p90=%5u p99=%6u p99.9=%7u p99.99=%8u max=%9u ns  >100us=%zu >1ms=%zu", label,
-                v.size(), pct(50), pct(90), pct(99), pct(99.9), pct(99.99), v.empty() ? 0 : v.back(), over100us, over1ms);
+                v.size(), pct(50), pct(90), pct(99), pct(99.9), pct(99.99), v.empty() ? 0 : v.back(), over100us,
+                over1ms);
     if (extra_info_demoted >= 0) std::printf("  demoted=%.0f", extra_info_demoted);
     if (saves) std::printf("  saves=%" PRIu64, saves);
     std::printf("\n");
@@ -204,7 +206,8 @@ int main(int argc, char** argv) {
     unsigned max_threads = std::max(1u, std::thread::hardware_concurrency());
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--quick")) quick = true;
-        else if (!std::strcmp(argv[i], "--threads") && i + 1 < argc) max_threads = static_cast<unsigned>(std::atoi(argv[++i]));
+        else if (!std::strcmp(argv[i], "--threads") && i + 1 < argc)
+            max_threads = static_cast<unsigned>(std::atoi(argv[++i]));
     }
     svkt::Config cfg;
     cfg.enable_server = false;

@@ -210,7 +210,11 @@ private:
                 continue;
             }
             // validate UTF-8
-            size_t len = c < 0x80 ? 1 : (c >= 0xC2 && c <= 0xDF) ? 2 : (c >= 0xE0 && c <= 0xEF) ? 3 : (c >= 0xF0 && c <= 0xF4) ? 4 : 0;
+            size_t len = c < 0x80                   ? 1
+                         : (c >= 0xC2 && c <= 0xDF) ? 2
+                         : (c >= 0xE0 && c <= 0xEF) ? 3
+                         : (c >= 0xF0 && c <= 0xF4) ? 4
+                                                    : 0;
             if (len == 0 || p_ + len > t_.size()) return fail("invalid UTF-8");
             for (size_t k = 1; k < len; ++k)
                 if ((static_cast<unsigned char>(t_[p_ + k]) & 0xC0) != 0x80) return fail("invalid UTF-8");

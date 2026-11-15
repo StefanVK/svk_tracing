@@ -46,7 +46,9 @@ void ensure_init() {
     static bool done = [] {
         svkt::Config c = test_config();
         c.process_name = "svkt_api_test";
-        c.tiers = {{16ull << 20, svkt::Level::Detail}, {4ull << 20, svkt::Level::Normal}, {2ull << 20, svkt::Level::Important}};
+        c.tiers = {{16ull << 20, svkt::Level::Detail},
+                   {4ull << 20, svkt::Level::Normal},
+                   {2ull << 20, svkt::Level::Important}};
         c.max_threads = 64;
         c.max_fibers = 256;
         return svkt::init(c);
@@ -466,7 +468,7 @@ TEST_CASE("many short-lived threads (slot reuse, graveyard names)") {
         if (f.track_name(*kv.second.begin()) == "short-" + std::to_string(kv.first)) ++named_ok;
     }
     CHECK(all_tracks.size() == static_cast<size_t>(kThreads));  // track ids never reused
-    CHECK(named_ok == kThreads);  // graveyard keeps names of reused slots
+    CHECK(named_ok == kThreads);                                // graveyard keeps names of reused slots
 }
 
 namespace {
@@ -516,9 +518,8 @@ constinit svkt::SourceLoc g_loc_xflow{"xctx_flow", "test", "test_api.cpp", 5, 0,
 size_t open_count(const svkt::detail::Context* c, const svkt::SourceLoc& loc) {
     std::vector<svkt::detail::OpenZoneInfo> out;
     REQUIRE(svkt::detail::read_open_zones(c, out));
-    return static_cast<size_t>(std::count_if(out.begin(), out.end(), [&](const svkt::detail::OpenZoneInfo& z) {
-        return z.loc == loc.id.load();
-    }));
+    return static_cast<size_t>(std::count_if(
+        out.begin(), out.end(), [&](const svkt::detail::OpenZoneInfo& z) { return z.loc == loc.id.load(); }));
 }
 }  // namespace
 
@@ -1344,8 +1345,8 @@ TEST_CASE("multi-threaded stress with concurrent snapshots and saves") {
     CHECK(st.events_written > 0);
     CHECK(st.events_demoted > 0);  // the pool is small enough that demotion happened
     CHECK(snapshots >= 2);
-    MESSAGE("written " << st.events_written << " demoted " << st.events_demoted << " discarded "
-                       << st.events_discarded << " dropped_no_chunk " << st.events_dropped_no_chunk);
+    MESSAGE("written " << st.events_written << " demoted " << st.events_demoted << " discarded " << st.events_discarded
+                       << " dropped_no_chunk " << st.events_dropped_no_chunk);
 }
 
 TEST_CASE("stats") {

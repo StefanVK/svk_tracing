@@ -102,11 +102,11 @@ std::vector<uint8_t> encode_png(int width, int height, int channels, const uint8
     std::vector<uint8_t> ihdr;
     put_be32(ihdr, uint32_t(width));
     put_be32(ihdr, uint32_t(height));
-    ihdr.push_back(8);                          // bit depth
-    ihdr.push_back(channels == 4 ? 6 : 2);      // colour type: RGBA / RGB
-    ihdr.push_back(0);                          // compression
-    ihdr.push_back(0);                          // filter
-    ihdr.push_back(0);                          // interlace
+    ihdr.push_back(8);                      // bit depth
+    ihdr.push_back(channels == 4 ? 6 : 2);  // colour type: RGBA / RGB
+    ihdr.push_back(0);                      // compression
+    ihdr.push_back(0);                      // filter
+    ihdr.push_back(0);                      // interlace
     put_chunk(out, "IHDR", ihdr);
     put_chunk(out, "IDAT", z);
     put_chunk(out, "IEND", {});

@@ -212,17 +212,32 @@ bool save_svkt(const TraceModel& m, const std::string& path, std::string* error,
                     aw.u32(key);
                     aw.u8(static_cast<uint8_t>(a.type));
                     switch (a.type) {
-                        case proto::ArgType::I64: aw.u16(8); aw.i64(a.i); break;
-                        case proto::ArgType::U64: aw.u16(8); aw.u64(a.u); break;
-                        case proto::ArgType::F64: aw.u16(8); aw.f64(a.f); break;
-                        case proto::ArgType::Bool: aw.u16(1); aw.u8(a.b ? 1 : 0); break;
+                        case proto::ArgType::I64:
+                            aw.u16(8);
+                            aw.i64(a.i);
+                            break;
+                        case proto::ArgType::U64:
+                            aw.u16(8);
+                            aw.u64(a.u);
+                            break;
+                        case proto::ArgType::F64:
+                            aw.u16(8);
+                            aw.f64(a.f);
+                            break;
+                        case proto::ArgType::Bool:
+                            aw.u16(1);
+                            aw.u8(a.b ? 1 : 0);
+                            break;
                         case proto::ArgType::StrInline: {
                             size_t n = proto::Writer::utf8_truncate_len(a.s, proto::kMaxTextBytes);
                             aw.u16(static_cast<uint16_t>(n));
                             aw.bytes(a.s.data(), n);
                             break;
                         }
-                        case proto::ArgType::StrId: aw.u16(4); aw.u32(id_for_text(a.s)); break;
+                        case proto::ArgType::StrId:
+                            aw.u16(4);
+                            aw.u32(id_for_text(a.s));
+                            break;
                     }
                 }
                 if (ab.size() > 0xFFFF) ab.resize(1), ab[0] = 0;  // cannot happen for wire-sized input

@@ -225,14 +225,15 @@ void Discovery::stop() {
 void Discovery::upsert(const Announcement& a, const std::string& address, bool via_mc, bool via_reg) {
     // caller holds mu_
     uint64_t now = monotonic_ns();
-    bool is_local = address.rfind("127.", 0) == 0 ||
-                    (!a.clock_domain_id.empty() && a.clock_domain_id == local_clock_domain_id());
+    bool is_local =
+        address.rfind("127.", 0) == 0 || (!a.clock_domain_id.empty() && a.clock_domain_id == local_clock_domain_id());
     if (!is_local) {
         for (const std::string& ia : local_addrs_)
             if (ia == address) is_local = true;
     }
     auto found = index_.find(a.instance_id);
-    if (found != index_.end() && found->second < list_.size() && list_[found->second].ann.instance_id == a.instance_id) {
+    if (found != index_.end() && found->second < list_.size() &&
+        list_[found->second].ann.instance_id == a.instance_id) {
         ProducerInfo& p = list_[found->second];
         p.ann = a;
         if (is_local) {
@@ -304,7 +305,8 @@ void Discovery::scan_registry_now() {
         char expect[17];
         std::snprintf(expect, sizeof(expect), "%016llx", static_cast<unsigned long long>(a.instance_id));
         std::string lower = name.substr(0, 16);
-        std::transform(lower.begin(), lower.end(), lower.begin(), [](char c) { return char(c >= 'A' && c <= 'F' ? c + 32 : c); });
+        std::transform(lower.begin(), lower.end(), lower.begin(),
+                       [](char c) { return char(c >= 'A' && c <= 'F' ? c + 32 : c); });
         if (lower != expect) continue;
         if (!process_alive(a.pid)) {
             if (opt_.prune_dead) fs::remove(it->path(), ec2);
@@ -333,9 +335,9 @@ void Discovery::expire() {
     uint64_t now = monotonic_ns();
     uint64_t limit = uint64_t(opt_.expire_ms) * 1000000ull;
     const size_t before = list_.size();
-    list_.erase(std::remove_if(list_.begin(), list_.end(),
-                               [&](const ProducerInfo& p) { return now - p.last_seen_ns > limit; }),
-                list_.end());
+    list_.erase(
+        std::remove_if(list_.begin(), list_.end(), [&](const ProducerInfo& p) { return now - p.last_seen_ns > limit; }),
+        list_.end());
     if (list_.size() != before) rebuild_index();
 }
 
@@ -405,7 +407,8 @@ void Discovery::run_loop() {
             ssize_t n = ::recvfrom(s, buf.data(), buf.size(), 0, reinterpret_cast<sockaddr*>(&from), &fl);
 #endif
             if (n <= 0) break;
-            ingest_datagram(std::span<const uint8_t>(buf.data(), static_cast<size_t>(n)), addr_to_string(from.sin_addr));
+            ingest_datagram(std::span<const uint8_t>(buf.data(), static_cast<size_t>(n)),
+                            addr_to_string(from.sin_addr));
         }
     }
 }

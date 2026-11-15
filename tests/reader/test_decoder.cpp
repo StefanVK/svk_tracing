@@ -44,16 +44,19 @@ struct Recorder : DecodeHandler {
     }
     std::string flows_str(const FlowsView& f) {
         std::string out;
-        for (size_t i = 0; i < f.count(); ++i) out += std::to_string(f[i].phase) + "/" + std::to_string(f[i].flow_id) + ";";
+        for (size_t i = 0; i < f.count(); ++i)
+            out += std::to_string(f[i].phase) + "/" + std::to_string(f[i].flow_id) + ";";
         return out;
     }
     void on_hello(const HelloMsg& m) override {
         add("hello %u %u %llu %u %llu %g %s %s %s %s", m.protocol_version, m.minor_revision,
             (unsigned long long)m.capabilities, m.pid, (unsigned long long)m.instance_id, m.ns_per_tick,
-            sv(m.process_name).c_str(), sv(m.host_name).c_str(), sv(m.clock_domain_id).c_str(), sv(m.client_library).c_str());
+            sv(m.process_name).c_str(), sv(m.host_name).c_str(), sv(m.clock_domain_id).c_str(),
+            sv(m.client_library).c_str());
     }
     void on_clock_sync(const ClockSyncMsg& m) override {
-        add("clock %llu %llu %llu", (unsigned long long)m.ticks, (unsigned long long)m.monotonic_ns, (unsigned long long)m.realtime_ns);
+        add("clock %llu %llu %llu", (unsigned long long)m.ticks, (unsigned long long)m.monotonic_ns,
+            (unsigned long long)m.realtime_ns);
     }
     void on_string_def(uint32_t id, std::string_view t) override { add("str %u %s", id, sv(t).c_str()); }
     void on_source_loc_def(const SourceLocDefMsg& m) override {
@@ -68,7 +71,8 @@ struct Recorder : DecodeHandler {
     void on_events_end(uint64_t t) override { add("events_end %llu", (unsigned long long)t); }
     void on_zone(uint64_t, const ZoneRec& z) override {
         add("zone %u %u %u %u %u %llu %llu f=%s a=%s", z.level, z.depth, z.flags, z.loc_id, z.name_id,
-            (unsigned long long)z.t_begin, (unsigned long long)z.t_end, flows_str(z.flows).c_str(), args_str(z.args).c_str());
+            (unsigned long long)z.t_begin, (unsigned long long)z.t_end, flows_str(z.flows).c_str(),
+            args_str(z.args).c_str());
     }
     void on_instant(uint64_t, const InstantRec& e) override {
         add("instant %u %u %u %u %llu f=%s a=%s", e.level, e.flags, e.loc_id, e.name_id, (unsigned long long)e.t,
@@ -82,7 +86,8 @@ struct Recorder : DecodeHandler {
     }
     void on_frame(uint64_t, const FrameRec& f) override { add("frame %u %llu", f.name_id, (unsigned long long)f.t); }
     void on_flow(uint64_t, const FlowRec& f) override {
-        add("flow %u %u %llu %u %llu", f.phase, f.depth, (unsigned long long)f.flow_id, f.name_id, (unsigned long long)f.t);
+        add("flow %u %u %llu %u %llu", f.phase, f.depth, (unsigned long long)f.flow_id, f.name_id,
+            (unsigned long long)f.t);
     }
     void on_fiber_slice(uint64_t, const FiberSliceRec& f) override {
         add("fiber %llu %u %llu %llu", (unsigned long long)f.fiber_track, f.depth, (unsigned long long)f.t_begin,
@@ -101,12 +106,16 @@ struct Recorder : DecodeHandler {
     }
     void on_history_begin(uint8_t r) override { add("hbegin %u", r); }
     void on_history_end() override { add("hend"); }
-    void on_track_end(const TrackEndMsg& e) override { add("tend %llu %llu", (unsigned long long)e.track_id, (unsigned long long)e.t); }
+    void on_track_end(const TrackEndMsg& e) override {
+        add("tend %llu %llu", (unsigned long long)e.track_id, (unsigned long long)e.t);
+    }
     void on_pong(const PongMsg& p) override {
         add("pong %llu %llu %llu %llu %llu", (unsigned long long)p.token, (unsigned long long)p.consumer_ns,
             (unsigned long long)p.ticks, (unsigned long long)p.monotonic_ns, (unsigned long long)p.realtime_ns);
     }
-    void on_response(const ResponseMsg& r) override { add("response %u %u %s", r.request_id, r.status, sv(r.message).c_str()); }
+    void on_response(const ResponseMsg& r) override {
+        add("response %u %u %s", r.request_id, r.status, sv(r.message).c_str());
+    }
     void on_goodbye() override { add("goodbye"); }
     void on_error(const ErrorMsg& e) override { add("error %u %s", e.code, sv(e.message).c_str()); }
     void on_tier_coverage(const TierCoverageMsg& t) override {
@@ -117,8 +126,12 @@ struct Recorder : DecodeHandler {
     void on_stream_alignment(const StreamAlignmentMsg& a) override {
         add("align %u %lld %llu", a.method, (long long)a.offset_ns, (unsigned long long)a.rtt_ns);
     }
-    void on_ping(const PingMsg& p) override { add("ping %llu %llu", (unsigned long long)p.token, (unsigned long long)p.consumer_ns); }
-    void on_save_request(const SaveRequestMsg& s) override { add("save %u %u %s", s.request_id, s.format, sv(s.tag).c_str()); }
+    void on_ping(const PingMsg& p) override {
+        add("ping %llu %llu", (unsigned long long)p.token, (unsigned long long)p.consumer_ns);
+    }
+    void on_save_request(const SaveRequestMsg& s) override {
+        add("save %u %u %s", s.request_id, s.format, sv(s.tag).c_str());
+    }
     void on_set_stream_level(uint8_t l) override { add("level %u", l); }
     void on_bye() override { add("bye"); }
     void on_unknown_message(uint8_t t, std::span<const uint8_t> p) override {
@@ -174,7 +187,8 @@ const std::vector<std::string> kExpected = {
     "track 9 1 11 5 99 fib",
     "hbegin 1",
     "events 9",
-    "zone 2 3 7 2 1 1000 2000 f=1/42;3/43; a=[1:1:-5:0:0:][1:2:0:7:0:][1:3:0:0:2.5:][1:4:0:1:0:][1:5:0:0:0:txt][1:6:0:1:0:]",
+    "zone 2 3 7 2 1 1000 2000 f=1/42;3/43; "
+    "a=[1:1:-5:0:0:][1:2:0:7:0:][1:3:0:0:2.5:][1:4:0:1:0:][1:5:0:0:0:txt][1:6:0:1:0:]",
     "instant 1 5 2 0 1500 f=2/44; a=[1:1:1:0:0:]",
     "counter 0 1 1600 3.25",
     "message 3 16711680 1700 hello world",
@@ -264,9 +278,18 @@ TEST_CASE("decoder: unknown message types, record kinds, arg types and trailing 
         std::vector<uint8_t> a;
         P::Writer aw(a);
         aw.u8(3);
-        aw.u32(1); aw.u8(1); aw.u16(8); aw.i64(11);
-        aw.u32(2); aw.u8(77); aw.u16(5); aw.bytes("abcde", 5);
-        aw.u32(3); aw.u8(4); aw.u16(1); aw.u8(1);
+        aw.u32(1);
+        aw.u8(1);
+        aw.u16(8);
+        aw.i64(11);
+        aw.u32(2);
+        aw.u8(77);
+        aw.u16(5);
+        aw.bytes("abcde", 5);
+        aw.u32(3);
+        aw.u8(4);
+        aw.u16(1);
+        aw.u8(1);
         w.u16(static_cast<uint16_t>(a.size()));
         w.bytes(a.data(), a.size());
         w.u8(0xAB);  // trailing field of a future revision inside the zone body
@@ -343,7 +366,8 @@ TEST_CASE("decoder + model: random mutation fuzzing never crashes or hangs") {
     Builder base = full_sample();
     // Add more varied content so mutations hit interesting structures.
     base.begin_events(9);
-    for (int i = 0; i < 50; ++i) base.zone(1, uint16_t(i % 5), 2, 1, 10000 + i * 100, 10000 + i * 100 + 50, {{1, uint64_t(i)}});
+    for (int i = 0; i < 50; ++i)
+        base.zone(1, uint16_t(i % 5), 2, 1, 10000 + i * 100, 10000 + i * 100 + 50, {{1, uint64_t(i)}});
     base.end_events();
     std::mt19937_64 rng(12345);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);

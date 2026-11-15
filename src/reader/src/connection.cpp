@@ -94,8 +94,7 @@ bool Connection::pop(Batch& out) {
 
 bool Connection::pop_wait(Batch& out, int timeout_ms) {
     std::unique_lock lk(mu_);
-    cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms),
-                 [&] { return !queue_.empty() || thread_done_.load(); });
+    cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&] { return !queue_.empty() || thread_done_.load(); });
     if (queue_.empty()) return false;
     out = std::move(queue_.front());
     queue_.pop_front();
@@ -421,7 +420,8 @@ void Connection::run() {
         if (streaming && now >= next_ping) {
             send_ping();
             if (initial_left > 0) --initial_left;
-            next_ping = now + uint64_t(initial_left > 0 ? opt_.initial_ping_spacing_ms : opt_.ping_interval_ms) * 1000000ull;
+            next_ping =
+                now + uint64_t(initial_left > 0 ? opt_.initial_ping_spacing_ms : opt_.ping_interval_ms) * 1000000ull;
         }
         // Flush queued requests.
         std::vector<std::vector<uint8_t>> out;
@@ -545,7 +545,8 @@ void Connection::run() {
         std::lock_guard lk(mu_);
         if (status_.state != ConnState::Failed) {
             status_.state = ConnState::Closed;
-            if (closed_by_peer && !status_.goodbye && status_.error.empty()) status_.error = "connection closed by producer";
+            if (closed_by_peer && !status_.goodbye && status_.error.empty())
+                status_.error = "connection closed by producer";
         }
         log(endpoint() + ": connection " + conn_state_name(status_.state));
     }

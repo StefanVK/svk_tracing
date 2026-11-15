@@ -12,9 +12,7 @@ using proto::Msg;
 using proto::Rec;
 using proto::Writer;
 
-WireEncoder::WireEncoder(Global& g, const EncoderOptions& opts) : g_(g), opts_(opts) {
-    out_.reserve(1u << 20);
-}
+WireEncoder::WireEncoder(Global& g, const EncoderOptions& opts) : g_(g), opts_(opts) { out_.reserve(1u << 20); }
 
 void WireEncoder::reset() {
     strings_.clear();
@@ -483,9 +481,7 @@ void WireEncoder::encode_record(std::vector<uint8_t>& buf, const rec::View& v) {
                         w.bytes(a.item.sval.data(), n);
                         break;
                     }
-                    default:
-                        w.u16(0);
-                        break;
+                    default: w.u16(0); break;
                 }
             }
             const size_t block = buf.size() - size_pos - 2;

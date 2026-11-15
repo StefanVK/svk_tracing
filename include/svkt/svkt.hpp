@@ -52,14 +52,14 @@ struct TierConfig {
 };
 
 struct Config {
-    std::string process_name;                 // default: executable name
-    uint32_t chunk_size = 32 * 1024;          // all trace memory is one pool of chunks of this size (4 KiB .. 1 MiB)
-    std::vector<TierConfig> tiers = {         // SHARED by all threads (1..8 tiers)
-        {64ull << 20, Level::Detail},         // short term, full detail
-        {16ull << 20, Level::Normal},         // medium term
-        {8ull << 20, Level::Important}};      // long term
-    uint32_t reserve_chunks = 16;             // background service keeps this many free chunks
-    uint32_t max_threads = 1024;              // fixed-size thread metadata table
+    std::string process_name;             // default: executable name
+    uint32_t chunk_size = 32 * 1024;      // all trace memory is one pool of chunks of this size (4 KiB .. 1 MiB)
+    std::vector<TierConfig> tiers = {     // SHARED by all threads (1..8 tiers)
+        {64ull << 20, Level::Detail},     // short term, full detail
+        {16ull << 20, Level::Normal},     // medium term
+        {8ull << 20, Level::Important}};  // long term
+    uint32_t reserve_chunks = 16;         // background service keeps this many free chunks
+    uint32_t max_threads = 1024;          // fixed-size thread metadata table
     // Fixed-size table of ALIVE fibers' metadata (at most 2^22 - 2 entries; ~1.2 KiB each): bounds the
     // fibers that have a name and open-zone tracking while alive (more alive fibers get a fallback name
     // until they end). An ended fiber's metadata is kept in trace memory with its data (DESIGN 1.8).
@@ -71,19 +71,19 @@ struct Config {
     bool lock_memory = false;
     bool enable_server = true;
     std::string bind_address = "0.0.0.0";
-    uint16_t port = 47474;                    // tries port..port+port_range-1; 0 = ephemeral
+    uint16_t port = 47474;  // tries port..port+port_range-1; 0 = ephemeral
     uint16_t port_range = 16;
-    bool enable_discovery = true;             // multicast announce + local registry file
-    uint32_t stream_interval_ms = 2;          // streamer poll period
-    bool use_tsc = true;                      // rdtsc when an invariant TSC is available
-    bool allow_remote_save = true;            // SaveRequest from loopback peers
+    bool enable_discovery = true;                 // multicast announce + local registry file
+    uint32_t stream_interval_ms = 2;              // streamer poll period
+    bool use_tsc = true;                          // rdtsc when an invariant TSC is available
+    bool allow_remote_save = true;                // SaveRequest from loopback peers
     bool allow_remote_save_from_network = false;  // SaveRequest from non-loopback peers
     // default: Windows %TEMP%/svkt; POSIX <TMPDIR or /tmp>/svkt-<euid> (created 0700, refused unless it is
     // a real directory owned by the user). A configured directory is used as-is.
     std::string save_directory;
     uint32_t save_max_files = 50;
     uint64_t save_max_bytes = 2ull << 30;
-    Level min_level = Level::Detail;          // runtime recording filter
+    Level min_level = Level::Detail;  // runtime recording filter
 };
 
 // Initializes the library (allocates and pre-faults the chunk pool, calibrates clocks,
@@ -113,8 +113,8 @@ double ns_per_tick();                       // calibrated tick period
 uint64_t instance_id();                     // random per process run, non-zero
 
 struct Stats {
-    uint64_t events_written, events_demoted, events_discarded, events_streamed,
-        events_dropped_stream, events_dropped_no_chunk, events_dropped_reentrant;
+    uint64_t events_written, events_demoted, events_discarded, events_streamed, events_dropped_stream,
+        events_dropped_no_chunk, events_dropped_reentrant;
     uint64_t chunks_total, chunks_free;
     uint32_t threads, fibers;
     bool client_connected;
@@ -126,11 +126,11 @@ Stats stats();
 // Static description of an instrumentation site. Defined by the macros as a function-local
 // `static constinit` object; registered (copied into the library) on first use.
 struct SourceLoc {
-    const char* name;      // static name ("" or nullptr for runtime-named sites)
+    const char* name;  // static name ("" or nullptr for runtime-named sites)
     const char* function;
     const char* file;
     uint32_t line;
-    uint32_t color;        // 0xRRGGBB, 0 = automatic
+    uint32_t color;  // 0xRRGGBB, 0 = automatic
     Level level;
     mutable std::atomic<uint32_t> id{0};  // 0 = not yet registered
 };
@@ -145,7 +145,7 @@ struct Context;
 inline constexpr uint32_t kZonePayloadBytes = 256;
 struct Payload {
     uint16_t len = 0;
-    uint16_t flags = 0;  // wire flags (TRUNCATED)
+    uint16_t flags = 0;              // wire flags (TRUNCATED)
     uint8_t buf[kZonePayloadBytes];  // intentionally not initialized
     Payload() noexcept {}
 };
@@ -400,11 +400,17 @@ public:
     explicit constexpr NullZone(A&&...) noexcept {}
     constexpr bool active() const noexcept { return false; }
     template <class T>
-    NullZone& name(const T&) noexcept { return *this; }
+    NullZone& name(const T&) noexcept {
+        return *this;
+    }
     template <class K, class T>
-    NullZone& arg(const K&, const T&) noexcept { return *this; }
+    NullZone& arg(const K&, const T&) noexcept {
+        return *this;
+    }
     template <class... KV>
-    NullZone& args(const KV&...) noexcept { return *this; }
+    NullZone& args(const KV&...) noexcept {
+        return *this;
+    }
     NullZone& flow_begin(uint64_t) noexcept { return *this; }
     NullZone& flow_step(uint64_t) noexcept { return *this; }
     NullZone& flow_end(uint64_t) noexcept { return *this; }
@@ -449,17 +455,17 @@ inline void instant_args(const SourceLoc& loc, const KV&... kv) noexcept {
 
 #if SVKT_ENABLED
 
-#define SVKT_LOC_(var, name, lvl, color)                                                     \
-    static constinit ::svkt::SourceLoc var {                                                 \
+#define SVKT_LOC_(var, name, lvl, color)                                                                 \
+    static constinit ::svkt::SourceLoc var {                                                             \
         name, __FUNCTION__, __FILE__, static_cast<uint32_t>(__LINE__), static_cast<uint32_t>(color), lvl \
     }
 
-#define SVKT_ZONE_IMPL_(var, name, lvl, color)                    \
-    SVKT_LOC_(SVKT_CAT_(var, _loc), name, lvl, color);            \
+#define SVKT_ZONE_IMPL_(var, name, lvl, color)         \
+    SVKT_LOC_(SVKT_CAT_(var, _loc), name, lvl, color); \
     ::svkt::detail::ZoneSel<SVKT_LEVEL_ON_(lvl)> var { SVKT_CAT_(var, _loc) }
 
-#define SVKT_ZONEEX_IMPL_(var, name, lvl)                                \
-    SVKT_LOC_(SVKT_CAT_(var, _loc), name, lvl, 0);                       \
+#define SVKT_ZONEEX_IMPL_(var, name, lvl)          \
+    SVKT_LOC_(SVKT_CAT_(var, _loc), name, lvl, 0); \
     SVKT_NO_INIT_ ::svkt::detail::ZoneExSel<SVKT_LEVEL_ON_(lvl)> var { SVKT_CAT_(var, _loc) }
 
 #define SVKT_ZONE(name) SVKT_ZONE_IMPL_(SVKT_UNIQ_(svkt_zone_), name, ::svkt::Level::Normal, 0)
@@ -469,67 +475,67 @@ inline void instant_args(const SourceLoc& loc, const KV&... kv) noexcept {
 #define SVKT_FUNCTION_L(lvl) SVKT_ZONE_IMPL_(SVKT_UNIQ_(svkt_zone_), __FUNCTION__, lvl, 0)
 
 #define SVKT_ZONE_DYN(name_sv) SVKT_ZONE_DYN_L(name_sv, ::svkt::Level::Normal)
-#define SVKT_ZONE_DYN_L(name_sv, lvl)                          \
-    SVKT_ZONEEX_IMPL_(SVKT_UNIQ_(svkt_zone_), "", lvl);        \
+#define SVKT_ZONE_DYN_L(name_sv, lvl)                   \
+    SVKT_ZONEEX_IMPL_(SVKT_UNIQ_(svkt_zone_), "", lvl); \
     SVKT_UNIQ_(svkt_zone_).name(name_sv)
 
 #define SVKT_ZONE_NAMED(var, name) SVKT_ZONEEX_IMPL_(var, name, ::svkt::Level::Normal)
 #define SVKT_ZONE_NAMED_L(var, name, lvl) SVKT_ZONEEX_IMPL_(var, name, lvl)
-#define SVKT_ZONE_NAMED_DYN(var, name_sv)                          \
-    SVKT_ZONEEX_IMPL_(var, "", ::svkt::Level::Normal);             \
+#define SVKT_ZONE_NAMED_DYN(var, name_sv)              \
+    SVKT_ZONEEX_IMPL_(var, "", ::svkt::Level::Normal); \
     var.name(name_sv)
 
-#define SVKT_ZONE_ARGS(name, ...)                                              \
-    SVKT_ZONEEX_IMPL_(SVKT_UNIQ_(svkt_zone_), name, ::svkt::Level::Normal);    \
+#define SVKT_ZONE_ARGS(name, ...)                                           \
+    SVKT_ZONEEX_IMPL_(SVKT_UNIQ_(svkt_zone_), name, ::svkt::Level::Normal); \
     SVKT_UNIQ_(svkt_zone_).args(__VA_ARGS__)
 
 #define SVKT_INSTANT(name) SVKT_INSTANT_L(name, ::svkt::Level::Normal)
-#define SVKT_INSTANT_L(name, lvl)                                       \
-    do {                                                                \
-        if constexpr (SVKT_LEVEL_ON_(lvl)) {                            \
-            SVKT_LOC_(svkt_inst_loc_, name, lvl, 0);                    \
-            ::svkt::detail::instant(svkt_inst_loc_, nullptr);           \
-        }                                                               \
+#define SVKT_INSTANT_L(name, lvl)                             \
+    do {                                                      \
+        if constexpr (SVKT_LEVEL_ON_(lvl)) {                  \
+            SVKT_LOC_(svkt_inst_loc_, name, lvl, 0);          \
+            ::svkt::detail::instant(svkt_inst_loc_, nullptr); \
+        }                                                     \
     } while (0)
-#define SVKT_INSTANT_ARGS(name, ...)                                              \
-    do {                                                                          \
-        if constexpr (SVKT_LEVEL_ON_(::svkt::Level::Normal)) {                    \
-            SVKT_LOC_(svkt_inst_loc_, name, ::svkt::Level::Normal, 0);            \
-            ::svkt::detail::instant_args(svkt_inst_loc_, __VA_ARGS__);            \
-        }                                                                         \
+#define SVKT_INSTANT_ARGS(name, ...)                                   \
+    do {                                                               \
+        if constexpr (SVKT_LEVEL_ON_(::svkt::Level::Normal)) {         \
+            SVKT_LOC_(svkt_inst_loc_, name, ::svkt::Level::Normal, 0); \
+            ::svkt::detail::instant_args(svkt_inst_loc_, __VA_ARGS__); \
+        }                                                              \
     } while (0)
 
-#define SVKT_PLOT(name, value)                                                        \
-    do {                                                                              \
-        if constexpr (SVKT_LEVEL_ON_(::svkt::Level::Normal)) {                        \
-            SVKT_LOC_(svkt_plot_loc_, name, ::svkt::Level::Normal, 0);                \
-            ::svkt::detail::counter(svkt_plot_loc_, static_cast<double>(value), {});  \
-        }                                                                             \
+#define SVKT_PLOT(name, value)                                                       \
+    do {                                                                             \
+        if constexpr (SVKT_LEVEL_ON_(::svkt::Level::Normal)) {                       \
+            SVKT_LOC_(svkt_plot_loc_, name, ::svkt::Level::Normal, 0);               \
+            ::svkt::detail::counter(svkt_plot_loc_, static_cast<double>(value), {}); \
+        }                                                                            \
     } while (0)
-#define SVKT_PLOT_DYN(name_sv, value)                                                         \
-    do {                                                                                      \
-        if constexpr (SVKT_LEVEL_ON_(::svkt::Level::Normal)) {                                \
-            SVKT_LOC_(svkt_plot_loc_, "", ::svkt::Level::Normal, 0);                          \
-            ::svkt::detail::counter(svkt_plot_loc_, static_cast<double>(value), (name_sv));   \
-        }                                                                                     \
+#define SVKT_PLOT_DYN(name_sv, value)                                                       \
+    do {                                                                                    \
+        if constexpr (SVKT_LEVEL_ON_(::svkt::Level::Normal)) {                              \
+            SVKT_LOC_(svkt_plot_loc_, "", ::svkt::Level::Normal, 0);                        \
+            ::svkt::detail::counter(svkt_plot_loc_, static_cast<double>(value), (name_sv)); \
+        }                                                                                   \
     } while (0)
 
 // Log message on the current thread's track. The text (SVKT_MESSAGEF: the formatted text) is
 // limited to 1 KiB: longer text is cut on a UTF-8 code-point boundary and the record is flagged
 // TRUNCATED.
-#define SVKT_MESSAGE(lvl, text)                                          \
-    do {                                                                 \
-        if constexpr (SVKT_LEVEL_ON_(lvl)) {                             \
-            SVKT_LOC_(svkt_msg_loc_, "", lvl, 0);                        \
-            ::svkt::detail::message(svkt_msg_loc_, (text));              \
-        }                                                                \
+#define SVKT_MESSAGE(lvl, text)                             \
+    do {                                                    \
+        if constexpr (SVKT_LEVEL_ON_(lvl)) {                \
+            SVKT_LOC_(svkt_msg_loc_, "", lvl, 0);           \
+            ::svkt::detail::message(svkt_msg_loc_, (text)); \
+        }                                                   \
     } while (0)
-#define SVKT_MESSAGEF(lvl, ...)                                          \
-    do {                                                                 \
-        if constexpr (SVKT_LEVEL_ON_(lvl)) {                             \
-            SVKT_LOC_(svkt_msg_loc_, "", lvl, 0);                        \
-            ::svkt::detail::messagef(svkt_msg_loc_, __VA_ARGS__);        \
-        }                                                                \
+#define SVKT_MESSAGEF(lvl, ...)                                   \
+    do {                                                          \
+        if constexpr (SVKT_LEVEL_ON_(lvl)) {                      \
+            SVKT_LOC_(svkt_msg_loc_, "", lvl, 0);                 \
+            ::svkt::detail::messagef(svkt_msg_loc_, __VA_ARGS__); \
+        }                                                         \
     } while (0)
 
 #define SVKT_FRAME(name)                                                   \
@@ -540,12 +546,12 @@ inline void instant_args(const SourceLoc& loc, const KV&... kv) noexcept {
         }                                                                  \
     } while (0)
 
-#define SVKT_FLOW_IMPL_(phase, id)                                            \
-    do {                                                                      \
-        if constexpr (SVKT_LEVEL_ON_(::svkt::Level::Normal)) {                \
-            SVKT_LOC_(svkt_flow_loc_, "", ::svkt::Level::Normal, 0);          \
-            ::svkt::detail::flow(svkt_flow_loc_, phase, (id));                \
-        }                                                                     \
+#define SVKT_FLOW_IMPL_(phase, id)                                   \
+    do {                                                             \
+        if constexpr (SVKT_LEVEL_ON_(::svkt::Level::Normal)) {       \
+            SVKT_LOC_(svkt_flow_loc_, "", ::svkt::Level::Normal, 0); \
+            ::svkt::detail::flow(svkt_flow_loc_, phase, (id));       \
+        }                                                            \
     } while (0)
 #define SVKT_FLOW_BEGIN(id) SVKT_FLOW_IMPL_(1, id)
 #define SVKT_FLOW_STEP(id) SVKT_FLOW_IMPL_(2, id)
@@ -553,16 +559,14 @@ inline void instant_args(const SourceLoc& loc, const KV&... kv) noexcept {
 
 #define SVKT_THREAD_NAME(name) ::svkt::set_thread_name(name)
 
-#define SVKT_FIBER_ZONE(fiber, name)                                                       \
-    SVKT_LOC_(SVKT_CAT_(SVKT_UNIQ_(svkt_fzone_), _loc), name, ::svkt::Level::Normal, 0);   \
+#define SVKT_FIBER_ZONE(fiber, name)                                                         \
+    SVKT_LOC_(SVKT_CAT_(SVKT_UNIQ_(svkt_fzone_), _loc), name, ::svkt::Level::Normal, 0);     \
     ::svkt::detail::ZoneSel<SVKT_LEVEL_ON_(::svkt::Level::Normal)> SVKT_UNIQ_(svkt_fzone_) { \
-        SVKT_CAT_(SVKT_UNIQ_(svkt_fzone_), _loc), fiber                                    \
+        SVKT_CAT_(SVKT_UNIQ_(svkt_fzone_), _loc), fiber                                      \
     }
-#define SVKT_FIBER_ZONE_NAMED(var, fiber, name)                                        \
-    SVKT_LOC_(SVKT_CAT_(var, _loc), name, ::svkt::Level::Normal, 0);                   \
-    SVKT_NO_INIT_ ::svkt::detail::ZoneExSel<SVKT_LEVEL_ON_(::svkt::Level::Normal)> var { \
-        SVKT_CAT_(var, _loc), fiber                                                    \
-    }
+#define SVKT_FIBER_ZONE_NAMED(var, fiber, name)                      \
+    SVKT_LOC_(SVKT_CAT_(var, _loc), name, ::svkt::Level::Normal, 0); \
+    SVKT_NO_INIT_ ::svkt::detail::ZoneExSel<SVKT_LEVEL_ON_(::svkt::Level::Normal)> var { SVKT_CAT_(var, _loc), fiber }
 
 #else  // !SVKT_ENABLED
 
@@ -577,18 +581,42 @@ inline void instant_args(const SourceLoc& loc, const KV&... kv) noexcept {
 #define SVKT_ZONE_NAMED_L(var, name, lvl) ::svkt::detail::NullZone var
 #define SVKT_ZONE_NAMED_DYN(var, name_sv) ::svkt::detail::NullZone var
 #define SVKT_ZONE_ARGS(name, ...)
-#define SVKT_INSTANT(name) do { } while (0)
-#define SVKT_INSTANT_L(name, lvl) do { } while (0)
-#define SVKT_INSTANT_ARGS(name, ...) do { } while (0)
-#define SVKT_PLOT(name, value) do { } while (0)
-#define SVKT_PLOT_DYN(name_sv, value) do { } while (0)
-#define SVKT_MESSAGE(lvl, text) do { } while (0)
-#define SVKT_MESSAGEF(lvl, ...) do { } while (0)
-#define SVKT_FRAME(name) do { } while (0)
-#define SVKT_FLOW_BEGIN(id) do { } while (0)
-#define SVKT_FLOW_STEP(id) do { } while (0)
-#define SVKT_FLOW_END(id) do { } while (0)
-#define SVKT_THREAD_NAME(name) do { } while (0)
+#define SVKT_INSTANT(name) \
+    do {                   \
+    } while (0)
+#define SVKT_INSTANT_L(name, lvl) \
+    do {                          \
+    } while (0)
+#define SVKT_INSTANT_ARGS(name, ...) \
+    do {                             \
+    } while (0)
+#define SVKT_PLOT(name, value) \
+    do {                       \
+    } while (0)
+#define SVKT_PLOT_DYN(name_sv, value) \
+    do {                              \
+    } while (0)
+#define SVKT_MESSAGE(lvl, text) \
+    do {                        \
+    } while (0)
+#define SVKT_MESSAGEF(lvl, ...) \
+    do {                        \
+    } while (0)
+#define SVKT_FRAME(name) \
+    do {                 \
+    } while (0)
+#define SVKT_FLOW_BEGIN(id) \
+    do {                    \
+    } while (0)
+#define SVKT_FLOW_STEP(id) \
+    do {                   \
+    } while (0)
+#define SVKT_FLOW_END(id) \
+    do {                  \
+    } while (0)
+#define SVKT_THREAD_NAME(name) \
+    do {                       \
+    } while (0)
 #define SVKT_FIBER_ZONE(fiber, name)
 #define SVKT_FIBER_ZONE_NAMED(var, fiber, name) ::svkt::detail::NullZone var
 

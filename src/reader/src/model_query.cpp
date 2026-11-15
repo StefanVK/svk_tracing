@@ -65,7 +65,8 @@ ZoneRef TraceModel::zone_at(uint32_t track, int64_t t, uint16_t depth) const {
     }
     int64_t best_begin = kTimeMin;
     for_overflow([&](int32_t row, const Zone& z) {
-        if (int(z.depth) < best_depth || (int(z.depth) == best_depth && (out.lane >= 0 || z.begin < best_begin))) return;
+        if (int(z.depth) < best_depth || (int(z.depth) == best_depth && (out.lane >= 0 || z.begin < best_begin)))
+            return;
         best_depth = z.depth;
         best_begin = z.begin;
         out = ZoneRef{track, row, z.begin};
@@ -223,8 +224,8 @@ std::vector<NameStats> TraceModel::range_statistics(int64_t t0, int64_t t1, cons
         uint64_t count = 0;
         int64_t total = 0, mn = kTimeMax, mx = 0;
     };
-    std::unordered_map<uint32_t, Acc> by_id;         // canonical string id -> stats
-    std::unordered_map<std::string, Acc> by_text;    // fiber slices (named after tracks)
+    std::unordered_map<uint32_t, Acc> by_id;       // canonical string id -> stats
+    std::unordered_map<std::string, Acc> by_text;  // fiber slices (named after tracks)
     auto add = [](Acc& a, int64_t d) {
         ++a.count;
         a.total = sat_add(a.total, d);

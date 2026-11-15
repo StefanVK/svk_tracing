@@ -423,16 +423,16 @@ struct alignas(64) ChunkHdr {
     // Pool lock, except Free -> Writing by the writer that popped the chunk (make_writing,
     // release) while nobody else can reach it through a list.
     std::atomic<ChunkState> state{ChunkState::Free};
-    uint8_t tier = 0;                     // pool lock (or exclusive owner)
-    uint8_t levels = 0;                   // bit L set if a record of level L is present (valid once closed)
+    uint8_t tier = 0;    // pool lock (or exclusive owner)
+    uint8_t levels = 0;  // bit L set if a record of level L is present (valid once closed)
     uint8_t pad_ = 0;
     uint32_t prev = kNone, next = kNone;  // FIFO links (pool lock)
     uint32_t nrec = 0;                    // records in the chunk (valid once closed)
     // Single-source chunks: source thread track; 0 for demotion chunks. Atomic (relaxed): listers
     // validate it against a concurrent unlocked make_writing().
     std::atomic<uint64_t> owner_track{0};
-    uint64_t close_seq = 0;               // completion sequence number (FIFO order across tiers)
-    uint64_t t_first = 0, t_last = 0;     // end-time range of the records (valid once closed)
+    uint64_t close_seq = 0;            // completion sequence number (FIFO order across tiers)
+    uint64_t t_first = 0, t_last = 0;  // end-time range of the records (valid once closed)
 };
 static_assert(sizeof(ChunkHdr) == 64, "ChunkHdr must stay one cache line");
 
@@ -449,16 +449,16 @@ enum class SlotState : uint32_t { Unused = 0, Active = 1, Exited = 2 };
 
 struct alignas(64) ThreadSlot {
     // ---- owner-only hot fields ----
-    uint8_t* data = nullptr;                    // current chunk's data (nullptr = none)
-    std::atomic<uint32_t>* committed = nullptr; // current chunk's committed counter
+    uint8_t* data = nullptr;                     // current chunk's data (nullptr = none)
+    std::atomic<uint32_t>* committed = nullptr;  // current chunk's committed counter
     uint32_t write_off = 0;
     uint32_t cap = 0;
-    uint64_t seq = 0;                           // last assigned record sequence number
-    uint32_t chunk_nrec = 0;                    // records in the current chunk
-    uint32_t last_rec_off = 0;                  // offset of the last record in the current chunk
-    uint8_t chunk_levels = 0;                   // level mask of the current chunk
-    uint8_t in_write = 0;                       // reentrancy guard
-    Context* cur = nullptr;                     // current context (thread ctx or entered fiber)
+    uint64_t seq = 0;           // last assigned record sequence number
+    uint32_t chunk_nrec = 0;    // records in the current chunk
+    uint32_t last_rec_off = 0;  // offset of the last record in the current chunk
+    uint8_t chunk_levels = 0;   // level mask of the current chunk
+    uint8_t in_write = 0;       // reentrancy guard
+    Context* cur = nullptr;     // current context (thread ctx or entered fiber)
     uint32_t ctx_sp = 0;
     struct CtxFrame {
         Context* prev;
@@ -467,7 +467,7 @@ struct alignas(64) ThreadSlot {
         uint64_t t_enter;
         uint32_t depth;
     } ctx_stack[kCtxStackDepth];
-    uint64_t flow_local = 0;    // never reset on slot reuse (flow ids stay unique)
+    uint64_t flow_local = 0;  // never reset on slot reuse (flow ids stay unique)
     uint64_t fiber_next = 0, fiber_end = 0;
     // ---- counters: owner writes (load+store), others read relaxed ----
     std::atomic<uint64_t> n_written{0};
@@ -555,7 +555,7 @@ struct LocTable {
 // Tiers
 // ---------------------------------------------------------------------------------------
 struct TierState {
-    uint32_t budget = 1;     // chunks
+    uint32_t budget = 1;  // chunks
     uint8_t min_level = 0;
     // pool lock:
     uint32_t head = kNone, tail = kNone;  // FIFO (head = oldest)
@@ -563,7 +563,7 @@ struct TierState {
     // Chunks attributed to this tier (FIFO + demotion chunk; tier 0: + closed list + writing).
     // Pool lock, except tier-0 increments by make_writing() (relaxed RMW).
     std::atomic<uint32_t> count{0};
-    uint32_t demo = kNone;   // demotion chunk (tiers >= 1); swapped under pool lock + mu
+    uint32_t demo = kNone;  // demotion chunk (tiers >= 1); swapped under pool lock + mu
     // close_seq of the newest chunk recycled out of FIFO order (an older one was pinned and
     // skipped): the chunks of this FIFO closed before it are followed by a hole, see take_snapshot.
     uint64_t gap_seq = 0;
@@ -572,7 +572,7 @@ struct TierState {
     std::atomic<uint64_t> removed{0};
     // mu:
     uint32_t demo_off = 0;
-    std::mutex mu;           // serializes writers of the demotion chunk
+    std::mutex mu;  // serializes writers of the demotion chunk
 };
 
 struct Global {
@@ -620,7 +620,7 @@ struct Global {
     uint32_t next_unused = 0;
     uint32_t* exited_q = nullptr;  // ring of exited slot indices (reuse order)
     uint32_t exited_head = 0, exited_count = 0;
-    GraveEntry* grave = nullptr;   // ring of metadata of threads whose slot was reused
+    GraveEntry* grave = nullptr;  // ring of metadata of threads whose slot was reused
     uint32_t grave_cap = 0, grave_head = 0, grave_count = 0;
     std::atomic<uint32_t> active_threads{0};
     // Incremented (under the pool lock) whenever a slot becomes reusable: a thread that found the
@@ -658,19 +658,19 @@ struct Global {
     std::atomic<uint64_t> switch_self_recycle{0};  // reserve was empty: the app thread recycled
     std::atomic<uint64_t> switch_max_ticks{0};
     std::atomic<uint64_t> switch_over_100us{0};
-    std::atomic<uint64_t> switch_lock_timeouts{0};   // Try acquisitions of the pool lock that failed
-    std::atomic<uint64_t> switch_backoff_drops{0};   // events dropped without trying (R2 backoff)
-    std::atomic<uint64_t> cov_unlocked_updates{0};   // discard ranges applied without the pool lock
-    std::atomic<uint64_t> events_lost_demote{0};     // qualifying records lost mid-demotion
-    std::atomic<uint32_t> drain_max{0};              // longest closed-list drain (chunks)
+    std::atomic<uint64_t> switch_lock_timeouts{0};  // Try acquisitions of the pool lock that failed
+    std::atomic<uint64_t> switch_backoff_drops{0};  // events dropped without trying (R2 backoff)
+    std::atomic<uint64_t> cov_unlocked_updates{0};  // discard ranges applied without the pool lock
+    std::atomic<uint64_t> events_lost_demote{0};    // qualifying records lost mid-demotion
+    std::atomic<uint32_t> drain_max{0};             // longest closed-list drain (chunks)
     // Recycles whose per-thread bookkeeping (TierCoverage discard ranges / t_lost of multi-source
     // chunks) runs outside the pool lock: registered under the lock in the same hold as the take,
     // unregistered (release) once applied. Snapshots read them instead of waiting for the recycle.
     struct PendingRecycle {
         std::atomic<uint32_t> active{0};  // 1 while the bookkeeping is pending
         uint32_t tier = 0;                // tier the chunk left
-        uint8_t lost = 0;                 // 1: records lost (left the retained history), 0: discarded on entry to tier+1
-        uint64_t t_last = 0;              // newest end time in the chunk
+        uint8_t lost = 0;     // 1: records lost (left the retained history), 0: discarded on entry to tier+1
+        uint64_t t_last = 0;  // newest end time in the chunk
     };
     static constexpr uint32_t kPendingCap = 64;
     PendingRecycle pending[kPendingCap];
@@ -681,14 +681,14 @@ struct Global {
     std::thread service;
     std::mutex svc_mu;
     std::condition_variable svc_cv;
-    bool svc_stop = false;       // svc_mu
+    bool svc_stop = false;  // svc_mu
     // Set by writers when the free stack runs low (no syscall: writers never wake the service, it
     // polls with an adaptive period on os::ServiceTimer).
     std::atomic<bool> svc_need{false};
     os::ServiceTimer svc_timer;  // closed only with Global (release_global)
     std::atomic<bool> svc_running{false};
-    std::atomic<uint64_t> svc_passes{0};  // service loop iterations (diagnostics / tests)
-    std::atomic<bool> svc_paused{false};  // tests: suspend background demotion
+    std::atomic<uint64_t> svc_passes{0};        // service loop iterations (diagnostics / tests)
+    std::atomic<bool> svc_paused{false};        // tests: suspend background demotion
     std::atomic<bool> svc_stop_claimed{false};  // one caller of stop_service() joins/detaches
     std::atomic<bool> server_started{false};
 };
@@ -860,7 +860,12 @@ inline std::atomic<void (*)(uint32_t idx)> g_close_test_hook{nullptr};
 inline std::atomic<void (*)(uint32_t idx)> g_recycle_test_hook{nullptr};
 // Application-thread (Wait::Try) pool-lock acquisitions forced to fail, by site (TrySite bits).
 // TrySiteDiscardFlushDeep: discard ranges on entry to tier 2 or later (also TrySiteDiscardFlush).
-enum TrySite : uint32_t { TrySiteRecycle = 1, TrySiteDiscardFlush = 2, TrySiteDemoChunk = 4, TrySiteDiscardFlushDeep = 8 };
+enum TrySite : uint32_t {
+    TrySiteRecycle = 1,
+    TrySiteDiscardFlush = 2,
+    TrySiteDemoChunk = 4,
+    TrySiteDiscardFlushDeep = 8
+};
 inline std::atomic<uint32_t> g_try_fail_mask{0};
 
 // Suspends/resumes background tier maintenance (tests use this for deterministic checks).

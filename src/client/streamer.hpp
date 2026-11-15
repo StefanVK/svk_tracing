@@ -86,9 +86,9 @@ public:
     void pump(size_t high_water);
 
     // Periodic messages (live; the server decides the cadence).
-    void clock_sync();          // ClockSync with a fresh bracketed sample
-    void open_zones();          // OpenZone sets of tracks whose open-zone stack changed (~10 Hz)
-    void track_maintenance();   // TrackDef re-send on rename, TrackEnd for ended tracks (~1 Hz)
+    void clock_sync();         // ClockSync with a fresh bracketed sample
+    void open_zones();         // OpenZone sets of tracks whose open-zone stack changed (~10 Hz)
+    void track_maintenance();  // TrackDef re-send on rename, TrackEnd for ended tracks (~1 Hz)
 
     // Control replies (written immediately into out()).
     void pong(uint64_t token, uint64_t consumer_ns);
@@ -115,8 +115,8 @@ private:
     struct Gap {
         uint64_t lo, hi;  // seq range [lo, hi]; hi = ~0 for an open gap (upper end unknown)
         uint64_t t_from, t_to;
-        uint64_t ck;      // tier >= 1 chunks closed after this completion seq may hold the records
-        uint64_t pass;    // pass in which the gap was found
+        uint64_t ck;    // tier >= 1 chunks closed after this completion seq may hold the records
+        uint64_t pass;  // pass in which the gap was found
         uint64_t found = 0;
         uint64_t max_found = 0;
         uint64_t t_max_found = 0;
@@ -125,16 +125,16 @@ private:
     struct Src {
         // Seqs here (cursor, Gap::lo/hi/max_found) are extended to 64 bits (ext_seq): record seqs are 40 bits and
         // wrap, so they are never compared directly.
-        uint64_t cursor = 0;   // highest seq streamed (or passed by the level filter)
-        uint64_t last_t = 0;   // end time of the record at cursor
+        uint64_t cursor = 0;  // highest seq streamed (or passed by the level filter)
+        uint64_t last_t = 0;  // end time of the record at cursor
         uint64_t ck = 0;
-        bool baseline = false; // cursor is meaningful (gaps can be detected)
+        bool baseline = false;  // cursor is meaningful (gaps can be detected)
         // Thread exit (see "Exited threads" in the header comment).
         ExitState exit = ExitState::None;
         bool final_known = false;  // final_seq40 is the thread's last assigned seq
         uint64_t final_seq40 = 0;
         uint64_t t_exit = 0;
-        uint64_t exit_pass = 0;    // pass_ when the exit was observed
+        uint64_t exit_pass = 0;  // pass_ when the exit was observed
         std::vector<Gap> gaps;
     };
     struct ExitCand {
@@ -196,7 +196,8 @@ private:
     };
     struct OpenKeyHash {
         size_t operator()(const OpenKey& k) const noexcept {
-            uint64_t h = k.track * 0x9E3779B97F4A7C15ull ^ (k.t_begin + 0x632BE59BD9B4E019ull) ^ (uint64_t(k.depth) << 48);
+            uint64_t h =
+                k.track * 0x9E3779B97F4A7C15ull ^ (k.t_begin + 0x632BE59BD9B4E019ull) ^ (uint64_t(k.depth) << 48);
             h ^= h >> 29;
             return static_cast<size_t>(h * 0xBF58476D1CE4E5B9ull);
         }
@@ -207,22 +208,22 @@ private:
 
     // live
     uint64_t pass_ = 0;
-    uint64_t t0_cursor_ = 0;                 // completion seq of the newest tier-0 chunk handled
-    LRef t0_anchor_{kNone, 0, 0, 0};         // that chunk (continue the FIFO walk after it)
-    LRef t0_visit_{kNone, 0, 0, 0};          // last tier-0 entry visited by list_tier0_new
-    uint64_t t0_visits_ = 0;                 // entries visited in the current process_tier0 call
-    std::vector<ChunkPos> pos_;              // per chunk index: streamed offset of generation gen
+    uint64_t t0_cursor_ = 0;          // completion seq of the newest tier-0 chunk handled
+    LRef t0_anchor_{kNone, 0, 0, 0};  // that chunk (continue the FIFO walk after it)
+    LRef t0_visit_{kNone, 0, 0, 0};   // last tier-0 entry visited by list_tier0_new
+    uint64_t t0_visits_ = 0;          // entries visited in the current process_tier0 call
+    std::vector<ChunkPos> pos_;       // per chunk index: streamed offset of generation gen
     std::unordered_map<uint64_t, Src> srcs_;
     uint64_t cache_src_ = 0;
     Src* cache_src_ptr_ = nullptr;  // srcs_[cache_src_]; reset whenever srcs_ entries are erased
-    uint64_t gap_count_ = 0;                 // gaps pending recovery (all sources)
+    uint64_t gap_count_ = 0;        // gaps pending recovery (all sources)
     uint32_t recovery_postponed_ = 0;
     std::vector<uint8_t> buf_;
     std::vector<LRef> wl_, fl_, rl_;
     // exited threads
-    std::vector<uint64_t> exit_seen_;        // per thread slot: track whose exit was observed (0 = none)
+    std::vector<uint64_t> exit_seen_;  // per thread slot: track whose exit was observed (0 = none)
     std::vector<ExitCand> exit_cand_;
-    uint32_t pending_exits_ = 0;             // sources in ExitState::Pending
+    uint32_t pending_exits_ = 0;  // sources in ExitState::Pending
 
     // open zones: last set sent per track
     std::unordered_map<uint64_t, std::vector<OpenZoneInfo>> open_sent_;

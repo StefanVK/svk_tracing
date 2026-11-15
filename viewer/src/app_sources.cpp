@@ -58,14 +58,14 @@ void App::add_synthetic(const SynthOptions& o) {
     SynthUi s;
     s.source = model_.add_manual_source(o.realtime ? "synthetic (realtime)" : "synthetic");
     const SourceId src = s.source;
-    s.gen = std::make_unique<SynthGenerator>(o, [this, src](uint32_t sid, std::vector<uint8_t>&& b) {
-        model_.feed(src, sid, b.data(), b.size());
-    });
+    s.gen = std::make_unique<SynthGenerator>(
+        o, [this, src](uint32_t sid, std::vector<uint8_t>&& b) { model_.feed(src, sid, b.data(), b.size()); });
     s.start_ns = monotonic_ns();
     if (o.realtime) timeline_.follow_live = true;
     synths_.push_back(std::move(s));
     log(o.realtime ? "started realtime synthetic data (demo)"
-                   : "generating " + format_count(o.zones) + " synthetic zones in " + std::to_string(o.streams) + " processes");
+                   : "generating " + format_count(o.zones) + " synthetic zones in " + std::to_string(o.streams) +
+                         " processes");
 }
 
 bool App::is_endless_source(SourceId id) const {
@@ -95,7 +95,8 @@ void App::pump_sources() {
         const uint64_t t0 = monotonic_ns();
         const bool more = s.gen->step(s.zones_per_frame);
         const double ms = double(monotonic_ns() - t0) / 1e6;
-        if (ms > 0.05) s.zones_per_frame = std::clamp<uint64_t>(uint64_t(double(s.zones_per_frame) * 3.0 / ms), 2000, 2000000);
+        if (ms > 0.05)
+            s.zones_per_frame = std::clamp<uint64_t>(uint64_t(double(s.zones_per_frame) * 3.0 / ms), 2000, 2000000);
         if (!more) {
             s.gen->finish();
             model_.end_manual_source(s.source);
@@ -106,7 +107,9 @@ void App::pump_sources() {
     // Connection responses and rates.
     for (SessionUi& s : sessions_) {
         for (auto& r : s.conn->take_responses()) {
-            const char* st = r.status == proto::ResponseStatus::Ok ? "ok" : r.status == proto::ResponseStatus::Refused ? "refused" : "failed";
+            const char* st = r.status == proto::ResponseStatus::Ok        ? "ok"
+                             : r.status == proto::ResponseStatus::Refused ? "refused"
+                                                                          : "failed";
             std::string line = "save request #" + std::to_string(r.request_id) + " " + st + ": " + r.message;
             s.responses.push_back(line);
             log(s.endpoint + ": " + line);
@@ -142,7 +145,8 @@ void App::draw_sources_panel() {
                 bool connected = false;
                 for (const auto& s : sessions_) {
                     const ConnState st = s.conn->status().state;
-                    if (s.endpoint == p.endpoint() && st != ConnState::Closed && st != ConnState::Failed) connected = true;
+                    if (s.endpoint == p.endpoint() && st != ConnState::Closed && st != ConnState::Failed)
+                        connected = true;
                 }
                 ImGui::BeginDisabled(connected);
                 if (ImGui::SmallButton(connected ? "connected" : "connect")) connect(p.endpoint());
@@ -152,16 +156,17 @@ void App::draw_sources_panel() {
                 ImGui::SameLine();
                 ImGui::TextDisabled("pid %u  %s%s", p.ann.pid, p.endpoint().c_str(), p.ann.busy ? "  (busy)" : "");
                 if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("host %s\ninstance %016" PRIx64 "\nclock domain %s\nvia %s%s", p.ann.host_name.c_str(),
-                                      p.ann.instance_id, p.ann.clock_domain_id.c_str(), p.via_multicast ? "multicast " : "",
-                                      p.via_registry ? "registry" : "");
+                    ImGui::SetTooltip("host %s\ninstance %016" PRIx64 "\nclock domain %s\nvia %s%s",
+                                      p.ann.host_name.c_str(), p.ann.instance_id, p.ann.clock_domain_id.c_str(),
+                                      p.via_multicast ? "multicast " : "", p.via_registry ? "registry" : "");
                 ImGui::PopID();
             }
             const std::string err = discovery_->multicast_error();
             if (!err.empty()) ImGui::TextDisabled("multicast: %s", err.c_str());
         }
         ImGui::SetNextItemWidth(-fs * 5.5f);
-        const bool enter = ImGui::InputText("##endpoint", connect_buf_, sizeof(connect_buf_), ImGuiInputTextFlags_EnterReturnsTrue);
+        const bool enter =
+            ImGui::InputText("##endpoint", connect_buf_, sizeof(connect_buf_), ImGuiInputTextFlags_EnterReturnsTrue);
         ImGui::SameLine();
         if (ImGui::Button("Connect") || enter) connect(connect_buf_);
     }
@@ -173,7 +178,8 @@ void App::draw_sources_panel() {
             SessionUi& s = sessions_[i];
             ImGui::PushID(static_cast<int>(i) + 1000);
             const ConnectionStatus st = s.conn->status();
-            const bool active = st.state == ConnState::Connecting || st.state == ConnState::Handshake || st.state == ConnState::Streaming;
+            const bool active = st.state == ConnState::Connecting || st.state == ConnState::Handshake ||
+                                st.state == ConnState::Streaming;
             const ImVec4 sc = st.state == ConnState::Streaming ? ImVec4(0.4f, 0.9f, 0.4f, 1)
                               : st.state == ConnState::Failed  ? ImVec4(1, 0.4f, 0.4f, 1)
                                                                : ImVec4(0.9f, 0.8f, 0.4f, 1);
@@ -184,7 +190,8 @@ void App::draw_sources_panel() {
             ImGui::TextDisabled("%s", s.endpoint.c_str());
             if (!st.error.empty()) ImGui::TextColored(ImVec4(1, 0.5f, 0.5f, 1), "%s", st.error.c_str());
             if (st.goodbye) ImGui::TextDisabled("producer shut down (Goodbye)");
-            ImGui::Text("%s ev/s  %s/s", format_count(uint64_t(s.events_per_s)).c_str(), format_bytes(uint64_t(s.bytes_per_s)).c_str());
+            ImGui::Text("%s ev/s  %s/s", format_count(uint64_t(s.events_per_s)).c_str(),
+                        format_bytes(uint64_t(s.bytes_per_s)).c_str());
             if (!st.history_done && active) {
                 ImGui::SameLine();
                 ImGui::TextDisabled("(receiving history)");
@@ -198,19 +205,22 @@ void App::draw_sources_panel() {
             for (uint32_t sx : si.streams)
                 if (sx < model_.streams().size()) dropped += model_.stream(sx).dropped_count();
             if (dropped || st.backpressure_events)
-                ImGui::TextColored(ImVec4(1, 0.6f, 0.4f, 1), "dropped %s, backpressure x%" PRIu64, format_count(dropped).c_str(),
-                                   st.backpressure_events);
+                ImGui::TextColored(ImVec4(1, 0.6f, 0.4f, 1), "dropped %s, backpressure x%" PRIu64,
+                                   format_count(dropped).c_str(), st.backpressure_events);
             if (st.offset_valid)
-                ImGui::TextDisabled("ping offset %s, rtt %s%s (%zu pongs)", format_duration_precise(st.offset_ns).c_str(),
-                                    format_duration(int64_t(st.rtt_ns)).c_str(), st.offset_frozen ? "" : " (settling)", st.pongs);
+                ImGui::TextDisabled(
+                    "ping offset %s, rtt %s%s (%zu pongs)", format_duration_precise(st.offset_ns).c_str(),
+                    format_duration(int64_t(st.rtt_ns)).c_str(), st.offset_frozen ? "" : " (settling)", st.pongs);
             for (uint32_t sx : si.streams) {
                 if (sx >= model_.streams().size()) continue;
                 const Stream& sm = model_.stream(sx);
-                ImGui::TextDisabled("alignment: %s%s", align_method_name(sm.alignment.method), sm.alignment.approximate ? " (approx.)" : "");
+                ImGui::TextDisabled("alignment: %s%s", align_method_name(sm.alignment.method),
+                                    sm.alignment.approximate ? " (approx.)" : "");
                 if (st.refinement_available) {
                     ImGui::SameLine();
                     if (ImGui::SmallButton("apply refined offset")) model_.apply_alignment_refinement(sx);
-                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("A later ping had a much lower round trip; apply its offset (logged).");
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("A later ping had a much lower round trip; apply its offset (logged).");
                 }
             }
             if (active) {
@@ -229,10 +239,10 @@ void App::draw_sources_panel() {
                 ImGui::SameLine();
                 if (ImGui::SmallButton("Save on producer")) {
                     uint32_t rid = 0;
-                    if (s.conn->save_request(s.format == 0 ? proto::SaveFormat::Native : proto::SaveFormat::ChromeJson, s.tag, &rid))
+                    if (s.conn->save_request(s.format == 0 ? proto::SaveFormat::Native : proto::SaveFormat::ChromeJson,
+                                             s.tag, &rid))
                         log(s.endpoint + ": save request #" + std::to_string(rid) + " sent");
-                    else
-                        log(s.endpoint + ": save request not possible");
+                    else log(s.endpoint + ": save request not possible");
                 }
                 ImGui::EndDisabled();
                 if (!can_save && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
@@ -281,7 +291,9 @@ void App::draw_sources_panel() {
                 ImGui::SameLine();
                 ImGui::TextDisabled("%s, %zu stream%s%s", format_bytes(si.bytes).c_str(), si.streams.size(),
                                     si.streams.size() == 1 ? "" : "s",
-                                    si.done ? "" : is_endless_source(si.id) ? " (streaming)" : " (loading)");
+                                    si.done                    ? ""
+                                    : is_endless_source(si.id) ? " (streaming)"
+                                                               : " (loading)");
             }
             if (!si.error.empty()) ImGui::TextColored(ImVec4(1, 0.6f, 0.4f, 1), "%s", si.error.c_str());
             ImGui::PopID();
@@ -298,19 +310,26 @@ void App::draw_sources_panel() {
             if (ImGui::Checkbox("##vis", &vis)) timeline_.set_stream_visible(si, vis);
             ImGui::SameLine();
             const ImVec2 p = ImGui::GetCursorScreenPos();
-            ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(p.x, p.y + 3), ImVec2(p.x + 4, p.y + fs + 1), col32(timeline_.stream_color(si)));
+            ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(p.x, p.y + 3), ImVec2(p.x + 4, p.y + fs + 1),
+                                                      col32(timeline_.stream_color(si)));
             ImGui::Dummy(ImVec2(6, 1));
             ImGui::SameLine();
-            const bool open = ImGui::TreeNodeEx("##proc", ImGuiTreeNodeFlags_SpanAvailWidth, "%s", s.display_name().c_str());
+            const bool open =
+                ImGui::TreeNodeEx("##proc", ImGuiTreeNodeFlags_SpanAvailWidth, "%s", s.display_name().c_str());
             if (open) {
                 ImGui::TextDisabled("%s  |  %s", s.info.host_name.c_str(), s.info.client_library.c_str());
-                ImGui::TextDisabled("%s zones, %s events%s", format_count(s.zone_count()).c_str(), format_count(s.event_count()).c_str(),
-                                    s.live ? ", live" : "");
-                if (s.dropped_count()) ImGui::TextColored(ImVec4(1, 0.6f, 0.4f, 1), "%s records dropped by the producer", format_count(s.dropped_count()).c_str());
-                if (s.malformed_count()) ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), "%s malformed records skipped", format_count(s.malformed_count()).c_str());
+                ImGui::TextDisabled("%s zones, %s events%s", format_count(s.zone_count()).c_str(),
+                                    format_count(s.event_count()).c_str(), s.live ? ", live" : "");
+                if (s.dropped_count())
+                    ImGui::TextColored(ImVec4(1, 0.6f, 0.4f, 1), "%s records dropped by the producer",
+                                       format_count(s.dropped_count()).c_str());
+                if (s.malformed_count())
+                    ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), "%s malformed records skipped",
+                                       format_count(s.malformed_count()).c_str());
                 ImGui::Text("alignment: %s", align_method_name(s.alignment.method));
                 ImGui::SameLine();
-                ImGui::TextDisabled("%s%s", format_duration_precise(s.alignment.offset_ns).c_str(), s.alignment.approximate ? " approx." : "");
+                ImGui::TextDisabled("%s%s", format_duration_precise(s.alignment.offset_ns).c_str(),
+                                    s.alignment.approximate ? " approx." : "");
                 if (s.alignment.method == proto::AlignMethod::Ping) {
                     ImGui::SameLine();
                     ImGui::TextDisabled("rtt %s", format_duration(int64_t(s.alignment.rtt_ns)).c_str());
@@ -327,7 +346,8 @@ void App::draw_sources_panel() {
                 ImGui::SameLine();
                 if (ImGui::SmallButton("down")) timeline_.move_stream(si, +1);
                 ImGui::SameLine();
-                if (s.alignment.method == proto::AlignMethod::Manual && ImGui::SmallButton("auto alignment")) model_.reset_alignment(si);
+                if (s.alignment.method == proto::AlignMethod::Manual && ImGui::SmallButton("auto alignment"))
+                    model_.reset_alignment(si);
                 ImGui::TreePop();
             }
             ImGui::PopID();

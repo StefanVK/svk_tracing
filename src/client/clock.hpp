@@ -65,9 +65,9 @@ double calibrate_tsc(int duration_ms) noexcept;
 // Thread-safe (small mutex).
 class ClockLog {
 public:
-    static constexpr uint32_t kFine = 600;       // 100 ms spacing, 60 s
-    static constexpr uint32_t kMedium = 360;     // 10 s spacing, 1 h
-    static constexpr uint32_t kCoarse = 1024;    // 60 s spacing, ~17 h
+    static constexpr uint32_t kFine = 600;               // 100 ms spacing, 60 s
+    static constexpr uint32_t kMedium = 360;             // 10 s spacing, 1 h
+    static constexpr uint32_t kCoarse = 1024;            // 60 s spacing, ~17 h
     static constexpr uint64_t kPeriodNs = 100000000ull;  // add_periodic cadence expected from the service thread
 
     void set_init(const Sample& s);

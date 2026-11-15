@@ -33,10 +33,10 @@ struct ConnectionOptions {
     size_t max_queue_bytes = 128u << 20;  // backpressure threshold for undelivered batches
     size_t recv_chunk = 1u << 20;         // bytes per recv() call
     int connect_timeout_ms = 3000;
-    int ping_interval_ms = 1000;          // PROTOCOL: <= 2000; 1000 recommended
-    int initial_ping_count = 4;           // fast pings right after the handshake (>= 4 per PROTOCOL 2.3)
+    int ping_interval_ms = 1000;  // PROTOCOL: <= 2000; 1000 recommended
+    int initial_ping_count = 4;   // fast pings right after the handshake (>= 4 per PROTOCOL 2.3)
     int initial_ping_spacing_ms = 20;
-    int send_timeout_ms = 5000;           // give up on a send that makes no progress for this long
+    int send_timeout_ms = 5000;  // give up on a send that makes no progress for this long
     // Fail the connection when the producer sent nothing for this long while we were reading (producers send a
     // ClockSync at least once per second and answer every Ping, PROTOCOL 2.2 / 3). Time spent not reading because
     // our own queue is full (backpressure) does not count. <= 0 disables the check.
@@ -44,7 +44,8 @@ struct ConnectionOptions {
 };
 
 // Parses "host", "host:port", "[v6]:port" is not supported (IPv4 only). Returns false on syntax error.
-bool parse_host_port(const std::string& s, std::string& host, uint16_t& port, uint16_t default_port = proto::kDefaultPort);
+bool parse_host_port(const std::string& s, std::string& host, uint16_t& port,
+                     uint16_t default_port = proto::kDefaultPort);
 
 struct HelloInfo {
     uint16_t protocol_version = 0;
@@ -67,13 +68,13 @@ const char* conn_state_name(ConnState s);
 
 struct ConnectionStatus {
     ConnState state = ConnState::Idle;
-    std::string error;            // set when Failed (or on a non-fatal producer Error message)
+    std::string error;  // set when Failed (or on a non-fatal producer Error message)
     bool have_hello = false;
     HelloInfo hello;
     bool history_done = false;
-    bool goodbye = false;         // producer announced shutdown
+    bool goodbye = false;  // producer announced shutdown
     bool have_clock = false;
-    ClockSample last_clock;       // most recent ClockSync / Pong sample
+    ClockSample last_clock;  // most recent ClockSync / Pong sample
     uint64_t bytes_received = 0;
     uint64_t messages_received = 0;
     uint64_t batches_queued = 0;
@@ -147,8 +148,8 @@ private:
     std::atomic<bool> started_{false};
     std::atomic<bool> thread_done_{false};
 
-    mutable std::mutex mu_;            // guards everything below
-    std::condition_variable cv_;       // signalled on pop (space) and push (data)
+    mutable std::mutex mu_;       // guards everything below
+    std::condition_variable cv_;  // signalled on pop (space) and push (data)
     std::deque<Batch> queue_;
     size_t queue_bytes_ = 0;
     std::vector<std::vector<uint8_t>> outgoing_;

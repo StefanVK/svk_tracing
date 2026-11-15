@@ -146,7 +146,10 @@ public:
     // Returns false (and removes the message) if it exceeds kMaxMessageSize.
     bool end_message(size_t token) {
         size_t size = out_.size() - token - 4;
-        if (size > kMaxMessageSize) { out_.resize(token); return false; }
+        if (size > kMaxMessageSize) {
+            out_.resize(token);
+            return false;
+        }
         patch_u32(token, static_cast<uint32_t>(size));
         return true;
     }
@@ -161,7 +164,10 @@ public:
     // Producers must truncate payloads beforehand; this is a safety net that keeps the stream parseable.
     bool end_record(size_t token) {
         size_t body = out_.size() - token - 2;
-        if (body > kMaxRecordBody) { out_.resize(token - 1); return false; }
+        if (body > kMaxRecordBody) {
+            out_.resize(token - 1);
+            return false;
+        }
         patch_u16(token, static_cast<uint16_t>(body));
         return true;
     }
@@ -189,27 +195,64 @@ public:
     Reader() = default;
     Reader(const uint8_t* data, size_t size) : p_(data), end_(data + size) {}
 
-    uint8_t u8() { uint8_t v = 0; get(&v, 1); return v; }
-    uint16_t u16() { uint16_t v = 0; get(&v, 2); return v; }
-    uint32_t u32() { uint32_t v = 0; get(&v, 4); return v; }
-    uint64_t u64() { uint64_t v = 0; get(&v, 8); return v; }
-    int64_t i64() { int64_t v = 0; get(&v, 8); return v; }
-    double f64() { double v = 0; get(&v, 8); return v; }
+    uint8_t u8() {
+        uint8_t v = 0;
+        get(&v, 1);
+        return v;
+    }
+    uint16_t u16() {
+        uint16_t v = 0;
+        get(&v, 2);
+        return v;
+    }
+    uint32_t u32() {
+        uint32_t v = 0;
+        get(&v, 4);
+        return v;
+    }
+    uint64_t u64() {
+        uint64_t v = 0;
+        get(&v, 8);
+        return v;
+    }
+    int64_t i64() {
+        int64_t v = 0;
+        get(&v, 8);
+        return v;
+    }
+    double f64() {
+        double v = 0;
+        get(&v, 8);
+        return v;
+    }
     std::string_view str() {
         uint16_t n = u16();
-        if (!ok_ || remaining() < n) { ok_ = false; return {}; }
+        if (!ok_ || remaining() < n) {
+            ok_ = false;
+            return {};
+        }
         std::string_view s(reinterpret_cast<const char*>(p_), n);
         p_ += n;
         return s;
     }
     Reader sub(size_t n) {
-        if (!ok_ || remaining() < n) { ok_ = false; p_ = end_; Reader bad; bad.ok_ = false; return bad; }
+        if (!ok_ || remaining() < n) {
+            ok_ = false;
+            p_ = end_;
+            Reader bad;
+            bad.ok_ = false;
+            return bad;
+        }
         Reader r(p_, n);
         p_ += n;
         return r;
     }
     void skip(size_t n) {
-        if (remaining() < n) { ok_ = false; p_ = end_; return; }
+        if (remaining() < n) {
+            ok_ = false;
+            p_ = end_;
+            return;
+        }
         p_ += n;
     }
     size_t remaining() const { return static_cast<size_t>(end_ - p_); }
@@ -219,7 +262,11 @@ public:
 
 private:
     void get(void* v, size_t n) {
-        if (!ok_ || remaining() < n) { ok_ = false; p_ = end_; return; }
+        if (!ok_ || remaining() < n) {
+            ok_ = false;
+            p_ = end_;
+            return;
+        }
         std::memcpy(v, p_, n);
         p_ += n;
     }

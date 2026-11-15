@@ -34,8 +34,8 @@ uint64_t budget_mib_to_bytes(float mib) {
 }
 
 // Scripts the embedded Roboto covers: Latin (incl. extended and Vietnamese), Greek, Cyrillic, punctuation, symbols.
-const ImWchar kRobotoRanges[] = {0x0020, 0x024F, 0x0370, 0x03FF, 0x0400, 0x052F, 0x1E00, 0x1EFF, 0x2000, 0x206F,
-                                 0x20A0, 0x20CF, 0x2100, 0x214F, 0x2190, 0x21FF, 0x2200, 0x22FF, 0xFFFD, 0xFFFD, 0};
+const ImWchar kRobotoRanges[] = {0x0020, 0x024F, 0x0370, 0x03FF, 0x0400, 0x052F, 0x1E00, 0x1EFF, 0x2000, 0x206F, 0x20A0,
+                                 0x20CF, 0x2100, 0x214F, 0x2190, 0x21FF, 0x2200, 0x22FF, 0xFFFD, 0xFFFD, 0};
 // Merged from a system font when one is installed: Hebrew, Arabic (drawn left to right, without shaping).
 const ImWchar kRtlRanges[] = {0x0590, 0x05FF, 0x0600, 0x06FF, 0};
 
@@ -60,8 +60,8 @@ void add_ui_fonts(float px, bool system_fallbacks) {
     cfg.FontDataOwnedByAtlas = false;  // the TTF lives in static storage
     cfg.OversampleH = 2;
     cfg.OversampleV = 1;
-    ImFont* f = io.Fonts->AddFontFromMemoryTTF(const_cast<unsigned char*>(kFontRoboto), static_cast<int>(kFontRobotoSize), px,
-                                               &cfg, kRobotoRanges);
+    ImFont* f = io.Fonts->AddFontFromMemoryTTF(const_cast<unsigned char*>(kFontRoboto),
+                                               static_cast<int>(kFontRobotoSize), px, &cfg, kRobotoRanges);
     if (!f) {
         ImFontConfig dc;
         dc.SizePixels = px;
@@ -75,12 +75,12 @@ void add_ui_fonts(float px, bool system_fallbacks) {
     merge.MergeMode = true;
     merge.OversampleH = 1;
     merge.OversampleV = 1;
-    if (const char* cjk = first_font({"C:/Windows/Fonts/msyh.ttc", "C:/Windows/Fonts/msyh.ttf", "C:/Windows/Fonts/YuGothM.ttc",
-                                      "C:/Windows/Fonts/simsun.ttc", "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-                                      "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-                                      "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
-                                      "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
-                                      "/System/Library/Fonts/Hiragino Sans GB.ttc"}))
+    if (const char* cjk = first_font(
+            {"C:/Windows/Fonts/msyh.ttc", "C:/Windows/Fonts/msyh.ttf", "C:/Windows/Fonts/YuGothM.ttc",
+             "C:/Windows/Fonts/simsun.ttc", "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+             "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+             "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+             "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", "/System/Library/Fonts/Hiragino Sans GB.ttc"}))
         io.Fonts->AddFontFromFileTTF(cjk, px, &merge, io.Fonts->GetGlyphRangesChineseSimplifiedCommon());
     if (const char* rtl = first_font({"C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/arial.ttf",
                                       "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
@@ -144,7 +144,9 @@ App::App(const AppOptions& opt) : opt_(opt), model_(ModelOptions{}), timeline_(m
         DiscoveryOptions d;
         d.multicast = opt_.multicast;
         discovery_ = std::make_unique<Discovery>(d);
-        if (!discovery_->start() && opt_.multicast) log("discovery: multicast unavailable (" + discovery_->multicast_error() + "); using the local registry only");
+        if (!discovery_->start() && opt_.multicast)
+            log("discovery: multicast unavailable (" + discovery_->multicast_error() +
+                "); using the local registry only");
     }
 }
 
@@ -221,7 +223,8 @@ void App::frame() {
     }
     // Memory accounting walks all tracks and lanes: refresh it once per second, or sooner (100 ms) while data is
     // arriving - but never spend more than ~2 % of the time on it (models with very many tracks).
-    const uint64_t mem_gap = std::max<uint64_t>(last_ingest_.bytes > 0 ? 100000000ull : 1000000000ull, memory_cost_ns_ * 50);
+    const uint64_t mem_gap =
+        std::max<uint64_t>(last_ingest_.bytes > 0 ? 100000000ull : 1000000000ull, memory_cost_ns_ * 50);
     if (t_frame - memory_ns_ >= mem_gap) {
         const uint64_t t_mem = monotonic_ns();  // the walk alone: not the save / ingest work of this frame
         memory_usage_ = model_.memory_usage();
@@ -239,8 +242,9 @@ void App::frame() {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0);
     ImGui::Begin("##main", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |
-                     ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_MenuBar | ImGuiWindowFlags_NoBringToFrontOnFocus |
-                     ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoScrollbar);
+                     ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_MenuBar |
+                     ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoScrollWithMouse |
+                     ImGuiWindowFlags_NoScrollbar);
     ImGui::PopStyleVar(2);
     draw_menu_bar();
     draw_toolbar();
@@ -259,7 +263,8 @@ void App::frame() {
         ImGui::SameLine(0, 0);
     }
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-    ImGui::BeginChild("##right", ImVec2(0, main_h), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    ImGui::BeginChild("##right", ImVec2(0, main_h), ImGuiChildFlags_None,
+                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     ImGui::PopStyleVar();
     {
         const ImVec2 ra = ImGui::GetContentRegionAvail();
@@ -370,7 +375,8 @@ void App::draw_menu_bar() {
             tl.fit_all(true);
         }
         ImGui::MenuItem("Follow live", "L", &tl.follow_live);
-        if (ImGui::MenuItem("Zoom to range", "Z", false, tl.has_range())) tl.zoom_to(tl.range_begin(), tl.range_end(), true);
+        if (ImGui::MenuItem("Zoom to range", "Z", false, tl.has_range()))
+            tl.zoom_to(tl.range_begin(), tl.range_end(), true);
         ImGui::Separator();
         ImGui::MenuItem("All flows in view", "G", &tl.settings.all_flows_in_view);
         ImGui::MenuItem("Fiber slices on threads", nullptr, &tl.settings.show_fiber_slices);
@@ -382,7 +388,8 @@ void App::draw_menu_bar() {
             for (uint32_t si : tl.stream_order()) {
                 if (si >= model_.streams().size()) continue;
                 bool vis = tl.stream_visible(si);
-                if (ImGui::MenuItem(model_.stream(si).display_name().c_str(), nullptr, &vis)) tl.set_stream_visible(si, vis);
+                if (ImGui::MenuItem(model_.stream(si).display_name().c_str(), nullptr, &vis))
+                    tl.set_stream_visible(si, vis);
             }
             ImGui::EndMenu();
         }
@@ -449,15 +456,16 @@ void App::draw_status_bar() {
     uint64_t live = 0;
     for (const auto& s : model_.streams())
         if (s->live) ++live;
-    std::snprintf(buf, sizeof(buf),
-                  "%zu processes (%llu live)  |  %s zones  |  %s events  |  model %s%s  |  ingest %s/s, %.1f ms/frame%s  |  "
-                  "%.0f fps (%.1f ms)  |  %u rows, %u items",
-                  model_.streams().size(), static_cast<unsigned long long>(live), format_count(model_.total_zones()).c_str(),
-                  format_count(model_.total_events()).c_str(), format_bytes(memory_usage_).c_str(),
-                  memory_budget_mb_ > 0 ? (" / " + format_bytes(budget_mib_to_bytes(memory_budget_mb_))).c_str() : "",
-                  format_bytes(uint64_t(ingest_rate_bps_)).c_str(), last_ingest_.ms, last_ingest_.pending ? " (behind)" : "",
-                  double(io.Framerate), io.Framerate > 0 ? 1000.0 / double(io.Framerate) : 0.0, timeline_.stats().rows_drawn,
-                  timeline_.stats().items);
+    std::snprintf(
+        buf, sizeof(buf),
+        "%zu processes (%llu live)  |  %s zones  |  %s events  |  model %s%s  |  ingest %s/s, %.1f ms/frame%s  |  "
+        "%.0f fps (%.1f ms)  |  %u rows, %u items",
+        model_.streams().size(), static_cast<unsigned long long>(live), format_count(model_.total_zones()).c_str(),
+        format_count(model_.total_events()).c_str(), format_bytes(memory_usage_).c_str(),
+        memory_budget_mb_ > 0 ? (" / " + format_bytes(budget_mib_to_bytes(memory_budget_mb_))).c_str() : "",
+        format_bytes(uint64_t(ingest_rate_bps_)).c_str(), last_ingest_.ms, last_ingest_.pending ? " (behind)" : "",
+        double(io.Framerate), io.Framerate > 0 ? 1000.0 / double(io.Framerate) : 0.0, timeline_.stats().rows_drawn,
+        timeline_.stats().items);
     ImGui::TextDisabled("%s", buf);
 }
 
@@ -494,14 +502,16 @@ void App::update_jobs() {
         } else {
             ++stats_stable_frames_;
         }
-        const bool params_changed = !(stats_desired_ == stats_.params()) || (!stats_.has_results() && !stats_.running());
+        const bool params_changed =
+            !(stats_desired_ == stats_.params()) || (!stats_.has_results() && !stats_.running());
         const bool settled = now - stats_desired_ns_ >= 150000000ull || stats_stable_frames_ >= 8;
         const bool data_changed = stats_data_version(model_) != stats_.data_version();
         // While the range changes continuously (follow-live, a long pan) the debounce never settles: then an idle
         // job is restarted at most once per second so the numbers still track the view.
         const bool throttle_ok = now - stats_started_ns_ >= 1000000000ull;
         if (!stats_.running() || params_changed) {
-            if ((params_changed && (settled || (!stats_.running() && throttle_ok))) || (!params_changed && data_changed && throttle_ok)) {
+            if ((params_changed && (settled || (!stats_.running() && throttle_ok))) ||
+                (!params_changed && data_changed && throttle_ok)) {
                 stats_.start(model_, stats_desired_);
                 stats_started_ns_ = now;
             }
@@ -563,7 +573,9 @@ void App::draw_dialogs() {
         const ImGuiViewport* vp = ImGui::GetMainViewport();
         ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f, vp->WorkPos.y + vp->WorkSize.y * 0.5f),
                                 ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-        ImGui::Begin("##saving", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings);
+        ImGui::Begin(
+            "##saving", nullptr,
+            ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings);
         ImGui::Text("Saving %s ...", pending_save_path_.c_str());
         ImGui::End();
     }
@@ -599,24 +611,31 @@ void App::draw_dialogs() {
         ImGui::End();
     }
     if (show_settings_) {
-        if (ImGui::Begin("Settings", &show_settings_, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
+        if (ImGui::Begin("Settings", &show_settings_,
+                         ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
             Timeline& tl = timeline_;
             float budget = float(opt_.ingest_budget_ms);
-            if (ImGui::SliderFloat("ingest budget (ms/frame)", &budget, 1.0f, 30.0f, "%.1f")) opt_.ingest_budget_ms = budget;
+            if (ImGui::SliderFloat("ingest budget (ms/frame)", &budget, 1.0f, 30.0f, "%.1f"))
+                opt_.ingest_budget_ms = budget;
             ImGui::SliderFloat("merge zones below (px)", &tl.settings.lod_px, 1.0f, 6.0f, "%.1f");
             int rows = int(tl.settings.max_fiber_rows);
-            if (ImGui::SliderInt("max fiber rows per process", &rows, 1, 64)) tl.settings.max_fiber_rows = uint32_t(rows);
+            if (ImGui::SliderInt("max fiber rows per process", &rows, 1, 64))
+                tl.settings.max_fiber_rows = uint32_t(rows);
             int depth = int(tl.settings.max_depth_shown);
-            if (ImGui::SliderInt("max depth shown (0 = all)", &depth, 0, 64)) tl.settings.max_depth_shown = uint32_t(depth);
+            if (ImGui::SliderInt("max depth shown (0 = all)", &depth, 0, 64))
+                tl.settings.max_depth_shown = uint32_t(depth);
             int flows = int(tl.settings.max_flows_in_view);
-            if (ImGui::SliderInt("max flows in view", &flows, 10, 5000)) tl.settings.max_flows_in_view = uint32_t(flows);
+            if (ImGui::SliderInt("max flows in view", &flows, 10, 5000))
+                tl.settings.max_flows_in_view = uint32_t(flows);
             if (ImGui::InputFloat("memory budget (MiB, 0 = none)", &memory_budget_mb_, 64, 1024, "%.0f")) {
                 // NaN and negative values become 0 (std::max returns its first argument for NaN); huge ones are
                 // clamped where the byte count still fits.
                 memory_budget_mb_ = std::min(std::max(0.0f, memory_budget_mb_), float(SIZE_MAX >> 20));
                 model_.set_memory_budget(budget_mib_to_bytes(memory_budget_mb_));
             }
-            ImGui::TextDisabled("The memory budget is enforced while live sources are attached:\nlow-level data is evicted first, then the oldest.");
+            ImGui::TextDisabled(
+                "The memory budget is enforced while live sources are attached:\nlow-level data is evicted first, then "
+                "the oldest.");
         }
         ImGui::End();
     }

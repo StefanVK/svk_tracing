@@ -130,7 +130,8 @@ bool FileDialog::draw() {
         ImGui::SameLine();
     }
     ImGui::SetNextItemWidth(-fs * 10);
-    if (ImGui::InputText("##dir", dir_buf_, sizeof(dir_buf_), ImGuiInputTextFlags_EnterReturnsTrue)) navigate(from_utf8(dir_buf_));
+    if (ImGui::InputText("##dir", dir_buf_, sizeof(dir_buf_), ImGuiInputTextFlags_EnterReturnsTrue))
+        navigate(from_utf8(dir_buf_));
     ImGui::SameLine();
     if (ImGui::Button("Refresh")) refresh();
     ImGui::SameLine();
@@ -189,7 +190,8 @@ bool FileDialog::draw() {
     // Footer.
     if (mode_ == Mode::Save) {
         ImGui::SetNextItemWidth(-fs * 12);
-        if (ImGui::InputText("file name", name_buf_, sizeof(name_buf_), ImGuiInputTextFlags_EnterReturnsTrue)) open_now = true;
+        if (ImGui::InputText("file name", name_buf_, sizeof(name_buf_), ImGuiInputTextFlags_EnterReturnsTrue))
+            open_now = true;
     } else {
         ImGui::SetNextItemWidth(-fs * 12);
         ImGui::InputText("or path", name_buf_, sizeof(name_buf_));

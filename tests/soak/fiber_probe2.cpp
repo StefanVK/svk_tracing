@@ -43,7 +43,9 @@ int main(int argc, char** argv) {
                 // ~800 creations per second
                 for (int i = 0; i < 8; ++i) {
                     auto f = std::make_unique<svkt::Fiber>("session " + std::to_string(k) + "/" + std::to_string(id++));
-                    { SVKT_FIBER_ZONE(*f, "rx"); }
+                    {
+                        SVKT_FIBER_ZONE(*f, "rx");
+                    }
                     live.emplace(Clock::now() + std::chrono::milliseconds(life_ms(rng)), std::move(f));
                     created.fetch_add(1);
                 }
@@ -63,8 +65,9 @@ int main(int argc, char** argv) {
     while (std::chrono::duration<double>(Clock::now() - t0).count() < secs) {
         std::this_thread::sleep_for(std::chrono::seconds(2));
         std::printf("t=%4.0f s created %8llu alive(stats) %5u checked-alive %8llu UNKNOWN-alive %8llu\n",
-                    std::chrono::duration<double>(Clock::now() - t0).count(), (unsigned long long)created.load(), svkt::stats().fibers,
-                    (unsigned long long)checked_alive.load(), (unsigned long long)unknown_alive.load());
+                    std::chrono::duration<double>(Clock::now() - t0).count(), (unsigned long long)created.load(),
+                    svkt::stats().fibers, (unsigned long long)checked_alive.load(),
+                    (unsigned long long)unknown_alive.load());
         std::fflush(stdout);
     }
     stop.store(true);

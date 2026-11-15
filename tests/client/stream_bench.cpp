@@ -161,7 +161,9 @@ RunResult run(uint16_t port, unsigned threads, double seconds, double target_rat
             while (!stop.load(std::memory_order_relaxed)) {
                 for (int k = 0; k < 256; ++k) {
                     const uint64_t a = svkt::now_ticks();
-                    { SVKT_ZONE("stream_bench_zone"); }
+                    {
+                        SVKT_ZONE("stream_bench_zone");
+                    }
                     const uint64_t b = svkt::now_ticks();
                     h.add(static_cast<double>(b - a) * npt);
                 }
@@ -200,7 +202,8 @@ RunResult run(uint16_t port, unsigned threads, double seconds, double target_rat
     r.mbps = static_cast<double>(cs.bytes.load() - bytes0) / dt_drain / 1e6;
     for (auto& h : hs) r.h.merge(h);
     // wait until the server noticed the disconnect
-    for (int i = 0; i < 200 && svkt::stats().client_connected; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    for (int i = 0; i < 200 && svkt::stats().client_connected; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
     return r;
 }
 
@@ -213,7 +216,8 @@ int main(int argc, char** argv) {
     bool baseline = false;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--seconds") && i + 1 < argc) seconds = std::atof(argv[++i]);
-        else if (!std::strcmp(argv[i], "--threads") && i + 1 < argc) threads = static_cast<unsigned>(std::atoi(argv[++i]));
+        else if (!std::strcmp(argv[i], "--threads") && i + 1 < argc)
+            threads = static_cast<unsigned>(std::atoi(argv[++i]));
         else if (!std::strcmp(argv[i], "--quick")) quick = true;
         else if (!std::strcmp(argv[i], "--baseline")) baseline = true;  // also run without a consumer
     }
@@ -225,7 +229,8 @@ int main(int argc, char** argv) {
     c.port = 0;
     if (!svkt::init(c)) return 1;
     const uint16_t port = svkt::stats().port;
-    std::printf("svkt_stream_bench: server on 127.0.0.1:%u, %u writer threads, %.1f s per run, pool %" PRIu64 " chunks\n",
+    std::printf("svkt_stream_bench: server on 127.0.0.1:%u, %u writer threads, %.1f s per run, pool %" PRIu64
+                " chunks\n",
                 port, threads, seconds, svkt::stats().chunks_total);
     std::printf("%12s %12s %12s %12s %8s %9s | zone cost ns: %6s %6s %7s %8s %9s\n", "target ev/s", "written/s",
                 "received", "lost(Drop)", "recv %", "MB/s", "p50", "p99", "p99.9", "p99.99", "max");
@@ -245,10 +250,12 @@ int main(int argc, char** argv) {
         }
     }
     const svkt::detail::SlowPathStats sp = svkt::detail::slow_path_stats();
-    std::printf("chunk switches %" PRIu64 ", self-recycled %" PRIu64 ", chunks dropped %" PRIu64 ", max switch %.0f us\n",
+    std::printf("chunk switches %" PRIu64 ", self-recycled %" PRIu64 ", chunks dropped %" PRIu64
+                ", max switch %.0f us\n",
                 sp.switches, sp.self_recycles, sp.chunks_dropped, sp.max_switch_ns / 1000.0);
     const svkt::detail::ServerDetails d = svkt::detail::server_details();
-    std::printf("server: records sent %" PRIu64 ", lost %" PRIu64 ", recovered %" PRIu64 ", recovery scans %" PRIu64 "\n",
+    std::printf("server: records sent %" PRIu64 ", lost %" PRIu64 ", recovered %" PRIu64 ", recovery scans %" PRIu64
+                "\n",
                 d.records_sent, d.records_lost, d.records_recovered, d.recovery_scans);
     std::printf("(zone cost percentiles are log2 bucket upper bounds; includes two now_ticks() calls)\n");
     svkt::shutdown();

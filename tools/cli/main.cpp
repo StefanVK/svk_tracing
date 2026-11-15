@@ -93,9 +93,7 @@ std::string fmt_ns(int64_t ns) {
     return buf;
 }
 
-double now_s() {
-    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-}
+double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
 // ---------------------------------------------------------------------------------------------------------------
 int cmd_discover(int argc, char** argv) {
@@ -119,7 +117,8 @@ int cmd_discover(int argc, char** argv) {
         std::printf("no producers found\n");
         return 0;
     }
-    std::printf("%-24s %-8s %-22s %-5s %-16s %-10s %s\n", "process", "pid", "endpoint", "busy", "instance", "via", "host");
+    std::printf("%-24s %-8s %-22s %-5s %-16s %-10s %s\n", "process", "pid", "endpoint", "busy", "instance", "via",
+                "host");
     for (const ProducerInfo& p : list) {
         char iid[24];
         std::snprintf(iid, sizeof(iid), "%016llx", static_cast<unsigned long long>(p.ann.instance_id));
@@ -192,7 +191,8 @@ int cmd_capture(int argc, char** argv) {
             for (size_t i = 0; i < conns.size(); ++i) {
                 ConnectionStatus st = conns[i]->status();
                 std::fprintf(stderr, "  %-22s %-10s %8.1f MiB  queue %5.1f MiB\n", conns[i]->endpoint().c_str(),
-                             conn_state_name(st.state), double(bytes[i]) / 1048576.0, double(st.queue_bytes) / 1048576.0);
+                             conn_state_name(st.state), double(bytes[i]) / 1048576.0,
+                             double(st.queue_bytes) / 1048576.0);
             }
         }
         if (!fw.ok()) break;
@@ -221,7 +221,7 @@ int cmd_capture(int argc, char** argv) {
                          st.hello.process_name.c_str(), st.hello.pid, double(bytes[i]) / 1048576.0,
                          align_method_name(a.method), fmt_ns(a.offset_ns).c_str(), a.approximate ? " (approx)" : "");
         } else {
-            const char* why = !st.error.empty()                  ? st.error.c_str()
+            const char* why = !st.error.empty()                   ? st.error.c_str()
                               : st.state == ConnState::Connecting ? "still connecting when the capture ended"
                               : st.state == ConnState::Handshake  ? "connected, but no Hello before the capture ended"
                                                                   : conn_state_name(st.state);
@@ -252,7 +252,8 @@ bool load_model(TraceModel& m, const std::string& path, double* seconds, bool pr
         if (progress && now_s() > next) {
             next += 2.0;
             const SourceInfo& si = m.sources()[id];
-            std::fprintf(stderr, "  loading %.0f%%\n", si.total_bytes ? 100.0 * double(si.bytes) / double(si.total_bytes) : 0.0);
+            std::fprintf(stderr, "  loading %.0f%%\n",
+                         si.total_bytes ? 100.0 * double(si.bytes) / double(si.total_bytes) : 0.0);
         }
     }
     m.ingest_all();
@@ -289,7 +290,8 @@ int cmd_convert(int argc, char** argv) {
         std::fprintf(stderr, "error: %s\n", err.c_str());
         return 1;
     }
-    std::fprintf(stderr, "wrote %s (%llu trace events)\n", out.c_str(), static_cast<unsigned long long>(ex.events_written()));
+    std::fprintf(stderr, "wrote %s (%llu trace events)\n", out.c_str(),
+                 static_cast<unsigned long long>(ex.events_written()));
     return 0;
 }
 
@@ -399,18 +401,23 @@ int cmd_info(int argc, char** argv) {
         for (const auto& f : s.frame_sets()) frames += f.marks.size();
         for (const auto& c : s.counters()) samples += c.samples().size();
         std::printf("  tracks %zu (%llu fibers), zones %llu, overflow %llu, open %llu, instants %llu, messages %zu\n",
-                    s.tracks().size(), static_cast<unsigned long long>(fibers), static_cast<unsigned long long>(s.zone_count()),
+                    s.tracks().size(), static_cast<unsigned long long>(fibers),
+                    static_cast<unsigned long long>(s.zone_count()),
                     static_cast<unsigned long long>(s.overflow_count()), static_cast<unsigned long long>(open),
                     static_cast<unsigned long long>(inst), s.messages().size());
-        std::printf("  frame sets %zu (%llu marks), counters %zu (%llu samples), dropped %llu, duplicates %llu, "
-                    "malformed %llu\n",
-                    s.frame_sets().size(), static_cast<unsigned long long>(frames), s.counters().size(),
-                    static_cast<unsigned long long>(samples), static_cast<unsigned long long>(s.dropped_count()),
-                    static_cast<unsigned long long>(s.duplicates_dropped()), static_cast<unsigned long long>(s.malformed_count()));
+        std::printf(
+            "  frame sets %zu (%llu marks), counters %zu (%llu samples), dropped %llu, duplicates %llu, "
+            "malformed %llu\n",
+            s.frame_sets().size(), static_cast<unsigned long long>(frames), s.counters().size(),
+            static_cast<unsigned long long>(samples), static_cast<unsigned long long>(s.dropped_count()),
+            static_cast<unsigned long long>(s.duplicates_dropped()),
+            static_cast<unsigned long long>(s.malformed_count()));
         if (tracks) {
             for (uint32_t ti : s.tracks()) {
                 const Track& t = m.track(ti);
-                const char* kind = t.kind == P::TrackKind::Thread ? "thread" : t.kind == P::TrackKind::Fiber ? "fiber" : "custom";
+                const char* kind = t.kind == P::TrackKind::Thread  ? "thread"
+                                   : t.kind == P::TrackKind::Fiber ? "fiber"
+                                                                   : "custom";
                 std::printf("    %-6s 0x%-12llx %-20s zones %-9llu depth %-3zu overflow rows %-2zu open %zu%s\n", kind,
                             static_cast<unsigned long long>(t.id), t.name.c_str(),
                             static_cast<unsigned long long>(t.zone_count()), t.depth_count(), t.overflow_lanes().size(),
@@ -438,12 +445,20 @@ int cmd_gen(int argc, char** argv) {
         };
         uint64_t tmp = 0;
         if (a == "-o" && i + 1 < argc) o.output = argv[++i];
-        else if (a == "--zones") { if (!num(o.zones)) return usage(); }
-        else if (a == "--streams") { if (!num(tmp) || tmp == 0 || tmp > 64) return usage(); o.streams = uint32_t(tmp); }
-        else if (a == "--threads") { if (!num(tmp) || tmp == 0 || tmp > 1024) return usage(); o.threads = uint32_t(tmp); }
-        else if (a == "--fibers") { if (!num(tmp) || tmp > 4096) return usage(); o.fibers = uint32_t(tmp); }
-        else if (a == "--seed") { if (!num(o.seed)) return usage(); }
-        else if (a == "--same-domain") o.foreign_domain = false;
+        else if (a == "--zones") {
+            if (!num(o.zones)) return usage();
+        } else if (a == "--streams") {
+            if (!num(tmp) || tmp == 0 || tmp > 64) return usage();
+            o.streams = uint32_t(tmp);
+        } else if (a == "--threads") {
+            if (!num(tmp) || tmp == 0 || tmp > 1024) return usage();
+            o.threads = uint32_t(tmp);
+        } else if (a == "--fibers") {
+            if (!num(tmp) || tmp > 4096) return usage();
+            o.fibers = uint32_t(tmp);
+        } else if (a == "--seed") {
+            if (!num(o.seed)) return usage();
+        } else if (a == "--same-domain") o.foreign_domain = false;
         else if (a == "--quiet") o.quiet = true;
         else return usage();
     }

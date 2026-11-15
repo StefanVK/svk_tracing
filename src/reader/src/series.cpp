@@ -133,8 +133,8 @@ ZoneLane::Pos ZoneLane::first_visible(int64_t t0) const {
     if (empty()) return end_pos();
     if (may_overlap_) return lower_bound_begin(sat_sub(t0, max_dur_));
     // Non-overlapping row: ends are sorted too, and a block's max_end is its last zone's end.
-    auto bit = std::lower_bound(blocks_.begin(), blocks_.end(), t0,
-                                [](const Block& b, int64_t tt) { return b.max_end < tt; });
+    auto bit =
+        std::lower_bound(blocks_.begin(), blocks_.end(), t0, [](const Block& b, int64_t tt) { return b.max_end < tt; });
     if (bit == blocks_.end()) return end_pos();
     auto it = std::lower_bound(bit->z.begin(), bit->z.end(), t0, [](const Zone& z, int64_t tt) { return z.end < tt; });
     Pos p{static_cast<uint32_t>(bit - blocks_.begin()), static_cast<uint32_t>(it - bit->z.begin())};

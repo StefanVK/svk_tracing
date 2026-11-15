@@ -661,7 +661,7 @@ uint64_t events_max_tick(const uint8_t* p, size_t n) {
         if (body > n - off) break;
         size_t at = SIZE_MAX;
         switch (static_cast<proto::Rec>(kind)) {
-            case proto::Rec::Zone: at = 21; break;        // t_end
+            case proto::Rec::Zone: at = 21; break;  // t_end
             case proto::Rec::Instant:
             case proto::Rec::Counter:
             case proto::Rec::Message:
@@ -1109,7 +1109,8 @@ void TraceModel::add_flow_point(FlowPointData fp, uint32_t epoch) {
                 const bool overlap = o.zone_begin < fp.zone_end && fp.zone_begin < o.zone_end;
                 return overlap && near(o.zone_begin, fp.zone_begin) && near(o.zone_end, fp.zone_end);
             }
-            if (e.epoch != epoch && near(o.t, fp.t) && near(o.zone_begin, fp.zone_begin) && near(o.zone_end, fp.zone_end))
+            if (e.epoch != epoch && near(o.t, fp.t) && near(o.zone_begin, fp.zone_begin) &&
+                near(o.zone_end, fp.zone_end))
                 near_copy = true;
             return false;
         };
@@ -1117,7 +1118,8 @@ void TraceModel::add_flow_point(FlowPointData fp, uint32_t epoch) {
         constexpr int kMaxScan = 256;  // hostile input: thousands of points at one time
         int scanned = 0;
         const int64_t hi = sat_add(fp.t, tol);
-        for (auto p = index.lower_bound(sat_sub(fp.t, tol)); index.valid(p) && scanned < kMaxScan; index.next(p), ++scanned) {
+        for (auto p = index.lower_bound(sat_sub(fp.t, tol)); index.valid(p) && scanned < kMaxScan;
+             index.next(p), ++scanned) {
             const FlowIndexEntry& e = index.at(p);
             if (e.t > hi) break;
             if (check(e)) return;

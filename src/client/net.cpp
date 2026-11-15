@@ -52,7 +52,9 @@ sock_t make_socket(int type, int proto) noexcept {
     return static_cast<sock_t>(s);
 }
 #else
-bool would_block() noexcept { return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR || errno == EINPROGRESS; }
+bool would_block() noexcept {
+    return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR || errno == EINPROGRESS;
+}
 sock_t make_socket(int type, int proto) noexcept { return ::socket(AF_INET, type | SOCK_CLOEXEC, proto); }
 #endif
 
@@ -417,7 +419,8 @@ bool open_multicast_receiver(uint32_t group, uint16_t port, uint32_t iface_ip, S
     ip_mreq m;
     m.imr_multiaddr.s_addr = htonl(group);
     m.imr_interface.s_addr = htonl(iface_ip);
-    if (setsockopt(s.get(), IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&m), sizeof m) != 0) return false;
+    if (setsockopt(s.get(), IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&m), sizeof m) != 0)
+        return false;
     set_nonblocking(s.get(), true);
     out = std::move(s);
     return true;

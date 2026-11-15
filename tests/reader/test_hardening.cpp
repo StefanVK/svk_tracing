@@ -234,9 +234,8 @@ TEST_CASE("hardening: zone durations and counter buckets saturate on extreme tim
     CHECK(st[0].max_ns > 0);
     const CounterSeries& cs = m.stream(0).counters().at(0);
     uint64_t total = 0;
-    cs.for_each_lod(kTimeMin, kTimeMax, 1000000, [&](int64_t, int64_t, double, double, double, double, uint64_t n) {
-        total += n;
-    });
+    cs.for_each_lod(kTimeMin, kTimeMax, 1000000,
+                    [&](int64_t, int64_t, double, double, double, double, uint64_t n) { total += n; });
     CHECK(total == 2);
     // Chrome JSON never gets a negative "dur".
     const std::string path = "test_hardening_extreme.json";
@@ -300,7 +299,8 @@ TEST_CASE("hardening: indexed duplicate lookup equals the brute-force rule") {
                 c.t += int64_t(rng() % 2500) - 1250;
                 pending.push_back(c);
             } else {
-                pending.push_back(CounterSample{int64_t(rng() % uint64_t(span)), double(rng() % 5), uint32_t(rng() % 3)});
+                pending.push_back(
+                    CounterSample{int64_t(rng() % uint64_t(span)), double(rng() % 5), uint32_t(rng() % 3)});
             }
         }
         BlockSeries<CounterSample, 64> s;  // small blocks: the stored tail spans several blocks
@@ -476,7 +476,8 @@ TEST_CASE("hardening: a huge open zone set does not make every zone record slow"
     b.end_events();
     const uint32_t n_zones = 60000;
     b.begin_events(100);
-    for (uint32_t i = 0; i < n_zones; ++i) b.zone(1, 0, 0, 2, 1000000 + uint64_t(i) * 10, 1000000 + uint64_t(i) * 10 + 5);
+    for (uint32_t i = 0; i < n_zones; ++i)
+        b.zone(1, 0, 0, 2, 1000000 + uint64_t(i) * 10, 1000000 + uint64_t(i) * 10 + 5);
     b.end_events();
     // Completing two of the open zones removes exactly those.
     b.begin_events(100);
@@ -512,9 +513,9 @@ TEST_CASE("hardening: dropped ranges in any order give the same result; reverse 
     for (int i = 0; i < 4000; ++i) {
         uint64_t a = 10000 + rng() % 4000000, len = rng() % 3000;
         int kind = int(rng() % 20);
-        if (kind == 0) rs.push_back({0, 0, 1 + rng() % 9});        // unknown range
-        else if (kind == 1) rs.push_back({0, a, 1 + rng() % 9});   // unknown start
-        else if (kind == 2) rs.push_back({a, 0, 1 + rng() % 9});   // unknown end
+        if (kind == 0) rs.push_back({0, 0, 1 + rng() % 9});       // unknown range
+        else if (kind == 1) rs.push_back({0, a, 1 + rng() % 9});  // unknown start
+        else if (kind == 2) rs.push_back({a, 0, 1 + rng() % 9});  // unknown end
         else rs.push_back({a, a + len, 1 + rng() % 9});
     }
     auto build = [&](const std::vector<R>& v) {

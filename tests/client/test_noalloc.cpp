@@ -154,7 +154,8 @@ TEST_CASE("no heap allocation on the recording path after init (incl. demotion)"
     CHECK(g_allocs.load() == 0);
     CHECK(after.events_written - before.events_written > 1000000);
     CHECK(after.events_demoted > before.events_demoted);  // demotion ran during the window
-    MESSAGE("allocations during window: " << g_allocs.load() << ", events: " << after.events_written - before.events_written
+    MESSAGE("allocations during window: " << g_allocs.load()
+                                          << ", events: " << after.events_written - before.events_written
                                           << ", demoted: " << after.events_demoted - before.events_demoted);
     for (auto* f : fibers) delete f;
 }

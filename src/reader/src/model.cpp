@@ -328,7 +328,8 @@ uint32_t TraceModel::zone_name_id(const Zone& z) const {
 }
 
 uint32_t TraceModel::zone_color(const Zone& z) const {
-    if (!(z.flags & zflags::FiberSlice) && z.loc < locs_.size() && locs_[z.loc].color) return locs_[z.loc].color & 0xFFFFFF;
+    if (!(z.flags & zflags::FiberSlice) && z.loc < locs_.size() && locs_[z.loc].color)
+        return locs_[z.loc].color & 0xFFFFFF;
     std::string_view n = zone_name(z);
     // Drawing asks for every visible zone's colour each frame and names can be 64 KiB long: hash a bounded prefix
     // (and the length) of long names.
@@ -601,7 +602,8 @@ IngestStats TraceModel::ingest(const IngestBudget& budget) {
     if (!exhausted) {
         for (auto& sp : sources_) {
             if (sp->done) continue;
-            if (sp->kind == SourceKind::File || !sp->manual.empty() || sp->batch_pos < sp->batch.size()) st.pending = true;
+            if (sp->kind == SourceKind::File || !sp->manual.empty() || sp->batch_pos < sp->batch.size())
+                st.pending = true;
             if (sp->conn && sp->conn->status().queue_bytes > 0) st.pending = true;
         }
     }
@@ -758,11 +760,12 @@ void TraceModel::update_alignments() {
                     if (o.index == s.index || o.clock.empty()) continue;
                     if (!(o.index < s.index || o.alignment.final)) continue;
                     if (o.alignment.method == proto::AlignMethod::Manual) continue;
-                    if (!same_clock_domain(o.info.clock_domain_id, o.clock.realtime_offset_ns(), s.info.clock_domain_id, rt))
+                    if (!same_clock_domain(o.info.clock_domain_id, o.clock.realtime_offset_ns(), s.info.clock_domain_id,
+                                           rt))
                         continue;
                     a = o.alignment;
                     a.method = o.alignment.method == proto::AlignMethod::Realtime ? proto::AlignMethod::SameDomain
-                                                                                    : o.alignment.method;
+                                                                                  : o.alignment.method;
                     a.from_file = false;
                     a.final = o.alignment.final && !source_active;
                     if (!conn && !source_active) a.final = true;
@@ -900,7 +903,8 @@ size_t TraceModel::evict_to(size_t target) {
         pq.push(Cand{cls, streams_[t.stream]->to_timeline(blocks.front().back().t), InstantK, t.index, 0});
     };
     auto push_stream_series = [&](const Stream& s) {
-        if (s.messages_.blocks().size() >= 2) push_series_cand(MessageK, s.index, 0, s.messages_.blocks().front().back().t, s.index);
+        if (s.messages_.blocks().size() >= 2)
+            push_series_cand(MessageK, s.index, 0, s.messages_.blocks().front().back().t, s.index);
         for (uint32_t i = 0; i < s.frames_.size(); ++i)
             if (s.frames_[i].marks.blocks().size() >= 2)
                 push_series_cand(FrameK, s.index, i, s.frames_[i].marks.blocks().front().back().t, s.index);
@@ -960,14 +964,16 @@ size_t TraceModel::evict_to(size_t target) {
             s.messages_.pop_front_block(&msgs);
             for (const LogMessage& m : msgs) release_payload(s, m.payload);
             after = s.messages_.memory_bytes();
-            if (s.messages_.blocks().size() >= 2) push_series_cand(MessageK, s.index, 0, s.messages_.blocks().front().back().t, s.index);
+            if (s.messages_.blocks().size() >= 2)
+                push_series_cand(MessageK, s.index, 0, s.messages_.blocks().front().back().t, s.index);
         } else if (c.kind == FrameK) {
             Stream& s = *streams_[c.owner];
             auto& fs = s.frames_[c.idx].marks;
             before = fs.memory_bytes();
             fs.pop_front_block();
             after = fs.memory_bytes();
-            if (fs.blocks().size() >= 2) push_series_cand(FrameK, s.index, c.idx, fs.blocks().front().back().t, s.index);
+            if (fs.blocks().size() >= 2)
+                push_series_cand(FrameK, s.index, c.idx, fs.blocks().front().back().t, s.index);
         } else {
             Stream& s = *streams_[c.owner];
             CounterSeries& cs = s.counters_[c.idx];
@@ -1005,8 +1011,8 @@ bool TraceModel::flow_point_retained(const FlowPointData& f) const {
     const Track& t = *tracks_[f.track];
     if (f.t >= t.evicted_before_) return true;
     if (f.bound == 2) return f.t >= t.instants_evicted_before_;  // bound to an instant
-    if (t.dirty_) return true;                                      // unmerged data may still hold its zone
-    return find_zone_for_flow(f, nullptr) != nullptr;               // its zone (bound) / a zone to bind to
+    if (t.dirty_) return true;                                   // unmerged data may still hold its zone
+    return find_zone_for_flow(f, nullptr) != nullptr;            // its zone (bound) / a zone to bind to
 }
 
 // Drops flow points whose data was evicted and rebuilds the id map / track indices.

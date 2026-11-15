@@ -265,8 +265,8 @@ void Streamer::list_fifo_after(uint32_t tier, uint64_t after, std::vector<LRef>&
                 done = true;
                 break;
             }
-            out.push_back({cur, c.generation.load(std::memory_order_relaxed), c.owner_track.load(std::memory_order_relaxed),
-                           c.close_seq});
+            out.push_back({cur, c.generation.load(std::memory_order_relaxed),
+                           c.owner_track.load(std::memory_order_relaxed), c.close_seq});
             cur = c.prev;
             if (g_.mu.app_waiting()) break;
         }
@@ -383,7 +383,8 @@ void Streamer::scan_exits() {
                 if (t.t_exit <= hist_start_ticks_) continue;
                 // t.seq is owner-only state; the owner's last write happened before it took the pool lock to mark
                 // the slot Exited, and a new owner only attaches under the pool lock (resetting state first).
-                exit_cand_.push_back(ExitCand{i, track, t.seq & ((1ull << 40) - 1), t.t_create.load(std::memory_order_relaxed), t.t_exit});
+                exit_cand_.push_back(ExitCand{i, track, t.seq & ((1ull << 40) - 1),
+                                              t.t_create.load(std::memory_order_relaxed), t.t_exit});
                 if (g_.mu.app_waiting()) {
                     ++i;
                     break;

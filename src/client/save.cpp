@@ -166,16 +166,24 @@ void json_escape(std::string& out, std::string_view s) {
         // validate one UTF-8 sequence (rejects overlongs, surrogates, > U+10FFFF)
         size_t len = 0;
         uint32_t cp = 0;
-        if (c >= 0xC2 && c <= 0xDF) { len = 2; cp = c & 0x1F; }
-        else if (c >= 0xE0 && c <= 0xEF) { len = 3; cp = c & 0x0F; }
-        else if (c >= 0xF0 && c <= 0xF4) { len = 4; cp = c & 0x07; }
+        if (c >= 0xC2 && c <= 0xDF) {
+            len = 2;
+            cp = c & 0x1F;
+        } else if (c >= 0xE0 && c <= 0xEF) {
+            len = 3;
+            cp = c & 0x0F;
+        } else if (c >= 0xF0 && c <= 0xF4) {
+            len = 4;
+            cp = c & 0x07;
+        }
         bool valid = len > 0 && i + len <= n;
         for (size_t k = 1; valid && k < len; ++k) {
             if ((p[i + k] & 0xC0) != 0x80) valid = false;
             else cp = (cp << 6) | (p[i + k] & 0x3F);
         }
         if (valid) {
-            if ((len == 3 && (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF))) || (len == 4 && (cp < 0x10000 || cp > 0x10FFFF)))
+            if ((len == 3 && (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF))) ||
+                (len == 4 && (cp < 0x10000 || cp > 0x10FFFF)))
                 valid = false;
         }
         if (valid) {

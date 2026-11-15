@@ -109,7 +109,7 @@ TEST_CASE("discovery: registry scan, dead pid pruning, unrelated files untouched
     CHECK(list[0].local);
     CHECK(list[0].address == "127.0.0.1");
     CHECK_FALSE(fs::exists(dir / (hex16(dead) + ".ann")));  // pruned
-    CHECK(fs::exists(dir / (hex16(0x999) + ".ann")));        // mismatched name: ignored, kept
+    CHECK(fs::exists(dir / (hex16(0x999) + ".ann")));       // mismatched name: ignored, kept
     CHECK(fs::exists(dir / "notes.ann"));
     CHECK(fs::exists(dir / (hex16(0x555) + ".ann")));
     // Producer exits: its file disappears and so does the entry (with the background thread running).

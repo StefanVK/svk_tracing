@@ -206,10 +206,9 @@ int64_t Mapper::to_ns(uint64_t t) const {
     if (i + 1 >= s_.size()) i = s_.size() - 2;
     const Sample& a = s_[i];
     const Sample& b = s_[i + 1];
-    double slope = b.ticks > a.ticks
-                       ? (static_cast<double>(b.mono_ns) - static_cast<double>(a.mono_ns)) /
-                             (static_cast<double>(b.ticks) - static_cast<double>(a.ticks))
-                       : npt_;
+    double slope = b.ticks > a.ticks ? (static_cast<double>(b.mono_ns) - static_cast<double>(a.mono_ns)) /
+                                           (static_cast<double>(b.ticks) - static_cast<double>(a.ticks))
+                                     : npt_;
     double d = (static_cast<double>(t) - static_cast<double>(a.ticks)) * slope;
     return static_cast<int64_t>(a.mono_ns) + static_cast<int64_t>(d);
 }

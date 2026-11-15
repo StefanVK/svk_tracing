@@ -92,9 +92,7 @@ void pool_bulk_sleep() noexcept {
     else std::this_thread::sleep_for(std::chrono::microseconds(kSvcLockSleepUs));
 }
 
-uint8_t* chunk_data(const Global& g, uint32_t idx) noexcept {
-    return g.pool + static_cast<size_t>(idx) * g.chunk_size;
-}
+uint8_t* chunk_data(const Global& g, uint32_t idx) noexcept { return g.pool + static_cast<size_t>(idx) * g.chunk_size; }
 
 // ---------------------------------------------------------------------------------------
 // Pool primitives
@@ -353,7 +351,7 @@ void close_demo_locked(Global& g, uint32_t j) noexcept {
     if (T.demo_off == 0 && g.chunks[T.demo].pins.load(std::memory_order_acquire) == 0) {
         T.count.fetch_sub(1, std::memory_order_relaxed);
         push_free_locked(g, T.demo);
-    } else {  // (an empty pinned chunk is closed too: never reuse a pinned chunk)
+    } else {                             // (an empty pinned chunk is closed too: never reuse a pinned chunk)
         fifo_push_locked(g, j, T.demo);  // count unchanged: the demotion chunk is already attributed
     }
     T.demo = kNone;
@@ -369,8 +367,7 @@ inline uint8_t below_mask(uint8_t min_level) noexcept { return static_cast<uint8
 // An application thread that could not get the lock applies it anyway (never skip a discard range:
 // that would lower the floor of the next-younger tier, an over-claim). Then a slot being reused at
 // that very moment may get times older than its new thread's t_create, which snapshots clamp away.
-void cov_add(Global& g, uint32_t tier, uint64_t src, uint64_t count, uint64_t t_first,
-                    uint64_t t_last) noexcept {
+void cov_add(Global& g, uint32_t tier, uint64_t src, uint64_t count, uint64_t t_first, uint64_t t_last) noexcept {
     if (!count || !src || is_fiber_track(src)) return;
     const uint32_t slot = static_cast<uint32_t>(src & (kMaxThreadsLimit - 1));
     if (slot >= g.max_threads) return;
@@ -544,7 +541,8 @@ void demote_records(Global& g, uint32_t k, uint32_t idx, uint64_t owner, Wait w)
             ++discarded;
             ++lost_n;
             lost.add(v.src, rec::end_time(v));
-            if (void (*hook)(uint64_t, uint64_t, int) = g_loss_test_hook.load(std::memory_order_acquire)) hook(v.src, v.seq, 1);
+            if (void (*hook)(uint64_t, uint64_t, int) = g_loss_test_hook.load(std::memory_order_acquire))
+                hook(v.src, v.seq, 1);
         }
     }
     acc.flush();
@@ -725,9 +723,9 @@ ReclaimResult reclaim_step(Global& g, uint32_t tier, Wait w, uint32_t* freed) no
         // records, not mostly-empty chunks.
         // (An application thread that may not copy this chunk moves it regardless of the latter.)
         const bool too_big_for_app = w == Wait::Try && used > kAppDemoteMaxBytes;
-        const bool dense = used >= g.chunk_size - g.chunk_size / 4 &&
-                           (next.demo == kNone || next.demo_off == 0 || next.demo_off >= g.chunk_size / 2 ||
-                            too_big_for_app);
+        const bool dense =
+            used >= g.chunk_size - g.chunk_size / 4 &&
+            (next.demo == kNone || next.demo_off == 0 || next.demo_off >= g.chunk_size / 2 || too_big_for_app);
         if ((c.levels & below_mask(next_min)) == 0 && dense) {
             // Every record qualifies for the next tier: move the chunk as a whole (O(1), no copy;
             // allowed while pinned: bytes, generation and owner are unchanged).
@@ -1157,17 +1155,18 @@ SVKT_NOINLINE bool emit_new_chunk(ThreadSlot* t, uint32_t size) noexcept {
     return true;
 }
 
-static_assert(offsetof(rec::Header, size) == 0 && offsetof(rec::Header, kind) == 2 && offsetof(rec::Header, seq_hi) == 3 &&
-                  offsetof(rec::Header, flags) == 4 && offsetof(rec::Header, depth) == 6 &&
-                  offsetof(rec::Header, seq_lo) == 8 && offsetof(rec::Header, loc) == 12,
+static_assert(offsetof(rec::Header, size) == 0 && offsetof(rec::Header, kind) == 2 &&
+                  offsetof(rec::Header, seq_hi) == 3 && offsetof(rec::Header, flags) == 4 &&
+                  offsetof(rec::Header, depth) == 6 && offsetof(rec::Header, seq_lo) == 8 &&
+                  offsetof(rec::Header, loc) == 12,
               "emit_w() writes rec::Header as two little-endian words");
 
 // Appends one record to the calling thread's current chunk (lock-free unless a chunk switch
 // is needed). track = 0 means "the thread's own track" (field omitted). The body (body_len bytes:
 // 8, 16 or 24) is passed as the words b0..b2, so it stays in registers.
-SVKT_HOT_INLINE bool emit_w(ThreadSlot* t, proto::Rec kind, uint8_t level, uint16_t wflags, uint16_t depth, uint32_t loc,
-                            uint64_t track, uint64_t b0, uint64_t b1, uint64_t b2, uint32_t body_len, const uint8_t* pl,
-                            uint32_t pl_len) noexcept {
+SVKT_HOT_INLINE bool emit_w(ThreadSlot* t, proto::Rec kind, uint8_t level, uint16_t wflags, uint16_t depth,
+                            uint32_t loc, uint64_t track, uint64_t b0, uint64_t b1, uint64_t b2, uint32_t body_len,
+                            const uint8_t* pl, uint32_t pl_len) noexcept {
     if (t->in_write) [[unlikely]] {
         bump(t->n_dropped_reentrant);
         return false;
@@ -1190,12 +1189,13 @@ SVKT_HOT_INLINE bool emit_w(ThreadSlot* t, proto::Rec kind, uint8_t level, uint1
         std::memcpy(d + size - 8, &zero, 8);
     }
     const uint64_t seq = ++t->seq;
-    const uint16_t hflags = static_cast<uint16_t>((wflags & rec::kWireFlagMask) |
-                                                  (static_cast<uint16_t>(level & 3) << rec::kLevelShift) |
-                                                  (track ? rec::kHasTrack : 0));
+    const uint16_t hflags =
+        static_cast<uint16_t>((wflags & rec::kWireFlagMask) | (static_cast<uint16_t>(level & 3) << rec::kLevelShift) |
+                              (track ? rec::kHasTrack : 0));
     // rec::Header as two little-endian words (two stores instead of seven)
-    const uint64_t w0 = static_cast<uint64_t>(size) | (static_cast<uint64_t>(kind) << 16) | (((seq >> 32) & 0xFF) << 24) |
-                        (static_cast<uint64_t>(hflags) << 32) | (static_cast<uint64_t>(depth) << 48);
+    const uint64_t w0 = static_cast<uint64_t>(size) | (static_cast<uint64_t>(kind) << 16) |
+                        (((seq >> 32) & 0xFF) << 24) | (static_cast<uint64_t>(hflags) << 32) |
+                        (static_cast<uint64_t>(depth) << 48);
     const uint64_t w1 = (seq & 0xFFFFFFFFull) | (static_cast<uint64_t>(loc) << 32);
     std::memcpy(d, &w0, 8);
     std::memcpy(d + 8, &w1, 8);
@@ -1222,7 +1222,8 @@ SVKT_HOT_INLINE bool emit_w(ThreadSlot* t, proto::Rec kind, uint8_t level, uint1
 
 // emit_w() with the body in memory (body_len: 8, 16 or 24).
 SVKT_HOT_INLINE bool emit(ThreadSlot* t, proto::Rec kind, uint8_t level, uint16_t wflags, uint16_t depth, uint32_t loc,
-                          uint64_t track, const void* body, uint32_t body_len, const uint8_t* pl, uint32_t pl_len) noexcept {
+                          uint64_t track, const void* body, uint32_t body_len, const uint8_t* pl,
+                          uint32_t pl_len) noexcept {
     uint64_t w[3] = {0, 0, 0};
     std::memcpy(w, body, body_len);
     return emit_w(t, kind, level, wflags, depth, loc, track, w[0], w[1], w[2], body_len, pl, pl_len);
@@ -1241,15 +1242,16 @@ SVKT_NOINLINE uint32_t loc_id_slow(const SourceLoc& loc) noexcept {
     std::lock_guard<std::mutex> lk(g->locs.mu);
     id = loc.id.load(std::memory_order_relaxed);
     if (id) return id;
-    id = register_loc_nolock(*g, loc.name, loc.function, loc.file, loc.line, loc.color,
-                             static_cast<uint8_t>(loc.level));
+    id =
+        register_loc_nolock(*g, loc.name, loc.function, loc.file, loc.line, loc.color, static_cast<uint8_t>(loc.level));
     loc.id.store(id, std::memory_order_release);
     return id;
 }
 
 SVKT_HOT_INLINE uint32_t loc_id(const SourceLoc& loc) noexcept {
     const uint32_t id = loc.id.load(std::memory_order_acquire);
-    if (id) [[likely]] return id;
+    if (id) [[likely]]
+        return id;
     return loc_id_slow(loc);
 }
 
@@ -1264,7 +1266,9 @@ SVKT_HOT_INLINE uint64_t cur_track_field(ThreadSlot* t, uint8_t level) noexcept 
     return c->track.load(std::memory_order_relaxed);
 }
 
-inline uint16_t clamp_depth(uint32_t d) noexcept { return d >= 0xFFFEu ? static_cast<uint16_t>(0xFFFE) : static_cast<uint16_t>(d); }
+inline uint16_t clamp_depth(uint32_t d) noexcept {
+    return d >= 0xFFFEu ? static_cast<uint16_t>(0xFFFE) : static_cast<uint16_t>(d);
+}
 
 SVKT_HOT_INLINE void begin_on(ZoneState& z, Context* c, uint32_t id, uint8_t level, uint8_t mode) noexcept {
     const uint32_t d = open_pop_xended(c, c->depth.load(std::memory_order_relaxed));
@@ -1297,7 +1301,8 @@ SVKT_HOT_INLINE void end_common(ZoneState& z, const uint8_t* pl, uint32_t pl_len
     } else if (c->kind == CtxKind::Fiber && same_track && c->owner.load(std::memory_order_relaxed) == t->index + 1) {
         c->depth.store(z.depth, std::memory_order_relaxed);
         // (entered fiber: fiber_enter() noted Normal already, only Important+ zones need noting)
-        if (z.level >= proto::kLevelImportant) [[unlikely]] fiber_saw(c, z.level);
+        if (z.level >= proto::kLevelImportant) [[unlikely]]
+            fiber_saw(c, z.level);
         track_field = z.track;
     } else {
         // Thread-context zone that ended elsewhere (crossed a co_await): don't touch ctx (the
@@ -1310,7 +1315,8 @@ SVKT_HOT_INLINE void end_common(ZoneState& z, const uint8_t* pl, uint32_t pl_len
         if (same_track && c->kind == CtxKind::Fiber) fiber_saw(c, z.level);
         if (same_track && z.depth < c->open_cap) {
             uint64_t expected = z.t_begin;
-            c->open[z.depth].t_begin.compare_exchange_strong(expected, z.t_begin | kOpenXEnd, std::memory_order_relaxed);
+            c->open[z.depth].t_begin.compare_exchange_strong(expected, z.t_begin | kOpenXEnd,
+                                                             std::memory_order_relaxed);
         }
     }
     emit_w(t, proto::Rec::Zone, z.level, flags, z.depth, z.loc, track_field, z.t_begin, t1, 0, 16, pl, pl_len);
@@ -1361,8 +1367,8 @@ void instant(const SourceLoc& loc, const Payload* p) noexcept {
     if (!t) return;
     const uint32_t id = loc_id(loc);
     uint64_t body[1] = {now()};
-    emit(t, proto::Rec::Instant, level, p ? p->flags : 0, clamp_depth(t->cur->depth.load(std::memory_order_relaxed)), id,
-         cur_track_field(t, level), body, 8, p ? p->buf : nullptr, p ? p->len : 0);
+    emit(t, proto::Rec::Instant, level, p ? p->flags : 0, clamp_depth(t->cur->depth.load(std::memory_order_relaxed)),
+         id, cur_track_field(t, level), body, 8, p ? p->buf : nullptr, p ? p->len : 0);
 }
 
 void counter(const SourceLoc& loc, double value, std::string_view runtime_name) noexcept {
@@ -1595,7 +1601,8 @@ void emit_fiber_end(Global& g, Context* c, uint32_t entry, uint64_t track, uint6
     std::memcpy(pl + 9, &n16, 2);
     if (n) std::memcpy(pl + 11, name, n);
     const uint64_t body[3] = {t_end, track, parent};
-    if (!emit(t, static_cast<proto::Rec>(rec::kRecFiberEnd), level, 0, 0, 0, 0, body, 24, pl, static_cast<uint32_t>(11 + n)))
+    if (!emit(t, static_cast<proto::Rec>(rec::kRecFiberEnd), level, 0, 0, 0, 0, body, 24, pl,
+              static_cast<uint32_t>(11 + n)))
         g.fiber_meta_lost.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -1766,7 +1773,8 @@ void fiber_leave() noexcept {
     f.fiber->owner.store(0, std::memory_order_release);  // only after recording (leave protocol)
     for (uint32_t i = nz; i-- > 0;) {
         uint64_t zb[3] = {zombies[i].t_enter, t_leave, zombies[i].fiber_track};
-        emit(t, proto::Rec::FiberSlice, proto::kLevelNormal, 0, clamp_depth(zombies[i].depth), 0, 0, zb, 24, nullptr, 0);
+        emit(t, proto::Rec::FiberSlice, proto::kLevelNormal, 0, clamp_depth(zombies[i].depth), 0, 0, zb, 24, nullptr,
+             0);
     }
 }
 
@@ -2059,7 +2067,8 @@ void service_main(Global* g) {
             period_us = std::min<uint32_t>(period_us * 2, kSvcIdlePollUs);
         } else {
             const double ms = static_cast<double>(std::max<uint64_t>(target / 2, 1)) / rate - late_ms.max();
-            period_us = static_cast<uint32_t>(std::clamp(ms * 1000.0, double(kSvcActivePollUs), double(kSvcIdlePollUs)));
+            period_us =
+                static_cast<uint32_t>(std::clamp(ms * 1000.0, double(kSvcActivePollUs), double(kSvcIdlePollUs)));
         }
         if (!g->svc_paused.load(std::memory_order_relaxed)) maintain_tiers(*g);
         const uint64_t m = clk::monotonic_ns();
@@ -2101,7 +2110,8 @@ bool start_service(Global* g) {
 // may hold it forever during process teardown). Exactly one caller joins or detaches the thread.
 // Returns true if the service thread is known to be finished afterwards.
 bool stop_service(Global* g, int timeout_ms) {
-    if (g->svc_stop_claimed.exchange(true, std::memory_order_acq_rel)) return !g->service.joinable() && !g->svc_running.load();
+    if (g->svc_stop_claimed.exchange(true, std::memory_order_acq_rel))
+        return !g->service.joinable() && !g->svc_running.load();
     const bool joinable = g->service.joinable();
     if (!joinable && !g->svc_running.load(std::memory_order_acquire)) return true;
     // Windows, library in a DLL, process exit: ExitProcess terminated the thread before the atexit
@@ -2180,9 +2190,7 @@ void at_exit_handler() {
 #endif
 }
 
-uint8_t gate_for(const Global& g, Level l) {
-    return std::max<uint8_t>(static_cast<uint8_t>(l), g.tiers[0].min_level);
-}
+uint8_t gate_for(const Global& g, Level l) { return std::max<uint8_t>(static_cast<uint8_t>(l), g.tiers[0].min_level); }
 
 // ---------------------------------------------------------------------------------------
 // fork() (POSIX): every library mutex is held across fork() so the child never inherits one

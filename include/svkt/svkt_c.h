@@ -50,7 +50,7 @@ typedef struct svkt_tier_config {
 
 /* Configuration; initialize with svkt_config_init() (defaults of svkt::Config), then modify. */
 typedef struct svkt_config {
-    uint32_t struct_size; /* sizeof(svkt_config); set by svkt_config_init() */
+    uint32_t struct_size;     /* sizeof(svkt_config); set by svkt_config_init() */
     const char* process_name; /* NULL or "" = executable name */
     uint32_t chunk_size;
     uint32_t tier_count; /* 1..SVKT_MAX_TIERS entries of tiers[] are used */
@@ -68,7 +68,8 @@ typedef struct svkt_config {
     int32_t use_tsc;
     int32_t allow_remote_save;
     int32_t allow_remote_save_from_network;
-    const char* save_directory; /* NULL or "" = %TEMP%\svkt (Windows), <TMPDIR or /tmp>/svkt-<euid> (POSIX, private 0700) */
+    const char*
+        save_directory; /* NULL or "" = %TEMP%\svkt (Windows), <TMPDIR or /tmp>/svkt-<euid> (POSIX, private 0700) */
     uint32_t save_max_files;
     uint64_t save_max_bytes;
     uint8_t min_level;

@@ -300,7 +300,8 @@ TEST_CASE("traced coroutines hop threads: zones on fiber tracks, slices, waker f
             SVKT_ZONE("spawn_all");
             for (int i = 0; i < kTasks; ++i) run_root(hopper(pool, i, kHops));
         }
-        for (int i = 0; i < 2000 && g_done.load() < kTasks; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        for (int i = 0; i < 2000 && g_done.load() < kTasks; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
         REQUIRE(g_done.load() == kTasks);
     }
     // the main thread's context is its own again
@@ -481,7 +482,8 @@ TEST_CASE("frames destroyed while suspended, traced detached coroutines, destruc
     CHECK(f.tracks.at(first[0]->track).name == "traced detached");
     // its lifetime zone ended at final_suspend (suspend_never path)
     bool life = false;
-    for (const auto& z : f.zones) life = life || (z.track == first[0]->track && z.depth == 0 && f.name_of(z) == "traced detached");
+    for (const auto& z : f.zones)
+        life = life || (z.track == first[0]->track && z.depth == 0 && f.name_of(z) == "traced detached");
     CHECK(life);
 }
 
@@ -502,7 +504,9 @@ TEST_CASE("FiberScope, explicit fiber zones, concurrent entrant, note_wake") {
         svkt::FiberScope s(fiber);
         CHECK(s.entered());
         CHECK(svkt::detail::current_track() == fiber.track_id());
-        { SVKT_ZONE("in_scope_a"); }
+        {
+            SVKT_ZONE("in_scope_a");
+        }
         a_in = true;
         release.wait();
     });
@@ -515,7 +519,9 @@ TEST_CASE("FiberScope, explicit fiber zones, concurrent entrant, note_wake") {
             CHECK_FALSE(s.entered());
             SVKT_ZONE("in_scope_b");
         }
-        { SVKT_FIBER_ZONE(fiber, "explicit_fiber_zone"); }  // baseline API: always on the fiber
+        {
+            SVKT_FIBER_ZONE(fiber, "explicit_fiber_zone");
+        }  // baseline API: always on the fiber
         b_done = true;
     });
     b.join();
@@ -627,7 +633,9 @@ namespace {
 struct RethrowTask {
     struct promise_type : TracedPromise<promise_type> {
         static constexpr const char* svkt_name = "rethrower";
-        RethrowTask get_return_object() { return RethrowTask{std::coroutine_handle<promise_type>::from_promise(*this)}; }
+        RethrowTask get_return_object() {
+            return RethrowTask{std::coroutine_handle<promise_type>::from_promise(*this)};
+        }
         void return_void() noexcept {}
         void unhandled_exception() { throw; }
     };
@@ -793,7 +801,7 @@ TEST_CASE("TracedPromise compiled out (SVKT_ENABLED=0 / SVKT_MIN_COMPILE_LEVEL >
     }
     const svkt::Stats s1 = svkt::stats();
     CHECK(got == std::vector<int>{0, 10, 20});
-    CHECK(track == thread_track);  // the body ran on the thread's own track
+    CHECK(track == thread_track);                                   // the body ran on the thread's own track
     CHECK(svkt::detail::current_slot()->fiber_next == fiber_ids0);  // no fiber id taken
     CHECK(s1.fibers == s0.fibers);
     CHECK(s1.events_written - s0.events_written == 3);  // only the 3 ordinary zones

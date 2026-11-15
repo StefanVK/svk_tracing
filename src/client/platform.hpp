@@ -13,9 +13,9 @@
 
 namespace svkt::detail::os {
 
-uint64_t thread_id() noexcept;     // OS thread id (Windows TID, Linux gettid)
+uint64_t thread_id() noexcept;  // OS thread id (Windows TID, Linux gettid)
 uint32_t process_id() noexcept;
-std::string executable_name();     // base name without extension
+std::string executable_name();  // base name without extension
 std::string host_name();
 // Linux: /proc/sys/kernel/random/boot_id. Windows: MachineGuid + "-" + boot time seconds
 // where boot time = round((realtime_ns - monotonic_ns) / 1e9). Empty if unknown.

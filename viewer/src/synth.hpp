@@ -22,14 +22,14 @@
 namespace svkt::viewer {
 
 struct SynthOptions {
-    uint64_t zones = 1000000;   // target number of Zone records (approximate: whole trees are generated)
-    uint32_t streams = 3;       // producer processes
-    uint32_t threads = 6;       // OS threads per process (>= 1)
-    uint32_t fibers = 4;        // concurrently alive fibers per process
+    uint64_t zones = 1000000;  // target number of Zone records (approximate: whole trees are generated)
+    uint32_t streams = 3;      // producer processes
+    uint32_t threads = 6;      // OS threads per process (>= 1)
+    uint32_t fibers = 4;       // concurrently alive fibers per process
     uint64_t seed = 1;
-    bool history = false;       // wrap every stream in HistoryBegin/HistoryEnd (file-like; merged at the end)
-    bool realtime = false;      // follow the consumer clock (see above); `zones` is ignored (endless)
-    double gap_scale = 1.0;     // multiplies idle gaps between trees (realtime demo uses ~8 to limit the event rate)
+    bool history = false;    // wrap every stream in HistoryBegin/HistoryEnd (file-like; merged at the end)
+    bool realtime = false;   // follow the consumer clock (see above); `zones` is ignored (endless)
+    double gap_scale = 1.0;  // multiplies idle gaps between trees (realtime demo uses ~8 to limit the event rate)
     size_t batch_bytes = 1u << 20;  // hand batches of about this size to the sink
 };
 
@@ -54,10 +54,10 @@ public:
     void flush();
 
     bool done() const;
-    uint64_t zones() const;        // Zone records generated
-    uint64_t fiber_slices() const; // FiberSlice records (stored as zones in the model)
-    uint64_t events() const;       // all event records except OpenZone (provisional state)
-    uint64_t bytes() const;        // framed bytes handed to the sink
+    uint64_t zones() const;         // Zone records generated
+    uint64_t fiber_slices() const;  // FiberSlice records (stored as zones in the model)
+    uint64_t events() const;        // all event records except OpenZone (provisional state)
+    uint64_t bytes() const;         // framed bytes handed to the sink
     const SynthOptions& options() const;
 
 private:

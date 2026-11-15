@@ -209,7 +209,7 @@ std::vector<ChunkRef> list_fifo(Global& g, uint32_t tier, ChunkRef* demo, bool u
     std::vector<uint32_t> listed_gen;  // idx -> generation listed (after a restart only)
     bool restarted = false;
     uint32_t cur = kNone;
-    uint32_t anchor = kNone, anchor_gen = 0;  // last visited chunk
+    uint32_t anchor = kNone, anchor_gen = 0;    // last visited chunk
     uint64_t budget = 4ull * g.nchunks + 1024;  // total visits
     for (;;) {
         bool restart_needed = false;
@@ -413,7 +413,7 @@ bool take_snapshot(Snapshot& out) {
     // The copies taken from tier k-1 that tier k's cut may have outrun (see above): marks them in
     // `stale` (one flag per piece, lists in the order of stale_lists()). Caller holds tiers[k].mu.
     // Atomics only (no pool lock, no allocation: `stale` is sized before).
-    auto stale_lists = [&](uint32_t k, std::vector<Piece>* (&lists)[4]) {
+    auto stale_lists = [&](uint32_t k, std::vector<Piece>*(&lists)[4]) {
         lists[0] = &fifo[k - 1];
         lists[1] = &demo[k - 1];
         lists[2] = &aged[k];
@@ -457,8 +457,8 @@ bool take_snapshot(Snapshot& out) {
             listed = list_fifo(g, 0);
             gap = gap_seq(0);
         } else {
-            std::vector<uint8_t> stale(fifo[k - 1].size() + demo[k - 1].size() + aged[k].size() +
-                                           (k == 1 ? writing.size() : 0), 0);
+            std::vector<uint8_t> stale(
+                fifo[k - 1].size() + demo[k - 1].size() + aged[k].size() + (k == 1 ? writing.size() : 0), 0);
             ChunkRef d;
             {
                 // Barrier, cut and staleness decision in one hold. The service thread may wait for
@@ -581,7 +581,8 @@ bool take_snapshot(Snapshot& out) {
         const ThreadSlot& s = g.slots[i];
         if (s.state.load(std::memory_order_relaxed) == SlotState::Unused) continue;
         for (uint32_t k = 1; k < g.ntiers; ++k)
-            if (s.cov[k].discarded.load(std::memory_order_relaxed)) srcs[s.ctx.track.load(std::memory_order_relaxed)] = true;
+            if (s.cov[k].discarded.load(std::memory_order_relaxed))
+                srcs[s.ctx.track.load(std::memory_order_relaxed)] = true;
     }
     for (const auto& sv : srcs) {
         const uint64_t src = sv.first;
@@ -638,7 +639,8 @@ bool take_snapshot(Snapshot& out) {
                     if (newer_lo[k] == 0) r = Range{};
                     else r.hi = newer_lo[k] - 1;
                 }
-                uint64_t floor = pend_floor[k];  // newest record that has left tier k (retained or discarded further on)
+                uint64_t floor =
+                    pend_floor[k];  // newest record that has left tier k (retained or discarded further on)
                 for (uint32_t j = k + 1; j < g.ntiers; ++j)
                     if (!fin[j].empty()) floor = std::max(floor, fin[j].hi);
                 if (floor && r.lo < floor) r.lo = floor;

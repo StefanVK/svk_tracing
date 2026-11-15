@@ -152,8 +152,8 @@ int run_parent(const example::Options& o) {
     const std::string exe = xn::self_path();
     std::vector<xn::Child> children(static_cast<size_t>(k));
     for (int i = 0; i < k; ++i) {
-        std::vector<std::string> args = {"--child", std::to_string(i), "--parent-port", std::to_string(ipc_port),
-                                         "--port", std::to_string(o.port), "--bind", o.bind};
+        std::vector<std::string> args = {"--child", std::to_string(i),      "--parent-port", std::to_string(ipc_port),
+                                         "--port",  std::to_string(o.port), "--bind",        o.bind};
         if (!o.discovery) args.push_back("--no-discovery");
         if (!o.server) args.push_back("--no-server");
         if (!o.save.empty()) {

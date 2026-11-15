@@ -29,9 +29,7 @@ namespace P = svkt::proto;
 
 namespace {
 
-double now_s() {
-    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-}
+double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
 int g_failures = 0;
 void check(bool ok, const char* fmt, const std::string& detail = {}) {
@@ -46,9 +44,9 @@ std::string fmt_ms(int64_t ns) {
 }
 
 struct FlowSummary {
-    uint64_t chains = 0;           // distinct flow ids
-    uint64_t complete = 0;         // begin and end present, every point bound to a zone
-    uint64_t cross_stream = 0;     // complete chains whose points lie in >= 2 streams
+    uint64_t chains = 0;             // distinct flow ids
+    uint64_t complete = 0;           // begin and end present, every point bound to a zone
+    uint64_t cross_stream = 0;       // complete chains whose points lie in >= 2 streams
     uint64_t causal_violations = 0;  // complete cross-stream chains whose zone begins go backwards in time
     int64_t worst_violation_ns = 0;
     int64_t max_back_ns = R::kTimeMin;  // largest backward step seen in any complete cross-stream chain (<0: none)
@@ -89,8 +87,8 @@ FlowSummary analyse_flows(const R::TraceModel& m) {
                 ++fs.causal_violations;
                 fs.worst_violation_ns = std::max(fs.worst_violation_ns, back);
                 if (fs.causal_violations <= 5) {  // diagnostics: the offending chain
-                    std::printf("causality violation in flow 0x%016llx (%s back):\n", static_cast<unsigned long long>(id),
-                                fmt_ms(back).c_str());
+                    std::printf("causality violation in flow 0x%016llx (%s back):\n",
+                                static_cast<unsigned long long>(id), fmt_ms(back).c_str());
                     for (const auto& p : chain) {
                         const R::Track& t = *m.tracks()[p.track];
                         std::printf("  phase %u  %-14s %-12s zone [%lld, %lld] ns on the timeline\n", p.phase,
@@ -124,22 +122,24 @@ void print_summary(const R::TraceModel& m, const FlowSummary& fs) {
                 fmt_ms(m.timeline_last() - m.timeline_first()).c_str());
     for (const auto& sp : m.streams()) {
         const R::Stream& s = *sp;
-        std::printf("  stream %u: %-20s pid %-6u lib '%s' zones %llu events %llu tracks %zu dropped %llu malformed %llu"
-                    " | align %s offset %lld ns%s | timeline [%s, %s]\n",
-                    s.index, s.info.process_name.c_str(), s.info.pid, s.info.client_library.c_str(),
-                    static_cast<unsigned long long>(s.zone_count()), static_cast<unsigned long long>(s.event_count()),
-                    s.tracks().size(), static_cast<unsigned long long>(s.dropped_count()),
-                    static_cast<unsigned long long>(s.malformed_count()), R::align_method_name(s.alignment.method),
-                    static_cast<long long>(s.alignment.offset_ns), s.alignment.approximate ? " (approx)" : "",
-                    fmt_ms(s.to_timeline(s.first_ns()) - m.timeline_first()).c_str(),
-                    fmt_ms(s.to_timeline(s.last_ns()) - m.timeline_first()).c_str());
+        std::printf(
+            "  stream %u: %-20s pid %-6u lib '%s' zones %llu events %llu tracks %zu dropped %llu malformed %llu"
+            " | align %s offset %lld ns%s | timeline [%s, %s]\n",
+            s.index, s.info.process_name.c_str(), s.info.pid, s.info.client_library.c_str(),
+            static_cast<unsigned long long>(s.zone_count()), static_cast<unsigned long long>(s.event_count()),
+            s.tracks().size(), static_cast<unsigned long long>(s.dropped_count()),
+            static_cast<unsigned long long>(s.malformed_count()), R::align_method_name(s.alignment.method),
+            static_cast<long long>(s.alignment.offset_ns), s.alignment.approximate ? " (approx)" : "",
+            fmt_ms(s.to_timeline(s.first_ns()) - m.timeline_first()).c_str(),
+            fmt_ms(s.to_timeline(s.last_ns()) - m.timeline_first()).c_str());
     }
-    std::printf("flows: %llu chains, %llu complete, %llu complete across processes, %llu causality violations"
-                " (worst %s; largest backward step %s, tolerance %s)\n",
-                static_cast<unsigned long long>(fs.chains), static_cast<unsigned long long>(fs.complete),
-                static_cast<unsigned long long>(fs.cross_stream), static_cast<unsigned long long>(fs.causal_violations),
-                fmt_ms(fs.worst_violation_ns).c_str(),
-                fs.max_back_ns == R::kTimeMin ? "n/a" : fmt_ms(fs.max_back_ns).c_str(), fmt_ms(g_causal_tolerance_ns).c_str());
+    std::printf(
+        "flows: %llu chains, %llu complete, %llu complete across processes, %llu causality violations"
+        " (worst %s; largest backward step %s, tolerance %s)\n",
+        static_cast<unsigned long long>(fs.chains), static_cast<unsigned long long>(fs.complete),
+        static_cast<unsigned long long>(fs.cross_stream), static_cast<unsigned long long>(fs.causal_violations),
+        fmt_ms(fs.worst_violation_ns).c_str(), fs.max_back_ns == R::kTimeMin ? "n/a" : fmt_ms(fs.max_back_ns).c_str(),
+        fmt_ms(g_causal_tolerance_ns).c_str());
 }
 
 int cmd_expect(int argc, char** argv, bool summary_only) {
@@ -220,8 +220,10 @@ int cmd_expect(int argc, char** argv, bool summary_only) {
                   sp->info.process_name + " (" + R::align_method_name(sp->alignment.method) + ", offset " +
                       std::to_string(sp->alignment.offset_ns) + " ns)");
         }
-        if (realtime) std::printf("note: the files' realtime-monotonic offset no longer matches this host's "
-                                  "(wall clock stepped since they were saved): realtime fallback for the anchor\n");
+        if (realtime)
+            std::printf(
+                "note: the files' realtime-monotonic offset no longer matches this host's "
+                "(wall clock stepped since they were saved): realtime fallback for the anchor\n");
     }
     if (overlap_ms >= 0 && !m.streams().empty()) {
         int64_t lo = R::kTimeMin, hi = R::kTimeMax;

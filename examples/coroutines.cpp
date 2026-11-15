@@ -318,7 +318,8 @@ private:
     // wake: draw an arrow from this step to the next one; only for steps that enter the fiber.
     void next(std::function<void()> fn, int delay_us, bool wake = true) {
         if (wake) svkt::coro::note_wake(fiber_);
-        s_.post_after(std::chrono::microseconds(delay_us), [this, fn = std::move(fn)]() mutable { s_.post(std::move(fn)); });
+        s_.post_after(std::chrono::microseconds(delay_us),
+                      [this, fn = std::move(fn)]() mutable { s_.post(std::move(fn)); });
     }
 
     Scheduler& s_;
@@ -355,7 +356,8 @@ int main(int argc, char** argv) {
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
         // let everything in flight finish before the scheduler goes away
-        for (int i = 0; i < 500 && g_inflight.load() > 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        for (int i = 0; i < 500 && g_inflight.load() > 0; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
     std::printf("completed %llu requests\n", static_cast<unsigned long long>(g_completed.load()));

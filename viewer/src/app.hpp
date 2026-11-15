@@ -26,10 +26,10 @@
 namespace svkt::viewer {
 
 struct AppOptions {
-    bool discovery = true;            // registry scanning (+ multicast listener if `multicast`)
+    bool discovery = true;  // registry scanning (+ multicast listener if `multicast`)
     bool multicast = true;
-    double ingest_budget_ms = 6.0;    // time-sliced ingestion per frame
-    uint64_t memory_budget_bytes = 0; // model memory budget (0 = unlimited), enforced while live
+    double ingest_budget_ms = 6.0;     // time-sliced ingestion per frame
+    uint64_t memory_budget_bytes = 0;  // model memory budget (0 = unlimited), enforced while live
 };
 
 // Loads the embedded UI font at the given scale into the current ImGui context's atlas and applies the style.
@@ -130,7 +130,7 @@ private:
     reader::IngestStats last_ingest_;
     double max_ingest_ms_ = 0;
     bool ingest_paused_ = false;
-    double ingest_rate_bps_ = 0;     // bytes/s ingested (smoothed)
+    double ingest_rate_bps_ = 0;  // bytes/s ingested (smoothed)
     uint64_t rate_last_ns_ = 0, rate_bytes_ = 0;
     size_t memory_usage_ = 0;
     uint64_t memory_ns_ = 0;
@@ -142,9 +142,9 @@ private:
     MessageIndex msgs_;
     StatsJob::Params stats_desired_;
     uint64_t stats_desired_ns_ = 0, stats_started_ns_ = 0;
-    uint32_t stats_stable_frames_ = 0;  // frames the requested parameters stayed unchanged (debounce)
-    int stats_range_mode_ = 0;       // 0 visible, 1 selection, 2 whole trace
-    int stats_scope_ = -1;           // -1 all processes, else stream index
+    uint32_t stats_stable_frames_ = 0;               // frames the requested parameters stayed unchanged (debounce)
+    int stats_range_mode_ = 0;                       // 0 visible, 1 selection, 2 whole trace
+    int stats_scope_ = -1;                           // -1 all processes, else stream index
     bool stats_fibers_ = false, stats_clip_ = true;  // clipped: "time spent inside the range"
     char stats_filter_[128] = "";
     std::vector<uint32_t> stats_order_;  // sorted indices into stats_.results()

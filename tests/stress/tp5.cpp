@@ -34,7 +34,9 @@ int main(int argc, char** argv) {
                     ready.fetch_add(1);
                     uint64_t c = 0;
                     while (!stop.load(std::memory_order_relaxed)) {
-                        for (int k = 0; k < 256; ++k) { SVKT_ZONE("tp"); }
+                        for (int k = 0; k < 256; ++k) {
+                            SVKT_ZONE("tp");
+                        }
                         c += 256;
                     }
                     counts[t * 16] = c;
@@ -49,12 +51,15 @@ int main(int argc, char** argv) {
             for (unsigned t = 0; t < n; ++t) total += counts[t * 16];
             const auto after = svkt::stats();
             const auto sp = svkt::detail::slow_path_stats();
-            std::printf("T=%u Mz/s %.1f dropped %" PRIu64 " (%.4f%%) selfrec %" PRIu64 " lock_to %" PRIu64 " backoff %" PRIu64
-                        " chunks_dropped %" PRIu64 " lost_demote %" PRIu64 " maxsw_us %.1f sw>100us %" PRIu64 " drain_max %u headroom %u\n",
+            std::printf("T=%u Mz/s %.1f dropped %" PRIu64 " (%.4f%%) selfrec %" PRIu64 " lock_to %" PRIu64
+                        " backoff %" PRIu64 " chunks_dropped %" PRIu64 " lost_demote %" PRIu64
+                        " maxsw_us %.1f sw>100us %" PRIu64 " drain_max %u headroom %u\n",
                         n, total / dt / 1e6, after.events_dropped_no_chunk - before.events_dropped_no_chunk,
-                        100.0 * double(after.events_dropped_no_chunk - before.events_dropped_no_chunk) / double(total ? total : 1),
-                        sp.self_recycles - sp0.self_recycles, sp.lock_timeouts, sp.backoff_drops, sp.chunks_dropped - sp0.chunks_dropped,
-                        sp.events_lost_demote, sp.max_switch_ns / 1000.0, sp.over_100us, sp.drain_max, sp.headroom);
+                        100.0 * double(after.events_dropped_no_chunk - before.events_dropped_no_chunk) /
+                            double(total ? total : 1),
+                        sp.self_recycles - sp0.self_recycles, sp.lock_timeouts, sp.backoff_drops,
+                        sp.chunks_dropped - sp0.chunks_dropped, sp.events_lost_demote, sp.max_switch_ns / 1000.0,
+                        sp.over_100us, sp.drain_max, sp.headroom);
             std::fflush(stdout);
         }
     }

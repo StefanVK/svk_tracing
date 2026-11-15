@@ -10,8 +10,8 @@
 namespace svkt::reader {
 
 namespace {
-constexpr size_t kReadBlock = 4u << 20;     // read granularity
-constexpr size_t kWriteBlock = 1u << 20;    // write buffer flush threshold
+constexpr size_t kReadBlock = 4u << 20;   // read granularity
+constexpr size_t kWriteBlock = 1u << 20;  // write buffer flush threshold
 
 int64_t tell64(std::FILE* f) {
 #ifdef _WIN32
@@ -218,7 +218,8 @@ bool FileWriter::write_message(uint32_t stream_id, proto::Msg type, std::span<co
     if (payload.size() + 1 > proto::kMaxMessageSize) return false;
     uint32_t size = static_cast<uint32_t>(payload.size() + 1);
     uint8_t t = static_cast<uint8_t>(type);
-    return put(&stream_id, 4) && put(&size, 4) && put(&t, 1) && (payload.empty() || put(payload.data(), payload.size()));
+    return put(&stream_id, 4) && put(&size, 4) && put(&t, 1) &&
+           (payload.empty() || put(payload.data(), payload.size()));
 }
 
 bool FileWriter::write_framed_sequence(uint32_t stream_id, std::span<const uint8_t> msgs) {

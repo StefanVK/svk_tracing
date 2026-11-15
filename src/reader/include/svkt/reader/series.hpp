@@ -59,9 +59,9 @@ static_assert(sizeof(Zone) == 32, "Zone must stay compact");
 
 // One item produced by ZoneLane::for_each_lod.
 struct LodItem {
-    const Zone* zone = nullptr;   // the zone when count == 1 (drawn individually); the first zone of a run otherwise
-    int64_t begin = 0, end = 0;   // extent (local ns); for a run: first begin .. max end of the merged zones
-    uint64_t count = 0;           // zones represented (1 = a single zone)
+    const Zone* zone = nullptr;  // the zone when count == 1 (drawn individually); the first zone of a run otherwise
+    int64_t begin = 0, end = 0;  // extent (local ns); for a run: first begin .. max end of the merged zones
+    uint64_t count = 0;          // zones represented (1 = a single zone)
     bool merged() const { return count > 1; }
 };
 
@@ -117,9 +117,7 @@ public:
             p.idx = static_cast<uint32_t>(blocks_[p.block].z.size() - 1);
         }
     }
-    uint64_t index_of(Pos p) const {
-        return p.block >= blocks_.size() ? size_ : block_start_[p.block] + p.idx;
-    }
+    uint64_t index_of(Pos p) const { return p.block >= blocks_.size() ? size_ : block_start_[p.block] + p.idx; }
 
     // First zone (in begin order) that may intersect [t0, ...): for non-overlapping rows the first zone with
     // end >= t0; for the overlapping catch-all row the first zone with begin >= t0 - max_duration.
@@ -283,7 +281,8 @@ public:
         size_t first_block = blocks_.size();
         while (first_block > 0 && blocks_[first_block - 1].back().t >= from) --first_block;
         std::vector<T> old;
-        for (size_t b = first_block; b < blocks_.size(); ++b) old.insert(old.end(), blocks_[b].begin(), blocks_[b].end());
+        for (size_t b = first_block; b < blocks_.size(); ++b)
+            old.insert(old.end(), blocks_[b].begin(), blocks_[b].end());
         size_ -= old.size();
         blocks_.resize(first_block);
         block_start_.resize(first_block);
@@ -327,7 +326,8 @@ public:
                 if (!long_window) return false;
                 if constexpr (!kHasKeyHash) {
                     // No key hash for this item type: scan the whole window.
-                    auto it = std::lower_bound(old.begin(), old.end(), lo, [](const T& a, int64_t t) { return a.t < t; });
+                    auto it =
+                        std::lower_bound(old.begin(), old.end(), lo, [](const T& a, int64_t t) { return a.t < t; });
                     for (; it != old.end() && it->t <= hi; ++it)
                         if (equal_tol(*it, x, tol)) return true;
                     return false;

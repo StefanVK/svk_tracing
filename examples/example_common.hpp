@@ -15,12 +15,12 @@
 namespace example {
 
 struct Options {
-    double seconds = 10;        // 0 = until Ctrl+C
-    int port = 47474;           // svkt server base port (0 = ephemeral)
+    double seconds = 10;  // 0 = until Ctrl+C
+    int port = 47474;     // svkt server base port (0 = ephemeral)
     std::string bind = "0.0.0.0";
-    std::string name;           // process name (default: per example)
-    std::string save;           // save a snapshot here at exit (.svkt, or .json for Chrome JSON)
-    std::string save_dir;       // directory for consumer-requested saves (SaveRequest); default <temp>/svkt
+    std::string name;      // process name (default: per example)
+    std::string save;      // save a snapshot here at exit (.svkt, or .json for Chrome JSON)
+    std::string save_dir;  // directory for consumer-requested saves (SaveRequest); default <temp>/svkt
     bool discovery = true;
     bool server = true;
     int cameras = 3, workers = 4, children = 3;
@@ -111,8 +111,9 @@ inline void run_for(double seconds) {
 
 inline void print_startup(const char* what) {
     const svkt::Stats s = svkt::stats();
-    if (s.port) std::printf("%s: svkt server listening on port %u (pid instance %016llx)\n", what, s.port,
-                            static_cast<unsigned long long>(svkt::instance_id()));
+    if (s.port)
+        std::printf("%s: svkt server listening on port %u (pid instance %016llx)\n", what, s.port,
+                    static_cast<unsigned long long>(svkt::instance_id()));
     else std::printf("%s: svkt server not running\n", what);
     std::fflush(stdout);
 }

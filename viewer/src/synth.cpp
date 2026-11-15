@@ -36,7 +36,7 @@ struct TrackGen {
     std::vector<uint8_t> buf;   // Events payload under construction (starts with the track id)
     std::vector<uint8_t> hold;  // realtime mode: records of a tree that has not "ended" yet
     int64_t hold_until = 0;
-    int64_t now = 0;            // relative ns: end of the last generated tree
+    int64_t now = 0;  // relative ns: end of the last generated tree
     uint32_t trees = 0;
 };
 
@@ -65,7 +65,7 @@ struct StreamGen {
     std::vector<TrackGen> threads;
     std::vector<FiberGen> fibers;
     uint32_t fiber_serial = 0;
-    TrackGen bg;                     // "background" thread with long-running zones (open zones while live)
+    TrackGen bg;  // "background" thread with long-running zones (open zones while live)
     int64_t long_begin = -1, long_end = 0;
     int64_t child_b = -1, child_e = 0;
     int64_t next_open_set = 0;
@@ -73,7 +73,7 @@ struct StreamGen {
     uint64_t flow_counter = 0;
     double memory_mb = 512;
     bool dropped_sent = false;
-    std::vector<uint8_t> out;        // framed messages waiting for the sink
+    std::vector<uint8_t> out;  // framed messages waiting for the sink
 };
 
 constexpr int kMaxDepth = 11;
@@ -116,10 +116,10 @@ struct SynthGenerator::Impl {
     }
 
     void setup_strings() {
-        const char* names[] = {"frame",      "process_request", "decode",    "preprocess", "infer",     "postprocess",
-                               "publish",    "resize",          "normalize", "layer_conv", "layer_relu", "nms",
-                               "serialize",  "kernel_a",        "kernel_b",  "memcpy",     "alloc",     "lock_wait",
-                               "hash",       "coro_step",       "await_io",  "parse",      "long_task", "wait_io"};
+        const char* names[] = {"frame",     "process_request", "decode",    "preprocess", "infer",      "postprocess",
+                               "publish",   "resize",          "normalize", "layer_conv", "layer_relu", "nms",
+                               "serialize", "kernel_a",        "kernel_b",  "memcpy",     "alloc",      "lock_wait",
+                               "hash",      "coro_step",       "await_io",  "parse",      "long_task",  "wait_io"};
         const char* files[] = {"src/pipeline.cpp", "src/inference.cpp", "src/io.cpp"};
         uint32_t file_ids[3];
         for (int i = 0; i < 3; ++i) file_ids[i] = add_str(files[i]);
@@ -131,7 +131,8 @@ struct SynthGenerator::Impl {
             l.file = file_ids[i % 3];
             l.line = static_cast<uint32_t>(100 + i * 17);
             l.color = colors[i % 8];
-            l.level = i < 2 || i == kLong ? P::kLevelImportant : (i < 7 || i == kWaitIo ? P::kLevelNormal : P::kLevelDetail);
+            l.level =
+                i < 2 || i == kLong ? P::kLevelImportant : (i < 7 || i == kWaitIo ? P::kLevelNormal : P::kLevelDetail);
             l.id = static_cast<uint32_t>(locs.size() + 1);
             locs.push_back(l);
         }
@@ -714,7 +715,8 @@ struct SynthGenerator::Impl {
     }
 };
 
-SynthGenerator::SynthGenerator(const SynthOptions& opt, Sink sink) : impl_(std::make_unique<Impl>(opt, std::move(sink))) {}
+SynthGenerator::SynthGenerator(const SynthOptions& opt, Sink sink)
+    : impl_(std::make_unique<Impl>(opt, std::move(sink))) {}
 SynthGenerator::~SynthGenerator() = default;
 bool SynthGenerator::step(uint64_t zone_budget) { return impl_->step(zone_budget); }
 void SynthGenerator::step_until(int64_t rel_ns) { impl_->step_until(rel_ns); }

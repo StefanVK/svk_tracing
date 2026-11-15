@@ -68,8 +68,7 @@ void truth(char kind, uint64_t track, uint64_t parent, uint64_t t0, uint64_t t1,
 uint64_t cur_track() { return svkt::detail::current_track(); }
 struct TrackedFiber {
     svkt::Fiber f;
-    explicit TrackedFiber(const std::string& name, uint64_t parent_now, uint64_t t0)
-        : f(name) {
+    explicit TrackedFiber(const std::string& name, uint64_t parent_now, uint64_t t0) : f(name) {
         truth('C', f.track_id(), parent_now, t0, svkt::now_ticks(), name);
     }
     ~TrackedFiber() { truth('D', f.track_id(), 0, svkt::now_ticks(), 0, ""); }
@@ -351,7 +350,8 @@ private:
     void on_close() { SVKT_FIBER_ZONE(fiber_, "close"); }
     void next(std::function<void()> fn, int delay_us) {
         svkt::coro::note_wake(fiber_);
-        s_.post_after(std::chrono::microseconds(delay_us), [this, fn = std::move(fn)]() mutable { s_.post(std::move(fn)); });
+        s_.post_after(std::chrono::microseconds(delay_us),
+                      [this, fn = std::move(fn)]() mutable { s_.post(std::move(fn)); });
     }
     Scheduler& s_;
     std::unique_ptr<TrackedFiber> tf_;
@@ -410,7 +410,9 @@ void tier_stats(FILE* out) {
         }
     }
     for (int k = 0; k < 3; ++k)
-        std::fprintf(out, "TIER %d retained %8.2f MiB  fiber-ref records %6.2f MiB  FiberEnd %6.3f MiB (%llu) = %.2f%% of tier, %.2f%% of fiber data\n",
+        std::fprintf(out,
+                     "TIER %d retained %8.2f MiB  fiber-ref records %6.2f MiB  FiberEnd %6.3f MiB (%llu) = %.2f%% of "
+                     "tier, %.2f%% of fiber data\n",
                      k, tb[k] / 1048576.0, fb[k] / 1048576.0, eb[k] / 1048576.0, (unsigned long long)en[k],
                      tb[k] ? 100.0 * eb[k] / tb[k] : 0.0, (fb[k] + eb[k]) ? 100.0 * eb[k] / (fb[k] + eb[k]) : 0.0);
 }
@@ -426,7 +428,8 @@ void write_stream_file(const std::string& path, const std::vector<uint8_t>& stre
         if (stream.size() - off - 4 < size) break;
         const uint32_t sid = 0;
         out.insert(out.end(), reinterpret_cast<const uint8_t*>(&sid), reinterpret_cast<const uint8_t*>(&sid) + 4);
-        out.insert(out.end(), stream.begin() + static_cast<ptrdiff_t>(off), stream.begin() + static_cast<ptrdiff_t>(off + 4 + size));
+        out.insert(out.end(), stream.begin() + static_cast<ptrdiff_t>(off),
+                   stream.begin() + static_cast<ptrdiff_t>(off + 4 + size));
         off += 4 + size;
     }
     FILE* f = std::fopen(path.c_str(), "wb");
@@ -454,7 +457,8 @@ int main(int argc, char** argv) {
     cfg.enable_server = false;
     cfg.enable_discovery = false;
     cfg.max_fibers = maxf;
-    cfg.tiers = {{t0m << 20, svkt::Level::Detail}, {t1m << 20, svkt::Level::Normal}, {t2m << 20, svkt::Level::Important}};
+    cfg.tiers = {
+        {t0m << 20, svkt::Level::Detail}, {t1m << 20, svkt::Level::Normal}, {t2m << 20, svkt::Level::Important}};
     if (!svkt::init(cfg)) {
         std::printf("init failed\n");
         return 1;
@@ -508,7 +512,9 @@ int main(int argc, char** argv) {
                 for (int i = 0; i < 4; ++i) {
                     auto f = make_fiber("conn " + std::to_string(k) + "/" + std::to_string(id++));
                     g_fibers_created.fetch_add(1, std::memory_order_relaxed);
-                    { SVKT_FIBER_ZONE(f->f, "rx"); }
+                    {
+                        SVKT_FIBER_ZONE(f->f, "rx");
+                    }
                     live.emplace(Clock::now() + std::chrono::milliseconds(life_ms(rng)), std::move(f));
                 }
                 for (auto& [t, f] : live) {
@@ -547,7 +553,8 @@ int main(int argc, char** argv) {
     const auto ts = Clock::now();
     int nsave = 0;
     const auto every = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(save_every));
-    const Clock::time_point t_stop = ts + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(secs));
+    const Clock::time_point t_stop =
+        ts + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(secs));
     Clock::time_point next_save = ts + every;
     size_t rss_before_saves = cur_rss_mb();
     while (Clock::now() < t_stop) {
@@ -564,7 +571,8 @@ int main(int argc, char** argv) {
             const uint64_t b = svkt::now_ticks();
             std::fprintf(saves, "%s %llu %llu\n", p.c_str(), (unsigned long long)a, (unsigned long long)b);
             std::printf("save %s ok=%d %.0f ms rss %zu MiB peak %zu MiB\n", p.c_str(), ok ? 1 : 0,
-                        std::chrono::duration<double, std::milli>(Clock::now() - w0).count(), cur_rss_mb(), peak_rss_mb());
+                        std::chrono::duration<double, std::milli>(Clock::now() - w0).count(), cur_rss_mb(),
+                        peak_rss_mb());
         }
         // connect history (the server's streamer, in process)
         {
@@ -606,8 +614,8 @@ int main(int argc, char** argv) {
             const std::string pl = prefix + "_l" + std::to_string(nsave) + ".svkt";
             all.insert(all.end(), live.begin(), live.end());
             write_stream_file(pl, all);
-            std::printf("history %s %.0f ms, %zu bytes, rss %zu MiB peak %zu MiB\n", p.c_str(), ms, all.size(), cur_rss_mb(),
-                        peak_rss_mb());
+            std::printf("history %s %.0f ms, %zu bytes, rss %zu MiB peak %zu MiB\n", p.c_str(), ms, all.size(),
+                        cur_rss_mb(), peak_rss_mb());
             st.stop();
         }
         tier_stats(stdout);
@@ -616,10 +624,12 @@ int main(int argc, char** argv) {
     const double el = std::chrono::duration<double>(Clock::now() - ts).count();
     const svkt::Stats s = svkt::stats();
     svkt::detail::Global* g = svkt::detail::G();
-    std::printf("elapsed %.1f s fibers_created %llu (%.0f/s) alive %u untracked %u fiber_meta_lost %llu events_written %llu dropped %llu\n",
-                el, (unsigned long long)g_fibers_created.load(), double(g_fibers_created.load()) / el, s.fibers,
-                g->untracked_fibers.load(), (unsigned long long)g->fiber_meta_lost.load(), (unsigned long long)s.events_written,
-                (unsigned long long)s.events_dropped_no_chunk);
+    std::printf(
+        "elapsed %.1f s fibers_created %llu (%.0f/s) alive %u untracked %u fiber_meta_lost %llu events_written %llu "
+        "dropped %llu\n",
+        el, (unsigned long long)g_fibers_created.load(), double(g_fibers_created.load()) / el, s.fibers,
+        g->untracked_fibers.load(), (unsigned long long)g->fiber_meta_lost.load(), (unsigned long long)s.events_written,
+        (unsigned long long)s.events_dropped_no_chunk);
     std::printf("rss before saves %zu MiB, peak %zu MiB\n", rss_before_saves, peak_rss_mb());
     std::fflush(stdout);
     stop.store(true);
@@ -635,8 +645,9 @@ int main(int argc, char** argv) {
         std::lock_guard<std::mutex> lk(g_truth_mu);
         FILE* f = std::fopen((prefix + ".truth").c_str(), "w");
         for (const TruthRec& r : g_truth)
-            std::fprintf(f, "%c %llu %llu %llu %llu %s\n", r.kind, (unsigned long long)r.track, (unsigned long long)r.parent,
-                         (unsigned long long)r.t0, (unsigned long long)r.t1, r.name.c_str());
+            std::fprintf(f, "%c %llu %llu %llu %llu %s\n", r.kind, (unsigned long long)r.track,
+                         (unsigned long long)r.parent, (unsigned long long)r.t0, (unsigned long long)r.t1,
+                         r.name.c_str());
         std::fclose(f);
         std::printf("truth records %zu\n", g_truth.size());
     }

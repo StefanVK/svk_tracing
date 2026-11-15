@@ -90,11 +90,11 @@ private:
 // How a stream is placed on the timeline.
 struct Alignment {
     proto::AlignMethod method = proto::AlignMethod::Realtime;
-    int64_t offset_ns = 0;      // stream_mono - timeline (see top of file)
-    uint64_t rtt_ns = 0;        // Ping: round-trip of the sample used
-    bool approximate = true;    // Realtime fallback or not yet settled
-    bool from_file = false;     // came from a StreamAlignment record
-    bool final = false;         // will not be recomputed automatically any more
+    int64_t offset_ns = 0;    // stream_mono - timeline (see top of file)
+    uint64_t rtt_ns = 0;      // Ping: round-trip of the sample used
+    bool approximate = true;  // Realtime fallback or not yet settled
+    bool from_file = false;   // came from a StreamAlignment record
+    bool final = false;       // will not be recomputed automatically any more
 };
 
 const char* align_method_name(proto::AlignMethod m);
@@ -127,7 +127,7 @@ public:
     size_t count() const { return count_; }
     bool has_estimate() const { return count_ > 0; }
     bool frozen() const { return frozen_; }
-    Sample best() const { return best_; }      // best sample so far
+    Sample best() const { return best_; }                               // best sample so far
     Sample current() const { return frozen_ ? frozen_value_ : best_; }  // the value to use
     // A refinement is available when a later sample has a much lower RTT and a noticeably different offset.
     bool refinement_available() const;

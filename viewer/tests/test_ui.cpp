@@ -186,7 +186,8 @@ TEST_CASE("headless UI: load, sweep, hover, select, panels") {
 
 TEST_CASE("headless UI: open a saved session file and a realtime demo source") {
     Headless h;
-    const std::filesystem::path dir = std::filesystem::temp_directory_path() / ("svkt_viewer_test_" + std::to_string(current_pid()));
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() / ("svkt_viewer_test_" + std::to_string(current_pid()));
     std::filesystem::create_directories(dir);
     const std::string path = (dir / "session.svkt").string();
     {
@@ -393,7 +394,7 @@ TEST_CASE("headless UI: zoom animations end exactly on small targets at any time
             CAPTURE(base);
             CAPTURE(span);
             CHECK_FALSE(tl.animating());  // the viewer can go idle again
-            CHECK(frames < 300);  // converged on its own, not by the frame-count safety net
+            CHECK(frames < 300);          // converged on its own, not by the frame-count safety net
             CHECK(tl.view_begin() == t0);
             CHECK(std::llabs(tl.view_end() - (t0 + span)) <= 1);
         }
@@ -408,8 +409,8 @@ TEST_CASE("headless UI: fit all shows a timeline that spans the whole int64 rang
     Builder b = r3_stream();
     b.begin_events(1);
     for (uint64_t i = 0; i < 1000; ++i) b.zone(1, 0, 1, 0, 5000000000ull + i * 1000, 5000000000ull + i * 1000 + 500);
-    b.zone(1, 0, 1, 0, 0, 10);                                   // corrupt outliers: tick 0 ...
-    b.zone(1, 0, 1, 0, ~0ull - 100, ~0ull);                      // ... and tick ~0
+    b.zone(1, 0, 1, 0, 0, 10);               // corrupt outliers: tick 0 ...
+    b.zone(1, 0, 1, 0, ~0ull - 100, ~0ull);  // ... and tick ~0
     b.end_events();
     r3_feed(app, b);
     frame(app);
@@ -488,7 +489,8 @@ TEST_CASE("headless UI: very long names render with bounded work") {
     b.hello(6, 1.0, "r3-names", 1, std::string(65535, 'P'));
     b.clock(1000, 1000, 1700000000000001000ull);
     b.clock(1000000000000ull, 1000000000000ull, 1700000000000000000ull + 1000000000000ull);
-    const std::string names[] = {std::string(65535, 'x'), std::string(65534, '\xd7'), "\xe6\xb8\xac\xe8\xa9\xa6 \xd0\x9a\xd0\xb0\xd0\xbc"};
+    const std::string names[] = {std::string(65535, 'x'), std::string(65534, '\xd7'),
+                                 "\xe6\xb8\xac\xe8\xa9\xa6 \xd0\x9a\xd0\xb0\xd0\xbc"};
     for (uint32_t i = 0; i < 3; ++i) {
         b.str(i + 1, names[i]);
         b.track(i + 1, P::TrackKind::Thread, names[i], i + 1);

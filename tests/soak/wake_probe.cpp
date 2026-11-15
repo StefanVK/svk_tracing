@@ -37,7 +37,8 @@ int main(int argc, char** argv) {
                 } else {
                     for (int i = 0; i < 60; ++i) g_sink = g_sink + static_cast<uint64_t>(i);
                 }
-                const uint64_t ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - a).count());
+                const uint64_t ns = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - a).count());
                 (use_svkt ? n_svkt : n_base).fetch_add(1);
                 if (ns > 100000) (use_svkt ? o100_svkt : o100_base).fetch_add(1);
                 if (ns > 1000000) (use_svkt ? o1_svkt : o1_base).fetch_add(1);
@@ -51,8 +52,9 @@ int main(int argc, char** argv) {
     stop.store(true);
     for (auto& t : th) t.join();
     std::printf("after wake: SVKT_FRAME n %llu >100us %llu >1ms %llu | non-svkt region n %llu >100us %llu >1ms %llu\n",
-                (unsigned long long)n_svkt.load(), (unsigned long long)o100_svkt.load(), (unsigned long long)o1_svkt.load(),
-                (unsigned long long)n_base.load(), (unsigned long long)o100_base.load(), (unsigned long long)o1_base.load());
+                (unsigned long long)n_svkt.load(), (unsigned long long)o100_svkt.load(),
+                (unsigned long long)o1_svkt.load(), (unsigned long long)n_base.load(),
+                (unsigned long long)o100_base.load(), (unsigned long long)o1_base.load());
     svkt::shutdown();
     return 0;
 }

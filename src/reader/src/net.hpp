@@ -27,7 +27,9 @@ inline constexpr socket_t kInvalid = INVALID_SOCKET;
 inline int last_error() { return WSAGetLastError(); }
 inline bool would_block(int e) { return e == WSAEWOULDBLOCK || e == WSAEINPROGRESS; }
 inline bool interrupted(int e) { return e == WSAEINTR; }
-inline void close_socket(socket_t s) { if (s != kInvalid) closesocket(s); }
+inline void close_socket(socket_t s) {
+    if (s != kInvalid) closesocket(s);
+}
 using pollfd_t = WSAPOLLFD;
 inline int poll_fds(pollfd_t* f, unsigned n, int timeout_ms) { return WSAPoll(f, n, timeout_ms); }
 #else
@@ -36,7 +38,9 @@ inline constexpr socket_t kInvalid = -1;
 inline int last_error() { return errno; }
 inline bool would_block(int e) { return e == EWOULDBLOCK || e == EAGAIN || e == EINPROGRESS; }
 inline bool interrupted(int e) { return e == EINTR; }
-inline void close_socket(socket_t s) { if (s != kInvalid) ::close(s); }
+inline void close_socket(socket_t s) {
+    if (s != kInvalid) ::close(s);
+}
 using pollfd_t = struct pollfd;
 inline int poll_fds(pollfd_t* f, unsigned n, int timeout_ms) { return ::poll(f, n, timeout_ms); }
 #endif

@@ -119,7 +119,8 @@ private:
             b.str(1, "history zone");
             b.loc(1, 1);
             b.track(1, P::TrackKind::Thread, "mock main", 1);
-            for (int i = 0; i < 10; ++i) b.zone_msg(1, 0, 1, 0, mono - 1000000 + uint64_t(i) * 1000, mono - 1000000 + uint64_t(i) * 1000 + 500);
+            for (int i = 0; i < 10; ++i)
+                b.zone_msg(1, 0, 1, 0, mono - 1000000 + uint64_t(i) * 1000, mono - 1000000 + uint64_t(i) * 1000 + 500);
             b.history_end();
         }
         out.insert(out.end(), b.out.begin(), b.out.end());
@@ -167,7 +168,8 @@ private:
                 // Non-blocking sends: count what the kernel accepted (backpressure shows up as a plateau).
                 for (int k = 0; k < 64 && !flood_done; ++k) {
 #ifdef _WIN32
-                    int n = ::send(c, reinterpret_cast<const char*>(chunk.data() + chunk_pos), int(chunk.size() - chunk_pos), 0);
+                    int n = ::send(c, reinterpret_cast<const char*>(chunk.data() + chunk_pos),
+                                   int(chunk.size() - chunk_pos), 0);
 #else
                     ssize_t n = ::send(c, chunk.data() + chunk_pos, chunk.size() - chunk_pos, MSG_NOSIGNAL);
 #endif
@@ -246,11 +248,13 @@ TEST_CASE("connection: handshake, ping/pong offset, requests, model ingestion, b
     REQUIRE(conn->save_request(P::SaveFormat::Native, "unit", &rid));
     REQUIRE(wait_for([&] { return mock.saves.load() == 1; }, 3000));
     std::vector<ResponseInfo> resp;
-    REQUIRE(wait_for([&] {
-        auto r = conn->take_responses();
-        resp.insert(resp.end(), r.begin(), r.end());
-        return !resp.empty();
-    }, 3000));
+    REQUIRE(wait_for(
+        [&] {
+            auto r = conn->take_responses();
+            resp.insert(resp.end(), r.begin(), r.end());
+            return !resp.empty();
+        },
+        3000));
     CHECK(resp[0].request_id == rid);
     CHECK(resp[0].message.find("mock_unit") != std::string::npos);
     REQUIRE(conn->set_stream_level(2));
@@ -259,10 +263,12 @@ TEST_CASE("connection: handshake, ping/pong offset, requests, model ingestion, b
     // The model pulls the queued batches on "its" thread.
     TraceModel m;
     m.add_connection(conn);
-    REQUIRE(wait_for([&] {
-        m.ingest();
-        return m.total_zones() == 10;
-    }, 5000));
+    REQUIRE(wait_for(
+        [&] {
+            m.ingest();
+            return m.total_zones() == 10;
+        },
+        5000));
     REQUIRE(m.streams().size() == 1);
     const Stream& s = m.stream(0);
     CHECK(s.live);
@@ -339,10 +345,12 @@ TEST_CASE("connection: busy producer and refused connections fail cleanly") {
         o.port = mock.port;
         Connection c(o);
         c.start();
-        REQUIRE(wait_for([&] {
-            auto s = c.status();
-            return s.state == ConnState::Closed || s.state == ConnState::Failed;
-        }, 5000));
+        REQUIRE(wait_for(
+            [&] {
+                auto s = c.status();
+                return s.state == ConnState::Closed || s.state == ConnState::Failed;
+            },
+            5000));
         CHECK(c.status().error.find("busy") != std::string::npos);
         Batch b;
         CHECK(c.pop(b));  // Error message delivered as data too
@@ -432,20 +440,24 @@ TEST_CASE("model: a provisional Ping alignment survives the end of its live sour
     REQUIRE(conn->start());
     TraceModel m;
     m.add_connection(conn);
-    REQUIRE(wait_for([&] {
-        m.ingest();
-        return m.total_zones() == 10 && conn->status().offset_valid;
-    }, 5000));
+    REQUIRE(wait_for(
+        [&] {
+            m.ingest();
+            return m.total_zones() == 10 && conn->status().offset_valid;
+        },
+        5000));
     m.ingest();
     REQUIRE(m.streams().size() == 1);
     CHECK(m.stream(0).alignment.method == P::AlignMethod::Ping);
     CHECK_FALSE(conn->status().offset_frozen);
     const int64_t off = m.stream(0).alignment.offset_ns;
     conn->stop(true);
-    REQUIRE(wait_for([&] {
-        m.ingest();
-        return m.sources()[0].done;
-    }, 3000));
+    REQUIRE(wait_for(
+        [&] {
+            m.ingest();
+            return m.sources()[0].done;
+        },
+        3000));
     m.ingest();
     // Not re-placed by the realtime clocks after the fact: same method and offset, now settled.
     CHECK(m.stream(0).alignment.method == P::AlignMethod::Ping);
@@ -552,7 +564,7 @@ TEST_CASE("cli: capture --seconds accepts fractions; a stream without data says 
     net::close_socket(ls);
     std::string text = slurp(log);
     INFO(text);
-    CHECK(rc != 0);  // exit code 1 (std::system returns a wait status on POSIX)
+    CHECK(rc != 0);         // exit code 1 (std::system returns a wait status on POSIX)
     CHECK(elapsed >= 1.4);  // was truncated to 1 s (and anything below 1 s meant "until Ctrl+C")
     CHECK(elapsed < 30.0);
     CHECK(text.find("no Hello before the capture ended") != std::string::npos);

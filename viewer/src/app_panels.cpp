@@ -22,8 +22,11 @@ void App::draw_bottom_panel() {
         Tab tab;
         const char* label;
     };
-    static const T tabs[] = {{Tab::Selection, "Selection"}, {Tab::Statistics, "Statistics"}, {Tab::Messages, "Messages"},
-                             {Tab::Find, "Find"}, {Tab::Log, "Log"}};
+    static const T tabs[] = {{Tab::Selection, "Selection"},
+                             {Tab::Statistics, "Statistics"},
+                             {Tab::Messages, "Messages"},
+                             {Tab::Find, "Find"},
+                             {Tab::Log, "Log"}};
     stats_visible_ = false;
     msgs_visible_ = false;
     for (const T& t : tabs) {
@@ -84,7 +87,8 @@ void App::draw_selection_panel() {
             ImGui::TableNextColumn();
             ImGui::TextUnformatted(v.c_str());
         };
-        row("duration", open ? "open (running " + format_duration_precise(sat_sub(e, b)) + ")" : format_duration_precise(zc.duration()));
+        row("duration", open ? "open (running " + format_duration_precise(sat_sub(e, b)) + ")"
+                             : format_duration_precise(zc.duration()));
         row("begin", format_axis_time(sat_sub(b, tl.origin()), 1));
         if (!open) row("end", format_axis_time(sat_sub(e, tl.origin()), 1));
         row("process", s.display_name());
@@ -127,7 +131,8 @@ void App::draw_selection_panel() {
                 }
             }
             row("children", format_count(n) + (capped ? "+" : ""));
-            row("self time", (capped ? "<= " : "") + format_duration_precise(std::max<int64_t>(0, zc.duration() - sum)));
+            row("self time",
+                (capped ? "<= " : "") + format_duration_precise(std::max<int64_t>(0, zc.duration() - sum)));
         }
         ImGui::EndTable();
     }
@@ -152,7 +157,8 @@ void App::draw_selection_panel() {
     if (zc.payload) p = model_.payload(t.stream, zc.payload);
     if (!p.args.empty()) {
         ImGui::TextDisabled("Arguments");
-        if (ImGui::BeginTable("##args", 2, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV)) {
+        if (ImGui::BeginTable("##args", 2,
+                              ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV)) {
             for (const Arg& a : p.args) {
                 ImGui::TableNextRow();
                 ImGui::TableNextColumn();
@@ -170,7 +176,8 @@ void App::draw_selection_panel() {
         SelChains& sc = sel_chains_;
         const uint64_t now = monotonic_ns();
         const size_t npts = model_.flow_points().size();
-        const bool stale = !(sc.ref == ref) || sc.gen != model_.flow_generation() || sc.chains.size() != std::min<size_t>(flows.size(), 32) ||
+        const bool stale = !(sc.ref == ref) || sc.gen != model_.flow_generation() ||
+                           sc.chains.size() != std::min<size_t>(flows.size(), 32) ||
                            (sc.points != npts && now - sc.built_ns >= 250000000ull);
         if (stale) {
             sc.ref = ref;
@@ -187,7 +194,8 @@ void App::draw_selection_panel() {
             ImGui::PushID(static_cast<int>(fi));
             const auto& chain = sel_chains_.chains[fi];
             const uint32_t fc = hash_color(flows[fi], 0.55, 1.0);
-            if (ImGui::TreeNodeEx("##flow", ImGuiTreeNodeFlags_DefaultOpen, "flow 0x%016" PRIx64 " (%zu points)", flows[fi], chain.size())) {
+            if (ImGui::TreeNodeEx("##flow", ImGuiTreeNodeFlags_DefaultOpen, "flow 0x%016" PRIx64 " (%zu points)",
+                                  flows[fi], chain.size())) {
                 if (ImGui::BeginTable("##pts", 4, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg)) {
                     for (size_t k = 0; k < chain.size() && k < 200; ++k) {
                         const ResolvedFlowPoint& rp = chain[k];
@@ -195,9 +203,11 @@ void App::draw_selection_panel() {
                         ImGui::TableNextRow();
                         ImGui::TableNextColumn();
                         static const char* ph[] = {"?", "begin", "step", "end"};
-                        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(col32(fc)), "%s", ph[rp.phase <= 3 ? rp.phase : 0]);
+                        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(col32(fc)), "%s",
+                                           ph[rp.phase <= 3 ? rp.phase : 0]);
                         ImGui::TableNextColumn();
-                        ImGui::Text("%s / %s", model_.stream(rp.stream).info.process_name.c_str(), tl.track_label(rp.track).c_str());
+                        ImGui::Text("%s / %s", model_.stream(rp.stream).info.process_name.c_str(),
+                                    tl.track_label(rp.track).c_str());
                         ImGui::TableNextColumn();
                         ImGui::TextDisabled("%s", format_axis_time(sat_sub(rp.t_timeline, tl.origin()), 1000).c_str());
                         ImGui::TableNextColumn();
@@ -243,7 +253,8 @@ void App::draw_stats_panel() {
     if (ImGui::BeginCombo("scope", scope_label.c_str())) {
         if (ImGui::Selectable("all processes", stats_scope_ < 0)) stats_scope_ = -1;
         for (uint32_t i = 0; i < model_.streams().size(); ++i)
-            if (ImGui::Selectable(model_.stream(i).display_name().c_str(), stats_scope_ == int(i))) stats_scope_ = int(i);
+            if (ImGui::Selectable(model_.stream(i).display_name().c_str(), stats_scope_ == int(i)))
+                stats_scope_ = int(i);
         ImGui::EndCombo();
     }
     ImGui::SameLine();
@@ -271,17 +282,20 @@ void App::draw_stats_panel() {
     const auto& rp = stats_.result_params();
     const bool whole = rp.t0 == kTimeMin;
     const int64_t span = whole ? 0 : sat_sub(rp.t1, rp.t0);
-    ImGui::TextDisabled("%s zones, %zu names over %s  (%.1f ms)", format_count(stats_.zones_in_results()).c_str(), res.size(),
-                        whole ? "the whole trace" : format_duration(span).c_str(), stats_.last_duration_ms());
+    ImGui::TextDisabled("%s zones, %zu names over %s  (%.1f ms)", format_count(stats_.zones_in_results()).c_str(),
+                        res.size(), whole ? "the whole trace" : format_duration(span).c_str(),
+                        stats_.last_duration_ms());
     // Sorting.
     const std::string filter = to_lower_ascii(stats_filter_);
     if (ImGui::BeginTable("##stats", 7,
-                          ImGuiTableFlags_Sortable | ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable |
-                              ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingStretchProp)) {
+                          ImGuiTableFlags_Sortable | ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg |
+                              ImGuiTableFlags_Resizable | ImGuiTableFlags_BordersInnerV |
+                              ImGuiTableFlags_SizingStretchProp)) {
         ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch, 3.0f);
         ImGui::TableSetupColumn("Count", ImGuiTableColumnFlags_PreferSortDescending);
-        ImGui::TableSetupColumn("Total", ImGuiTableColumnFlags_DefaultSort | ImGuiTableColumnFlags_PreferSortDescending);
+        ImGui::TableSetupColumn("Total",
+                                ImGuiTableColumnFlags_DefaultSort | ImGuiTableColumnFlags_PreferSortDescending);
         ImGui::TableSetupColumn("Mean", ImGuiTableColumnFlags_PreferSortDescending);
         ImGui::TableSetupColumn("Min", ImGuiTableColumnFlags_PreferSortDescending);
         ImGui::TableSetupColumn("Max", ImGuiTableColumnFlags_PreferSortDescending);
@@ -365,11 +379,12 @@ void App::draw_messages_panel() {
     ImGui::SameLine();
     ImGui::Checkbox("auto-scroll", &msg_autoscroll_);
     ImGui::SameLine();
-    ImGui::TextDisabled("%s of %s messages%s", format_count(msgs_.rows().size()).c_str(), format_count(msgs_.total_messages()).c_str(),
-                        msgs_.building() ? " (updating)" : "");
+    ImGui::TextDisabled("%s of %s messages%s", format_count(msgs_.rows().size()).c_str(),
+                        format_count(msgs_.total_messages()).c_str(), msgs_.building() ? " (updating)" : "");
     const auto& rows = msgs_.rows();
     if (ImGui::BeginTable("##msgs", 4,
-                          ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable | ImGuiTableFlags_BordersInnerV)) {
+                          ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable |
+                              ImGuiTableFlags_BordersInnerV)) {
         ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableSetupColumn("Time", ImGuiTableColumnFlags_WidthFixed, fs * 8);
         ImGui::TableSetupColumn("Process / thread", ImGuiTableColumnFlags_WidthFixed, fs * 13);
@@ -392,7 +407,8 @@ void App::draw_messages_panel() {
                 const LogMessage& m = *mp;
                 const int64_t t_tl = s.to_timeline(m.t);  // current alignment, not the one at indexing time
                 ImGui::PushID(i);
-                if (ImGui::Selectable(format_timestamp(sat_sub(t_tl, timeline_.origin())).c_str(), false, ImGuiSelectableFlags_SpanAllColumns)) {
+                if (ImGui::Selectable(format_timestamp(sat_sub(t_tl, timeline_.origin())).c_str(), false,
+                                      ImGuiSelectableFlags_SpanAllColumns)) {
                     timeline_.center_on(t_tl, true);
                     timeline_.flash_time(t_tl);
                 }
@@ -400,10 +416,13 @@ void App::draw_messages_panel() {
                 ImGui::TableNextColumn();
                 ImGui::TextDisabled("%s / %s", s.info.process_name.c_str(), timeline_.track_label(m.track).c_str());
                 ImGui::TableNextColumn();
-                ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(col32(level_color(m.level))), "%s", level_name(m.level));
+                ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(col32(level_color(m.level))), "%s",
+                                   level_name(m.level));
                 ImGui::TableNextColumn();
                 const std::string_view text = model_.message_text(r.stream, m);
-                if (m.color) ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(col32(mix_rgb(m.color, 0xffffff, 0.3f))));
+                if (m.color)
+                    ImGui::PushStyleColor(ImGuiCol_Text,
+                                          ImGui::ColorConvertU32ToFloat4(col32(mix_rgb(m.color, 0xffffff, 0.3f))));
                 ImGui::TextUnformatted(text.data(), text.data() + text.size());
                 if (m.color) ImGui::PopStyleColor();
             }
@@ -439,7 +458,8 @@ void App::draw_find_panel() {
         int64_t ref_t = mid_point(timeline_.view_begin(), timeline_.view_end());
         if (const Zone* z = timeline_.selected().valid() ? model_.resolve(timeline_.selected()) : nullptr)
             ref_t = model_.stream(model_.track(timeline_.selected().track).stream).to_timeline(z->begin);
-        auto it = std::upper_bound(hits.begin(), hits.end(), ref_t, [](int64_t t, const FindHit& h) { return t < h.begin_tl; });
+        auto it = std::upper_bound(hits.begin(), hits.end(), ref_t,
+                                   [](int64_t t, const FindHit& h) { return t < h.begin_tl; });
         size_t idx;
         if (dir > 0) idx = it == hits.end() ? 0 : size_t(it - hits.begin());
         else {
@@ -465,12 +485,15 @@ void App::draw_find_panel() {
         ImGui::TextDisabled("Search zone names across all processes (case-insensitive). Results are sorted by time.");
         return;
     }
-    ImGui::TextDisabled("'%s': %s matches, total %s, mean %s, min %s, max %s%s", find_.query().c_str(),
-                        format_count(find_.total_matches()).c_str(), format_duration(find_.total_ns()).c_str(),
-                        format_duration(find_.total_matches() ? find_.total_ns() / int64_t(find_.total_matches()) : 0).c_str(),
-                        format_duration(find_.min_ns()).c_str(), format_duration(find_.max_ns()).c_str(),
-                        find_.truncated() ? "  (list truncated)" : "");
-    if (ImGui::BeginTable("##hits", 5, ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable | ImGuiTableFlags_BordersInnerV)) {
+    ImGui::TextDisabled(
+        "'%s': %s matches, total %s, mean %s, min %s, max %s%s", find_.query().c_str(),
+        format_count(find_.total_matches()).c_str(), format_duration(find_.total_ns()).c_str(),
+        format_duration(find_.total_matches() ? find_.total_ns() / int64_t(find_.total_matches()) : 0).c_str(),
+        format_duration(find_.min_ns()).c_str(), format_duration(find_.max_ns()).c_str(),
+        find_.truncated() ? "  (list truncated)" : "");
+    if (ImGui::BeginTable("##hits", 5,
+                          ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable |
+                              ImGuiTableFlags_BordersInnerV)) {
         ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableSetupColumn("#", ImGuiTableColumnFlags_WidthFixed, fs * 4);
         ImGui::TableSetupColumn("Begin", ImGuiTableColumnFlags_WidthFixed, fs * 8);
@@ -505,7 +528,8 @@ void App::draw_find_panel() {
                     ImGui::TextUnformatted(n.data(), n.data() + n.size());
                     ImGui::TableNextColumn();
                     const Track& t = model_.track(h.ref.track);
-                    ImGui::TextDisabled("%s / %s", model_.stream(t.stream).info.process_name.c_str(), timeline_.track_label(h.ref.track).c_str());
+                    ImGui::TextDisabled("%s / %s", model_.stream(t.stream).info.process_name.c_str(),
+                                        timeline_.track_label(h.ref.track).c_str());
                 } else {
                     ImGui::TableNextColumn();
                 }

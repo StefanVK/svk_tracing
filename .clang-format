@@ -1,0 +1,15 @@
+# Derived from the existing code (smallest reformat diff), clang-format 22 (bundled with Visual Studio 2026:
+# VC\Tools\Llvm\x64\bin\clang-format.exe). Other major versions may format slightly differently.
+BasedOnStyle: Google
+IndentWidth: 4
+ColumnLimit: 120
+AccessModifierOffset: -4
+DerivePointerAlignment: false
+PointerAlignment: Left
+# Include order is significant on Windows (winsock2.h before windows.h); never reorder.
+SortIncludes: Never
+# Long explanatory comments are wrapped by hand.
+ReflowComments: false
+AllowShortCaseLabelsOnASingleLine: true
+AllowShortIfStatementsOnASingleLine: AllIfsAndElse
+MaxEmptyLinesToKeep: 2

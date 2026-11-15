@@ -133,7 +133,9 @@ TEST_CASE("PNG encoder produces a valid stored-deflate PNG") {
     size_t pos = 8;
     std::vector<uint8_t> idat;
     int chunks = 0;
-    auto be32 = [&](size_t p) { return (uint32_t(png[p]) << 24) | (uint32_t(png[p + 1]) << 16) | (uint32_t(png[p + 2]) << 8) | png[p + 3]; };
+    auto be32 = [&](size_t p) {
+        return (uint32_t(png[p]) << 24) | (uint32_t(png[p + 1]) << 16) | (uint32_t(png[p + 2]) << 8) | png[p + 3];
+    };
     while (pos + 12 <= png.size()) {
         const uint32_t len = be32(pos);
         const std::string type(reinterpret_cast<const char*>(&png[pos + 4]), 4);
@@ -162,7 +164,8 @@ TEST_CASE("PNG encoder produces a valid stored-deflate PNG") {
         p += 5 + n;
         if (hdr & 1) break;
     }
-    const uint32_t adler = (uint32_t(idat[p]) << 24) | (uint32_t(idat[p + 1]) << 16) | (uint32_t(idat[p + 2]) << 8) | idat[p + 3];
+    const uint32_t adler =
+        (uint32_t(idat[p]) << 24) | (uint32_t(idat[p + 1]) << 16) | (uint32_t(idat[p + 2]) << 8) | idat[p + 3];
     CHECK(adler == adler32(raw.data(), raw.size()));
     REQUIRE(raw.size() == size_t(h) * (size_t(w) * 3 + 1));
     for (int y = 0; y < h; ++y) {
@@ -239,7 +242,8 @@ TEST_CASE("synthetic generator feeds a consistent multi-process trace") {
         CHECK(!L.m.flow_points().empty());
         bool cross = false;
         std::set<uint64_t> ids;
-        for (size_t i = 0; i < L.m.flow_points().size() && ids.size() < 3000; i += 7) ids.insert(L.m.flow_points()[i].flow_id);
+        for (size_t i = 0; i < L.m.flow_points().size() && ids.size() < 3000; i += 7)
+            ids.insert(L.m.flow_points()[i].flow_id);
         for (uint64_t id : ids) {
             const auto chain = L.m.flow_chain(id);
             std::set<uint32_t> streams;
@@ -314,7 +318,8 @@ TEST_CASE("incremental statistics match the model's range_statistics") {
             if (sat_sub(r.b, r.a) > (l - f) / 2) CHECK(steps > 10);  // saturating: {kTimeMin, kTimeMax}
             StatsOptions so2;
             so2.clip = clip;
-            const auto ref = as_map(L.m.range_statistics(r.a == kTimeMin ? kTimeMin : r.a, r.b == kTimeMax ? kTimeMax : r.b, so2));
+            const auto ref =
+                as_map(L.m.range_statistics(r.a == kTimeMin ? kTimeMin : r.a, r.b == kTimeMax ? kTimeMax : r.b, so2));
             const auto got = as_map(job.results());
             CHECK(got == ref);
         }
@@ -337,7 +342,8 @@ TEST_CASE("find job and message index") {
         if (r.name == "infer") expect = r.count;
     CHECK(expect > 0);
     CHECK(fj.total_matches() == expect);
-    CHECK(std::is_sorted(fj.hits().begin(), fj.hits().end(), [](const FindHit& a, const FindHit& b) { return a.begin_tl < b.begin_tl; }));
+    CHECK(std::is_sorted(fj.hits().begin(), fj.hits().end(),
+                         [](const FindHit& a, const FindHit& b) { return a.begin_tl < b.begin_tl; }));
     for (size_t i = 0; i < fj.hits().size(); i += 97) {
         const Zone* z = L.m.resolve(fj.hits()[i].ref);
         REQUIRE(z != nullptr);
@@ -355,18 +361,21 @@ TEST_CASE("find job and message index") {
     int updates = 0;
     for (int i = 0; i < 100000 && (mi.rows().empty() || mi.building()); ++i, ++updates) mi.update(L.m, 0.0, 0);
     CHECK(mi.rows().size() == total);
-    CHECK(std::is_sorted(mi.rows().begin(), mi.rows().end(), [](const MessageRow& a, const MessageRow& b) { return a.t_tl < b.t_tl; }));
+    CHECK(std::is_sorted(mi.rows().begin(), mi.rows().end(),
+                         [](const MessageRow& a, const MessageRow& b) { return a.t_tl < b.t_tl; }));
     // The budgeted k-way merge gives exactly the stable order of the concatenated per-stream lists.
     {
         std::vector<MessageRow> expect_rows;
         for (const auto& s : L.m.streams())
             for (uint64_t i = 0; i < s->messages().size(); ++i)
                 expect_rows.push_back(MessageRow{s->to_timeline(s->messages()[i].t), s->index, i});
-        std::stable_sort(expect_rows.begin(), expect_rows.end(), [](const MessageRow& a, const MessageRow& b) { return a.t_tl < b.t_tl; });
+        std::stable_sort(expect_rows.begin(), expect_rows.end(),
+                         [](const MessageRow& a, const MessageRow& b) { return a.t_tl < b.t_tl; });
         REQUIRE(expect_rows.size() == mi.rows().size());
         size_t mismatches = 0;
         for (size_t i = 0; i < expect_rows.size(); ++i)
-            if (expect_rows[i].stream != mi.rows()[i].stream || expect_rows[i].index != mi.rows()[i].index) ++mismatches;
+            if (expect_rows[i].stream != mi.rows()[i].stream || expect_rows[i].index != mi.rows()[i].index)
+                ++mismatches;
         CHECK(mismatches == 0);
         // With a zero budget every update does a bounded slice: the merge took more than one update.
         CHECK(updates > int(total / 512));

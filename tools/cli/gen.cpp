@@ -110,13 +110,13 @@ private:
         uint32_t sid = 0;
         uint64_t instance = 0;
         uint32_t pid = 0;
-        double ns_per_tick = 1.0;     // advertised (Hello)
-        double ticks_per_ns = 1.0;    // actual (slightly off the advertised value, as after calibration)
+        double ns_per_tick = 1.0;   // advertised (Hello)
+        double ticks_per_ns = 1.0;  // actual (slightly off the advertised value, as after calibration)
         uint64_t tick_base = 0;
-        int64_t mono_base = 0;        // local monotonic ns at t = 0
-        int64_t real_base = 0;        // realtime ns at t = 0
-        int64_t next_clock = 0;       // next ClockSync time (relative ns)
-        int64_t detail_from = 0;      // Detail zones only after this time (TierCoverage demo)
+        int64_t mono_base = 0;    // local monotonic ns at t = 0
+        int64_t real_base = 0;    // realtime ns at t = 0
+        int64_t next_clock = 0;   // next ClockSync time (relative ns)
+        int64_t detail_from = 0;  // Detail zones only after this time (TierCoverage demo)
         std::vector<TrackOut> threads;
         std::vector<TrackOut> fibers;
         std::vector<int> fiber_depth;
@@ -128,11 +128,10 @@ private:
     };
 
     void setup_strings() {
-        const char* names[] = {"frame",        "process_request", "decode",     "preprocess", "infer",
-                               "postprocess",  "publish",         "resize",     "normalize",  "layer_conv",
-                               "layer_relu",   "nms",             "serialize",  "kernel_a",   "kernel_b",
-                               "memcpy",       "alloc",           "lock_wait",  "hash",       "coro_step",
-                               "await_io",     "parse",           "fiber_body"};
+        const char* names[] = {"frame",     "process_request", "decode",    "preprocess", "infer",      "postprocess",
+                               "publish",   "resize",          "normalize", "layer_conv", "layer_relu", "nms",
+                               "serialize", "kernel_a",        "kernel_b",  "memcpy",     "alloc",      "lock_wait",
+                               "hash",      "coro_step",       "await_io",  "parse",      "fiber_body"};
         const char* files[] = {"pipeline.cpp", "inference.cpp", "io.cpp"};
         uint32_t file_ids[3];
         for (int i = 0; i < 3; ++i) file_ids[i] = str_.add(std::string("src/") + files[i]);

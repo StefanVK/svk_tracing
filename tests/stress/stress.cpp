@@ -57,17 +57,17 @@ bool g_check_turned = false;
 bool g_turn_tier0 = false;
 
 std::atomic<bool> g_stop{false};
-std::atomic<bool> g_hold{false};     // checkpoint request
+std::atomic<bool> g_hold{false};  // checkpoint request
 std::atomic<int> g_parked{0};
 std::atomic<int> g_participants{0};  // threads that must park at a checkpoint
 
 std::atomic<uint64_t> g_fail{0};
-#define FAILF(...)                                         \
-    do {                                                   \
-        if (g_fail.fetch_add(1) < 40) {                    \
-            std::fprintf(stderr, "FAIL: " __VA_ARGS__);    \
-            std::fprintf(stderr, "\n");                    \
-        }                                                  \
+#define FAILF(...)                                      \
+    do {                                                \
+        if (g_fail.fetch_add(1) < 40) {                 \
+            std::fprintf(stderr, "FAIL: " __VA_ARGS__); \
+            std::fprintf(stderr, "\n");                 \
+        }                                               \
     } while (0)
 
 void park_if_requested() {
@@ -113,10 +113,12 @@ inline uint64_t thread_cpu_ns() {
 #endif
 }
 inline uint64_t wall_ns() {
-    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count());
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count());
 }
 std::atomic<uint64_t> g_bl_meas{0}, g_bl_over1ms{0}, g_bl_over1ms_oncpu{0}, g_bl_max_cpu{0};
-std::atomic<uint64_t> g_sw_meas{0}, g_sw_over1ms{0}, g_sw_over1ms_oncpu{0}, g_sw_over100us{0}, g_sw_max_wall{0}, g_sw_max_cpu{0};
+std::atomic<uint64_t> g_sw_meas{0}, g_sw_over1ms{0}, g_sw_over1ms_oncpu{0}, g_sw_over100us{0}, g_sw_max_wall{0},
+    g_sw_max_cpu{0};
 void amax(std::atomic<uint64_t>& a, uint64_t v) {
     uint64_t c = a.load();
     while (v > c && !a.compare_exchange_weak(c, v)) {
@@ -132,7 +134,9 @@ struct WriterLog {
 };
 std::map<uint64_t, WriterLog*> g_wlogs;
 bool g_use_hook = false;
-struct HoleRec { uint64_t src, seq; };
+struct HoleRec {
+    uint64_t src, seq;
+};
 std::mutex g_hmu;
 std::vector<HoleRec> g_holes;
 
@@ -159,7 +163,7 @@ void pure_writer(int id) {
         for (int b = 0; b < burst; ++b) {
             const uint64_t d0 = me->n_dropped_no_chunk.load(std::memory_order_relaxed);
             const bool sw = me->write_off + 64 > me->cap;  // this emit switches chunks
-            const bool bl = !sw && (i % 128) == 7;  // control: a non-switching emit
+            const bool bl = !sw && (i % 128) == 7;         // control: a non-switching emit
             uint64_t w0 = 0, c0 = 0;
             if (sw || bl) {
                 c0 = thread_cpu_ns();
@@ -204,8 +208,12 @@ void mixed_work(std::mt19937& rng, int n) {
         switch (rng() % 8) {
             case 0: {
                 SVKT_ZONE_L("mz_outer", svkt::Level::Normal);
-                { SVKT_ZONE_L("mz_d", svkt::Level::Detail); }
-                { SVKT_ZONE_ARGS("mz_args", "k", k, "s", "hello"); }
+                {
+                    SVKT_ZONE_L("mz_d", svkt::Level::Detail);
+                }
+                {
+                    SVKT_ZONE_ARGS("mz_args", "k", k, "s", "hello");
+                }
                 break;
             }
             case 1: SVKT_MESSAGEF(svkt::Level::Important, "msg %d", k); break;
@@ -280,7 +288,9 @@ void fiber_worker(int id) {
             }
         } else if (r < 80) {
             SVKT_FIBER_ZONE(*s.f, "fz");
-            if (rng() % 8 == 0) { SVKT_FIBER_ZONE(*s.f, "fz_inner"); }
+            if (rng() % 8 == 0) {
+                SVKT_FIBER_ZONE(*s.f, "fz_inner");
+            }
         } else if (r < 92 && ++s.n > 3) {
             s.f.reset();
             g_fiber_destroyed.fetch_add(1);
@@ -376,9 +386,9 @@ void pause_toggler() {
 // ---------------------------------------------------------------------------------------------
 // Snapshot checks
 struct SnapStats {
-    uint64_t snaps = 0, ranges = 0, gaps_checked = 0, missing_k0 = 0, missing_k1_in_range = 0,
-             holes = 0, overlap = 0, order_inv = 0, base_mismatch = 0, fiber_refs = 0, fiber_orphans = 0,
-             chunks_missed = 0, records = 0, turned_over = 0;
+    uint64_t snaps = 0, ranges = 0, gaps_checked = 0, missing_k0 = 0, missing_k1_in_range = 0, holes = 0, overlap = 0,
+             order_inv = 0, base_mismatch = 0, fiber_refs = 0, fiber_orphans = 0, chunks_missed = 0, records = 0,
+             turned_over = 0;
 } g_ss;
 
 int64_t arg_i(const rec::View& v) {
@@ -436,14 +446,16 @@ void check_snapshot(const Snapshot& s) {
         for (const auto& m : s.fibers_at_start) known.insert(m.track);
         for (uint64_t t : fiber_tracks_ref) {
             ++g_ss.fiber_refs;
-            if (!known.count(t) && !fiber_end_tracks.count(t) && fiber_track_slot(t) != kFiberNoSlot) ++g_ss.fiber_orphans;
+            if (!known.count(t) && !fiber_end_tracks.count(t) && fiber_track_slot(t) != kFiberNoSlot)
+                ++g_ss.fiber_orphans;
         }
 #endif
     }
     std::map<uint64_t, std::vector<const CoverageInfo*>> cov;
     for (const auto& ci : s.coverage) {
         cov[ci.src].push_back(&ci);
-        if (ci.t_first > ci.t_last) FAILF("coverage t_first > t_last (src %llx tier %d)", (unsigned long long)ci.src, ci.tier);
+        if (ci.t_first > ci.t_last)
+            FAILF("coverage t_first > t_last (src %llx tier %d)", (unsigned long long)ci.src, ci.tier);
     }
     // (2) disjoint, ordered by tier
     for (auto& kv : cov) {
@@ -451,9 +463,10 @@ void check_snapshot(const Snapshot& s) {
             for (const CoverageInfo* b : kv.second)
                 if (a->tier < b->tier && a->t_first < b->t_last) {
                     ++g_ss.overlap;
-                    FAILF("coverage overlap src %llx tier %d [%llu,%llu] vs tier %d [%llu,%llu]", (unsigned long long)kv.first,
-                          a->tier, (unsigned long long)a->t_first, (unsigned long long)a->t_last, b->tier,
-                          (unsigned long long)b->t_first, (unsigned long long)b->t_last);
+                    FAILF("coverage overlap src %llx tier %d [%llu,%llu] vs tier %d [%llu,%llu]",
+                          (unsigned long long)kv.first, a->tier, (unsigned long long)a->t_first,
+                          (unsigned long long)a->t_last, b->tier, (unsigned long long)b->t_first,
+                          (unsigned long long)b->t_last);
                 }
     }
     std::map<uint64_t, WriterLog*> wlogs;
@@ -469,8 +482,8 @@ void check_snapshot(const Snapshot& s) {
         for (const R& r : rs)
             if (static_cast<int64_t>(r.seq) - r.i != base) {
                 ++g_ss.base_mismatch;
-                FAILF("writer %llx: seq %llu has i %lld, base %lld", (unsigned long long)kv.first, (unsigned long long)r.seq,
-                      (long long)r.i, (long long)base);
+                FAILF("writer %llx: seq %llu has i %lld, base %lld", (unsigned long long)kv.first,
+                      (unsigned long long)r.seq, (long long)r.i, (long long)base);
                 break;
             }
         // (3) tier order: seqs in tier k+1 below seqs in tier k
@@ -539,18 +552,24 @@ void check_snapshot(const Snapshot& s) {
                                 ++nn;
                             }
                             if (nn)
-                                std::fprintf(stderr, "   piece %d: tier %d source %d owner %llx bytes %zu: seqs %llu..%llu (%llu records)\n", pi,
-                                             c.tier, c.source, (unsigned long long)c.owner_track, c.bytes.size(),
+                                std::fprintf(stderr,
+                                             "   piece %d: tier %d source %d owner %llx bytes %zu: seqs %llu..%llu "
+                                             "(%llu records)\n",
+                                             pi, c.tier, c.source, (unsigned long long)c.owner_track, c.bytes.size(),
                                              (unsigned long long)lo, (unsigned long long)hi, (unsigned long long)nn);
                         }
                     }
-                    FAILF("silent hole: writer %llx seq %llu (lv %d, %s) missing inside tier-%d coverage [%llu,%llu] min %d; "
-                          "neighbours %llu (tier %d src %d, t %llu) and %llu (tier %d src %d, t %llu); snapshot missed %llu aged %llu dup %llu",
-                          (unsigned long long)kv.first, (unsigned long long)q, lv_of(static_cast<uint64_t>(iq)),
-                          ld ? "lost-demote" : "unaccounted", ci->tier, (unsigned long long)ci->t_first,
-                          (unsigned long long)ci->t_last, ci->min_level, (unsigned long long)a.seq, a.tier, a.src_kind,
-                          (unsigned long long)a.t, (unsigned long long)b.seq, b.tier, b.src_kind, (unsigned long long)b.t,
-                          (unsigned long long)s.chunks_missed, (unsigned long long)s.records_aged, (unsigned long long)s.duplicates);
+                    FAILF(
+                        "silent hole: writer %llx seq %llu (lv %d, %s) missing inside tier-%d coverage [%llu,%llu] min "
+                        "%d; "
+                        "neighbours %llu (tier %d src %d, t %llu) and %llu (tier %d src %d, t %llu); snapshot missed "
+                        "%llu aged %llu dup %llu",
+                        (unsigned long long)kv.first, (unsigned long long)q, lv_of(static_cast<uint64_t>(iq)),
+                        ld ? "lost-demote" : "unaccounted", ci->tier, (unsigned long long)ci->t_first,
+                        (unsigned long long)ci->t_last, ci->min_level, (unsigned long long)a.seq, a.tier, a.src_kind,
+                        (unsigned long long)a.t, (unsigned long long)b.seq, b.tier, b.src_kind, (unsigned long long)b.t,
+                        (unsigned long long)s.chunks_missed, (unsigned long long)s.records_aged,
+                        (unsigned long long)s.duplicates);
                     break;
                 }
             }
@@ -570,7 +589,8 @@ void snapshotter() {
         if (!take_snapshot(s)) FAILF("take_snapshot failed");
         bool turned = false;
         for (uint32_t k = g_turn_tier0 ? 0 : 1; k < g.ntiers; ++k)
-            if (g.tiers[k].removed.load() - rem0[k] >= (g_turn_tier0 ? g.tiers[k].budget / 2 : g.tiers[k].budget)) turned = true;
+            if (g.tiers[k].removed.load() - rem0[k] >= (g_turn_tier0 ? g.tiers[k].budget / 2 : g.tiers[k].budget))
+                turned = true;
         if (turned && !g_check_turned) {
             ++g_ss.turned_over;
             continue;
@@ -666,11 +686,13 @@ void pool_check(const char* when) {
     {
         const uint64_t v = g.svc_passes.load();
         const auto until = Clock::now() + std::chrono::seconds(5);
-        while (g.svc_passes.load() < v + 2 && Clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        while (g.svc_passes.load() < v + 2 && Clock::now() < until)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     const auto until = Clock::now() + std::chrono::seconds(5);
-    while ((g.recycles_in_flight.load() != 0) && Clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    BulkLock lk(g.mu);  // (drains the closed list)
+    while ((g.recycles_in_flight.load() != 0) && Clock::now() < until)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    BulkLock lk(g.mu);                         // (drains the closed list)
     std::vector<uint8_t> where(g.nchunks, 0);  // 0 none, 1 free, 2 fifo, 3 demo, 4 limbo, 5 writing
     uint64_t bad = 0;
     auto mark = [&](uint32_t idx, uint8_t w) {
@@ -691,10 +713,12 @@ void pool_check(const char* when) {
          i = g.chunks[i].link.load()) {
         mark(i, 1);
         ++nfree;
-        if (g.chunks[i].state.load() != ChunkState::Free) FAILF("[%s] free-stack chunk %u state %d", when, i, (int)g.chunks[i].state.load());
+        if (g.chunks[i].state.load() != ChunkState::Free)
+            FAILF("[%s] free-stack chunk %u state %d", when, i, (int)g.chunks[i].state.load());
         if (g.chunks[i].pins.load()) FAILF("[%s] free-stack chunk %u pinned", when, i);
     }
-    if (nfree != g.fl.free_count.load()) FAILF("[%s] free stack length %u != free_count %u", when, nfree, g.fl.free_count.load());
+    if (nfree != g.fl.free_count.load())
+        FAILF("[%s] free stack length %u != free_count %u", when, nfree, g.fl.free_count.load());
     uint32_t per_tier[kMaxTiers] = {};
     for (uint32_t k = 0; k < g.ntiers; ++k) {
         uint32_t n = 0, prev = kNone;
@@ -703,18 +727,21 @@ void pool_check(const char* when) {
             mark(i, 2);
             ++n;
             const ChunkHdr& c = g.chunks[i];
-            if (c.state.load() != ChunkState::Closed || c.tier != k) FAILF("[%s] tier %u FIFO chunk %u state %d tier %d", when, k, i, (int)c.state.load(), c.tier);
+            if (c.state.load() != ChunkState::Closed || c.tier != k)
+                FAILF("[%s] tier %u FIFO chunk %u state %d tier %d", when, k, i, (int)c.state.load(), c.tier);
             if (c.prev != prev) FAILF("[%s] tier %u FIFO chunk %u prev link broken", when, k, i);
             if (c.close_seq <= last_seq && k == 0) FAILF("[%s] tier 0 FIFO close_seq not increasing at %u", when, i);
             last_seq = c.close_seq;
             prev = i;
         }
-        if (n != g.tiers[k].fifo_count) FAILF("[%s] tier %u fifo_count %u != walked %u", when, k, g.tiers[k].fifo_count, n);
+        if (n != g.tiers[k].fifo_count)
+            FAILF("[%s] tier %u fifo_count %u != walked %u", when, k, g.tiers[k].fifo_count, n);
         per_tier[k] = n;
         if (g.tiers[k].demo != kNone) {
             mark(g.tiers[k].demo, 3);
             per_tier[k]++;
-            if (g.chunks[g.tiers[k].demo].state.load() != ChunkState::Demotion) FAILF("[%s] tier %u demo chunk state %d", when, k, (int)g.chunks[g.tiers[k].demo].state.load());
+            if (g.chunks[g.tiers[k].demo].state.load() != ChunkState::Demotion)
+                FAILF("[%s] tier %u demo chunk state %d", when, k, (int)g.chunks[g.tiers[k].demo].state.load());
         }
     }
     uint32_t nlimbo = 0;
@@ -727,7 +754,8 @@ void pool_check(const char* when) {
         const ThreadSlot& t = g.slots[s];
         const uint32_t c = t.chunk.load();
         if (c == kNone) continue;
-        if (t.state.load() != SlotState::Active) FAILF("[%s] slot %u (state %d) still names chunk %u", when, s, (int)t.state.load(), c);
+        if (t.state.load() != SlotState::Active)
+            FAILF("[%s] slot %u (state %d) still names chunk %u", when, s, (int)t.state.load(), c);
         mark(c, 5);
         ++nwriting;
         if (g.chunks[c].state.load() != ChunkState::Writing || g.chunks[c].owner_track.load() != t.ctx.track.load())
@@ -737,15 +765,17 @@ void pool_check(const char* when) {
     uint32_t missing = 0;
     for (uint32_t i = 0; i < g.nchunks; ++i)
         if (!where[i]) {
-            if (missing < 5) FAILF("[%s] chunk %u is nowhere (state %d tier %d pins %u)", when, i, (int)g.chunks[i].state.load(), g.chunks[i].tier, g.chunks[i].pins.load());
+            if (missing < 5)
+                FAILF("[%s] chunk %u is nowhere (state %d tier %d pins %u)", when, i, (int)g.chunks[i].state.load(),
+                      g.chunks[i].tier, g.chunks[i].pins.load());
             ++missing;
         }
     for (uint32_t k = 0; k < g.ntiers; ++k)
         if (per_tier[k] != g.tiers[k].count.load())
             FAILF("[%s] tier %u count %u != fifo+demo(+writing) %u", when, k, g.tiers[k].count.load(), per_tier[k]);
-    std::printf("[%s] pool: nchunks %u free %u limbo %u writing %u fifo/demo per tier %u %u %u; missing %u bad %llu\n", when,
-                g.nchunks, nfree, nlimbo, nwriting, per_tier[0], g.ntiers > 1 ? per_tier[1] : 0, g.ntiers > 2 ? per_tier[2] : 0, missing,
-                (unsigned long long)bad);
+    std::printf("[%s] pool: nchunks %u free %u limbo %u writing %u fifo/demo per tier %u %u %u; missing %u bad %llu\n",
+                when, g.nchunks, nfree, nlimbo, nwriting, per_tier[0], g.ntiers > 1 ? per_tier[1] : 0,
+                g.ntiers > 2 ? per_tier[2] : 0, missing, (unsigned long long)bad);
     std::fflush(stdout);
 }
 
@@ -753,9 +783,11 @@ void pool_check(const char* when) {
 void checkpoint(const char* when) {
     g_hold.store(true, std::memory_order_release);
     const auto until = Clock::now() + std::chrono::seconds(60);
-    while (g_parked.load() < g_participants.load() && Clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    while (g_parked.load() < g_participants.load() && Clock::now() < until)
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
     if (g_parked.load() < g_participants.load()) {
-        FAILF("[%s] checkpoint: only %d of %d threads parked within 60 s (hang?)", when, g_parked.load(), g_participants.load());
+        FAILF("[%s] checkpoint: only %d of %d threads parked within 60 s (hang?)", when, g_parked.load(),
+              g_participants.load());
     } else {
         pool_check(when);
     }
@@ -768,7 +800,9 @@ void checkpoint(const char* when) {
 int main(int argc, char** argv) {
     for (int a = 1; a < argc; ++a) {
         std::string s = argv[a];
-        auto val = [&](const char* k) -> const char* { return s.rfind(k, 0) == 0 ? s.c_str() + std::strlen(k) : nullptr; };
+        auto val = [&](const char* k) -> const char* {
+            return s.rfind(k, 0) == 0 ? s.c_str() + std::strlen(k) : nullptr;
+        };
         if (const char* v = val("--seconds=")) g_seconds = std::atoi(v);
         else if (const char* v2 = val("--writers=")) g_writers = std::atoi(v2);
         else if (const char* v3 = val("--mixed=")) g_mixed = std::atoi(v3);
@@ -792,7 +826,8 @@ int main(int argc, char** argv) {
     c.bind_address = "127.0.0.1";
     c.port = 0;
     c.chunk_size = g_chunk;
-    c.tiers = {{48ull * g_scale * g_chunk, svkt::Level::Detail}, {24ull * g_scale * g_chunk, svkt::Level::Normal},
+    c.tiers = {{48ull * g_scale * g_chunk, svkt::Level::Detail},
+               {24ull * g_scale * g_chunk, svkt::Level::Normal},
                {24ull * g_scale * g_chunk, svkt::Level::Important}};
     c.reserve_chunks = 4;
     c.max_threads = 48;
@@ -804,8 +839,8 @@ int main(int argc, char** argv) {
 #ifndef HEAD_COMPAT
     if (g_use_hook) g_loss_test_hook.store(&loss_hook);
 #endif
-    std::printf("stress: %d s, %d pure writers, %d mixed, %d fiber workers, chunk %u, nchunks %u, port %u\n", g_seconds, g_writers,
-                g_mixed, g_fiber_workers, g_chunk, G()->nchunks, svkt::stats().port);
+    std::printf("stress: %d s, %d pure writers, %d mixed, %d fiber workers, chunk %u, nchunks %u, port %u\n", g_seconds,
+                g_writers, g_mixed, g_fiber_workers, g_chunk, G()->nchunks, svkt::stats().port);
     std::fflush(stdout);
     std::vector<std::thread> ts;
     for (int i = 0; i < g_writers; ++i) ts.emplace_back(pure_writer, i);
@@ -833,7 +868,8 @@ int main(int argc, char** argv) {
             if (ms > 5.0) {
                 ++secs_over5;
                 if (secs_over5 <= 20)
-                    std::printf("t=%.0fs max switch %.2f ms\n", std::chrono::duration<double>(Clock::now() - t0).count(), ms);
+                    std::printf("t=%.0fs max switch %.2f ms\n",
+                                std::chrono::duration<double>(Clock::now() - t0).count(), ms);
             }
         }
         if (Clock::now() >= next_cp) {
@@ -846,12 +882,15 @@ int main(int argc, char** argv) {
     g_stop = true;
     for (auto& t : ts) t.join();
     // final
-    std::printf("writer-measured switches %llu: >100us %llu, >1ms %llu, >1ms with on-CPU >0.2ms %llu, max wall %.2f ms, max on-CPU %.3f ms\n",
-                (unsigned long long)g_sw_meas.load(), (unsigned long long)g_sw_over100us.load(), (unsigned long long)g_sw_over1ms.load(),
-                (unsigned long long)g_sw_over1ms_oncpu.load(), g_sw_max_wall.load() / 1e6, g_sw_max_cpu.load() / 1e6);
+    std::printf(
+        "writer-measured switches %llu: >100us %llu, >1ms %llu, >1ms with on-CPU >0.2ms %llu, max wall %.2f ms, max "
+        "on-CPU %.3f ms\n",
+        (unsigned long long)g_sw_meas.load(), (unsigned long long)g_sw_over100us.load(),
+        (unsigned long long)g_sw_over1ms.load(), (unsigned long long)g_sw_over1ms_oncpu.load(),
+        g_sw_max_wall.load() / 1e6, g_sw_max_cpu.load() / 1e6);
     std::printf("control (non-switch emits) %llu: >1ms %llu, >1ms with on-CPU >0.2ms %llu, max on-CPU %.3f ms\n",
-                (unsigned long long)g_bl_meas.load(), (unsigned long long)g_bl_over1ms.load(), (unsigned long long)g_bl_over1ms_oncpu.load(),
-                g_bl_max_cpu.load() / 1e6);
+                (unsigned long long)g_bl_meas.load(), (unsigned long long)g_bl_over1ms.load(),
+                (unsigned long long)g_bl_over1ms_oncpu.load(), g_bl_max_cpu.load() / 1e6);
     std::printf("worst switch per 1-s window %.2f ms, windows with a switch > 5 ms: %llu\n", worst_switch_ms,
                 (unsigned long long)secs_over5);
     flush_current_thread();
@@ -862,12 +901,15 @@ int main(int argc, char** argv) {
     {
         uint64_t later0 = 0, later1 = 0, still = 0;
         for (const HoleRec& h : g_holes) {
-            if (g_wlogs.count(h.src) && std::binary_search(g_wlogs[h.src]->drops.begin(), g_wlogs[h.src]->drops.end(), h.seq)) ++later0;
+            if (g_wlogs.count(h.src) &&
+                std::binary_search(g_wlogs[h.src]->drops.begin(), g_wlogs[h.src]->drops.end(), h.seq))
+                ++later0;
             else if (g_loss.k1[h.src].count(h.seq)) ++later1;
             else ++still;
         }
-        std::printf("holes re-checked at end: accounted later as dropped %llu, as lost-demote %llu, never accounted %llu\n",
-                    (unsigned long long)later0, (unsigned long long)later1, (unsigned long long)still);
+        std::printf(
+            "holes re-checked at end: accounted later as dropped %llu, as lost-demote %llu, never accounted %llu\n",
+            (unsigned long long)later0, (unsigned long long)later1, (unsigned long long)still);
     }
 #ifdef HEAD_COMPAT
     struct {
@@ -878,36 +920,48 @@ int main(int argc, char** argv) {
     } sp;
     {
         const SlowPathStats h = slow_path_stats();
-        sp.switches = h.switches; sp.self_recycles = h.self_recycles; sp.chunks_dropped = h.chunks_dropped;
-        sp.over_100us = h.over_100us; sp.max_switch_ns = h.max_switch_ns;
+        sp.switches = h.switches;
+        sp.self_recycles = h.self_recycles;
+        sp.chunks_dropped = h.chunks_dropped;
+        sp.over_100us = h.over_100us;
+        sp.max_switch_ns = h.max_switch_ns;
     }
     const uint64_t meta_lost = 0, untracked = 0, parks = 0, bsleeps = 0;
 #else
     const SlowPathStats sp = slow_path_stats();
-    const uint64_t meta_lost = G()->fiber_meta_lost.load(), untracked = G()->untracked_fibers.load(), parks = G()->mu.parks(),
-                   bsleeps = G()->mu.bulk_sleeps();
+    const uint64_t meta_lost = G()->fiber_meta_lost.load(), untracked = G()->untracked_fibers.load(),
+                   parks = G()->mu.parks(), bsleeps = G()->mu.bulk_sleeps();
 #endif
     const svkt::Stats st = svkt::stats();
     uint64_t k0 = 0, k1 = 0;
     for (auto& kv : g_loss.k0) k0 += kv.second.size();
     for (auto& kv : g_loss.k1) k1 += kv.second.size();
     std::printf(
-        "RESULT fails=%llu\n turned_over_skipped=%llu snaps=%llu records=%llu ranges=%llu gaps_in_ranges=%llu missing_dropped_k0=%llu holes=%llu "
-        "(lost-demote %llu) overlap=%llu tier_order_inversions=%llu base_mismatch=%llu chunks_missed=%llu\n fiber_refs=%llu "
-        "fiber_orphans=%llu fibers made=%llu destroyed=%llu meta_lost=%llu untracked_now=%u\n saves=%llu save_err=%llu json=%llu "
-        "conns=%llu stream_err=%llu live_dupes=%llu stream_MB=%.1f stream_writer_instants=%llu\n switches=%llu self_recycles=%llu "
-        "chunks_dropped=%llu over_100us=%llu max_switch_us=%.1f lock_timeouts=%llu backoff_drops=%llu cov_unlocked=%llu "
-        "lost_demote=%llu drain_max=%u headroom=%u\n loss_hook k0=%llu k1=%llu written=%llu dropped_no_chunk=%llu discarded=%llu "
+        "RESULT fails=%llu\n turned_over_skipped=%llu snaps=%llu records=%llu ranges=%llu gaps_in_ranges=%llu "
+        "missing_dropped_k0=%llu holes=%llu "
+        "(lost-demote %llu) overlap=%llu tier_order_inversions=%llu base_mismatch=%llu chunks_missed=%llu\n "
+        "fiber_refs=%llu "
+        "fiber_orphans=%llu fibers made=%llu destroyed=%llu meta_lost=%llu untracked_now=%u\n saves=%llu save_err=%llu "
+        "json=%llu "
+        "conns=%llu stream_err=%llu live_dupes=%llu stream_MB=%.1f stream_writer_instants=%llu\n switches=%llu "
+        "self_recycles=%llu "
+        "chunks_dropped=%llu over_100us=%llu max_switch_us=%.1f lock_timeouts=%llu backoff_drops=%llu "
+        "cov_unlocked=%llu "
+        "lost_demote=%llu drain_max=%u headroom=%u\n loss_hook k0=%llu k1=%llu written=%llu dropped_no_chunk=%llu "
+        "discarded=%llu "
         "demoted=%llu parks=%llu bulk_sleeps=%llu\n",
-        (unsigned long long)g_fail.load(), (unsigned long long)g_ss.turned_over, (unsigned long long)g_ss.snaps, (unsigned long long)g_ss.records,
-        (unsigned long long)g_ss.ranges, (unsigned long long)g_ss.gaps_checked, (unsigned long long)g_ss.missing_k0,
-        (unsigned long long)g_ss.holes, (unsigned long long)g_ss.missing_k1_in_range, (unsigned long long)g_ss.overlap,
-        (unsigned long long)g_ss.order_inv, (unsigned long long)g_ss.base_mismatch, (unsigned long long)g_ss.chunks_missed,
-        (unsigned long long)g_ss.fiber_refs, (unsigned long long)g_ss.fiber_orphans, (unsigned long long)g_fiber_made.load(),
+        (unsigned long long)g_fail.load(), (unsigned long long)g_ss.turned_over, (unsigned long long)g_ss.snaps,
+        (unsigned long long)g_ss.records, (unsigned long long)g_ss.ranges, (unsigned long long)g_ss.gaps_checked,
+        (unsigned long long)g_ss.missing_k0, (unsigned long long)g_ss.holes,
+        (unsigned long long)g_ss.missing_k1_in_range, (unsigned long long)g_ss.overlap,
+        (unsigned long long)g_ss.order_inv, (unsigned long long)g_ss.base_mismatch,
+        (unsigned long long)g_ss.chunks_missed, (unsigned long long)g_ss.fiber_refs,
+        (unsigned long long)g_ss.fiber_orphans, (unsigned long long)g_fiber_made.load(),
         (unsigned long long)g_fiber_destroyed.load(), (unsigned long long)meta_lost, (unsigned)untracked,
         (unsigned long long)g_saves.load(), (unsigned long long)g_save_err.load(), (unsigned long long)g_json.load(),
-        (unsigned long long)g_conns.load(), (unsigned long long)g_stream_err.load(), (unsigned long long)g_live_dupes.load(),
-        g_stream_bytes.load() / 1e6, (unsigned long long)g_stream_instants.load(), (unsigned long long)sp.switches,
+        (unsigned long long)g_conns.load(), (unsigned long long)g_stream_err.load(),
+        (unsigned long long)g_live_dupes.load(), g_stream_bytes.load() / 1e6,
+        (unsigned long long)g_stream_instants.load(), (unsigned long long)sp.switches,
         (unsigned long long)sp.self_recycles, (unsigned long long)sp.chunks_dropped, (unsigned long long)sp.over_100us,
         sp.max_switch_ns / 1000.0, (unsigned long long)sp.lock_timeouts, (unsigned long long)sp.backoff_drops,
         (unsigned long long)sp.cov_unlocked, (unsigned long long)sp.events_lost_demote, sp.drain_max, sp.headroom,

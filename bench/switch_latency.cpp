@@ -187,7 +187,9 @@ int main(int argc, char** argv) {
             while (!stop.load(std::memory_order_relaxed)) {
                 const uint64_t c0 = o.oncpu ? thread_cpu_ns(cyc_ns) : 0;
                 const uint64_t a = svkt::now_ticks();
-                { SVKT_ZONE("switch_latency"); }
+                {
+                    SVKT_ZONE("switch_latency");
+                }
                 const uint64_t b = svkt::now_ticks();
                 if (measuring.load(std::memory_order_relaxed)) {
                     const double ns = static_cast<double>(b - a) * npt;
@@ -228,22 +230,26 @@ int main(int argc, char** argv) {
     for (const Hist& h : hist) all.merge(h);
     const uint64_t written = s1.events_written - s0.events_written;
     const uint64_t dropped = s1.events_dropped_no_chunk - s0.events_dropped_no_chunk;
-    std::printf("writers %d, hogs %d, cpus %d, pool %d MiB, work %d ns, holds %d x %d ms every %d ms%s\n", o.writers, o.hogs,
-                o.cpus, o.pool_mb, o.work_ns, holds, o.hold_ms, o.every_ms, o.tier_mutex ? " (+tier mutex)" : "");
-    std::printf("events %" PRIu64 " written, %" PRIu64 " dropped (%.4f%%)\n", written, dropped,
-                written + dropped ? 100.0 * static_cast<double>(dropped) / static_cast<double>(written + dropped) : 0.0);
-    std::printf("event latency (bucket upper bounds): p50 %.0f ns, p99 %.0f ns, p99.9 %.0f ns, p99.99 %.0f ns, max %.1f us\n",
-                all.q(0.5), all.q(0.99), all.q(0.999), all.q(0.9999), all.max_ns / 1000.0);
+    std::printf("writers %d, hogs %d, cpus %d, pool %d MiB, work %d ns, holds %d x %d ms every %d ms%s\n", o.writers,
+                o.hogs, o.cpus, o.pool_mb, o.work_ns, holds, o.hold_ms, o.every_ms,
+                o.tier_mutex ? " (+tier mutex)" : "");
+    std::printf(
+        "events %" PRIu64 " written, %" PRIu64 " dropped (%.4f%%)\n", written, dropped,
+        written + dropped ? 100.0 * static_cast<double>(dropped) / static_cast<double>(written + dropped) : 0.0);
+    std::printf(
+        "event latency (bucket upper bounds): p50 %.0f ns, p99 %.0f ns, p99.9 %.0f ns, p99.99 %.0f ns, max %.1f us\n",
+        all.q(0.5), all.q(0.99), all.q(0.999), all.q(0.9999), all.max_ns / 1000.0);
     std::printf("events > 100 us: %" PRIu64 ", events > 1 ms: %" PRIu64 "\n", all.over_100us, all.over_1ms);
     if (o.oncpu)
-        std::printf("events > 1 ms: max on-CPU %.1f us, %" PRIu64 " with on-CPU > 200 us\n", all.slow_oncpu_max_ns / 1000.0,
-                    all.slow_oncpu_over_200us);
-    std::printf("switches %" PRIu64 ", self-recycles %" PRIu64 ", chunks dropped %" PRIu64 ", max switch %.1f us, > 100 us %" PRIu64
-                "\n",
+        std::printf("events > 1 ms: max on-CPU %.1f us, %" PRIu64 " with on-CPU > 200 us\n",
+                    all.slow_oncpu_max_ns / 1000.0, all.slow_oncpu_over_200us);
+    std::printf("switches %" PRIu64 ", self-recycles %" PRIu64 ", chunks dropped %" PRIu64
+                ", max switch %.1f us, > 100 us %" PRIu64 "\n",
                 sp.switches, sp.self_recycles, sp.chunks_dropped, sp.max_switch_ns / 1000.0, sp.over_100us);
 #if !defined(SVKT_SWITCH_LATENCY_HEAD)
-    std::printf("lock timeouts %" PRIu64 ", backoff drops %" PRIu64 ", unlocked cov %" PRIu64 ", lost mid-demotion %" PRIu64
-                ", drain max %u, headroom %u, bulk sleeps %" PRIu64 ", parks %" PRIu64 "\n",
+    std::printf("lock timeouts %" PRIu64 ", backoff drops %" PRIu64 ", unlocked cov %" PRIu64
+                ", lost mid-demotion %" PRIu64 ", drain max %u, headroom %u, bulk sleeps %" PRIu64 ", parks %" PRIu64
+                "\n",
                 sp.lock_timeouts, sp.backoff_drops, sp.cov_unlocked, sp.events_lost_demote, sp.drain_max, sp.headroom,
                 g.mu.bulk_sleeps(), g.mu.parks());
 #endif

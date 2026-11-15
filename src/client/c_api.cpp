@@ -267,9 +267,7 @@ svkt_fiber* svkt_fiber_create(const char* name, uint64_t parent_track) {
     return reinterpret_cast<svkt_fiber*>(f);
 }
 void svkt_fiber_destroy(svkt_fiber* f) { delete fb(f); }
-uint64_t svkt_fiber_track(const svkt_fiber* f) {
-    return f ? reinterpret_cast<const Fiber*>(f)->track_id() : 0;
-}
+uint64_t svkt_fiber_track(const svkt_fiber* f) { return f ? reinterpret_cast<const Fiber*>(f)->track_id() : 0; }
 void svkt_fiber_set_name(svkt_fiber* f, const char* name) {
     if (f) fb(f)->set_name(key_sv(name));
 }

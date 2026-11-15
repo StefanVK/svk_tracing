@@ -14,7 +14,8 @@ namespace svkt_test {
 inline std::string temp_path(const std::string& name) {
     namespace fs = std::filesystem;
     static const fs::path dir = [] {
-        fs::path d = fs::temp_directory_path() / ("svkt_client_tests_" + std::to_string(svkt::instance_id() & 0xFFFFFF));
+        fs::path d =
+            fs::temp_directory_path() / ("svkt_client_tests_" + std::to_string(svkt::instance_id() & 0xFFFFFF));
         fs::create_directories(d);
         return d;
     }();

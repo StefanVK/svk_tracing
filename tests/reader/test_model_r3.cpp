@@ -110,8 +110,8 @@ TEST_CASE("r3: distinct flow points closer than the dedupe tolerance are all kep
     r.begin_events(100);
     r.zone(1, 0, 1, 0, 1000 + 30, 1100 + 30, {{2, F}});  // zone duplicate within tolerance (overlaps the original)
     r.zone(1, 0, 1, 0, 1150, 1250, {{2, F}});            // exact copy
-    r.flow(2, G, 500000);                                  // exact copy
-    r.flow(2, G, 500100 - 40);                             // late copy within tolerance
+    r.flow(2, G, 500000);                                // exact copy
+    r.flow(2, G, 500100 - 40);                           // late copy within tolerance
     r.end_events();
     r.history_end();
     r3_ingest(m, r, src);
@@ -124,8 +124,8 @@ TEST_CASE("r3: standalone flows bind to zones in overflow rows (PROTOCOL 5.4)") 
     const uint64_t F = P::make_flow_id(1, 9), H = P::make_flow_id(1, 10);
     Builder b = r3_preamble();
     b.begin_events(100);
-    b.flow(2, F, 2000, 0);    // explicit depth 0, inside A
-    b.flow(3, H, 3000);       // innermost, inside A
+    b.flow(2, F, 2000, 0);                                           // explicit depth 0, inside A
+    b.flow(3, H, 3000);                                              // innermost, inside A
     b.zone(1, 0, 1, 0, 1000, 5000, {}, {}, P::flags::CrossContext);  // A: ended on another thread -> overflow row
     b.end_events();
     TraceModel m;

@@ -74,8 +74,20 @@ void busy_us(double us) {
 // ------------------------------------------------------------------------------------------------
 // Latency accounting
 // ------------------------------------------------------------------------------------------------
-enum Cat { kZoneStatic, kZoneArgs, kZoneDyn, kInstant, kPlot, kMessage, kFrame, kFlow, kFiberScope, kBaseline, kNumCat };
-const char* kCatName[kNumCat] = {"zone_static", "zone_args", "zone_dyn", "instant", "plot",
+enum Cat {
+    kZoneStatic,
+    kZoneArgs,
+    kZoneDyn,
+    kInstant,
+    kPlot,
+    kMessage,
+    kFrame,
+    kFlow,
+    kFiberScope,
+    kBaseline,
+    kNumCat
+};
+const char* kCatName[kNumCat] = {"zone_static", "zone_args", "zone_dyn", "instant",    "plot",
                                  "message",     "frame",     "flow",     "fiberscope", "baseline"};
 
 struct Hist {
@@ -100,7 +112,9 @@ struct Span {
     long nv = 0, niv = 0;
     bool sw = false;
     bool on = false;
-    Span operator+(const Span& o) const { return {wall + o.wall, cpu + o.cpu, nv + o.nv, niv + o.niv, sw || o.sw, on && o.on}; }
+    Span operator+(const Span& o) const {
+        return {wall + o.wall, cpu + o.cpu, nv + o.nv, niv + o.niv, sw || o.sw, on && o.on};
+    }
 };
 double g_ns_per_cycle = 0.0;
 inline uint8_t* slot_data() {
@@ -346,7 +360,10 @@ void camera_main(int cam) {
         {
             SVKT_ZONE_NAMED(z, "acquire");
             job.flow = svkt::new_flow_id();
-            z.arg("camera", cam).arg("frame", job.seq).arg("exposure_us", std::max(100.0, exposure(rng))).flow_begin(job.flow);
+            z.arg("camera", cam)
+                .arg("frame", job.seq)
+                .arg("exposure_us", std::max(100.0, exposure(rng)))
+                .flow_begin(job.flow);
             b = ME();
             {
                 SVKT_ZONE_L("sensor readout", svkt::Level::Detail);
@@ -376,7 +393,8 @@ void camera_main(int cam) {
         }
         if (job.seq % 100 == 0) {
             const Mark t = MS();
-            SVKT_MESSAGEF(svkt::Level::Important, "camera %d: frame %llu exposure ok", cam, static_cast<unsigned long long>(job.seq));
+            SVKT_MESSAGEF(svkt::Level::Important, "camera %d: frame %llu exposure ok", cam,
+                          static_cast<unsigned long long>(job.seq));
             rec(kMessage, sp(t, ME()));
         }
         baseline();
@@ -497,8 +515,9 @@ void worker_main(WorkerCtl* ctl) {
                 SVKT_INSTANT_ARGS("defect", "frame", job.seq, "score", uni(rng));
                 rec(kInstant, sp(a, ME()));
             }
-            if (uni(rng) < 0.005) SVKT_MESSAGEF(svkt::Level::Important, "worker %d: slow frame %llu", ctl->idx,
-                                                static_cast<unsigned long long>(job.seq));
+            if (uni(rng) < 0.005)
+                SVKT_MESSAGEF(svkt::Level::Important, "worker %d: slow frame %llu", ctl->idx,
+                              static_cast<unsigned long long>(job.seq));
             if (!g_pub_q.try_push(job)) {
                 g_queue_drops.fetch_add(1);
                 SVKT_FLOW_END(job.flow);
@@ -527,7 +546,8 @@ void publisher_main() {
                 z.flow_step(job.flow);
                 SVKT_ZONE_NAMED(h, "http request");
                 h.arg("path", "/frame");
-                const bool ok = http_get(g_py_port, "/frame?cam=" + std::to_string(job.cam) + "&seq=" + std::to_string(job.seq), job.flow);
+                const bool ok = http_get(
+                    g_py_port, "/frame?cam=" + std::to_string(job.cam) + "&seq=" + std::to_string(job.seq), job.flow);
                 h.arg("ok", ok);
                 (ok ? g_http_ok : g_http_fail).fetch_add(1);
                 if (!ok) {
@@ -814,7 +834,8 @@ private:
     }
     void next(std::function<void()> fn, int delay_us) {
         svkt::coro::note_wake(fiber_);
-        s_.post_after(std::chrono::microseconds(delay_us), [this, fn = std::move(fn)]() mutable { s_.post(std::move(fn)); });
+        s_.post_after(std::chrono::microseconds(delay_us),
+                      [this, fn = std::move(fn)]() mutable { s_.post(std::move(fn)); });
     }
     Scheduler& s_;
     svkt::Fiber fiber_;
@@ -887,7 +908,8 @@ double sys_cpu_busy() {  // machine-wide busy % since the previous call
     unsigned long long v[10] = {};
     FILE* f = std::fopen("/proc/stat", "r");
     if (!f) return -1;
-    const int n = std::fscanf(f, "cpu %llu %llu %llu %llu %llu %llu %llu %llu", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]);
+    const int n = std::fscanf(f, "cpu %llu %llu %llu %llu %llu %llu %llu %llu", &v[0], &v[1], &v[2], &v[3], &v[4],
+                              &v[5], &v[6], &v[7]);
     std::fclose(f);
     if (n < 5) return -1;
     unsigned long long tot = 0;
@@ -920,19 +942,23 @@ void monitor_line(const char* tag) {
         o1 += g_hist[c].over1ms.load();
     }
     std::fprintf(g_mon,
-                 "%s,%.1f,%.2f,%.2f,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%u,%u,%llu,%llu,%llu,%llu,%llu,%.1f,%llu,%llu,%llu,%llu,"
+                 "%s,%.1f,%.2f,%.2f,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%u,%u,%llu,%llu,%llu,%llu,%llu,%.1f,%llu,%"
+                 "llu,%llu,%llu,"
                  "%llu,%llu,%llu,%llu,%llu,%d,%llu,%llu,%d,%.1f,%llu,%llu\n",
-                 tag, since_start_s(), pm.rss_mb, pm.commit_mb, (unsigned long long)pm.handles, (unsigned long long)pm.threads,
-                 (unsigned long long)s.events_written, (unsigned long long)s.events_dropped_no_chunk,
-                 (unsigned long long)s.events_dropped_reentrant, (unsigned long long)s.events_dropped_stream,
-                 (unsigned long long)s.events_streamed, (unsigned long long)s.chunks_free, s.threads, s.fibers,
-                 (unsigned long long)sp.switches, (unsigned long long)sp.self_recycles, (unsigned long long)sp.chunks_dropped,
-                 (unsigned long long)sp.over_100us, (unsigned long long)heap_inuse_kb(), sp.max_switch_ns / 1000.0, (unsigned long long)o100,
-                 (unsigned long long)o1, (unsigned long long)b100, (unsigned long long)b1, (unsigned long long)g_frames.load(),
-                 (unsigned long long)g_published.load(), (unsigned long long)g_http_ok.load(), (unsigned long long)g_http_fail.load(),
-                 (unsigned long long)g_threads_spawned.load(), g_sessions_inflight.load(), (unsigned long long)g_sessions_done.load(),
-                 (unsigned long long)g_queue_drops.load(), s.client_connected ? 1 : 0, sys_cpu_busy(),
-                 (unsigned long long)g_o1_sw.load(), (unsigned long long)g_o1_nosw.load());
+                 tag, since_start_s(), pm.rss_mb, pm.commit_mb, (unsigned long long)pm.handles,
+                 (unsigned long long)pm.threads, (unsigned long long)s.events_written,
+                 (unsigned long long)s.events_dropped_no_chunk, (unsigned long long)s.events_dropped_reentrant,
+                 (unsigned long long)s.events_dropped_stream, (unsigned long long)s.events_streamed,
+                 (unsigned long long)s.chunks_free, s.threads, s.fibers, (unsigned long long)sp.switches,
+                 (unsigned long long)sp.self_recycles, (unsigned long long)sp.chunks_dropped,
+                 (unsigned long long)sp.over_100us, (unsigned long long)heap_inuse_kb(), sp.max_switch_ns / 1000.0,
+                 (unsigned long long)o100, (unsigned long long)o1, (unsigned long long)b100, (unsigned long long)b1,
+                 (unsigned long long)g_frames.load(), (unsigned long long)g_published.load(),
+                 (unsigned long long)g_http_ok.load(), (unsigned long long)g_http_fail.load(),
+                 (unsigned long long)g_threads_spawned.load(), g_sessions_inflight.load(),
+                 (unsigned long long)g_sessions_done.load(), (unsigned long long)g_queue_drops.load(),
+                 s.client_connected ? 1 : 0, sys_cpu_busy(), (unsigned long long)g_o1_sw.load(),
+                 (unsigned long long)g_o1_nosw.load());
     std::fflush(g_mon);
 }
 
@@ -1007,9 +1033,12 @@ int main(int argc, char** argv) {
     }
     g_mon = std::fopen((fs::path(g_out) / "monitor_app.csv").string().c_str(), "w");
     std::fprintf(g_mon,
-                 "tag,t,rss_mb,commit_mb,handles,threads,ev_written,drop_nochunk,drop_reentrant,drop_stream,streamed,chunks_free,svkt_threads,"
-                 "svkt_fibers,switches,self_recycles,chunks_dropped,switch_over100us,heap_inuse_kb,max_switch_us,lat_over100us,lat_over1ms,"
-                 "base_over100us,base_over1ms,frames,published,http_ok,http_fail,threads_spawned,sessions_inflight,sessions_done,"
+                 "tag,t,rss_mb,commit_mb,handles,threads,ev_written,drop_nochunk,drop_reentrant,drop_stream,streamed,"
+                 "chunks_free,svkt_threads,"
+                 "svkt_fibers,switches,self_recycles,chunks_dropped,switch_over100us,heap_inuse_kb,max_switch_us,lat_"
+                 "over100us,lat_over1ms,"
+                 "base_over100us,base_over1ms,frames,published,http_ok,http_fail,threads_spawned,sessions_inflight,"
+                 "sessions_done,"
                  "queue_drops,connected,sys_cpu_pct,o1ms_switch,o1ms_noswitch\n");
     monitor_line("start");
 
@@ -1123,7 +1152,8 @@ int main(int argc, char** argv) {
         }
         if (t >= next_save) {
             next_save += save_every;
-            const std::string p = (fs::path(g_out) / "saves" / ("app_" + std::to_string(save_idx++) + ".svkt")).string();
+            const std::string p =
+                (fs::path(g_out) / "saves" / ("app_" + std::to_string(save_idx++) + ".svkt")).string();
             const auto a = Clock::now();
             const bool ok = svkt::save(p.c_str());
             const double ms = std::chrono::duration<double, std::milli>(Clock::now() - a).count();
@@ -1144,7 +1174,8 @@ int main(int argc, char** argv) {
     for (auto& th : short_threads) th.join();
     spawner_stop.store(true);
     spawner.join();
-    for (int i = 0; i < 400 && g_sessions_inflight.load() > 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    for (int i = 0; i < 400 && g_sessions_inflight.load() > 0; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
     logf("sessions inflight at stop: %d", g_sessions_inflight.load());
     for (int c = 0; c < 4; ++c) fixed[static_cast<size_t>(c)].join();
     g_decode_q.close();
@@ -1165,28 +1196,35 @@ int main(int argc, char** argv) {
     const svkt::detail::SlowPathStats sp = svkt::detail::slow_path_stats();
     FILE* f = std::fopen((fs::path(g_out) / "summary_app.json").string().c_str(), "w");
     std::fprintf(f, "{\n \"runtime_s\": %.1f,\n", since_start_s());
-    std::fprintf(f,
-                 " \"stats\": {\"events_written\": %llu, \"events_demoted\": %llu, \"events_discarded\": %llu, \"events_streamed\": %llu, "
-                 "\"events_dropped_stream\": %llu, \"events_dropped_no_chunk\": %llu, \"events_dropped_reentrant\": %llu, "
-                 "\"chunks_total\": %llu, \"chunks_free\": %llu, \"threads\": %u, \"fibers\": %u},\n",
-                 (unsigned long long)s.events_written, (unsigned long long)s.events_demoted, (unsigned long long)s.events_discarded,
-                 (unsigned long long)s.events_streamed, (unsigned long long)s.events_dropped_stream,
-                 (unsigned long long)s.events_dropped_no_chunk, (unsigned long long)s.events_dropped_reentrant,
-                 (unsigned long long)s.chunks_total, (unsigned long long)s.chunks_free, s.threads, s.fibers);
-    std::fprintf(f,
-                 " \"slow_path\": {\"switches\": %llu, \"self_recycles\": %llu, \"chunks_dropped\": %llu, \"over_100us\": %llu, "
-                 "\"max_switch_us\": %.1f},\n",
-                 (unsigned long long)sp.switches, (unsigned long long)sp.self_recycles, (unsigned long long)sp.chunks_dropped,
-                 (unsigned long long)sp.over_100us, sp.max_switch_ns / 1000.0);
-    std::fprintf(f,
-                 " \"app\": {\"frames\": %llu, \"published\": %llu, \"jobs\": %llu, \"queue_drops\": %llu, \"http_ok\": %llu, "
-                 "\"http_fail\": %llu, \"threads_spawned\": %llu, \"sessions_done\": %llu, \"legacy_done\": %llu, "
-                 "\"samples_with_chunk_switch\": %llu, \"over100us_with_switch\": %llu, \"over1ms_with_switch\": %llu, \"over1ms_without_switch\": %llu},\n",
-                 (unsigned long long)g_frames.load(), (unsigned long long)g_published.load(), (unsigned long long)g_jobs.load(),
-                 (unsigned long long)g_queue_drops.load(), (unsigned long long)g_http_ok.load(), (unsigned long long)g_http_fail.load(),
-                 (unsigned long long)g_threads_spawned.load(), (unsigned long long)g_sessions_done.load(),
-                 (unsigned long long)g_legacy_done.load(), (unsigned long long)g_sw_samples.load(), (unsigned long long)g_o100_sw.load(),
-                 (unsigned long long)g_o1_sw.load(), (unsigned long long)g_o1_nosw.load());
+    std::fprintf(
+        f,
+        " \"stats\": {\"events_written\": %llu, \"events_demoted\": %llu, \"events_discarded\": %llu, "
+        "\"events_streamed\": %llu, "
+        "\"events_dropped_stream\": %llu, \"events_dropped_no_chunk\": %llu, \"events_dropped_reentrant\": %llu, "
+        "\"chunks_total\": %llu, \"chunks_free\": %llu, \"threads\": %u, \"fibers\": %u},\n",
+        (unsigned long long)s.events_written, (unsigned long long)s.events_demoted,
+        (unsigned long long)s.events_discarded, (unsigned long long)s.events_streamed,
+        (unsigned long long)s.events_dropped_stream, (unsigned long long)s.events_dropped_no_chunk,
+        (unsigned long long)s.events_dropped_reentrant, (unsigned long long)s.chunks_total,
+        (unsigned long long)s.chunks_free, s.threads, s.fibers);
+    std::fprintf(
+        f,
+        " \"slow_path\": {\"switches\": %llu, \"self_recycles\": %llu, \"chunks_dropped\": %llu, \"over_100us\": %llu, "
+        "\"max_switch_us\": %.1f},\n",
+        (unsigned long long)sp.switches, (unsigned long long)sp.self_recycles, (unsigned long long)sp.chunks_dropped,
+        (unsigned long long)sp.over_100us, sp.max_switch_ns / 1000.0);
+    std::fprintf(
+        f,
+        " \"app\": {\"frames\": %llu, \"published\": %llu, \"jobs\": %llu, \"queue_drops\": %llu, \"http_ok\": %llu, "
+        "\"http_fail\": %llu, \"threads_spawned\": %llu, \"sessions_done\": %llu, \"legacy_done\": %llu, "
+        "\"samples_with_chunk_switch\": %llu, \"over100us_with_switch\": %llu, \"over1ms_with_switch\": %llu, "
+        "\"over1ms_without_switch\": %llu},\n",
+        (unsigned long long)g_frames.load(), (unsigned long long)g_published.load(), (unsigned long long)g_jobs.load(),
+        (unsigned long long)g_queue_drops.load(), (unsigned long long)g_http_ok.load(),
+        (unsigned long long)g_http_fail.load(), (unsigned long long)g_threads_spawned.load(),
+        (unsigned long long)g_sessions_done.load(), (unsigned long long)g_legacy_done.load(),
+        (unsigned long long)g_sw_samples.load(), (unsigned long long)g_o100_sw.load(),
+        (unsigned long long)g_o1_sw.load(), (unsigned long long)g_o1_nosw.load());
     std::fprintf(f, " \"latency\": {\n");
     for (int c = 0; c < kNumCat; ++c) {
         const Hist& h = g_hist[c];
@@ -1200,10 +1238,13 @@ int main(int argc, char** argv) {
             }
             return 0;
         };
-        std::fprintf(f, "  \"%s\": {\"n\": %llu, \"p50_le_ns\": %.0f, \"p99_le_ns\": %.0f, \"p9999_le_ns\": %.0f, \"over100us\": %llu, "
-                        "\"over1ms\": %llu, \"max_us\": %.1f, \"buckets\": [",
-                     kCatName[c], (unsigned long long)n, pct(0.5), pct(0.99), pct(0.9999), (unsigned long long)h.over100us.load(),
-                     (unsigned long long)h.over1ms.load(), double(h.maxns.load()) / 1000.0);
+        std::fprintf(f,
+                     "  \"%s\": {\"n\": %llu, \"p50_le_ns\": %.0f, \"p99_le_ns\": %.0f, \"p9999_le_ns\": %.0f, "
+                     "\"over100us\": %llu, "
+                     "\"over1ms\": %llu, \"max_us\": %.1f, \"buckets\": [",
+                     kCatName[c], (unsigned long long)n, pct(0.5), pct(0.99), pct(0.9999),
+                     (unsigned long long)h.over100us.load(), (unsigned long long)h.over1ms.load(),
+                     double(h.maxns.load()) / 1000.0);
         for (int k = 0; k < 40; ++k) std::fprintf(f, "%s%llu", k ? "," : "", (unsigned long long)h.b[k].load());
         std::fprintf(f, "]}%s\n", c + 1 < kNumCat ? "," : "");
     }
@@ -1211,10 +1252,13 @@ int main(int argc, char** argv) {
     {
         std::lock_guard<std::mutex> lk(g_out_mu);
         for (size_t i = 0; i < g_outliers.size(); ++i)
-            std::fprintf(f, "  [%.3f, \"%s\", %.1f, \"cpu_us\", %.1f, \"nvcsw\", %ld, \"nivcsw\", %ld, \"chunk_switch\", %d, \"%s\"]%s\n",
+            std::fprintf(f,
+                         "  [%.3f, \"%s\", %.1f, \"cpu_us\", %.1f, \"nvcsw\", %ld, \"nivcsw\", %ld, \"chunk_switch\", "
+                         "%d, \"%s\"]%s\n",
                          g_outliers[i].t, kCatName[g_outliers[i].cat], double(g_outliers[i].s.wall) / 1000.0,
-                         double(g_outliers[i].s.cpu) / 1000.0, g_outliers[i].s.nv, g_outliers[i].s.niv, g_outliers[i].s.sw ? 1 : 0,
-                         g_outliers[i].thread.c_str(), i + 1 < g_outliers.size() ? "," : "");
+                         double(g_outliers[i].s.cpu) / 1000.0, g_outliers[i].s.nv, g_outliers[i].s.niv,
+                         g_outliers[i].s.sw ? 1 : 0, g_outliers[i].thread.c_str(),
+                         i + 1 < g_outliers.size() ? "," : "");
     }
     std::fprintf(f, " ]\n}\n");
     std::fclose(f);
