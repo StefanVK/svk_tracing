@@ -109,6 +109,13 @@ public:
     // flow point inside it, which must not happen every frame. Flow points added later (live data) are checked
     // incrementally; a full rescan happens on eviction / clear and, rarely, to pick up rebinding by late zones.
     const std::vector<uint64_t>& flows_of(const reader::ZoneRef& ref);
+    // Points of a flow chain as drawn in the last frame (screen position, bound to a zone), from the cached chain;
+    // empty if the chain was not drawn. For tests and tooling.
+    struct FlowAnchor {
+        ImVec2 pos;
+        bool bound = false;
+    };
+    std::vector<FlowAnchor> flow_anchors(uint64_t id) const;
     const DrawStats& stats() const { return stats_; }
     float content_height() const { return content_h_; }  // laid-out height of all rows (pixels)
     bool animating() const { return animating_; }
@@ -215,7 +222,11 @@ private:
     std::string_view fit_text(std::string_view s, float max_w) const;
     float x_of(int64_t t_tl) const;           // timeline -> screen x (clamped to a sane range)
     int64_t t_of(float x) const;              // screen x -> timeline
-    bool row_y_for(uint32_t track, int depth, float content_top, float& y) const;
+    // Row center of a flow anchor: the zone's row (lane: ZoneRef::lane - a depth lane, an overflow row or an open
+    // zone at `depth`), or the track header when that row is not shown.
+    bool row_y_for(uint32_t track, int depth, int32_t lane, float content_top, float& y) const;
+    // Row (counted from TrackGeom::lanes_y) of overflow row oi of a laid-out, expanded track; false if not shown.
+    bool overflow_row_of(uint32_t track, const TrackGeom& g, uint64_t oi, uint32_t& row) const;
     int64_t stream_now(const reader::Stream& s) const;  // where open zones end (timeline)
 
     reader::TraceModel& m_;
@@ -282,17 +293,20 @@ private:
         size_t points_seen = 0;    // flow_points().size() covered by ids (newer points are checked incrementally)
         uint64_t built_ns = 0;     // last full zone_flows() (refreshed rarely: late zones can rebind old points)
         uint64_t cost_ns = 0;      // its duration
+        uint64_t data_gen = 0;     // TraceModel::data_generation() of the last full scan
         std::vector<uint64_t> ids;
     };
     FlowCacheEntry flow_cache_[4];
     uint64_t flow_gen_ = ~0ull;  // TraceModel::flow_generation() the cache entries were built with
     uint32_t flow_cache_next_ = 0;
     // Drawn flow chains (TraceModel::flow_chain binds every point: milliseconds for a long-lived flow id), cached
-    // per id and refreshed at a bounded rate when the chain grows, alignment changes or live data may rebind it.
+    // per id and refreshed at a bounded rate when the chain grows, alignment changes or the model's data changed
+    // (zones that arrive after their flow points rebind them: TraceModel::data_generation()).
     struct ChainPoint {
         int64_t t = 0, zb = 0, ze = 0;  // local times (the point; its zone's begin / end, ze = kTimeMax: open)
         uint32_t track = 0;
         uint32_t stream = 0;
+        int32_t lane = 0;               // ZoneRef::lane of the bound zone (overflow rows are < 0)
         uint16_t depth = 0;             // depth to draw at (innermost for unbound points)
         bool bound = false;
     };
@@ -300,6 +314,7 @@ private:
         std::vector<ChainPoint> pts;    // the first kMaxChainPoints of the chain order
         uint32_t size_seen = 0;         // flow_chain_size() when built
         uint64_t offsets_sig = 0;       // alignment when built (it orders points of different processes)
+        uint64_t data_gen = 0;          // TraceModel::data_generation() when built (bindings)
         uint64_t built_ns = 0, cost_ns = 0;
         uint32_t used_frame = 0;
     };
@@ -308,7 +323,6 @@ private:
     std::unordered_map<uint64_t, ChainCache> chain_cache_;
     uint64_t chain_gen_ = ~0ull;      // flow_generation() of the cached chains
     uint64_t chain_offsets_sig_ = 0;  // per frame
-    bool chain_live_ = false;         // per frame
     uint64_t chain_build_ns_ = 0;     // building time spent this frame
     // Tracks with flow points ("all flows in view"), refreshed at a bounded rate.
     std::vector<uint32_t> flow_tracks_;

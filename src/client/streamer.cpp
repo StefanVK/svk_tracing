@@ -150,7 +150,7 @@ void Streamer::history_step(size_t high_water) {
             ++c_.history_records;
             emit(v);
         }
-        std::vector<uint8_t>().swap(c.bytes);  // release history memory progressively
+        SnapBytes().swap(c.bytes);  // release history memory progressively (to the OS, see SnapAllocator)
         ++hist_chunk_;
         hist_off_ = 0;
     }

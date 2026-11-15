@@ -8,7 +8,7 @@ a GUI from several processes at once, and saves whatever is retained on demand.
 
 * **Never stalls the application.** Recording is a lock-free append into a pre-faulted
   chunk; no heap allocation, no syscalls, no I/O on the hot path. A static zone costs
-  21 ns (Linux, g++) / 31 ns (Windows, MSVC); 0 of 20 M events took longer than 1 ms
+  21–24 ns (Linux, g++) / 22–23 ns (Windows, MSVC); 0 of 20 M events took longer than 1 ms
   even with the pool full and a concurrent 88 MiB save running.
 * **Ring-buffer recording with tiers.** One shared pool (default 88 MiB) split into
   tiers: tier 0 keeps everything, older data is *demoted* to tiers that keep only
@@ -116,7 +116,7 @@ void worker(int index) {
     for (Task t; queue.pop(t);) {
         SVKT_ZONE_NAMED(z, "process frame");
         z.flow_end(t.flow).arg("frame", t.frame).arg("worker", index);  // arrow end: any thread / process
-        { SVKT_ZONE("detect"); detect(t); }                  // static zone: 21-31 ns
+        { SVKT_ZONE("detect"); detect(t); }                  // static zone: 21-24 ns
         { SVKT_ZONE_DYN(model_name); classify(t); }          // runtime-named zone
         if (t.frame % 50 == 0) SVKT_MESSAGEF(svkt::Level::Important, "frame %u: checkpoint", t.frame);
         SVKT_INSTANT_ARGS("defect found", "frame", t.frame, "score", 0.93);
@@ -252,17 +252,19 @@ Measured on one machine (12 hardware threads, invariant TSC 3.6 GHz), Release bu
 Windows 11 with MSVC 19.38, Linux = WSL2 Ubuntu 22.04 with g++ 11.4 (`svkt_bench`,
 `svkt info --bench`, `svkt_viewer --selftest`).
 
-**Instrumentation cost** (single thread, per operation, incl. two timestamp reads per zone):
+**Instrumentation cost** (single thread, per operation, incl. two timestamp reads per zone;
+median of three `svkt_bench --quick` runs; WSL2 timings vary by ±10–20 % between runs, the
+"named zone + 2 args" row on Linux by more):
 
 | | Windows | Linux |
 |---|---:|---:|
-| `now_ticks()` (rdtsc) | 9.5 ns | 9.3 ns |
-| static zone `SVKT_ZONE` | 31.4 ns | 21.3 ns |
-| named zone + 2 args | 52.6 ns | 41.2 ns |
-| runtime-named zone + 2 args | 56.6 ns | 39.9 ns |
-| instant / plot | 18.3 / 22.3 ns | 11.5 / 12.1 ns |
-| zone filtered out by level | 2.4 ns | 2.2 ns |
-| throughput, 1 / 2 / 4 / 8 threads (M zones/s) | 31 / 54 / 99 / 170 | 48 / 90 / 167 / 246 |
+| `now_ticks()` (rdtsc) | 9.6 ns | 9.4 ns |
+| static zone `SVKT_ZONE` | 23.2 ns | 23.6 ns (best run 21.5 ns) |
+| named zone + 2 args | 47.6 ns | 58.8 ns (focused loop: min 38–40, median 48–54 ns) |
+| runtime-named zone + 2 args | 53.3 ns | 45.4 ns |
+| instant / plot | 13.6 / 14.6 ns | 12.9 / 12.7 ns |
+| zone filtered out by level | 2.3 ns | 2.3 ns |
+| throughput, 1 / 2 / 4 / 8 threads (M zones/s) | 42 / 80 / 151 / 220 | 42 / 83 / 148 / 230 |
 
 **Latency under load** (4 writer threads × 5 M static zones, pool full so demotion runs
 continuously; per-event p50 / p99 / p99.9 / p99.99 / max):
@@ -291,9 +293,10 @@ fibers, 10.2 M events, 317 MiB):
 | `--selftest --zones 1e7`: 600-frame zoom/pan sweep | p50 1.2 ms, p95 5.1 ms (≈ 540 fps) | p50 3.7 ms, p95 6.9 ms (≈ 240 fps) |
 | range statistics over 10 M zones / over 1 % | 160 / 2.0 ms | 119 / 2.2 ms |
 
-Against the design targets: static zones meet ≤ 25 ns with g++ and miss it with MSVC
-(31 ns, of which ~19 ns are the two `rdtsc`); zones with runtime name + 2 args meet ≤ 60 ns
-on both; the viewer stays well above 60 fps with 10 M zones in 3 processes.
+Against the design targets: static zones meet ≤ 25 ns with both compilers (the two
+`rdtsc` cost ≈ 19 ns of it; the recording hot path is force-inlined, which removed the
+≈ 10 ns of call overhead MSVC used to add). Zones with runtime name + 2 args meet
+≤ 60 ns on both; the viewer stays well above 60 fps with 10 M zones in 3 processes.
 
 ## Platform notes
 
@@ -357,6 +360,5 @@ on both; the viewer stays well above 60 fps with 10 M zones in 3 processes.
 * Text limits: names, arg keys/values and Python message text are cut to 4096 UTF-8 bytes,
   C++ message text (`SVKT_MESSAGE`/`SVKT_MESSAGEF`) to 1 KiB, on a code point boundary
   and flagged `TRUNCATED`.
-* Static zones on MSVC cost ~31 ns (target 25 ns).
 * Roadmap: multiple simultaneous consumers, IPv6 discovery, incremental (streamed) history
   on connect, a native file dialog, more client languages on top of the C API.

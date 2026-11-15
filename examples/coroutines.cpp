@@ -7,7 +7,8 @@
 //
 // Part 2 — explicit fibers with a "foreign" (callback-based) task type you cannot change: each
 // connection object owns an svkt::Fiber; its steps run on pool threads inside an
-// svkt::FiberScope, or record with SVKT_FIBER_ZONE without entering.
+// svkt::FiberScope, or record with SVKT_FIBER_ZONE without entering. note_wake() arrows end when
+// the fiber is next entered, so note them only for steps that enter it.
 //
 //   coroutines [--seconds N] [--port P] [--bind ADDR] [--name NAME] [--save FILE]
 //              [--workers W] [--no-discovery] [--no-server]
@@ -305,14 +306,18 @@ private:
         z.arg("message", messages_);
         busy_us(80);
         if (++messages_ < 4) next([self = shared_from_this()] { self->on_data(); }, 250);
-        else next([self = shared_from_this()] { self->on_close(); }, 100);
+        // on_close() does not enter the fiber, and only entering it (FiberScope, a TracedPromise
+        // resumption) consumes a pending note_wake(): a wake-up noted for it would leave an arrow
+        // that never ends. So it is scheduled without one.
+        else next([self = shared_from_this()] { self->on_close(); }, 100, /*wake=*/false);
     }
     void on_close() {
         SVKT_FIBER_ZONE(fiber_, "close");  // record on the fiber without entering it
         busy_us(50);
     }
-    void next(std::function<void()> fn, int delay_us) {
-        svkt::coro::note_wake(fiber_);  // arrow: this step -> the next one
+    // wake: draw an arrow from this step to the next one; only for steps that enter the fiber.
+    void next(std::function<void()> fn, int delay_us, bool wake = true) {
+        if (wake) svkt::coro::note_wake(fiber_);
         s_.post_after(std::chrono::microseconds(delay_us), [this, fn = std::move(fn)]() mutable { s_.post(std::move(fn)); });
     }
 

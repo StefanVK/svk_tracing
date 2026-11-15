@@ -84,7 +84,13 @@ record bodies never exceed 65535 bytes (excess args are dropped, flagged).
 * **Re-entrancy.** Events recorded from `__del__` methods, weakref callbacks or
   signal handlers that run while the same thread is inside tracer code are
   recorded (or, for a brand-new call site, recorded without a source location);
-  they never deadlock.
+  they never deadlock. A signal handler that raises inside tracer code (Ctrl+C,
+  a Jupyter interrupt, caught by the application) leaves no lock or state
+  behind.
+* **Thread churn.** Metadata of ended threads / tasks is kept while retained
+  records refer to it, plus the 65536 most recently ended; the rest is
+  forgotten (by the server thread, never on an application thread), so
+  thread-per-request servers stay at flat memory.
 * **Contexts and depth.** Threads get thread tracks. Each asyncio task gets its
   own fiber track, created lazily on the task's first event and identified via
   a `contextvars` variable holding `(weakref(task), fiber, tracer)`; a child

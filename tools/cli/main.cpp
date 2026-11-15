@@ -345,6 +345,15 @@ int cmd_info(int argc, char** argv) {
                 secs > 0 ? double(si.total_bytes) / secs / 1048576.0 : 0.0, static_cast<unsigned long long>(zones));
     std::printf("model memory: %.1f MiB (%.1f bytes/zone, %.1f bytes/event)\n", double(mem) / 1048576.0,
                 zones ? double(mem) / double(zones) : 0.0, events ? double(mem) / double(events) : 0.0);
+    if (budget_mb != 0) {
+        // The model enforces its budget only while live sources are attached (a file is read once): apply it now,
+        // as a viewer with this budget would while capturing.
+        m.evict_to(static_cast<size_t>(mo.memory_budget_bytes));
+        const size_t after = m.memory_usage();
+        std::printf("model memory after eviction to the %llu MiB budget: %.1f MiB (%zu tracks, %.1f bytes/track)\n",
+                    static_cast<unsigned long long>(budget_mb), double(after) / 1048576.0, m.tracks().size(),
+                    m.tracks().empty() ? 0.0 : double(after) / double(m.tracks().size()));
+    }
     int64_t tf = m.timeline_first(), tl = m.timeline_last();
     if (tf <= tl) std::printf("timeline span: %s\n", fmt_ns(tl - tf).c_str());
     for (const auto& sp : m.streams()) {

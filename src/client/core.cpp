@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstdarg>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -376,17 +377,25 @@ void demote_records(Global& g, uint32_t k, uint32_t idx, uint64_t owner, Wait w)
     uint64_t demoted = 0, discarded = 0;
     rec::View v;
     DiscardAcc acc{g, k + 1, w};
+    // Qualifying records that could not be appended (no chunk for tier k+1, overload) are lost,
+    // not "discarded on entry to tier k+1": counting them as discards would let tier k+1's
+    // coverage claim their time span as complete at its min_level (they go to t_lost instead).
+    DiscardAcc lost{g, kNone, w};
     for (uint32_t off = 0; off < n;) {
         if (!rec::decode(p + off, n - off, owner, v)) break;
         off += v.size;
-        if (v.level >= min_level && append_demoted(g, k + 1, v, w)) {
+        if (v.level < min_level) {
+            ++discarded;
+            acc.add(v.src, rec::end_time(v));
+        } else if (append_demoted(g, k + 1, v, w)) {
             ++demoted;
         } else {
             ++discarded;
-            acc.add(v.src, rec::end_time(v));
+            lost.add(v.src, rec::end_time(v));
         }
     }
     acc.flush();
+    lost.flush();
     if (demoted) g.events_demoted.fetch_add(demoted, std::memory_order_relaxed);
     if (discarded) g.events_discarded.fetch_add(discarded, std::memory_order_relaxed);
 }
@@ -833,7 +842,7 @@ ThreadSlot* attach_slow(bool count_drop) noexcept {
 }
 
 // For recording an event (a failure to attach counts the event as lost).
-inline ThreadSlot* slot_or_attach() noexcept {
+SVKT_HOT_INLINE ThreadSlot* slot_or_attach() noexcept {
     ThreadSlot* t = tls.slot;
     if (t) return t;
     return attach_slow(true);
@@ -847,7 +856,7 @@ inline ThreadSlot* slot_or_attach_quiet() noexcept {
 
 // Chunk handoff (short pool lock). Called inside the reentrancy guard.
 bool switch_chunk_impl(Global& g, ThreadSlot* t) noexcept;
-bool switch_chunk(Global& g, ThreadSlot* t) noexcept {
+SVKT_NOINLINE bool switch_chunk(Global& g, ThreadSlot* t) noexcept {
     if (t->exit_hook_lost.load(std::memory_order_relaxed)) {
         t->exit_hook_lost.store(false, std::memory_order_relaxed);
         os::arm_thread_exit_hook(t);  // re-register the exit notification on the current fiber
@@ -884,51 +893,70 @@ bool switch_chunk_impl(Global& g, ThreadSlot* t) noexcept {
     return true;
 }
 
+// Chunk switch for emit() (cold, out of line). Returns false if the record is lost (the reentrancy
+// guard is then already released).
+SVKT_NOINLINE bool emit_new_chunk(ThreadSlot* t, uint32_t size) noexcept {
+    Global* g = G();
+    if (!g || size > g->chunk_size || !switch_chunk(*g, t)) {
+        ++t->seq;  // the lost record consumes a sequence number (visible as a gap)
+        bump(t->n_dropped_no_chunk);
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+        t->in_write = 0;
+        return false;
+    }
+    return true;
+}
+
+static_assert(offsetof(rec::Header, size) == 0 && offsetof(rec::Header, kind) == 2 && offsetof(rec::Header, seq_hi) == 3 &&
+                  offsetof(rec::Header, flags) == 4 && offsetof(rec::Header, depth) == 6 &&
+                  offsetof(rec::Header, seq_lo) == 8 && offsetof(rec::Header, loc) == 12,
+              "emit_w() writes rec::Header as two little-endian words");
+
 // Appends one record to the calling thread's current chunk (lock-free unless a chunk switch
-// is needed). track = 0 means "the thread's own track" (field omitted).
-inline bool emit(ThreadSlot* t, proto::Rec kind, uint8_t level, uint16_t wflags, uint16_t depth, uint32_t loc,
-                 uint64_t track, const void* body, uint32_t body_len, const uint8_t* pl, uint32_t pl_len) noexcept {
-    if (t->in_write) {
+// is needed). track = 0 means "the thread's own track" (field omitted). The body (body_len bytes:
+// 8, 16 or 24) is passed as the words b0..b2, so it stays in registers.
+SVKT_HOT_INLINE bool emit_w(ThreadSlot* t, proto::Rec kind, uint8_t level, uint16_t wflags, uint16_t depth, uint32_t loc,
+                            uint64_t track, uint64_t b0, uint64_t b1, uint64_t b2, uint32_t body_len, const uint8_t* pl,
+                            uint32_t pl_len) noexcept {
+    if (t->in_write) [[unlikely]] {
         bump(t->n_dropped_reentrant);
         return false;
     }
     t->in_write = 1;
     std::atomic_signal_fence(std::memory_order_seq_cst);
-    const uint32_t size = rec::align8(rec::kHeaderSize + (track ? 8u : 0u) + body_len + pl_len);
+    const uint32_t raw = rec::kHeaderSize + (track ? 8u : 0u) + body_len + pl_len;
+    const uint32_t size = rec::align8(raw);
     uint32_t off = t->write_off;
-    if (off + size > t->cap) {
-        Global* g = G();
-        if (!g || size > g->chunk_size || !switch_chunk(*g, t)) {
-            ++t->seq;  // the lost record consumes a sequence number (visible as a gap)
-            bump(t->n_dropped_no_chunk);
-            std::atomic_signal_fence(std::memory_order_seq_cst);
-            t->in_write = 0;
-            return false;
-        }
+    if (off + size > t->cap) [[unlikely]] {
+        if (!emit_new_chunk(t, size)) return false;
         off = 0;
     }
     uint8_t* d = t->data + off;
     // Zero the last 8 bytes first: the padding (< 8 bytes) then stays zero (TagEnd) after the
-    // content is copied over the rest, without a variable-length memset.
-    const uint64_t zero = 0;
-    std::memcpy(d + size - 8, &zero, 8);
+    // content is copied over the rest, without a variable-length memset. Not needed when the
+    // content covers the whole record (no payload, body a multiple of 8: folded away when inlined).
+    if (raw != size || pl_len != 0) {
+        const uint64_t zero = 0;
+        std::memcpy(d + size - 8, &zero, 8);
+    }
     const uint64_t seq = ++t->seq;
-    rec::Header h;
-    h.size = static_cast<uint16_t>(size);
-    h.kind = static_cast<uint8_t>(kind);
-    h.seq_hi = static_cast<uint8_t>((seq >> 32) & 0xFF);
-    h.flags = static_cast<uint16_t>((wflags & rec::kWireFlagMask) | (static_cast<uint16_t>(level & 3) << rec::kLevelShift) |
-                                    (track ? rec::kHasTrack : 0));
-    h.depth = depth;
-    h.seq_lo = static_cast<uint32_t>(seq);
-    h.loc = loc;
-    std::memcpy(d, &h, sizeof h);
+    const uint16_t hflags = static_cast<uint16_t>((wflags & rec::kWireFlagMask) |
+                                                  (static_cast<uint16_t>(level & 3) << rec::kLevelShift) |
+                                                  (track ? rec::kHasTrack : 0));
+    // rec::Header as two little-endian words (two stores instead of seven)
+    const uint64_t w0 = static_cast<uint64_t>(size) | (static_cast<uint64_t>(kind) << 16) | (((seq >> 32) & 0xFF) << 24) |
+                        (static_cast<uint64_t>(hflags) << 32) | (static_cast<uint64_t>(depth) << 48);
+    const uint64_t w1 = (seq & 0xFFFFFFFFull) | (static_cast<uint64_t>(loc) << 32);
+    std::memcpy(d, &w0, 8);
+    std::memcpy(d + 8, &w1, 8);
     uint32_t o = rec::kHeaderSize;
     if (track) {
         std::memcpy(d + o, &track, 8);
         o += 8;
     }
-    std::memcpy(d + o, body, body_len);
+    std::memcpy(d + o, &b0, 8);
+    if (body_len > 8) std::memcpy(d + o + 8, &b1, 8);
+    if (body_len > 16) std::memcpy(d + o + 16, &b2, 8);
     o += body_len;
     if (pl_len) std::memcpy(d + o, pl, pl_len);
     t->write_off = off + size;
@@ -942,15 +970,22 @@ inline bool emit(ThreadSlot* t, proto::Rec kind, uint8_t level, uint16_t wflags,
     return true;
 }
 
+// emit_w() with the body in memory (body_len: 8, 16 or 24).
+SVKT_HOT_INLINE bool emit(ThreadSlot* t, proto::Rec kind, uint8_t level, uint16_t wflags, uint16_t depth, uint32_t loc,
+                          uint64_t track, const void* body, uint32_t body_len, const uint8_t* pl, uint32_t pl_len) noexcept {
+    uint64_t w[3] = {0, 0, 0};
+    std::memcpy(w, body, body_len);
+    return emit_w(t, kind, level, wflags, depth, loc, track, w[0], w[1], w[2], body_len, pl, pl_len);
+}
+
 }  // namespace
 uint32_t register_loc_nolock(Global& g, const char* name, const char* function, const char* file, uint32_t line,
                              uint32_t color, uint8_t level) noexcept;
 namespace {
 
-inline uint32_t loc_id(const SourceLoc& loc) noexcept {
-    uint32_t id = loc.id.load(std::memory_order_acquire);
-    if (id) return id;
-    // slow path: register under the loc-table mutex (double-checked)
+SVKT_NOINLINE uint32_t loc_id_slow(const SourceLoc& loc) noexcept {
+    uint32_t id;
+    // register under the loc-table mutex (double-checked)
     Global* g = G();
     if (!g) return 0;
     std::lock_guard<std::mutex> lk(g->locs.mu);
@@ -962,6 +997,12 @@ inline uint32_t loc_id(const SourceLoc& loc) noexcept {
     return id;
 }
 
+SVKT_HOT_INLINE uint32_t loc_id(const SourceLoc& loc) noexcept {
+    const uint32_t id = loc.id.load(std::memory_order_acquire);
+    if (id) [[likely]] return id;
+    return loc_id_slow(loc);
+}
+
 inline bool level_on(uint8_t level) noexcept { return level >= g_gate.load(std::memory_order_relaxed); }
 
 // Track field for non-zone events: the current context's track if it is not the thread's own.
@@ -971,7 +1012,7 @@ inline uint64_t cur_track_field(ThreadSlot* t) noexcept {
 
 inline uint16_t clamp_depth(uint32_t d) noexcept { return d >= 0xFFFEu ? static_cast<uint16_t>(0xFFFE) : static_cast<uint16_t>(d); }
 
-inline void begin_on(ZoneState& z, Context* c, uint32_t id, uint8_t level, uint8_t mode) noexcept {
+SVKT_HOT_INLINE void begin_on(ZoneState& z, Context* c, uint32_t id, uint8_t level, uint8_t mode) noexcept {
     const uint32_t d = open_pop_xended(c, c->depth.load(std::memory_order_relaxed));
     const uint64_t ts = now();
     open_push(c, d, id, level, ts);
@@ -984,7 +1025,7 @@ inline void begin_on(ZoneState& z, Context* c, uint32_t id, uint8_t level, uint8
     z.mode = mode;
 }
 
-inline void end_common(ZoneState& z, const uint8_t* pl, uint32_t pl_len, uint16_t pl_flags) noexcept {
+SVKT_HOT_INLINE void end_common(ZoneState& z, const uint8_t* pl, uint32_t pl_len, uint16_t pl_flags) noexcept {
     const uint64_t t1 = now();
     ThreadSlot* t = slot_or_attach();
     if (!t) return;
@@ -1006,7 +1047,8 @@ inline void end_common(ZoneState& z, const uint8_t* pl, uint32_t pl_len, uint16_
         // Thread-context zone that ended elsewhere (crossed a co_await): don't touch ctx (the
         // owner may be changing it right now). Mark its open-stack entry instead (atomic, only if
         // the entry still holds this zone): readers stop reporting it as open, and the owner pops
-        // it at its next zone begin (open_pop_xended), so later zones are not one level deeper.
+        // it at its next zone begin or fiber entry (open_pop_xended), so later zones and fiber slices
+        // are not one level deeper (and standalone flows do not bind to it).
         flags |= proto::flags::CrossContext;
         track_field = z.track;
         if (same_track && z.depth < c->open_cap) {
@@ -1014,8 +1056,7 @@ inline void end_common(ZoneState& z, const uint8_t* pl, uint32_t pl_len, uint16_
             c->open[z.depth].t_begin.compare_exchange_strong(expected, z.t_begin | kOpenXEnd, std::memory_order_relaxed);
         }
     }
-    uint64_t body[2] = {z.t_begin, t1};
-    emit(t, proto::Rec::Zone, z.level, flags, z.depth, z.loc, track_field, body, 16, pl, pl_len);
+    emit_w(t, proto::Rec::Zone, z.level, flags, z.depth, z.loc, track_field, z.t_begin, t1, 0, 16, pl, pl_len);
 }
 
 }  // namespace
@@ -1150,8 +1191,9 @@ void flow(const SourceLoc& loc, uint8_t phase, uint64_t flow_id) noexcept {
     ThreadSlot* t = slot_or_attach();
     if (!t) return;
     const uint32_t id = loc_id(loc);
-    const uint32_t d = t->cur->depth.load(std::memory_order_relaxed);
-    // bound to the innermost zone of the current context (exact depth when one is open)
+    // bound to the innermost zone of the current context (exact depth when one is open; zones on
+    // top of the stack that ended in another context are not open any more)
+    const uint32_t d = open_pop_xended(t->cur, t->cur->depth.load(std::memory_order_relaxed));
     const uint16_t depth = d > 0 ? clamp_depth(d - 1) : proto::kFlowDepthInnermost;
     uint8_t body[24] = {};
     const uint64_t ts = now();
@@ -1254,9 +1296,17 @@ void Fiber::create(std::string_view name, uint64_t parent_track) noexcept {
 
 Fiber::~Fiber() {
     if (!ctx_) return;
-    detail::fiber_destroyed(ctx_);
+    // G() is null once the library state was released (Windows DLL: release_global() at unload or
+    // process exit). ctx_ may then point into the freed fiber table: a Fiber destroyed after that
+    // (e.g. a static container of fibers destroyed after the library's atexit handler) touches
+    // nothing. (The thread that released it no longer holds a slot either.)
     Global* g = G();
-    if (entry_ != 0xFFFFFFFFu && g) {
+    if (!g) {
+        ctx_ = nullptr;
+        return;
+    }
+    detail::fiber_destroyed(ctx_);
+    if (entry_ != 0xFFFFFFFFu) {
         FiberEntry& e = g->fibers[entry_];
         fiber_meta_begin(e);
         e.t_end.store(now(), std::memory_order_relaxed);
@@ -1290,7 +1340,8 @@ bool fiber_enter(Fiber& fiber) noexcept {
     // The slice is recorded on the thread's own track at the thread's current depth; the
     // thread depth counter is incremented while inside (loc 0 marks the slice in the open stack).
     Context* tc = &t->ctx;
-    const uint32_t d = tc->depth.load(std::memory_order_relaxed);
+    // (zones of the thread that ended in another context are popped first, like at a zone begin)
+    const uint32_t d = open_pop_xended(tc, tc->depth.load(std::memory_order_relaxed));
     const uint64_t ts = now();
     open_push(tc, d, 0, 0, ts);
     ThreadSlot::CtxFrame& f = t->ctx_stack[t->ctx_sp++];
@@ -1641,6 +1692,12 @@ bool stop_service(Global* g, int timeout_ms) {
 // Frees everything init() allocated (see at_exit_handler). Nothing may use g afterwards.
 void release_global(Global* g) noexcept {
     g_global.store(nullptr, std::memory_order_release);
+    // The calling thread runs the rest of the module's teardown (static destructors, later atexit
+    // entries), which may still end zones or destroy fibers and coroutine frames: it must not use
+    // its slot (freed below) any more. Every entry point then finds no slot and no Global, and
+    // TlsDead keeps it from attaching again.
+    tls.slot = nullptr;
+    tls.state = TlsDead;
     os::free_pages(g->pool, g->pool_bytes);
     delete[] g->chunks;
     delete[] g->free_stack;

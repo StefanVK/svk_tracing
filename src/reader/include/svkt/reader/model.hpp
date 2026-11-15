@@ -536,6 +536,11 @@ public:
     // Changes whenever existing flow point indices become invalid (eviction compaction, clear()). Between changes
     // flow_points() only grows by appending.
     uint64_t flow_generation() const { return flow_generation_; }
+    // Changes whenever ingested data may have changed: ingest() that read or merged anything, flush_pending(),
+    // eviction, clear(). Lazy flow binding (PROTOCOL 5.4) depends on zones that can arrive after their flow points,
+    // so results derived from flow_chain() / zone_flows() are stale once this changes (alignment changes are
+    // separate: Stream::display_offset()).
+    uint64_t data_generation() const { return data_generation_; }
 
     // ---- statistics ----
     // Per-name statistics over zones intersecting [t0, t1] (timeline), keyed by name text, sorted by total desc.
@@ -612,6 +617,7 @@ private:
     std::vector<std::string> log_;
     uint64_t evicted_flow_points_ = 0;
     uint64_t flow_generation_ = 0;
+    uint64_t data_generation_ = 0;
     size_t cached_memory_ = 0;
     uint64_t next_budget_check_ns_ = 0;  // enforce_budget: consumer monotonic time of the next check
     size_t budget_stuck_usage_ = 0;      // usage after an eviction that could not reach the budget (0 = none)

@@ -111,54 +111,58 @@ class ReentrancyTests(TracerTestCase):
                     tr.stats()
         run_with_timeout(self, body)
 
+    def use_locks(self, cls):
+        """Replaces both tracer locks by instances of the _TracerLock subclass
+        ``cls`` (tracer without server thread, so nothing else holds them)."""
+        self.restart(enable_server=False)
+        tr = _core.current_tracer()
+        tr.lock, tr.loc_lock = cls("tier"), cls("loc")
+        return tr
+
     def test_code_run_right_after_acquire_or_before_release_does_not_deadlock(self):
         # The interpreter runs signal handlers (and, from 3.12, GC finalizers) at
         # the eval-breaker check right after the underlying acquire() returns and
-        # right before release() is called, i.e. while the thread holds the lock
-        # but has not yet (or no longer) recorded itself as inside it. Such code
-        # must still see itself as re-entrant: registering a new call site
+        # right before the release, i.e. while the thread holds the lock. Such
+        # code must see itself as re-entrant: registering a new call site
         # (loc_lock) or draining (tier lock) there must not block on the lock.
-        tr = _core.current_tracer()
         ran = []
+        busy = [False]
 
-        class EvalBreakerLock:
-            """Stands in for threading.Lock: runs instrumentation at exactly the
-            points where the eval breaker would."""
+        def handler(tag, where):
+            # Only on the test thread.
+            if busy[0] or threading.current_thread().name != "svkt-test-worker":
+                return
+            busy[0] = True
+            try:
+                ran.append((tag, where))
+                svkt.instant("%s %s %d" % (tag, where, len(ran)))   # new call site
+                svkt.message("handler message %d" % len(ran))
+                tr.drain()
+            finally:
+                busy[0] = False
 
-            def __init__(self, real, tag):
-                self.real = real
+        class EvalBreakerLock(_core._TracerLock):
+            """Runs instrumentation at exactly the points where the eval breaker would."""
+
+            def __init__(self, tag):
+                super().__init__()
                 self.tag = tag
-                self.busy = False
-
-            def handler(self, where):
-                # Only on the test thread (the server thread takes the tier lock too).
-                if self.busy or threading.current_thread().name != "svkt-test-worker":
-                    return
-                self.busy = True
-                try:
-                    ran.append((self.tag, where))
-                    svkt.instant("%s %s %d" % (self.tag, where, len(ran)))   # new call site
-                    svkt.message("handler message %d" % len(ran))
-                    tr.drain()
-                finally:
-                    self.busy = False
 
             def acquire(self, blocking=True, timeout=-1):
-                ok = self.real.acquire(blocking, timeout)
+                ok = super().acquire(blocking, timeout)
                 if ok:
-                    self.handler("after-acquire")
+                    handler(self.tag, "after-acquire")
                 return ok
 
             def release(self):
-                self.handler("before-release")
-                self.real.release()
+                handler(self.tag, "before-release")
+                super().release()
 
-            def locked(self):
-                return self.real.locked()
+            def __exit__(self, et, ev, tb):
+                handler(self.tag, "before-release")
+                return super().__exit__(et, ev, tb)
 
-        real_loc, real_tier = tr.loc_lock._lock, tr.lock._lock
-        tr.loc_lock._lock = EvalBreakerLock(real_loc, "loc")
-        tr.lock._lock = EvalBreakerLock(real_tier, "tier")
+        tr = self.use_locks(EvalBreakerLock)
         tr.intake_limit = 0     # every append also tries to help draining (try_acquire)
         try:
             def body():
@@ -167,7 +171,6 @@ class ReentrancyTests(TracerTestCase):
                 tr.drain()
             run_with_timeout(self, body)
         finally:
-            tr.loc_lock._lock, tr.lock._lock = real_loc, real_tier
             tr.intake_limit = _core.INTAKE_LIMIT
         wheres = set(ran)
         for w in (("loc", "after-acquire"), ("loc", "before-release"),
@@ -179,6 +182,155 @@ class ReentrancyTests(TracerTestCase):
         self.assertEqual(len(m.zones()), 0)
         self.assertEqual(len(m.of_kind("Instant")), 3 + len(ran))
         self.assertEqual(len(m.of_kind("Message")), len(ran))
+
+    def assert_lock_clean(self, lk):
+        self.assertFalse(lk.held_by_me())
+        self.assertFalse(lk.locked())
+        free = []
+        th = threading.Thread(target=lambda: free.append(not lk.locked()))
+        th.start()
+        th.join(5)
+        self.assertEqual(free, [True])
+
+    def test_release_paths_cannot_be_preempted(self):
+        # An asynchronous exception can be raised at the start of any Python
+        # function: a Python-level __exit__ / release could be interrupted
+        # before releasing anything (the lock then stays held for good). They
+        # must be the C lock's own methods.
+        self.assertIs(_core._TracerLock.__exit__, _core._RLockBase.__exit__)
+        self.assertIs(_core._TracerLock.release, _core._RLockBase.release)
+
+    def test_async_exception_right_after_acquire_leaves_nothing_behind(self):
+        # A signal handler that raises (Ctrl+C -> KeyboardInterrupt, also when
+        # the app catches it and goes on) runs at the eval-breaker check right
+        # after the acquire returns. Neither the lock nor any "this thread is
+        # inside" mark may be left behind: before the fix the lock stayed held
+        # (deadlocking every other thread) or the thread stayed marked as
+        # inside, so stats()/save() raised _Reentrant from then on.
+        class Boom(BaseException):
+            pass
+
+        class RaisingLock(_core._TracerLock):
+            """Raises right after a successful acquire, like a signal handler would."""
+
+            def __init__(self, tag):
+                super().__init__()
+                self.mode = None
+                self.owned_raises = 0   # a second signal arriving during the cleanup
+
+            def _is_owned(self):
+                if self.owned_raises:
+                    self.owned_raises -= 1
+                    raise Boom()
+                return super()._is_owned()
+
+            def acquire(self, blocking=True, timeout=-1):
+                ok = super().acquire(blocking, timeout)
+                if ok and self.mode is not None:
+                    self.owned_raises = self.mode
+                    self.mode = None
+                    raise Boom()
+                return ok
+
+        def with_block(lk):
+            with lk:
+                pass
+
+        def try_block(lk):
+            if lk.try_acquire():
+                lk.release()
+
+        tr = self.use_locks(RaisingLock)
+        for lk in (tr.lock, tr.loc_lock):
+            for second in (0, 1, 3):    # further signals during the cleanup
+                for op in (with_block, try_block):
+                    lk.mode = second
+                    with self.assertRaises(Boom):
+                        op(lk)
+                    self.assertIsNone(lk.mode)
+                    self.assertEqual(lk.owned_raises, 0)
+                    self.assert_lock_clean(lk)
+        # Everything still works on this thread.
+        svkt.message("after the interrupts")
+        self.assertIsInstance(svkt.stats(), dict)
+        self.assertGreater(tr.register_loc(("after", 1), "after", "f", "file.py", 1, 0, 1), 0)
+        m = self.roundtrip()
+        self.assertIn("after the interrupts", [r["text"] for r in m.of_kind("Message")])
+
+    def test_interrupt_storm_on_main_thread_leaves_tracer_usable(self):
+        # Real asynchronous exceptions (_thread.interrupt_main every ~0.2 ms)
+        # while the main thread takes both tracer locks in every way the client
+        # does. The handler only raises while the driver runs and only inside
+        # the svkt package's own frames, so every exception reaches the
+        # driver's try.
+        if threading.current_thread() is not threading.main_thread():
+            self.skipTest("signal handlers only run on the main thread")
+        tr = _core.current_tracer()
+        tr.intake_limit = 0     # every record also runs assist_drain (try_acquire)
+
+        class Boom(Exception):
+            pass
+
+        armed = [False]
+        pkg = os.path.dirname(os.path.abspath(_core.__file__))
+
+        def handler(signum, frame):
+            if armed[0] and frame is not None and                     os.path.dirname(os.path.abspath(frame.f_code.co_filename)) == pkg:
+                raise Boom()
+
+        stop = threading.Event()
+
+        def interrupter():
+            while not stop.is_set():
+                _thread.interrupt_main()
+                time.sleep(0.0002)
+
+        def driver(t_end, counts):
+            i = 0
+            armed[0] = True
+            while time.monotonic() < t_end:
+                i += 1
+                try:
+                    with tr.lock:
+                        pass
+                    if tr.lock.try_acquire():
+                        tr.lock.release()
+                    tr.register_loc(("storm", i % 1024), "s", "f", "file.py", i % 1024, 0, 1)
+                    with svkt.zone("storm"):
+                        svkt.instant("storm instant")
+                    tr.drain()
+                    if i % 64 == 0:
+                        svkt.stats()
+                except Boom:
+                    counts[0] += 1
+                except _core._Reentrant:
+                    counts[1] += 1
+            return i
+
+        counts = [0, 0]
+        # A lock left held deadlocks this (main) thread: fail the run instead of hanging.
+        faulthandler.dump_traceback_later(60, exit=True)
+        old = signal.signal(signal.SIGINT, handler)
+        th = threading.Thread(target=interrupter, daemon=True)
+        try:
+            th.start()
+            n = driver(time.monotonic() + 2.0, counts)
+        finally:
+            armed[0] = False
+            stop.set()
+            th.join(5)
+            time.sleep(0.01)    # let a still pending interrupt run the (disarmed) handler
+            signal.signal(signal.SIGINT, old)
+            faulthandler.cancel_dump_traceback_later()
+            tr.intake_limit = _core.INTAKE_LIMIT
+        self.assertGreater(n, 100)
+        self.assertGreater(counts[0], 10, "too few interrupts landed in SVKT code")
+        self.assertEqual(counts[1], 0, "stale re-entrancy state after an interrupt")
+        self.assert_lock_clean(tr.lock)
+        self.assert_lock_clean(tr.loc_lock)
+        self.assertIsInstance(svkt.stats(), dict)
+        self.assertGreater(tr.register_loc(("storm-after", 1), "a", "f", "file.py", 1, 0, 1), 0)
+        self.roundtrip()
 
     @unittest.skipUnless(hasattr(signal, "setitimer"), "needs POSIX interval timers")
     def test_signal_handler_registering_call_sites_never_deadlocks(self):
@@ -725,6 +877,107 @@ class TrackChurnTests(TracerTestCase):
         gc.collect()
         tr.drain()
         self.assertLessEqual(len(tr.ended_tracks), 10)
+
+
+class EndedTrackPruneTests(TracerTestCase):
+    """Thread-per-request churn while one old record stays in the rarely
+    recycled last tier: the ended tracks no record refers to must still be
+    forgotten (before, the "ended before the oldest retained record" rule was
+    blocked by that record and ended_tracks grew to ended_hard_max)."""
+    init_options = {"tiers": [(200, svkt.DETAIL), (100, svkt.NORMAL), (50, svkt.IMPORTANT)],
+                    "stream_interval_ms": 5}
+    SOFT = 64
+    THREADS = 1500
+
+    def churn(self, tr, n, asyncio_every=0):
+        async def task(i):
+            with svkt.zone("task", i=i):
+                await asyncio.sleep(0)
+
+        def worker(i):
+            with svkt.zone("request", i=i):
+                svkt.instant("served", i=i)
+            if asyncio_every and i % asyncio_every == 0:
+                asyncio.run(task(i))
+        for i in range(n):
+            th = threading.Thread(target=worker, args=(i,), name="worker-%d" % i)
+            th.start()
+            th.join()
+        gc.collect()
+
+    def referenced(self, tr):
+        with tr.lock:
+            refs = set()
+            for q in tr.tiers:
+                for r in q:
+                    refs.add(r[2])
+                    refs.add(r[3])
+                    if r[0] == P.REC_FIBER_SLICE:
+                        refs.add(r[6])
+            return refs
+
+    def check(self, tr, m):
+        ended = len(tr.ended_tracks)
+        slack = max(1, self.SOFT >> 3)
+        # At most ~350 records are retained (2 per request): far fewer
+        # referenced tracks than requests.
+        self.assertLessEqual(ended, 350 + self.SOFT + slack)
+        self.assertGreater(ended, 0)
+        # Every track a retained record refers to still has its metadata.
+        for t in self.referenced(tr):
+            self.assertIsNotNone(tr.track_info(t), t)
+        for z in m.zones("request"):
+            t = m.tracks[z["track"]]
+            self.assertEqual(t["track_kind"], P.TRACK_THREAD)
+            self.assertTrue(t["name"].startswith("worker-"), t["name"])
+        for t in m.tracks.values():
+            if t["track_kind"] == P.TRACK_FIBER:
+                self.assertTrue(t["name"], t)
+        self.assertIn("started", [r["text"] for r in m.of_kind("Message")])
+
+    def test_server_thread_forgets_unreferenced_tracks(self):
+        tr = _core.current_tracer()
+        tr.ended_soft_max = self.SOFT
+        scanned_on = []
+        scan = tr._scan_ended_tracks
+
+        def recording_scan():
+            scanned_on.append(threading.current_thread().name)
+            scan()
+        tr._scan_ended_tracks = recording_scan
+        tr.intake_limit = 0     # application threads help draining all the time
+        try:
+            svkt.message("started", level=svkt.IMPORTANT)   # pinned in the last tier
+            self.churn(tr, self.THREADS, asyncio_every=7)
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and len(tr.ended_tracks) > 350 + self.SOFT:
+                time.sleep(0.02)
+        finally:
+            tr.intake_limit = _core.INTAKE_LIMIT
+        self.assertTrue(scanned_on)
+        # Never on an application thread (the scan walks every retained record).
+        self.assertEqual(set(scanned_on), {"svkt-server"})
+        self.check(tr, self.roundtrip())
+
+    def test_maintenance_drain_forgets_unreferenced_tracks(self):
+        # Deterministic: the scan run by this thread (the same call the server
+        # thread makes every stream interval), with the listener disabled.
+        self.restart(enable_server=False)
+        tr = _core.current_tracer()
+        tr.ended_soft_max = self.SOFT
+        svkt.message("started", level=svkt.IMPORTANT)
+        for _ in range(3):
+            self.churn(tr, self.THREADS // 3, asyncio_every=5)
+            tr.drain()
+            self.assertTrue(len(tr.ended_tracks) <= 350 + self.SOFT or tr._scan_due)
+            tr.drain(maintain=True)
+            self.assertFalse(tr._scan_due)
+            # (The server thread may be running the very same scan right now.)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and len(tr.ended_tracks) > 350 + self.SOFT:
+                time.sleep(0.01)
+            self.assertLessEqual(len(tr.ended_tracks), 350 + self.SOFT)
+        self.check(tr, self.roundtrip())
 
 
 class ChromeConformanceTests(TracerTestCase):

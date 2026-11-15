@@ -1,11 +1,18 @@
 #include "snapshot.hpp"
 
+#include "platform.hpp"
+
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 
 namespace svkt::detail {
+
+void* snap_alloc_pages(size_t bytes) noexcept { return os::alloc_pages(bytes); }
+void snap_free_pages(void* p, size_t bytes) noexcept { os::free_pages(p, bytes); }
 
 namespace {
 
@@ -364,6 +371,7 @@ bool take_snapshot(Snapshot& out) {
             a.sc.tier = static_cast<uint8_t>(k + 1);
             a.sc.source = c.source;
             a.sc.owner_track = c.owner_track;
+            a.sc.bytes.reserve(c.bytes.size());
             rec::View v;
             for (size_t off = 0; off < c.bytes.size();) {
                 if (!rec::decode(c.bytes.data() + off, c.bytes.size() - off, c.owner_track, v)) break;
@@ -459,6 +467,20 @@ bool take_snapshot(Snapshot& out) {
         for (auto& pc : demo[k]) out.chunks.push_back(std::move(pc.sc));
     }
     for (auto& pc : writing) out.chunks.push_back(std::move(pc.sc));
+    if (void (*hook)() = g_snapshot_test_hook.load(std::memory_order_acquire)) hook();
+    // A recycle takes its chunk (new generation: a copy of it fails here) before it updates the
+    // threads' discard ranges and t_lost (outside the pool lock). Wait (bounded) until no recycle is
+    // in flight, so the bookkeeping read below covers every chunk this snapshot could not copy;
+    // otherwise a range could claim time whose records just left the retained history.
+    {
+        const uint64_t t0 = clk::monotonic_ns();
+        while (g.recycles_in_flight.load(std::memory_order_acquire) != 0) {
+            const uint64_t el = clk::monotonic_ns() - t0;
+            if (el > 20'000'000) break;
+            if (el > 1'000'000) std::this_thread::sleep_for(std::chrono::microseconds(50));
+            else std::this_thread::yield();
+        }
+    }
 
     // 3. Tier coverage. For tier k >= 1 the range is the union of the thread's retained records
     //    in tier k and the records discarded when entering tier k, clamped to start after
@@ -467,6 +489,11 @@ bool take_snapshot(Snapshot& out) {
     //    ranges never shrink), and its newest record aged out of the last tier (ThreadSlot::t_lost:
     //    nothing older is retained anywhere). So ranges of different tiers do not overlap, and
     //    no range claims a time span whose data has aged out of the retained history.
+    //    The discard bookkeeping is read after the copies: demotion that ran meanwhile may have
+    //    discarded records whose copy (in a newer tier) is in this snapshot. A range of tier k
+    //    therefore also ends before the oldest record the snapshot retains in a newer tier (< k),
+    //    and the floors above use these clamped ranges: the ranges stay disjoint and none claims
+    //    reduced detail over time for which the snapshot holds more detailed data.
     //    (Records of one thread come in runs within a chunk: the range of the current run is
     //    cached, one hash lookup per run instead of per record.)
     std::unordered_map<uint64_t, Range> ranges;  // (src, tier) -> end-time range of retained records
@@ -525,24 +552,39 @@ bool take_snapshot(Snapshot& out) {
         }
         uint64_t lost = slot ? slot->t_lost.load(std::memory_order_relaxed) : 0;
         if (auto lt = aged_lost.find(src); lt != aged_lost.end() && lt->second > lost) lost = lt->second;
+        Range kept[kMaxTiers];  // retained records per tier
+        for (uint32_t k = 0; k < g.ntiers; ++k)
+            if (auto it = ranges.find(Collector::key(src, k)); it != ranges.end()) kept[k] = it->second;
+        // Oldest end time the snapshot retains in a tier newer than k (~0: none).
+        uint64_t newer_lo[kMaxTiers];
+        uint64_t lo_acc = ~0ull;
         for (uint32_t k = 0; k < g.ntiers; ++k) {
-            Range r;
-            auto it = ranges.find(Collector::key(src, k));
-            if (it != ranges.end()) r = it->second;
+            newer_lo[k] = lo_acc;
+            if (!kept[k].empty()) lo_acc = std::min(lo_acc, kept[k].lo);
+        }
+        // Oldest tier first: the floor of tier k comes from the final ranges of the older tiers.
+        Range fin[kMaxTiers];
+        for (uint32_t k = g.ntiers; k-- > 0;) {
+            Range r = kept[k];
             if (k > 0) {
                 if (!disc[k].empty()) {
                     r.add(disc[k].lo);
                     r.add(disc[k].hi);
                 }
-                uint64_t floor = 0;  // newest record that has left tier k (retained or discarded further on)
-                for (uint32_t j = k + 1; j < g.ntiers; ++j) {
-                    auto jt = ranges.find(Collector::key(src, j));
-                    if (jt != ranges.end() && !jt->second.empty()) floor = std::max(floor, jt->second.hi);
-                    if (!disc[j].empty()) floor = std::max(floor, disc[j].hi);
+                if (newer_lo[k] != ~0ull && r.hi >= newer_lo[k]) {
+                    if (newer_lo[k] == 0) r = Range{};
+                    else r.hi = newer_lo[k] - 1;
                 }
+                uint64_t floor = 0;  // newest record that has left tier k (retained or discarded further on)
+                for (uint32_t j = k + 1; j < g.ntiers; ++j)
+                    if (!fin[j].empty()) floor = std::max(floor, fin[j].hi);
                 if (floor && r.lo < floor) r.lo = floor;
                 if (lost && r.lo <= lost) r.lo = lost + 1;
             }
+            fin[k] = r;
+        }
+        for (uint32_t k = 0; k < g.ntiers; ++k) {
+            const Range& r = fin[k];
             if (r.empty()) continue;
             CoverageInfo ci;
             ci.src = src;

@@ -202,7 +202,12 @@ Memory model (similar to Perfetto's shared-memory buffer / LTTng sub-buffers):
   module; on Windows (`FreeLibrary`: no library thread can run then, `std::thread`
   pins the module) it also frees the pool, the tables and the server instances,
   provided the service and server threads are known to have finished. An executable
-  never frees.
+  never frees. Once the state is released, `Fiber`s, zones and coroutine frames
+  destroyed later in the module's teardown (static containers of a job system or
+  scheduler, an open `Zone` held by a static) are inert: they find no library state
+  and never touch the freed tables, and the releasing thread is detached for good
+  (`TlsDead`), so nothing in a later static destructor or atexit entry attaches again
+  (`tests/client/test_dll_exit.cpp`, process exit and `shutdown()` + `FreeLibrary`).
 * **One tracer per module**: `svkt` is a static library. Every module that links it
   (the executable and each plugin DLL / shared object) gets an independent tracer:
   its own pool, service thread, server port and instance id; zones do not nest
@@ -243,13 +248,15 @@ Memory model (similar to Perfetto's shared-memory buffer / LTTng sub-buffers):
   futexes let the bulk users (service thread, snapshots) starve application threads
   for milliseconds, and a parked waiter pays the OS wake-up latency. Application
   threads announce themselves as waiters, pause-spin with `try_lock` for 50 µs, then
-  alternate `try_lock` and `yield` until 2 ms, and only then block (typical holds,
-  and a holder preempted for a few ms, are waited out without parking; a priority
-  livelock is bounded at 2 ms). Bulk users (service, snapshot, streamer, track
-  lookups) take a `BulkLock` that never blocks on the mutex: `try_lock` with pause,
-  then with `yield`, giving way to waiting application threads for at most 2 ms, and
-  sleeping 200 µs between tries only after 8 ms of continuous contention (so an
-  application thread's unlock never has a sleeping bulk waiter to wake). The service
+  block on the mutex (the unlock wakes them directly; typical holds are waited out
+  without parking). Bulk users (service, snapshot, streamer, track lookups) take a
+  `BulkLock`: while an application thread is waiting they do not take the lock and
+  pause-spin instead, for at most 100 µs, then compete normally (block on the mutex).
+  Nobody yields or sleeps in a loop: on Windows `SwitchToThread` hands the processor
+  to any ready (e.g. CPU-bound application) thread for up to a whole quantum, so a
+  yielding waiter came back only after tens of milliseconds. The cost is that an
+  application thread's unlock may have to wake a blocked waiter (one wake system
+  call, only under contention). The service
   thread runs above normal priority (Windows `THREAD_PRIORITY_ABOVE_NORMAL`; Linux
   best effort `nice -5`, effective only with `CAP_SYS_NICE`; never a real-time
   class). Fair acquisition does not bound hold time: bulk users
@@ -376,8 +383,19 @@ before t". Per thread, a tier-*k* range (end times of its records retained in ti
 has already left tier *k* (retained in an older tier, or discarded on entry to one)
 and after the thread's newest record that left the retained history otherwise
 (`ThreadSlot::t_lost`: aged out of the last tier, also out of order behind a pinned
-head, or dropped from any tier under overload; conservative, it may under-claim). Ranges of different tiers are therefore disjoint, and no
-range covers time whose data has left the retained history.
+head, or dropped from any tier under overload; conservative, it may under-claim). A
+tier-*k* range also ends before the oldest record of that thread the snapshot retains
+in any newer tier (ranges are clamped oldest tier first, each against the final
+ranges of the tiers before it), so discards observed after the copies (a concurrent
+demotion) never claim time for which more detailed data is retained. Before computing
+coverage the snapshot waits, bounded at 20 ms, for in-flight recycles, so `t_lost` and
+the discard counters of chunks it failed to copy are visible. Qualifying records that
+could not be demoted (no chunk for tier *k+1* under overload) count as lost
+(`t_lost`), not as discarded on entry to tier *k+1*. Ranges of different tiers are
+therefore disjoint, and no range covers time whose data has left the retained
+history. (The Python client computes the same ranges from a copy of its tiers taken
+under the tier lock; its demotion never fails to append, so it needs neither the
+clamp nor the lost case.)
 
 ### 1.6 Timestamps and clock log
 
@@ -429,7 +447,11 @@ exports so they never stall streaming.
   stale running zone in the viewer. 1 Hz: track maintenance (TrackDef re-sent on
   rename, TrackEnd + forget for ended threads/fibers).
 * History on connect is a full `take_snapshot()` (a copy of all retained data, up to
-  the pool size, freed progressively while it is sent); the live cursor per source
+  the pool size, freed progressively while it is sent; on POSIX the snapshot's chunk
+  buffers are mapped from the OS and unmapped when freed, because glibc would keep
+  freed 32 KiB blocks in its arenas and every save / history would leave the process
+  that much more resident memory — `malloc_trim` is not used, it holds the arena
+  locks for milliseconds and would stall application `malloc`s); the live cursor per source
   thread starts after the highest snapshot `seq`. Live passes walk the writing
   chunks and the tier-0 chunks closed since the last pass; gaps are recovered from
   D1/F1/D2/… (records demoted meanwhile) and only true losses become `Dropped`
@@ -476,6 +498,17 @@ exports so they never stall streaming.
   **never** stored in trace memory; the streamer/snapshot emit TrackDef lazily the
   first time a record references a fiber (fallback name `"fiber <id>"` if the table
   slot was reused).
+  **Known limitation (open design decision):** the fallback applies to *every* fiber
+  whose table slot was reused before its records were emitted: such a fiber has no
+  name, no parent and no `TrackEnd` (consumers treat it as alive; a reader memory
+  budget then cannot evict it as an ended track). With high fiber churn that is most
+  of the retained fiber data unless `max_fibers` is at least the fiber creation rate
+  times the retention time (e.g. 10 000 coroutines/s and 10 s of history need
+  `max_fibers` ≥ 100 000; an entry holds the fiber's 64-deep open-zone stack, about
+  1.2 KiB, so that table costs about 120 MiB). The alternative under discussion is
+  to store fiber definitions with the trace data (a record at create / end, turned
+  into TrackDef / TrackEnd by the encoder), which would change the "never stored in
+  trace memory" rule.
 * The `Fiber` object owns its own context (depth counter, open-zone stack).
   `SVKT_FIBER_ZONE(f, "read")` records on f's track using f's depth and never
   touches TLS — correct across any suspension and thread hop. Declare the Fiber as
@@ -510,7 +543,12 @@ exports so they never stall streaming.
   `FiberSlice{fiber, depth, t_enter, t_leave}` on the thread track.
 * Waker flows: `svkt::coro::note_wake(Fiber&)` — executors call it when posting a
   coroutine handle; it records a flow begin in the poster's current zone and stores
-  the id in the fiber; the next resume records the matching flow end on the fiber.
+  the id in the fiber; the next **entry** of the fiber (a `FiberScope`, or a
+  `TracedPromise` resumption) consumes it and records the matching flow end on the
+  fiber. Recording with `SVKT_FIBER_ZONE` without entering the fiber does not consume
+  it, so call `note_wake()` only for a continuation that will enter the fiber;
+  otherwise the arrow stays open until a later entry, or forever
+  (`examples/coroutines.cpp`, checked by `svkt_example_coroutines_flows`).
 * Example: a small thread-pool scheduler + task type hopping threads, plus an
   example using explicit fibers with a foreign-style task type.
 * As implemented, `TracedPromise` also records one **lifetime zone** per coroutine
@@ -576,7 +614,9 @@ Used by the viewer and CLI; no GUI dependency.
     residue is interpolation between samples while WSL2 steps the rate by ~5 %;
     on Windows and native Linux it is in the microseconds.
   * per track: zone lanes per depth stored in **chunked** storage (blocks of e.g.
-    16K zones, each block with min_begin / max_end), sorted by begin. Between
+    16K zones, each block with min_begin / max_end; a lane's first block reserves
+    room for 4 zones, later blocks 1024, then doubling, so hundreds of thousands of
+    short-lived tracks stay cheap), sorted by begin. Between
     HistoryBegin and HistoryEnd append unsorted and sort/merge once at HistoryEnd;
     live: append fast path, small per-lane "late" buffer merged once per frame.
     Duplicates (same depth/name, overlapping, begin and end within 1 µs — exact
@@ -611,9 +651,24 @@ Used by the viewer and CLI; no GUI dependency.
     amount per frame. Duplicate flow points (re-sent data) follow the zone and series
     rules: zone-bound points are duplicates only for the same zone (same depth, name
     and loc, overlapping, begin and end within the tolerance); standalone and instant
-    points are duplicates if they are exact copies, or tolerance copies of a point that
-    is late on its track. Candidates come from the track's time index (bounded scan),
-    so the cost does not depend on the chain length.
+    points are duplicates if they are exact copies, or tolerance copies of a point
+    that is late on its track and **already merged into the track's flow index**
+    (points staged in the same ingest are matched only as exact copies, like
+    `BlockSeries::flush` for pending items, so distinct points of a burst within 1 µs
+    are all kept). Candidates come from the track's time index (bounded scan), so the
+    cost does not depend on the chain length.
+  * Known limitation of dedupe after a reconnect: the 40-bit record `seq` is not on
+    the wire, so re-sent history is deduplicated by content and time within the
+    tolerance (1 µs). A point, instant or zone that the live stream lost and the
+    history re-sends is merged with a stored identical item of the same flow / track
+    within 1 µs; exact dedupe would need `seq` on the wire (PROTOCOL §5).
+  * `TraceModel::data_generation()` changes whenever ingested data may have changed
+    (an `ingest()` that read or merged anything, `flush_pending()`, eviction,
+    `clear()`). Flow binding is lazy and zones can arrive after their flow points,
+    so consumers caching bound flow results (the viewer's flow-chain cache and zone
+    flows) refresh when it changes, rate-limited (viewer: at most every 250 ms or
+    20× the build cost, within a per-frame build budget; the idle main loop redraws
+    at least every 250 ms so the last change is picked up).
   * Strings: a `StringDef` with empty text defines the empty string, distinct from
     id 0 = none: a zone whose runtime name is defined as `""` keeps the empty name
     (also through `save_svkt` and Chrome export) and does not fall back to its
@@ -634,7 +689,15 @@ Used by the viewer and CLI; no GUI dependency.
     Flow points stay while the zone or instant they bind to is retained. Budget
     checks are throttled; if nothing more is evictable, the check backs off until
     the model grows. Track objects, string/location tables and the flow map are not
-    reclaimed (retiring tracks would renumber global track indices).
+    reclaimed (retiring tracks would renumber global track indices): a track costs
+    about 1.2 KB with a few zones and about 0.7 KB after full eviction (measured,
+    200k-fiber capture), so unbounded track churn (coroutines, thread-per-request)
+    still grows reader memory O(tracks). The viewer's budget defaults to unlimited
+    (`--memory-budget-mb`); `svkt info --budget-mb M` applies the budget once after loading a
+    file (a file is read once; the model enforces the budget only while live sources
+    are attached) and prints the memory after eviction and per track. Fibers whose
+    end is unknown (see 1.8, reused fiber table slots) count as alive and keep their
+    newest block.
   * Dropped ranges per thread are kept sorted and merged (overlapping or adjacent
     ranges combine, counts add up; a range with one unknown end becomes a point at
     its known end). TierCoverage received from a connection is clipped against the
@@ -752,6 +815,10 @@ stream interval in batches of 1024 records, releasing the lock between batches. 
 try-acquire and at most 64 records, so application threads never wait for the tier
 lock (and a re-entrant call from a finalizer or signal handler never deadlocks).
 Thread/fiber registration and track ends are lock-free (processed by the drain).
+Ended tracks keep their metadata while a retained or not yet streamed record refers to
+them, plus the 65536 most recently ended; the server thread forgets the rest (an
+amortized scan of the retained records outside the lock, once per 8192 track ends), so
+thread churn does not grow memory.
 Records store args/flows as flat tuples and tiers keep frozen chunks of records, so
 the garbage collector does not visit every retained record. Snapshots, live
 streaming and stats finish draining the intake before they read, so history and live
@@ -774,9 +841,9 @@ Measured (details and conditions in README "Performance"; 12-thread desktop, TSC
 
 | target | Windows (MSVC) | Linux (g++, WSL2) |
 |---|---|---|
-| static zone ≤ ~25 ns | 31 ns (missed: two `rdtsc` ≈ 19 ns) | 21 ns |
-| runtime name + 2 args ≤ ~60 ns | 57 ns | 40 ns |
+| static zone ≤ ~25 ns | 22–23 ns (hot path force-inlined; the two `rdtsc` ≈ 19 ns on both) | 21–24 ns |
+| runtime name + 2 args ≤ ~60 ns | 51–55 ns | 42–46 ns |
 | chunk switch < 1 µs typical; worst case tens of µs | max 8–69 µs observed | max 31–36 µs (WSL2 outliers up to 0.6 ms at 8 writers) |
-| ≥ 1 M zones/s per thread | 31 M/s (1 thread) | 48 M/s |
+| ≥ 1 M zones/s per thread | 42 M/s (1 thread) | 42 M/s |
 | localhost streaming ≥ 1 M events/s | 7.6–10 M/s | ≈ 10 M/s |
 | viewer ≥ 60 fps with ≥ 10 M zones / 3 processes | sweep p95 5.1 ms | p95 6.9 ms (software GL) |

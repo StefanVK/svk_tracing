@@ -379,6 +379,10 @@ public:
         size_ -= blocks_.front().size();
         blocks_.erase(blocks_.begin());
         block_start_.erase(block_start_.begin());
+        if (blocks_.empty()) {  // fully evicted: release the block tables too
+            blocks_.shrink_to_fit();
+            block_start_.shrink_to_fit();
+        }
         uint64_t acc = 0;
         for (size_t b = 0; b < blocks_.size(); ++b) {
             block_start_[b] = acc;
@@ -414,7 +418,7 @@ private:
         if (blocks_.empty() || blocks_.back().size() >= kBlock) {
             block_start_.push_back(size_);
             blocks_.emplace_back();
-            blocks_.back().reserve(16);
+            blocks_.back().reserve(blocks_.size() == 1 ? 4 : 256);  // small first block: many short-lived tracks
             dirty_from_ = std::min(dirty_from_, blocks_.size() - 1);
         }
         auto& b = blocks_.back();

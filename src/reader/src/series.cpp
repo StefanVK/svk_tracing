@@ -78,7 +78,10 @@ void ZoneLane::append_unchecked(const Zone& z) {
     if (blocks_.empty() || blocks_.back().z.size() >= kBlockZones) {
         block_start_.push_back(size_);
         blocks_.emplace_back();
-        blocks_.back().z.reserve(64);
+        // A lane's first block starts small: short-lived fibers / threads (coroutines, thread-per-request servers)
+        // hold a handful of zones per lane, and hundreds of thousands of such tracks must not cost 2 KiB each. Later
+        // blocks belong to busy lanes and start larger (fewer reallocations while they fill).
+        blocks_.back().z.reserve(blocks_.size() == 1 ? 4 : 1024);
     }
     Block& b = blocks_.back();
     if (b.z.size() == b.z.capacity()) b.z.reserve(std::min<size_t>(kBlockZones, b.z.capacity() * 2));
@@ -334,6 +337,11 @@ bool ZoneLane::pop_front_block(std::vector<Zone>* out) {
     if (blocks_.empty()) return false;
     if (out) out->insert(out->end(), blocks_.front().z.begin(), blocks_.front().z.end());
     blocks_.erase(blocks_.begin());
+    if (blocks_.empty()) {  // fully evicted (an ended track): release the block tables too
+        blocks_.shrink_to_fit();
+        block_start_.clear();
+        block_start_.shrink_to_fit();
+    }
     rebuild_index();
     return true;
 }

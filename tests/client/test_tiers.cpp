@@ -14,6 +14,7 @@
 #include <cstring>
 #include <map>
 #include <set>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -399,13 +400,16 @@ TEST_CASE("snapshots under concurrent demotion have no silent holes inside the r
     service_pause(false);
     std::atomic<bool> stop{false};
     std::atomic<uint64_t> wtrack{0};
+    // Writer period per 16 pairs. A slow build (sanitizers) makes every snapshot slower than tier 1's turnover at
+    // the normal pace, so no snapshot could be checked: the pace then halves until snapshots get checked.
+    std::atomic<int> period_us{16};
     static constinit svkt::SourceLoc warm{"warm", "f", "test_tiers.cpp", 10, 0, svkt::Level::Normal};
     std::thread w([&] {
         { svkt::Zone z(warm); }  // seq 1 (Normal); then Detail = even, Normal = odd seqs
         wtrack = current_track();
         while (!stop.load(std::memory_order_relaxed)) {
             // ~1 us per pair: the reserve keeps up, tier 1 (680 Normal records) lasts ~1.4 ms
-            const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(16);
+            const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(period_us.load());
             for (int i = 0; i < 16; ++i) {
                 { svkt::Zone z(g_locs[0]); }
                 { svkt::Zone z(g_locs[1]); }
@@ -422,7 +426,12 @@ TEST_CASE("snapshots under concurrent demotion have no silent holes inside the r
     const auto t_start = std::chrono::steady_clock::now();
     const auto t_end = t_start + std::chrono::milliseconds(2500);
     const auto t_hard = t_start + std::chrono::seconds(60);
+    auto t_pace = t_start + std::chrono::seconds(2);
     while (std::chrono::steady_clock::now() < t_end || (checked < 20 && std::chrono::steady_clock::now() < t_hard)) {
+        if (checked < 20 && std::chrono::steady_clock::now() >= t_pace && period_us.load() < 16384) {
+            period_us = period_us.load() * 2;
+            t_pace = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        }
         Global& g = *G();
         const uint64_t dropped0 = slow_path_stats().chunks_dropped;
         const uint64_t removed0 = g.tiers[1].removed.load();
@@ -451,7 +460,8 @@ TEST_CASE("snapshots under concurrent demotion have no silent holes inside the r
     }
     stop = true;
     w.join();
-    MESSAGE("snapshots " << snaps << ", checked " << checked << ", with holes " << holey);
+    MESSAGE("snapshots " << snaps << ", checked " << checked << ", with holes " << holey << ", writer period "
+                         << period_us.load() << " us per 32 zones");
     CHECK(checked > 0);
     CHECK(holey == 0);
 }
@@ -561,4 +571,71 @@ TEST_CASE("TierCoverage never claims history that aged out of the last tier, and
                     INFO("src " << kv.first << " tier " << int(a.first) << " vs " << int(b.first));
                     CHECK(a.second.first >= b.second.second);
                 }
+}
+
+TEST_CASE("TierCoverage stays consistent with the copied data when demotion runs during the snapshot") {
+    // A snapshot copies the chunks first and reads the threads' discard bookkeeping afterwards.
+    // Demotion that runs in between (simulated deterministically by the test hook) discards
+    // records of which the snapshot still holds the tier-0 copy: the coverage must not claim
+    // reduced detail over them (no Detail record inside a range with min_level Normal), and the
+    // tier ranges of the thread must stay disjoint.
+    ensure_init();
+    service_pause(true);
+    service_run_once();
+    uint64_t w = 0;
+    std::thread([&] {
+        svkt::set_thread_name("cov-skew-writer");
+        (void)current_slot();  // attach
+        w = current_track();
+        for (int i = 0; i < 20000; ++i) svkt::detail::instant_args(g_locs[i % 4], "i", i);
+    }).join();
+    REQUIRE(w != 0);
+    service_run_once();  // every tier within budget; the writer's newest chunks are in tier 0
+    static std::atomic<int> hook_runs{0};
+    hook_runs = 0;
+    g_snapshot_test_hook.store(+[] {
+        // Another thread records enough to push tier 0 over budget; maintenance then demotes the
+        // oldest tier-0 chunks (the writer's) into tier 1, discarding their Detail records.
+        std::thread([] {
+            for (int i = 0; i < 500; ++i) svkt::detail::instant_args(g_locs[i % 4], "i", i);
+        }).join();
+        service_run_once();
+        hook_runs.fetch_add(1);
+    });
+    Snapshot s;
+    const bool ok = take_snapshot(s);
+    g_snapshot_test_hook.store(nullptr);
+    REQUIRE(ok);
+    REQUIRE(hook_runs.load() == 1);
+    std::map<uint8_t, std::pair<uint64_t, uint64_t>> cov;  // tier -> range
+    std::map<uint8_t, uint8_t> cov_min;
+    std::string desc;
+    for (const auto& ci : s.coverage) {
+        if (ci.src != w) continue;
+        CHECK(ci.t_first <= ci.t_last);
+        cov[ci.tier] = {ci.t_first, ci.t_last};
+        cov_min[ci.tier] = ci.min_level;
+        desc += "tier " + std::to_string(ci.tier) + " [" + std::to_string(ci.t_first) + ", " +
+                std::to_string(ci.t_last) + "]; ";
+    }
+    INFO("coverage: " << desc);
+    REQUIRE(cov.count(0));
+    REQUIRE(cov.count(1));
+    for (const auto& a : cov)
+        for (const auto& b : cov)
+            if (a.first < b.first) {
+                INFO("tier " << int(a.first) << " vs " << int(b.first));
+                CHECK(a.second.first >= b.second.second);
+            }
+    size_t bad = 0, records = 0;
+    for_each_record(s, [&](const rec::View& v) {
+        if (v.src != w) return;
+        ++records;
+        const uint64_t t = rec::end_time(v);
+        for (const auto& c : cov)
+            if (t >= c.second.first && t <= c.second.second && v.level < cov_min[c.first]) ++bad;
+    });
+    CHECK(records > 0);
+    CHECK(bad == 0);
+    service_pause(false);
 }

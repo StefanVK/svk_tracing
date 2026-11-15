@@ -24,16 +24,79 @@
 #include "clock.hpp"
 #include "core.hpp"
 
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
+#include <new>
 #include <vector>
 
 namespace svkt::detail {
+
+// Allocator of the snapshot chunk buffers. A snapshot holds a copy of all retained trace data
+// (tens to hundreds of MiB) in buffers of up to one chunk (32 KiB by default). glibc keeps freed
+// blocks of that size in its arenas (below the dynamic mmap threshold, which grows to 32 MiB after
+// the first large free), so every save / history stream would leave the process with that much
+// more resident memory. malloc_trim() would return it, but it walks all arenas holding their locks
+// for milliseconds and would stall application mallocs. On POSIX, buffers of kPageMin bytes or
+// more are therefore mapped from the OS directly and unmapped when freed (save / streaming threads
+// only; never an application thread). If mapping fails (e.g. vm.max_map_count) they fall back to
+// operator new; a 64-byte header records which. Smaller buffers, and all buffers on Windows (whose
+// heap decommits large free ranges itself), use operator new.
+void* snap_alloc_pages(size_t bytes) noexcept;  // platform pages, nullptr on failure
+void snap_free_pages(void* p, size_t bytes) noexcept;
+
+template <class T>
+struct SnapAllocator {
+    using value_type = T;
+#if defined(_WIN32)
+    static constexpr size_t kPageMin = ~size_t{0};
+#else
+    static constexpr size_t kPageMin = 16 * 1024;
+#endif
+    static constexpr size_t kHeader = 64;
+
+    SnapAllocator() noexcept = default;
+    template <class U>
+    SnapAllocator(const SnapAllocator<U>&) noexcept {}
+
+    T* allocate(size_t n) {
+        const size_t bytes = n * sizeof(T);
+        if (bytes < kPageMin || bytes > (~size_t{0} >> 2)) return static_cast<T*>(::operator new(bytes));
+        const size_t total = bytes + kHeader;
+        unsigned char* base = static_cast<unsigned char*>(snap_alloc_pages(total));
+        const bool pages = base != nullptr;
+        if (!pages) base = static_cast<unsigned char*>(::operator new(total));
+        *reinterpret_cast<size_t*>(base) = pages ? 1 : 0;
+        return reinterpret_cast<T*>(base + kHeader);
+    }
+    void deallocate(T* p, size_t n) noexcept {
+        const size_t bytes = n * sizeof(T);
+        if (bytes < kPageMin || bytes > (~size_t{0} >> 2)) {
+            ::operator delete(p);
+            return;
+        }
+        unsigned char* base = reinterpret_cast<unsigned char*>(p) - kHeader;
+        if (*reinterpret_cast<size_t*>(base) == 1)
+            snap_free_pages(base, bytes + kHeader);
+        else
+            ::operator delete(base);
+    }
+    template <class U>
+    bool operator==(const SnapAllocator<U>&) const noexcept {
+        return true;
+    }
+    template <class U>
+    bool operator!=(const SnapAllocator<U>&) const noexcept {
+        return false;
+    }
+};
+using SnapBytes = std::vector<uint8_t, SnapAllocator<uint8_t>>;
 
 struct SnapChunk {
     uint8_t tier = 0;
     uint8_t source = 0;        // 0 = thread's current chunk, 1 = tier FIFO, 2 = tier demotion chunk
     uint64_t owner_track = 0;  // source thread for records without HAS_SRC (tier-0 chunks)
-    std::vector<uint8_t> bytes;  // records (deduplicated), decodable with rec::decode
+    SnapBytes bytes;           // records (deduplicated), decodable with rec::decode
 };
 
 struct CoverageInfo {
@@ -58,6 +121,10 @@ struct Snapshot {
 
 // Returns false if the library was never initialized.
 bool take_snapshot(Snapshot& out);
+
+// Test hook: when set, take_snapshot() calls it once after all chunks were copied and before the
+// tier coverage is computed (tests use it to run demotion at exactly that point). nullptr normally.
+inline std::atomic<void (*)()> g_snapshot_test_hook{nullptr};
 
 // ---------------------------------------------------------------------------------------
 // Building blocks for live streaming (used by take_snapshot as well)

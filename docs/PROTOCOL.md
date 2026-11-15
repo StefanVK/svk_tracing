@@ -225,7 +225,12 @@ u8  body[body_size]
 All records in one `Events` message belong to its `track_id`. Records of a
 track are sent roughly in recording order (zones are recorded when they end;
 history oldest tier first, then live). Consumers MUST tolerate out-of-order and
-duplicate records (see DESIGN, viewer model).
+duplicate records (see DESIGN, viewer model). The producer's per-record sequence
+number is not on the wire, so a consumer can only deduplicate by content and time
+within a tolerance (the reference reader uses 1 µs): after a reconnect, an item the
+live stream lost that the history re-sends is merged with a stored identical item of
+the same track (or flow) within the tolerance. Exact deduplication would need the
+sequence number on the wire (a future protocol version).
 
 `level`: 0 Detail, 1 Normal, 2 Important, 3 Critical.
 

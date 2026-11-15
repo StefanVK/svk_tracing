@@ -484,8 +484,9 @@ class Server(threading.Thread):
         tr = self.tr
         # Background demotion into the shared tiers, whatever the consumer state
         # (also while it is backpressured): application threads only help when
-        # the intake overflows, so this keeps their hot path short.
-        tr.drain()
+        # the intake overflows, so this keeps their hot path short. Also the
+        # (rare, amortized) ended-track scan: never on an application thread.
+        tr.drain(maintain=True)
         sample = tr.clock.tick()   # retained independent of any consumer
         c = self._consumer
         if c is not None and c.sock is not None:

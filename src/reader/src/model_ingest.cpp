@@ -1068,6 +1068,7 @@ void TraceModel::flush_pending() {
             sess->drain_deferred(true);
             sess->st = nullptr;
         }
+    ++data_generation_;
     flush_all();
 }
 
@@ -1112,14 +1113,20 @@ void TraceModel::add_flow_point(FlowPointData fp) {
             if (e.t > hi) break;
             if (check(e.point)) return;
         }
-        // Points staged out of order (merged into the index at the end of this ingest).
+        // Only a point already in the index may absorb a tolerance copy (like BlockSeries::flush, which never
+        // tolerance-matches pending items against each other): steps of one flow that arrive late in one ingest -
+        // a fiber's records reaching the consumer through several OS threads' chunks, or re-sent history - are
+        // distinct points even when they are closer than the tolerance.
+        const bool near_stored = near_copy;
+        // Points staged out of order (merged into the index at the end of this ingest): exact (or zone-overlap)
+        // copies only.
         const auto& staged = index.pending;
         bool late = !index.blocks().empty() && !index.blocks().back().empty() && index.blocks().back().back().t > fp.t;
         for (size_t i = staged.size(), n = 0; i-- > 0 && n < size_t(kMaxScan); ++n) {
             if (staged[i].t > fp.t) late = true;
             if (near(staged[i].t, fp.t) && check(staged[i].point)) return;
         }
-        if (near_copy && late) return;
+        if (near_stored && late) return;
     }
     FlowChain& c = flow_map_[fp.flow_id];
     if (flows_.size() >= 0xFFFFFFF0u) return;

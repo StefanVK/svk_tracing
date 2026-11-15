@@ -1089,12 +1089,56 @@ void Timeline::draw_track_shading(ImDrawList* dl, uint32_t ti, float y0, float y
 // ---------------------------------------------------------------------------------------------------------------
 // Flows
 // ---------------------------------------------------------------------------------------------------------------
-bool Timeline::row_y_for(uint32_t track, int depth, float content_top, float& y) const {
+bool Timeline::row_y_for(uint32_t track, int depth, int32_t lane, float content_top, float& y) const {
     TrackGeom g;
     if (!geom_of(track, g)) return false;
-    if (g.collapsed || depth < 0 || depth >= int(g.lanes) || depth == proto::kFlowDepthInnermost) y = content_top + g.header_y;
-    else y = content_top + g.lanes_y + lane_h_ * float(depth) + lane_h_ * 0.5f;
+    y = content_top + g.header_y;
+    if (g.collapsed) return true;
+    if (lane < 0 && lane != ZoneRef::kOpenLane) {
+        // A zone in an overflow row (PROTOCOL 5.4 binds flows to those too).
+        uint32_t row = 0;
+        if (overflow_row_of(track, g, uint64_t(-1 - int64_t(lane)), row))
+            y = content_top + g.lanes_y + lane_h_ * float(row) + lane_h_ * 0.5f;
+        return true;
+    }
+    if (depth >= 0 && depth < int(g.lanes) && depth != proto::kFlowDepthInnermost)
+        y = content_top + g.lanes_y + lane_h_ * float(depth) + lane_h_ * 0.5f;
     return true;
+}
+
+bool Timeline::overflow_row_of(uint32_t track, const TrackGeom& g, uint64_t oi, uint32_t& row) const {
+    // The rows below the depth rows, as build_layout (thread tracks: g.lanes depth rows, then g.overflow rows) and
+    // draw_fiber_row (fibers: depth rows, open-zone rows, then overflow rows inside the packed row of g.lanes rows)
+    // lay them out.
+    if (g.collapsed || track >= m_.tracks().size()) return false;
+    const Track& t = m_.track(track);
+    uint64_t r = 0;
+    if (t.is_fiber()) {
+        size_t base = t.lanes().size();
+        if (!t.open_zones().empty()) base = std::max<size_t>(base, size_t(t.open_zones().back().depth) + 1);
+        r = uint64_t(base) + oi;
+        if (r >= g.lanes) return false;
+    } else {
+        if (oi >= g.overflow) return false;
+        r = uint64_t(g.lanes) + oi;
+    }
+    row = static_cast<uint32_t>(r);
+    return true;
+}
+
+std::vector<Timeline::FlowAnchor> Timeline::flow_anchors(uint64_t id) const {
+    std::vector<FlowAnchor> out;
+    auto it = chain_cache_.find(id);
+    if (it == chain_cache_.end()) return out;
+    for (const ChainPoint& p : it->second.pts) {
+        if (p.stream >= m_.streams().size()) continue;
+        FlowAnchor a;
+        if (!row_y_for(p.track, int(p.depth), p.lane, content_top_screen_, a.pos.y)) continue;
+        a.pos.x = x_of(sat_add(p.t, m_.stream(p.stream).display_offset()));
+        a.bound = p.bound;
+        out.push_back(a);
+    }
+    return out;
 }
 
 const Timeline::ChainCache* Timeline::chain_of(uint64_t id, uint64_t now) {
@@ -1104,7 +1148,11 @@ const Timeline::ChainCache* Timeline::chain_of(uint64_t id, uint64_t now) {
     const uint32_t size = m_.flow_chain_size(id);
     if (c) {
         c->used_frame = frame_;
-        const bool stale = c->size_seen != size || c->offsets_sig != chain_offsets_sig_ || chain_live_;
+        // Bindings are lazy: zones merged after the chain was built (a file still loading, the last data of a
+        // live source, late zones) can bind its points, so any data change makes it stale - rebuilt at a bounded
+        // rate below, and once more after the data stops changing.
+        const bool stale = c->size_seen != size || c->offsets_sig != chain_offsets_sig_ ||
+                           c->data_gen != m_.data_generation();
         if (!stale || now - c->built_ns < std::max<uint64_t>(250000000ull, c->cost_ns * 20) || chain_build_ns_ >= kFrameBuildBudgetNs)
             return c;
     } else {
@@ -1113,6 +1161,7 @@ const Timeline::ChainCache* Timeline::chain_of(uint64_t id, uint64_t now) {
         c->used_frame = frame_;
     }
     const uint64_t t0 = monotonic_ns();
+    const uint64_t data_gen = m_.data_generation();
     const std::vector<ResolvedFlowPoint> chain = m_.flow_chain(id, kMaxChainPoints);
     c->pts.clear();
     c->pts.reserve(chain.size());
@@ -1124,12 +1173,14 @@ const Timeline::ChainCache* Timeline::chain_of(uint64_t id, uint64_t now) {
         q.ze = p.zone_end_timeline == kTimeMax ? kTimeMax : sat_sub(p.zone_end_timeline, off);
         q.track = p.track;
         q.stream = p.stream;
+        q.lane = p.bound ? p.zone.lane : 0;
         q.depth = p.bound ? p.depth : proto::kFlowDepthInnermost;
         q.bound = p.bound;
         c->pts.push_back(q);
     }
     c->size_seen = size;
     c->offsets_sig = chain_offsets_sig_;
+    c->data_gen = data_gen;
     c->built_ns = monotonic_ns();
     c->cost_ns = c->built_ns - t0;
     chain_build_ns_ += c->cost_ns;
@@ -1154,7 +1205,7 @@ void Timeline::draw_flow_chain(ImDrawList* dl, uint64_t id, float content_top, b
         if (p.stream >= m_.streams().size()) continue;
         const int64_t off = m_.stream(p.stream).display_offset();
         P q{};
-        q.ok = row_y_for(p.track, int(p.depth), content_top, q.y);
+        q.ok = row_y_for(p.track, int(p.depth), p.lane, content_top, q.y);
         q.x = x_of(sat_add(p.t, off));
         q.bound = p.bound;
         pts.push_back(q);
@@ -1196,11 +1247,7 @@ void Timeline::draw_flows(ImDrawList* dl, float content_top) {
     chain_build_ns_ = 0;
     if (!hl.empty() || settings.all_flows_in_view) {
         uint64_t sig = 1469598103934665603ull;
-        chain_live_ = false;
-        for (const auto& sp : m_.streams()) {
-            sig = (sig ^ static_cast<uint64_t>(sp->display_offset())) * 1099511628211ull;
-            chain_live_ = chain_live_ || sp->live;
-        }
+        for (const auto& sp : m_.streams()) sig = (sig ^ static_cast<uint64_t>(sp->display_offset())) * 1099511628211ull;
         chain_offsets_sig_ = sig;
     }
     if (settings.all_flows_in_view) {

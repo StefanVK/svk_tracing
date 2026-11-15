@@ -186,8 +186,13 @@ bool Timeline::screen_pos_of(const ZoneRef& ref, ImVec2& out) const {
     const int64_t b = s.to_timeline(z->begin);
     const int64_t e = z->end == kTimeMax ? stream_now(s) : s.to_timeline(z->end);
     const float xa = std::max(x_of(b), area_x0_), xb = std::min(x_of(e), area_x0_ + area_w_);
-    int row = ref.lane >= 0 ? ref.lane : ref.lane == ZoneRef::kOpenLane ? int(z->depth) : int(g.lanes) + (-1 - ref.lane);
     if (g.collapsed) return false;
+    int row = ref.lane >= 0 ? ref.lane : int(z->depth);
+    if (ref.lane < 0 && ref.lane != ZoneRef::kOpenLane) {
+        uint32_t r = 0;
+        if (!overflow_row_of(ref.track, g, uint64_t(-1 - int64_t(ref.lane)), r)) return false;
+        row = int(r);
+    }
     if (ref.lane == ZoneRef::kOpenLane && row >= int(g.lanes)) return false;  // deeper than the rows laid out
     out = ImVec2((xa + xb) * 0.5f, content_top_screen_ + g.lanes_y + lane_h_ * (float(row) + 0.5f));
     return true;
@@ -206,13 +211,14 @@ const std::vector<uint64_t>& Timeline::flows_of(const ZoneRef& ref) {
     FlowCacheEntry* e = nullptr;
     for (FlowCacheEntry& c : flow_cache_)
         if (c.ref == ref && c.points_seen <= pts.size()) e = &c;
-    // A late zone can take over standalone points bound earlier: refresh fully now and then, at most ~1 % of the
-    // time even when the scan is expensive.
-    const bool refresh = e && e->points_seen < pts.size() &&
+    // A late zone can take over standalone points bound earlier (also after the last flow point arrived): refresh
+    // fully now and then while the data changes, at most ~1 % of the time even when the scan is expensive.
+    const bool refresh = e && (e->points_seen < pts.size() || e->data_gen != m_.data_generation()) &&
                          now - e->built_ns >= std::max<uint64_t>(5000000000ull, e->cost_ns * 100);
     if (!e || refresh) {
         if (!e) e = &flow_cache_[flow_cache_next_++ % 4];
         e->ref = ref;
+        e->data_gen = m_.data_generation();
         e->ids = ref.valid() ? m_.zone_flows(ref) : std::vector<uint64_t>{};
         e->points_seen = pts.size();
         e->built_ns = monotonic_ns();

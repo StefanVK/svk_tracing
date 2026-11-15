@@ -137,6 +137,7 @@ void TraceModel::clear() {
     lanes_total_ = 0;
     lane_zones_ = 0;
     ++flow_generation_;  // flow point indices are invalid now
+    ++data_generation_;
 }
 
 void TraceModel::log(std::string line) {
@@ -578,6 +579,7 @@ IngestStats TraceModel::ingest(const IngestBudget& budget) {
         }
     }
     const uint64_t max_ns = budget.max_ms >= 1e9 ? ~0ull : static_cast<uint64_t>(budget.max_ms * 1e6);
+    if (st.bytes != 0 || st.events != 0 || !dirty_tracks_.empty()) ++data_generation_;
     const bool merged = flush_all(max_ns == ~0ull ? ~0ull : t0 + max_ns);
     update_alignments();
     for (auto& sp : sources_) {
@@ -980,6 +982,7 @@ size_t TraceModel::evict_to(size_t target) {
         if (usage <= target) usage = memory_usage();
     }
     if (evicted_any) {
+        ++data_generation_;
         compact_flows();
         char buf[160];
         size_t now = memory_usage();

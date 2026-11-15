@@ -9,6 +9,8 @@
 #include "snapshot.hpp"
 #include "test_common.hpp"
 
+#include <svkt/coro.hpp>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -577,6 +579,62 @@ TEST_CASE("CROSS_CONTEXT: a zone ended on another thread leaves no phantom open 
     }
     CHECK(flows == 2);
     for (const auto& o : f.open_zones) CHECK(o.track != w0_track);
+}
+
+TEST_CASE("CROSS_CONTEXT: fiber slices and standalone flows after a zone ended elsewhere are not one level deeper") {
+    // w0 begins 'task', w1 ends it (CROSS_CONTEXT). Before any further zone begin on w0, w0 records
+    // a standalone flow (no open zone: innermost marker, not bound to the ended zone) and enters a
+    // fiber (its slice at depth 0, not nested under the ended zone).
+    ensure_init();
+    std::unique_ptr<svkt::Zone> task;
+    uint64_t w0_track = 0;
+    svkt::Fiber fib("xctx-fiber");
+    std::atomic<int> step{0};
+    std::thread w0([&] {
+        svkt::set_thread_name("xctx2-w0");
+        (void)svkt::detail::current_slot();  // attach
+        w0_track = svkt::detail::current_track();
+        task = std::make_unique<svkt::Zone>(g_loc_xtask);
+        step.store(1);
+        while (step.load() != 2) std::this_thread::yield();
+        svkt::detail::flow(g_loc_xflow, 1, svkt::new_flow_id());
+        {
+            svkt::FiberScope fs(fib);
+            CHECK(fs.entered());
+        }
+        svkt::Zone next(g_loc_xnext);
+    });
+    std::thread w1([&] {
+        while (step.load() != 1) std::this_thread::yield();
+        task.reset();  // ends on w1
+        step.store(2);
+    });
+    w1.join();
+    w0.join();
+    File f = save_and_load("xctx_depth2.svkt");
+    check_clean(f);
+    int flows = 0;
+    for (const auto& fl : f.flows) {
+        if (fl.track != w0_track) continue;
+        ++flows;
+        CHECK(fl.depth == proto::kFlowDepthInnermost);
+    }
+    CHECK(flows == 1);
+    int slices = 0;
+    for (const auto& s : f.slices) {
+        if (s.track != w0_track) continue;
+        ++slices;
+        CHECK(s.fiber == fib.track_id());
+        CHECK(s.depth == 0);
+    }
+    CHECK(slices == 1);
+    int nexts = 0;
+    for (auto* z : zones_named(f, "xctx_next")) {
+        if (z->track != w0_track) continue;
+        ++nexts;
+        CHECK(z->depth == 0);
+    }
+    CHECK(nexts == 1);
 }
 
 TEST_CASE("open zones of a busy deep stack are always read (outer zones survive inner churn)") {

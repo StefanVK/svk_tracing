@@ -11,11 +11,13 @@
 #include <svkt/reader/export.hpp>
 #include <svkt/reader/platform.hpp>
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <limits>
+#include <thread>
 
 using namespace svkt::viewer;
 using namespace svkt::reader;
@@ -506,5 +508,70 @@ TEST_CASE("headless UI: very long names render with bounded work") {
     for (int i = 0; i < 5; ++i) frame(app);
     CHECK(tl.stats().labels > 0);
     CHECK(app.timeline().track_label(app.model().find_track(0, 1)->index).size() <= Timeline::kMaxLabelBytes + 3);
+    CHECK(draw_data_finite());
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Round 4 regressions
+// ---------------------------------------------------------------------------------------------------------------
+TEST_CASE("headless UI: drawn flow chains pick up zones that arrive later; overflow-row zones anchor in their row") {
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    TraceModel& m = app.model();
+    const uint64_t F = P::make_flow_id(1, 21), H = P::make_flow_id(1, 22);
+    Builder b = r3_stream();
+    b.begin_events(1);
+    b.zone(1, 0, 1, 0, 100, 500, {{1, F}});
+    b.flow(2, F, 2000, 0);  // standalone step at depth 0: the zone it binds to arrives later
+    b.zone(1, 0, 1, 0, 6000, 7000, {{1, H}}, {}, P::flags::CrossContext);  // -> overflow row
+    b.zone(1, 0, 1, 0, 8000, 9000, {{2, H}});
+    b.end_events();
+    const SourceId src = m.add_manual_source("late zones");
+    m.feed(src, 0, b.out.data(), b.out.size());
+    Timeline& tl = app.timeline();
+    tl.settings.all_flows_in_view = true;
+    for (int i = 0; i < 3; ++i) frame(app);
+    std::vector<Timeline::FlowAnchor> a = tl.flow_anchors(F);
+    REQUIRE(a.size() == 2);
+    CHECK(a[0].bound);
+    CHECK_FALSE(a[1].bound);  // cached while unbound
+
+    // The zone arrives (like the outer zone of a thread, recorded at its end: a later frame of a file load). After
+    // that nothing changes that the cache keyed on before: no new flow points, same offsets, no live stream.
+    Builder c;
+    c.begin_events(1);
+    c.zone(1, 0, 1, 0, 1000, 5000);
+    c.end_events();
+    m.feed(src, 0, c.out.data(), c.out.size());
+    m.end_manual_source(src);
+    load(app);
+    REQUIRE(m.flow_chain(F).size() == 2);
+    CHECK(m.flow_chain(F)[1].bound);
+    const uint64_t t0 = monotonic_ns();
+    bool bound = false;
+    while (!bound && monotonic_ns() - t0 < 5000000000ull) {
+        frame(app);
+        a = tl.flow_anchors(F);
+        bound = a.size() == 2 && a[1].bound;
+        if (!bound) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    CHECK(bound);
+
+    // A flow bound to a zone in an overflow row is anchored in that row, not in the depth lane of its depth.
+    const std::vector<ResolvedFlowPoint> ch = m.flow_chain(H);
+    REQUIRE(ch.size() == 2);
+    REQUIRE(ch[0].bound);
+    CHECK(ch[0].zone.lane == -1);
+    CHECK(ch[1].zone.lane == 0);
+    const std::vector<Timeline::FlowAnchor> ah = tl.flow_anchors(H);
+    REQUIRE(ah.size() == 2);
+    ImVec2 over, lane0;
+    REQUIRE(tl.screen_pos_of(ch[0].zone, over));
+    REQUIRE(tl.screen_pos_of(ch[1].zone, lane0));
+    CHECK(over.y > lane0.y);
+    CHECK(ah[0].pos.y == doctest::Approx(over.y));
+    CHECK(ah[1].pos.y == doctest::Approx(lane0.y));
     CHECK(draw_data_finite());
 }

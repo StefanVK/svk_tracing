@@ -31,4 +31,12 @@ if(SVKT_BUILD_TESTS)
   set_tests_properties(svkt_example_cv_pipeline_smoke svkt_example_coroutines_smoke svkt_example_multi_process_smoke
                        svkt_example_quickstart_smoke
                        PROPERTIES TIMEOUT 60 PASS_REGULAR_EXPRESSION "saved ")
+  # Every waker flow the coroutines example begins on a fiber must end (no dangling arrows).
+  find_package(Python3 3.8 COMPONENTS Interpreter)
+  if(Python3_Interpreter_FOUND)
+    set_tests_properties(svkt_example_coroutines_smoke PROPERTIES FIXTURES_SETUP svkt_coroutines_json)
+    add_test(NAME svkt_example_coroutines_flows
+             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/check_coroutines_flows.py ${_out}/coroutines.json)
+    set_tests_properties(svkt_example_coroutines_flows PROPERTIES TIMEOUT 60 FIXTURES_REQUIRED svkt_coroutines_json)
+  endif()
 endif()

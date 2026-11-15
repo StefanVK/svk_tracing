@@ -64,6 +64,17 @@ inline constexpr uint32_t kMaxThreadsLimit = 1u << kSlotBits;
 inline constexpr uint32_t kFiberProbe = 64;
 inline constexpr uint32_t kMaxMessageBytes = 1024;
 
+// Hot-path helpers are force-inlined: MSVC's inliner otherwise leaves open_push/begin_on/
+// end_common/emit as calls (plus a CRT memcpy for the record body), which costs ~30% per zone.
+// Cold paths (chunk switch, loc registration) are kept out of line so the inlined code stays small.
+#if defined(_MSC_VER) && !defined(__clang__)
+#define SVKT_HOT_INLINE __forceinline
+#define SVKT_NOINLINE __declspec(noinline)
+#else
+#define SVKT_HOT_INLINE inline __attribute__((always_inline))
+#define SVKT_NOINLINE __attribute__((noinline))
+#endif
+
 // ---------------------------------------------------------------------------------------
 // Pool lock. std::mutex (SRW lock / futex) is not fair: a "bulk" user that re-acquires it in a
 // tight loop (service thread demoting thousands of chunks, a snapshot pinning every chunk) can
@@ -73,15 +84,18 @@ inline constexpr uint32_t kMaxMessageBytes = 1024;
 // how long a bulk user *holds* the lock: bulk users walk large structures in bounded batches and
 // stop a batch early when app_waiting() (see above).
 //
-// Nobody parks in the kernel on the mutex in the normal case:
-//  * Application threads spin (pause) for kAppSpinNs, then alternate try_lock with yields; only
-//    after kAppBlockNs (a holder that lost its CPU for a long time, or a real-time-priority waiter
-//    whose yield cannot let a lower-priority holder run) do they block. A thread that sleeps in the
-//    kernel is woken and rescheduled late under CPU contention (milliseconds), far longer than any
-//    hold, so sleeping early turns a microsecond wait into a millisecond stall.
-//  * Bulk users never block on the mutex at all (try_lock + yield / short sleeps): an unlock by an
-//    application thread then never has a sleeping waiter to wake (no FUTEX_WAKE / SRW wake syscall
-//    on the application thread).
+// Waiting policy (both kinds of users): spin with pause for a short, bounded time (the holds
+// are short, so the lock is normally released within that time), then block on the mutex. The
+// blocked thread is woken directly by the unlock. Waiters never yield the CPU in a loop: on
+// Windows std::this_thread::yield() (SwitchToThread) hands the processor to any ready thread on
+// it for up to a whole quantum. Under CPU contention (CPU-bound application threads, few cores)
+// a yielding waiter came back only after tens of milliseconds, and the yielding also took CPU
+// from the lock holder and from the service thread.
+//  * Application threads (lock()): spin kAppSpinNs, then block.
+//  * Bulk users (lock_bulk()): do not take the lock while an application thread waits (and
+//    spin meanwhile) for at most kBulkCourtesyNs, then compete normally (block). Their batches
+//    end early while app_waiting(), so a waiting application thread gets the lock after at most
+//    one short batch.
 // ---------------------------------------------------------------------------------------
 inline void cpu_relax() noexcept {
 #if SVKT_HAVE_RDTSC
@@ -93,9 +107,8 @@ inline void cpu_relax() noexcept {
 
 class PoolMutex {
 public:
-    static constexpr uint64_t kAppSpinNs = 50'000;      // pause-spin phase of lock()
-    static constexpr uint64_t kAppBlockNs = 2'000'000;  // lock() blocks in the kernel after this
-    static constexpr uint64_t kBulkCourtesyNs = 2'000'000;  // lock_bulk() gives way to app waiters this long
+    static constexpr uint64_t kAppSpinNs = 50'000;         // pause-spin phase of lock(), then block
+    static constexpr uint64_t kBulkCourtesyNs = 100'000;  // lock_bulk() gives way to app waiters this long
 
     void lock() noexcept {
         if (m_.try_lock()) return;
@@ -104,13 +117,9 @@ public:
         for (uint32_t i = 1;; ++i) {
             cpu_relax();
             if (m_.try_lock()) break;
-            if ((i & 31u) == 0) {
-                const uint64_t el = clk::monotonic_ns() - t0;
-                if (el >= kAppBlockNs) {
-                    m_.lock();
-                    break;
-                }
-                if (el >= kAppSpinNs) std::this_thread::yield();
+            if ((i & 31u) == 0 && clk::monotonic_ns() - t0 >= kAppSpinNs) {
+                m_.lock();
+                break;
             }
         }
         waiters_.fetch_sub(1, std::memory_order_relaxed);
@@ -119,17 +128,17 @@ public:
     void unlock() noexcept { m_.unlock(); }
     void lock_bulk() noexcept {
         uint64_t t0 = 0;
-        for (uint32_t i = 0;; ++i) {
-            if (i >= 16) {
-                if (!t0) t0 = clk::monotonic_ns();
-                const uint64_t el = clk::monotonic_ns() - t0;
-                // give way to waiting application threads (bounded), then compete normally
-                if ((waiters_.load(std::memory_order_relaxed) == 0 || el >= kBulkCourtesyNs) && m_.try_lock()) return;
-                if (el >= 4 * kBulkCourtesyNs) std::this_thread::sleep_for(std::chrono::microseconds(200));
-                else std::this_thread::yield();
-            } else {
-                if (waiters_.load(std::memory_order_relaxed) == 0 && m_.try_lock()) return;
-                cpu_relax();
+        for (uint32_t i = 1;; ++i) {
+            if (waiters_.load(std::memory_order_relaxed) == 0 && m_.try_lock()) return;
+            cpu_relax();
+            if ((i & 31u) == 0) {
+                const uint64_t now = clk::monotonic_ns();
+                if (!t0) {
+                    t0 = now;
+                } else if (now - t0 >= kBulkCourtesyNs) {
+                    m_.lock();
+                    return;
+                }
             }
         }
     }
@@ -162,7 +171,8 @@ private:
 // reader validates each entry on its own and the outer entries of a deep stack stay readable
 // while inner zones churn (DESIGN 1.4). loc_id 0 = fiber slice marker (skipped by readers).
 // t_begin bit 63 (kOpenXEnd) marks a zone that ended in another context (CROSS_CONTEXT): readers
-// skip it and the owner pops it off its stack at its next zone begin.
+// skip it and the owner pops it off its stack at its next zone begin or fiber entry (standalone
+// flows bind past it).
 struct OpenEntry {
     std::atomic<uint64_t> loc_level{0};
     std::atomic<uint64_t> t_begin{0};
@@ -195,7 +205,7 @@ struct Context {
 // assigns depth (outside the seqlock): a reader may then report a just-closed zone as open,
 // which consumers handle (an OpenZone is superseded by the Zone with the same
 // track/depth/t_begin).
-inline void open_push(Context* c, uint32_t d, uint32_t loc, uint8_t level, uint64_t t) noexcept {
+SVKT_HOT_INLINE void open_push(Context* c, uint32_t d, uint32_t loc, uint8_t level, uint64_t t) noexcept {
     if (d < c->open_cap) {
         OpenEntry& e = c->open[d];
         const uint64_t cur = e.loc_level.load(std::memory_order_relaxed);
@@ -224,7 +234,7 @@ inline void open_push(Context* c, uint32_t d, uint32_t loc, uint8_t level, uint6
 // Depth for the next zone begin on c: pops the zones on top of the stack that ended in another
 // context (marked kOpenXEnd by end_common), so a CROSS_CONTEXT end does not leave the owner one
 // level deeper for good. Owner side (the thread that may mutate c).
-inline uint32_t open_pop_xended(const Context* c, uint32_t d) noexcept {
+SVKT_HOT_INLINE uint32_t open_pop_xended(const Context* c, uint32_t d) noexcept {
     while (d > 0 && d <= c->open_cap && (c->open[d - 1].t_begin.load(std::memory_order_relaxed) & kOpenXEnd)) --d;
     return d;
 }

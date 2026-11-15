@@ -5,6 +5,7 @@ add_executable(svkt_reader_tests
   test_clock_lod.cpp
   test_model.cpp
   test_model_r3.cpp
+  test_model_r4.cpp
   test_export.cpp
   test_connection.cpp
   test_discovery.cpp

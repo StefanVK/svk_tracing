@@ -39,8 +39,11 @@
 //
 //  * svkt::coro::note_wake(fiber_or_handle) — executors call it when posting a coroutine for
 //    resumption (before handing the handle to another thread): it records a flow begin in the
-//    poster's current zone and stores the id in the fiber; the next resumption records the
-//    matching flow end on the fiber, so the viewer draws an arrow from waker to wakee.
+//    poster's current zone and stores the id in the fiber; the next *entry* of the fiber (a
+//    FiberScope, or a TracedPromise resumption) consumes it and records the matching flow end on
+//    the fiber, so the viewer draws an arrow from waker to wakee. Recording with SVKT_FIBER_ZONE
+//    without entering the fiber does not consume it: call note_wake() only for a continuation
+//    that will enter the fiber, otherwise the arrow stays open until a later entry (or forever).
 //
 // Leave protocol of the wrappers (normative, DESIGN 1.8): in await_suspend the fiber is left
 // first (FiberSlice recorded, the thread's previous context restored, ownership released), then
