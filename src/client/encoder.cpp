@@ -2,6 +2,8 @@
 
 #include "platform.hpp"
 
+#include <algorithm>
+#include <cstdio>
 #include <cstring>
 
 namespace svkt::detail {
@@ -21,6 +23,14 @@ void WireEncoder::reset() {
     next_string_ = 1;
     loc_sent_.clear();
     tracks_.clear();
+    std::vector<SnapFiber>().swap(snap_meta_);
+    std::string().swap(snap_names_);
+    snapshot_mode_ = false;
+    untracked_at_capture_ = 0;
+    fiber_meta_.clear();
+    fiber_meta_fifo_.clear();
+    anon_forgotten_.clear();
+    anon_fifo_.clear();
     pending_.clear();
     pending_total_ = 0;
     cache_pending_ = nullptr;
@@ -99,9 +109,193 @@ void WireEncoder::send_track_def(uint64_t track, const TrackInfo& info) {
     end_msg(tok);
 }
 
+// ---------------------------------------------------------------------------------------
+// Fiber metadata (DESIGN 1.8)
+// ---------------------------------------------------------------------------------------
+namespace {
+TrackInfo fiber_info(uint64_t parent, uint64_t t_create, bool ended, uint64_t t_end, std::string_view name) {
+    TrackInfo i;
+    i.known = true;
+    i.kind = proto::TrackKind::Fiber;
+    i.parent = parent;
+    i.t_create = t_create;
+    i.ended = ended;
+    i.t_end = ended ? t_end : 0;
+    i.name.assign(name.data(), name.size());
+    return i;
+}
+std::string_view fiber_end_name(const rec::View& v) {
+    rec::PayloadReader pr(v.payload, v.payload_len);
+    rec::Item it;
+    std::string_view name;
+    while (pr.next(it))
+        if (it.tag == rec::TagName) name = it.str;
+    return name;
+}
+// A FiberEnd without a name: a deliberately empty name of a tracked fiber stays empty; a fiber
+// that never had a table entry gets the producer fallback name.
+std::string fiber_fallback_name(uint64_t track) {
+    char buf[48];
+    std::snprintf(buf, sizeof buf, "fiber %llu", static_cast<unsigned long long>(fiber_track_id(track)));
+    return buf;
+}
+}  // namespace
+
+void WireEncoder::preload_fibers(const Snapshot& s) {
+    snapshot_mode_ = true;
+    untracked_at_capture_ = s.untracked_fibers;
+    std::vector<SnapFiber> all;
+    snap_names_.clear();
+    all.reserve(s.fibers_at_start.size() + s.fibers.size() + 1024);
+    auto add = [&](uint64_t track, uint64_t parent, uint64_t t_create, uint64_t t_end, bool ended, bool busy,
+                   std::string_view name, uint8_t prio) {
+        if (!is_fiber_track(track)) return;
+        const size_t n = busy ? 0 : std::min<size_t>(name.size(), 255);
+        all.push_back(SnapFiber{track, parent, t_create, ended ? t_end : 0, static_cast<uint32_t>(snap_names_.size()),
+                                static_cast<uint8_t>(n), static_cast<uint8_t>(ended ? 1 : 0), prio,
+                                static_cast<uint8_t>(busy ? 1 : 0)});
+        snap_names_.append(name.data(), n);
+    };
+    // Alive at the start of the snapshot but not found later: ended meanwhile, end time unknown.
+    for (const FiberMetaRead& m : s.fibers_at_start) add(m.track, m.parent, m.t_create, 0, true, m.busy, m.name, 0);
+    for (const FiberMetaRead& m : s.fibers) add(m.track, m.parent, m.t_create, m.t_end, !m.alive, m.busy, m.name, 1);
+    for_each_record(s, [&](const rec::View& v) {
+        if (v.kind != rec::kRecFiberEnd) return;
+        std::string_view name = fiber_end_name(v);
+        std::string fb;
+        if (name.empty() && fiber_track_slot(v.fiber) == kFiberNoSlot) name = fb = fiber_fallback_name(v.fiber);
+        add(v.fiber, v.parent, v.t_create, v.t0, true, false, name, 2);
+    });
+    // ((track, prio) is unique: one table slot per track, one FiberEnd per fiber; no stable sort buffer needed)
+    std::sort(all.begin(), all.end(), [](const SnapFiber& a, const SnapFiber& b) {
+        return a.track != b.track ? a.track < b.track : a.prio < b.prio;
+    });
+    // One entry per track (compacted in place): the highest priority; a Busy (alive, unread) entry takes
+    // name / parent / t_create from a lower-priority read of the same track if there is one.
+    size_t out = 0;
+    for (size_t i = 0; i < all.size();) {
+        size_t j = i + 1;
+        while (j < all.size() && all[j].track == all[i].track) ++j;
+        SnapFiber r = all[j - 1];
+        if (r.busy) {
+            for (size_t k = j - 1; k-- > i;) {
+                if (all[k].busy) continue;
+                r.parent = all[k].parent;
+                r.t_create = all[k].t_create;
+                r.name_off = all[k].name_off;
+                r.name_len = all[k].name_len;
+                r.busy = 0;
+                break;
+            }
+        }
+        all[out++] = r;
+        i = j;
+    }
+    all.resize(out);
+    all.shrink_to_fit();
+    snap_meta_ = std::move(all);
+}
+
+void WireEncoder::end_snapshot_mode() {
+    if (!snapshot_mode_) return;
+    snapshot_mode_ = false;
+    // The newest ended fibers of the history go into the live cache (a late record of one of them is
+    // defined with its name), at most its capacity; inserted oldest first (FIFO eviction order).
+    std::vector<const SnapFiber*> ended;
+    for (const SnapFiber& f : snap_meta_)
+        if (f.ended) ended.push_back(&f);
+    auto newer = [](const SnapFiber* a, const SnapFiber* b) { return a->t_end > b->t_end; };
+    if (ended.size() > kLiveFiberMetaCap) {
+        std::nth_element(ended.begin(), ended.begin() + kLiveFiberMetaCap, ended.end(), newer);
+        ended.resize(kLiveFiberMetaCap);
+    }
+    std::sort(ended.begin(), ended.end(), [&](const SnapFiber* a, const SnapFiber* b) { return newer(b, a); });
+    for (const SnapFiber* f : ended)
+        cache_ended_fiber(f->track, fiber_info(f->parent, f->t_create, true, f->t_end,
+                                               std::string_view(snap_names_).substr(f->name_off, f->name_len)));
+    std::vector<SnapFiber>().swap(snap_meta_);
+    std::string().swap(snap_names_);
+}
+
+void WireEncoder::cache_ended_fiber(uint64_t track, TrackInfo info) {
+    auto ins = fiber_meta_.insert_or_assign(track, std::move(info));
+    if (!ins.second) return;  // updated in place (keeps its FIFO position)
+    fiber_meta_fifo_.push_back(track);
+    while (fiber_meta_fifo_.size() > kLiveFiberMetaCap) {
+        fiber_meta_.erase(fiber_meta_fifo_.front());
+        fiber_meta_fifo_.pop_front();
+    }
+}
+
+void WireEncoder::remember_anon(uint64_t track) {
+    if (!anon_forgotten_.insert(track).second) return;
+    anon_fifo_.push_back(track);
+    // (the deque may still hold tracks erased from the set by their FiberEnd: bounded by its own size)
+    while (anon_fifo_.size() > kLiveFiberMetaCap) {
+        anon_forgotten_.erase(anon_fifo_.front());
+        anon_fifo_.pop_front();
+    }
+}
+
+TrackInfo WireEncoder::resolve_track(uint64_t track) {
+    if (!is_fiber_track(track)) return lookup_track(g_, track);
+    if (snapshot_mode_) {
+        auto it = std::lower_bound(snap_meta_.begin(), snap_meta_.end(), track,
+                                   [](const SnapFiber& f, uint64_t t) { return f.track < t; });
+        if (it != snap_meta_.end() && it->track == track) {
+            if (it->busy) {
+                TrackInfo now = lookup_track(g_, track);  // alive at the capture: the table may be readable now
+                if (now.known && !now.busy && !now.ended) return now;
+            }
+            TrackInfo info = fiber_info(it->parent, it->t_create, it->ended != 0, it->t_end,
+                                        std::string_view(snap_names_).substr(it->name_off, it->name_len));
+            if (it->busy) {
+                info.busy = true;
+                info.name = fiber_fallback_name(track);
+            }
+            return info;
+        }
+        // Not in the captures and no FiberEnd copied: not alive at the end capture, unless it is an
+        // untracked fiber (no slot) and untracked fibers were alive then (conservatively alive). A real
+        // slot that no longer holds the track proves the fiber ended.
+        TrackInfo info = lookup_track(g_, track);
+        if (info.known) return info;
+        if (fiber_track_slot(track) != kFiberNoSlot || untracked_at_capture_ == 0) {
+            info.ended = true;
+            info.t_end = 0;
+        }
+        return info;
+    }
+    TrackInfo info = lookup_track(g_, track);
+    if (info.known) return info;
+    auto it = fiber_meta_.find(track);
+    if (it != fiber_meta_.end()) return it->second;
+    return info;
+}
+
+void WireEncoder::fiber_end(const rec::View& v) {
+    const uint64_t track = v.fiber;
+    if (!is_fiber_track(track)) return;
+    std::string_view name = fiber_end_name(v);
+    std::string fb;
+    if (name.empty() && fiber_track_slot(track) == kFiberNoSlot) name = fb = fiber_fallback_name(track);
+    TrackInfo info = fiber_info(v.parent, v.t_create, true, v.t0, name);
+    auto it = tracks_.find(track);
+    if (it != tracks_.end()) {
+        // Defined without metadata (or under another name): define it again (PROTOCOL 4 allows re-sending).
+        if (!it->second.known || it->second.name != info.name) send_track_def(track, info);
+        it->second = info;
+    } else if (!snapshot_mode_ && anon_forgotten_.erase(track)) {
+        // Defined anonymous and already ended + forgotten before this record arrived (backlog).
+        send_track_def(track, info);
+        track_end(track, v.t0);
+    }
+    if (!snapshot_mode_) cache_ended_fiber(track, std::move(info));
+}
+
 void WireEncoder::ensure_track(uint64_t track) {
     if (track == 0 || tracks_.count(track)) return;
-    TrackInfo info = lookup_track(g_, track);
+    TrackInfo info = resolve_track(track);
     send_track_def(track, info);
     tracks_.emplace(track, std::move(info));
 }
@@ -112,8 +306,8 @@ void WireEncoder::resend_track_if_renamed(uint64_t track) {
         ensure_track(track);
         return;
     }
-    TrackInfo info = lookup_track(g_, track);
-    if (info.known && (info.name_version != it->second.name_version || info.name != it->second.name)) {
+    TrackInfo info = resolve_track(track);
+    if (info.known && !info.busy && (info.name_version != it->second.name_version || info.name != it->second.name)) {
         send_track_def(track, info);
         it->second = std::move(info);
     }
@@ -122,7 +316,7 @@ void WireEncoder::resend_track_if_renamed(uint64_t track) {
 void WireEncoder::refresh_track(uint64_t track, const TrackInfo& now) {
     auto it = tracks_.find(track);
     if (it == tracks_.end()) return;
-    if (now.known && (now.name_version != it->second.name_version || now.name != it->second.name)) {
+    if (now.known && !now.busy && (now.name_version != it->second.name_version || now.name != it->second.name)) {
         send_track_def(track, now);
         it->second = now;
     }
@@ -131,7 +325,12 @@ void WireEncoder::refresh_track(uint64_t track, const TrackInfo& now) {
 void WireEncoder::forget_track(uint64_t track) {
     flush_track(track);
     pending_.erase(track);
-    tracks_.erase(track);
+    auto it = tracks_.find(track);
+    if (it != tracks_.end()) {
+        // (defined without metadata, or with a fallback name while its entry was Busy)
+        if (is_fiber_track(track) && (!it->second.known || it->second.busy)) remember_anon(track);
+        tracks_.erase(it);
+    }
     cache_pending_ = nullptr;
 }
 
@@ -446,6 +645,10 @@ size_t WireEncoder::encode_fast(uint8_t* d0, const rec::View& v) {
 }
 
 bool WireEncoder::add(const rec::View& v) {
+    if (v.kind == rec::kRecFiberEnd) [[unlikely]] {  // metadata: never encoded, counted or level-filtered
+        fiber_end(v);
+        return false;
+    }
     if (v.level < opts_.min_level) return false;
     if (rec::body_size(v.kind) == 0) return false;
     // Records arrive in runs of the same track: cache its pending batch (unordered_map nodes are

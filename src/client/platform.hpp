@@ -6,6 +6,10 @@
 #include <cstdio>
 #include <string>
 #include <thread>
+#if !defined(_WIN32)
+#include <condition_variable>
+#include <mutex>
+#endif
 
 namespace svkt::detail::os {
 
@@ -35,6 +39,37 @@ bool thread_terminated(std::thread& t) noexcept;
 // fopen with a UTF-8 path.
 FILE* fopen_utf8(const char* path, const char* mode) noexcept;
 uint64_t random_u64() noexcept;
+
+// Timer of the service thread (DESIGN 1.3: writers never wake it; it polls). Waits with
+// sub-millisecond precision and can be interrupted from another thread. Windows: high-resolution
+// waitable timer (plain waitable timer before Windows 10 1803) plus an auto-reset stop event;
+// std::condition_variable::wait_for() would sleep the 15.6 ms timer granularity there. POSIX:
+// condition variable (glibc: CLOCK_MONOTONIC hrtimer). Owned by the library state (Global) and
+// closed only with it, never by the thread using it.
+class ServiceTimer {
+public:
+    ServiceTimer() noexcept;
+    ~ServiceTimer();
+    ServiceTimer(const ServiceTimer&) = delete;
+    ServiceTimer& operator=(const ServiceTimer&) = delete;
+    // Waits about `us` microseconds. Returns false if interrupted (interrupt() called since the
+    // last reset() / interrupted wait, before or during this wait); the interruption is consumed.
+    bool wait_us(uint32_t us) noexcept;
+    // Sleeps about `us` microseconds; not interruptible (lock polling of the service thread).
+    void sleep_us(uint32_t us) noexcept;
+    void interrupt() noexcept;
+    void reset() noexcept;
+
+private:
+#if defined(_WIN32)
+    void* timer_ = nullptr;
+    void* stop_ = nullptr;
+#else
+    std::mutex mu_;
+    std::condition_variable cv_;
+    bool stop_ = false;
+#endif
+};
 
 // Thread-exit notification. install() registers the process-wide callback once; arm() must be
 // called on each thread that wants the callback (value must be non-null) and the callback then

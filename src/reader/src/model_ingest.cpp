@@ -130,6 +130,7 @@ uint32_t TraceModel::Session::encode_payload(const FlowsView& flows, const ArgsV
 void TraceModel::Session::begin_history() {
     if (in_history) return;
     in_history = true;
+    new_epoch();  // the retained data may repeat what an earlier session of this producer delivered
     if (stream != kNone) ++m.stream_mut(stream).in_history_;
 }
 
@@ -175,6 +176,7 @@ void TraceModel::Session::close_live_span() {
 // Message handlers
 // ---------------------------------------------------------------------------------------------------------------
 void TraceModel::Session::on_hello(const HelloMsg& h) {
+    new_epoch();
     uint32_t target = kNone;
     if (h.instance_id != 0) {
         auto it = m.stream_by_instance_.find(h.instance_id);
@@ -312,7 +314,7 @@ void TraceModel::Session::on_zone(uint64_t track_id, const ZoneRec& r) {
         fp.zone_end = z.end;
         fp.zone_name = z.name;
         fp.zone_loc = z.loc;
-        m.add_flow_point(fp);
+        m.add_flow_point(fp, epoch);
     }
     ++s.events_;
     if (st) ++st->events;
@@ -410,7 +412,7 @@ void TraceModel::Session::on_instant(uint64_t track_id, const InstantRec& r) {
         fp.zone_end = e.t;
         fp.zone_name = e.name;
         fp.zone_loc = e.loc;
-        m.add_flow_point(fp);
+        m.add_flow_point(fp, epoch);
     }
     if (!t.instants_.pending.empty() && !t.dirty_) {
         t.dirty_ = true;
@@ -518,7 +520,7 @@ void TraceModel::Session::on_flow(uint64_t track_id, const FlowRec& r) {
     fp.depth = r.depth;
     fp.name = gstr(r.name_id);
     fp.bound = 0;
-    m.add_flow_point(fp);
+    m.add_flow_point(fp, epoch);
     t.first_ = std::min(t.first_, fp.t);
     t.last_ = std::max(t.last_, fp.t);
     s.first_ = std::min(s.first_, fp.t);
@@ -543,6 +545,7 @@ void TraceModel::Session::on_history_end() { end_history(); }
 
 void TraceModel::Session::on_track_end(const TrackEndMsg& e) {
     Track& t = track(e.track_id);
+    t.ended = true;  // t = 0: ended at an unknown time (PROTOCOL 4); consumers must not treat it as alive
     if (e.t) t.t_end = ns(e.t);
 }
 
@@ -1072,14 +1075,18 @@ void TraceModel::flush_pending() {
     flush_all();
 }
 
-void TraceModel::add_flow_point(FlowPointData fp) {
+void TraceModel::add_flow_point(FlowPointData fp, uint32_t epoch) {
     // Duplicates are re-sent copies of a point already stored (history re-sent after a reconnect, which may map to
     // slightly different ns), never distinct points that happen to be close: a tight loop emits many steps of one
     // flow within the tolerance. The rules follow the zone and series dedupe:
     //  - zone-bound points: the same zone (depth, name, loc) whose extents overlap with begin and end within the
     //    tolerance (ZoneLane::dup_of) - back-to-back zones of a loop never overlap;
     //  - other points: an exact copy, or - only for a point that is late on its track (earlier than the newest
-    //    flow point stored there, as re-sent history is) - a copy within the tolerance (BlockSeries::flush).
+    //    flow point stored there, as re-sent history is) - a copy within the tolerance of a stored point that an
+    //    earlier ingest epoch delivered (another connection or file, or before this session's HistoryBegin).
+    //    A producer sends each record once per connection, so points of one epoch are always distinct: steps of a
+    //    fiber's flow reach the consumer through several OS threads' chunks, i.e. late and closer than the
+    //    tolerance, and in any number of ingest() calls (every frame of a live capture is one).
     // Candidates are found through the track's time index (a copy lies within the tolerance of fp.t), so the work is
     // bounded and does not depend on how long the flow's chain is.
     {
@@ -1089,10 +1096,11 @@ void TraceModel::add_flow_point(FlowPointData fp) {
             return d <= tol && d >= -tol;
         };
         bool near_copy = false;
-        // Returns true for an exact (or zone-overlap) duplicate; notes a tolerance copy in near_copy.
-        auto check = [&](uint32_t point) {
-            if (point >= flows_.size()) return false;
-            const FlowPointData& o = flows_[point];
+        // Returns true for an exact (or zone-overlap) duplicate; notes a tolerance copy of another epoch's point in
+        // near_copy.
+        auto check = [&](const FlowIndexEntry& e) {
+            if (e.point >= flows_.size()) return false;
+            const FlowPointData& o = flows_[e.point];
             if (o.flow_id != fp.flow_id || o.track != fp.track || o.phase != fp.phase || o.bound != fp.bound ||
                 o.depth != fp.depth || o.name != fp.name || o.zone_name != fp.zone_name || o.zone_loc != fp.zone_loc)
                 return false;
@@ -1101,7 +1109,8 @@ void TraceModel::add_flow_point(FlowPointData fp) {
                 const bool overlap = o.zone_begin < fp.zone_end && fp.zone_begin < o.zone_end;
                 return overlap && near(o.zone_begin, fp.zone_begin) && near(o.zone_end, fp.zone_end);
             }
-            if (near(o.t, fp.t) && near(o.zone_begin, fp.zone_begin) && near(o.zone_end, fp.zone_end)) near_copy = true;
+            if (e.epoch != epoch && near(o.t, fp.t) && near(o.zone_begin, fp.zone_begin) && near(o.zone_end, fp.zone_end))
+                near_copy = true;
             return false;
         };
         const auto& index = tracks_[fp.track]->flow_index_;
@@ -1111,12 +1120,10 @@ void TraceModel::add_flow_point(FlowPointData fp) {
         for (auto p = index.lower_bound(sat_sub(fp.t, tol)); index.valid(p) && scanned < kMaxScan; index.next(p), ++scanned) {
             const FlowIndexEntry& e = index.at(p);
             if (e.t > hi) break;
-            if (check(e.point)) return;
+            if (check(e)) return;
         }
         // Only a point already in the index may absorb a tolerance copy (like BlockSeries::flush, which never
-        // tolerance-matches pending items against each other): steps of one flow that arrive late in one ingest -
-        // a fiber's records reaching the consumer through several OS threads' chunks, or re-sent history - are
-        // distinct points even when they are closer than the tolerance.
+        // tolerance-matches pending items against each other).
         const bool near_stored = near_copy;
         // Points staged out of order (merged into the index at the end of this ingest): exact (or zone-overlap)
         // copies only.
@@ -1124,7 +1131,7 @@ void TraceModel::add_flow_point(FlowPointData fp) {
         bool late = !index.blocks().empty() && !index.blocks().back().empty() && index.blocks().back().back().t > fp.t;
         for (size_t i = staged.size(), n = 0; i-- > 0 && n < size_t(kMaxScan); ++n) {
             if (staged[i].t > fp.t) late = true;
-            if (near(staged[i].t, fp.t) && check(staged[i].point)) return;
+            if (near(staged[i].t, fp.t) && check(staged[i])) return;
         }
         if (near_stored && late) return;
     }
@@ -1138,7 +1145,7 @@ void TraceModel::add_flow_point(FlowPointData fp) {
     c.tail = idx;
     ++c.count;
     Track& t = *tracks_[fp.track];
-    t.flow_index_.push(FlowIndexEntry{fp.t, idx});
+    t.flow_index_.push(FlowIndexEntry{fp.t, idx, epoch});
     if (!t.flow_index_.pending.empty() && !t.dirty_) {
         t.dirty_ = true;
         dirty_tracks_.push_back(t.index);

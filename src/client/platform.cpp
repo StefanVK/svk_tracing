@@ -275,6 +275,44 @@ bool in_shared_module() noexcept {
 
 void raise_current_thread_priority() noexcept { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL); }
 
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+ServiceTimer::ServiceTimer() noexcept {
+    timer_ = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (!timer_) timer_ = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);  // before Windows 10 1803
+    stop_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);                              // auto-reset
+}
+ServiceTimer::~ServiceTimer() {
+    if (timer_) CloseHandle(static_cast<HANDLE>(timer_));
+    if (stop_) CloseHandle(static_cast<HANDLE>(stop_));
+}
+bool ServiceTimer::wait_us(uint32_t us) noexcept {
+    LARGE_INTEGER due;
+    due.QuadPart = -static_cast<LONGLONG>(us) * 10;  // relative, 100 ns units
+    if (timer_ && stop_ && SetWaitableTimer(static_cast<HANDLE>(timer_), &due, 0, nullptr, nullptr, FALSE)) {
+        HANDLE hs[2] = {static_cast<HANDLE>(stop_), static_cast<HANDLE>(timer_)};
+        return WaitForMultipleObjects(2, hs, FALSE, INFINITE) != WAIT_OBJECT_0;
+    }
+    if (stop_) return WaitForSingleObject(static_cast<HANDLE>(stop_), (us + 999) / 1000) != WAIT_OBJECT_0;
+    Sleep((us + 999) / 1000);
+    return true;
+}
+void ServiceTimer::sleep_us(uint32_t us) noexcept {
+    LARGE_INTEGER due;
+    due.QuadPart = -static_cast<LONGLONG>(us) * 10;
+    if (timer_ && SetWaitableTimer(static_cast<HANDLE>(timer_), &due, 0, nullptr, nullptr, FALSE))
+        WaitForSingleObject(static_cast<HANDLE>(timer_), INFINITE);
+    else
+        Sleep((us + 999) / 1000);
+}
+void ServiceTimer::interrupt() noexcept {
+    if (stop_) SetEvent(static_cast<HANDLE>(stop_));
+}
+void ServiceTimer::reset() noexcept {
+    if (stop_) ResetEvent(static_cast<HANDLE>(stop_));
+}
+
 bool thread_terminated(std::thread& t) noexcept {
     return t.joinable() && WaitForSingleObject(static_cast<HANDLE>(t.native_handle()), 0) == WAIT_OBJECT_0;
 }
@@ -421,6 +459,27 @@ void raise_current_thread_priority() noexcept {
 }
 
 bool thread_exit_hook_is_exit() noexcept { return true; }
+
+ServiceTimer::ServiceTimer() noexcept = default;
+ServiceTimer::~ServiceTimer() = default;
+bool ServiceTimer::wait_us(uint32_t us) noexcept {
+    std::unique_lock<std::mutex> lk(mu_);
+    const bool stopped = cv_.wait_for(lk, std::chrono::microseconds(us), [this] { return stop_; });
+    stop_ = false;  // consumed (auto-reset, like the Windows event)
+    return !stopped;
+}
+void ServiceTimer::sleep_us(uint32_t us) noexcept { std::this_thread::sleep_for(std::chrono::microseconds(us)); }
+void ServiceTimer::interrupt() noexcept {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        stop_ = true;
+    }
+    cv_.notify_all();
+}
+void ServiceTimer::reset() noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    stop_ = false;
+}
 
 #endif
 

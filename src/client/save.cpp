@@ -93,6 +93,9 @@ bool save_native(const char* path, bool exclusive, bool* created) {
     o.file_stream_prefix = true;
     o.stream_id = 0;
     WireEncoder enc(*g, o);
+    // Fiber metadata (DESIGN 1.8): fiber-table captures + FiberEnd records; fibers not alive at the
+    // capture end (TrackEnd after their records, below).
+    enc.preload_fibers(snap);
     auto drain = [&] {
         if (!enc.out().empty()) {
             f.write(enc.out().data(), enc.out().size());
@@ -336,6 +339,7 @@ bool save_chrome_json(const char* path, bool exclusive, bool* created) {
     std::unordered_set<OpenKey, OpenKeyHash> open;
     for (const auto& oz : snap.open_zones) open.insert({oz.track, oz.t_begin, oz.depth});
     for_each_record(snap, [&](const rec::View& v) {
+        if (v.kind == rec::kRecFiberEnd) return;  // metadata only (no thread_name for its thread, no event)
         tmin = std::min(tmin, v.t0);
         see(v.track);
         if (v.kind == static_cast<uint8_t>(proto::Rec::FiberSlice)) see(v.fiber);
@@ -389,8 +393,12 @@ bool save_chrome_json(const char* path, bool exclusive, bool* created) {
     j.str(g->clock_domain);
     j.raw("}}");
     std::unordered_map<uint64_t, std::string> fiber_names;
+    // Track metadata as in a native save (fiber table captures + FiberEnd records, DESIGN 1.8).
+    EncoderOptions mo;
+    WireEncoder meta(*g, mo);
+    meta.preload_fibers(snap);
     for (uint64_t track : order) {
-        TrackInfo info = lookup_track(*g, track);
+        TrackInfo info = meta.resolve_track(track);
         const bool fiber = info.kind == proto::TrackKind::Fiber;
         if (fiber) fiber_names[track] = info.name;
         sep();
@@ -472,6 +480,7 @@ bool save_chrome_json(const char* path, bool exclusive, bool* created) {
     };
 
     for_each_record(snap, [&](const rec::View& v) {
+        if (v.kind == rec::kRecFiberEnd) return;  // metadata only
         d.parse(v);
         const std::string_view name = d.has_name ? d.name : loc_name(v.loc);
         switch (static_cast<proto::Rec>(v.kind)) {

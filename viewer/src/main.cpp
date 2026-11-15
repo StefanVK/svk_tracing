@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -48,7 +49,7 @@ struct Options {
     std::string tab;
     bool discovery = true, multicast = true;
     double ingest_budget_ms = 6.0;
-    uint64_t memory_budget_mb = 0;
+    uint64_t memory_budget_bytes = 0;  // 0 = unlimited
     float scale = 0;
     uint32_t streams = 3, threads = 8, fibers = 6;
     bool flows = false;
@@ -89,6 +90,18 @@ bool parse_u64(const char* s, uint64_t& out) {
     const double v = std::strtod(s, &end);
     if (end == s || *end || !(v >= 0) || v > 1e15) return false;
     out = static_cast<uint64_t>(std::llround(v));
+    return true;
+}
+
+// A memory budget in MiB (fractions allowed; 0 = none). Values whose byte count does not fit size_t are rejected
+// instead of wrapping to a tiny budget (or to 0 = unlimited).
+bool parse_budget_mib(const char* s, uint64_t& bytes) {
+    char* end = nullptr;
+    const double v = std::strtod(s, &end);
+    if (end == s || *end || !(v >= 0) || v > double(SIZE_MAX >> 20)) return false;
+    const double b = v * 1048576.0;
+    if (v > 0 && b < 1.0) return false;
+    bytes = static_cast<uint64_t>(b);  // b <= 2^64 - 2^20: in range
     return true;
 }
 
@@ -176,7 +189,12 @@ bool parse_args(int argc, char** argv, Options& o) {
             if (!v) return false;
             o.ingest_budget_ms = std::clamp(std::atof(v), 0.5, 100.0);
         } else if (a == "--memory-budget-mb") {
-            if (!num(o.memory_budget_mb)) return false;
+            const char* v = next(a.c_str());
+            if (!v || !parse_budget_mib(v, o.memory_budget_bytes)) {
+                std::fprintf(stderr, "invalid --memory-budget-mb (MiB, 0 = unlimited, at most %llu)\n",
+                             static_cast<unsigned long long>(SIZE_MAX >> 20));
+                return false;
+            }
         } else if (a == "--wait") {
             const char* v = next("--wait");
             if (!v) return false;
@@ -618,7 +636,7 @@ int main(int argc, char** argv) {
         ao.discovery = o.discovery;
         ao.multicast = o.multicast;
         ao.ingest_budget_ms = o.ingest_budget_ms;
-        ao.memory_budget_bytes = o.memory_budget_mb << 20;
+        ao.memory_budget_bytes = o.memory_budget_bytes;
         App app(ao);
         g_app = &app;
         app.timeline().settings.max_depth_shown = o.max_depth;

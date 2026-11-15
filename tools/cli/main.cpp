@@ -17,6 +17,7 @@
 #include <atomic>
 #include <chrono>
 #include <csignal>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -51,6 +52,23 @@ bool parse_u64(const char* s, uint64_t& out) {
     double d = std::strtod(s, &end);  // accepts 1e7
     if (!end || *end || d < 0 || d > 1.8e19) return false;
     out = static_cast<uint64_t>(d);
+    return true;
+}
+
+// A memory budget in MiB ("--budget-mb 512", "0.5", "1e3"); 0 means none. Fractional values are kept (a non-zero
+// budget below one byte is rejected). Values whose byte count does not fit size_t are rejected: shifted into bytes
+// they would wrap to a tiny budget that evicts everything.
+bool parse_budget_mib(const char* s, double& mib, uint64_t& bytes) {
+    if (!s || !*s) return false;
+    char* end = nullptr;
+    const double d = std::strtod(s, &end);
+    constexpr double kMaxMiB = double(SIZE_MAX >> 20);
+    if (!end || *end || !(d >= 0) || d > kMaxMiB) return false;  // also rejects NaN and inf
+    const double b = d * 1048576.0;
+    if (d > 0 && b < 1.0) return false;
+    mib = d;
+    // b <= (SIZE_MAX >> 20) * 2^20 <= 2^64 - 2^20, exactly representable: the conversion is in range.
+    bytes = static_cast<uint64_t>(b);
     return true;
 }
 
@@ -320,19 +338,20 @@ void lod_bench(const TraceModel& m) {
 int cmd_info(int argc, char** argv) {
     std::string in;
     bool tracks = false, bench = false;
-    uint64_t budget_mb = 0;
+    double budget_mb = 0;
+    uint64_t budget_bytes = 0;
     for (int i = 0; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--tracks") tracks = true;
         else if (a == "--bench") bench = true;
-        else if (a == "--budget-mb" && i + 1 < argc && parse_u64(argv[i + 1], budget_mb)) ++i;
+        else if (a == "--budget-mb" && i + 1 < argc && parse_budget_mib(argv[i + 1], budget_mb, budget_bytes)) ++i;
         else if (!a.empty() && a[0] == '-') return usage();
         else if (in.empty()) in = a;
         else return usage();
     }
     if (in.empty()) return usage();
     ModelOptions mo;
-    mo.memory_budget_bytes = budget_mb << 20;
+    mo.memory_budget_bytes = budget_bytes;
     TraceModel m(mo);
     double secs = 0;
     if (!load_model(m, in, &secs, true)) return 1;
@@ -345,13 +364,13 @@ int cmd_info(int argc, char** argv) {
                 secs > 0 ? double(si.total_bytes) / secs / 1048576.0 : 0.0, static_cast<unsigned long long>(zones));
     std::printf("model memory: %.1f MiB (%.1f bytes/zone, %.1f bytes/event)\n", double(mem) / 1048576.0,
                 zones ? double(mem) / double(zones) : 0.0, events ? double(mem) / double(events) : 0.0);
-    if (budget_mb != 0) {
+    if (budget_bytes != 0) {
         // The model enforces its budget only while live sources are attached (a file is read once): apply it now,
         // as a viewer with this budget would while capturing.
         m.evict_to(static_cast<size_t>(mo.memory_budget_bytes));
         const size_t after = m.memory_usage();
-        std::printf("model memory after eviction to the %llu MiB budget: %.1f MiB (%zu tracks, %.1f bytes/track)\n",
-                    static_cast<unsigned long long>(budget_mb), double(after) / 1048576.0, m.tracks().size(),
+        std::printf("model memory after eviction to the %.6g MiB budget: %.1f MiB (%zu tracks, %.1f bytes/track)\n",
+                    budget_mb, double(after) / 1048576.0, m.tracks().size(),
                     m.tracks().empty() ? 0.0 : double(after) / double(m.tracks().size()));
     }
     int64_t tf = m.timeline_first(), tl = m.timeline_last();

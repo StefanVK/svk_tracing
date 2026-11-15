@@ -28,7 +28,7 @@ docs/PROTOCOL.md            normative wire/file format
 docs/DESIGN.md              this file
 src/common/svkt/protocol.hpp  wire constants + Writer/Reader + flow id fn (shared, header-only)
 include/svkt/svkt.hpp       public C++ instrumentation API (macros + classes)
-include/svkt/coro.hpp       C++20 coroutine helpers (fiber tracks)
+include/svkt/cora.hpp       C++20 coroutine helpers (fiber tracks)
 include/svkt/svkt_c.h       C API for bindings
 src/client/                 instrumentation library (static library target: svkt, alias svkt::svkt)
 src/reader/                 decoding, connections, discovery, trace model, Chrome export (svkt_reader)
@@ -164,21 +164,27 @@ Memory model (similar to Perfetto's shared-memory buffer / LTTng sub-buffers):
   activity.
 * `thread_local` state is a **trivially constructible/destructible** pointer +
   state enum `{uninit, active, dead}`. First event on a thread: claim a thread-table
-  slot and a free chunk (short global lock, no allocation by svkt; the thread-exit
+  slot (a short pool-lock hold with `PoolMutex::lock()`, one of the few application
+  paths that may still park after 50 µs of spinning, see 1.3) and pop a free chunk from
+  the lock-free free stack (no allocation by svkt; the thread-exit
   hook below (`pthread_setspecific` / `FlsSetValue`, first use per thread) can make
   libc / the OS allocate per-thread key / FLS storage once per thread (glibc for key
   indices >= 32), and reading the OS thread name costs one syscall
   (`prctl`/`pthread_getname_np` / `NtQueryInformationThread`) once per thread).
   Thread exit is detected
   with `pthread_key_create` destructor (Linux) / `FlsAlloc` callback (Windows),
-  registered on first use: the current chunk is closed (pushed onto the tier-0
-  FIFO, keeping its data), the table slot is marked exited, state = `dead`:
+  registered on first use: the current chunk is closed (pushed onto the closed list,
+  which the next pool-lock holder moves into the tier-0 FIFO, keeping its data), the
+  table slot is marked exited, state = `dead`:
   later instrumentation on that thread (e.g. in thread_local destructors) is a no-op.
   Slot reuse (as implemented): never-used slots are taken first; exited slots are
   reused in FIFO order afterwards, and on reuse the old slot's metadata (track id,
   name, tid) moves to a graveyard ring of `4 × max_threads` (min 256) entries so
   records still in the tiers keep resolving their names. Thread track id =
-  `(generation << 20) | slot` (never reused); fiber track ids have bit 62 set.
+  `(generation << 20) | slot` (never reused). Fiber track id = `bit62 | (id mod 2^40) << 22 |
+  fiber-table slot`, where slot `2^22-1` means "no table entry" (untracked fiber);
+  `max_fibers` is clamped to `2^22-2`; fiber ids wrap after 2^40 creations (static_assert
+  that slot + id bits fit in 62).
   Note: `FlsAlloc` callbacks are per Win32 fiber: they also fire when a fiber
   holding the value is deleted (`DeleteFiber`), on the deleting thread. The callback
   acts only on the calling thread's own slot (TLS match) and only if the thread is
@@ -223,47 +229,146 @@ Memory model (similar to Perfetto's shared-memory buffer / LTTng sub-buffers):
 
 ### 1.3 Chunks and records
 
-* **Chunk header**: owner thread slot, tier, state (writing / closed / pinned
-  reader count / free), `std::atomic<uint32_t> committed` (bytes), first/last
-  timestamps, completion sequence (FIFO order).
+* **Chunk header** (one 64-byte cache line, `ChunkHdr`): `committed` (bytes), reader
+  `pins`, `generation` (bumped on every recycle), `link` (free stack or closed list,
+  never both), `state` (free / writing / closed / recycling ...), tier, levels present,
+  FIFO `prev`/`next`, record count, `owner_track` (atomic: validated by listers, see
+  below), completion sequence (FIFO order), first/last end time.
+* **Internal FiberEnd record** (kind `0x40`, `rec::kRecFiberEnd`; never on the wire).
+  Written by `~Fiber` into the destroying thread's own source when the fiber recorded
+  anything (`levels_seen != 0`) and the library is running. Body (32 B): `t_end`,
+  `fiber_track`, `parent_track`, `t_create`, then a NAME TLV (<= 47 B, cut at a UTF-8
+  boundary). Its level is the highest level recorded on that fiber, so it survives
+  demotion exactly as long as the fiber's own data of that level does. It is an
+  ordinary record for `seq`, levels, demotion, coverage and `events_written` (+1 per
+  fiber with records; one that could not be written at all is counted in
+  `fiber_meta_lost`). The encoder turns it into TrackDef (name, parent, t_create) plus
+  TrackEnd(t_end) and never forwards it as an event; Chrome JSON skips it.
 * **Hot path (no lock)**: the owning thread appends a variable-length record at
   `committed`, then publishes with `committed.store(new, release)` (a plain store on
   x86). Records never span chunks. Only the owner writes a chunk while it is
   `writing`; nobody overwrites a chunk while a reader has it pinned. Readers copy
   `[0, committed.load(acquire))` — consistent by construction, no torn records.
-* **Chunk switch (short global lock)**: when the record doesn't fit, the thread
-  takes the global mutex, closes its chunk (append to tier-0 FIFO) and pops a free
-  chunk from the reserve — O(1), no allocation, no syscalls, held for well under a
-  microsecond. If the reserve is empty (burst faster than the service thread refills)
-  the thread recycles the oldest unpinned tier-0 chunk itself: an O(1) move, or a
-  demotion copying at most 64 KiB of records (`kAppDemoteMaxBytes`; with larger
-  chunk sizes such chunks are left to the service thread and the thread drops the
-  oldest chunk of the highest non-empty tier instead, counted in
-  `events_discarded` / `chunks_dropped`) — bounded work independent of
-  `chunk_size`, never ms. Application threads only ever *try* the
-  per-tier demotion mutexes; if one is busy they drop the oldest chunk of the
-  highest non-empty tier instead of waiting (counted in `events_discarded`). Only if
-  nothing at all can be recycled is the event dropped (`events_dropped_no_chunk`).
-* **The global pool lock is a `PoolMutex`**, not `std::mutex`: unfair SRW locks /
-  futexes let the bulk users (service thread, snapshots) starve application threads
-  for milliseconds, and a parked waiter pays the OS wake-up latency. Application
-  threads announce themselves as waiters, pause-spin with `try_lock` for 50 µs, then
-  block on the mutex (the unlock wakes them directly; typical holds are waited out
-  without parking). Bulk users (service, snapshot, streamer, track lookups) take a
-  `BulkLock`: while an application thread is waiting they do not take the lock and
-  pause-spin instead, for at most 100 µs, then compete normally (block on the mutex).
-  Nobody yields or sleeps in a loop: on Windows `SwitchToThread` hands the processor
-  to any ready (e.g. CPU-bound application) thread for up to a whole quantum, so a
-  yielding waiter came back only after tens of milliseconds. The cost is that an
-  application thread's unlock may have to wake a blocked waiter (one wake system
-  call, only under contention). The service
-  thread runs above normal priority (Windows `THREAD_PRIORITY_ABOVE_NORMAL`; Linux
-  best effort `nice -5`, effective only with `CAP_SYS_NICE`; never a real-time
-  class). Fair acquisition does not bound hold time: bulk users
-  (service, snapshot, streamer, track lookups) walk FIFOs and tables in batches of at
-  most a few hundred entries per hold and end a batch early when an application
-  thread waits (`PoolMutex::app_waiting()`). Whether a demotion is still copying
-  records is an O(1) counter (`recycles_in_flight`), not a scan of the chunk headers.
+* **Chunk switch (no lock in the common case)**: when the record does not fit, the
+  thread closes its chunk by pushing it onto a lock-free **closed list** (a Treiber
+  list through `ChunkHdr::link`), then un-publishes `ThreadSlot::chunk`, and pops a
+  free chunk from the lock-free **free stack** (Treiber stack, 32-bit ABA tag in the
+  head word; a wrap needs a popper suspended across 2^32 stack operations). It opens
+  the chunk without the lock: `owner_track`, then `state = Writing` (release), then
+  `ThreadSlot::chunk` (release). No lock, no syscall, no allocation: p50 well under 1 µs.
+  Every pool-lock acquisition first runs an **acquire hook** that drains the closed
+  list into the tier-0 FIFO in push order, so the FIFO order is the close order and
+  every holder sees exactly the closes linearized before its acquisition. The drain is
+  O(L), L = chunks closed since the previous acquisition (≤ chunk rate × (service
+  period + service lag) ≤ pool size; `drain_max` records the longest), charged to
+  whoever acquires first, an application thread included. A chunk closed empty and
+  unpinned goes straight back to the free stack. Push-before-unpublish means a chunk
+  is never in neither place (no silent hole for a fiber that migrated); the resulting
+  window in which a slot still names a chunk that was drained, recycled and re-opened
+  by another writer is made harmless by **validated listing**: snapshot and streamer
+  list a slot's chunk only if (loaded in this order) `slot.chunk` (acquire) → `state ==
+  Writing` (acquire) → `owner_track ==` the slot's track; listers test the generation
+  before reading other fields of a chunk that may have left its FIFO, and `pin_chunk`
+  checks the generation under the lock (invariant G: a generation is bumped only under
+  the pool lock, or by the chunk's exclusive owner, before it is pushed free).
+  **Self-recycle** happens only when the free stack is empty (a burst faster than the
+  service thread refills): the thread takes the pool lock with `try_lock_until`, spinning
+  at most 50 µs in total for this switch (`kAppLockSpinNs`), never parking, sleeping
+  or yielding, and recycles the oldest unpinned tier-0 chunk itself: an O(1) move, or
+  one demotion copy of at most 64 KiB of records (`kAppDemoteMaxBytes`; one copying
+  step per switch; with larger chunk sizes such chunks are left to the service thread
+  and the oldest chunk of the highest non-empty tier is dropped instead, counted in
+  `events_discarded` / `chunks_dropped`). If its copy step needs the lock again and
+  cannot get it, it gets one fresh 50 µs budget once per switch (so ≤ 100 µs of
+  spinning per switch); a qualifying record lost mid-demotion is counted in
+  `events_lost_demote` (also in `events_discarded`) and in the thread's `t_lost`.
+  Application threads only ever *try* the per-tier demotion mutexes; if one is busy
+  they drop the oldest chunk of the highest non-empty tier instead of waiting. If the
+  pool lock cannot be had within the budget, or nothing can be recycled, the **event
+  is dropped** (`events_dropped_no_chunk`, its sequence number consumed, so a live
+  consumer gets a `Dropped` report; `switch_lock_timeouts`) and the thread **backs
+  off** (rule R2): for 0.2 ms, doubling up to 2 ms on repeated failures, it does not
+  spin for the lock. It still pops the free stack lock-free and makes **one single
+  `try_lock`** per acquisition site (no spin); if that fails the event is dropped at
+  once (`switch_backoff_drops`; such failed tries are not counted in
+  `switch_lock_timeouts`), and a success ends the window, because the holder that made
+  the spin fail has released the lock. So a descheduled lock holder cannot make every
+  following event spin, and recording resumes as soon as the lock is free rather than
+  when the window ends (dropping for the whole window lost up to 0.46 % of events
+  under saturating 8-writer load where a brief holder had made one spin fail; with the
+  single try at most 0.002 % on WSL and 0.06 % on Windows). A single try does not
+  announce the thread as a waiter, so a bulk user in a run of short holds (the service
+  thread demoting many chunks in one pass) can win most of them; the window then ends
+  at its deadline as before, and the next switch spins announced (bulk users give
+  way). Probably most residual drops above are of this kind (open item: a time-bounded
+  "app in backoff" hint that bulk users honour like `app_waiting()`). Only after a
+  switch inside the window has obtained the lock may its copy step use the one extra
+  50 µs budget (a demotion already under way is not cut short). Bound per switch:
+  ≤ 1 copy of ≤ 64 KiB, about 3 header scans of ≤ 64 KiB, O(tiers × 64) FIFO steps,
+  the drain term O(L) and ≤ 100 µs of spinning; per backoff window at most one switch
+  spins before it has obtained the lock. Overload therefore produces accounted drops,
+  never stalls.
+* **The global pool lock is a `PoolMutex`**, not a bare `std::mutex`. Measured under
+  CPU oversubscription, waiting for an OS mutex costs milliseconds for three reasons: a
+  holder preempted while holding it (tens of ms on a loaded machine), barging (a
+  parked waiter that is woken loses the lock again and again to threads that never
+  slept), and the wake-up itself (the unlocker's wake syscall hands its own CPU to the
+  woken thread, preempting the waker). Hence:
+  * Application threads never wait for the pool lock on the chunk-switch path (above:
+    lock-free in the common case, `try_lock_until` with a spin budget otherwise). Only
+    the rare application paths thread attach, `set_thread_name` / thread registration,
+    `flush_current_thread` (tests) and `atfork_prepare` use `lock()`: announce as a
+    waiter, pause-spin with `try_lock` for 50 µs, then park.
+  * **R1**: no thread ever parks in the kernel on the pool lock or a tier mutex in the
+    bulk paths. Bulk users (service, snapshot, streamer, track lookups) take a
+    `BulkLock` (`lock_bulk()`): while an application thread waits they do not take the
+    lock (pause-spin, at most 100 µs), then spin with `try_lock` for 50 µs, then
+    **sleep-poll** (`try_lock`, sleep 200 µs: the service thread's high-resolution
+    timer, other threads `sleep_for`, about 0.25 ms on Linux and 1–15.6 ms on Windows,
+    reached only when the holder has been off-CPU for > 150 µs). A snapshot that holds a
+    tier mutex uses `lock_urgent()` (announces itself as a waiter so other bulk users
+    give way, then spins and sleep-polls), and takes tier mutexes with `polite_lock()`
+    (spin, then sleep-poll); application threads only ever `try_lock` tier mutexes.
+    Consequence: every unlock by an application thread is a plain atomic release with
+    no wake-up syscall. The remaining app-to-app waits (`lock()` above) are follow-ups.
+  * Nobody yields in a loop: on Windows `SwitchToThread` hands the processor to any
+    ready (e.g. CPU-bound application) thread for up to a whole quantum.
+  * Fair acquisition does not bound hold time: bulk users walk FIFOs and tables in
+    batches of at most a few hundred entries per hold and end a batch early when an
+    application thread waits (`PoolMutex::app_waiting()`). Whether a demotion is still
+    copying records is an O(1) counter (`recycles_in_flight`), not a scan of the chunk
+    headers. (It is used only by the streamer's recovery postponement; the snapshot does
+    not wait on it, see 1.5.)
+* **Service thread**: refills the free stack and runs background demotion. Writers
+  never wake it (no syscall on the switch path): a writer that finds the free stack
+  below `reserve + headroom` only sets an atomic `svc_need` flag. The service polls on
+  a high-resolution waitable timer (Windows; POSIX: a condition variable with timeout)
+  with an adaptive period of 1–16 ms: 1 ms while `svc_need` is set, the free stack is
+  below half its target, or the headroom is capped (below) while chunks are being
+  used; doubling while idle; otherwise the time the writers need to use half the
+  target at the last period's chunk rate **minus the worst wake-up lateness seen**
+  (without that margin a late wake-up regularly found the free stack empty: a
+  single writer at full rate self-recycled 1500–2650 chunks per 528 M events, now 0
+  on Windows and WSL). **Dynamic headroom**:
+  from the peak chunk rate of the last ~10 s and the worst wake-up lateness seen, the
+  service keeps `headroom = clamp(2 × peak rate × (16 ms + lateness) − reserve, 0,
+  pool / 16)` extra free chunks, lent from tier 0's budget (tier 0's effective budget =
+  budget − headroom, never below half), so bursts after idle periods rarely find the
+  free stack empty; the history in tier 0 shortens by at most 1/16 of the pool while
+  bursts are seen, total memory is unchanged. The service thread runs above normal
+  priority (Windows `THREAD_PRIORITY_ABOVE_NORMAL`; Linux best effort `nice -5`,
+  effective only with `CAP_SYS_NICE`; never a real-time class). `shutdown()` interrupts
+  its wait at once (stop event / condition variable); a service thread detached by a
+  stop that timed out is reused by the next `init()` rather than started twice.
+  *Open item (round 5):* because writers never wake the service, the first poll
+  after an idle period can come up to 16 ms after a burst starts. A burst faster than
+  the headroom covers (cap pool / 16, e.g. 177 chunks at the defaults, i.e. bursts
+  above about 11 chunks/ms ≈ 350 MB/s) therefore makes application threads
+  self-recycle until the service catches up (svkt_bench, 4 writers at full rate:
+  0–620 self-recycles per run, as before this fix; each is a bounded switch, not a
+  drop). Remedies, each a trade-off for the user to decide: a shorter idle period
+  (more idle wake-ups), a larger headroom cap (shorter tier-0 history while bursts are
+  seen), or a wake-up from the writer (a syscall on the switch path, see above).
 * **Reentrancy**: a per-thread `in_write` flag (with signal fence) guards record
   appends; a re-entrant call (signal handler, APC) drops its event
   (`events_dropped_reentrant`).
@@ -333,8 +438,9 @@ same way — cascading. Records that don't qualify for any further tier are disc
 (`events_discarded`; per thread and tier, first/last timestamps and discard counts
 are kept for `TierCoverage`). The last tier simply drops its oldest chunk.
 
-* Normally the **server thread** does this in the background, keeping
-  `reserve_chunks` free chunks, so application threads almost never demote.
+* Normally the **service thread** does this in the background, keeping
+  `reserve_chunks` (plus the dynamic headroom, 1.3) free chunks, so application threads
+  almost never demote; when they must, at most one copy of ≤ 64 KiB per chunk switch.
 * Demotion (and moving whole) into tier *k+1* takes strictly the **head** of tier
   *k*'s FIFO, so every tier stays in time order. Readers pin chunks while copying;
   **nothing waits for a pin**. A pinned head may still be moved whole (bytes,
@@ -387,14 +493,29 @@ head, or dropped from any tier under overload; conservative, it may under-claim)
 tier-*k* range also ends before the oldest record of that thread the snapshot retains
 in any newer tier (ranges are clamped oldest tier first, each against the final
 ranges of the tiers before it), so discards observed after the copies (a concurrent
-demotion) never claim time for which more detailed data is retained. Before computing
-coverage the snapshot waits, bounded at 20 ms, for in-flight recycles, so `t_lost` and
-the discard counters of chunks it failed to copy are visible. Qualifying records that
+demotion) never claim time for which more detailed data is retained. The snapshot does
+**not wait** for in-flight recycles. A recycler whose bookkeeping runs outside the pool
+lock (last-tier chunks, unqualified multi-source chunks, overload drops) registers it in
+`Global::pending[64]` (tier, lost-or-discarded, chunk `t_last`) in the same pool-lock
+hold as its take, and clears the entry with a release store once the bookkeeping is
+applied. Under one `BulkLock` the snapshot reads the active entries and applies them
+conservatively to every source: a pending loss clips ranges like `t_lost`; a pending
+discard out of tier *j* raises the floor of tiers 1..*j* to its `t_last`. This can only
+under-claim coverage, never over-claim, and a snapshot with a recycle in flight took
+0.25 ms in the test. A bounded wait remains only if more than 64 such recycles are in
+flight at once (`pending_overflow`, not expected). The snapshot also clamps each
+discard/lost range to the slot's (atomic) `t_create`. Qualifying records that
 could not be demoted (no chunk for tier *k+1* under overload) count as lost
 (`t_lost`), not as discarded on entry to tier *k+1*. Ranges of different tiers are
 therefore disjoint, and no range covers time whose data has left the retained
-history. (The Python client computes the same ranges from a copy of its tiers taken
-under the tier lock; its demotion never fails to append, so it needs neither the
+history. Discard ranges of an application thread's demotion are applied to the
+per-thread coverage counters even when it cannot get the pool lock (`cov_unlocked_updates`):
+skipping one would lower the floor of the next-younger tier and over-claim. Applied
+without the lock they can only touch a slot that is being reused at that moment, and
+only with times older than the new thread's creation; snapshots clamp each tier range
+of a thread to start at or after that slot's `t_create`, so coverage can under-claim,
+never over-claim. (The Python client computes the same ranges from a copy of its tiers
+taken under the tier lock; its demotion never fails to append, so it needs neither the
 clamp nor the lost case.)
 
 ### 1.6 Timestamps and clock log
@@ -494,21 +615,62 @@ exports so they never stall streaming.
   from per-thread id blocks (no shared counter on the hot path) and writes
   `{track_id, name (copied, ≤ 47 chars), parent_track, t_create, alive}` into a
   **process-wide fixed-size fiber table** (slot = id mod N; short mutex or
-  seqlock; no allocation). Destruction marks it ended (TrackEnd). Fiber metadata is
-  **never** stored in trace memory; the streamer/snapshot emit TrackDef lazily the
-  first time a record references a fiber (fallback name `"fiber <id>"` if the table
-  slot was reused).
-  **Known limitation (open design decision):** the fallback applies to *every* fiber
-  whose table slot was reused before its records were emitted: such a fiber has no
-  name, no parent and no `TrackEnd` (consumers treat it as alive; a reader memory
-  budget then cannot evict it as an ended track). With high fiber churn that is most
-  of the retained fiber data unless `max_fibers` is at least the fiber creation rate
-  times the retention time (e.g. 10 000 coroutines/s and 10 s of history need
-  `max_fibers` ≥ 100 000; an entry holds the fiber's 64-deep open-zone stack, about
-  1.2 KiB, so that table costs about 120 MiB). The alternative under discussion is
-  to store fiber definitions with the trace data (a record at create / end, turned
-  into TrackDef / TrackEnd by the encoder), which would change the "never stored in
-  trace memory" rule.
+  seqlock; no allocation). Destruction marks it ended and writes a **FiberEnd** record
+  (1.3) into trace memory.
+  **Fiber metadata retention (round 5; open decision, see docs/STATUS.md).**
+  Rationale: the fixed table only holds *alive* fibers, so it cannot name a fiber whose
+  slot was reused before its records were emitted. At high churn that was most retained
+  fiber data (no name, no parent, no TrackEnd, never evictable). Metadata that must
+  outlive the table entry therefore travels *with the data*:
+  * A fiber's name/parent/t_create/t_end are written once, at destruction, as one
+    FiberEnd record on the destroying thread's source, at the highest level the fiber
+    recorded. Where the fiber's data is retained, so is its definition; a fiber is
+    anonymous in a tier only if even its FiberEnd was discarded there.
+  * Level tracking: `Context::levels_seen` (in former padding) is set by an inline
+    load+test with a NOINLINE `fetch_or` slow path (<= 4 times per fiber) at
+    `fiber_enter` (Normal), `zone_begin_fiber`, owned-fiber Important+ ends,
+    cross-context same-track Fiber ends, and instant/counter/message/frame/flow events.
+    No marking on the thread-zone hot path (checked by disassembly: `zone_begin` is
+    instruction-identical, `zone_end` +2 spill instructions on g++).
+  * Claim: entry state is a dense `Global::fiber_state` array (16 states per cache
+    line), claimed *next-fit* from `Global::fiber_cursor` (64-id blocks per thread),
+    bounded to `min(n, 16384)` probes with an O(1) fast fail when the table is full (the
+    fiber is then *untracked*: slot = NoSlot, counted in `untracked_fibers`; it still
+    records, and its FiberEnd names it). A just-ended entry survives about n / creation
+    rate seconds (~1.3 s at the defaults) before reuse. Cost: full table 23 ns per
+    create (was 320 ns), nearly full ~1.1-1.6 us (bounded).
+  * Reading: `read_fiber_entry` is tri-state `Absent / Ok / Busy` (seqlock, 64 yields
+    plus 8 x 100 us); `Busy` means alive-but-being-written and never replaces a real
+    name with the fallback.
+  * Snapshot (saves, history): `fibers_at_start` is captured first, `fibers` and
+    `untracked_fibers` after the copy; the encoder merges both with FiberEnd data
+    (priority start < end < FiberEnd) in a flat sorted vector + name arena (40 B per
+    entry, freed at `end_snapshot_mode`). **Slot rule** for a fiber referenced by
+    records but absent from every capture: unknown with a real slot = its entry was
+    reused = ended (TrackEnd t=0); unknown NoSlot = ended only if no untracked fiber
+    was alive at the capture. Intended result: every fiber dead before the snapshot gets
+    a TrackEnd, none alive gets one.
+  * Live: bounded caches per connection (ended-fiber cache and anonymous-forgotten set,
+    each FIFO-capped at 16384); a fiber defined while unknown/Busy gets its real
+    TrackDef re-sent before its TrackEnd; unknown NoSlot fibers are forgotten silently
+    while untracked fibers are alive.
+  * Memory: 64 B per fiber per tier holding qualifying data (80 B demoted), +4 B x
+    `max_fibers` fixed. Measured share of tier memory in a 3100 fibers/s workload:
+    2-3% / 7% / 11-16% of tiers 0/1/2; a tiny-coroutine workload (4500/s, no inner
+    zones): 5.5% / 19.6% (~24% of fiber data). Per-fiber cost: +6 ns without records,
+    +35-50 ns with a FiberEnd. `max_fibers` now bounds only ALIVE fibers; the old
+    `max_fibers >= rate x retention` advice no longer applies.
+  * Invariants and limits for review: (1) a FiberEnd is written at most once per Fiber,
+    after `fiber_destroyed` and before the entry is marked Ended with the same t_end;
+    (2) no FiberEnd after `shutdown()` (gate 0xFF) or at process exit; (3) `~Fiber` may
+    attach a thread slot (`PoolMutex::lock()`) if the destroying thread has none: a
+    pre-existing hazard for a static Fiber destroyed at DLL detach, where a killed
+    thread may hold the lock; (4) the same-thread guarantee (orphans = 0) is tested
+    deterministically, cross-thread destroy has a skew residual (a record from thread A
+    can be emitted before B's FiberEnd is visible; measured 0% unloaded, 1.3% under heavy
+    WSL contention); (5) other residuals: FiberEnd lost when there is no slot or chunk
+    (`fiber_meta_lost`), fibers living entirely within one snapshot window, and PROTOCOL
+    4 only says producers SHOULD (not MUST) send TrackEnd for them.
 * The `Fiber` object owns its own context (depth counter, open-zone stack).
   `SVKT_FIBER_ZONE(f, "read")` records on f's track using f's depth and never
   touches TLS — correct across any suspension and thread hop. Declare the Fiber as
@@ -651,11 +813,16 @@ Used by the viewer and CLI; no GUI dependency.
     amount per frame. Duplicate flow points (re-sent data) follow the zone and series
     rules: zone-bound points are duplicates only for the same zone (same depth, name
     and loc, overlapping, begin and end within the tolerance); standalone and instant
-    points are duplicates if they are exact copies, or tolerance copies of a point
-    that is late on its track and **already merged into the track's flow index**
-    (points staged in the same ingest are matched only as exact copies, like
-    `BlockSeries::flush` for pending items, so distinct points of a burst within 1 µs
-    are all kept). Candidates come from the track's time index (bounded scan), so the
+    points are duplicates if they are exact copies, or, for a point that is late on
+    its track, tolerance copies of a stored point of an **earlier ingest epoch**. Each
+    session (connection or file stream) has an epoch, renewed at Hello and at
+    HistoryBegin, because a producer sends each record once per connection; points of
+    one epoch are never tolerance-matched against each other, whichever `ingest()`
+    call they arrive in (so distinct points of a burst within 1 µs are all kept). The
+    epoch lives in `FlowIndexEntry` padding (16 B) and survives `compact_flows()`.
+    Known gap: `BlockSeries` items (instants, messages, frames, counter samples) still
+    tolerance-match across ingests of the same session (identical content, lower
+    impact; fix direction: an epoch in the item padding). Candidates come from the track's time index (bounded scan), so the
     cost does not depend on the chain length.
   * Known limitation of dedupe after a reconnect: the 40-bit record `seq` is not on
     the wire, so re-sent history is deduplicated by content and time within the
@@ -663,8 +830,9 @@ Used by the viewer and CLI; no GUI dependency.
     history re-sends is merged with a stored identical item of the same flow / track
     within 1 µs; exact dedupe would need `seq` on the wire (PROTOCOL §5).
   * `TraceModel::data_generation()` changes whenever ingested data may have changed
-    (an `ingest()` that read or merged anything, `flush_pending()`, eviction,
-    `clear()`). Flow binding is lazy and zones can arrive after their flow points,
+    (an `ingest()` that read or merged anything, `flush_pending()`, the end of a
+    source (`finish_source`: mapping its deferred tail, ending its history or live span),
+    eviction, `clear()`). Flow binding is lazy and zones can arrive after their flow points,
     so consumers caching bound flow results (the viewer's flow-chain cache and zone
     flows) refresh when it changes, rate-limited (viewer: at most every 250 ms or
     20× the build cost, within a per-frame build budget; the idle main loop redraws
@@ -695,9 +863,12 @@ Used by the viewer and CLI; no GUI dependency.
     still grows reader memory O(tracks). The viewer's budget defaults to unlimited
     (`--memory-budget-mb`); `svkt info --budget-mb M` applies the budget once after loading a
     file (a file is read once; the model enforces the budget only while live sources
-    are attached) and prints the memory after eviction and per track. Fibers whose
-    end is unknown (see 1.8, reused fiber table slots) count as alive and keep their
-    newest block.
+    are attached) and prints the memory after eviction and per track. A track
+    counts as alive (keeps its newest block) until a `TrackEnd` arrives; `TrackEnd`
+    with `t = 0` (ended at an unknown time, PROTOCOL 4) sets `Track::ended` without an
+    end time, a later `TrackDef` does not revive it, and ended tracks are fully
+    evictable. Saving the model writes `TrackEnd` (0 if the time is unknown) for every
+    ended track; the viewer's tooltip shows "ended (time unknown)".
   * Dropped ranges per thread are kept sorted and merged (overlapping or adjacent
     ranges combine, counts add up; a range with one unknown end becomes a point at
     its known end). TierCoverage received from a connection is clipped against the
@@ -814,11 +985,19 @@ stream interval in batches of 1024 records, releasing the lock between batches. 
 8192 pending records an appending thread helps, but only with a non-blocking
 try-acquire and at most 64 records, so application threads never wait for the tier
 lock (and a re-entrant call from a finalizer or signal handler never deadlocks).
+Every locked section releases the lock as the last call inside its `try` and gives it
+back from the `except` path, after repairing any record queue the section left
+half-updated, instead of relying on `with`/`finally` (up to Python 3.9 a signal
+handler can raise after the block was popped and before `__exit__`, bpo-29988): an
+exception raised by a signal handler (Ctrl+C) never leaves the lock held or the tiers
+inconsistent.
 Thread/fiber registration and track ends are lock-free (processed by the drain).
 Ended tracks keep their metadata while a retained or not yet streamed record refers to
 them, plus the 65536 most recently ended; the server thread forgets the rest (an
-amortized scan of the retained records outside the lock, once per 8192 track ends), so
-thread churn does not grow memory.
+amortized scan of the retained records and the ended tracks outside the lock, once per
+8192 track ends; under the lock it only copies chunk references and forgets 256 tracks
+at a time, < 0.3 ms per hold with 375k ended tracks), so thread churn does not grow
+memory.
 Records store args/flows as flat tuples and tiers keep frozen chunks of records, so
 the garbage collector does not visit every retained record. Snapshots, live
 streaming and stats finish draining the intake before they read, so history and live
@@ -831,11 +1010,26 @@ share one track per OS thread id. The default save directory follows the C++ cli
 
 * Static zone: ≤ ~25 ns enter+exit (TSC), no lock, no allocation, no syscalls.
 * Zone with runtime name + 2 args: ≤ ~60 ns.
-* Chunk switch (global mutex) ≈ once per ~1000 small events, < 1 µs; worst case
-  (reserve exhausted → self-demotion of one chunk) bounded at tens of µs.
+* Chunk switch ≈ once per ~1000 small events: no lock, no syscall, p50 < 1 µs.
+  Worst case (free stack empty → self-recycle): ≤ 50 µs of lock spinning (≤ 100 µs with
+  the copy step's second budget) plus one ≤ 64 KiB copy, on the thread's own CPU; it
+  never waits for another thread to be scheduled, and drops the event instead
+  (accounted). Acceptance is stated on percentiles plus on-CPU time, never on a
+  maximum (a preempted application thread can always be delayed by the OS): no switch
+  over 1 ms with more than 0.2 ms of on-CPU time; switch p99.99 < 1 ms on Windows,
+  p99.9 < 1 ms on WSL2 under a 4-CPU contention harness (`bench/switch_latency.cpp`).
 * Sustain ≥ 1 M zones/s per thread; localhost streaming keeps up with ≥ 1 M events/s.
 * Memory: shared budget, no per-thread rings; an idle thread costs ≤ 1 chunk.
 * Viewer: interactive (≥ 60 fps target) with ≥ 10 M zones across ≥ 3 processes.
+
+Build notes: GCC older than 12 compiles `core.cpp` with `-fno-tree-slp-vectorize`
+(per-file option in `src/client/CMakeLists.txt`): on g++-11 named zone + 2 args fell from
+44-51 ns to 34 ns, g++-12 is unchanged. The snapshot's `SnapAllocator` maps exactly
+`round_up(bytes, page)` with no header; if mapping fails it falls back to
+`operator new(bytes + 64, align 128)` returning `base + 64`, which is 64 mod 128 and so
+distinguishable from a page-aligned mapping by address alone. Slow-path counters
+(`SlowPathStats`): `lock_timeouts`, `backoff_drops`, `cov_unlocked`, `events_lost_demote`,
+`drain_max`, `headroom`; `PoolMutex::parks()` / `bulk_sleeps()` are R1 diagnostics.
 
 Measured (details and conditions in README "Performance"; 12-thread desktop, TSC 3.6 GHz):
 
@@ -843,7 +1037,7 @@ Measured (details and conditions in README "Performance"; 12-thread desktop, TSC
 |---|---|---|
 | static zone ≤ ~25 ns | 22–23 ns (hot path force-inlined; the two `rdtsc` ≈ 19 ns on both) | 21–24 ns |
 | runtime name + 2 args ≤ ~60 ns | 51–55 ns | 42–46 ns |
-| chunk switch < 1 µs typical; worst case tens of µs | max 8–69 µs observed | max 31–36 µs (WSL2 outliers up to 0.6 ms at 8 writers) |
+| chunk switch: lock-free p50 < 1 µs; worst case ≤ 50–100 µs spin + one ≤ 64 KiB copy | see README "Performance" (lock-free switch, round 5) | see README "Performance" |
 | ≥ 1 M zones/s per thread | 42 M/s (1 thread) | 42 M/s |
 | localhost streaming ≥ 1 M events/s | 7.6–10 M/s | ≈ 10 M/s |
 | viewer ≥ 60 fps with ≥ 10 M zones / 3 processes | sweep p95 5.1 ms | p95 6.9 ms (software GL) |

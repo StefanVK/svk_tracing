@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <set>
 #include <string>
 #include <thread>
@@ -54,13 +55,25 @@ TierCounts counts() {
     std::lock_guard<svkt::detail::PoolMutex> lk(g.mu);
     TierCounts c{};
     for (uint32_t k = 0; k < g.ntiers; ++k) {
-        c.count[k] = g.tiers[k].count;
+        c.count[k] = g.tiers[k].count.load();
         c.budget[k] = g.tiers[k].budget;
     }
-    c.free_count = g.free_count;
+    c.free_count = g.fl.free_count.load();
     c.nchunks = g.nchunks;
     c.ntiers = g.ntiers;
     return c;
+}
+
+// Pauses background maintenance and waits until a pass that was running has finished (the
+// service loop counts its iterations; a pass that started before the pause ends before the next
+// iteration is counted).
+void quiesce_service() {
+    service_pause(true);
+    Global& g = *G();
+    const uint64_t v = g.svc_passes.load();
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (g.svc_passes.load() < v + 2 && std::chrono::steady_clock::now() < until)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
 }
 
 int64_t arg_i(const rec::View& v) {
@@ -210,8 +223,12 @@ TEST_CASE("concurrent writers + background demotion + saves keep budgets and val
     }
     stop.store(true);
     for (auto& t : ts) t.join();
+    // The service thread holds a chunk it is recycling (in no tier, not free) during a pass: let
+    // its current pass finish before checking the accounting.
+    quiesce_service();
     service_run_once();
     const TierCounts c = counts();
+    service_pause(false);
     for (uint32_t k = 0; k < c.ntiers; ++k) CHECK(c.count[k] <= c.budget[k]);
     uint32_t used = 0;
     for (uint32_t k = 0; k < c.ntiers; ++k) used += c.count[k];
@@ -393,9 +410,12 @@ TEST_CASE("snapshots under concurrent demotion have no silent holes inside the r
     // In every snapshot, the writer's Normal records must form one contiguous seq range: no
     // records lost while a demotion was in flight (tier 1's demotion chunk copied too early), and
     // no hole behind a pinned chunk that the recycler skipped, no records demoted out of order, no
-    // copy outrun by the next tier's cut. Not checked: snapshots during which an application
-    // thread dropped a chunk without demotion (overload, counted in chunks_dropped), or during
-    // which tier 1 turned over completely (the snapshot cannot keep up with the recycler then).
+    // copy outrun by the next tier's cut. Missing records are allowed only if they are accounted
+    // by identity (g_loss_test_hook): events the writer dropped at a chunk switch (no chunk within
+    // its switch budget, events_dropped_no_chunk) and qualifying records lost mid-demotion. Not
+    // checked: snapshots during which an application thread dropped a chunk without demotion
+    // (overload, counted in chunks_dropped), or during which tier 1 turned over completely (the
+    // snapshot cannot keep up with the recycler then).
     ensure_init();
     service_pause(false);
     std::atomic<bool> stop{false};
@@ -420,7 +440,24 @@ TEST_CASE("snapshots under concurrent demotion have no silent holes inside the r
     });
     while (!wtrack.load()) std::this_thread::yield();
     const uint64_t src = wtrack.load();
-    uint64_t snaps = 0, checked = 0, holey = 0;
+    uint64_t snaps = 0, checked = 0, holey = 0, missing_accounted = 0;
+    struct Lost {
+        std::mutex mu;
+        std::set<std::pair<uint64_t, uint64_t>> seqs;  // (src, 40-bit seq)
+    };
+    static Lost lost;
+    {
+        std::lock_guard<std::mutex> lk(lost.mu);
+        lost.seqs.clear();
+    }
+    g_loss_test_hook.store(+[](uint64_t s_, uint64_t q, int) {
+        std::lock_guard<std::mutex> lk(lost.mu);
+        lost.seqs.insert({s_, q & ((1ull << 40) - 1)});
+    });
+    auto accounted = [&](uint64_t q) {
+        std::lock_guard<std::mutex> lk(lost.mu);
+        return lost.seqs.count({src, q}) != 0;
+    };
     // At least 2.5 s and 20 checked snapshots (a slow build, e.g. under a sanitizer, skips more
     // snapshots that overlapped a drop or a turnover), at most 60 s.
     const auto t_start = std::chrono::steady_clock::now();
@@ -448,19 +485,27 @@ TEST_CASE("snapshots under concurrent demotion have no silent holes inside the r
         ++checked;
         std::sort(seqs.begin(), seqs.end());
         seqs.erase(std::unique(seqs.begin(), seqs.end()), seqs.end());
-        for (size_t i = 1; i < seqs.size(); ++i) {
-            if (seqs[i] - seqs[i - 1] != 2) {
+        bool hole = false;
+        for (size_t i = 1; i < seqs.size() && !hole; ++i) {
+            for (uint64_t q = seqs[i - 1] + 2; q < seqs[i]; q += 2) {
+                if (accounted(q)) {
+                    ++missing_accounted;
+                    continue;
+                }
+                hole = true;
                 ++holey;
                 if (holey <= 3)
-                    MESSAGE("snapshot " << snaps << ": Normal records missing after seq " << seqs[i - 1] << " (next "
-                                        << seqs[i] << "), chunks_missed " << s.chunks_missed);
+                    MESSAGE("snapshot " << snaps << ": Normal record " << q << " missing (between " << seqs[i - 1]
+                                        << " and " << seqs[i] << "), not accounted; chunks_missed " << s.chunks_missed);
                 break;
             }
         }
     }
     stop = true;
     w.join();
-    MESSAGE("snapshots " << snaps << ", checked " << checked << ", with holes " << holey << ", writer period "
+    g_loss_test_hook.store(nullptr);
+    MESSAGE("snapshots " << snaps << ", checked " << checked << ", with unaccounted holes " << holey
+                         << ", missing but accounted Normal records " << missing_accounted << ", writer period "
                          << period_us.load() << " us per 32 zones");
     CHECK(checked > 0);
     CHECK(holey == 0);
@@ -637,5 +682,180 @@ TEST_CASE("TierCoverage stays consistent with the copied data when demotion runs
     });
     CHECK(records > 0);
     CHECK(bad == 0);
+    service_pause(false);
+}
+
+namespace {
+// Writes `n` events of all four levels on a new thread; returns its track and, per event index, the
+// tick bracket of the event and whether it was dropped (no chunk).
+struct Written {
+    uint64_t track = 0;
+    std::vector<std::pair<uint64_t, uint64_t>> when;
+    std::vector<uint8_t> dropped;
+};
+// every_batch: called on the writer thread after every `batch` events with the count written.
+template <class Fn>
+Written write_bracketed(int n, int64_t base, int batch, Fn&& every_batch) {
+    Written w;
+    w.when.resize(static_cast<size_t>(n));
+    w.dropped.resize(static_cast<size_t>(n));
+    std::thread([&] {
+        ThreadSlot* t = current_slot();
+        w.track = t->ctx.track.load();
+        for (int i = 0; i < n; ++i) {
+            if (i && i % batch == 0) every_batch(w, static_cast<size_t>(i));
+            const uint64_t d0 = t->n_dropped_no_chunk.load();
+            const uint64_t a = svkt::now_ticks();
+            svkt::detail::instant_args(g_locs[i % 4], "i", base + i);
+            const uint64_t b = svkt::now_ticks();
+            w.when[static_cast<size_t>(i)] = {a, b};
+            w.dropped[static_cast<size_t>(i)] = t->n_dropped_no_chunk.load() != d0;
+        }
+    }).join();
+    return w;
+}
+Written write_bracketed(int n, int64_t base) {
+    return write_bracketed(n, base, n + 1, [](const Written&, size_t) {});
+}
+
+// TierCoverage must never claim a span over which a record of the thread at the range's
+// min_level is missing from the snapshot (not dropped at recording time: that is an accounted gap).
+size_t coverage_overclaims(const Snapshot& s, const Written& w, int64_t base, std::string* desc, size_t written = ~size_t{0}) {
+    std::set<int64_t> present;
+    for_each_record(s, [&](const rec::View& v) {
+        if (v.src == w.track) present.insert(arg_i(v) - base);
+    });
+    size_t bad = 0;
+    for (const auto& ci : s.coverage) {
+        if (ci.src != w.track) continue;
+        for (size_t i = 0; i < w.when.size() && i < written; ++i) {
+            const int level = static_cast<int>(i % 4);
+            if (level < ci.min_level || w.dropped[i] || present.count(static_cast<int64_t>(i))) continue;
+            if (ci.t_first <= w.when[i].first && w.when[i].second <= ci.t_last) {
+                if (++bad <= 3 && desc)
+                    *desc += "tier " + std::to_string(ci.tier) + " [" + std::to_string(ci.t_first) + ", " +
+                             std::to_string(ci.t_last) + "] claims missing level-" + std::to_string(level) + " record " +
+                             std::to_string(i) + "; ";
+            }
+        }
+    }
+    return bad;
+}
+}  // namespace
+
+TEST_CASE("discard ranges applied without the pool lock (app thread past its spin budget) never let coverage over-claim") {
+    // Application threads demote tier 1's oldest chunk into tier 2 (service paused) and cannot get
+    // the pool lock for the discard bookkeeping of the Normal records dropped on entry to tier 2
+    // (forced by the test hook; tier 1's own Detail discards were recorded normally). They must
+    // apply it anyway: skipping it would leave tier 1's floor at the newest Important record of
+    // tier 2, so tier 1 would claim Normal completeness over the Normal records discarded after it.
+    ensure_init();
+    service_pause(true);
+    service_run_once();
+    Global& g = *G();
+    constexpr int64_t kBase = 50000000;
+    const Written w = write_bracketed(20000, kBase);
+    service_run_once();  // within budget, bookkeeping under the lock
+    const uint64_t unl0 = g.cov_unlocked_updates.load();
+    size_t bad = 0, steps = 0, with_cov = 0;
+    std::string desc;
+    g_try_fail_mask.store(TrySiteDiscardFlushDeep);
+    for (int k = 0; k < 12; ++k) {
+        uint32_t freed = kNone;
+        ReclaimResult r = ReclaimResult::Failed;
+        std::thread([&] { r = reclaim_step(g, 1, Wait::Try, &freed); }).join();  // a fresh "application thread"
+        if (r == ReclaimResult::Freed) {
+            ++steps;
+            std::lock_guard<PoolMutex> lk(g.mu);
+            push_free_locked(g, freed);
+        }
+        Snapshot s;
+        REQUIRE(take_snapshot(s));
+        bad += coverage_overclaims(s, w, kBase, &desc);
+        for (const auto& ci : s.coverage) with_cov += ci.src == w.track && ci.tier == 1;
+    }
+    g_try_fail_mask.store(0);
+    MESSAGE(steps << " application-thread demotions out of tier 1, " << with_cov << " snapshots with tier-1 coverage");
+    CHECK(steps > 0);
+    CHECK(g.cov_unlocked_updates.load() > unl0);
+    CHECK(with_cov > 0);
+    INFO(desc);
+    CHECK(bad == 0);
+    service_pause(false);
+}
+
+TEST_CASE("a snapshot does not wait for an in-flight multi-source recycle, and its coverage never claims that chunk") {
+    // R5: the snapshot used to wait (up to 20 ms) for every in-flight recycle before reading the
+    // threads' discard / t_lost bookkeeping, and to read it anyway on timeout. A recycler (here the
+    // last tier's head, a multi-source chunk, parked by the test hook right after its take) now
+    // registers its pending bookkeeping under the pool lock, and the snapshot applies it
+    // conservatively instead of waiting.
+    ensure_init();
+    service_pause(true);
+    service_run_once();
+    Global& g = *G();
+    constexpr int64_t kBase = 60000000;
+    const Written w = write_bracketed(30000, kBase);
+    service_run_once();
+    uint32_t head = kNone, gen = 0;
+    {
+        std::lock_guard<PoolMutex> lk(g.mu);
+        head = g.tiers[2].head;
+        REQUIRE(head != kNone);
+        REQUIRE(g.chunks[head].owner_track.load() == 0);  // demotion chunk: several sources
+        gen = g.chunks[head].generation.load();
+    }
+    // End time of the newest record of w in the head (gone once it is recycled).
+    uint64_t head_tmax = 0;
+    {
+        std::vector<uint8_t> buf(kChunk);
+        ChunkInfo info;
+        const uint32_t n = copy_chunk(g, ChunkRef{head, gen}, 0, buf.data(), &info);
+        REQUIRE(n != kNone);
+        rec::View v;
+        for (uint32_t off = 0; off < n;) {
+            REQUIRE(rec::decode(buf.data() + off, n - off, 0, v));
+            off += v.size;
+            if (v.src == w.track) head_tmax = std::max(head_tmax, rec::end_time(v));
+        }
+    }
+    REQUIRE(head_tmax != 0);
+    static std::atomic<int> parked{0};
+    static std::atomic<bool> unpark{false};
+    parked = 0;
+    unpark = false;
+    g_recycle_test_hook.store(+[](uint32_t) {
+        parked = 1;
+        while (!unpark.load()) std::this_thread::yield();
+    });
+    uint32_t freed = kNone;
+    ReclaimResult r = ReclaimResult::Failed;
+    std::thread rc([&] { r = reclaim_step(g, 2, Wait::Block, &freed); });
+    while (!parked.load()) std::this_thread::yield();
+    const auto t0 = std::chrono::steady_clock::now();
+    Snapshot s;
+    const bool ok = take_snapshot(s);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    unpark = true;
+    rc.join();
+    g_recycle_test_hook.store(nullptr);
+    REQUIRE(ok);
+    REQUIRE(r == ReclaimResult::Freed);
+    {
+        std::lock_guard<PoolMutex> lk(g.mu);
+        push_free_locked(g, freed);
+    }
+    MESSAGE("snapshot with a recycle in flight: " << ms << " ms");
+    size_t claims = 0;
+    for (const auto& ci : s.coverage)
+        if (ci.src == w.track && ci.t_first <= head_tmax) {
+            ++claims;
+            MESSAGE("tier " << int(ci.tier) << " [" << ci.t_first << ", " << ci.t_last << "] reaches into the recycled chunk (<= "
+                            << head_tmax << ")");
+        }
+    CHECK(claims == 0);
+    std::string desc;
+    CHECK(coverage_overclaims(s, w, kBase, &desc) == 0);
+    INFO(desc);
     service_pause(false);
 }

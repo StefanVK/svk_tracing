@@ -1,0 +1,26 @@
+# Opt-in stress / sanitizer / throughput harnesses (NOT part of the default build or CI).
+# In tree:     cmake -S . -B build/stress -DSVKT_BUILD_STRESS=ON -DSVKT_ONLY="src/client;tests/stress"
+# Standalone:  cmake -S tests/stress -B build/stress   (adds the repo as a subproject)
+# See README.md in this directory.
+if(NOT TARGET svkt)
+  cmake_minimum_required(VERSION 3.21)
+  project(svkt_stress LANGUAGES C CXX)
+  set(CMAKE_CXX_STANDARD 20)
+  set(CMAKE_CXX_STANDARD_REQUIRED ON)
+  set(SVKT_ONLY "src/client" CACHE STRING "" FORCE)
+  add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../.. svkt)
+endif()
+
+foreach(t stress hp5 tp5 drain_cost fm_cost)
+  add_executable(svkt_${t} ${t}.cpp)
+  target_link_libraries(svkt_${t} PRIVATE svkt::internal)
+  target_include_directories(svkt_${t} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../client)
+  if(WIN32)
+    target_compile_definitions(svkt_${t} PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+  endif()
+  if(MSVC)
+    target_compile_options(svkt_${t} PRIVATE /W4 /permissive- /utf-8)
+  else()
+    target_compile_options(svkt_${t} PRIVATE -Wall -Wextra)
+  endif()
+endforeach()

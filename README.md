@@ -9,7 +9,9 @@ a GUI from several processes at once, and saves whatever is retained on demand.
 * **Never stalls the application.** Recording is a lock-free append into a pre-faulted
   chunk; no heap allocation, no syscalls, no I/O on the hot path. A static zone costs
   21–24 ns (Linux, g++) / 22–23 ns (Windows, MSVC); 0 of 20 M events took longer than 1 ms
-  even with the pool full and a concurrent 88 MiB save running.
+  even with the pool full and a concurrent 88 MiB save running. If trace memory cannot be
+  obtained within ~50-100 µs (a bulk user descheduled while holding the pool lock) the
+  event is dropped and accounted, never waited for.
 * **Ring-buffer recording with tiers.** One shared pool (default 88 MiB) split into
   tiers: tier 0 keeps everything, older data is *demoted* to tiers that keep only
   `Normal+` / `Important+` events. Per-thread state is a slot in a fixed table plus
@@ -29,7 +31,8 @@ a GUI from several processes at once, and saves whatever is retained on demand.
 
 Documentation: [docs/DESIGN.md](docs/DESIGN.md) (components) ·
 [docs/PROTOCOL.md](docs/PROTOCOL.md) (normative wire/file format) ·
-[python/README.md](python/README.md) (Python client).
+[python/README.md](python/README.md) (Python client) ·
+[docs/STATUS.md](docs/STATUS.md) (project status, review history, open items and decisions, how to run the soak/stress harnesses).
 
 ---
 
@@ -244,6 +247,9 @@ self-test, example smoke tests, and the end-to-end integration scenarios in
 | `multi_process` | 4 processes captured together: every cross-process flow chain complete and causally ordered |
 | `viewer` | `svkt_viewer --open <capture> --screenshot` (Xvfb on headless Linux) |
 
+Long-running soak and sanitizer stress harnesses are opt-in: [tests/soak](tests/soak/README.md),
+[tests/stress](tests/stress/README.md) (`-DSVKT_BUILD_SOAK=ON` / `-DSVKT_BUILD_STRESS=ON`).
+
 The Python client has its own suite: `cd python && python -m unittest discover -s tests`.
 
 ## Performance
@@ -275,8 +281,21 @@ continuously; per-event p50 / p99 / p99.9 / p99.99 / max):
 | + concurrent 88 MiB `save()` loop | 49 / 79 / 249 / 949 ns / 181 µs | 29 / 89 / 228 / 555 ns / 439 µs |
 | events slower than 1 ms | 0 | 0 |
 
-The rare >100 µs outliers (4–33 of 20 M) coincide with OS preemption; the measured worst
-chunk switch (the only place an application thread can wait) was 8–69 µs in these runs.
+The rare >100 µs outliers (4–33 of 20 M) coincide with OS preemption (these rows were
+measured before the round-5 chunk switch below).
+
+**Chunk switch** (once per ~1000 small events, the only slow path of a recording thread):
+it takes no lock in the common case (lock-free free stack and closed list, no syscall).
+Only when the free stack is empty does a thread recycle a chunk itself: it spins at most
+50 µs for the pool lock (never parks, sleeps or yields) and copies at most 64 KiB; if it
+cannot get the lock in time the event is dropped and counted (`events_dropped_no_chunk`)
+and the thread backs off for 0.2–2 ms, during which it only takes free chunks lock-free.
+Nothing in the library ever wakes another thread on this path. `svkt_switch_latency`
+measures it while a bulk lock holder is descheduled for milliseconds under CPU contention
+(`--hold-ms`, `--hogs`, `--cpus 4`); it and `svkt_bench` print the slow-path counters:
+self-recycles, lock timeouts, backoff drops, coverage ranges applied without the lock,
+records lost mid-demotion, the longest closed-list drain and the service thread's current
+free-chunk headroom.
 Live streaming keeps up with about 7.6–10 M events/s (≈ 190–290 MB/s) over loopback; above
 that, losses are reported as `Dropped` and the application is unaffected. Python: ≈ 3 µs per
 zone (pure Python).

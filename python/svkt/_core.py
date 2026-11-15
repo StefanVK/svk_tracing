@@ -16,7 +16,7 @@ Concurrency model
   between (background demotion, as in the C++ design). If the intake exceeds
   ``INTAKE_LIMIT`` (server starved), the appending thread moves at most
   ``ASSIST_BATCH`` records itself, and only if the lock is free right now
-  (``try_acquire``): bounded work, no waiting.
+  (``try_run``): bounded work, no waiting.
 * New thread / fiber contexts and track ends are registered without the lock
   as well: contexts go through ``Tracer._new_ctxs``, track ends travel as
   pseudo-records through the intake; both are applied by the next drain,
@@ -26,8 +26,11 @@ Concurrency model
   inside a locked section on the same thread (a ``__del__`` / weakref callback
   triggered by the cyclic GC, a signal handler), including right after the
   acquire or right before the release, never deadlocks: it skips the locked
-  work instead. A signal handler that raises (Ctrl+C) at any point leaves the
-  lock released and nothing stale behind (see ``_TracerLock``).
+  work instead. Locked sections are ``_TracerLock.run`` / ``try_run`` (never
+  ``with lock``, which up to Python 3.9 can skip ``__exit__``): an exception
+  raised by a signal handler (Ctrl+C) at any single point leaves the lock
+  released, and a section it interrupts half-way is repaired before the lock is
+  given back, so at most the records being moved are lost (see ``_TracerLock``).
 * Anything that reads the tiers (snapshots, live streaming, stats) drains the
   intake first, inside the same critical section, so it sees every record
   that was appended before it started.
@@ -79,6 +82,7 @@ MAX_FOREIGN_THREADS = 1024   # tracks kept for threads not started by ``threadin
 INTAKE_LIMIT = 8192          # records waiting for the server before app threads help
 ASSIST_BATCH = 64            # records an app thread moves per help (bounded, ~0.2 ms)
 DRAIN_BATCH = 1024           # records moved per lock hold by the server thread
+SCAN_FORGET_BATCH = 256      # ended tracks forgotten per lock hold by the reference scan
 
 # Record field getters for the ended-track reference scan (_scan_ended_tracks).
 _GET_KIND = operator.itemgetter(0)
@@ -117,44 +121,58 @@ _DummyThread = getattr(threading, "_DummyThread", None)
 
 
 class _Reentrant(Exception):
-    """Raised by ``_TracerLock.__enter__`` when the calling thread already holds
-    the lock (instrumentation re-entered from a finalizer / signal handler)."""
+    """Raised by ``_TracerLock.run`` / ``__enter__`` when the calling thread
+    already holds the lock (instrumentation re-entered from a finalizer / signal
+    handler)."""
 
 
 # The tracer lock's base: the C RLock (its owner bookkeeping and C-level
-# release / __exit__), or the pure Python one where there is no C version.
+# release), or the pure Python one where there is no C version.
 _RLockBase = getattr(threading, "_CRLock", None) or threading._PyRLock
 
 
 def _undo_acquire(lock):
-    """Gives ``lock`` back if this thread owns it. Called when an asynchronous
-    exception (a signal handler raising ``KeyboardInterrupt``,
-    ``PyThreadState_SetAsyncExc``) arrived right after ``acquire()`` returned,
-    before the caller could take responsibility for releasing it. A further
-    asynchronous exception arriving in here is dropped (the first one
-    propagates) and the check repeated, so the lock is never left behind."""
+    """Gives ``lock`` back if this thread owns it. Called on every exceptional
+    exit from a locked section: an asynchronous exception (a signal handler
+    raising ``KeyboardInterrupt``, ``PyThreadState_SetAsyncExc``) raised right
+    after ``acquire()`` returned or anywhere inside the section, the only kind
+    of exception a section can raise. Before releasing, the lock's ``repair``
+    (if set) restores the invariants the interrupted section may have left
+    half-updated. A further asynchronous exception arriving in here is dropped
+    (the first one propagates) and the step repeated (``repair`` at most three
+    times), so the lock is never left behind."""
+    repairs = 0
     while True:
         try:
             if lock._is_owned():
+                if repairs < 3:
+                    repairs += 1
+                    repair = getattr(lock, "repair", None)
+                    if repair is not None:
+                        repair()
+                    repairs = 3
                 lock.release()
             return
         except BaseException:   # noqa: BLE001 - see docstring
             continue
 
 
+def _noop():
+    pass
+
+
 class _TracerLock(_RLockBase):
-    """The tracer lock: not re-entrant to its users, and exact about whether the
-    calling thread holds it.
+    """The tracer lock: not re-entrant to its users, exact about whether the
+    calling thread holds it, and never left held by an asynchronous exception.
 
     Python code can run inside any locked section on the same thread: the
     cyclic GC runs ``__del__`` methods and weakref callbacks on whatever thread
     allocates, and signal handlers (and, from 3.12, finalizers) run at the
-    eval-breaker check right after any call returns and at the start of every
-    Python function, so also between the underlying acquire returning and the
-    next statement. If such code records an SVKT event, a blocking re-acquire
-    would deadlock this thread and then every application thread. Callers on
-    paths reachable from instrumentation therefore either ``try_acquire``
-    (never waits) or check ``held_by_me`` first; ``with lock`` raises
+    interpreter's eval-breaker checks, so also between the underlying acquire
+    returning and the next statement. If such code records an SVKT event, a
+    blocking re-acquire would deadlock this thread and then every application
+    thread. Callers on paths reachable from instrumentation therefore either
+    ``try_run`` (never waits) or check ``held_by_me`` first; ``run`` raises
     ``_Reentrant`` instead of deadlocking.
 
     It is a C ``RLock`` used for its owner bookkeeping, never acquired
@@ -162,30 +180,70 @@ class _TracerLock(_RLockBase):
     update the owner inside the same C call that takes / gives back the lock,
     so ``held_by_me()`` is exact at every bytecode boundary and there is no
     separate "inside" mark that a signal handler raising (Ctrl+C) between two
-    statements could leave stale. ``release`` and ``__exit__`` are the C
-    methods themselves: a Python-level ``__exit__`` could be pre-empted by an
-    asynchronous exception at its very start, before releasing anything. The
-    one remaining window, an asynchronous exception right after the acquire
-    returned inside ``__enter__`` / ``try_acquire``, is closed by
-    ``_undo_acquire``."""
-    __slots__ = ()
+    statements could leave stale.
+
+    Locked sections are ``run`` / ``try_run``, never ``with lock`` or
+    ``try: ... finally: release()``: up to Python 3.9 the interpreter also
+    checks for pending signals right after a ``try`` / ``with`` block has been
+    popped and before its ``finally`` / ``__exit__`` runs (bpo-29988, fixed in
+    3.10), so an exception raised there skips the release. ``run`` releases
+    the lock as the last call *inside* its ``try`` and gives it back from the
+    ``except`` path (``_undo_acquire``) whenever an exception, wherever it was
+    raised, leaves the section with the lock still owned. The one remaining
+    window, on every version, is a second asynchronous exception raised at the
+    first bytecode of that ``except`` path, before ``_undo_acquire`` is called
+    (two exceptions within a few bytecodes). ``__enter__`` / ``try_acquire``
+    remain for diagnostics and tests; they are only safe against asynchronous
+    exceptions from Python 3.10.
+
+    An asynchronous exception can also end a section in the middle of an
+    update. ``repair`` (optional, called with the lock held before it is
+    given back) restores the invariants that later code relies on, so such an
+    exception costs at most the records being moved, never a later failure."""
+    __slots__ = ("repair",)
 
     held_by_me = _RLockBase._is_owned
+
+    def run(self, fn, *args):
+        """Returns ``fn(*args)``, called holding the lock (waits for it). Raises
+        ``_Reentrant`` if this thread already holds it."""
+        if self._is_owned():
+            raise _Reentrant()
+        try:
+            self.acquire()
+            r = fn(*args)
+            self.release()      # inside the try: see the class docstring
+        except BaseException:
+            _undo_acquire(self)
+            raise
+        return r
+
+    def try_run(self, fn, *args):
+        """Calls ``fn(*args)`` holding the lock if it is free right now and not
+        held by this thread; never waits. Returns whether ``fn`` ran."""
+        if self._is_owned():
+            return False
+        try:
+            if not self.acquire(False):
+                return False
+            fn(*args)
+            self.release()      # inside the try: see the class docstring
+        except BaseException:
+            _undo_acquire(self)
+            raise
+        return True
 
     def locked(self):
         """Whether any thread holds the lock (diagnostics and tests only)."""
         if self._is_owned():
             return True
-        if self.acquire(False):
-            self.release()
-            return False
-        return True
+        return not self.try_run(_noop)
 
     def try_acquire(self):
         """Acquires the lock if it is free right now and not held by this
-        thread; never waits. Up to Python 3.10 a signal handler can raise right
-        after this returns True, before the caller's ``try``: code that must
-        survive Ctrl+C uses the pattern of ``Tracer.assist_drain`` instead."""
+        thread; never waits. Diagnostics and tests only: up to Python 3.9 an
+        asynchronous exception can leave the lock held right after this
+        returns True (the client uses ``try_run``)."""
         if self._is_owned():
             return False
         try:
@@ -195,6 +253,7 @@ class _TracerLock(_RLockBase):
             raise
 
     def __enter__(self):
+        """``with lock``: diagnostics and tests only, see ``try_acquire``."""
         if self._is_owned():
             raise _Reentrant()
         try:
@@ -204,7 +263,7 @@ class _TracerLock(_RLockBase):
             raise
         return self
 
-    # release() and __exit__ are inherited unchanged (C, see the class docstring).
+    # release() and __exit__ are inherited unchanged (C).
 
 
 class Ctx:
@@ -242,14 +301,31 @@ class _RecQueue:
     list tail. A full cyclic-GC collection visits every element of a deque or
     list (about 13 ms for 375k records even though the records themselves are
     untracked), on whichever application thread triggers it; it does not
-    traverse untracked chunk tuples at all. Not thread safe: lock held."""
-    __slots__ = ("_chunks", "_head", "_tail", "n")
+    traverse untracked chunk tuples at all. Not thread safe: lock held.
+
+    An asynchronous exception can interrupt ``append`` / ``popleft`` between
+    two of their updates; ``repair`` then restores a consistent queue (losing
+    at most the record being popped). For that, ``_head_of`` names the chunk
+    ``_head`` was last set for: if that is not the first chunk any more, the
+    head is 0."""
+    __slots__ = ("_chunks", "_head", "_head_of", "_tail", "n")
 
     def __init__(self):
         self._chunks = collections.deque()
         self._head = 0           # index of the oldest record in _chunks[0]
+        self._head_of = None     # the chunk _head was last set for (see repair)
         self._tail = []
         self.n = 0
+
+    @classmethod
+    def of(cls, chunks, tail):
+        """A queue holding the records of the tuples ``chunks``, then of the
+        list ``tail`` (taken over)."""
+        q = cls()
+        q._chunks.extend(chunks)
+        q._tail = tail
+        q.n = sum(map(len, chunks)) + len(tail)
+        return q
 
     def __len__(self):
         return self.n
@@ -270,15 +346,37 @@ class _RecQueue:
             chunks.append(tuple(self._tail))
             self._tail = []
         c = chunks[0]
-        h = self._head
-        rec = c[h]
-        h += 1
+        h = self._head + 1
+        rec = c[h - 1]
         if h >= len(c):
             chunks.popleft()
-            h = 0
-        self._head = h
+            self._head = 0
+        else:
+            self._head_of = c    # before _head (see repair)
+            self._head = h
         self.n -= 1
         return rec
+
+    def repair(self):
+        """Restores the invariants after an asynchronous exception interrupted
+        ``append`` / ``popleft`` (between two of their updates): a used-up
+        first chunk, a stale head index, a tail already frozen into a chunk
+        but not yet cleared, a wrong count."""
+        ch = self._chunks
+        if not ch or self._head_of is not ch[0]:
+            self._head = 0       # set for a chunk popped since (or never)
+        while ch and self._head >= len(ch[0]):
+            ch.popleft()
+            self._head = 0
+        tail = self._tail
+        if ch and tail and len(ch[-1]) == len(tail) and ch[-1][0] is tail[0] \
+                and ch[-1][-1] is tail[-1]:
+            self._tail = []
+        n = len(self._tail)
+        if ch:
+            n += len(ch[0]) - self._head
+            n += sum(map(len, itertools.islice(ch, 1, None)))
+        self.n = n
 
     def first(self):
         """The oldest record (queue must not be empty)."""
@@ -301,6 +399,22 @@ class _RecQueue:
     def __iter__(self):
         for c in self.chunks():
             yield from c
+
+
+def _rec_queue_tail(q, k):
+    """The newest ``k`` records of the _RecQueue ``q`` (all if it has fewer), as
+    a list, oldest first. O(k + len(q) / REC_CHUNK)."""
+    if k <= 0:
+        return []
+    parts = []
+    for c in reversed(q.chunks()):
+        if len(c) >= k:
+            parts.append(c[len(c) - k:])
+            break
+        parts.append(c)
+        k -= len(c)
+    parts.reverse()
+    return [r for c in parts for r in c]
 
 
 class Records:
@@ -460,6 +574,7 @@ class Tracer:
     def __init__(self, cfg):
         self.cfg = cfg
         self.lock = _TracerLock()
+        self.lock.repair = self._repair_locked
         self.min_level = cfg.min_level
         self.active = True
         self.instance_id = 0
@@ -516,6 +631,12 @@ class Tracer:
         self._flow_counter = itertools.count(1)
         self.tracks = {}              # live tracks: id -> [kind, os_tid, parent, t_create, name, t_end]
         self.ended_tracks = collections.OrderedDict()   # bounded
+        # The ids of ended_tracks in the same (end) order, as a _RecQueue whose
+        # frozen chunks the reference scan copies in O(n / REC_CHUNK) under the
+        # lock. May also hold ids already forgotten: the oldest are trimmed by
+        # _prune_ended_tracks, the others removed when the scan compacts it.
+        self._ended_order = _RecQueue()
+        self._n_ended = 0             # tracks ever added to ended_tracks
         self.contexts = {}            # track id -> Ctx for alive contexts (open-zone scan)
         self.task_fibers = {}         # id(task) -> Ctx (fallback if the ContextVar was lost)
         self.foreign = {}             # native thread id -> Ctx of a non-``threading`` thread
@@ -580,13 +701,27 @@ class Tracer:
         self.tls.sentinel = sentinel
         return ctx
 
+    def _repair_locked(self):
+        """The tier lock's ``repair`` (see ``_TracerLock``): makes the record
+        queues consistent again after an asynchronous exception interrupted a
+        locked section. Lock held. O(records / REC_CHUNK)."""
+        qs = list(self.tiers)
+        qs.append(self._ended_order)
+        if self.live is not None:
+            qs.append(self.live)
+        for q in qs:
+            q.repair()
+
     def _flush_new_ctxs(self):
         """Registers contexts created since the last call. Lock held."""
         q = self._new_ctxs
         while q:
-            ctx = q.popleft()
+            # Popped after it is registered: an asynchronous exception in
+            # between leaves it to the next call (registering is idempotent).
+            ctx = q[0]
             self.tracks[ctx.track] = ctx.info
             self.contexts[ctx.track] = ctx
+            q.popleft()
         if len(self.foreign) > MAX_FOREIGN_THREADS:
             # Only lock holders remove entries; foreign threads only insert.
             for native in list(self.foreign)[:len(self.foreign) - MAX_FOREIGN_THREADS]:
@@ -667,6 +802,8 @@ class Tracer:
         info[5] = t
         # A tuple: immutable from now on, and untracked by the cyclic GC.
         self.ended_tracks[track] = tuple(info)
+        self._ended_order.append(track)
+        self._n_ended += 1
         return True
 
     def _prune_ended_tracks(self):
@@ -695,6 +832,9 @@ class Tracer:
             if len(ended) <= self.ended_hard_max and (oldest is None or info[5] >= oldest):
                 break
             self._forget_ended(track)
+        order = self._ended_order
+        while order.n and order.first() not in ended:
+            order.popleft()     # amortized O(1) per forgotten track
         if len(ended) > max(soft, self._ended_scan_at):
             self._scan_due = True
 
@@ -712,27 +852,18 @@ class Tracer:
         parent of such a track or of an alive one, down to ``ended_soft_max`` if
         possible. Only tracks that had ended when the records were taken are
         candidates: all their records were drained before their end, so a
-        reference to them cannot be missed. The records (immutable chunk
-        tuples) are walked outside the lock, about 0.1-0.2 us per record, once
-        per ``ended_soft_max // 8`` track ends. The lock is held to pick the
-        tracks to forget (stopping once enough are found, at most one pass over
-        the ended tracks) and then to forget ``DRAIN_BATCH`` of them at a time."""
-        lock = self.lock
-        with lock:
-            if not self._scan_due:
-                return
-            self._scan_due = False
-            ended = self.ended_tracks
-            soft = self.ended_soft_max
-            if len(ended) <= soft:
-                return
-            last = next(reversed(ended))    # the newest candidate
-            # No back-to-back rescheduling while this scan runs.
-            self._ended_scan_at = len(ended) + max(1, soft >> 3)
-            queues = list(self.tiers)
-            if self.live is not None:
-                queues.append(self.live)
-            chunks = [c for q in queues for c in q.chunks()]
+        reference to them cannot be missed. Runs once per ``ended_soft_max // 8``
+        track ends, on the server thread. All the per-record and per-track work
+        (about 0.1-0.2 us per record, plus a pass over the ended tracks) is done
+        outside the lock: the lock is only held to copy chunk references
+        (O(records / REC_CHUNK + ended / REC_CHUNK)), the alive tracks' metadata
+        and the ids of the tracks that ended during the scan, and to forget
+        ``SCAN_FORGET_BATCH`` tracks at a time."""
+        run = self.lock.run
+        start = run(self._scan_begin_locked)
+        if start is None:
+            return
+        chunks, order, n0 = start
         refs = set()
         upd = refs.update
         for c in chunks:
@@ -740,6 +871,7 @@ class Tracer:
             upd(map(_GET_SRC, c))
             upd(map(_GET_FIBER, itertools.compress(c, map(_IS_SLICE, map(_GET_KIND, c)))))
         del chunks
+        ended = self.ended_tracks
         # Parents of referenced tracks that had ended (their metadata no longer
         # changes; dict gets are atomic, as in track_info).
         get = ended.get
@@ -748,41 +880,82 @@ class Tracer:
             info = get(t)
             if info is not None and info[2]:
                 parents.add(info[2])
+        # Parents of the tracks alive now and of those that ended since.
+        alive, since = run(self._scan_parents_locked, n0)
+        for info in alive:
+            if info[2]:
+                parents.add(info[2])
+        for t in since:
+            info = get(t)
+            if info is not None and info[2]:
+                parents.add(info[2])
+        del alive, since
         refs |= parents
         del parents
-        drop = []
-        with lock:
-            # If the newest candidate is gone, so are all candidates (the cheap
-            # prune pops oldest first).
-            excess = len(ended) - soft
-            if excess > 0 and last in ended:
-                # Parents of the tracks alive now and of those that ended since.
-                for info in self.tracks.values():
-                    if info[2]:
-                        refs.add(info[2])
-                for t in reversed(ended):
-                    if t == last:
-                        break
-                    if ended[t][2]:
-                        refs.add(ended[t][2])
-                # Oldest first, up to the newest candidate.
-                for t in ended:
-                    if t not in refs:
-                        drop.append(t)
-                        if len(drop) >= excess:
-                            break
-                    if t == last:
-                        break
+        # Oldest first. Ids already forgotten are skipped under the lock.
+        drop = [t for c in order for t in c if t not in refs]
         del refs
-        for i in range(0, len(drop), DRAIN_BATCH):
-            with lock:
-                for t in drop[i:i + DRAIN_BATCH]:
-                    if len(ended) <= soft:
-                        break
-                    if t in ended:
-                        self._forget_ended(t)
-        with lock:
-            self._ended_scan_at = len(ended) + max(1, soft >> 3)
+        for i in range(0, len(drop), SCAN_FORGET_BATCH):
+            if not run(self._forget_unreferenced_locked, drop[i:i + SCAN_FORGET_BATCH]):
+                break
+        del drop
+        # Compact the end order (it holds every id of ended_tracks, plus the
+        # forgotten ones not trimmed yet) if it holds forgotten ids. One
+        # forgotten meanwhile stays until _prune_ended_tracks trims it or the
+        # next scan.
+        if sum(map(len, order)) + (self._n_ended - n0) > len(ended):
+            keep = [t for c in order for t in c if t in ended]
+            chunks = [tuple(keep[i:i + REC_CHUNK]) for i in range(0, len(keep), REC_CHUNK)]
+            del keep
+        else:
+            chunks = None
+        del order
+        run(self._scan_end_locked, chunks, n0)
+
+    def _scan_begin_locked(self):
+        """First critical section of _scan_ended_tracks: (record chunks, ended
+        order chunks, _n_ended) or None if no scan is needed."""
+        if not self._scan_due:
+            return None
+        self._scan_due = False
+        ended = self.ended_tracks
+        soft = self.ended_soft_max
+        if len(ended) <= soft:
+            return None
+        # No back-to-back rescheduling while this scan runs.
+        self._ended_scan_at = len(ended) + max(1, soft >> 3)
+        queues = list(self.tiers)
+        if self.live is not None:
+            queues.append(self.live)
+        chunks = [c for q in queues for c in q.chunks()]
+        return chunks, self._ended_order.chunks(), self._n_ended
+
+    def _scan_parents_locked(self, n0):
+        """(metadata of the alive tracks, ids of the tracks that ended since the
+        scan began)."""
+        return list(self.tracks.values()), _rec_queue_tail(self._ended_order, self._n_ended - n0)
+
+    def _forget_unreferenced_locked(self, batch):
+        """Forgets the ``batch`` tracks still known, while there are more than
+        ``ended_soft_max``. Returns False once there are not."""
+        ended = self.ended_tracks
+        soft = self.ended_soft_max
+        for t in batch:
+            if len(ended) <= soft:
+                return False
+            if t in ended:
+                self._forget_ended(t)
+        return True
+
+    def _scan_end_locked(self, chunks, n0):
+        """Installs the compacted end order (unless ``chunks`` is None):
+        ``chunks`` (the ids of the tracks that had ended when the scan began,
+        minus the forgotten ones) followed by the ids of the tracks that ended
+        since."""
+        if chunks is not None:
+            since = _rec_queue_tail(self._ended_order, self._n_ended - n0)
+            self._ended_order = _RecQueue.of(chunks, since)
+        self._ended_scan_at = len(self.ended_tracks) + max(1, self.ended_soft_max >> 3)
 
     def track_info(self, track):
         """[kind, os_tid, parent, t_create, name, t_end] or None. Thread safe (dict get)."""
@@ -799,9 +972,7 @@ class Tracer:
 
     def snapshot_open_zones(self):
         """[(track, [entries...]), ...] for all alive contexts with open zones."""
-        with self.lock:
-            self._flush_new_ctxs()
-            ctxs = list(self.contexts.values())
+        ctxs = self.lock.run(self._alive_contexts_locked)
         out = []
         for c in ctxs:
             entries = c.open[:]  # atomic copy; owner may mutate concurrently
@@ -817,6 +988,10 @@ class Tracer:
                         continue
                 out.append((c.track, entries))
         return out
+
+    def _alive_contexts_locked(self):
+        self._flush_new_ctxs()
+        return list(self.contexts.values())
 
     # ------------------------------------------------------------------ locations
     def loc_at(self, frame, name, level, color):
@@ -848,24 +1023,26 @@ class Tracer:
         lock = self.loc_lock
         if lock.held_by_me():
             return 0
-        with lock:
-            e = self.loc_keys.get(key)
-            if e is not None:
-                return e[0]
-            if len(self.locs) >= MAX_LOCS:
-                return 0
-            name, trunc = _norm_text(name)
-            if not trunc and len(name) * 4 > P.MAX_TEXT_BYTES:
-                # <= 4096 characters but possibly > 4096 UTF-8 bytes: the
-                # SourceLocDef carries it truncated, so every record using the
-                # location's name is TRUNCATED (encoder), as with a runtime name.
-                trunc = P.encode_text(name)[1]
-            # [6]: the name is truncated (records using it get FLAG_TRUNCATED).
-            self.locs.append((name, str(function), str(file), int(line) & 0xFFFFFFFF,
-                              int(color) & 0xFFFFFF, _norm_level(level), trunc))
-            lid = len(self.locs)
-            self.loc_keys[key] = (lid, name)
-            return lid
+        return lock.run(self._register_loc_locked, key, name, function, file, line, color, level)
+
+    def _register_loc_locked(self, key, name, function, file, line, color, level):
+        e = self.loc_keys.get(key)
+        if e is not None:
+            return e[0]
+        if len(self.locs) >= MAX_LOCS:
+            return 0
+        name, trunc = _norm_text(name)
+        if not trunc and len(name) * 4 > P.MAX_TEXT_BYTES:
+            # <= 4096 characters but possibly > 4096 UTF-8 bytes: the
+            # SourceLocDef carries it truncated, so every record using the
+            # location's name is TRUNCATED (encoder), as with a runtime name.
+            trunc = P.encode_text(name)[1]
+        # [6]: the name is truncated (records using it get FLAG_TRUNCATED).
+        self.locs.append((name, str(function), str(file), int(line) & 0xFFFFFFFF,
+                          int(color) & 0xFFFFFF, _norm_level(level), trunc))
+        lid = len(self.locs)
+        self.loc_keys[key] = (lid, name)
+        return lid
 
     def loc_name(self, lid):
         if 0 < lid <= len(self.locs):
@@ -887,26 +1064,9 @@ class Tracer:
         is free right now. Called by application threads when the server thread
         falls behind; never blocks (a held lock means someone is draining, or
         this very thread is inside a locked section, e.g. in a finalizer).
-
-        Not ``if lock.try_acquire(): try: ...``: up to Python 3.10 the
-        interpreter runs signal handlers right after a call returns, so a
-        raising one (Ctrl+C) between ``try_acquire()`` returning True and the
-        ``try`` would leave the lock held for good. Here the acquire is inside
-        the ``try``, and a lock acquired but not yet recorded in ``got`` is
-        given back by ``_undo_acquire``."""
-        lock = self.lock
-        if lock.held_by_me():
-            return
-        got = False
-        try:
-            got = lock.acquire(False)
-            if got:
-                self._drain_locked(ASSIST_BATCH)
-        finally:
-            if got:
-                lock.release()
-            else:
-                _undo_acquire(lock)
+        ``try_run``, so an asynchronous exception (Ctrl+C) never leaves the lock
+        held (see ``_TracerLock``)."""
+        self.lock.try_run(self._drain_locked, ASSIST_BATCH)
 
     def drain(self, maintain=False):
         """Moves the intake into the tiers in batches of DRAIN_BATCH records,
@@ -920,9 +1080,10 @@ class Tracer:
         if lock.held_by_me():
             return
         n = len(self.intake)
+        run = lock.run
+        drain_locked = self._drain_locked
         while n > 0:
-            with lock:
-                done = self._drain_locked(min(n, DRAIN_BATCH))
+            done = run(drain_locked, min(n, DRAIN_BATCH))
             if not done:
                 break
             n -= done
@@ -1074,23 +1235,25 @@ class Tracer:
         With start_live, the live queue is (re)started inside the same critical
         section, so history and live data partition the record stream exactly."""
         self.drain()   # bounded lock holds; the final drain below is short
-        with self.lock:
-            self._drain_locked()
-            history = [(k, Records(self.tiers[k].chunks()))
-                       for k in range(len(self.tiers) - 1, -1, -1)]
-            discards = {key: tuple(d) for key, d in self.discards.items()}
-            last = self.tiers[-1]
-            aged_before = 0
-            if self.n_aged_out and last.n:
-                # The tiers are FIFOs: every record aged out of the last tier was
-                # added before the oldest record still in it.
-                r = last.first()
-                aged_before = r[5] if (r[0] == P.REC_ZONE or r[0] == P.REC_FIBER_SLICE) else r[4]
-            discards[None] = aged_before
-            if start_live:
-                self.live = _RecQueue()
-                self.live_drops = {}
-                self.live_last_end = {}
+        return self.lock.run(self._snapshot_locked, start_live)
+
+    def _snapshot_locked(self, start_live):
+        self._drain_locked()
+        history = [(k, Records(self.tiers[k].chunks()))
+                   for k in range(len(self.tiers) - 1, -1, -1)]
+        discards = {key: tuple(d) for key, d in self.discards.items()}
+        last = self.tiers[-1]
+        aged_before = 0
+        if self.n_aged_out and last.n:
+            # The tiers are FIFOs: every record aged out of the last tier was
+            # added before the oldest record still in it.
+            r = last.first()
+            aged_before = r[5] if (r[0] == P.REC_ZONE or r[0] == P.REC_FIBER_SLICE) else r[4]
+        discards[None] = aged_before
+        if start_live:
+            self.live = _RecQueue()
+            self.live_drops = {}
+            self.live_last_end = {}
         return history, discards
 
     def take_live(self):
@@ -1099,57 +1262,63 @@ class Tracer:
         after it was streamed (t_to = that record's end); a gap still open after
         two calls is reported with t_to = the latest end of a lost record."""
         self.drain()
-        with self.lock:
-            self._drain_locked()
-            recs = self.live
-            if recs is None:
-                return (), {}
-            self.live = _RecQueue()
-            drops = self.live_drops
-            if not drops:
-                return recs, {}
-            report = {}
-            keep = {}
-            for src, d in drops.items():
-                if not d[3]:
-                    report[src] = (d[0], d[1], d[2])
-                elif d[5] >= 2:
-                    report[src] = (d[0], d[1], d[4])
-                else:
-                    d[5] += 1
-                    keep[src] = d
-            self.live_drops = keep
+        return self.lock.run(self._take_live_locked)
+
+    def _take_live_locked(self):
+        self._drain_locked()
+        recs = self.live
+        if recs is None:
+            return (), {}
+        self.live = _RecQueue()
+        drops = self.live_drops
+        if not drops:
+            return recs, {}
+        report = {}
+        keep = {}
+        for src, d in drops.items():
+            if not d[3]:
+                report[src] = (d[0], d[1], d[2])
+            elif d[5] >= 2:
+                report[src] = (d[0], d[1], d[4])
+            else:
+                d[5] += 1
+                keep[src] = d
+        self.live_drops = keep
         return recs, report
 
     def stop_live(self):
-        with self.lock:
-            self.live = None
-            self.live_drops = {}
-            self.live_last_end = {}
+        self.lock.run(self._stop_live_locked)
+
+    def _stop_live_locked(self):
+        self.live = None
+        self.live_drops = {}
+        self.live_last_end = {}
 
     def new_flow_id(self):
         return (self.flow_base + next(self._flow_counter) * 0x9E3779B97F4A7C15) & P.U64_MASK
 
     def stats(self):
         self.drain()
-        with self.lock:
-            self._drain_locked()
-            st = {
-                "events_written": self.n_written,
-                "events_demoted": self.n_demoted,
-                "events_discarded": self.n_discarded,
-                "events_aged_out": self.n_aged_out,
-                "events_streamed": self.n_streamed,
-                "events_dropped_stream": self.n_dropped_stream,
-                "tier_records": [len(t) for t in self.tiers],
-                "tier_capacity": list(self.tier_caps),
-                "threads": sum(1 for i in self.tracks.values() if i[0] == P.TRACK_THREAD),
-                "fibers": sum(1 for i in self.tracks.values() if i[0] == P.TRACK_FIBER),
-            }
+        st = self.lock.run(self._stats_locked)
         srv = self.server
         st["client_connected"] = bool(srv and srv.connected)
         st["port"] = srv.port if srv else 0
         return st
+
+    def _stats_locked(self):
+        self._drain_locked()
+        return {
+            "events_written": self.n_written,
+            "events_demoted": self.n_demoted,
+            "events_discarded": self.n_discarded,
+            "events_aged_out": self.n_aged_out,
+            "events_streamed": self.n_streamed,
+            "events_dropped_stream": self.n_dropped_stream,
+            "tier_records": [len(t) for t in self.tiers],
+            "tier_capacity": list(self.tier_caps),
+            "threads": sum(1 for i in self.tracks.values() if i[0] == P.TRACK_THREAD),
+            "fibers": sum(1 for i in self.tracks.values() if i[0] == P.TRACK_FIBER),
+        }
 
 
 def _pop_ended_elsewhere(ctx, d):

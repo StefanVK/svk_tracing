@@ -470,7 +470,8 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
                     if (deeper) ImGui::Text("%zu open zones (%zu deeper than the rows shown)", oz.size(), deeper);
                     else ImGui::Text("%zu open zones", oz.size());
                 }
-                if (t.t_end != kTimeMax) ImGui::TextDisabled("thread ended at %s", format_axis_time(sat_sub(s.to_timeline(t.t_end), origin_), 1000).c_str());
+                if (t.t_end != kTimeMax) ImGui::TextDisabled("%s ended at %s", t.is_fiber() ? "fiber" : "thread", format_axis_time(sat_sub(s.to_timeline(t.t_end), origin_), 1000).c_str());
+                else if (t.ended) ImGui::TextDisabled("%s ended (time unknown)", t.is_fiber() ? "fiber" : "thread");
                 const uint64_t dropped = t.dropped_count();
                 if (dropped) ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), "%s records dropped by the producer", format_count(dropped).c_str());
                 ImGui::TextDisabled("click to collapse / expand");

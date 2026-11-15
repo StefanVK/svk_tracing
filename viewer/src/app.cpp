@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <initializer_list>
 
@@ -23,6 +24,14 @@ extern const size_t kFontRobotoSize;
 using namespace svkt::reader;
 
 namespace {
+
+// Bytes of a memory budget given in MiB (the settings field): NaN / negative -> 0 (none); clamped so the byte count
+// fits size_t (a float of SIZE_MAX >> 20 rounds up to 2^44, whose byte count would not fit: clamp in double).
+uint64_t budget_mib_to_bytes(float mib) {
+    if (!(mib > 0)) return 0;
+    const double b = std::min(double(mib), double(SIZE_MAX >> 20)) * 1048576.0;
+    return b < 1.0 ? 1 : static_cast<uint64_t>(b);
+}
 
 // Scripts the embedded Roboto covers: Latin (incl. extended and Vietnamese), Greek, Cyrillic, punctuation, symbols.
 const ImWchar kRobotoRanges[] = {0x0020, 0x024F, 0x0370, 0x03FF, 0x0400, 0x052F, 0x1E00, 0x1EFF, 0x2000, 0x206F,
@@ -445,7 +454,7 @@ void App::draw_status_bar() {
                   "%.0f fps (%.1f ms)  |  %u rows, %u items",
                   model_.streams().size(), static_cast<unsigned long long>(live), format_count(model_.total_zones()).c_str(),
                   format_count(model_.total_events()).c_str(), format_bytes(memory_usage_).c_str(),
-                  memory_budget_mb_ > 0 ? (" / " + format_bytes(uint64_t(memory_budget_mb_) << 20)).c_str() : "",
+                  memory_budget_mb_ > 0 ? (" / " + format_bytes(budget_mib_to_bytes(memory_budget_mb_))).c_str() : "",
                   format_bytes(uint64_t(ingest_rate_bps_)).c_str(), last_ingest_.ms, last_ingest_.pending ? " (behind)" : "",
                   double(io.Framerate), io.Framerate > 0 ? 1000.0 / double(io.Framerate) : 0.0, timeline_.stats().rows_drawn,
                   timeline_.stats().items);
@@ -602,8 +611,10 @@ void App::draw_dialogs() {
             int flows = int(tl.settings.max_flows_in_view);
             if (ImGui::SliderInt("max flows in view", &flows, 10, 5000)) tl.settings.max_flows_in_view = uint32_t(flows);
             if (ImGui::InputFloat("memory budget (MiB, 0 = none)", &memory_budget_mb_, 64, 1024, "%.0f")) {
-                memory_budget_mb_ = std::max(0.0f, memory_budget_mb_);
-                model_.set_memory_budget(uint64_t(double(memory_budget_mb_) * 1048576.0));
+                // NaN and negative values become 0 (std::max returns its first argument for NaN); huge ones are
+                // clamped where the byte count still fits.
+                memory_budget_mb_ = std::min(std::max(0.0f, memory_budget_mb_), float(SIZE_MAX >> 20));
+                model_.set_memory_budget(budget_mib_to_bytes(memory_budget_mb_));
             }
             ImGui::TextDisabled("The memory budget is enforced while live sources are attached:\nlow-level data is evicted first, then the oldest.");
         }

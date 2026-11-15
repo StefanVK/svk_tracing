@@ -4,13 +4,28 @@
 // ---------------------------------------------------------------------------------------
 // Concurrency overview
 // ---------------------------------------------------------------------------------------
-// * Global mutex `Global::mu` ("pool lock") guards: the free-chunk stack, every tier FIFO
-//   (intrusive list via ChunkHdr::prev/next), tier counts, chunk state/tier/owner_track/
-//   close_seq transitions, pin increments, each slot's `chunk` index and metadata (name,
-//   state, track), the exited-slot queue and the graveyard. Application threads hold it for
-//   O(1) work only. Bulk users (service thread, snapshots, streamer, track lookups) must keep
-//   every hold bounded independently of the pool size: walks over FIFOs / tables are done in
-//   batches (a few hundred entries) and a batch ends early when PoolMutex::app_waiting().
+// * Global mutex `Global::mu` ("pool lock") guards: every tier FIFO (intrusive list via
+//   ChunkHdr::prev/next), tier counts other than the tier-0 increments of make_writing(), chunk
+//   state/tier/owner_track/close_seq transitions of chunks nobody owns exclusively, pin
+//   increments, slot metadata (name, state, track, t_create), the exited-slot queue and the
+//   graveyard. Application threads hold it for O(1) work only (plus the closed-list drain, see
+//   below). Bulk users (service thread, snapshots, streamer, track lookups) must keep every hold
+//   bounded independently of the pool size: walks over FIFOs / tables are done in batches (a few
+//   hundred entries) and a batch ends early when PoolMutex::app_waiting(). See PoolMutex for the
+//   latency rules (R1: nobody parks on it in bulk paths; app chunk switches never wait for it).
+// * Lock-free chunk handoff (DESIGN 1.3). Free chunks are a Treiber stack (Global::fl.free_head,
+//   ABA-tagged, linked by ChunkHdr::link): writers pop without the lock. A writer closes its chunk
+//   by pushing it onto the closed list (Global::fl.closed_head, also via ChunkHdr::link), then
+//   un-publishes ThreadSlot::chunk; every pool-lock acquisition first drains the closed list into
+//   the tier-0 FIFO in push order (PoolMutex acquire hook, drain_closed_locked), so every holder
+//   sees exactly the closes linearized before its acquisition. A writer initialises a popped chunk
+//   (make_writing) without the lock: owner_track, then state = Writing (release), then
+//   ThreadSlot::chunk (release). Listers of writing chunks load ThreadSlot::chunk (acquire) and
+//   list it only if state == Writing and owner_track == the slot's track (a slot may still name a
+//   chunk its owner has just closed and that was recycled and re-opened by another writer).
+//   Invariant G: a chunk's generation is bumped only under the pool lock (or by its exclusive
+//   owner) before it is pushed onto the free stack, so pin_chunk()'s generation check under the
+//   lock never pins a chunk re-opened since the listing.
 // * Hot path (owner thread, no lock): appends a record at ThreadSlot::write_off inside its
 //   current chunk and publishes it with `committed.store(release)`. Bytes below `committed`
 //   are never modified again until the chunk is recycled.
@@ -29,11 +44,13 @@
 // * Open-zone stacks: per context, written by the thread that may mutate the context, read by
 //   snapshots under per-entry seqlocks (OpenEntry version odd = write in progress) and a context
 //   seqlock for owner changes (Context::seq).
-// * Fiber table entries: claimed by CAS on `state`; metadata guarded by a per-entry seqlock.
+// * Fiber table entries: claimed by CAS on their state (dense array Global::fiber_state);
+//   metadata guarded by a per-entry seqlock. A fiber track id carries its table slot.
 // ---------------------------------------------------------------------------------------
 #pragma once
 
 #include "clock.hpp"
+#include "platform.hpp"
 #include "record.hpp"
 
 #include <svkt/svkt.hpp>
@@ -59,9 +76,20 @@ inline constexpr uint32_t kMaxTiers = 8;
 inline constexpr uint32_t kCtxStackDepth = 16;
 inline constexpr uint32_t kNone = 0xFFFFFFFFu;
 inline constexpr uint64_t kFiberTrackBit = 1ull << 62;
+// Fiber track id = kFiberTrackBit | (id mod 2^40) << kFiberSlotBits | fiber-table slot (DESIGN 1.2/1.8).
+// kFiberNoSlot: the fiber has no table entry (table full of alive fibers). Bit 63 is always 0; the id
+// wraps after 2^40 creations, (id, slot) pairs repeat only then.
+inline constexpr int kFiberSlotBits = 22;
+inline constexpr uint64_t kFiberSlotMask = (1ull << kFiberSlotBits) - 1;
+inline constexpr uint32_t kFiberNoSlot = static_cast<uint32_t>(kFiberSlotMask);
+inline constexpr int kFiberIdBits = 40;
+inline constexpr uint64_t kFiberIdMask = (1ull << kFiberIdBits) - 1;
+static_assert(kFiberSlotBits + kFiberIdBits == 62, "fiber id + slot must fill bits 0..61");
+// Fiber::create scans at most this many consecutive table states for a free entry (next-fit from the
+// thread's block position); fails over to an untracked fiber in O(1) when every entry is alive.
+inline constexpr uint32_t kFiberClaimScan = 16384;
 inline constexpr int kSlotBits = 20;  // thread track id = (generation << 20) | slot
 inline constexpr uint32_t kMaxThreadsLimit = 1u << kSlotBits;
-inline constexpr uint32_t kFiberProbe = 64;
 inline constexpr uint32_t kMaxMessageBytes = 1024;
 
 // Hot-path helpers are force-inlined: MSVC's inliner otherwise leaves open_push/begin_on/
@@ -79,23 +107,26 @@ inline constexpr uint32_t kMaxMessageBytes = 1024;
 // Pool lock. std::mutex (SRW lock / futex) is not fair: a "bulk" user that re-acquires it in a
 // tight loop (service thread demoting thousands of chunks, a snapshot pinning every chunk) can
 // starve an application thread waiting for it. Application threads therefore announce themselves
-// (lock()), and bulk users (lock_bulk(), BulkLock) give way while any application thread is
-// waiting. Application-thread critical sections are O(1). Fairness at acquisition does not bound
-// how long a bulk user *holds* the lock: bulk users walk large structures in bounded batches and
-// stop a batch early when app_waiting() (see above).
+// (waiters_), and bulk users (lock_bulk(), BulkLock) give way while any application thread is
+// waiting. Fairness at acquisition does not bound how long a bulk user *holds* the lock: bulk
+// users walk large structures in bounded batches and stop a batch early when app_waiting().
 //
-// Waiting policy (both kinds of users): spin with pause for a short, bounded time (the holds
-// are short, so the lock is normally released within that time), then block on the mutex. The
-// blocked thread is woken directly by the unlock. Waiters never yield the CPU in a loop: on
-// Windows std::this_thread::yield() (SwitchToThread) hands the processor to any ready thread on
-// it for up to a whole quantum. Under CPU contention (CPU-bound application threads, few cores)
-// a yielding waiter came back only after tens of milliseconds, and the yielding also took CPU
-// from the lock holder and from the service thread.
-//  * Application threads (lock()): spin kAppSpinNs, then block.
-//  * Bulk users (lock_bulk()): do not take the lock while an application thread waits (and
-//    spin meanwhile) for at most kBulkCourtesyNs, then compete normally (block). Their batches
-//    end early while app_waiting(), so a waiting application thread gets the lock after at most
-//    one short batch.
+// Latency rules (DESIGN 1.3). Measured under CPU oversubscription: holders descheduled for tens of
+// milliseconds, parked waiters losing the lock again and again to barging threads after their
+// wake-up, and the wake-up syscall itself handing the waker's CPU to the woken thread.
+//  * Application threads never wait for the pool lock on the chunk-switch path. The common switch
+//    takes no lock at all (lock-free free stack and closed list); a switch that must recycle
+//    (free stack empty) uses try_lock_until() with a total spin budget per switch and drops the
+//    event when it cannot get the lock, then backs off (rule R2, core.cpp).
+//  * R1: no thread ever parks in the kernel on this lock in lock_bulk() / lock_urgent(), nor on a
+//    tier mutex (polite_lock()): they spin briefly, then sleep-poll (pool_bulk_sleep()). So an
+//    unlock by an application thread is a plain atomic release with no wake-up syscall. Only
+//    lock() (rare application paths: thread attach, set_thread_name, flush_current_thread, fork)
+//    may still park after kAppSpinNs of spinning.
+//  * Every successful acquisition runs the acquire hook first (Global: drains the closed list into
+//    the tier-0 FIFO), so every holder sees the chunks closed before its acquisition.
+//  * Waiters never yield the CPU in a loop: on Windows std::this_thread::yield() (SwitchToThread)
+//    hands the processor to any ready thread on it for up to a whole quantum.
 // ---------------------------------------------------------------------------------------
 inline void cpu_relax() noexcept {
 #if SVKT_HAVE_RDTSC
@@ -105,51 +136,132 @@ inline void cpu_relax() noexcept {
 #endif
 }
 
+// Sleep step of a bulk user polling for a lock (core.cpp): the calling thread's registered sleeper
+// (the service thread: its high-resolution timer, ~200 us), else std::this_thread::sleep_for(200 us)
+// (about 0.25 ms on Linux, 1 to 15.6 ms on Windows; only reached once the holder has kept the lock
+// for longer than the spin phase, i.e. it was descheduled).
+void pool_bulk_sleep() noexcept;
+
 class PoolMutex {
 public:
-    static constexpr uint64_t kAppSpinNs = 50'000;         // pause-spin phase of lock(), then block
+    static constexpr uint64_t kAppSpinNs = 50'000;        // pause-spin phase of lock(), then park
     static constexpr uint64_t kBulkCourtesyNs = 100'000;  // lock_bulk() gives way to app waiters this long
+    static constexpr uint64_t kBulkSpinNs = 50'000;       // then spins this long, then sleep-polls
 
+    // Rare application paths (attach, thread name, fork, tests): spin, then park.
     void lock() noexcept {
-        if (m_.try_lock()) return;
+        if (m_.try_lock()) return acquired();
         waiters_.fetch_add(1, std::memory_order_relaxed);
         const uint64_t t0 = clk::monotonic_ns();
         for (uint32_t i = 1;; ++i) {
             cpu_relax();
             if (m_.try_lock()) break;
             if ((i & 31u) == 0 && clk::monotonic_ns() - t0 >= kAppSpinNs) {
+                parks_.fetch_add(1, std::memory_order_relaxed);
                 m_.lock();
                 break;
             }
         }
         waiters_.fetch_sub(1, std::memory_order_relaxed);
+        acquired();
     }
-    bool try_lock() noexcept { return m_.try_lock(); }
+    bool try_lock() noexcept {
+        if (!m_.try_lock()) return false;
+        acquired();
+        return true;
+    }
+    // Application threads on the chunk-switch path: pause-spin until the lock is free or the
+    // deadline (clk::monotonic_ns) has passed; never parks, sleeps or yields. Exactly one try if
+    // the deadline has passed already. Announces itself like lock(), so bulk users give way and
+    // end their batches early.
+    bool try_lock_until(uint64_t deadline_ns) noexcept {
+        if (m_.try_lock()) {
+            acquired();
+            return true;
+        }
+        if (clk::monotonic_ns() >= deadline_ns) return false;
+        waiters_.fetch_add(1, std::memory_order_relaxed);
+        bool ok = false;
+        for (uint32_t i = 1;; ++i) {
+            cpu_relax();
+            if (m_.try_lock()) {
+                ok = true;
+                break;
+            }
+            if ((i & 15u) == 0 && clk::monotonic_ns() >= deadline_ns) break;
+        }
+        waiters_.fetch_sub(1, std::memory_order_relaxed);
+        if (ok) acquired();
+        return ok;
+    }
     void unlock() noexcept { m_.unlock(); }
+    // Bulk users (service, snapshot, streamer, lookups): give way to waiting application threads
+    // for up to kBulkCourtesyNs, then spin kBulkSpinNs, then sleep-poll. Never parks (R1).
     void lock_bulk() noexcept {
         uint64_t t0 = 0;
         for (uint32_t i = 1;; ++i) {
-            if (waiters_.load(std::memory_order_relaxed) == 0 && m_.try_lock()) return;
+            if (waiters_.load(std::memory_order_relaxed) == 0 && m_.try_lock()) return acquired();
             cpu_relax();
             if ((i & 31u) == 0) {
                 const uint64_t now = clk::monotonic_ns();
                 if (!t0) {
                     t0 = now;
                 } else if (now - t0 >= kBulkCourtesyNs) {
-                    m_.lock();
-                    return;
+                    poll_lock(now + kBulkSpinNs);
+                    return acquired();
                 }
             }
         }
     }
-    // True while an application thread waits in lock(). Bulk holders poll it to end a batch early.
+    // A bulk user that must not be starved by other bulk users (a snapshot listing a tier while it
+    // holds that tier's mutex): announces itself as a waiter (other bulk users end their batches
+    // and give way), spins kBulkSpinNs, then sleep-polls. Never parks (R1).
+    void lock_urgent() noexcept {
+        if (m_.try_lock()) return acquired();
+        waiters_.fetch_add(1, std::memory_order_relaxed);
+        poll_lock(clk::monotonic_ns() + kBulkSpinNs);
+        waiters_.fetch_sub(1, std::memory_order_relaxed);
+        acquired();
+    }
+    // True while an application thread (or lock_urgent()) waits. Bulk holders poll it to end a
+    // batch early.
     bool app_waiting() const noexcept { return waiters_.load(std::memory_order_relaxed) != 0; }
     // fork() child: the threads counted in waiters_ do not exist there.
     void reset_waiters_after_fork() noexcept { waiters_.store(0, std::memory_order_relaxed); }
+    // Runs after every successful acquisition, before the caller's critical section. Set once in
+    // init(), before the lock is shared with other threads; must not allocate or block.
+    void set_acquire_hook(void (*fn)(void*) noexcept, void* ctx) noexcept {
+        hook_ = fn;
+        hook_ctx_ = ctx;
+    }
+    // Diagnostics (tests): parks in lock(); sleep steps of bulk users.
+    uint64_t parks() const noexcept { return parks_.load(std::memory_order_relaxed); }
+    uint64_t bulk_sleeps() const noexcept { return bulk_sleeps_.load(std::memory_order_relaxed); }
 
 private:
+    void acquired() noexcept {
+        if (hook_) hook_(hook_ctx_);
+    }
+    // Spins with try_lock until spin_deadline, then sleep-polls. Returns with the mutex held
+    // (the caller runs the hook).
+    void poll_lock(uint64_t spin_deadline) noexcept {
+        for (uint32_t i = 1;; ++i) {
+            if (m_.try_lock()) return;
+            cpu_relax();
+            if ((i & 15u) == 0 && clk::monotonic_ns() >= spin_deadline) break;
+        }
+        for (;;) {
+            if (m_.try_lock()) return;
+            bulk_sleeps_.fetch_add(1, std::memory_order_relaxed);
+            pool_bulk_sleep();
+        }
+    }
     std::mutex m_;
     std::atomic<uint32_t> waiters_{0};
+    void (*hook_)(void*) noexcept = nullptr;
+    void* hook_ctx_ = nullptr;
+    std::atomic<uint64_t> parks_{0};
+    std::atomic<uint64_t> bulk_sleeps_{0};
 };
 
 class BulkLock {
@@ -162,6 +274,20 @@ public:
 private:
     PoolMutex& m_;
 };
+
+// Acquires a tier mutex without ever parking (R1): the service thread and snapshots. Spins
+// PoolMutex::kBulkSpinNs, then sleep-polls (pool_bulk_sleep()). Application threads only try_lock()
+// tier mutexes. Pair with std::adopt_lock.
+inline void polite_lock(std::mutex& m) noexcept {
+    if (m.try_lock()) return;
+    const uint64_t deadline = clk::monotonic_ns() + PoolMutex::kBulkSpinNs;
+    for (uint32_t i = 1;; ++i) {
+        cpu_relax();
+        if (m.try_lock()) return;
+        if ((i & 15u) == 0 && clk::monotonic_ns() >= deadline) break;
+    }
+    while (!m.try_lock()) pool_bulk_sleep();
+}
 
 // ---------------------------------------------------------------------------------------
 // Execution contexts (thread or fiber): depth counter + open-zone stack.
@@ -189,12 +315,26 @@ struct Context {
     std::atomic<uint32_t> seq{0};    // seqlock over (depth, track) for ctx_reset() only
     std::atomic<uint32_t> owner{0};  // fiber: thread slot index + 1 holding it (fiber_enter), 0 = none
     CtxKind kind = CtxKind::Thread;
+    // Fibers: bit L is set once a record of level L referencing this fiber was recorded (records on
+    // its track, FiberSlices). ~Fiber writes its FiberEnd metadata record at the highest such level
+    // (none if 0). Set with fetch_or (fiber_saw): SVKT_FIBER_ZONE from several threads at once is
+    // supported, a lost bit could leave a record without metadata in a longer-lived tier.
+    std::atomic<uint8_t> levels_seen{0};
     std::atomic<uint64_t> track{0};
     OpenEntry* open = nullptr;
     uint32_t open_cap = 0;
     // Fibers: flow id of a pending wake-up (coro::note_wake), consumed by the next resumption.
     std::atomic<uint64_t> wake_flow{0};
 };
+
+// Notes that a record of `level` referencing fiber context c is being recorded (Context::levels_seen).
+// Only a load + test inline; the RMW (out of line) runs at most 4 times per fiber lifetime.
+SVKT_NOINLINE void fiber_saw_slow(Context* c, uint8_t bit) noexcept;
+inline void fiber_saw(Context* c, uint8_t level) noexcept {
+    const uint8_t b = static_cast<uint8_t>(1u << (level & 3u));
+    if (!(c->levels_seen.load(std::memory_order_relaxed) & b)) [[unlikely]]
+        fiber_saw_slow(c, b);
+}
 
 // Writer side of the open stack: writes the entry for depth d inside the entry's seqlock write
 // section and sets depth = d + 1. Thread contexts have a single writer (the owner thread). Fiber
@@ -251,6 +391,7 @@ inline void ctx_reset(Context* c, uint64_t track) noexcept {
     c->depth.store(0, std::memory_order_relaxed);
     c->owner.store(0, std::memory_order_relaxed);
     c->wake_flow.store(0, std::memory_order_relaxed);
+    c->levels_seen.store(0, std::memory_order_relaxed);
     c->track.store(track, std::memory_order_relaxed);
     c->seq.store(s + 2, std::memory_order_release);
 }
@@ -273,19 +414,27 @@ bool read_open_zones(const Context* c, std::vector<OpenZoneInfo>& out);
 // ---------------------------------------------------------------------------------------
 enum class ChunkState : uint8_t { Free = 0, Writing = 1, Demotion = 2, Closed = 3, Recycling = 4 };
 
-struct ChunkHdr {
+// One cache line per chunk header (64 B, array 64-aligned).
+struct alignas(64) ChunkHdr {
     std::atomic<uint32_t> committed{0};   // published bytes
     std::atomic<uint32_t> pins{0};        // readers copying this chunk
-    std::atomic<uint32_t> generation{0};  // incremented on every recycle
-    ChunkState state = ChunkState::Free;  // pool lock
-    uint8_t tier = 0;                     // pool lock
-    uint32_t prev = kNone, next = kNone;  // FIFO links (pool lock)
-    uint64_t owner_track = 0;             // single-source chunks: source thread track; 0 for demotion chunks
-    uint64_t close_seq = 0;               // completion sequence number (FIFO order across tiers)
-    uint32_t nrec = 0;                    // records in the chunk (valid once closed)
+    std::atomic<uint32_t> generation{0};  // incremented on every recycle (invariant G, see top)
+    std::atomic<uint32_t> link{kNone};    // free stack OR closed list link (never both)
+    // Pool lock, except Free -> Writing by the writer that popped the chunk (make_writing,
+    // release) while nobody else can reach it through a list.
+    std::atomic<ChunkState> state{ChunkState::Free};
+    uint8_t tier = 0;                     // pool lock (or exclusive owner)
     uint8_t levels = 0;                   // bit L set if a record of level L is present (valid once closed)
+    uint8_t pad_ = 0;
+    uint32_t prev = kNone, next = kNone;  // FIFO links (pool lock)
+    uint32_t nrec = 0;                    // records in the chunk (valid once closed)
+    // Single-source chunks: source thread track; 0 for demotion chunks. Atomic (relaxed): listers
+    // validate it against a concurrent unlocked make_writing().
+    std::atomic<uint64_t> owner_track{0};
+    uint64_t close_seq = 0;               // completion sequence number (FIFO order across tiers)
     uint64_t t_first = 0, t_last = 0;     // end-time range of the records (valid once closed)
 };
+static_assert(sizeof(ChunkHdr) == 64, "ChunkHdr must stay one cache line");
 
 struct TierCov {
     std::atomic<uint64_t> discarded{0};
@@ -338,12 +487,18 @@ struct alignas(64) ThreadSlot {
     uint32_t index = 0;
     uint32_t generation = 0;
     std::atomic<SlotState> state{SlotState::Unused};
-    uint32_t chunk = kNone;  // current chunk index (written by owner under pool lock)
+    // Current chunk index. Owner writes (release, after initialising the chunk); listers load it
+    // (acquire) and validate it against the chunk header (see top).
+    std::atomic<uint32_t> chunk{kNone};
     uint64_t os_tid = 0;
-    uint64_t t_create = 0;
+    // Attach time (pool lock; read atomically by snapshots to clamp coverage of a reused slot).
+    std::atomic<uint64_t> t_create{0};
     uint64_t t_exit = 0;
     uint32_t name_version = 0;
     char name[64] = {};
+    // Owner only (not metadata): fiber-table slot where the current fiber id block (fiber_next ..
+    // fiber_end) starts its next-fit claims (Fiber::create). Cold; fills what was padding.
+    uint32_t fiber_slot_base = 0;
     // ---- thread context ----
     Context ctx;
     OpenEntry open[kOpenStackDepth];
@@ -360,10 +515,10 @@ struct GraveEntry {
 // ---------------------------------------------------------------------------------------
 // Fiber table
 // ---------------------------------------------------------------------------------------
+// Entry states live in the dense array Global::fiber_state (a claim scan reads 16 per cache line).
 enum FiberEntryState : uint32_t { FiberFree = 0, FiberAlive = 1, FiberEnded = 2, FiberClaiming = 3 };
 
 struct alignas(64) FiberEntry {
-    std::atomic<uint32_t> state{FiberFree};
     std::atomic<uint32_t> meta_seq{0};  // seqlock for the metadata below
     std::atomic<uint64_t> track{0};
     std::atomic<uint64_t> parent{0};
@@ -405,7 +560,9 @@ struct TierState {
     // pool lock:
     uint32_t head = kNone, tail = kNone;  // FIFO (head = oldest)
     uint32_t fifo_count = 0;
-    uint32_t count = 0;      // chunks attributed to this tier (FIFO + writing (tier 0) + demotion chunk)
+    // Chunks attributed to this tier (FIFO + demotion chunk; tier 0: + closed list + writing).
+    // Pool lock, except tier-0 increments by make_writing() (relaxed RMW).
+    std::atomic<uint32_t> count{0};
     uint32_t demo = kNone;   // demotion chunk (tiers >= 1); swapped under pool lock + mu
     // close_seq of the newest chunk recycled out of FIFO order (an older one was pinned and
     // skipped): the chunks of this FIFO closed before it are followed by a hole, see take_snapshot.
@@ -435,10 +592,21 @@ struct Global {
     uint32_t nchunks = 0;
     ChunkHdr* chunks = nullptr;
     PoolMutex mu;  // pool lock (see PoolMutex)
-    uint32_t* free_stack = nullptr;
-    uint32_t free_count = 0;
-    std::atomic<uint32_t> free_count_pub{0};
+    // Lock-free chunk handoff (see top), on its own cache line: RMW'd by every chunk switch.
+    struct alignas(64) FreeLists {
+        // Free chunks: Treiber stack of ChunkHdr::link, (ABA tag << 32) | index; index kNone =
+        // empty. The 32-bit tag changes on every push and pop: an ABA failure needs a popper
+        // suspended between its load and its CAS across 2^32 stack operations.
+        std::atomic<uint64_t> free_head{kNone};
+        std::atomic<uint32_t> free_count{0};  // approximate (never below the true count at rest)
+        // Chunks closed by their writers without the lock (LIFO via ChunkHdr::link); drained into
+        // the tier-0 FIFO in push order by every pool-lock acquisition.
+        std::atomic<uint32_t> closed_head{kNone};
+    } fl;
     uint32_t reserve = 0;
+    // Extra free chunks the service keeps beyond `reserve` (dynamic, from the peak chunk rate and
+    // the service's own wake-up lateness); taken from tier 0's budget. Service writes, relaxed.
+    std::atomic<uint32_t> headroom{0};
     // Chunks recycled while a reader still had them pinned (state Recycling, linked by
     // ChunkHdr::next, pool lock): freed by release_limbo_locked() once pins == 0.
     uint32_t limbo_head = kNone;
@@ -461,9 +629,17 @@ struct Global {
 
     // fibers
     FiberEntry* fibers = nullptr;
+    std::atomic<uint32_t>* fiber_state = nullptr;  // [max_fibers] FiberEntryState of fibers[i]
     uint32_t max_fibers = 0;
     std::atomic<uint64_t> next_fiber_block{1};
+    // Next-fit position of fiber-table claims (advanced by 64 per id block): entries are reused in
+    // roughly creation order, an ended entry survives about max_fibers / creation rate.
+    std::atomic<uint64_t> fiber_cursor{0};
     std::atomic<uint32_t> alive_fibers{0};
+    // Fibers alive without a table entry (track slot kFiberNoSlot): +1 at create, -1 at ~Fiber.
+    std::atomic<uint32_t> untracked_fibers{0};
+    // FiberEnd records that could not be written (no thread slot, no chunk, reentrancy).
+    std::atomic<uint64_t> fiber_meta_lost{0};
 
     LocTable locs;
     uint32_t overflow_loc = 0;
@@ -482,17 +658,36 @@ struct Global {
     std::atomic<uint64_t> switch_self_recycle{0};  // reserve was empty: the app thread recycled
     std::atomic<uint64_t> switch_max_ticks{0};
     std::atomic<uint64_t> switch_over_100us{0};
-
+    std::atomic<uint64_t> switch_lock_timeouts{0};   // Try acquisitions of the pool lock that failed
+    std::atomic<uint64_t> switch_backoff_drops{0};   // events dropped without trying (R2 backoff)
+    std::atomic<uint64_t> cov_unlocked_updates{0};   // discard ranges applied without the pool lock
+    std::atomic<uint64_t> events_lost_demote{0};     // qualifying records lost mid-demotion
+    std::atomic<uint32_t> drain_max{0};              // longest closed-list drain (chunks)
+    // Recycles whose per-thread bookkeeping (TierCoverage discard ranges / t_lost of multi-source
+    // chunks) runs outside the pool lock: registered under the lock in the same hold as the take,
+    // unregistered (release) once applied. Snapshots read them instead of waiting for the recycle.
+    struct PendingRecycle {
+        std::atomic<uint32_t> active{0};  // 1 while the bookkeeping is pending
+        uint32_t tier = 0;                // tier the chunk left
+        uint8_t lost = 0;                 // 1: records lost (left the retained history), 0: discarded on entry to tier+1
+        uint64_t t_last = 0;              // newest end time in the chunk
+    };
+    static constexpr uint32_t kPendingCap = 64;
+    PendingRecycle pending[kPendingCap];
+    std::atomic<uint32_t> pending_overflow{0};  // recycles that found the table full (in flight)
     clk::ClockLog clock_log;
 
     // service thread
     std::thread service;
     std::mutex svc_mu;
     std::condition_variable svc_cv;
-    bool svc_wake = false;       // svc_mu
     bool svc_stop = false;       // svc_mu
-    std::atomic<bool> svc_wake_hint{false};
+    // Set by writers when the free stack runs low (no syscall: writers never wake the service, it
+    // polls with an adaptive period on os::ServiceTimer).
+    std::atomic<bool> svc_need{false};
+    os::ServiceTimer svc_timer;  // closed only with Global (release_global)
     std::atomic<bool> svc_running{false};
+    std::atomic<uint64_t> svc_passes{0};  // service loop iterations (diagnostics / tests)
     std::atomic<bool> svc_paused{false};  // tests: suspend background demotion
     std::atomic<bool> svc_stop_claimed{false};  // one caller of stop_service() joins/detaches
     std::atomic<bool> server_started{false};
@@ -513,8 +708,15 @@ inline bool is_fiber_track(uint64_t track) noexcept { return (track & kFiberTrac
 
 // ---- pool primitives (pool lock held = *_locked) ----
 uint8_t* chunk_data(const Global& g, uint32_t idx) noexcept;
-uint32_t pop_free_locked(Global& g) noexcept;
+uint32_t pop_free(Global& g) noexcept;  // lock-free; kNone if empty
+// Lock-free push of a chunk the caller owns exclusively and whose header is reset (state Free,
+// owner_track 0, committed 0). No generation bump: only for a chunk whose current generation was
+// never published (popped / recycled by the caller and not handed out). Otherwise push_free_locked.
+void free_push(Global& g, uint32_t idx) noexcept;
 void push_free_locked(Global& g, uint32_t idx) noexcept;
+// PoolMutex acquire hook: moves the closed list into the tier-0 FIFO (push order). O(chunks closed
+// since the previous acquisition).
+void drain_closed_locked(Global& g) noexcept;
 void fifo_push_locked(Global& g, uint32_t tier, uint32_t idx) noexcept;
 void fifo_unlink_locked(Global& g, uint32_t tier, uint32_t idx) noexcept;
 // Lock policy for recycling: the service thread blocks on tier mutexes, application threads only
@@ -567,9 +769,32 @@ struct TrackInfo {
     bool ended = false;
     uint64_t t_end = 0;
     uint32_t name_version = 0;
+    // Fibers: the table entry was being rewritten during the read (FiberRead::Busy): alive, name not
+    // read (a caller with an older name keeps it).
+    bool busy = false;
     std::string name;
 };
 TrackInfo lookup_track(Global& g, uint64_t track);
+
+// ---- fiber metadata (DESIGN 1.8) ----
+// Consistent copy of one fiber-table entry.
+struct FiberMetaRead {
+    uint64_t track = 0, parent = 0, t_create = 0, t_end = 0;
+    bool alive = false;
+    bool busy = false;  // Busy read: only track is valid (the fiber is alive)
+    char name[49] = {};
+};
+enum class FiberRead : uint8_t { Absent, Ok, Busy };
+// Absent: free or being claimed. Ok: seqlock-validated copy (alive = state Alive and no t_end).
+// Busy: the entry is Alive but its metadata was being rewritten during every attempt (set_name in a
+// loop on a preempted owner): out.track is valid, the fiber is ALIVE, the rest is not. With may_yield
+// the reader yields while a write is in progress (non-application threads only).
+FiberRead read_fiber_entry(Global& g, uint32_t idx, FiberMetaRead& out, bool may_yield = true) noexcept;
+// FiberEnd record (record.hpp) of a fiber being destroyed (~Fiber): written by the destroying thread at
+// the highest level recorded on the fiber; nothing if it has no records or recording is inactive.
+void emit_fiber_end(Global& g, Context* c, uint32_t entry, uint64_t track, uint64_t t_end) noexcept;
+inline uint32_t fiber_track_slot(uint64_t track) noexcept { return static_cast<uint32_t>(track & kFiberSlotMask); }
+inline uint64_t fiber_track_id(uint64_t track) noexcept { return (track >> kFiberSlotBits) & kFiberIdMask; }
 
 // ---- locs ----
 // Registers a source location (strings copied into the arena). Thread-safe. Returns the loc id
@@ -593,16 +818,51 @@ void fiber_destroyed(Context* c) noexcept;
 // thread drops the oldest chunk of the highest tier instead (bounded work per chunk switch,
 // independent of Config::chunk_size).
 inline constexpr uint32_t kAppDemoteMaxBytes = 64u * 1024u;
+// Total time an application thread may spin for the pool lock during one chunk switch (only when
+// the free stack is empty). It never parks on it: past the deadline every acquisition is a single
+// try; a failed one makes the recycling step fail (the event is dropped if no chunk is obtained).
+// A copy step whose demotion-chunk handoff fails gets one more such budget per switch.
+inline constexpr uint64_t kAppLockSpinNs = 50'000;
+// R2: after a failed Try acquisition a thread only pops lock-free (else drops at once) until its
+// backoff expires; the backoff doubles per consecutive failing switch within these bounds.
+inline constexpr uint64_t kAppBackoffMinNs = 200'000;
+inline constexpr uint64_t kAppBackoffMaxNs = 2'000'000;
+// Service-thread polling period while chunks are being used / upper bound when idle.
+inline constexpr uint32_t kSvcActivePollUs = 1000;
+inline constexpr uint32_t kSvcIdlePollUs = 16000;
+// Sleep step of the service thread while it polls for a busy lock (pool_bulk_sleep()).
+inline constexpr uint32_t kSvcLockSleepUs = 200;
 
 // ---- diagnostics ----
 struct SlowPathStats {
     uint64_t switches, self_recycles, chunks_dropped, over_100us;
     double max_switch_ns;
+    uint64_t lock_timeouts;       // pool-lock Try acquisitions that failed (switch path)
+    uint64_t backoff_drops;       // events dropped during an R2 backoff without trying
+    uint64_t cov_unlocked;        // discard ranges applied without the pool lock
+    uint64_t events_lost_demote;  // qualifying records lost mid-demotion (also in events_discarded)
+    uint32_t drain_max;           // longest closed-list drain (chunks in one acquisition)
+    uint32_t headroom;            // current dynamic free-chunk headroom
 };
 SlowPathStats slow_path_stats() noexcept;
 void reset_slow_path_stats() noexcept;
 
 // ---- test / internal hooks ----
+// Cold-path hooks for tests (nullptr / 0 in production; read with one relaxed/acquire load on slow
+// paths only, never on the hot path).
+// Every event dropped at a chunk switch (kind 0, seq = the sequence number it consumed) and every
+// qualifying record lost mid-demotion (kind 1, the record's seq): src = source thread track.
+inline std::atomic<void (*)(uint64_t src, uint64_t seq, int kind)> g_loss_test_hook{nullptr};
+// close_writing(): between the closed-list push and the unpublish of ThreadSlot::chunk.
+inline std::atomic<void (*)(uint32_t idx)> g_close_test_hook{nullptr};
+// A recycler right after taking a chunk whose bookkeeping runs outside the pool lock (registered
+// in Global::pending), before that bookkeeping.
+inline std::atomic<void (*)(uint32_t idx)> g_recycle_test_hook{nullptr};
+// Application-thread (Wait::Try) pool-lock acquisitions forced to fail, by site (TrySite bits).
+// TrySiteDiscardFlushDeep: discard ranges on entry to tier 2 or later (also TrySiteDiscardFlush).
+enum TrySite : uint32_t { TrySiteRecycle = 1, TrySiteDiscardFlush = 2, TrySiteDemoChunk = 4, TrySiteDiscardFlushDeep = 8 };
+inline std::atomic<uint32_t> g_try_fail_mask{0};
+
 // Suspends/resumes background tier maintenance (tests use this for deterministic checks).
 void service_pause(bool paused) noexcept;
 // Runs one maintenance pass synchronously on the calling thread.

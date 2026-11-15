@@ -103,13 +103,17 @@ TEST_CASE("r3: distinct flow points closer than the dedupe tolerance are all kep
     CHECK(m.flow_chain_size(G) == 10);
 
     // Re-sent copies (history after a reconnect, mapped 300 ns later / exactly / 40 ns earlier) are still dropped.
+    // Re-sent data always follows a HistoryBegin (connect history, snapshot file), which starts a new ingest epoch:
+    // points of one epoch are never tolerance copies of each other (see test_model_r5.cpp).
     Builder r;
+    r.history_begin(0);
     r.begin_events(100);
     r.zone(1, 0, 1, 0, 1000 + 30, 1100 + 30, {{2, F}});  // zone duplicate within tolerance (overlaps the original)
     r.zone(1, 0, 1, 0, 1150, 1250, {{2, F}});            // exact copy
     r.flow(2, G, 500000);                                  // exact copy
     r.flow(2, G, 500100 - 40);                             // late copy within tolerance
     r.end_events();
+    r.history_end();
     r3_ingest(m, r, src);
     CHECK(r3_track(m, 100).zone_count() == 1001);
     CHECK(m.flow_chain_size(F) == 1001);

@@ -39,9 +39,12 @@ namespace svkt::detail {
 // more resident memory. malloc_trim() would return it, but it walks all arenas holding their locks
 // for milliseconds and would stall application mallocs. On POSIX, buffers of kPageMin bytes or
 // more are therefore mapped from the OS directly and unmapped when freed (save / streaming threads
-// only; never an application thread). If mapping fails (e.g. vm.max_map_count) they fall back to
-// operator new; a 64-byte header records which. Smaller buffers, and all buffers on Windows (whose
-// heap decommits large free ranges itself), use operator new.
+// only; never an application thread), exactly round_up(bytes, page) of them: no in-band header (a
+// header would push every full 32 KiB chunk copy into a ninth page, +12.5% resident memory). If
+// mapping fails (e.g. vm.max_map_count) they fall back to an aligned operator new that returns a
+// pointer 64 bytes past a 128-byte boundary, which a mapping (page-aligned) never is: deallocate()
+// tells the two apart by the address alone. Smaller buffers, and all buffers on Windows (whose heap
+// decommits large free ranges itself), use operator new.
 void* snap_alloc_pages(size_t bytes) noexcept;  // platform pages, nullptr on failure
 void snap_free_pages(void* p, size_t bytes) noexcept;
 
@@ -53,33 +56,40 @@ struct SnapAllocator {
 #else
     static constexpr size_t kPageMin = 16 * 1024;
 #endif
-    static constexpr size_t kHeader = 64;
+    static constexpr size_t kFallbackAlign = 128;  // fallback block alignment
+    static constexpr size_t kFallbackOffset = 64;  // fallback pointer = block + 64 (never page-aligned)
 
     SnapAllocator() noexcept = default;
     template <class U>
     SnapAllocator(const SnapAllocator<U>&) noexcept {}
 
+    static bool paged(size_t bytes) noexcept { return bytes >= kPageMin && bytes <= (~size_t{0} >> 2); }
+    // Fallback of a page-sized request when mapping fails (public for tests).
+    static T* allocate_fallback(size_t bytes) {
+        unsigned char* base = static_cast<unsigned char*>(
+            ::operator new(bytes + kFallbackOffset, std::align_val_t{kFallbackAlign}));
+        return reinterpret_cast<T*>(base + kFallbackOffset);
+    }
+    static bool is_fallback(const T* p) noexcept {
+        return (reinterpret_cast<uintptr_t>(p) & (kFallbackAlign - 1)) == kFallbackOffset;
+    }
+
     T* allocate(size_t n) {
         const size_t bytes = n * sizeof(T);
-        if (bytes < kPageMin || bytes > (~size_t{0} >> 2)) return static_cast<T*>(::operator new(bytes));
-        const size_t total = bytes + kHeader;
-        unsigned char* base = static_cast<unsigned char*>(snap_alloc_pages(total));
-        const bool pages = base != nullptr;
-        if (!pages) base = static_cast<unsigned char*>(::operator new(total));
-        *reinterpret_cast<size_t*>(base) = pages ? 1 : 0;
-        return reinterpret_cast<T*>(base + kHeader);
+        if (!paged(bytes)) return static_cast<T*>(::operator new(bytes));
+        if (void* p = snap_alloc_pages(bytes)) return static_cast<T*>(p);
+        return allocate_fallback(bytes);
     }
     void deallocate(T* p, size_t n) noexcept {
         const size_t bytes = n * sizeof(T);
-        if (bytes < kPageMin || bytes > (~size_t{0} >> 2)) {
+        if (!paged(bytes)) {
             ::operator delete(p);
             return;
         }
-        unsigned char* base = reinterpret_cast<unsigned char*>(p) - kHeader;
-        if (*reinterpret_cast<size_t*>(base) == 1)
-            snap_free_pages(base, bytes + kHeader);
+        if (is_fallback(p))
+            ::operator delete(reinterpret_cast<unsigned char*>(p) - kFallbackOffset, std::align_val_t{kFallbackAlign});
         else
-            ::operator delete(base);
+            snap_free_pages(p, bytes);
     }
     template <class U>
     bool operator==(const SnapAllocator<U>&) const noexcept {
@@ -113,6 +123,13 @@ struct Snapshot {
     std::vector<OpenZoneInfo> open_zones;   // grouped per track, outermost first
     std::vector<CoverageInfo> coverage;
     std::vector<clk::Sample> clocks;        // retained clock log + a fresh sample
+    // Fiber metadata (DESIGN 1.8), both sorted by track. fibers_at_start: entries alive before the
+    // chunk copies (step 1). fibers: alive and ended-not-yet-reused entries after the copies (step 3b);
+    // a fiber referenced by the snapshot is alive iff listed alive here (Busy reads count as alive), or,
+    // while untracked_fibers != 0, possibly if its track has no slot. Memory: <= 2 x alive x ~88 B.
+    std::vector<FiberMetaRead> fibers_at_start;
+    std::vector<FiberMetaRead> fibers;
+    uint32_t untracked_fibers = 0;
     uint64_t records = 0;
     uint64_t duplicates = 0;
     uint64_t chunks_missed = 0;  // chunks recycled between listing and pinning (data moved on)
@@ -123,7 +140,8 @@ struct Snapshot {
 bool take_snapshot(Snapshot& out);
 
 // Test hook: when set, take_snapshot() calls it once after all chunks were copied and before the
-// tier coverage is computed (tests use it to run demotion at exactly that point). nullptr normally.
+// fiber table is read (step 3b) and the tier coverage is computed (tests use it to run demotion or
+// fiber churn at exactly that point). nullptr normally.
 inline std::atomic<void (*)()> g_snapshot_test_hook{nullptr};
 
 // ---------------------------------------------------------------------------------------
@@ -149,6 +167,10 @@ struct ChunkRef {
 };
 // Current (writing) chunks of all threads.
 std::vector<ChunkRef> list_writing(Global& g);
+// Pool lock held: slot i's current chunk if it is still that thread's writing chunk (validated
+// against the chunk header: state Writing, owner_track == the slot's track), else kNone. *gen gets
+// its generation, *owner (if non-null) its owner track.
+uint32_t writing_chunk_locked(const Global& g, uint32_t i, uint32_t* gen, uint64_t* owner) noexcept;
 // FIFO of `tier`, oldest first (listed in bounded batches; never holds the pool lock long).
 // demo (optional) receives the tier's demotion chunk ({kNone, 0} if none) as of the end of the
 // listing, read in the same pool-lock hold as its last batch. `urgent`: take the pool lock like an

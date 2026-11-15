@@ -7,6 +7,7 @@
 #include "server_hook.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdarg>
 #include <cstddef>
 #include <cstdio>
@@ -41,6 +42,19 @@ struct Tls {
 };
 constinit thread_local Tls tls{nullptr, TlsUninit, 0};
 constinit thread_local char tls_pending_name[64] = {};
+// Chunk-switch state of an application thread (trivially typed; DESIGN 1.3).
+struct TlsApp {
+    uint64_t deadline;       // spin deadline of this switch's Try acquisitions (clk::monotonic_ns)
+    uint64_t backoff_until;  // R2: single tries only (no spinning) before this (clk::monotonic_ns)
+    uint64_t backoff;        // current backoff (ns), 0 = none
+    bool copied;             // this switch started its one copying step (reclaim_step phase 2)
+    bool lock_failed;        // a Try acquisition failed during this switch
+    bool extra_used;         // the copy step's one extra spin budget was used (append_demoted)
+    bool in_backoff;         // R2: this switch runs inside the backoff window (single tries only)
+};
+constinit thread_local TlsApp tls_app{0, 0, 0, false, false, false, false};
+// Lock-polling sleeper of the calling thread (the service thread registers its timer).
+constinit thread_local os::ServiceTimer* tls_sleeper = nullptr;
 
 inline void bump(std::atomic<uint64_t>& c) noexcept {
     // single writer (the owner thread): plain load + store, no RMW
@@ -73,37 +87,64 @@ void atomic_max(std::atomic<uint64_t>& a, uint64_t v) noexcept {
 
 uint64_t now() noexcept { return clk::ticks(); }
 
+void pool_bulk_sleep() noexcept {
+    if (os::ServiceTimer* t = tls_sleeper) t->sleep_us(kSvcLockSleepUs);
+    else std::this_thread::sleep_for(std::chrono::microseconds(kSvcLockSleepUs));
+}
+
 uint8_t* chunk_data(const Global& g, uint32_t idx) noexcept {
     return g.pool + static_cast<size_t>(idx) * g.chunk_size;
 }
 
 // ---------------------------------------------------------------------------------------
-// Pool primitives (pool lock held)
+// Pool primitives
 // ---------------------------------------------------------------------------------------
-uint32_t pop_free_locked(Global& g) noexcept {
-    if (g.free_count == 0) return kNone;
-    uint32_t idx = g.free_stack[--g.free_count];
-    g.free_count_pub.store(g.free_count, std::memory_order_relaxed);
-    return idx;
+// Lock-free free stack (Treiber, ABA tag in the high 32 bits of free_head). Pop: any thread, no
+// lock. The acquire CAS pairs with the release CAS of the push (and the pops in between continue
+// its release sequence), so the popper sees the header reset and generation bump of the pusher.
+uint32_t pop_free(Global& g) noexcept {
+    uint64_t h = g.fl.free_head.load(std::memory_order_acquire);
+    for (;;) {
+        const uint32_t idx = static_cast<uint32_t>(h);
+        if (idx == kNone) return kNone;
+        const uint32_t nx = g.chunks[idx].link.load(std::memory_order_relaxed);
+        const uint64_t nh = (((h >> 32) + 1) << 32) | nx;
+        if (g.fl.free_head.compare_exchange_weak(h, nh, std::memory_order_acquire, std::memory_order_acquire)) {
+            g.fl.free_count.fetch_sub(1, std::memory_order_relaxed);
+            return idx;
+        }
+    }
+}
+
+// Pushes chunk idx (header already reset) onto the free stack. The count goes up first, so it
+// never transiently drops below the number of chunks on the stack (no underflow in pop_free).
+void free_push(Global& g, uint32_t idx) noexcept {
+    g.fl.free_count.fetch_add(1, std::memory_order_relaxed);
+    uint64_t h = g.fl.free_head.load(std::memory_order_relaxed);
+    for (;;) {
+        g.chunks[idx].link.store(static_cast<uint32_t>(h), std::memory_order_relaxed);
+        const uint64_t nh = (((h >> 32) + 1) << 32) | idx;
+        if (g.fl.free_head.compare_exchange_weak(h, nh, std::memory_order_release, std::memory_order_relaxed)) return;
+    }
 }
 
 void push_free_locked(Global& g, uint32_t idx) noexcept {
     ChunkHdr& c = g.chunks[idx];
-    c.state = ChunkState::Free;
-    c.owner_track = 0;
+    c.state.store(ChunkState::Free, std::memory_order_relaxed);
+    c.owner_track.store(0, std::memory_order_relaxed);
     c.prev = c.next = kNone;
     c.committed.store(0, std::memory_order_relaxed);
-    // a new generation: listings taken before cannot pin this chunk any more
+    // A new generation (invariant G: under the pool lock, before the push): listings taken before
+    // cannot pin this chunk any more, even once a writer re-opens it without the lock.
     c.generation.fetch_add(1, std::memory_order_relaxed);
-    g.free_stack[g.free_count++] = idx;
-    g.free_count_pub.store(g.free_count, std::memory_order_relaxed);
+    free_push(g, idx);
 }
 
 void fifo_push_locked(Global& g, uint32_t tier, uint32_t idx) noexcept {
     TierState& t = g.tiers[tier];
     ChunkHdr& c = g.chunks[idx];
     c.tier = static_cast<uint8_t>(tier);
-    c.state = ChunkState::Closed;
+    c.state.store(ChunkState::Closed, std::memory_order_relaxed);
     c.close_seq = ++g.close_seq;
     c.next = kNone;
     c.prev = t.tail;
@@ -127,21 +168,44 @@ void fifo_unlink_locked(Global& g, uint32_t tier, uint32_t idx) noexcept {
 
 namespace {
 
-// Pool-lock guard whose acquisition policy follows the caller: application threads (Wait::Try)
-// take the priority path, the service thread (Wait::Block) the polite bulk path.
+// Pool-lock guard whose acquisition policy follows the caller. Application threads (Wait::Try,
+// chunk-switch recycling): try_lock_until() the switch's spin deadline, never park; the caller
+// must check owns(). The service thread (Wait::Block): the polite bulk path (always owns).
 class PoolGuard {
 public:
-    PoolGuard(Global& g, Wait w) noexcept : m_(g.mu) {
-        if (w == Wait::Try) m_.lock();
-        else m_.lock_bulk();
+    PoolGuard(Global& g, Wait w, uint32_t site = TrySiteRecycle) noexcept : m_(g.mu) {
+        if (w == Wait::Block) {
+            m_.lock_bulk();
+            owns_ = true;
+            return;
+        }
+        owns_ = !(g_try_fail_mask.load(std::memory_order_relaxed) & site) && m_.try_lock_until(tls_app.deadline);
+        if (!owns_) {
+            // (A failed single try inside the R2 backoff window is counted as a backoff drop.)
+            if (!tls_app.in_backoff) g.switch_lock_timeouts.fetch_add(1, std::memory_order_relaxed);
+            tls_app.lock_failed = true;
+        }
     }
-    ~PoolGuard() { m_.unlock(); }
+    ~PoolGuard() {
+        if (owns_) m_.unlock();
+    }
+    bool owns() const noexcept { return owns_; }
     PoolGuard(const PoolGuard&) = delete;
     PoolGuard& operator=(const PoolGuard&) = delete;
 
 private:
     PoolMutex& m_;
+    bool owns_ = false;
 };
+
+// Effective budget of tier k: tier 0 lends the service's dynamic headroom to the free stack.
+uint32_t tier_budget(const Global& g, uint32_t k) noexcept {
+    const uint32_t b = g.tiers[k].budget;
+    if (k != 0) return b;
+    const uint32_t h = g.headroom.load(std::memory_order_relaxed);
+    return h >= b / 2 ? b - b / 2 : b - h;
+}
+uint32_t tier_count(const Global& g, uint32_t k) noexcept { return g.tiers[k].count.load(std::memory_order_relaxed); }
 
 // Oldest unpinned chunk of a tier FIFO (bounded walk), kNone if none. A pinned head (a reader is
 // copying it, for microseconds) is skipped rather than waited for by the recycling paths that only
@@ -178,18 +242,21 @@ void release_limbo_locked(Global& g) noexcept {
     }
 }
 
-void make_writing_locked(Global& g, ThreadSlot* t, uint32_t idx) noexcept {
+// Opens chunk idx for writing by t. The caller owns idx exclusively (just popped from the free
+// stack, or recycled by itself): no lock. Order: header (owner_track first), then state = Writing
+// (release), then ThreadSlot::chunk (release, last): a lister that loads the slot's chunk (acquire)
+// and then sees state == Writing with t's track knows the chunk is t's writing chunk.
+void make_writing(Global& g, ThreadSlot* t, uint32_t idx) noexcept {
     ChunkHdr& c = g.chunks[idx];
-    c.state = ChunkState::Writing;
+    c.owner_track.store(t->ctx.track.load(std::memory_order_relaxed), std::memory_order_relaxed);
     c.tier = 0;
-    c.owner_track = t->ctx.track.load(std::memory_order_relaxed);
     c.prev = c.next = kNone;
     c.levels = 0;
     c.nrec = 0;
     c.t_first = c.t_last = 0;
     c.committed.store(0, std::memory_order_relaxed);
-    ++g.tiers[0].count;
-    t->chunk = idx;
+    c.state.store(ChunkState::Writing, std::memory_order_release);
+    g.tiers[0].count.fetch_add(1, std::memory_order_relaxed);
     t->data = chunk_data(g, idx);
     t->committed = &c.committed;
     t->write_off = 0;
@@ -197,15 +264,25 @@ void make_writing_locked(Global& g, ThreadSlot* t, uint32_t idx) noexcept {
     t->chunk_levels = 0;
     t->chunk_nrec = 0;
     t->last_rec_off = 0;
+    t->chunk.store(idx, std::memory_order_release);
 }
 
-// Closes the thread's current chunk: non-empty -> tier-0 FIFO (data kept), empty -> free.
-// An empty chunk that a reader has pinned (snapshot / streamer between pin_chunk() and its
-// committed load) is closed into the FIFO as well instead of being freed: a pinned chunk is never
-// reused (it is recycled later like any other closed chunk, at no cost: it holds no record).
-void close_writing_locked(Global& g, ThreadSlot* t) noexcept {
-    uint32_t idx = t->chunk;
-    t->chunk = kNone;
+void atomic_max32(std::atomic<uint32_t>& a, uint32_t v) noexcept {
+    uint32_t cur = a.load(std::memory_order_relaxed);
+    while (v > cur && !a.compare_exchange_weak(cur, v, std::memory_order_relaxed)) {
+    }
+}
+
+// Closes the thread's current chunk without the pool lock (owner thread; must run with
+// t->in_write set, or after TlsDead: a recording signal handler must not re-enter it). The chunk
+// goes onto the closed list; the next pool-lock acquisition moves it into the tier-0 FIFO
+// (drain_closed_locked) in close order. It is pushed BEFORE ThreadSlot::chunk is un-published, so
+// it is never in neither place (a lister that no longer sees it as writing finds it through the
+// next drain; a fiber that migrated to another thread never shows a silent hole). Meanwhile the
+// slot may name a chunk that was drained, recycled and re-opened by another writer: listers
+// validate (see core.hpp).
+void close_writing(Global& g, ThreadSlot* t) noexcept {
+    const uint32_t idx = t->chunk.load(std::memory_order_relaxed);
     t->data = nullptr;
     t->committed = nullptr;
     t->write_off = 0;
@@ -217,28 +294,64 @@ void close_writing_locked(Global& g, ThreadSlot* t) noexcept {
     const uint32_t n = c.committed.load(std::memory_order_relaxed);
     if (n > 0) {
         // end-time range of the chunk from its first and last record (O(1))
+        const uint64_t owner = c.owner_track.load(std::memory_order_relaxed);
         const uint8_t* p = chunk_data(g, idx);
         rec::View v;
-        c.t_first = rec::decode(p, n, c.owner_track, v) ? rec::end_time(v) : 0;
-        c.t_last = (t->last_rec_off < n && rec::decode(p + t->last_rec_off, n - t->last_rec_off, c.owner_track, v))
+        c.t_first = rec::decode(p, n, owner, v) ? rec::end_time(v) : 0;
+        c.t_last = (t->last_rec_off < n && rec::decode(p + t->last_rec_off, n - t->last_rec_off, owner, v))
                        ? rec::end_time(v)
                        : c.t_first;
         if (c.t_last < c.t_first) c.t_last = c.t_first;
     }
-    if (n == 0 && c.pins.load(std::memory_order_acquire) == 0) {
-        --g.tiers[0].count;
-        push_free_locked(g, idx);
-    } else {
-        fifo_push_locked(g, 0, idx);  // still attributed to tier 0
-    }
+    uint32_t h = g.fl.closed_head.load(std::memory_order_relaxed);
+    do {
+        c.link.store(h, std::memory_order_relaxed);
+    } while (!g.fl.closed_head.compare_exchange_weak(h, idx, std::memory_order_release, std::memory_order_relaxed));
+    if (void (*hook)(uint32_t) = g_close_test_hook.load(std::memory_order_acquire)) hook(idx);
+    t->chunk.store(kNone, std::memory_order_release);
 }
+
+}  // namespace
+
+// PoolMutex acquire hook (pool lock held): the closed list -> tier-0 FIFO, in push order (the list
+// is LIFO; every drain takes everything pushed before its exchange, so the FIFO order is the order
+// of the pushes). An empty chunk is freed, unless a reader has pinned it (snapshot / streamer
+// between pin_chunk() and its committed load): then it is closed like the others (a pinned chunk is
+// never reused; it is recycled later at no cost, it holds no record).
+void drain_closed_locked(Global& g) noexcept {
+    if (g.fl.closed_head.load(std::memory_order_relaxed) == kNone) return;
+    uint32_t idx = g.fl.closed_head.exchange(kNone, std::memory_order_acquire);
+    uint32_t rev = kNone, n = 0;
+    while (idx != kNone) {
+        const uint32_t nx = g.chunks[idx].link.load(std::memory_order_relaxed);
+        g.chunks[idx].link.store(rev, std::memory_order_relaxed);
+        rev = idx;
+        idx = nx;
+        ++n;
+    }
+    for (idx = rev; idx != kNone;) {
+        ChunkHdr& c = g.chunks[idx];
+        const uint32_t nx = c.link.load(std::memory_order_relaxed);
+        c.link.store(kNone, std::memory_order_relaxed);
+        if (c.committed.load(std::memory_order_relaxed) == 0 && c.pins.load(std::memory_order_acquire) == 0) {
+            g.tiers[0].count.fetch_sub(1, std::memory_order_relaxed);
+            push_free_locked(g, idx);
+        } else {
+            fifo_push_locked(g, 0, idx);  // still attributed to tier 0
+        }
+        idx = nx;
+    }
+    atomic_max32(g.drain_max, n);
+}
+
+namespace {
 
 // Closes tier j's demotion chunk into the tier FIFO (caller holds tiers[j].mu and the pool lock).
 void close_demo_locked(Global& g, uint32_t j) noexcept {
     TierState& T = g.tiers[j];
     if (T.demo == kNone) return;
     if (T.demo_off == 0 && g.chunks[T.demo].pins.load(std::memory_order_acquire) == 0) {
-        --T.count;
+        T.count.fetch_sub(1, std::memory_order_relaxed);
         push_free_locked(g, T.demo);
     } else {  // (an empty pinned chunk is closed too: never reuse a pinned chunk)
         fifo_push_locked(g, j, T.demo);  // count unchanged: the demotion chunk is already attributed
@@ -251,9 +364,12 @@ void close_demo_locked(Global& g, uint32_t j) noexcept {
 inline uint8_t below_mask(uint8_t min_level) noexcept { return static_cast<uint8_t>((1u << min_level) - 1u); }
 
 // Credits `count` records of thread track `src` discarded on entry to `tier` (TierCoverage).
-// Pool lock held: the slot cannot be reused for another thread (attach_slow resets cov and stores
-// the new track under the pool lock) between the track check and the update.
-void cov_add_locked(Global& g, uint32_t tier, uint64_t src, uint64_t count, uint64_t t_first,
+// Normally under the pool lock: the slot cannot then be reused for another thread (attach_slow
+// resets cov and stores the new track under the pool lock) between the track check and the update.
+// An application thread that could not get the lock applies it anyway (never skip a discard range:
+// that would lower the floor of the next-younger tier, an over-claim). Then a slot being reused at
+// that very moment may get times older than its new thread's t_create, which snapshots clamp away.
+void cov_add(Global& g, uint32_t tier, uint64_t src, uint64_t count, uint64_t t_first,
                     uint64_t t_last) noexcept {
     if (!count || !src || is_fiber_track(src)) return;
     const uint32_t slot = static_cast<uint32_t>(src & (kMaxThreadsLimit - 1));
@@ -266,9 +382,10 @@ void cov_add_locked(Global& g, uint32_t tier, uint64_t src, uint64_t count, uint
     atomic_max(cv.t_last, t_last);
 }
 
-// Records of thread track `src` up to end time t aged out of the last tier (ThreadSlot::t_lost).
-// Pool lock held (see cov_add_locked).
-void lost_add_locked(Global& g, uint64_t src, uint64_t t) noexcept {
+// Records of thread track `src` up to end time t left the retained history (ThreadSlot::t_lost).
+// With or without the pool lock (see cov_add: a reused slot only gets an older time than any of
+// its own records, which has no effect).
+void lost_add(Global& g, uint64_t src, uint64_t t) noexcept {
     if (!src || is_fiber_track(src)) return;
     const uint32_t slot = static_cast<uint32_t>(src & (kMaxThreadsLimit - 1));
     if (slot >= g.max_threads) return;
@@ -278,8 +395,9 @@ void lost_add_locked(Global& g, uint64_t src, uint64_t t) noexcept {
 }
 
 // Discard bookkeeping for TierCoverage of a multi-source chunk, batched per source thread and
-// applied under one pool-lock hold (see cov_add_locked) at flush() or when the batch is full.
-// tier == kNone: records aged out of the last tier (lost_add_locked) instead.
+// applied under one pool-lock hold (see cov_add) at flush() or when the batch is full. An
+// application thread that cannot get the lock in time applies it without (cov_unlocked_updates).
+// tier == kNone: records that left the retained history (lost_add) instead.
 struct DiscardAcc {
     struct Entry {
         uint64_t src, count, t_first, t_last;
@@ -307,17 +425,30 @@ struct DiscardAcc {
     }
     void flush() noexcept {
         if (!n) return;
-        PoolGuard lk(g, w);
+        PoolGuard lk(g, w, TrySiteDiscardFlush | (tier != kNone && tier >= 2 ? TrySiteDiscardFlushDeep : 0u));
+        if (!lk.owns() && tier != kNone) g.cov_unlocked_updates.fetch_add(1, std::memory_order_relaxed);
         for (uint32_t i = 0; i < n; ++i) {
-            if (tier == kNone) lost_add_locked(g, e[i].src, e[i].t_last);
-            else cov_add_locked(g, tier, e[i].src, e[i].count, e[i].t_first, e[i].t_last);
+            if (tier == kNone) lost_add(g, e[i].src, e[i].t_last);
+            else cov_add(g, tier, e[i].src, e[i].count, e[i].t_first, e[i].t_last);
         }
         n = 0;
     }
 };
 
+// One more spin budget (kAppLockSpinNs from now) for the copy step of this chunk switch, at most
+// once per switch: a demotion-chunk handoff that fails mid-copy loses the rest of the chunk's
+// qualifying records (a hole inside the next tier's history).
+bool app_extra_budget() noexcept {
+    if (tls_app.extra_used) return false;
+    tls_app.extra_used = true;
+    const uint64_t d = clk::monotonic_ns() + kAppLockSpinNs;
+    if (d > tls_app.deadline) tls_app.deadline = d;
+    return true;
+}
+
 // Appends a record (rewritten with HAS_SRC|HAS_TRACK) to tier j's demotion chunk.
-// Caller holds g.tiers[j].mu. Returns false if no chunk could be obtained.
+// Caller holds g.tiers[j].mu. Returns false if no chunk could be obtained (or, Wait::Try, the pool
+// lock to close / install the demotion chunk).
 bool append_demoted(Global& g, uint32_t j, const rec::View& v, Wait w) noexcept {
     TierState& T = g.tiers[j];
     const bool had_src = (v.raw_flags & rec::kHasSrc) != 0;
@@ -327,26 +458,46 @@ bool append_demoted(Global& g, uint32_t j, const rec::View& v, Wait w) noexcept 
     if (new_size > rec::kMaxRecordSize || new_size > g.chunk_size) return false;
 
     if (T.demo == kNone || T.demo_off + new_size > g.chunk_size) {
-        {
-            PoolGuard lk(g, w);
-            close_demo_locked(g, j);
+        for (int attempt = 0;; ++attempt) {
+            PoolGuard lk(g, w, TrySiteDemoChunk);
+            if (lk.owns()) {
+                close_demo_locked(g, j);
+                break;
+            }
+            if (attempt > 0 || !app_extra_budget()) return false;
         }
-        uint32_t n = obtain_chunk(g, j, w);
+        const uint32_t n = obtain_chunk(g, j, w);
         if (n == kNone) return false;
-        PoolGuard lk(g, w);
         ChunkHdr& c = g.chunks[n];
-        c.state = ChunkState::Demotion;
-        c.tier = static_cast<uint8_t>(j);
-        c.owner_track = 0;
-        c.prev = c.next = kNone;
-        c.levels = 0;
-        c.nrec = 0;
-        c.t_first = ~0ull;
-        c.t_last = 0;
-        c.committed.store(0, std::memory_order_relaxed);
-        T.demo = n;
-        T.demo_off = 0;
-        ++T.count;
+        for (int attempt = 0;; ++attempt) {
+            PoolGuard lk(g, w, TrySiteDemoChunk);
+            if (lk.owns()) {
+                c.state.store(ChunkState::Demotion, std::memory_order_relaxed);
+                c.tier = static_cast<uint8_t>(j);
+                c.owner_track.store(0, std::memory_order_relaxed);
+                c.prev = c.next = kNone;
+                c.levels = 0;
+                c.nrec = 0;
+                c.t_first = ~0ull;
+                c.t_last = 0;
+                c.committed.store(0, std::memory_order_relaxed);
+                T.demo = n;
+                T.demo_off = 0;
+                T.count.fetch_add(1, std::memory_order_relaxed);
+                break;
+            }
+            if (attempt > 0 || !app_extra_budget()) {
+                // Give the chunk back without the lock. This thread owns it exclusively (popped
+                // free, or recycled: committed 0, generation already bumped under the lock and
+                // never published since), so it needs no new generation (invariant G).
+                c.state.store(ChunkState::Free, std::memory_order_relaxed);
+                c.owner_track.store(0, std::memory_order_relaxed);
+                c.prev = c.next = kNone;
+                c.committed.store(0, std::memory_order_relaxed);
+                free_push(g, n);
+                return false;
+            }
+        }
     }
     ChunkHdr& dc = g.chunks[T.demo];
     uint8_t* d = chunk_data(g, T.demo) + T.demo_off;
@@ -374,7 +525,7 @@ void demote_records(Global& g, uint32_t k, uint32_t idx, uint64_t owner, Wait w)
     const uint8_t* p = chunk_data(g, idx);
     const uint32_t n = g.chunks[idx].committed.load(std::memory_order_acquire);
     const uint8_t min_level = g.tiers[k + 1].min_level;
-    uint64_t demoted = 0, discarded = 0;
+    uint64_t demoted = 0, discarded = 0, lost_n = 0;
     rec::View v;
     DiscardAcc acc{g, k + 1, w};
     // Qualifying records that could not be appended (no chunk for tier k+1, overload) are lost,
@@ -391,11 +542,14 @@ void demote_records(Global& g, uint32_t k, uint32_t idx, uint64_t owner, Wait w)
             ++demoted;
         } else {
             ++discarded;
+            ++lost_n;
             lost.add(v.src, rec::end_time(v));
+            if (void (*hook)(uint64_t, uint64_t, int) = g_loss_test_hook.load(std::memory_order_acquire)) hook(v.src, v.seq, 1);
         }
     }
     acc.flush();
     lost.flush();
+    if (lost_n) g.events_lost_demote.fetch_add(lost_n, std::memory_order_relaxed);
     if (demoted) g.events_demoted.fetch_add(demoted, std::memory_order_relaxed);
     if (discarded) g.events_discarded.fetch_add(discarded, std::memory_order_relaxed);
 }
@@ -408,11 +562,38 @@ namespace {
 void take_for_recycle_locked(Global& g, uint32_t tier, uint32_t idx) noexcept {
     note_recycle_locked(g, tier, idx);
     fifo_unlink_locked(g, tier, idx);
-    --g.tiers[tier].count;
+    g.tiers[tier].count.fetch_sub(1, std::memory_order_relaxed);
     ChunkHdr& c = g.chunks[idx];
-    c.state = ChunkState::Recycling;
+    c.state.store(ChunkState::Recycling, std::memory_order_relaxed);
     c.generation.fetch_add(1, std::memory_order_relaxed);  // readers can no longer pin it
     g.recycles_in_flight.fetch_add(1, std::memory_order_relaxed);
+}
+
+// Registers the pending per-thread bookkeeping of a multi-source chunk taken for recycling (pool
+// lock held, same hold as the take): records out of `tier` up to t_last are lost (lost) or
+// discarded on entry to tier+1. take_snapshot() reads the active entries instead of waiting for the
+// recycle (Global::PendingRecycle). Returns the entry, or kNone if the table is full
+// (pending_overflow: snapshots then wait for those, bounded).
+uint32_t pending_add_locked(Global& g, uint32_t tier, bool lost, uint64_t t_last) noexcept {
+    for (uint32_t i = 0; i < Global::kPendingCap; ++i) {
+        Global::PendingRecycle& e = g.pending[i];
+        if (e.active.load(std::memory_order_relaxed) != 0) continue;
+        e.tier = tier;
+        e.lost = lost ? 1 : 0;
+        e.t_last = t_last;
+        e.active.store(1, std::memory_order_relaxed);
+        return i;
+    }
+    g.pending_overflow.fetch_add(1, std::memory_order_relaxed);
+    return kNone;
+}
+// The bookkeeping registered by pending_add_locked() was applied (no lock needed).
+void pending_done(Global& g, uint32_t i) noexcept {
+    if (i == kNone) g.pending_overflow.fetch_sub(1, std::memory_order_release);
+    else g.pending[i].active.store(0, std::memory_order_release);
+}
+void recycle_test_hook(uint32_t idx) noexcept {
+    if (void (*hook)(uint32_t) = g_recycle_test_hook.load(std::memory_order_acquire)) hook(idx);
 }
 
 // End of a recycle started under the pool lock: the records were copied / accounted for.
@@ -455,21 +636,25 @@ ReclaimResult reclaim_step(Global& g, uint32_t tier, Wait w, uint32_t* freed) no
         uint32_t nrec;
         bool unqualified = false;
         bool scan_lost = false;  // last tier, multi-source head: per-thread t_lost needs a scan
+        bool pend_reg = false;   // multi-source bookkeeping after the take: registered pending
+        uint32_t pend = kNone;
         {
             PoolGuard lk(g, w);
+            if (!lk.owns()) return ReclaimResult::Failed;
             idx = oldest_unpinned_locked(g, tier);
             if (idx == kNone) return ReclaimResult::Failed;
             ChunkHdr& c = g.chunks[idx];
             nrec = c.nrec;
             unqualified = has_next && (c.levels & static_cast<uint8_t>(~below_mask(next_min))) == 0;
-            const bool long_scan = c.owner_track == 0 && c.committed.load(std::memory_order_relaxed) > kAppDemoteMaxBytes;
+            const uint64_t c_owner = c.owner_track.load(std::memory_order_relaxed);
+            const bool long_scan = c_owner == 0 && c.committed.load(std::memory_order_relaxed) > kAppDemoteMaxBytes;
             if (has_next && !unqualified) {
                 idx = kNone;  // needs the next tier: phase 2
             } else if (w == Wait::Try && unqualified && long_scan) {
                 return ReclaimResult::Failed;  // header scan too long for an application thread
             } else {
-                owner = c.owner_track;
-                if (unqualified) cov_add_locked(g, tier + 1, owner, nrec, c.t_first, c.t_last);
+                owner = c_owner;
+                if (unqualified) cov_add(g, tier + 1, owner, nrec, c.t_first, c.t_last);
                 // Out of the last tier: the thread's history now starts after these records. Also
                 // for an out-of-order recycle behind a pinned head: that leaves older records
                 // retained, so this under-claims their coverage, but over-claiming (a range over
@@ -477,19 +662,25 @@ ReclaimResult reclaim_step(Global& g, uint32_t tier, Wait w, uint32_t* freed) no
                 // An application thread skips the scan of a large demotion chunk (that thread's
                 // coverage may then claim a little too much; never with the default chunk size).
                 if (!has_next) {
-                    if (owner) lost_add_locked(g, owner, c.t_last);
+                    if (owner) lost_add(g, owner, c.t_last);
                     else scan_lost = !(w == Wait::Try && long_scan);
+                }
+                if (owner == 0 && (unqualified || scan_lost)) {
+                    pend = pending_add_locked(g, tier, !has_next, c.t_last);
+                    pend_reg = true;
                 }
                 take_for_recycle_locked(g, tier, idx);
             }
         }
         if (idx != kNone) {
+            if (pend_reg) recycle_test_hook(idx);
             if (unqualified) {
                 discard_unqualified(g, tier + 1, idx, owner, nrec, w);
             } else {
                 if (scan_lost) discard_unqualified(g, kNone, idx, 0, 0, w);
                 g.events_discarded.fetch_add(nrec, std::memory_order_relaxed);  // oldest data of the last tier
             }
+            if (pend_reg) pending_done(g, pend);
             finish_recycle(g, idx);
             *freed = idx;
             return ReclaimResult::Freed;
@@ -497,12 +688,13 @@ ReclaimResult reclaim_step(Global& g, uint32_t tier, Wait w, uint32_t* freed) no
     }
 
     // Phase 2: (some) records qualify for the next tier -> its mutex is needed.
-    std::unique_lock<std::mutex> tl(g.tiers[tier + 1].mu, std::defer_lock);
+    std::mutex& tm = g.tiers[tier + 1].mu;
     if (w == Wait::Try) {
-        if (!tl.try_lock()) return ReclaimResult::Failed;
+        if (!tm.try_lock()) return ReclaimResult::Failed;
     } else {
-        tl.lock();
+        polite_lock(tm);  // R1: never parks (an application thread may hold it for its copy step)
     }
+    std::unique_lock<std::mutex> tl(tm, std::adopt_lock);
     uint32_t idx;
     uint64_t owner;
     uint32_t nrec;
@@ -519,6 +711,7 @@ ReclaimResult reclaim_step(Global& g, uint32_t tier, Wait w, uint32_t* freed) no
     // they fail instead (obtain_chunk falls back).
     {
         PoolGuard lk(g, w);
+        if (!lk.owns()) return ReclaimResult::Failed;
         idx = g.tiers[tier].head;
         if (idx == kNone) return ReclaimResult::Failed;
         ChunkHdr& c = g.chunks[idx];
@@ -542,22 +735,28 @@ ReclaimResult reclaim_step(Global& g, uint32_t tier, Wait w, uint32_t* freed) no
             // the FIFO in time order.
             close_demo_locked(g, tier + 1);
             fifo_unlink_locked(g, tier, idx);
-            --g.tiers[tier].count;
+            g.tiers[tier].count.fetch_sub(1, std::memory_order_relaxed);
             fifo_push_locked(g, tier + 1, idx);
-            ++g.tiers[tier + 1].count;
+            g.tiers[tier + 1].count.fetch_add(1, std::memory_order_relaxed);
             g.events_demoted.fetch_add(nrec, std::memory_order_relaxed);
             return ReclaimResult::Moved;
         }
         if (pinned && w == Wait::Try) return ReclaimResult::Failed;
+        // An application thread copies (or scans) at most one chunk per chunk switch: the nested
+        // recycling for the copy's destination chunk may only pop, move whole, discard
+        // single-source chunks or drop (bounded work per switch).
+        if (w == Wait::Try && tls_app.copied) return ReclaimResult::Failed;
         unqualified = (c.levels & static_cast<uint8_t>(~below_mask(next_min))) == 0;
+        owner = c.owner_track.load(std::memory_order_relaxed);
         // Application threads (reserve exhausted) copy at most kAppDemoteMaxBytes per step: a
         // larger chunk is left to the service thread (the caller falls back to dropping).
-        if (too_big_for_app && !(unqualified && c.owner_track != 0)) return ReclaimResult::Failed;
-        owner = c.owner_track;
-        if (unqualified) cov_add_locked(g, tier + 1, owner, nrec, c.t_first, c.t_last);
+        if (too_big_for_app && !(unqualified && owner != 0)) return ReclaimResult::Failed;
+        if (unqualified) cov_add(g, tier + 1, owner, nrec, c.t_first, c.t_last);
         take_for_recycle_locked(g, tier, idx);
     }
-    // Scan + copy without the pool lock (bounded: one chunk; only reads the chunk).
+    if (w == Wait::Try) tls_app.copied = true;
+    // Scan + copy without the pool lock (bounded: one chunk; only reads the chunk). The discard
+    // bookkeeping is applied before tiers[tier+1].mu is released (snapshot barrier).
     if (unqualified) discard_unqualified(g, tier + 1, idx, owner, nrec, w);
     else demote_records(g, tier, idx, owner, w);
     if (pinned) {
@@ -580,9 +779,12 @@ uint32_t obtain_chunk(Global& g, uint32_t min_tier, Wait w) noexcept {
         uint32_t cand[kMaxTiers + 2];
         uint32_t nc = 0;
         {
+            uint32_t f = pop_free(g);
+            if (f != kNone) return f;
             PoolGuard lk(g, w);
+            if (!lk.owns()) break;  // (Wait::Try) the lock holder is slow: drop instead, below
             if (g.limbo_head != kNone) release_limbo_locked(g);
-            uint32_t f = pop_free_locked(g);
+            f = pop_free(g);
             if (f != kNone) return f;
             auto add = [&](uint32_t j) {
                 for (uint32_t i = 0; i < nc; ++i)
@@ -591,7 +793,7 @@ uint32_t obtain_chunk(Global& g, uint32_t min_tier, Wait w) noexcept {
             };
             // 1. over-budget tiers, highest first (the last tier is the cheapest: no demotion)
             for (uint32_t j = last + 1; j-- > min_tier;)
-                if (g.tiers[j].count > g.tiers[j].budget) add(j);
+                if (tier_count(g, j) > tier_budget(g, j)) add(j);
             // 2. the oldest data of the tier being fed, 3. the last tier (never needs a tier lock)
             add(min_tier);
             add(last);
@@ -617,8 +819,10 @@ uint32_t reclaim_drop(Global& g, uint32_t min_tier) noexcept {
     uint32_t idx = kNone;
     uint32_t nrec = 0;
     bool scan_lost = false;
+    uint32_t pend = kNone;
     {
-        std::lock_guard<PoolMutex> lk(g.mu);
+        PoolGuard lk(g, Wait::Try);
+        if (!lk.owns()) return kNone;
         for (uint32_t j = g.ntiers; j-- > min_tier && idx == kNone;) {
             idx = oldest_unpinned_locked(g, j);
             if (idx == kNone) continue;
@@ -627,21 +831,30 @@ uint32_t reclaim_drop(Global& g, uint32_t min_tier) noexcept {
             // coverage must not claim this time any more (see reclaim_step phase 1).
             {
                 const ChunkHdr& h = g.chunks[idx];
-                if (h.owner_track) lost_add_locked(g, h.owner_track, h.t_last);
-                else scan_lost = h.committed.load(std::memory_order_relaxed) <= kAppDemoteMaxBytes;
+                const uint64_t ho = h.owner_track.load(std::memory_order_relaxed);
+                if (ho) {
+                    lost_add(g, ho, h.t_last);
+                } else {
+                    scan_lost = h.committed.load(std::memory_order_relaxed) <= kAppDemoteMaxBytes;
+                    if (scan_lost) pend = pending_add_locked(g, j, true, h.t_last);
+                }
             }
             note_recycle_locked(g, j, idx);
             fifo_unlink_locked(g, j, idx);
-            --g.tiers[j].count;
+            g.tiers[j].count.fetch_sub(1, std::memory_order_relaxed);
             ChunkHdr& c = g.chunks[idx];
-            c.state = ChunkState::Recycling;
+            c.state.store(ChunkState::Recycling, std::memory_order_relaxed);
             c.generation.fetch_add(1, std::memory_order_relaxed);
             g.recycles_in_flight.fetch_add(1, std::memory_order_relaxed);
             nrec = c.nrec;
         }
     }
     if (idx == kNone) return kNone;
-    if (scan_lost) discard_unqualified(g, kNone, idx, 0, 0, Wait::Try);
+    if (scan_lost) {
+        recycle_test_hook(idx);
+        discard_unqualified(g, kNone, idx, 0, 0, Wait::Try);
+        pending_done(g, pend);
+    }
     g.events_discarded.fetch_add(nrec, std::memory_order_relaxed);
     g.chunks_dropped.fetch_add(1, std::memory_order_relaxed);
     finish_recycle(g, idx);
@@ -660,7 +873,7 @@ void maintain_tiers(Global& g) noexcept {
                     to_free = kNone;
                 }
                 if (g.limbo_head != kNone) release_limbo_locked(g);
-                if (g.tiers[k].count <= g.tiers[k].budget) break;
+                if (tier_count(g, k) <= tier_budget(g, k)) break;
             }
             uint32_t idx = kNone;
             ReclaimResult r = reclaim_step(g, k, Wait::Block, &idx);
@@ -677,25 +890,26 @@ void maintain_tiers(Global& g) noexcept {
 bool pin_chunk(Global& g, uint32_t idx, uint32_t gen, ChunkInfo* info) noexcept {
     BulkLock lk(g.mu);
     ChunkHdr& c = g.chunks[idx];
+    // Generation first (invariant G): a chunk re-opened since the listing has a new one, and its
+    // other fields may be written without the lock by its new writer.
     if (c.generation.load(std::memory_order_relaxed) != gen) return false;
-    if (c.state == ChunkState::Free || c.state == ChunkState::Recycling) return false;
+    const ChunkState st = c.state.load(std::memory_order_acquire);
+    if (st == ChunkState::Free || st == ChunkState::Recycling) return false;
     c.pins.fetch_add(1, std::memory_order_acq_rel);
     if (info) {
-        info->owner_track = c.owner_track;
-        info->close_seq = (c.state == ChunkState::Closed) ? c.close_seq : 0;
+        info->owner_track = c.owner_track.load(std::memory_order_relaxed);
+        info->close_seq = (st == ChunkState::Closed) ? c.close_seq : 0;
         info->tier = c.tier;
-        info->state = c.state;
+        info->state = st;
     }
     return true;
 }
 
+// No system call: a wake-up (futex / event) can hand the caller's CPU to the woken service thread
+// (above-normal priority) and leave the caller waiting for a whole scheduling round (measured:
+// tens of milliseconds on Windows under CPU contention). The service thread polls svc_need.
 void wake_service(Global& g) noexcept {
-    if (g.svc_wake_hint.exchange(true, std::memory_order_acq_rel)) return;  // already requested
-    {
-        std::lock_guard<std::mutex> lk(g.svc_mu);
-        g.svc_wake = true;
-    }
-    g.svc_cv.notify_one();
+    if (!g.svc_need.load(std::memory_order_relaxed)) g.svc_need.store(true, std::memory_order_relaxed);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -707,7 +921,7 @@ void bury_locked(Global& g, ThreadSlot& s) noexcept {
     GraveEntry& e = g.grave[g.grave_head];
     e.track = s.ctx.track.load(std::memory_order_relaxed);
     e.os_tid = s.os_tid;
-    e.t_create = s.t_create;
+    e.t_create = s.t_create.load(std::memory_order_relaxed);
     e.t_exit = s.t_exit;
     std::memcpy(e.name, s.name, sizeof e.name);
     g.grave_head = (g.grave_head + 1) % g.grave_cap;
@@ -739,6 +953,9 @@ void on_thread_exit(void* v) {
     }
     t->cur = &t->ctx;
     if (g_process_exiting.load(std::memory_order_acquire)) return;
+    // Lock-free (TlsDead is set: a recording signal handler cannot re-enter it): the chunk is closed
+    // even if the bounded wait below gives up.
+    close_writing(*g, t);
     // Bounded wait for the pool lock: during process teardown another thread may have been
     // killed while holding it; never hang the exit path.
     std::unique_lock<PoolMutex> lk(g->mu, std::defer_lock);
@@ -746,7 +963,6 @@ void on_thread_exit(void* v) {
         if (i > 200000) return;
         std::this_thread::yield();
     }
-    close_writing_locked(*g, t);
     t->t_exit = now();
     t->state.store(SlotState::Exited, std::memory_order_relaxed);
     g->exited_q[(g->exited_head + g->exited_count) % g->max_threads] = t->index;
@@ -812,6 +1028,7 @@ ThreadSlot* attach_slow(bool count_drop) noexcept {
         t->cur = &t->ctx;
         ctx_reset(&t->ctx, track);
         t->fiber_next = t->fiber_end = 0;
+        t->fiber_slot_base = 0;
         t->exit_hook_lost.store(false, std::memory_order_relaxed);
         for (TierCov& cv : t->cov) {
             cv.discarded.store(0, std::memory_order_relaxed);
@@ -820,13 +1037,13 @@ ThreadSlot* attach_slow(bool count_drop) noexcept {
         }
         t->t_lost.store(0, std::memory_order_relaxed);
         t->os_tid = tid;
-        t->t_create = t_now;
+        t->t_create.store(t_now, std::memory_order_relaxed);
         t->t_exit = 0;
         std::memcpy(t->name, name, sizeof name);
         ++t->name_version;
-        t->chunk = kNone;
-        uint32_t c = pop_free_locked(*g);
-        if (c != kNone) make_writing_locked(*g, t, c);
+        t->chunk.store(kNone, std::memory_order_relaxed);
+        uint32_t c = pop_free(*g);
+        if (c != kNone) make_writing(*g, t, c);
         else {
             t->data = nullptr;
             t->committed = nullptr;
@@ -854,7 +1071,8 @@ inline ThreadSlot* slot_or_attach_quiet() noexcept {
     return attach_slow(false);
 }
 
-// Chunk handoff (short pool lock). Called inside the reentrancy guard.
+// Chunk handoff (lock-free in the common case, see switch_chunk_impl). Called inside the
+// reentrancy guard.
 bool switch_chunk_impl(Global& g, ThreadSlot* t) noexcept;
 SVKT_NOINLINE bool switch_chunk(Global& g, ThreadSlot* t) noexcept {
     if (t->exit_hook_lost.load(std::memory_order_relaxed)) {
@@ -869,27 +1087,57 @@ SVKT_NOINLINE bool switch_chunk(Global& g, ThreadSlot* t) noexcept {
     if (static_cast<double>(dt) * g.ns_per_tick > 100000.0) g.switch_over_100us.fetch_add(1, std::memory_order_relaxed);
     return ok;
 }
+// Never parks, sleeps, yields, makes a syscall or waits for another thread to be scheduled
+// (DESIGN 1.3). Common case without the pool lock: close onto the closed list, pop the free stack.
+// Only when the free stack is empty does the thread recycle a chunk itself, spinning at most
+// kAppLockSpinNs in total for the pool lock (plus one extra budget for its copy step, see
+// append_demoted) and copying at most one chunk of at most kAppDemoteMaxBytes; if that fails the
+// event is dropped (accounted by the caller) and the thread backs off (R2): until
+// tls_app.backoff_until it does not spin; each Try site makes exactly one try (no spin, no extra
+// copy budget before the lock was obtained), so a descheduled lock holder cannot make every
+// following event spin, and the drops end as soon as the holder has released the lock (a
+// successful switch ends the window).
 bool switch_chunk_impl(Global& g, ThreadSlot* t) noexcept {
-    uint32_t got;
-    bool low;
-    {
-        std::lock_guard<PoolMutex> lk(g.mu);
-        close_writing_locked(g, t);
-        got = pop_free_locked(g);
-        if (got != kNone) make_writing_locked(g, t, got);
-        low = g.free_count < g.reserve;
-    }
-    if (low) wake_service(g);
+    close_writing(g, t);
+    uint32_t got = pop_free(g);
+    if (g.fl.free_count.load(std::memory_order_relaxed) < g.reserve + g.headroom.load(std::memory_order_relaxed))
+        wake_service(g);
     if (got == kNone) {
-        // Reserve exhausted (burst faster than the service thread): recycle one chunk ourselves.
+        const uint64_t t0 = clk::monotonic_ns();
+        // Free stack empty (burst faster than the service thread): recycle one chunk ourselves.
         // Never blocks on a tier mutex (Wait::Try): if the service thread is demoting, the oldest
-        // chunk of the last tier is dropped instead; bounded work (one chunk scan per tier).
-        g.switch_self_recycle.fetch_add(1, std::memory_order_relaxed);
+        // chunk of the highest tier is dropped instead.
+        // R2: inside the backoff window the deadline has passed already, so every Try site makes
+        // exactly one try. The copy step's extra budget (append_demoted) stays available: it is
+        // only reached after this switch obtained the lock, i.e. the slow holder has released it,
+        // and it keeps a demotion that is already under way from losing the rest of its chunk.
+        const bool in_backoff = t0 < tls_app.backoff_until;
+        tls_app.in_backoff = in_backoff;
+        tls_app.deadline = in_backoff ? t0 : t0 + kAppLockSpinNs;
+        tls_app.copied = false;
+        tls_app.lock_failed = false;
+        tls_app.extra_used = false;
         got = obtain_chunk(g, 0, Wait::Try);
+        tls_app.in_backoff = false;
+        if (!in_backoff || got != kNone) g.switch_self_recycle.fetch_add(1, std::memory_order_relaxed);
+        if (in_backoff) {
+            // A miss keeps the window (no doubling: single tries are cheap); a success ends it,
+            // since the holder that made the earlier spin fail is gone.
+            if (got == kNone) {
+                g.switch_backoff_drops.fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
+            if (!tls_app.lock_failed) tls_app.backoff_until = 0;
+        } else if (tls_app.lock_failed) {
+            const uint64_t b = std::clamp<uint64_t>(tls_app.backoff * 2, kAppBackoffMinNs, kAppBackoffMaxNs);
+            tls_app.backoff = b;
+            tls_app.backoff_until = clk::monotonic_ns() + b;
+        } else {
+            tls_app.backoff = 0;
+        }
         if (got == kNone) return false;
-        std::lock_guard<PoolMutex> lk(g.mu);
-        make_writing_locked(g, t, got);
     }
+    make_writing(g, t, got);
     return true;
 }
 
@@ -900,6 +1148,8 @@ SVKT_NOINLINE bool emit_new_chunk(ThreadSlot* t, uint32_t size) noexcept {
     if (!g || size > g->chunk_size || !switch_chunk(*g, t)) {
         ++t->seq;  // the lost record consumes a sequence number (visible as a gap)
         bump(t->n_dropped_no_chunk);
+        if (void (*hook)(uint64_t, uint64_t, int) = g_loss_test_hook.load(std::memory_order_acquire))
+            hook(t->ctx.track.load(std::memory_order_relaxed), t->seq, 0);
         std::atomic_signal_fence(std::memory_order_seq_cst);
         t->in_write = 0;
         return false;
@@ -1005,9 +1255,13 @@ SVKT_HOT_INLINE uint32_t loc_id(const SourceLoc& loc) noexcept {
 
 inline bool level_on(uint8_t level) noexcept { return level >= g_gate.load(std::memory_order_relaxed); }
 
-// Track field for non-zone events: the current context's track if it is not the thread's own.
-inline uint64_t cur_track_field(ThreadSlot* t) noexcept {
-    return t->cur == &t->ctx ? 0 : t->cur->track.load(std::memory_order_relaxed);
+// Track field for non-zone events: the current context's track if it is not the thread's own. A
+// record in an entered fiber also notes its level in the fiber's levels_seen (FiberEnd level).
+SVKT_HOT_INLINE uint64_t cur_track_field(ThreadSlot* t, uint8_t level) noexcept {
+    Context* c = t->cur;
+    if (c == &t->ctx) return 0;
+    fiber_saw(c, level);
+    return c->track.load(std::memory_order_relaxed);
 }
 
 inline uint16_t clamp_depth(uint32_t d) noexcept { return d >= 0xFFFEu ? static_cast<uint16_t>(0xFFFE) : static_cast<uint16_t>(d); }
@@ -1042,6 +1296,8 @@ SVKT_HOT_INLINE void end_common(ZoneState& z, const uint8_t* pl, uint32_t pl_len
         track_field = 0;
     } else if (c->kind == CtxKind::Fiber && same_track && c->owner.load(std::memory_order_relaxed) == t->index + 1) {
         c->depth.store(z.depth, std::memory_order_relaxed);
+        // (entered fiber: fiber_enter() noted Normal already, only Important+ zones need noting)
+        if (z.level >= proto::kLevelImportant) [[unlikely]] fiber_saw(c, z.level);
         track_field = z.track;
     } else {
         // Thread-context zone that ended elsewhere (crossed a co_await): don't touch ctx (the
@@ -1051,6 +1307,7 @@ SVKT_HOT_INLINE void end_common(ZoneState& z, const uint8_t* pl, uint32_t pl_len
         // are not one level deeper (and standalone flows do not bind to it).
         flags |= proto::flags::CrossContext;
         track_field = z.track;
+        if (same_track && c->kind == CtxKind::Fiber) fiber_saw(c, z.level);
         if (same_track && z.depth < c->open_cap) {
             uint64_t expected = z.t_begin;
             c->open[z.depth].t_begin.compare_exchange_strong(expected, z.t_begin | kOpenXEnd, std::memory_order_relaxed);
@@ -1087,6 +1344,9 @@ void zone_begin_fiber(ZoneState& z, const SourceLoc& loc, Fiber& fiber) noexcept
         z.ctx = nullptr;
         return;
     }
+    // Noted at the begin (not in end_common): a zone that ends after its fiber's entry was reused
+    // never marks the new fiber.
+    fiber_saw(c, level);
     begin_on(z, c, loc_id(loc), level, 1);
 }
 
@@ -1102,7 +1362,7 @@ void instant(const SourceLoc& loc, const Payload* p) noexcept {
     const uint32_t id = loc_id(loc);
     uint64_t body[1] = {now()};
     emit(t, proto::Rec::Instant, level, p ? p->flags : 0, clamp_depth(t->cur->depth.load(std::memory_order_relaxed)), id,
-         cur_track_field(t), body, 8, p ? p->buf : nullptr, p ? p->len : 0);
+         cur_track_field(t, level), body, 8, p ? p->buf : nullptr, p ? p->len : 0);
 }
 
 void counter(const SourceLoc& loc, double value, std::string_view runtime_name) noexcept {
@@ -1117,7 +1377,7 @@ void counter(const SourceLoc& loc, double value, std::string_view runtime_name) 
     const uint64_t ts = now();
     std::memcpy(body, &ts, 8);
     std::memcpy(body + 8, &value, 8);
-    emit(t, proto::Rec::Counter, level, p.flags, 0, id, cur_track_field(t), body, 16, p.buf, p.len);
+    emit(t, proto::Rec::Counter, level, p.flags, 0, id, cur_track_field(t, level), body, 16, p.buf, p.len);
 }
 
 namespace {
@@ -1139,7 +1399,7 @@ void message_impl(const SourceLoc& loc, std::string_view text, bool truncated) n
     const uint32_t color = loc.color;
     std::memcpy(body + 8, &color, 4);
     emit(t, proto::Rec::Message, level, truncated ? proto::flags::Truncated : 0,
-         clamp_depth(t->cur->depth.load(std::memory_order_relaxed)), id, cur_track_field(t), body, 16, pl,
+         clamp_depth(t->cur->depth.load(std::memory_order_relaxed)), id, cur_track_field(t, level), body, 16, pl,
          static_cast<uint32_t>(3 + n));
 }
 }  // namespace
@@ -1182,7 +1442,7 @@ void frame(const SourceLoc& loc) noexcept {
     if (!t) return;
     const uint32_t id = loc_id(loc);
     uint64_t body[1] = {now()};
-    emit(t, proto::Rec::Frame, level, 0, 0, id, cur_track_field(t), body, 8, nullptr, 0);
+    emit(t, proto::Rec::Frame, level, 0, 0, id, cur_track_field(t, level), body, 8, nullptr, 0);
 }
 
 void flow(const SourceLoc& loc, uint8_t phase, uint64_t flow_id) noexcept {
@@ -1200,7 +1460,7 @@ void flow(const SourceLoc& loc, uint8_t phase, uint64_t flow_id) noexcept {
     std::memcpy(body, &ts, 8);
     std::memcpy(body + 8, &flow_id, 8);
     body[16] = phase;
-    emit(t, proto::Rec::Flow, level, 0, depth, id, cur_track_field(t), body, 24, nullptr, 0);
+    emit(t, proto::Rec::Flow, level, 0, depth, id, cur_track_field(t, level), body, 24, nullptr, 0);
 }
 
 // Payload builders are inline in svkt.hpp; their constants must match the record format.
@@ -1216,6 +1476,10 @@ static_assert(kPlTruncated == proto::flags::Truncated);
 // Fibers
 // ---------------------------------------------------------------------------------------
 static_assert(sizeof(Context) <= 64, "Fiber::fallback_ too small for Context");
+
+SVKT_NOINLINE void fiber_saw_slow(Context* c, uint8_t bit) noexcept {
+    c->levels_seen.fetch_or(bit, std::memory_order_relaxed);
+}
 
 namespace {
 void fiber_meta_begin(FiberEntry& e) noexcept {
@@ -1235,7 +1499,105 @@ void fiber_store_name(FiberEntry& e, std::string_view name) noexcept {
         e.name_words[i].store(w, std::memory_order_relaxed);
     }
 }
+void fiber_load_name(const FiberEntry& e, char (&out)[49]) noexcept {
+    for (int w = 0; w < 6; ++w) {
+        const uint64_t v = e.name_words[w].load(std::memory_order_relaxed);
+        std::memcpy(out + w * 8, &v, 8);
+    }
+    out[48] = '\0';
+}
 }  // namespace
+
+FiberRead read_fiber_entry(Global& g, uint32_t idx, FiberMetaRead& out, bool may_yield) noexcept {
+    const FiberEntry& e = g.fibers[idx];
+    const std::atomic<uint32_t>& state = g.fiber_state[idx];
+    // may_yield: 64 attempts yielding while a write is in progress, then 8 more 100 us apart (a writer
+    // preempted inside its write section, e.g. ~Fiber on an oversubscribed machine).
+    const int attempts = may_yield ? 72 : 4;
+    for (int attempt = 0; attempt < attempts; ++attempt) {
+        const uint32_t st = state.load(std::memory_order_acquire);
+        if (st != FiberAlive && st != FiberEnded) return FiberRead::Absent;
+        const uint32_t s1 = e.meta_seq.load(std::memory_order_acquire);
+        if (s1 & 1u) {
+            if (may_yield) {
+                if (attempt < 64) std::this_thread::yield();
+                else std::this_thread::sleep_for(std::chrono::microseconds(100));
+            }
+            continue;
+        }
+        out.track = e.track.load(std::memory_order_relaxed);
+        out.parent = e.parent.load(std::memory_order_relaxed);
+        out.t_create = e.t_create.load(std::memory_order_relaxed);
+        out.t_end = e.t_end.load(std::memory_order_relaxed);
+        fiber_load_name(e, out.name);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (e.meta_seq.load(std::memory_order_relaxed) != s1 || state.load(std::memory_order_relaxed) != st) continue;
+        out.alive = st == FiberAlive && out.t_end == 0;
+        out.busy = false;
+        return FiberRead::Ok;
+    }
+    // Never validated. Alive (acquire, pairs with the release store of Alive after the claim): the
+    // track was written while Claiming and stays until the entry is Ended and claimed again, which
+    // the second state load rules out.
+    if (state.load(std::memory_order_acquire) == FiberAlive) {
+        const uint64_t track = e.track.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (state.load(std::memory_order_relaxed) == FiberAlive) {
+            out = FiberMetaRead{};
+            out.track = track;
+            out.alive = true;
+            out.busy = true;
+            return FiberRead::Busy;
+        }
+    }
+    return FiberRead::Absent;
+}
+
+// FiberEnd record (record.hpp, DESIGN 1.8): one per fiber with records, written into the destroying
+// thread's current chunk at the highest level recorded on the fiber, so it is demoted with the fiber's
+// records and outlives them in every tier (it is newer than every record of the fiber that this
+// thread wrote). Never encoded as a wire record. No allocation; the payload is built on the stack.
+void emit_fiber_end(Global& g, Context* c, uint32_t entry, uint64_t track, uint64_t t_end) noexcept {
+    const uint8_t seen = c->levels_seen.load(std::memory_order_relaxed);
+    // inactive, fork child, after shutdown() / at_exit_handler: nothing is recorded
+    if (!seen || g_gate.load(std::memory_order_relaxed) == 0xFF) return;
+    // (may attach a slot for a thread that only destroys fibers, like Fiber::create)
+    ThreadSlot* t = slot_or_attach_quiet();
+    if (!t) {
+        g.fiber_meta_lost.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    const uint8_t level = (seen & 8u) ? 3 : (seen & 4u) ? 2 : (seen & 2u) ? 1 : 0;
+    uint64_t parent = 0, t_create = 0;
+    char name[49] = {};
+    if (entry != kNone && entry < g.max_fibers) {
+        // The destroying thread owns the Fiber: nobody else writes its metadata (set_name from
+        // another thread meanwhile is a usage error: then the words are read as they are, and the
+        // name is cut at a UTF-8 boundary below).
+        FiberMetaRead m;
+        if (read_fiber_entry(g, entry, m, false) == FiberRead::Ok && m.track == track) {
+            parent = m.parent;
+            t_create = m.t_create;
+            std::memcpy(name, m.name, sizeof name);
+        } else {
+            const FiberEntry& e = g.fibers[entry];
+            parent = e.parent.load(std::memory_order_relaxed);
+            t_create = e.t_create.load(std::memory_order_relaxed);
+            fiber_load_name(e, name);
+        }
+    }
+    const size_t n = proto::Writer::utf8_truncate_len(std::string_view(name, std::strlen(name)), 47);
+    // payload: u64 t_create (the 4th body word), then the NAME TLV
+    uint8_t pl[8 + 3 + 47];
+    std::memcpy(pl, &t_create, 8);
+    pl[8] = rec::TagName;
+    const uint16_t n16 = static_cast<uint16_t>(n);
+    std::memcpy(pl + 9, &n16, 2);
+    if (n) std::memcpy(pl + 11, name, n);
+    const uint64_t body[3] = {t_end, track, parent};
+    if (!emit(t, static_cast<proto::Rec>(rec::kRecFiberEnd), level, 0, 0, 0, 0, body, 24, pl, static_cast<uint32_t>(11 + n)))
+        g.fiber_meta_lost.fetch_add(1, std::memory_order_relaxed);
+}
 
 }  // namespace svkt::detail
 
@@ -1246,52 +1608,69 @@ using namespace detail;
 Fiber::Fiber(std::string_view name) noexcept { create(name, 0); }
 Fiber::Fiber(std::string_view name, uint64_t parent_track) noexcept { create(name, parent_track); }
 
+// Table claim (DESIGN 1.8): next-fit. Each 64-id block of a thread starts at the global cursor
+// (advanced by 64 per block), the n-th id of the block at cursor + n, so entries are reused in about
+// creation order and an ended entry keeps its metadata for about max_fibers / creation rate. At most
+// kFiberClaimScan consecutive states are scanned (dense array: 16 per cache line), and none when
+// every entry is alive: bounded work on the creating thread. Without a free entry the fiber is
+// untracked (track slot kFiberNoSlot, private context without open-zone tracking).
 void Fiber::create(std::string_view name, uint64_t parent_track) noexcept {
     Global* g = G();
     if (!g || g_gate.load(std::memory_order_relaxed) == 0xFF) return;  // inert
     ThreadSlot* t = detail::slot_or_attach_quiet();
+    const uint32_t n = g->max_fibers;
     uint64_t id;
+    uint64_t start;
     if (t) {
         if (t->fiber_next == t->fiber_end) {
             uint64_t b = g->next_fiber_block.fetch_add(64, std::memory_order_relaxed);
             t->fiber_next = b;
             t->fiber_end = b + 64;
+            t->fiber_slot_base = static_cast<uint32_t>(g->fiber_cursor.fetch_add(64, std::memory_order_relaxed) % n);
         }
+        start = t->fiber_slot_base + (64 - (t->fiber_end - t->fiber_next));
         id = t->fiber_next++;
     } else {
         id = g->next_fiber_block.fetch_add(1, std::memory_order_relaxed);
+        start = g->fiber_cursor.fetch_add(1, std::memory_order_relaxed);
     }
-    track_ = kFiberTrackBit | id;
+    if (start >= n) start %= n;
+    const uint64_t id_bits = kFiberTrackBit | ((id & kFiberIdMask) << kFiberSlotBits);
     if (!parent_track && t) parent_track = t->cur->track.load(std::memory_order_relaxed);
     const uint64_t t_create = now();
 
-    const uint32_t n = g->max_fibers;
-    const uint32_t probes = std::min(kFiberProbe, n);
-    for (uint32_t i = 0; i < probes; ++i) {
-        const uint32_t idx = static_cast<uint32_t>((id + i) % n);
-        FiberEntry& e = g->fibers[idx];
-        uint32_t st = e.state.load(std::memory_order_relaxed);
-        if (st != FiberFree && st != FiberEnded) continue;
-        if (!e.state.compare_exchange_strong(st, FiberClaiming, std::memory_order_acq_rel)) continue;
-        fiber_meta_begin(e);
-        e.track.store(track_, std::memory_order_relaxed);
-        e.parent.store(parent_track, std::memory_order_relaxed);
-        e.t_create.store(t_create, std::memory_order_relaxed);
-        e.t_end.store(0, std::memory_order_relaxed);
-        fiber_store_name(e, name);
-        ctx_reset(&e.ctx, track_);
-        fiber_meta_end(e);
-        e.state.store(FiberAlive, std::memory_order_release);
-        ctx_ = &e.ctx;
-        entry_ = idx;
-        g->alive_fibers.fetch_add(1, std::memory_order_relaxed);
-        return;
+    if (g->alive_fibers.load(std::memory_order_relaxed) < n) {
+        const uint32_t scan = std::min(n, kFiberClaimScan);
+        uint32_t idx = static_cast<uint32_t>(start);
+        for (uint32_t i = 0; i < scan; ++i, idx = idx + 1 == n ? 0 : idx + 1) {
+            std::atomic<uint32_t>& state = g->fiber_state[idx];
+            uint32_t st = state.load(std::memory_order_relaxed);
+            if (st != FiberFree && st != FiberEnded) continue;
+            if (!state.compare_exchange_strong(st, FiberClaiming, std::memory_order_acq_rel)) continue;
+            track_ = id_bits | idx;
+            FiberEntry& e = g->fibers[idx];
+            fiber_meta_begin(e);
+            e.track.store(track_, std::memory_order_relaxed);
+            e.parent.store(parent_track, std::memory_order_relaxed);
+            e.t_create.store(t_create, std::memory_order_relaxed);
+            e.t_end.store(0, std::memory_order_relaxed);
+            fiber_store_name(e, name);
+            ctx_reset(&e.ctx, track_);
+            fiber_meta_end(e);
+            state.store(FiberAlive, std::memory_order_release);
+            ctx_ = &e.ctx;
+            entry_ = idx;
+            g->alive_fibers.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
     }
-    // Table full around this id: private context without open-zone tracking.
+    // No free entry: private context without open-zone tracking, fallback name while alive.
+    track_ = id_bits | kFiberNoSlot;
     Context* c = new (fallback_) Context();
     c->kind = CtxKind::Fiber;
     c->track.store(track_, std::memory_order_relaxed);
     ctx_ = c;
+    g->untracked_fibers.fetch_add(1, std::memory_order_relaxed);
 }
 
 Fiber::~Fiber() {
@@ -1305,14 +1684,20 @@ Fiber::~Fiber() {
         ctx_ = nullptr;
         return;
     }
-    detail::fiber_destroyed(ctx_);
+    detail::fiber_destroyed(ctx_);  // (may record the final FiberSlice)
+    const uint64_t t_end = now();
+    // Before the entry is marked Ended: a save that does not find the record yet still finds the
+    // entry (alive, or Ended with this t_end).
+    detail::emit_fiber_end(*g, ctx_, entry_, track_, t_end);
     if (entry_ != 0xFFFFFFFFu) {
         FiberEntry& e = g->fibers[entry_];
         fiber_meta_begin(e);
-        e.t_end.store(now(), std::memory_order_relaxed);
+        e.t_end.store(t_end, std::memory_order_relaxed);
         fiber_meta_end(e);
-        e.state.store(FiberEnded, std::memory_order_release);
+        g->fiber_state[entry_].store(FiberEnded, std::memory_order_release);
         g->alive_fibers.fetch_sub(1, std::memory_order_relaxed);
+    } else {
+        g->untracked_fibers.fetch_sub(1, std::memory_order_relaxed);
     }
     ctx_ = nullptr;
 }
@@ -1337,6 +1722,9 @@ bool fiber_enter(Fiber& fiber) noexcept {
     if (!t || t->ctx_sp >= kCtxStackDepth) return false;
     uint32_t expected = 0;
     if (!c->owner.compare_exchange_strong(expected, t->index + 1, std::memory_order_acq_rel)) return false;
+    // Its FiberSlice (Normal) and every record in it up to Normal reference the fiber: its FiberEnd
+    // record is at least Normal.
+    fiber_saw(c, proto::kLevelNormal);
     // The slice is recorded on the thread's own track at the thread's current depth; the
     // thread depth counter is incremented while inside (loc 0 marks the slice in the open stack).
     Context* tc = &t->ctx;
@@ -1511,43 +1899,24 @@ TrackInfo lookup_track(Global& g, uint64_t track) {
     TrackInfo info;
     char buf[64];
     if (is_fiber_track(track)) {
+        // O(1): the slot is part of the track id; a reused slot holds another track.
         info.kind = proto::TrackKind::Fiber;
-        const uint64_t id = track & ~kFiberTrackBit;
-        const uint32_t n = g.max_fibers;
-        const uint32_t probes = std::min(kFiberProbe, n);
-        for (uint32_t i = 0; i < probes && !info.known; ++i) {
-            FiberEntry& e = g.fibers[static_cast<uint32_t>((id + i) % n)];
-            for (int attempt = 0; attempt < 16; ++attempt) {
-                const uint32_t s1 = e.meta_seq.load(std::memory_order_acquire);
-                if (s1 & 1u) {
-                    std::this_thread::yield();
-                    continue;
-                }
-                const uint64_t tr = e.track.load(std::memory_order_relaxed);
-                const uint64_t parent = e.parent.load(std::memory_order_relaxed);
-                const uint64_t tc = e.t_create.load(std::memory_order_relaxed);
-                const uint64_t te = e.t_end.load(std::memory_order_relaxed);
-                char name[49] = {};
-                for (int w = 0; w < 6; ++w) {
-                    uint64_t v = e.name_words[w].load(std::memory_order_relaxed);
-                    std::memcpy(name + w * 8, &v, 8);
-                }
-                std::atomic_thread_fence(std::memory_order_acquire);
-                if (e.meta_seq.load(std::memory_order_relaxed) != s1) continue;
-                if (tr == track) {
-                    info.known = true;
-                    info.parent = parent;
-                    info.t_create = tc;
-                    info.ended = te != 0;
-                    info.t_end = te;
-                    name[48] = '\0';
-                    info.name = name;
-                }
-                break;
+        const uint32_t slot = fiber_track_slot(track);
+        if (slot < g.max_fibers) {
+            FiberMetaRead m;
+            const FiberRead r = read_fiber_entry(g, slot, m);
+            if (r != FiberRead::Absent && m.track == track) {
+                info.known = true;
+                info.parent = m.parent;
+                info.t_create = m.t_create;
+                info.ended = !m.alive;
+                info.t_end = m.t_end;
+                info.busy = r == FiberRead::Busy;
+                if (!info.busy) info.name = m.name;
             }
         }
-        if (!info.known) {
-            std::snprintf(buf, sizeof buf, "fiber %llu", static_cast<unsigned long long>(id));
+        if (!info.known || info.busy) {
+            std::snprintf(buf, sizeof buf, "fiber %llu", static_cast<unsigned long long>(fiber_track_id(track)));
             info.name = buf;
         }
         return info;
@@ -1565,7 +1934,7 @@ TrackInfo lookup_track(Global& g, uint64_t track) {
             in_table = true;
             info.known = true;
             info.os_tid = s.os_tid;
-            info.t_create = s.t_create;
+            info.t_create = s.t_create.load(std::memory_order_relaxed);
             info.ended = s.state.load(std::memory_order_relaxed) == SlotState::Exited;
             info.t_end = s.t_exit;
             info.name_version = s.name_version;
@@ -1612,22 +1981,86 @@ TrackInfo lookup_track(Global& g, uint64_t track) {
 // ---------------------------------------------------------------------------------------
 namespace {
 
+// Peak tracker over the last ~10 s: ten 1-second buckets of maxima.
+struct DecayingMax {
+    double b[10] = {};
+    uint64_t sec = 0;
+    void add(uint64_t now_ns, double v) noexcept {
+        const uint64_t s = now_ns / 1'000'000'000ull;
+        if (s != sec) {
+            for (uint64_t k = sec + 1; k <= s && k <= sec + 10; ++k) b[k % 10] = 0;
+            sec = s;
+        }
+        if (v > b[s % 10]) b[s % 10] = v;
+    }
+    double max() const noexcept {
+        double m = 0;
+        for (double x : b) m = std::max(m, x);
+        return m;
+    }
+};
+
 void service_main(Global* g) {
     os::set_current_thread_name("svkt-service");
     // Above the application threads it serves: a service thread preempted by busy application
-    // threads stops refilling the reserve, and they then recycle (or drop) chunks themselves.
+    // threads stops refilling the free stack, and they then recycle (or drop) chunks themselves.
+    // Nobody ever wakes it (it polls), so it never preempts a waker.
     os::raise_current_thread_priority();
     // The service thread never records events; mark it so accidental instrumentation is a no-op.
     tls.state = TlsDead;
+    tls_sleeper = &g->svc_timer;  // lock polling (pool_bulk_sleep) on the high-resolution timer
     uint64_t next_clock = clk::monotonic_ns() + clk::ClockLog::kPeriodNs;
+    // Writers never wake this thread (see wake_service): it polls every kSvcActivePollUs while
+    // chunks are used fast, backing off to kSvcIdlePollUs when idle.
+    uint32_t period_us = kSvcActivePollUs;
+    uint64_t last_switches = g->switch_count.load(std::memory_order_relaxed);
+    uint64_t last_wake = clk::monotonic_ns();
+    DecayingMax peak_rate;  // chunk switches per ms
+    DecayingMax late_ms;    // wake-up lateness
     for (;;) {
+        const uint64_t intended = clk::monotonic_ns() + static_cast<uint64_t>(period_us) * 1000u;
+        g->svc_timer.wait_us(period_us);
         {
-            std::unique_lock<std::mutex> lk(g->svc_mu);
-            g->svc_cv.wait_for(lk, std::chrono::milliseconds(2), [g] { return g->svc_wake || g->svc_stop; });
-            if (g->svc_stop) break;
-            g->svc_wake = false;
+            std::lock_guard<std::mutex> lk(g->svc_mu);
+            if (g->svc_stop) {
+                g->svc_running.store(false, std::memory_order_release);
+                break;
+            }
         }
-        g->svc_wake_hint.store(false, std::memory_order_release);
+        g->svc_passes.fetch_add(1, std::memory_order_relaxed);
+        const uint64_t m0 = clk::monotonic_ns();
+        late_ms.add(m0, m0 > intended ? static_cast<double>(m0 - intended) / 1e6 : 0.0);
+        const bool need = g->svc_need.exchange(false, std::memory_order_relaxed);
+        const uint64_t sw = g->switch_count.load(std::memory_order_relaxed);
+        const uint64_t dsw = sw - last_switches;
+        last_switches = sw;
+        const uint64_t el = m0 > last_wake ? m0 - last_wake : 1;
+        last_wake = m0;
+        const double rate = static_cast<double>(dsw) * 1e6 / static_cast<double>(el);  // per ms
+        peak_rate.add(m0, rate);
+        // Dynamic headroom: the free stack should cover twice the chunks used, at the peak rate of
+        // the last ~10 s, during a longest poll period plus the worst wake-up lateness seen.
+        bool capped = false;
+        {
+            const double want = peak_rate.max() * (kSvcIdlePollUs / 1000.0 + late_ms.max()) * 2.0;
+            const double cap = static_cast<double>(g->nchunks / 16);
+            const double h0 = std::ceil(want) - static_cast<double>(g->reserve);
+            capped = h0 > cap;
+            g->headroom.store(static_cast<uint32_t>(std::clamp(h0, 0.0, cap)), std::memory_order_relaxed);
+        }
+        // Next period: the time the writers need to use half the target at the chunk rate of the
+        // last period, minus the worst wake-up lateness seen (1 ms .. 16 ms); 1 ms while the free
+        // stack is below half of it, a writer found it low, or the headroom is capped (it cannot
+        // cover a longer period at the peak rate) and chunks are being used; doubling while idle.
+        const uint64_t target = g->reserve + g->headroom.load(std::memory_order_relaxed);
+        if (need || g->fl.free_count.load(std::memory_order_relaxed) < target / 2 || (capped && dsw != 0)) {
+            period_us = kSvcActivePollUs;
+        } else if (dsw == 0) {
+            period_us = std::min<uint32_t>(period_us * 2, kSvcIdlePollUs);
+        } else {
+            const double ms = static_cast<double>(std::max<uint64_t>(target / 2, 1)) / rate - late_ms.max();
+            period_us = static_cast<uint32_t>(std::clamp(ms * 1000.0, double(kSvcActivePollUs), double(kSvcIdlePollUs)));
+        }
         if (!g->svc_paused.load(std::memory_order_relaxed)) maintain_tiers(*g);
         const uint64_t m = clk::monotonic_ns();
         if (m >= next_clock) {
@@ -1636,7 +2069,7 @@ void service_main(Global* g) {
             if (next_clock <= m) next_clock = m + clk::ClockLog::kPeriodNs;
         }
     }
-    g->svc_running.store(false, std::memory_order_release);
+    tls_sleeper = nullptr;
 }
 
 // Caller holds init_mutex().
@@ -1645,7 +2078,13 @@ bool start_service(Global* g) {
     {
         std::lock_guard<std::mutex> lk(g->svc_mu);
         g->svc_stop = false;
-        g->svc_wake = false;
+        g->svc_timer.reset();
+        // A previous service thread was detached by a stop that timed out and has not seen
+        // svc_stop yet (it clears svc_running under svc_mu when it does): it simply continues.
+        if (g->svc_running.load(std::memory_order_acquire)) {
+            g->svc_stop_claimed.store(false, std::memory_order_release);
+            return true;
+        }
     }
     g->svc_running.store(true, std::memory_order_release);
     try {
@@ -1660,31 +2099,32 @@ bool start_service(Global* g) {
 
 // Called by shutdown() (under init_mutex()) and by the atexit handler (without it: another thread
 // may hold it forever during process teardown). Exactly one caller joins or detaches the thread.
-// Returns true if the service thread is known to be finished (joined) afterwards.
+// Returns true if the service thread is known to be finished afterwards.
 bool stop_service(Global* g, int timeout_ms) {
     if (g->svc_stop_claimed.exchange(true, std::memory_order_acq_rel)) return !g->service.joinable() && !g->svc_running.load();
-    if (!g->service.joinable()) return true;
+    const bool joinable = g->service.joinable();
+    if (!joinable && !g->svc_running.load(std::memory_order_acquire)) return true;
     // Windows, library in a DLL, process exit: ExitProcess terminated the thread before the atexit
     // handlers run (it may even have held svc_mu): nothing to wait for or notify.
-    bool gone = os::thread_terminated(g->service);
+    bool gone = joinable && os::thread_terminated(g->service);
     if (!gone) {
         {
             std::lock_guard<std::mutex> lk(g->svc_mu);
             g->svc_stop = true;
         }
-        g->svc_cv.notify_all();
+        g->svc_timer.interrupt();
     }
     // Bounded wait (atexit inside a DLL must not join under the loader lock indefinitely).
     const uint64_t deadline = clk::monotonic_ns() + static_cast<uint64_t>(timeout_ms) * 1000000ull;
     while (!gone && g->svc_running.load(std::memory_order_acquire) && clk::monotonic_ns() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        gone = os::thread_terminated(g->service);
+        gone = joinable && os::thread_terminated(g->service);
     }
     if (gone || !g->svc_running.load(std::memory_order_acquire)) {
-        g->service.join();
+        if (joinable) g->service.join();
         return true;
     }
-    g->service.detach();
+    if (joinable) g->service.detach();
     return false;
 }
 
@@ -1700,11 +2140,11 @@ void release_global(Global* g) noexcept {
     tls.state = TlsDead;
     os::free_pages(g->pool, g->pool_bytes);
     delete[] g->chunks;
-    delete[] g->free_stack;
     delete[] g->slots;
     delete[] g->exited_q;
     delete[] g->grave;
     delete[] g->fibers;
+    delete[] g->fiber_state;
     delete[] g->locs.entries;
     delete[] g->locs.arena;
     delete g;
@@ -1800,6 +2240,12 @@ SlowPathStats slow_path_stats() noexcept {
         st.chunks_dropped = g->chunks_dropped.load(std::memory_order_relaxed);
         st.over_100us = g->switch_over_100us.load(std::memory_order_relaxed);
         st.max_switch_ns = static_cast<double>(g->switch_max_ticks.load(std::memory_order_relaxed)) * g->ns_per_tick;
+        st.lock_timeouts = g->switch_lock_timeouts.load(std::memory_order_relaxed);
+        st.backoff_drops = g->switch_backoff_drops.load(std::memory_order_relaxed);
+        st.cov_unlocked = g->cov_unlocked_updates.load(std::memory_order_relaxed);
+        st.events_lost_demote = g->events_lost_demote.load(std::memory_order_relaxed);
+        st.drain_max = g->drain_max.load(std::memory_order_relaxed);
+        st.headroom = g->headroom.load(std::memory_order_relaxed);
     }
     return st;
 }
@@ -1810,6 +2256,11 @@ void reset_slow_path_stats() noexcept {
         g->switch_self_recycle.store(0);
         g->switch_max_ticks.store(0);
         g->switch_over_100us.store(0);
+        g->switch_lock_timeouts.store(0);
+        g->switch_backoff_drops.store(0);
+        g->cov_unlocked_updates.store(0);
+        g->events_lost_demote.store(0);
+        g->drain_max.store(0);
     }
 }
 
@@ -1824,9 +2275,15 @@ void service_run_once() noexcept {
 void flush_current_thread() noexcept {
     Global* g = G();
     ThreadSlot* t = tls.slot;
-    if (!g || !t) return;
-    std::lock_guard<PoolMutex> lk(g->mu);
-    close_writing_locked(*g, t);
+    if (!g || !t || t->in_write) return;  // (called from inside a recording: nothing to do)
+    // close_writing() must not be re-entered by a recording signal handler (the chunk would be
+    // pushed twice): inside the reentrancy guard, like a chunk switch.
+    t->in_write = 1;
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    close_writing(*g, t);
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    t->in_write = 0;
+    std::lock_guard<PoolMutex> lk(g->mu);  // the acquire hook moves it into the tier-0 FIFO
 }
 
 }  // namespace svkt::detail
@@ -1859,7 +2316,7 @@ bool init(const Config& cfg_in) {
     for (size_t k = 1; k < cfg.tiers.size(); ++k)
         if (cfg.tiers[k].min_level < cfg.tiers[k - 1].min_level) cfg.tiers[k].min_level = cfg.tiers[k - 1].min_level;
     cfg.max_threads = std::clamp<uint32_t>(cfg.max_threads, 1u, kMaxThreadsLimit - 1);
-    cfg.max_fibers = std::clamp<uint32_t>(cfg.max_fibers, 1u, 1u << 22);
+    cfg.max_fibers = std::clamp<uint32_t>(cfg.max_fibers, 1u, kFiberNoSlot - 1);  // slot kFiberNoSlot = no entry
     cfg.reserve_chunks = std::max<uint32_t>(cfg.reserve_chunks, 2u);
     if (cfg.process_name.empty()) cfg.process_name = os::executable_name();
 
@@ -1889,10 +2346,12 @@ bool init(const Config& cfg_in) {
         if (cfg.lock_memory) g->memory_locked = os::lock_pages(g->pool, g->pool_bytes);
 
         g->chunks = new ChunkHdr[g->nchunks];
-        g->free_stack = new uint32_t[g->nchunks];
-        for (uint32_t i = 0; i < g->nchunks; ++i) g->free_stack[i] = g->nchunks - 1 - i;
-        g->free_count = g->nchunks;
-        g->free_count_pub.store(g->nchunks);
+        // free stack: 0, 1, 2, ... (pop order)
+        for (uint32_t i = 0; i < g->nchunks; ++i)
+            g->chunks[i].link.store(i + 1 < g->nchunks ? i + 1 : kNone, std::memory_order_relaxed);
+        g->fl.free_head.store(0, std::memory_order_relaxed);
+        g->fl.free_count.store(g->nchunks, std::memory_order_relaxed);
+        g->mu.set_acquire_hook([](void* p) noexcept { drain_closed_locked(*static_cast<Global*>(p)); }, g);
 
         g->max_threads = cfg.max_threads;
         g->slots = new ThreadSlot[g->max_threads];
@@ -1910,6 +2369,8 @@ bool init(const Config& cfg_in) {
 
         g->max_fibers = cfg.max_fibers;
         g->fibers = new FiberEntry[g->max_fibers];
+        g->fiber_state = new std::atomic<uint32_t>[g->max_fibers];
+        for (uint32_t i = 0; i < g->max_fibers; ++i) g->fiber_state[i].store(FiberFree, std::memory_order_relaxed);
         for (uint32_t i = 0; i < g->max_fibers; ++i) {
             FiberEntry& e = g->fibers[i];
             e.ctx.kind = CtxKind::Fiber;
@@ -2055,7 +2516,7 @@ Stats stats() {
     s.events_demoted = g->events_demoted.load(std::memory_order_relaxed);
     s.events_discarded = g->events_discarded.load(std::memory_order_relaxed);
     s.chunks_total = g->nchunks;
-    s.chunks_free = g->free_count_pub.load(std::memory_order_relaxed);
+    s.chunks_free = g->fl.free_count.load(std::memory_order_relaxed);
     s.threads = g->active_threads.load(std::memory_order_relaxed);
     s.fibers = g->alive_fibers.load(std::memory_order_relaxed);
     ServerStatus ss = server_status();

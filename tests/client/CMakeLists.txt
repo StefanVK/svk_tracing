@@ -15,6 +15,8 @@ svkt_client_test(svkt_client_api_tests test_api.cpp test_compile_levels.cpp test
 set_source_files_properties(test_compile_levels.cpp PROPERTIES COMPILE_DEFINITIONS "SVKT_MIN_COMPILE_LEVEL=2")
 set_source_files_properties(test_disabled.cpp PROPERTIES COMPILE_DEFINITIONS "SVKT_ENABLED=0")
 svkt_client_test(svkt_client_tier_tests test_tiers.cpp)
+svkt_client_test(svkt_client_pool_tests test_pool.cpp)
+svkt_client_test(svkt_client_fibermeta_tests test_fibermeta.cpp)
 svkt_client_test(svkt_client_noalloc_tests test_noalloc.cpp)
 svkt_client_test(svkt_client_server_tests test_server.cpp)
 set_tests_properties(svkt_client_server_tests PROPERTIES TIMEOUT 600)

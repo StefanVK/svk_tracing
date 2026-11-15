@@ -60,7 +60,10 @@ struct Config {
         {8ull << 20, Level::Important}};      // long term
     uint32_t reserve_chunks = 16;             // background service keeps this many free chunks
     uint32_t max_threads = 1024;              // fixed-size thread metadata table
-    uint32_t max_fibers = 4096;               // fixed-size fiber metadata table
+    // Fixed-size table of ALIVE fibers' metadata (at most 2^22 - 2 entries; ~1.2 KiB each): bounds the
+    // fibers that have a name and open-zone tracking while alive (more alive fibers get a fallback name
+    // until they end). An ended fiber's metadata is kept in trace memory with its data (DESIGN 1.8).
+    uint32_t max_fibers = 4096;
     // VirtualLock / mlock the chunk pool (stats().memory_locked tells whether it worked). Windows:
     // the process minimum working set is raised by the pool size, and a soft maximum too; a hard
     // maximum (QUOTA_LIMITS_HARDWS_MAX_ENABLE) is respected, so locking fails if the pool does

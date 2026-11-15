@@ -7,6 +7,7 @@ import _thread
 import asyncio
 import faulthandler
 import gc
+import itertools
 import json
 import os
 import signal
@@ -240,10 +241,16 @@ class ReentrancyTests(TracerTestCase):
             if lk.try_acquire():
                 lk.release()
 
+        def run_block(lk):
+            lk.run(int)
+
+        def try_run_block(lk):
+            lk.try_run(int)
+
         tr = self.use_locks(RaisingLock)
         for lk in (tr.lock, tr.loc_lock):
             for second in (0, 1, 3):    # further signals during the cleanup
-                for op in (with_block, try_block):
+                for op in (with_block, try_block, run_block, try_run_block):
                     lk.mode = second
                     with self.assertRaises(Boom):
                         op(lk)
@@ -291,10 +298,14 @@ class ReentrancyTests(TracerTestCase):
             while time.monotonic() < t_end:
                 i += 1
                 try:
-                    with tr.lock:
-                        pass
-                    if tr.lock.try_acquire():
-                        tr.lock.release()
+                    tr.lock.run(int)
+                    tr.lock.try_run(int)
+                    if sys.version_info >= (3, 10):
+                        # Diagnostics API, only safe from 3.10 (bpo-29988).
+                        with tr.lock:
+                            pass
+                        if tr.lock.try_acquire():
+                            tr.lock.release()
                     tr.register_loc(("storm", i % 1024), "s", "f", "file.py", i % 1024, 0, 1)
                     with svkt.zone("storm"):
                         svkt.instant("storm instant")
@@ -331,6 +342,197 @@ class ReentrancyTests(TracerTestCase):
         self.assertIsInstance(svkt.stats(), dict)
         self.assertGreater(tr.register_loc(("storm-after", 1), "a", "f", "file.py", 1, 0, 1), 0)
         self.roundtrip()
+
+    def test_one_async_exception_at_any_bytecode_never_leaves_a_lock_held(self):
+        # Deterministic and exhaustive: for every tracer operation that takes a
+        # lock, an exception is raised (by a trace function) before the 1st,
+        # 2nd, 3rd ... bytecode executed in the svkt package's frames, one per
+        # run, like a signal handler raising (Ctrl+C) there. That is a superset
+        # of the interpreter's eval-breaker checks on every Python version,
+        # including the 3.8 / 3.9 check right after a with / try block has been
+        # popped and before its __exit__ / finally runs (bpo-29988): there,
+        # before the fix, ``with lock`` and try/finally sections left the lock
+        # held for good (stats() / save() from other threads then hung, and the
+        # server thread stopped draining). Afterwards neither lock may be held
+        # and the tracer must still be consistent and usable.
+        self.restart(enable_server=False,   # small tiers: the scan walks every record
+                     tiers=[(60, svkt.DETAIL), (30, svkt.NORMAL), (15, svkt.IMPORTANT)])
+        tr = _core.current_tracer()
+        pkg = os.path.dirname(os.path.abspath(_core.__file__))
+
+        class Boom(BaseException):
+            pass
+
+        st = {"n": 0, "at": 0}
+        in_pkg = {}
+
+        def local(frame, event, arg):
+            if event == "opcode":
+                st["n"] += 1
+                if st["n"] == st["at"]:
+                    raise Boom()
+            return local
+
+        def glob(frame, event, arg):
+            code = frame.f_code
+            mine = in_pkg.get(code)
+            if mine is None:
+                mine = in_pkg[code] = os.path.dirname(os.path.abspath(code.co_filename)) == pkg
+            if not mine:
+                return None
+            frame.f_trace_opcodes = True
+            return local
+
+        def inject(name, op, setup=None):
+            at = 0
+            raised = 0
+            while True:
+                at += 1
+                self.assertLess(at, 50000, name)
+                if setup is not None:
+                    setup()
+                st["n"], st["at"] = 0, at
+                sys.settrace(glob)
+                try:
+                    op()
+                except Boom:
+                    raised += 1
+                finally:
+                    sys.settrace(None)
+                self.assertFalse(tr.lock.held_by_me(), "%s: tier lock left held at bytecode %d" % (name, at))
+                self.assertFalse(tr.loc_lock.held_by_me(), "%s: loc lock left held at bytecode %d" % (name, at))
+                if st["n"] < at:
+                    break       # completed before reaching the injection point
+            self.assertGreater(raised, 10, name)
+
+        seq = itertools.count()
+
+        def record():
+            svkt.instant("injected", i=next(seq))
+
+        def scan_due():
+            record()
+            tr.ended_soft_max = 0
+            tr._ended_scan_at = 0
+            tr._scan_due = True
+
+        def ended_track():
+            th = threading.Thread(target=record)
+            th.start()
+            th.join()
+            scan_due()
+
+        inject("drain", tr.drain, record)
+        inject("assist_drain", tr.assist_drain, record)
+        inject("stats", svkt.stats, record)
+        inject("snapshot", lambda: tr.snapshot(start_live=True), record)
+        inject("take_live", tr.take_live, record)
+        inject("stop_live", tr.stop_live)
+        inject("snapshot_open_zones", tr.snapshot_open_zones)
+        inject("register_loc", lambda: tr.register_loc(("inject", next(seq)), "n", "f", "file.py", 1, 0, 1))
+        inject("ended-track scan", lambda: tr.drain(maintain=True), ended_track)
+        tr.ended_soft_max = _core.MAX_ENDED_TRACKS
+
+        self.assert_lock_clean(tr.lock)
+        self.assert_lock_clean(tr.loc_lock)
+        recs = []
+        for q in tr.tiers:
+            self.assertEqual(sum(map(len, q.chunks())), len(q))
+            recs.extend(q)
+        self.assertEqual(len(set(map(id, recs))), len(recs), "duplicated records")
+        svkt.message("after the injections")
+        self.assertIsInstance(svkt.stats(), dict)
+        m = self.roundtrip()
+        self.assertIn("after the injections", [r["text"] for r in m.of_kind("Message")])
+        self.assertGreater(len(m.of_kind("Instant")), 10)
+
+    def test_record_queue_repair_after_an_exception_at_any_bytecode(self):
+        # _RecQueue.append / popleft interrupted (exception raised by a trace
+        # function) before each of their bytecodes in turn, then repaired as the
+        # tracer lock's except path does: the queue must hold exactly the
+        # records before or after the interrupted operation (a pop may lose the
+        # record it was taking), with a correct count, crossing chunk
+        # boundaries. Before the repair existed, an interrupted popleft left a
+        # stale head index (IndexError or skipped records later).
+        class Boom(BaseException):
+            pass
+        codes = {_core._RecQueue.append.__code__, _core._RecQueue.popleft.__code__}
+        st = {"n": 0, "at": 0}
+
+        def local(frame, event, arg):
+            if event == "opcode":
+                st["n"] += 1
+                if st["n"] == st["at"]:
+                    raise Boom()
+            return local
+
+        def glob(frame, event, arg):
+            if frame.f_code in codes:
+                frame.f_trace_opcodes = True
+                return local
+            return None
+
+        rng = list(range(1000))
+        ops = ["a"] * 9 + ["p"] * 5 + ["a"] * 6 + ["p"] * 10 + ["a", "p"] * 5 + ["p"]
+        old_chunk = _core.REC_CHUNK
+        _core.REC_CHUNK = 4
+        faults = 0
+        try:
+            for i, op in enumerate(ops):
+                at = 0
+                while True:
+                    at += 1
+                    q = _core._RecQueue()
+                    model = []
+                    nxt = iter(rng)
+                    for o in ops[:i]:   # the state before op i, without faults
+                        if o == "a":
+                            v = next(nxt)
+                            q.append(v)
+                            model.append(v)
+                        elif model:
+                            self.assertEqual(q.popleft(), model.pop(0))
+                    if op == "p" and not model:
+                        break
+                    v = next(nxt)
+                    st["n"], st["at"] = 0, at
+                    sys.settrace(glob)
+                    try:
+                        if op == "a":
+                            q.append(v)
+                        else:
+                            got = q.popleft()
+                    except Boom:
+                        faults += 1
+                        q.repair()
+                        content = list(q)
+                        if op == "a":
+                            self.assertIn(content, (model, model + [v]), (i, at))
+                        else:
+                            self.assertIn(content, (model, model[1:]), (i, at))
+                    else:
+                        if op == "a":
+                            model.append(v)
+                        else:
+                            self.assertEqual(got, model.pop(0))
+                        content = list(q)
+                        self.assertEqual(content, model)
+                    finally:
+                        sys.settrace(None)
+                    self.assertEqual(len(q), len(content), (i, at))
+                    if content:
+                        self.assertEqual(q.first(), content[0])
+                    # It keeps working after the repair.
+                    q.append(-1)
+                    content.append(-1)
+                    for x in content:
+                        self.assertEqual(q.popleft(), x)
+                    self.assertEqual(len(q), 0)
+                    if st["n"] < at:
+                        break
+        finally:
+            _core.REC_CHUNK = old_chunk
+        self.assertGreater(faults, 100)
 
     @unittest.skipUnless(hasattr(signal, "setitimer"), "needs POSIX interval timers")
     def test_signal_handler_registering_call_sites_never_deadlocks(self):
@@ -969,6 +1171,13 @@ class EndedTrackPruneTests(TracerTestCase):
         for _ in range(3):
             self.churn(tr, self.THREADS // 3, asyncio_every=5)
             tr.drain()
+            # A scan is scheduled, unless the server thread (it also runs with
+            # the listener disabled) has already started it: then the tracks
+            # get forgotten shortly.
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and not (
+                    len(tr.ended_tracks) <= 350 + self.SOFT or tr._scan_due):
+                time.sleep(0.01)
             self.assertTrue(len(tr.ended_tracks) <= 350 + self.SOFT or tr._scan_due)
             tr.drain(maintain=True)
             self.assertFalse(tr._scan_due)
@@ -978,6 +1187,81 @@ class EndedTrackPruneTests(TracerTestCase):
                 time.sleep(0.01)
             self.assertLessEqual(len(tr.ended_tracks), 350 + self.SOFT)
         self.check(tr, self.roundtrip())
+
+
+class EndedTrackScanLockHoldTests(TracerTestCase):
+    """The ended-track reference scan holds the tier lock only briefly, also
+    when most ended tracks are still referenced (thread-per-request with the
+    default tiers). Before, it selected the tracks to forget in one pass over
+    all ended tracks under the lock: 15-34 ms for 200k-375k ended tracks, once
+    per 8192 track ends, blocking stats() / save() / streaming meanwhile."""
+    init_options = {"enable_server": False}
+
+    def fill(self, tr, n, unreferenced):
+        base = 10 ** 9
+        for i in range(n):
+            tid = base + i
+            tr.ended_tracks[tid] = (P.TRACK_THREAD, tid, 0, 1, "worker", 2)
+            tr._ended_order.append(tid)
+            tr._n_ended += 1
+            if i >= unreferenced:
+                tr.tiers[i % 3].append((P.REC_INSTANT, P.LEVEL_NORMAL, tid, tid, 10 + i, 0, (), (), 0))
+        tr._ended_scan_at = 0
+        tr._scan_due = True
+
+    def test_scan_lock_holds_stay_short(self):
+        n, unref = 120000, 4096
+        holds = []
+        lock = _core.current_tracer().lock
+
+        def timed_run(fn, *args):
+            def timed(*a):
+                t0 = time.perf_counter()
+                try:
+                    return fn(*a)
+                finally:
+                    holds.append(time.perf_counter() - t0)
+            return _core._TracerLock.run(lock, timed, *args)
+
+        best = None
+        old_interval = sys.getswitchinterval()
+        sys.setswitchinterval(1.0)      # no GIL hand-over inside a measured hold
+        try:
+            for attempt in range(3):
+                if attempt:
+                    self.restart(**self.init_options)
+                tr = _core.current_tracer()
+                lock = tr.lock
+                lock.run(self.fill, tr, n, unref)
+                soft = tr.ended_soft_max
+                tr.lock = TimedRunLock(timed_run, tr._repair_locked)
+                del holds[:]
+                t0 = time.perf_counter()
+                tr._scan_ended_tracks()
+                total = time.perf_counter() - t0
+                tr.lock = lock
+                # Only the unreferenced tracks were forgotten, the oldest first.
+                self.assertEqual(len(tr.ended_tracks), n - unref)
+                self.assertNotIn(10 ** 9, tr.ended_tracks)
+                self.assertIn(10 ** 9 + unref, tr.ended_tracks)
+                self.assertGreater(len(tr.ended_tracks), soft)
+                # The end order was compacted to the remaining tracks.
+                self.assertEqual(list(tr._ended_order), list(tr.ended_tracks))
+                best = min(best or 1e9, max(holds) / total)
+                if max(holds) < max(0.002, total / 20):
+                    break
+        finally:
+            sys.setswitchinterval(old_interval)
+        self.assertLess(best, 1 / 20, "longest tier-lock hold vs whole scan")
+        self.assertIsInstance(svkt.stats(), dict)
+
+
+class TimedRunLock:
+    """Stand-in tier lock for EndedTrackScanLockHoldTests: ``run`` timed."""
+
+    def __init__(self, run, repair):
+        self.run = run
+        self.repair = repair
 
 
 class ChromeConformanceTests(TracerTestCase):

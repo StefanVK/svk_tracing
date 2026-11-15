@@ -456,11 +456,11 @@ void TraceModel::close_source(SourceId src) {
     if (s.kind == SourceKind::Manual) s.manual_ended = true;
 }
 
-void TraceModel::finish_source(Source& src) {
+void TraceModel::finish_source(Source& src, IngestStats* st) {
     if (src.done) return;
     IngestStats drain_stats;
     for (auto& [sid, sess] : src.sessions) {
-        sess->st = &drain_stats;
+        sess->st = st ? st : &drain_stats;
         sess->drain_deferred(true);  // nothing more will cover them: map by extrapolation
         sess->st = nullptr;
         if (sess->in_history) sess->end_history();
@@ -475,10 +475,14 @@ void TraceModel::finish_source(Source& src) {
         else if (!src.file->error().empty()) si.error = src.file->error();
     }
     if (src.conn) {
-        ConnectionStatus st = src.conn->status();
-        if (st.state == ConnState::Failed) si.error = st.error;
+        ConnectionStatus cs = src.conn->status();
+        if (cs.state == ConnState::Failed) si.error = cs.error;
     }
-    // The staged data is merged by the next ingest() call(s), within their time budget.
+    // The staged data is merged by the next ingest() call(s), within their time budget. The deferred tail mapped
+    // above may have been appended in order (no staged merge follows) and can bind earlier flow points lazily, and
+    // the end of a history / live span changes what the stream reports: results cached on data_generation() are
+    // stale, also when this runs outside ingest() (close_source).
+    ++data_generation_;
 }
 
 // Processes framed messages from `src` until the budget is exhausted. Returns false if the budget ran out.
@@ -513,7 +517,7 @@ bool TraceModel::ingest_source(Source& src, const IngestBudget& b, IngestStats& 
         for (;;) {
             if (check_budget()) return false;
             if (!src.file || !src.file->next(fm)) {
-                finish_source(src);
+                finish_source(src, &st);
                 return true;
             }
             process_message(src, fm.stream_id, fm.type, fm.payload.data(), fm.payload.size(), st);
@@ -528,14 +532,14 @@ bool TraceModel::ingest_source(Source& src, const IngestBudget& b, IngestStats& 
             if (src.kind == SourceKind::Live) {
                 Batch bt;
                 if (!src.conn->pop(bt)) {
-                    if (src.conn->finished()) finish_source(src);
+                    if (src.conn->finished()) finish_source(src, &st);
                     return true;
                 }
                 src.batch = std::move(bt.data);
                 src.batch_stream = 0;
             } else {
                 if (src.manual.empty()) {
-                    if (src.manual_ended) finish_source(src);
+                    if (src.manual_ended) finish_source(src, &st);
                     return true;
                 }
                 src.batch = std::move(src.manual.front().second);
@@ -874,7 +878,7 @@ size_t TraceModel::evict_to(size_t target) {
         uint32_t idx;    // lane / frame set / counter index
         bool operator>(const Cand& o) const { return cls != o.cls ? cls > o.cls : end > o.end; }
     };
-    auto min_blocks = [](const Track& t) -> size_t { return t.t_end != kTimeMax ? 1 : 2; };
+    auto min_blocks = [](const Track& t) -> size_t { return t.ended || t.t_end != kTimeMax ? 1 : 2; };
     std::priority_queue<Cand, std::vector<Cand>, std::greater<Cand>> pq;
     auto push_lane = [&](const Track& t, uint32_t li, bool overflow) {
         const ZoneLane& l = overflow ? t.overflow_[li] : t.lanes_[li];
@@ -1015,16 +1019,32 @@ void TraceModel::compact_flows() {
         ++dropped;
     }
     if (dropped == 0) return;
+    // The ingest epoch of every point lives in its track's index entry (dedupe of re-sent copies): carry it over.
+    std::vector<uint32_t> epoch_of(flows_.size(), 0);
+    for (auto& tp : tracks_) {
+        const auto& ix = tp->flow_index_;
+        for (const auto& blk : ix.blocks())
+            for (const FlowIndexEntry& e : blk)
+                if (e.point < epoch_of.size()) epoch_of[e.point] = e.epoch;
+        for (const FlowIndexEntry& e : ix.pending)
+            if (e.point < epoch_of.size()) epoch_of[e.point] = e.epoch;
+    }
     std::vector<FlowPointData> kept;
+    std::vector<uint32_t> kept_epoch;
     kept.reserve(flows_.size() - dropped);
+    kept_epoch.reserve(flows_.size() - dropped);
     for (size_t i = 0; i < flows_.size(); ++i)
-        if (keep[i]) kept.push_back(flows_[i]);
+        if (keep[i]) {
+            kept.push_back(flows_[i]);
+            kept_epoch.push_back(epoch_of[i]);
+        }
     evicted_flow_points_ += dropped;
     ++flow_generation_;
     flows_.clear();
     flow_map_.clear();
     for (auto& tp : tracks_) tp->flow_index_.clear();
-    for (FlowPointData& f : kept) {
+    for (size_t k = 0; k < kept.size(); ++k) {
+        FlowPointData& f = kept[k];
         f.next = kNone;
         uint32_t idx = static_cast<uint32_t>(flows_.size());
         flows_.push_back(f);
@@ -1033,7 +1053,7 @@ void TraceModel::compact_flows() {
         else flows_[c.tail].next = idx;
         c.tail = idx;
         ++c.count;
-        tracks_[f.track]->flow_index_.push(FlowIndexEntry{f.t, idx});
+        tracks_[f.track]->flow_index_.push(FlowIndexEntry{f.t, idx, kept_epoch[k]});
     }
     for (auto& tp : tracks_) tp->flow_index_.flush(0);
 }

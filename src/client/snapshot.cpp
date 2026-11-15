@@ -158,6 +158,25 @@ private:
 
 }  // namespace
 
+// Writing chunk of slot i (pool lock held), validated: kNone unless the chunk is still that
+// thread's writing chunk. A writer closes its chunk (closed-list push) before it un-publishes
+// ThreadSlot::chunk, so the slot may still name a chunk that was drained, recycled and re-opened
+// by another writer without the lock meanwhile (core.hpp). A drained chunk's state (Closed / Free
+// / Recycling) was written by an earlier pool-lock holder, so it is seen here; a re-opened chunk
+// has state Writing from its new writer's release store, published after its new owner_track.
+uint32_t writing_chunk_locked(const Global& g, uint32_t i, uint32_t* gen, uint64_t* owner) noexcept {
+    const ThreadSlot& s = g.slots[i];
+    const uint32_t c = s.chunk.load(std::memory_order_acquire);
+    if (c == kNone) return kNone;
+    const ChunkHdr& h = g.chunks[c];
+    if (h.state.load(std::memory_order_acquire) != ChunkState::Writing) return kNone;
+    const uint64_t ot = h.owner_track.load(std::memory_order_relaxed);
+    if (ot != s.ctx.track.load(std::memory_order_relaxed)) return kNone;
+    *gen = h.generation.load(std::memory_order_relaxed);
+    if (owner) *owner = ot;
+    return c;
+}
+
 // All listings reserve their worst case before taking the pool lock: no allocation under it.
 std::vector<ChunkRef> list_writing(Global& g) {
     std::vector<ChunkRef> v;
@@ -169,8 +188,9 @@ std::vector<ChunkRef> list_writing(Global& g) {
         if (base >= lim) break;
         const uint32_t end = std::min(lim, base + 256u);
         for (uint32_t i = base; i < end; ++i) {
-            uint32_t c = g.slots[i].chunk;
-            if (c != kNone) v.push_back({c, g.chunks[c].generation.load(std::memory_order_relaxed)});
+            uint32_t gen = 0;
+            const uint32_t c = writing_chunk_locked(g, i, &gen, nullptr);
+            if (c != kNone) v.push_back({c, gen});
         }
     }
     return v;
@@ -194,15 +214,15 @@ std::vector<ChunkRef> list_fifo(Global& g, uint32_t tier, ChunkRef* demo, bool u
     for (;;) {
         bool restart_needed = false;
         {
-            if (urgent) g.mu.lock();
+            if (urgent) g.mu.lock_urgent();
             else g.mu.lock_bulk();
             std::lock_guard<PoolMutex> lk(g.mu, std::adopt_lock);
             if (anchor == kNone) {
                 cur = g.tiers[tier].head;
             } else {
                 const ChunkHdr& a = g.chunks[anchor];
-                if (a.generation.load(std::memory_order_relaxed) == anchor_gen && a.state == ChunkState::Closed &&
-                    a.tier == tier) {
+                if (a.generation.load(std::memory_order_relaxed) == anchor_gen &&
+                    a.state.load(std::memory_order_relaxed) == ChunkState::Closed && a.tier == tier) {
                     cur = a.next;
                 } else if (!restarted) {
                     restart_needed = true;  // build the skip table outside the lock, then restart
@@ -273,10 +293,13 @@ bool take_snapshot(Snapshot& out) {
         if (s.state.load(std::memory_order_relaxed) != SlotState::Active) continue;
         read_open_zones(&s.ctx, out.open_zones);
     }
+    // Fibers alive now: open zones, and their metadata (DESIGN 1.8) for a fiber that ends while the
+    // chunks are copied and whose entry is reused before step 3b.
     for (uint32_t i = 0; i < g.max_fibers; ++i) {
-        FiberEntry& e = g.fibers[i];
-        if (e.state.load(std::memory_order_acquire) != FiberAlive) continue;
-        read_open_zones(&e.ctx, out.open_zones);
+        if (g.fiber_state[i].load(std::memory_order_acquire) != FiberAlive) continue;
+        read_open_zones(&g.fibers[i].ctx, out.open_zones);
+        FiberMetaRead m;
+        if (read_fiber_entry(g, i, m) != FiberRead::Absent && m.alive) out.fibers_at_start.push_back(m);
     }
 
     // 2. Chunks, in data-flow order: W, F0, D1, F1, D2, F2, ...
@@ -440,7 +463,9 @@ bool take_snapshot(Snapshot& out) {
             {
                 // Barrier, cut and staleness decision in one hold. The service thread may wait for
                 // this mutex meanwhile (application threads never do); the hold is the listing.
-                std::lock_guard<std::mutex> hold(g.tiers[k].mu);
+                // Never parks (R1): an application thread may hold it for its copy step.
+                polite_lock(g.tiers[k].mu);
+                std::lock_guard<std::mutex> hold(g.tiers[k].mu, std::adopt_lock);
                 listed = list_fifo(g, k, &d, true);
                 mark_stale(k, stale);
             }
@@ -468,18 +493,50 @@ bool take_snapshot(Snapshot& out) {
     }
     for (auto& pc : writing) out.chunks.push_back(std::move(pc.sc));
     if (void (*hook)() = g_snapshot_test_hook.load(std::memory_order_acquire)) hook();
-    // A recycle takes its chunk (new generation: a copy of it fails here) before it updates the
-    // threads' discard ranges and t_lost (outside the pool lock). Wait (bounded) until no recycle is
-    // in flight, so the bookkeeping read below covers every chunk this snapshot could not copy;
-    // otherwise a range could claim time whose records just left the retained history.
+    // 3b. Fiber table after every chunk copy (DESIGN 1.8): a fiber not listed alive here was not alive
+    //     when its copied records were read, so it ends after them. Fibers created after the copies
+    //     may be listed although none of their records was copied (harmless). untracked_fibers: fibers
+    //     alive without an entry then (their tracks may be unknown although alive).
+    out.untracked_fibers = g.untracked_fibers.load(std::memory_order_relaxed);
+    for (uint32_t i = 0; i < g.max_fibers; ++i) {
+        FiberMetaRead m;
+        if (read_fiber_entry(g, i, m) != FiberRead::Absent) out.fibers.push_back(m);
+    }
+    auto by_track = [](const FiberMetaRead& a, const FiberMetaRead& b) { return a.track < b.track; };
+    std::sort(out.fibers_at_start.begin(), out.fibers_at_start.end(), by_track);
+    std::sort(out.fibers.begin(), out.fibers.end(), by_track);
+    // Recycles whose per-thread bookkeeping (discard ranges / t_lost) is applied after their take,
+    // outside the pool lock: multi-source chunks leaving a tier without a tier-mutex hold (the
+    // last tier, unqualified chunks, overload drops; a demotion into tier k+1 finishes its
+    // bookkeeping under tiers[k+1].mu, which the barriers above waited for). Their chunks may be
+    // ones this snapshot could not copy, so the bookkeeping read below may still lack them: such a
+    // recycle registered itself (Global::pending) in the same pool-lock hold as its take. Instead
+    // of waiting for it (an application thread or the service may be descheduled mid-recycle for
+    // milliseconds), its effect is applied conservatively to every source: a pending loss up to
+    // t_last clips every range like ThreadSlot::t_lost; a pending discard out of tier j raises the
+    // floor of tiers 1..j to t_last. (This only under-claims for sources without records there.)
+    // An entry seen inactive was applied before its release store, which this acquire load sees.
+    uint64_t pend_lost = 0;
+    uint64_t pend_floor[kMaxTiers] = {};  // [k]: newest pending discard out of a tier >= k
     {
-        const uint64_t t0 = clk::monotonic_ns();
-        while (g.recycles_in_flight.load(std::memory_order_acquire) != 0) {
-            const uint64_t el = clk::monotonic_ns() - t0;
-            if (el > 20'000'000) break;
-            if (el > 1'000'000) std::this_thread::sleep_for(std::chrono::microseconds(50));
-            else std::this_thread::yield();
+        uint64_t pend_disc[kMaxTiers] = {};
+        {
+            BulkLock lk(g.mu);
+            for (const Global::PendingRecycle& e : g.pending) {
+                if (!e.active.load(std::memory_order_acquire)) continue;
+                if (e.lost) pend_lost = std::max(pend_lost, e.t_last);
+                else if (e.tier < kMaxTiers) pend_disc[e.tier] = std::max(pend_disc[e.tier], e.t_last);
+            }
         }
+        uint64_t acc = 0;
+        for (uint32_t k = g.ntiers; k-- > 0;) {
+            acc = std::max(acc, pend_disc[k]);
+            pend_floor[k] = acc;
+        }
+        // Table overflow (more than kPendingCap concurrent recycles; not expected): wait, bounded.
+        const uint64_t t0 = clk::monotonic_ns();
+        while (g.pending_overflow.load(std::memory_order_acquire) != 0 && clk::monotonic_ns() - t0 < 20'000'000)
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
 
     // 3. Tier coverage. For tier k >= 1 the range is the union of the thread's retained records
@@ -533,6 +590,11 @@ bool take_snapshot(Snapshot& out) {
             const uint32_t si = static_cast<uint32_t>(src & (kMaxThreadsLimit - 1));
             if (si < g.max_threads && g.slots[si].ctx.track.load(std::memory_order_relaxed) == src) slot = &g.slots[si];
         }
+        // Discard ranges may be applied without the pool lock (an application thread past its spin
+        // budget, see cov_add): a slot being reused at that moment can then hold times of its
+        // previous thread, all older than its new thread's attach time. Nothing of this thread is
+        // older than that: ranges are clamped to start at it.
+        const uint64_t t_create = slot ? slot->t_create.load(std::memory_order_relaxed) : 0;
         // Discard ranges per tier (slot bookkeeping + the snapshot's own ageing), index k.
         Range disc[kMaxTiers];
         uint64_t ndisc[kMaxTiers] = {};
@@ -552,6 +614,7 @@ bool take_snapshot(Snapshot& out) {
         }
         uint64_t lost = slot ? slot->t_lost.load(std::memory_order_relaxed) : 0;
         if (auto lt = aged_lost.find(src); lt != aged_lost.end() && lt->second > lost) lost = lt->second;
+        if (pend_lost > lost) lost = pend_lost;
         Range kept[kMaxTiers];  // retained records per tier
         for (uint32_t k = 0; k < g.ntiers; ++k)
             if (auto it = ranges.find(Collector::key(src, k)); it != ranges.end()) kept[k] = it->second;
@@ -575,11 +638,12 @@ bool take_snapshot(Snapshot& out) {
                     if (newer_lo[k] == 0) r = Range{};
                     else r.hi = newer_lo[k] - 1;
                 }
-                uint64_t floor = 0;  // newest record that has left tier k (retained or discarded further on)
+                uint64_t floor = pend_floor[k];  // newest record that has left tier k (retained or discarded further on)
                 for (uint32_t j = k + 1; j < g.ntiers; ++j)
                     if (!fin[j].empty()) floor = std::max(floor, fin[j].hi);
                 if (floor && r.lo < floor) r.lo = floor;
                 if (lost && r.lo <= lost) r.lo = lost + 1;
+                if (t_create && r.lo < t_create) r.lo = t_create;
             }
             fin[k] = r;
         }

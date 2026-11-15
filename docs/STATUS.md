@@ -1,0 +1,191 @@
+# SVKT status after review round 5
+
+Written at the end of round 5 (round 5 was cut short; its
+changes are **not committed** at the time of writing). Read this first in a new session.
+
+## 1. What exists
+
+* `src/client` (`svkt`): C++20 instrumentation library: shared chunk pool with 3 tiers
+  (demotion by level), lock-free chunk handoff, streaming server (TCP, loopback by default),
+  snapshots/saves (`.svkt`, Chrome JSON), fibers/coroutines (`svkt/coro.hpp`), C API.
+* `src/reader` (`svkt_reader`), `tools/cli` (`svkt` CLI), `viewer` (Dear ImGui timeline).
+* `python/svkt`: pure-Python client with the same wire protocol.
+* Contract: `docs/DESIGN.md` (design and rationale), `docs/PROTOCOL.md` (normative wire
+  format), `README.md` (usage and measured performance).
+* Platforms: Windows 11 (MSVC 2022, /W4 /permissive-, warning-clean) and Linux via WSL2
+  Ubuntu 22.04 (g++-11 and g++-12, -Wall -Wextra -Wpedantic, warning-clean). macOS and
+  native Linux hardware untested. Docker (`docker/ci.sh`) is only exercised under WSL, not
+  in a real container.
+* Harnesses kept in the repo, opt-in and out of CI: `tests/soak/` (CV-application soak
+  with ground truth, driver and validators) and `tests/stress/` (concurrency stress for
+  sanitizers, hot-path and throughput harnesses). Latency: `bench/switch_latency.cpp`
+  (`svkt_switch_latency`) and `bench/bench.cpp` (`svkt_bench`).
+
+## 2. Review history
+
+| round | commit | scope / notable criticals |
+|---|---|---|
+| 0 | d160cc9 | v1 implementation (client, reader + CLI, viewer, Python, integration tests) |
+| 1 | f4eadd2 | 45 confirmed defects fixed. Criticals: unbounded per-connection output buffer; Python self-drain stalling app threads 10-110 ms |
+| 2 | f7319c1 | 32 findings: sanitizer, fuzzing, concurrency audit, new-user review |
+| 3 | c440e48 | 43 findings: latency, Windows-native, viewer robustness. Criticals: `PoolMutex::lock()` parking = ms stalls on app threads; FLS index never freed (crash on DLL unload) |
+| 4 | 821682b | lock policy (R1 bulk users never park), DLL-teardown use-after-free, hot path, soak findings |
+| 5 | **uncommitted** | see below |
+
+Round 5 (cut short; planned adversarial verification and a 20-minute re-soak NOT done):
+
+* Client latency: lock-free chunk handoff (ABA-tagged Treiber free stack + closed list),
+  bounded self-recycle (R2: 50 us spin, accounted drop + 0.2-2 ms backoff, single try inside
+  the backoff), polled service thread with lateness-aware period and dynamic headroom,
+  snapshot without waiting (pending-recycle registry). Switch p50 0.1-0.6 us. Fixed in
+  closing: R5-HP-1 (backoff dropped events after the lock was already free; mean drop at 8
+  writers 0.048% -> 0.0005% WSL), R5-HP-2 (service period ignored lateness: sustained
+  self-recycles 1500-2650 -> 0), R5-DIFF-CORE-1 (g++-11 SLP vectorizer regression),
+  R5-DIFF-CORE-2 (snapshot waited 20 ms for in-flight recycles), R5-DIFF-CORE-3 (snapshot
+  allocator header).
+* Fiber metadata: FiberEnd record (names, parents and ends travel with the data), dense
+  next-fit fiber table, tri-state reads, slot rule for TrackEnd. 15 criticals/majors from
+  the design critique fixed (unbounded create scan, track-id overflow, lost level bit, ...).
+* Consumer: TrackEnd t=0 = ended at unknown time (reader, save, viewer tooltip); ingest
+  epochs for flow de-duplication; `data_generation` bump at source end; budget parsing
+  hardening (CLI, viewer).
+* Python: async-exception-safe tracer locks (`run`/`try_run` + repair), O(1) ended-track
+  scan hold (< 0.3 ms vs 12-32 ms before).
+
+## 3. Test and sanitizer status (end of round 5)
+
+See section 7 (final verification log) for the numbers of the last run.
+
+## 4. Open items
+
+1. **Round-5 verification not done**: the adversarial concurrency review and a contention
+   re-soak (`tests/soak`, 4 constrained CPUs + hogs, 20+ min) of the new chunk switch and
+   fiber-metadata code. Two 16-minute `svkt_stress` runs (TSan and ASan, 12 writers + 3 mixed +
+   4 fiber workers, 100-chunk pool) finished after the round stopped: **0 ThreadSanitizer
+   warnings, 0 ASan/UBSan reports in the library** (the only LSan report is the harness' own
+   vector in `pure_writer`, stress.cpp:188). Both runs hit the silent-hole check of open item
+   10 (TSan run: 1 hole; ASan run: ~13.6k). Logs: `build/r5-verify-concurrency/tsan-long.log`,
+   `asan-long.log`.
+2. `svkt_example_coroutines_flows` is **flaky under CPU load** on WSL (pre-existing; fails
+   5 of 5 with the HEAD library when run next to the client test suite): "waker flows
+   dangling on 'legacy conn' fibers"; some `fiber_enter` calls fail under preemption so the
+   flow begin lands on the thread track. Root cause not found. Start with why `fiber_enter`
+   (src/client/core.cpp) fails under preemption (owner not yet released? `ctx_sp` reaching
+   `kCtxStackDepth`?). Could be a real fiber-handoff bug.
+3. R5-HP-2 residual: **burst-after-idle** self-recycles above ~11 chunks/ms (~350 MB/s) at
+   the defaults, because writers never wake the polled service. Options: shorter idle poll
+   period, larger headroom cap than pool/16, or a writer wake-up (syscall on the switch
+   path). Needs your decision (section 5).
+4. R2 residual: single tries in the backoff window do not register as waiters, so a bulk
+   user making a long run of short holds can win most of them (a time-bounded "app in
+   backoff" hint for `lock_bulk` is proposed, unimplemented).
+5. Follow-ups from the design (DESIGN 1.3): `attach_slow` should use `try_lock_until` with
+   backoff instead of `lock()`; `set_thread_name` should defer under `try_lock`;
+   `on_thread_exit`'s 200000x yield loop should become `try_lock_until(1 ms)` + a lock-free
+   list of exited slots. (App threads can still park in these rare paths.)
+6. `BlockSeries` (instants/messages/frames/counters) still tolerance-dedupes across ingests
+   of one session (flows were fixed with epochs). Fix: epoch in the item padding.
+7. Producer may lose a FiberEnd (no slot / no chunk: `fiber_meta_lost`), cross-thread
+   fiber destruction has a small skew residual (0% idle, ~1.3% under heavy WSL contention);
+   a static `Fiber` destroyed at DLL detach may take `PoolMutex::lock()` (hazard if a killed
+   thread holds it).
+8. One tracer per DLL/process image (separate copies of the library in two DLLs are not
+   supported); Windows concurrent-save tail latency (a save while the app runs shows in the
+   p99.9 of the writer threads on the same cores).
+9. Docker image/CI script never run in a real container; macOS untested; no native-Linux
+   hardware numbers.
+10. **Triage the stress harness failures** (section 7): either the harness' accounting is
+    too strict for records aged out of the last tier / skipped by a failed snapshot copy
+    ("snapshot missed N aged M" in the FAIL lines), or `TierCoverage` over-claims under
+    extreme overload (a gap of thousands of seqs inside a claimed tier-0 range, e.g.
+    `writer 10000d seq 4303 ... neighbours 4302 and 8367`). Repro: `svkt_stress --seconds=10
+    --hook` (tests/stress). **Not a round-5 regression:** the round-5 verifier ran the same
+    harness against the round-4 library (821682b) and it shows the same failures (40-s runs:
+    71-551 holes at HEAD vs 72-764 with the round-5 tree; logs `*-head.log` vs `*-rel.log` in
+    `build/r5-verify-concurrency/`). With a realistic pool (772 chunks) one run was clean and
+    one had 57 holes. The ctest `test_tiers` no-silent-holes test passes because it uses a
+    gentler setup. Also `fiber_orphans` 4-5 per run in the cross-thread fiber test (the
+    documented skew residual).
+11. Python client has no chunk pool, so no counterpart to `events_dropped_no_chunk`
+    semantics; documented in python/README.md.
+
+## 5. Open decisions for the user
+
+Please confirm or change them.
+
+1. **Overload behaviour: drop vs wait.** A producer that cannot get trace memory within
+   ~50-100 us drops the event (accounted: seq gap, `events_dropped_no_chunk`, `Dropped`
+   ranges) and backs off 0.2-2 ms, instead of ever waiting for another thread. Reduces
+   worst-case app latency from tens of ms to tens of us at the cost of ~16% drops during a
+   200 ms-long lock-holder stall in the harness (0.0005-0.01% at saturation). If you prefer
+   "never lose, sometimes stall", the spin budget and the backoff are the knobs.
+2. **Defaults for pool/tier sizes**: tiers 64/16/8 MiB (and the reserve of 16 chunks plus
+   a dynamic headroom capped at pool/16 taken from tier 0). Too small for a 4-camera
+   high-rate system? The headroom cap drives the burst-after-idle behaviour (open item 3).
+3. **Fiber-metadata retention design**: names/parents/ends are stored in trace memory as a
+   FiberEnd record per fiber that recorded anything, instead of the earlier "table only"
+   design. Memory cost: 64 B per fiber per tier with data; ~2-3% / 7% / 11-16% of tiers
+   0/1/2 at 3100 fibers/s, 5.5% / 20% of tiers 0/1 for tiny coroutines (~24% of the fiber
+   data). Per-fiber cost +6 ns without records, +35-50 ns with. `max_fibers` (default 4096)
+   now bounds only alive fibers. Accept, or make FiberEnd optional / sampled?
+4. **Service thread is polled, never woken** (1-16 ms adaptive, 62 idle passes/s): saves a
+   syscall on the app path but costs ~0.6% of a core idle and the burst limitation above.
+5. **API shape**: macros (`SVKT_ZONE...`), `svkt::Fiber` / `FiberScope` / `coro::TracedPromise`,
+   levels (Normal/Important/...), `Config` fields, C API. No change was made in round 5;
+   decide after you try it in your application.
+6. **Coroutine-name retention**: fibers keep names only if a record (or the table) still
+   holds them; a fiber whose only data aged out of all tiers disappears (by design).
+7. **Python parity**: the Python client is a reference/secondary implementation; do you
+   need production-grade performance there?
+8. **GCC < 12 workaround**: `core.cpp` is compiled with `-fno-tree-slp-vectorize` (per-file
+   flag) to avoid a 10 ns regression; acceptable?
+9. **Network exposure**: `Config::bind_address` defaults to `0.0.0.0` (all interfaces),
+   the stream is unauthenticated, and multicast discovery is on by default
+   (`enable_discovery = true`). `SaveRequest` is accepted from loopback peers
+   (`allow_remote_save`), not from the network. For a production machine you probably
+   want `bind_address = "127.0.0.1"` or an explicit interface by default: confirm.
+
+## 6. How to run things
+
+* Default build and tests: see README (`cmake -S . -B build/x`, `ctest --test-dir build/x -C Release`).
+  Linux CI script: `docker/ci.sh` (`BUILD=...` to choose the directory).
+* Soak: `tests/soak/README.md` (CV simulation with consumer chaos; fiber ground-truth soak).
+* Stress / sanitizers / hot path / throughput: `tests/stress/README.md`.
+* Lock latency under contention: `svkt_switch_latency --hold-ms 50 --hogs 4 --cpus 4`
+  (bench/), `svkt_bench --quick`.
+* Python: `cd python && python -m unittest discover -s tests`.
+* WSL builds: put them in the WSL home (`~/...`), not `/mnt/d`; TSan needs g++-12 AND gcc-12.
+* Disk: D: was filled to 0 bytes by builds in round 4: build under `build/` and delete
+  scratch directories afterwards.
+
+## 7. Final verification log (end of round 5, uncommitted tree on top of 821682b)
+
+* Windows 11, MSVC 2022 Release, full tree, `/W4 /permissive-`: 0 warnings; ctest 25/25.
+* WSL Ubuntu 22.04, g++-11 Release, full tree: ctest 24/24 (DISPLAY unset; the viewer tests
+  use xvfb); `docker/ci.sh` (BUILD in the WSL home): rc 0 (24/24 ctest, 105 Python tests,
+  viewer selftest PASS, bench ran).
+* TSan (g++-12 + gcc-12, full ctest): 24/24, 0 ThreadSanitizer reports. ASan+UBSan
+  (full ctest, `LIBGL_ALWAYS_SOFTWARE=1`): 24/24, 0 ASan/UBSan/LSan reports.
+* Python suite: Windows py3.11 105 tests OK (4 skipped); WSL py3.10 105 tests OK (1 skipped).
+* `svkt_bench --quick`, 3 runs each (quiet machine):
+
+| | Windows (MSVC) | WSL2 (g++-11) |
+|---|---|---|
+| static zone | 22.2 / 23.7 / 23.8 ns | 20.9 / 20.9 / 21.2 ns |
+| named zone + 2 args | 42.6 / 48.7 / 49.1 ns | 34.9 / 36.1 / 37.1 ns |
+| 4 writers, background demotion: p99.99 | 389 / 699 / 589 ns | 540 / 630 / 680 ns |
+| same, max | 259 / 131 / 128 us | 269 / 198 / 487 us |
+| events > 1 ms | 0 / 0 / 0 | 0 / 0 / 0 |
+| + concurrent save: p99.99 | 1.6 / 1.7 / 1.9 us | 2.4 / 1.9 / 2.6 us |
+| 8-thread throughput: dropped events | 575 / 0 / 0 | 0 / 0 / 5218 (accounted) |
+
+* `tests/soak` smoke: `driver.py --minutes 1.5` on Windows: 0 problems, all captures/saves
+  validated. `tests/stress` builds on Windows and WSL without warnings (after one fix).
+* **Stress harness result that is NOT clean** (see open item 10): `svkt_stress` in a Release
+  build reports unaccounted "silent holes" under its extreme-overload default (100-chunk
+  pool, all writers at full speed, 5-10M lost-demotions): Windows `--seconds=10 --hook`
+  104-515 holes per run, WSL `--seconds=20` 1026-1619. The verifier's 16-minute TSan run
+  reported 1 (slow under TSan, so less overload) and its ASan run ended with a
+  harness-side vector leak report (`pure_writer`, stress.cpp:188, 29 MB, harness only).
+  The library tests that check the same property (`test_tiers` no-silent-holes with the
+  loss hook) pass.

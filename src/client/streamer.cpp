@@ -91,11 +91,12 @@ void Streamer::start(uint64_t caps) {
         const uint32_t tail = g_.tiers[0].tail;
         if (tail != kNone)
             t0_anchor_ = LRef{tail, g_.chunks[tail].generation.load(std::memory_order_relaxed),
-                              g_.chunks[tail].owner_track, g_.chunks[tail].close_seq};
+                              g_.chunks[tail].owner_track.load(std::memory_order_relaxed), g_.chunks[tail].close_seq};
         t0_visit_ = t0_anchor_;
     }
     t0_cursor_ = hist_ck_;
     take_snapshot(snap_);
+    enc_.preload_fibers(snap_);  // fiber metadata of the history (DESIGN 1.8)
 
     enc_.hello(caps);
     enc_.clock_log(snap_.clocks);
@@ -179,6 +180,7 @@ void Streamer::finish_history() {
         enc_.track_end(e.first, e.second);
         enc_.forget_track(e.first);
     }
+    enc_.end_snapshot_mode();
     enc_.history_end();
     snap_ = Snapshot{};
     hist_open_ = {};
@@ -199,10 +201,11 @@ void Streamer::list_writing(std::vector<LRef>& out) {
         if (base >= lim) break;
         const uint32_t end = std::min(lim, base + static_cast<uint32_t>(kListBatch));
         for (uint32_t i = base; i < end; ++i) {
-            const ThreadSlot& s = g_.slots[i];
-            const uint32_t c = s.chunk;
-            if (c == kNone) continue;
-            out.push_back({c, g_.chunks[c].generation.load(std::memory_order_relaxed), g_.chunks[c].owner_track, 0});
+            // validated (see writing_chunk_locked): never another thread's or a demotion chunk
+            uint32_t gen = 0;
+            uint64_t owner = 0;
+            const uint32_t c = writing_chunk_locked(g_, i, &gen, &owner);
+            if (c != kNone) out.push_back({c, gen, owner, 0});
         }
     }
 }
@@ -218,15 +221,16 @@ bool Streamer::list_tier0_new(std::vector<LRef>& out, size_t max) {
     // ends early when an application thread waits for the pool lock.
     if (t0_visit_.idx != kNone) {
         const ChunkHdr& a = g_.chunks[t0_visit_.idx];
-        if (a.generation.load(std::memory_order_relaxed) == t0_visit_.gen && a.state == ChunkState::Closed &&
-            a.tier == 0)
+        if (a.generation.load(std::memory_order_relaxed) == t0_visit_.gen &&
+            a.state.load(std::memory_order_relaxed) == ChunkState::Closed && a.tier == 0)
             cur = a.next;
     }
     for (int n = 0; n < kListBatch && cur != kNone && out.size() < max; ++n) {
         const ChunkHdr& c = g_.chunks[cur];
         const uint32_t gen = c.generation.load(std::memory_order_relaxed);
-        if (c.close_seq > t0_cursor_) out.push_back({cur, gen, c.owner_track, c.close_seq});
-        t0_visit_ = LRef{cur, gen, c.owner_track, c.close_seq};
+        const uint64_t owner = c.owner_track.load(std::memory_order_relaxed);
+        if (c.close_seq > t0_cursor_) out.push_back({cur, gen, owner, c.close_seq});
+        t0_visit_ = LRef{cur, gen, owner, c.close_seq};
         ++t0_visits_;
         cur = c.next;
         if (g_.mu.app_waiting()) break;
@@ -251,8 +255,8 @@ void Streamer::list_fifo_after(uint32_t tier, uint64_t after, std::vector<LRef>&
         } else {
             const LRef& last = out.back();
             const ChunkHdr& lc = g_.chunks[last.idx];
-            if (lc.generation.load(std::memory_order_relaxed) == last.gen && lc.state == ChunkState::Closed &&
-                lc.tier == tier)
+            if (lc.generation.load(std::memory_order_relaxed) == last.gen &&
+                lc.state.load(std::memory_order_relaxed) == ChunkState::Closed && lc.tier == tier)
                 cur = lc.prev;
         }
         for (int n = 0; n < kListBatch && cur != kNone && out.size() < g_.nchunks; ++n) {
@@ -261,7 +265,8 @@ void Streamer::list_fifo_after(uint32_t tier, uint64_t after, std::vector<LRef>&
                 done = true;
                 break;
             }
-            out.push_back({cur, c.generation.load(std::memory_order_relaxed), c.owner_track, c.close_seq});
+            out.push_back({cur, c.generation.load(std::memory_order_relaxed), c.owner_track.load(std::memory_order_relaxed),
+                           c.close_seq});
             cur = c.prev;
             if (g_.mu.app_waiting()) break;
         }
@@ -378,7 +383,7 @@ void Streamer::scan_exits() {
                 if (t.t_exit <= hist_start_ticks_) continue;
                 // t.seq is owner-only state; the owner's last write happened before it took the pool lock to mark
                 // the slot Exited, and a new owner only attaches under the pool lock (resetting state first).
-                exit_cand_.push_back(ExitCand{i, track, t.seq & ((1ull << 40) - 1), t.t_create, t.t_exit});
+                exit_cand_.push_back(ExitCand{i, track, t.seq & ((1ull << 40) - 1), t.t_create.load(std::memory_order_relaxed), t.t_exit});
                 if (g_.mu.app_waiting()) {
                     ++i;
                     break;
@@ -658,9 +663,8 @@ void Streamer::open_zones() {
         read_ctx(s.ctx);
     }
     for (uint32_t i = 0; i < g_.max_fibers; ++i) {
-        const FiberEntry& e = g_.fibers[i];
-        if (e.state.load(std::memory_order_acquire) != FiberAlive) continue;
-        read_ctx(e.ctx);
+        if (g_.fiber_state[i].load(std::memory_order_acquire) != FiberAlive) continue;
+        read_ctx(g_.fibers[i].ctx);
     }
     auto same = [](const std::vector<OpenZoneInfo>& a, const OpenZoneInfo* b, size_t n) {
         if (a.size() != n) return false;
@@ -705,12 +709,21 @@ void Streamer::track_maintenance() {
     tracks.reserve(enc_.tracks().size());
     for (const auto& kv : enc_.tracks()) tracks.push_back(kv.first);
     for (uint64_t t : tracks) {
-        TrackInfo now_info = lookup_track(g_, t);
+        TrackInfo now_info = enc_.resolve_track(t);  // (a Busy fiber entry is alive)
         const bool ended = !now_info.known || now_info.ended;
         if (!ended) {
             enc_.refresh_track(t, now_info);  // renamed thread (set_thread_name) or fiber (set_name)
             continue;
         }
+        if (!now_info.known && is_fiber_track(t) && fiber_track_slot(t) == kFiberNoSlot &&
+            g_.untracked_fibers.load(std::memory_order_relaxed) != 0) {
+            // A fiber without a table entry may be alive while unknown: forgotten without TrackEnd (its
+            // FiberEnd record sends TrackDef + TrackEnd later), so it never flaps between ended and alive.
+            enc_.forget_track(t);
+            continue;
+        }
+        // Defined without its name (unknown or Busy then) but known now: the name first, then the end.
+        if (now_info.known && !now_info.busy) enc_.refresh_track(t, now_info);
         // An exited thread's last records may still be on their way (tier 0 not walked yet, or a gap to recover):
         // its TrackEnd follows them.
         if (exit_pending(t, now_info.known ? now_info.t_end : ~0ull)) continue;

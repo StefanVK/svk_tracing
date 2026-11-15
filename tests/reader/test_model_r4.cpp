@@ -56,12 +56,15 @@ TEST_CASE("r4: distinct late flow steps closer than the tolerance in one ingest 
     CHECK(m.flow_chain_size(F) == 5);
     CHECK(m.flow_chain(F).size() == 5);
 
-    // Re-sent copies of stored points are still dropped: exact, and a late copy within the tolerance.
+    // Re-sent copies of stored points are still dropped: exact, and a late copy within the tolerance. (Re-sent data
+    // follows a HistoryBegin, which starts a new ingest epoch; see test_model_r5.cpp.)
     Builder r;
+    r.history_begin(0);
     r.begin_events(100);
     r.flow(2, F, 1100);
     r.flow(2, F, 1300 + 40);
     r.end_events();
+    r.history_end();
     r4_ingest(m, r, src);
     CHECK(m.flow_chain_size(F) == 5);
     // An exact copy of a point staged in the same ingest is dropped too (3000: late, but not near a stored step).

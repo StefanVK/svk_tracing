@@ -32,6 +32,11 @@ struct TraceModel::Session final : DecodeHandler {
     uint32_t file_stream_id = 0;
     uint32_t stream = kNone;
     bool in_history = false;
+    // Ingest epoch (FlowIndexEntry::epoch): new per session, and again at Hello and HistoryBegin, where a producer
+    // (re)starts sending what it retained. Points of one epoch are never copies of each other within the dedupe
+    // tolerance: a producer sends each record once per connection.
+    uint32_t epoch = 0;
+    void new_epoch() { epoch = ++m.next_epoch_; }
     int64_t live_span = -1;  // index into Stream::live_spans_ of this live session's span (-1 = none)
 
     // producer string id -> global string id (dense vector for small ids, map for the rest)
@@ -78,7 +83,7 @@ struct TraceModel::Session final : DecodeHandler {
     // if it stopped because of the deadline.
     bool drain_deferred(bool force_all, uint64_t force_before_ns = 0, uint64_t deadline_ns = ~0ull);
 
-    Session(TraceModel& model, Source& s, uint32_t sid) : m(model), src(s), file_stream_id(sid) {}
+    Session(TraceModel& model, Source& s, uint32_t sid) : m(model), src(s), file_stream_id(sid) { new_epoch(); }
 
     Stream& S();
     uint32_t ensure_stream();

@@ -27,6 +27,20 @@ foreach(expect "stream 0: camera_pipeline" "stream 1: inference_server" "stream 
 endforeach()
 string(REGEX MATCH "([0-9]+) zones\n" m "${o}")
 
+# --budget-mb: fractional MiB are a budget (not silently 0 = none); values whose byte count does not fit size_t are
+# rejected instead of wrapping to a tiny budget.
+run_svkt(o info "${WORK}/gen.svkt" --budget-mb 0.5)
+if(NOT o MATCHES "after eviction to the 0.5 MiB budget")
+  message(FATAL_ERROR "info --budget-mb 0.5 did not apply the budget:\n${o}")
+endif()
+foreach(bad 17592186044416 1e300 -1 nan 1e-9)
+  execute_process(COMMAND "${SVKT}" info "${WORK}/gen.svkt" --budget-mb ${bad}
+                  RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err TIMEOUT 240)
+  if(rc EQUAL 0)
+    message(FATAL_ERROR "info --budget-mb ${bad} was accepted:\n${out}${err}")
+  endif()
+endforeach()
+
 run_svkt(o convert "${WORK}/gen.svkt" -o "${WORK}/gen.json")
 file(SIZE "${WORK}/gen.json" json_size)
 if(json_size LESS 1000000)

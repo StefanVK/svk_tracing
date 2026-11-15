@@ -1,0 +1,1089 @@
+// Fiber metadata retention (DESIGN 1.8): FiberEnd records (level rule, ordering against the fiber's
+// records through the tiers), the fiber table (slot in the track id, next-fit bounded claim, untracked
+// fibers, Busy reads), snapshot start/end captures, the encoder's snapshot / live resolution (save,
+// Chrome JSON, connect history, live ended-fiber cache, anonymous-forgotten re-definition).
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <doctest/doctest.h>
+
+#include "core.hpp"
+#include "encoder.hpp"
+#include "json_check.hpp"
+#include "snapshot.hpp"
+#include "streamer.hpp"
+#include "test_common.hpp"
+
+#include <svkt/coro.hpp>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cinttypes>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <random>
+#include <set>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#if !defined(_WIN32)
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+using namespace svkt_test;
+namespace sd = svkt::detail;
+namespace proto = svkt::proto;
+
+namespace {
+
+constexpr uint32_t kChunk = 4096;
+
+// Timing gates are only meaningful without sanitizer instrumentation.
+#if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__)
+constexpr bool kTimingGates = false;
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer) || __has_feature(address_sanitizer)
+constexpr bool kTimingGates = false;
+#else
+constexpr bool kTimingGates = true;
+#endif
+#else
+constexpr bool kTimingGates = true;
+#endif
+constexpr uint32_t kMaxFibers = 4096;
+
+svkt::Config fm_config() {
+    svkt::Config c = test_config();
+    c.process_name = "svkt_fibermeta_test";
+    c.chunk_size = kChunk;
+    c.tiers = {{64 * kChunk, svkt::Level::Detail}, {32 * kChunk, svkt::Level::Normal}, {32 * kChunk, svkt::Level::Important}};
+    c.reserve_chunks = 4;
+    c.max_threads = 64;
+    c.max_fibers = kMaxFibers;
+    return c;
+}
+
+void ensure_init() {
+    static bool done = svkt::init(fm_config());
+    REQUIRE(done);
+    REQUIRE(svkt::is_active());
+}
+
+constinit svkt::SourceLoc g_lv[4] = {
+    {"fm_lv0", "f", "test_fibermeta.cpp", 1, 0, svkt::Level::Detail},
+    {"fm_lv1", "f", "test_fibermeta.cpp", 2, 0, svkt::Level::Normal},
+    {"fm_lv2", "f", "test_fibermeta.cpp", 3, 0, svkt::Level::Important},
+    {"fm_lv3", "f", "test_fibermeta.cpp", 4, 0, svkt::Level::Critical},
+};
+
+struct ERec {
+    uint64_t src = 0, fiber = 0, parent = 0, t_create = 0, t_end = 0;
+    uint8_t level = 0, tier = 0;
+    std::string name;
+};
+
+template <class Fn>
+void for_each_rec_tier(const sd::Snapshot& s, Fn&& fn) {
+    sd::rec::View v;
+    for (const sd::SnapChunk& c : s.chunks) {
+        for (size_t off = 0; off < c.bytes.size();) {
+            if (!sd::rec::decode(c.bytes.data() + off, c.bytes.size() - off, c.owner_track, v)) break;
+            off += v.size;
+            fn(static_cast<const sd::rec::View&>(v), c.tier);
+        }
+    }
+}
+
+std::vector<ERec> fiber_ends(const sd::Snapshot& s) {
+    std::vector<ERec> out;
+    for_each_rec_tier(s, [&](const sd::rec::View& v, uint8_t tier) {
+        if (v.kind != sd::rec::kRecFiberEnd) return;
+        ERec e;
+        e.src = v.src;
+        e.fiber = v.fiber;
+        e.parent = v.parent;
+        e.t_create = v.t_create;
+        e.t_end = v.t0;
+        e.level = v.level;
+        e.tier = tier;
+        sd::rec::PayloadReader pr(v.payload, v.payload_len);
+        sd::rec::Item it;
+        while (pr.next(it))
+            if (it.tag == sd::rec::TagName) e.name = std::string(it.str);
+        out.push_back(e);
+    });
+    return out;
+}
+
+std::optional<ERec> fiber_end_of(uint64_t track) {
+    sd::Snapshot s;
+    REQUIRE(sd::take_snapshot(s));
+    std::optional<ERec> r;
+    for (const ERec& e : fiber_ends(s))
+        if (e.fiber == track) {
+            CHECK_FALSE(r.has_value());  // one per fiber
+            r = e;
+        }
+    return r;
+}
+
+int end_level(uint64_t track) {
+    std::optional<ERec> e = fiber_end_of(track);
+    return e ? e->level : -1;
+}
+
+// Creates fibers without records until `track`'s table slot holds another fiber (next-fit: about
+// max_fibers creations).
+bool churn_until_reused(uint64_t track) {
+    sd::Global& g = *sd::G();
+    for (uint32_t i = 0; i < 8 * g.max_fibers; ++i) {
+        if (!sd::lookup_track(g, track).known) return true;
+        svkt::Fiber f("churn");
+    }
+    return !sd::lookup_track(g, track).known;
+}
+
+std::string hex_id(uint64_t v) {
+    char b[32];
+    std::snprintf(b, sizeof b, "0x%016" PRIx64, v);
+    return b;
+}
+
+void quiesce_service() {
+    sd::service_pause(true);
+    sd::Global& g = *sd::G();
+    const uint64_t v = g.svc_passes.load();
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (g.svc_passes.load() < v + 2 && std::chrono::steady_clock::now() < until)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+
+// Decodes the complete messages in a Streamer's / encoder's output (framed, no stream header).
+void feed(File& f, std::vector<uint8_t>& out) {
+    size_t off = 0;
+    while (out.size() - off >= 4) {
+        uint32_t size;
+        std::memcpy(&size, out.data() + off, 4);
+        if (out.size() - off - 4 < size) break;
+        proto::Reader m(out.data() + off + 4, size);
+        decode_message(f, m, size);
+        off += 4 + size;
+    }
+    out.erase(out.begin(), out.begin() + static_cast<ptrdiff_t>(off));
+}
+
+void check_clean(const File& f) {
+    for (const auto& e : f.errors) FAIL_CHECK(e);
+    CHECK(f.undefined_refs == 0);
+}
+
+void zone_on(svkt::Fiber& f, int level) {
+    sd::ZoneState z;
+    sd::zone_begin_fiber(z, g_lv[level & 3], f);
+    if (z.ctx) sd::zone_end(z);
+}
+
+uint64_t written_total() { return svkt::stats().events_written; }
+
+}  // namespace
+
+TEST_CASE("FiberEnd: none without records; its level is the highest level recorded on the fiber") {
+    ensure_init();
+    uint64_t t = 0;
+    {
+        svkt::Fiber f("no records");
+        t = f.track_id();
+    }
+    CHECK(end_level(t) == -1);
+    {
+        svkt::Fiber f("detail fiber zones");
+        t = f.track_id();
+        for (int i = 0; i < 3; ++i) zone_on(f, 0);
+    }
+    CHECK(end_level(t) == 0);
+    {
+        svkt::Fiber f("entered, detail zones");
+        t = f.track_id();
+        svkt::FiberScope in(f);
+        SVKT_ZONE_L("fm_det_in", svkt::Level::Detail);
+    }
+    CHECK(end_level(t) == 1);  // its FiberSlice is Normal
+    {
+        svkt::Fiber f("important message");
+        t = f.track_id();
+        svkt::FiberScope in(f);
+        SVKT_MESSAGE(svkt::Level::Important, "important in fiber");
+    }
+    CHECK(end_level(t) == 2);
+    {
+        svkt::Fiber f("owned important zone");
+        t = f.track_id();
+        svkt::FiberScope in(f);
+        SVKT_ZONE_L("fm_imp_in", svkt::Level::Important);
+    }
+    CHECK(end_level(t) == 2);
+    {
+        svkt::Fiber f("cross-context important zone");
+        t = f.track_id();
+        sd::ZoneState z;
+        {
+            svkt::FiberScope in(f);
+            sd::zone_begin(z, g_lv[2]);
+        }
+        sd::zone_end(z);  // ended outside the fiber: CROSS_CONTEXT record on the fiber's track
+    }
+    CHECK(end_level(t) == 2);
+    {
+        svkt::Fiber f("critical instant");
+        t = f.track_id();
+        svkt::FiberScope in(f);
+        SVKT_INSTANT_L("fm_crit_in", svkt::Level::Critical);
+    }
+    CHECK(end_level(t) == 3);
+    {
+        svkt::Fiber f("important explicit fiber zone");
+        t = f.track_id();
+        zone_on(f, 2);
+    }
+    CHECK(end_level(t) == 2);
+}
+
+TEST_CASE("FiberEnd carries the final name, parent and t_create; events_written counts it") {
+    ensure_init();
+    const uint64_t parent = sd::current_track();
+    const uint64_t w0 = written_total();
+    uint64_t t = 0;
+    {
+        svkt::Fiber f("initial name");
+        t = f.track_id();
+        zone_on(f, 1);
+        f.set_name(std::string(80, 'x') + "\xC3\xA9");  // truncated to 47 bytes
+        f.set_name("final name \xC3\xA9");
+    }
+    CHECK(written_total() - w0 == 2);  // the zone and the FiberEnd record
+    std::optional<ERec> e = fiber_end_of(t);
+    REQUIRE(e);
+    CHECK(e->name == "final name \xC3\xA9");
+    CHECK(e->parent == parent);
+    CHECK(e->t_create != 0);
+    CHECK(e->t_end >= e->t_create);
+    CHECK(e->src == sd::current_track());
+    CHECK(e->level == 1);
+}
+
+TEST_CASE("concurrent SVKT_FIBER_ZONE from two threads never loses a level bit") {
+    ensure_init();
+    constexpr int kIters = 3000;
+    std::atomic<int> gen{0}, done{0};
+    std::atomic<svkt::Fiber*> cur{nullptr};
+    auto worker = [&](int level) {
+        for (int k = 1; k <= kIters; ++k) {
+            while (gen.load(std::memory_order_acquire) < k) sd::cpu_relax();
+            zone_on(*cur.load(), level);
+            done.fetch_add(1, std::memory_order_release);
+        }
+    };
+    std::thread a(worker, 1), b(worker, 2);
+    int lost = 0;
+    for (int k = 1; k <= kIters; ++k) {
+        svkt::Fiber f("concurrent");
+        cur.store(&f);
+        gen.store(k, std::memory_order_release);
+        while (done.load(std::memory_order_acquire) < 2 * k) sd::cpu_relax();
+        const uint8_t seen = f.context()->levels_seen.load();
+        if ((seen & 6u) != 6u) ++lost;
+    }
+    a.join();
+    b.join();
+    CHECK(lost == 0);
+}
+
+TEST_CASE("a fiber zone that ends after its fiber's entry was reused never marks the new fiber") {
+    ensure_init();
+    auto old_fiber = std::make_unique<svkt::Fiber>("old");
+    const uint32_t slot = sd::fiber_track_slot(old_fiber->track_id());
+    REQUIRE(slot != sd::kFiberNoSlot);
+    sd::ZoneState z;
+    sd::zone_begin_fiber(z, g_lv[3], *old_fiber);
+    REQUIRE(z.ctx);
+    old_fiber.reset();
+    std::unique_ptr<svkt::Fiber> reuser;
+    for (uint32_t i = 0; i < 8 * kMaxFibers && !reuser; ++i) {
+        auto f = std::make_unique<svkt::Fiber>("new");
+        if (sd::fiber_track_slot(f->track_id()) == slot) reuser = std::move(f);
+    }
+    REQUIRE(reuser);
+    CHECK(reuser->context() == z.ctx);
+    CHECK(reuser->context()->levels_seen.load() == 0);
+    sd::zone_end(z);
+    CHECK(reuser->context()->levels_seen.load() == 0);
+    const uint64_t t = reuser->track_id();
+    reuser.reset();
+    CHECK(end_level(t) == -1);  // no record of its own: no FiberEnd
+}
+
+TEST_CASE("save: an ended fiber whose slot was reused keeps its metadata; TrackEnd at its end, TrackDef first") {
+    ensure_init();
+    const uint64_t parent = sd::current_track();
+    uint64_t t = 0;
+    {
+        svkt::Fiber f("worker session 7");
+        t = f.track_id();
+        {
+            svkt::FiberScope in(f);
+            SVKT_ZONE("fm_save_zone");
+        }
+        SVKT_FIBER_ZONE(f, "fm_save_fiber_zone");
+    }
+    std::optional<ERec> e = fiber_end_of(t);
+    REQUIRE(e);
+    REQUIRE(churn_until_reused(t));
+    File f = save_and_load("fm_save.svkt");
+    check_clean(f);
+    REQUIRE(f.tracks.count(t) == 1);
+    const TrackDef& d = f.tracks.at(t);
+    CHECK(d.kind == static_cast<uint8_t>(proto::TrackKind::Fiber));
+    CHECK(d.name == "worker session 7");
+    CHECK(d.parent == parent);
+    CHECK(d.t_create == e->t_create);
+    REQUIRE(f.track_end.count(t) == 1);
+    CHECK(f.track_end.at(t) == e->t_end);
+    size_t zones = 0, slices = 0;
+    for (const auto& z : f.zones)
+        if (z.track == t) {
+            ++zones;
+            CHECK(z.t1 <= e->t_end);
+        }
+    for (const auto& s : f.slices) slices += s.fiber == t;
+    CHECK(zones == 2);
+    CHECK(slices == 1);
+}
+
+TEST_CASE("Chrome JSON: reused-slot fiber named with its parent; no thread_name for a FiberEnd-only thread") {
+    ensure_init();
+    const uint64_t parent = sd::current_track();
+    auto fp = std::make_unique<svkt::Fiber>("json fiber");
+    const uint64_t ft = fp->track_id();
+    {
+        svkt::FiberScope in(*fp);
+        SVKT_ZONE("fm_json_zone");
+    }
+    uint64_t e_only = 0;
+    std::thread th([&] {
+        fp.reset();  // attaches this thread: its only record is the FiberEnd
+        e_only = sd::current_track();
+    });
+    th.join();
+    REQUIRE(e_only != 0);
+    REQUIRE(churn_until_reused(ft));
+    const std::string path = temp_path("fm_json.json");
+    REQUIRE(svkt::export_chrome_json(path.c_str()));
+    std::ifstream in(path, std::ios::binary);
+    std::stringstream ss;
+    ss << in.rdbuf();
+    in.close();
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    json::Value root;
+    std::string err;
+    REQUIRE_MESSAGE(json::parse(ss.str(), root, err), err);
+    const json::Value* evs = root.get("traceEvents");
+    REQUIRE(evs);
+    bool named = false, e_only_named = false;
+    std::set<double> e_only_tids;
+    for (const json::Value& ev : evs->arr) {
+        if (ev.s("name") != "thread_name") continue;
+        const json::Value* args = ev.get("args");
+        REQUIRE(args);
+        if (args->s("track_id") == hex_id(ft)) {
+            named = true;
+            CHECK(args->s("name") == "fiber: json fiber");
+            CHECK(args->s("track_kind") == "fiber");
+            CHECK(args->s("parent_track") == hex_id(parent));
+        }
+        if (args->s("track_id") == hex_id(e_only)) e_only_named = true;
+    }
+    CHECK(named);
+    CHECK_FALSE(e_only_named);
+}
+
+TEST_CASE("tiers: FiberEnd follows the fiber's records into the long-term tier, and only if they qualify") {
+    ensure_init();
+    quiesce_service();
+    auto filler = [](int n) {
+        std::thread([n] {
+            svkt::set_thread_name("fm tier filler");
+            for (int i = 0; i < n; ++i) SVKT_INSTANT("fm_filler_normal");  // Normal: never enters tier 2
+        }).join();
+    };
+    uint64_t imp = 0, nrm = 0;
+    std::thread w([&] {
+        svkt::set_thread_name("fm tier writer");
+        {
+            svkt::Fiber f("tier fiber");
+            imp = f.track_id();
+            svkt::FiberScope in(f);
+            for (int i = 0; i < 20; ++i) {
+                SVKT_ZONE("fm_tier_normal");
+            }
+            SVKT_ZONE_L("fm_tier_important", svkt::Level::Important);
+        }
+        {
+            svkt::Fiber f("normal only fiber");
+            nrm = f.track_id();
+            svkt::FiberScope in(f);
+            for (int i = 0; i < 20; ++i) {
+                SVKT_ZONE("fm_tier_normal2");
+            }
+        }
+    });
+    w.join();
+    filler(200000);  // ~1100 chunks: tiers 0 and 1 (96 chunks) age completely, several times
+    sd::service_run_once();
+    sd::Snapshot s;
+    REQUIRE(sd::take_snapshot(s));
+    int imp_zone_tier = -1, imp_end_tier = -1, nrm_refs = 0, imp_low = 0;
+    for_each_rec_tier(s, [&](const sd::rec::View& v, uint8_t tier) {
+        if (v.kind == sd::rec::kRecFiberEnd) {
+            if (v.fiber == imp) imp_end_tier = tier;
+            if (v.fiber == nrm) ++nrm_refs;
+            return;
+        }
+        const bool slice = v.kind == static_cast<uint8_t>(proto::Rec::FiberSlice);
+        if (v.track == nrm || (slice && v.fiber == nrm)) ++nrm_refs;
+        if (v.track == imp && v.level >= 2) imp_zone_tier = tier;
+        if ((v.track == imp && v.level < 2) || (slice && v.fiber == imp)) ++imp_low;
+    });
+    sd::service_pause(false);
+    CHECK(imp_zone_tier == 2);
+    CHECK(imp_end_tier == 2);
+    CHECK(imp_low == 0);
+    CHECK(nrm_refs == 0);  // no metadata of a fiber without qualifying records leaks into tier 2
+    File f = save_and_load("fm_tiers.svkt");
+    check_clean(f);
+    REQUIRE(f.tracks.count(imp) == 1);
+    CHECK(f.tracks.at(imp).name == "tier fiber");
+    CHECK(f.track_end.count(imp) == 1);
+    CHECK(f.tracks.count(nrm) == 0);
+}
+
+TEST_CASE("property: a fiber's records never outlive its FiberEnd on the same thread (deterministic stepping)") {
+    ensure_init();
+    quiesce_service();
+    sd::Global& g = *sd::G();
+    std::mt19937 rng(12345);
+    std::set<uint64_t> destroyed;
+    const svkt::Stats s0 = svkt::stats();
+    const uint64_t lost0 = g.fiber_meta_lost.load();
+    uint64_t checks = 0, referenced_dead = 0, orphans = 0;
+    auto check = [&] {
+        sd::Snapshot s;
+        REQUIRE(sd::take_snapshot(s));
+        std::set<uint64_t> refs, ends;
+        for_each_rec_tier(s, [&](const sd::rec::View& v, uint8_t) {
+            if (v.kind == sd::rec::kRecFiberEnd) {
+                ends.insert(v.fiber);
+                return;
+            }
+            if (sd::is_fiber_track(v.track)) refs.insert(v.track);
+            if (v.kind == static_cast<uint8_t>(proto::Rec::FiberSlice)) refs.insert(v.fiber);
+        });
+        for (uint64_t t : refs) {
+            if (!destroyed.count(t)) continue;
+            ++referenced_dead;
+            if (!ends.count(t)) ++orphans;
+        }
+        ++checks;
+    };
+    std::thread w([&] {
+        svkt::set_thread_name("fm property writer");
+        for (int iter = 0; iter < 4000; ++iter) {
+            const int nf = 1 + static_cast<int>(rng() % 3);
+            std::vector<std::unique_ptr<svkt::Fiber>> fs;
+            for (int i = 0; i < nf; ++i) fs.push_back(std::make_unique<svkt::Fiber>("prop"));
+            for (auto& f : fs) {
+                const int ops = static_cast<int>(rng() % 6);
+                for (int k = 0; k < ops; ++k) {
+                    const int lv = static_cast<int>(rng() % 4);
+                    switch (rng() % 3) {
+                        case 0: zone_on(*f, lv); break;
+                        case 1: {
+                            svkt::FiberScope in(*f);
+                            sd::ZoneState z;
+                            sd::zone_begin(z, g_lv[lv]);
+                            if (z.ctx) sd::zone_end(z);
+                            break;
+                        }
+                        default: {
+                            svkt::FiberScope in(*f);
+                            sd::instant(g_lv[lv], nullptr);
+                            break;
+                        }
+                    }
+                }
+            }
+            for (auto& f : fs) {
+                destroyed.insert(f->track_id());
+                f.reset();
+            }
+            const int filler = static_cast<int>(rng() % 300);
+            for (int i = 0; i < filler; ++i) sd::instant(g_lv[rng() % 4], nullptr);
+            if (rng() % 5 == 0) sd::service_run_once();
+            if (iter % 97 == 0) check();
+        }
+        check();
+    });
+    w.join();
+    sd::service_pause(false);
+    const svkt::Stats s1 = svkt::stats();
+    MESSAGE("checks " << checks << ", referenced dead fibers " << referenced_dead << ", orphans " << orphans
+                      << ", dropped " << (s1.events_dropped_no_chunk - s0.events_dropped_no_chunk));
+    REQUIRE(s1.events_dropped_no_chunk == s0.events_dropped_no_chunk);  // (a dropped FiberEnd would be an orphan)
+    CHECK(g.fiber_meta_lost.load() == lost0);
+    CHECK(referenced_dead > 1000);
+    CHECK(orphans == 0);
+}
+
+TEST_CASE("property: cross-thread fibers - orphans only from other threads' records (skew), reported") {
+    ensure_init();
+    struct Pool {
+        std::mutex mu;
+        std::vector<std::unique_ptr<svkt::Fiber>> alive;
+        std::map<uint64_t, uint64_t> destroyer;  // fiber track -> destroying thread's track
+    } pool;
+    for (int i = 0; i < 64; ++i) pool.alive.push_back(std::make_unique<svkt::Fiber>("hop"));
+    std::atomic<bool> stop{false};
+    auto worker = [&](int idx, int sleep_ms) {
+        svkt::set_thread_name(sleep_ms ? "fm sparse hopper" : "fm hopper");
+        const uint64_t self = sd::current_slot()->ctx.track.load();
+        std::mt19937 rng(static_cast<uint32_t>(idx * 7919 + 1));
+        while (!stop.load(std::memory_order_relaxed)) {
+            std::unique_ptr<svkt::Fiber> mine;
+            {
+                std::lock_guard<std::mutex> lk(pool.mu);
+                const size_t k = rng() % pool.alive.size();
+                if (!pool.alive[k]) continue;
+                mine = std::move(pool.alive[k]);
+            }
+            {
+                svkt::FiberScope in(*mine);
+                const int n = 1 + static_cast<int>(rng() % 4);
+                for (int i = 0; i < n; ++i) {
+                    sd::ZoneState z;
+                    sd::zone_begin(z, g_lv[rng() % 4]);
+                    if (z.ctx) sd::zone_end(z);
+                }
+            }
+            std::lock_guard<std::mutex> lk(pool.mu);
+            if (rng() % 8 == 0) {
+                pool.destroyer[mine->track_id()] = self;
+                mine.reset();
+                mine = std::make_unique<svkt::Fiber>("hop");
+            }
+            for (auto& slot : pool.alive)
+                if (!slot) {
+                    slot = std::move(mine);
+                    break;
+                }
+            if (sleep_ms) std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
+        }
+    };
+    std::vector<std::thread> ths;
+    for (int i = 0; i < 3; ++i) ths.emplace_back(worker, i, 0);
+    ths.emplace_back(worker, 3, 20);  // a sparse thread
+    uint64_t same_thread_orphans = 0, cross_orphans = 0, rescued = 0, dead_refs = 0, snaps = 0;
+    double max_snap_ms = 0;
+    const auto t_start = std::chrono::steady_clock::now();
+    // at least 3 s and 10 snapshots (sanitizer builds are slow), at most 60 s
+    for (;;) {
+        const auto el = std::chrono::steady_clock::now() - t_start;
+        if ((el >= std::chrono::seconds(3) && snaps >= 10) || el >= std::chrono::seconds(60)) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        std::map<uint64_t, uint64_t> destroyer;
+        {
+            std::lock_guard<std::mutex> lk(pool.mu);
+            destroyer = pool.destroyer;
+        }
+        sd::Snapshot s;
+        const auto s0 = std::chrono::steady_clock::now();
+        REQUIRE(sd::take_snapshot(s));
+        max_snap_ms = std::max(max_snap_ms, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s0).count());
+        ++snaps;
+        std::set<uint64_t> ends;
+        std::map<uint64_t, std::set<uint64_t>> srcs;  // dead fiber -> sources of its records
+        for_each_rec_tier(s, [&](const sd::rec::View& v, uint8_t) {
+            if (v.kind == sd::rec::kRecFiberEnd) {
+                ends.insert(v.fiber);
+                return;
+            }
+            uint64_t f = sd::is_fiber_track(v.track) ? v.track : 0;
+            if (v.kind == static_cast<uint8_t>(proto::Rec::FiberSlice)) f = v.fiber;
+            if (f && destroyer.count(f)) srcs[f].insert(v.src);
+        });
+        for (const auto& kv : srcs) {
+            ++dead_refs;
+            if (ends.count(kv.first)) continue;
+            // (destroyed after the copies: E not in this snapshot although the destroyer map has it)
+            if (sd::lookup_track(*sd::G(), kv.first).known) {
+                ++rescued;
+                continue;
+            }
+            if (kv.second.count(destroyer[kv.first])) ++same_thread_orphans;
+            else ++cross_orphans;
+        }
+    }
+    stop = true;
+    for (auto& t : ths) t.join();
+    MESSAGE("snapshots " << snaps << " (longest " << max_snap_ms << " ms), referenced dead fibers " << dead_refs << ", cross-thread orphans " << cross_orphans
+                         << " (" << (dead_refs ? 100.0 * static_cast<double>(cross_orphans) / static_cast<double>(dead_refs) : 0.0)
+                         << "%), table rescue " << rescued);
+    CHECK(dead_refs > 100);
+    CHECK(same_thread_orphans == 0);
+}
+
+namespace {
+svkt::Fiber* g_race_fiber = nullptr;
+bool g_race_reuse = false;
+void race_hook() {
+    const uint64_t t = g_race_fiber->track_id();
+    delete g_race_fiber;  // after the chunk copies: its FiberEnd is not in this snapshot
+    g_race_fiber = nullptr;
+    if (g_race_reuse) churn_until_reused(t);
+}
+}  // namespace
+
+TEST_CASE("snapshot race: a fiber ending during the copy is named; ended with its time, or 0 if its slot was reused") {
+    ensure_init();
+    for (int variant = 0; variant < 2; ++variant) {
+        CAPTURE(variant);
+        g_race_fiber = new svkt::Fiber(variant ? "race fiber reused" : "race fiber");
+        const uint64_t t = g_race_fiber->track_id();
+        {
+            svkt::FiberScope in(*g_race_fiber);
+            SVKT_ZONE("fm_race_zone");
+        }
+        g_race_reuse = variant == 1;
+        sd::g_snapshot_test_hook.store(&race_hook);
+        File f = save_and_load("fm_race.svkt");
+        sd::g_snapshot_test_hook.store(nullptr);
+        CHECK(g_race_fiber == nullptr);
+        check_clean(f);
+        REQUIRE(f.tracks.count(t) == 1);
+        CHECK(f.tracks.at(t).name == (variant ? "race fiber reused" : "race fiber"));
+        REQUIRE(f.track_end.count(t) == 1);
+        if (variant == 0) {
+            const sd::TrackInfo now = sd::lookup_track(*sd::G(), t);
+            REQUIRE(now.known);
+            CHECK(f.track_end.at(t) == now.t_end);
+            CHECK(now.t_end != 0);
+        } else {
+            CHECK(f.track_end.at(t) == 0);  // from the start capture: ended at an unknown time
+        }
+    }
+}
+
+TEST_CASE("Busy fiber entries (owner renaming in a loop) are never ended in saves or live streams") {
+    ensure_init();
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> track{0};
+    std::thread owner([&] {
+        svkt::set_thread_name("fm renamer");
+        svkt::Fiber f("session 0: start");
+        {
+            svkt::FiberScope in(f);
+            SVKT_ZONE("fm_busy_zone");
+        }
+        track = f.track_id();
+        char buf[48];
+        for (uint64_t i = 0; !stop.load(std::memory_order_relaxed); ++i) {
+            std::snprintf(buf, sizeof buf, "session %llu: state %llu", static_cast<unsigned long long>(i & 7),
+                          static_cast<unsigned long long>(i));
+            f.set_name(buf);
+        }
+    });
+    while (!track.load()) std::this_thread::yield();
+    const uint64_t t = track.load();
+    sd::Streamer st(*sd::G());
+    st.start(0);
+    File live;
+    for (int i = 0; i < 1000 && st.in_history(); ++i) {
+        st.pump(64u << 20);
+        feed(live, st.out());
+    }
+    for (int round = 0; round < 10; ++round) {
+        File f = save_and_load("fm_busy.svkt");
+        check_clean(f);
+        CHECK(f.tracks.count(t) == 1);
+        CHECK(f.track_end.count(t) == 0);
+        for (int i = 0; i < 5; ++i) {
+            st.pump(64u << 20);
+            st.track_maintenance();
+            feed(live, st.out());
+        }
+        CHECK(live.track_end.count(t) == 0);
+    }
+    stop = true;
+    owner.join();
+    st.stop();
+}
+
+TEST_CASE("Busy entry (metadata write in progress for every read attempt): alive, never ended, name kept") {
+    ensure_init();
+    sd::Global& g = *sd::G();
+    svkt::Fiber f("preempted renamer");
+    const uint64_t t = f.track_id();
+    {
+        svkt::FiberScope in(f);
+        SVKT_ZONE("fm_busy_det_zone");
+    }
+    const uint32_t slot = sd::fiber_track_slot(t);
+    REQUIRE(slot < g.max_fibers);
+    sd::Streamer st(g);
+    st.start(0);
+    File live;
+    for (int i = 0; i < 1000 && st.in_history(); ++i) {
+        st.pump(64u << 20);
+        feed(live, st.out());
+    }
+    REQUIRE(live.tracks.count(t) == 1);
+    CHECK(live.tracks.at(t).name == "preempted renamer");
+    // The owner is preempted inside set_name()'s seqlock write section: every read attempt sees it odd.
+    g.fibers[slot].meta_seq.fetch_add(1);
+    sd::FiberMetaRead m;
+    CHECK(sd::read_fiber_entry(g, slot, m) == sd::FiberRead::Busy);
+    CHECK(m.track == t);
+    CHECK(m.alive);
+    const sd::TrackInfo info = sd::lookup_track(g, t);
+    CHECK(info.known);
+    CHECK(info.busy);
+    CHECK_FALSE(info.ended);
+    {
+        File f1 = save_and_load("fm_busy_det.svkt");
+        check_clean(f1);
+        REQUIRE(f1.tracks.count(t) == 1);
+        CHECK(f1.track_end.count(t) == 0);  // alive (no capture had its name: fallback name)
+    }
+    for (int i = 0; i < 3; ++i) {
+        st.pump(64u << 20);
+        st.track_maintenance();
+        feed(live, st.out());
+    }
+    CHECK(live.track_end.count(t) == 0);
+    CHECK(live.tracks.at(t).name == "preempted renamer");  // not replaced by a fallback name
+    g.fibers[slot].meta_seq.fetch_add(1);  // the write section ends
+    st.track_maintenance();
+    feed(live, st.out());
+    CHECK(live.track_end.count(t) == 0);
+
+    // A fiber first referenced in the live stream while its entry is Busy is defined with a fallback name;
+    // when it has ended, its real name is sent before its TrackEnd.
+    auto f2 = std::make_unique<svkt::Fiber>("busy when defined");
+    const uint64_t t2 = f2->track_id();
+    const uint32_t slot2 = sd::fiber_track_slot(t2);
+    REQUIRE(slot2 < g.max_fibers);
+    g.fibers[slot2].meta_seq.fetch_add(1);
+    zone_on(*f2, 1);
+    st.pump(64u << 20);
+    feed(live, st.out());
+    REQUIRE(live.tracks.count(t2) == 1);
+    CHECK(live.tracks.at(t2).name.rfind("fiber ", 0) == 0);
+    g.fibers[slot2].meta_seq.fetch_add(1);
+    f2.reset();
+    st.track_maintenance();  // (before its FiberEnd record is streamed)
+    feed(live, st.out());
+    for (int i = 0; i < 3; ++i) {
+        st.pump(64u << 20);
+        st.track_maintenance();
+        feed(live, st.out());
+    }
+    check_clean(live);
+    CHECK(live.tracks.at(t2).name == "busy when defined");
+    REQUIRE(live.track_end.count(t2) == 1);
+    CHECK(live.track_end.at(t2) != 0);
+    st.stop();
+}
+
+TEST_CASE("fiber table claim: long-lived fibers never push others out of the table; full table is O(1)") {
+    ensure_init();
+    sd::Global& g = *sd::G();
+    REQUIRE(g.max_fibers == kMaxFibers);
+    {
+        // 4 threads x 600 long-lived fibers taken in blocks between churn (the old 64-probe window failed
+        // at ~17% occupancy here).
+        std::atomic<uint64_t> untracked{0};
+        std::vector<std::thread> ths;
+        for (int i = 0; i < 4; ++i)
+            ths.emplace_back([&] {
+                std::vector<std::unique_ptr<svkt::Fiber>> keep;
+                for (int k = 0; k < 20000; ++k) {
+                    auto f = std::make_unique<svkt::Fiber>(k % 33 == 0 ? "long-lived" : "churn");
+                    if (sd::fiber_track_slot(f->track_id()) == sd::kFiberNoSlot) untracked.fetch_add(1);
+                    if (k % 33 == 0 && keep.size() < 600) keep.push_back(std::move(f));
+                }
+                while (keep.size() < 600) keep.push_back(std::make_unique<svkt::Fiber>("long-lived"));
+                for (int k = 0; k < 5000; ++k) {
+                    svkt::Fiber f("churn");
+                    if (sd::fiber_track_slot(f.track_id()) == sd::kFiberNoSlot) untracked.fetch_add(1);
+                }
+            });
+        for (auto& t : ths) t.join();
+        CHECK(untracked.load() == 0);
+        CHECK(g.untracked_fibers.load() == 0);
+    }
+    std::vector<std::unique_ptr<svkt::Fiber>> fill;
+    std::unique_ptr<svkt::Fiber> first_untracked;
+    for (uint32_t i = 0; i < 2 * kMaxFibers && !first_untracked; ++i) {
+        auto f = std::make_unique<svkt::Fiber>("filler");
+        if (sd::fiber_track_slot(f->track_id()) == sd::kFiberNoSlot) first_untracked = std::move(f);
+        else fill.push_back(std::move(f));
+    }
+    REQUIRE(first_untracked);
+    CHECK(fill.size() == kMaxFibers);
+    CHECK(g.untracked_fibers.load() == 1);
+    auto p99_ns = [](std::vector<double>& v) {
+        std::sort(v.begin(), v.end());
+        return v[v.size() * 99 / 100];
+    };
+    // Best p99 of 3 rounds: a round's p99 also contains preemptions when other tests or processes load the CPUs.
+    double best = 1e18;
+    for (int round = 0; round < 3; ++round) {
+        std::vector<double> dt;
+        dt.reserve(100000);
+        uint64_t got_slot = 0;
+        std::optional<svkt::Fiber> o;
+        for (int i = 0; i < 100000; ++i) {
+            const auto a = std::chrono::steady_clock::now();
+            o.emplace("full table");
+            const auto b = std::chrono::steady_clock::now();
+            dt.push_back(std::chrono::duration<double, std::nano>(b - a).count());
+            got_slot += sd::fiber_track_slot(o->track_id()) != sd::kFiberNoSlot;
+            o.reset();
+        }
+        best = std::min(best, p99_ns(dt));
+        CHECK(got_slot == 0);
+    }
+    MESSAGE("full table: create p99 " << best << " ns (best of 3 rounds)");
+    if (kTimingGates) CHECK(best < 2000.0);
+    fill.pop_back();  // n - 1 alive
+    best = 1e18;
+    for (int round = 0; round < 3; ++round) {
+        std::vector<double> dt;
+        dt.reserve(20000);
+        uint64_t no_slot = 0;
+        std::optional<svkt::Fiber> o;
+        for (int i = 0; i < 20000; ++i) {
+            const auto a = std::chrono::steady_clock::now();
+            o.emplace("nearly full table");
+            const auto b = std::chrono::steady_clock::now();
+            dt.push_back(std::chrono::duration<double, std::nano>(b - a).count());
+            no_slot += sd::fiber_track_slot(o->track_id()) == sd::kFiberNoSlot;
+            o.reset();
+        }
+        best = std::min(best, p99_ns(dt));
+        CHECK(no_slot == 0);
+    }
+    MESSAGE("nearly full table (n-1 alive): create p99 " << best << " ns (best of 3 rounds)");
+    if (kTimingGates) CHECK(best < 20000.0);
+    first_untracked.reset();
+    fill.clear();
+    CHECK(g.untracked_fibers.load() == 0);
+}
+
+TEST_CASE("unknown fibers: a real slot that holds another track is ended; a slotless one only once no untracked fiber lives") {
+    ensure_init();
+    sd::Global& g = *sd::G();
+    uint64_t dead = 0;
+    {
+        svkt::Fiber f("dead, metadata lost");
+        dead = f.track_id();
+        zone_on(f, 1);
+        f.context()->levels_seen.store(0);  // as if its FiberEnd record had been lost
+    }
+    REQUIRE(churn_until_reused(dead));
+    std::vector<std::unique_ptr<svkt::Fiber>> fill;
+    std::vector<std::unique_ptr<svkt::Fiber>> untracked;
+    while (untracked.size() < 2) {
+        auto f = std::make_unique<svkt::Fiber>("filler");
+        if (sd::fiber_track_slot(f->track_id()) == sd::kFiberNoSlot) untracked.push_back(std::move(f));
+        else fill.push_back(std::move(f));
+        REQUIRE(fill.size() <= kMaxFibers);
+    }
+    const uint64_t u_alive = untracked[0]->track_id(), u_dead = untracked[1]->track_id();
+    zone_on(*untracked[0], 1);
+    zone_on(*untracked[1], 1);
+    untracked[1]->context()->levels_seen.store(0);  // its FiberEnd lost too
+    untracked[1].reset();
+    {
+        File f = save_and_load("fm_unknown1.svkt");
+        check_clean(f);
+        REQUIRE(f.tracks.count(dead) == 1);
+        REQUIRE(f.track_end.count(dead) == 1);  // provably ended (slot rule), even with untracked fibers alive
+        CHECK(f.track_end.at(dead) == 0);
+        REQUIRE(f.tracks.count(u_dead) == 1);
+        CHECK(f.track_end.count(u_dead) == 0);   // unknown without a slot: may be alive, not ended
+        REQUIRE(f.tracks.count(u_alive) == 1);
+        CHECK(f.track_end.count(u_alive) == 0);  // alive
+        CHECK(f.tracks.at(u_alive).name == "fiber " + std::to_string(sd::fiber_track_id(u_alive)));
+    }
+    untracked.clear();
+    fill.clear();
+    CHECK(g.untracked_fibers.load() == 0);
+    {
+        File f = save_and_load("fm_unknown2.svkt");
+        check_clean(f);
+        REQUIRE(f.track_end.count(u_dead) == 1);  // no untracked fiber alive any more: ended, time unknown
+        CHECK(f.track_end.at(u_dead) == 0);
+        REQUIRE(f.track_end.count(u_alive) == 1);  // from its FiberEnd record
+        CHECK(f.track_end.at(u_alive) != 0);
+        CHECK(f.tracks.at(u_alive).name == "fiber " + std::to_string(sd::fiber_track_id(u_alive)));
+    }
+}
+
+TEST_CASE("fiber track id layout: bit 62 set, bit 63 never, slot field, 40-bit id wrap, fallback name") {
+    ensure_init();
+    sd::Global& g = *sd::G();
+    sd::ThreadSlot* t = sd::current_slot();
+    REQUIRE(t);
+    const uint64_t base = (1ull << 41) - 2;  // unmasked, id << 22 would reach bit 63
+    t->fiber_next = t->fiber_end;  // next create takes a new id block ...
+    g.next_fiber_block.store(base);  // ... starting just below 2^41 (its id bits wrap at 2^40)
+    std::vector<std::unique_ptr<svkt::Fiber>> fs;
+    for (int i = 0; i < 4; ++i) fs.push_back(std::make_unique<svkt::Fiber>("id wrap " + std::to_string(i)));
+    std::vector<uint64_t> tracks;
+    for (int i = 0; i < 4; ++i) {
+        const uint64_t tr = fs[static_cast<size_t>(i)]->track_id();
+        tracks.push_back(tr);
+        CAPTURE(i);
+        CHECK((tr >> 63) == 0);
+        CHECK((tr & sd::kFiberTrackBit) != 0);
+        CHECK(sd::is_fiber_track(tr));
+        CHECK(sd::fiber_track_slot(tr) < g.max_fibers);
+        CHECK(sd::fiber_track_id(tr) == ((base + static_cast<uint64_t>(i)) & sd::kFiberIdMask));
+        const sd::TrackInfo info = sd::lookup_track(g, tr);
+        CHECK(info.known);
+        CHECK(info.name == "id wrap " + std::to_string(i));
+        zone_on(*fs[static_cast<size_t>(i)], 1);
+    }
+    CHECK(sd::fiber_track_id(tracks[2]) == 0);
+    fs.clear();
+    for (uint64_t tr : tracks) {
+        REQUIRE(churn_until_reused(tr));
+        const sd::TrackInfo info = sd::lookup_track(g, tr);  // a reused slot never returns the newer fiber
+        CHECK_FALSE(info.known);
+        CHECK(info.name == "fiber " + std::to_string(sd::fiber_track_id(tr)));
+    }
+    File f = save_and_load("fm_ids.svkt");
+    check_clean(f);
+    for (int i = 0; i < 4; ++i) {
+        REQUIRE(f.tracks.count(tracks[static_cast<size_t>(i)]) == 1);
+        CHECK(f.tracks.at(tracks[static_cast<size_t>(i)]).name == "id wrap " + std::to_string(i));
+    }
+}
+
+TEST_CASE("live encoder: an anonymous fiber ended and forgotten before its FiberEnd arrives is re-defined named") {
+    ensure_init();
+    sd::Global& g = *sd::G();
+    uint64_t t = 0;
+    {
+        svkt::Fiber f("backlog fiber");
+        t = f.track_id();
+        zone_on(f, 1);
+    }
+    REQUIRE(churn_until_reused(t));
+    sd::Snapshot s;
+    REQUIRE(sd::take_snapshot(s));
+    std::vector<sd::rec::View> recs, ends;
+    for_each_rec_tier(s, [&](const sd::rec::View& v, uint8_t) {
+        if (v.kind == sd::rec::kRecFiberEnd && v.fiber == t) ends.push_back(v);
+        else if (v.track == t) recs.push_back(v);
+    });
+    REQUIRE(recs.size() == 1);
+    REQUIRE(ends.size() == 1);
+    sd::WireEncoder enc(g, sd::EncoderOptions{});
+    File f;
+    CHECK(enc.add(recs[0]));  // live mode: the table no longer knows it, no FiberEnd seen yet
+    enc.flush();
+    REQUIRE(enc.tracks().count(t) == 1);
+    CHECK_FALSE(enc.tracks().at(t).known);
+    enc.track_end(t, 0);  // what track maintenance does with an unknown fiber
+    enc.forget_track(t);
+    CHECK(enc.anon_forgotten_size() == 1);
+    CHECK_FALSE(enc.add(ends[0]));  // metadata: not a record
+    feed(f, enc.out());
+    check_clean(f);
+    CHECK(f.trackdefs_received == 2);
+    CHECK(f.tracks.at(t).name == "backlog fiber");
+    CHECK(f.track_end.at(t) == ends[0].t0);
+    CHECK(enc.anon_forgotten_size() == 0);
+    CHECK(enc.live_fiber_cache_size() == 1);
+    CHECK(enc.records_encoded() == 1);
+
+    // Both per-connection structures stay bounded (FIFO) under churn.
+    uint8_t payload[3] = {sd::rec::TagName, 0, 0};
+    for (uint64_t i = 0; i < sd::WireEncoder::kLiveFiberMetaCap + 3000; ++i) {
+        sd::rec::View v = ends[0];
+        v.fiber = sd::kFiberTrackBit | ((i + 1) << sd::kFiberSlotBits) | (kMaxFibers + 5);  // slot past the table
+        v.payload = payload;
+        v.payload_len = sizeof payload;
+        enc.add(v);
+        const uint64_t anon = sd::kFiberTrackBit | ((i + 1) << sd::kFiberSlotBits) | (kMaxFibers + 7);
+        enc.ensure_track(anon);
+        enc.forget_track(anon);
+    }
+    enc.out().clear();
+    CHECK(enc.live_fiber_cache_size() == sd::WireEncoder::kLiveFiberMetaCap);
+    CHECK(enc.anon_forgotten_size() == sd::WireEncoder::kLiveFiberMetaCap);
+}
+
+#if !defined(_WIN32)
+TEST_CASE("fork child: destroying a Fiber writes nothing and does not crash") {
+    ensure_init();
+    auto f = std::make_unique<svkt::Fiber>("forked fiber");
+    zone_on(*f, 1);
+    const pid_t pid = fork();
+    if (pid == 0) {
+        alarm(20);
+        sd::Global& g = *sd::G();
+        uint64_t before = 0, after = 0;
+        for (uint32_t i = 0; i < g.max_threads; ++i) before += g.slots[i].n_written.load();
+        f.reset();
+        for (uint32_t i = 0; i < g.max_threads; ++i) after += g.slots[i].n_written.load();
+        _exit(before == after ? 0 : 3);
+    }
+    REQUIRE(pid > 0);
+    int st = 0;
+    REQUIRE(waitpid(pid, &st, 0) == pid);
+    CHECK(WIFEXITED(st));
+    CHECK(WEXITSTATUS(st) == 0);
+    const uint64_t t = f->track_id();
+    f.reset();
+    CHECK(end_level(t) == 1);  // the parent still records it
+}
+#endif
+
+// Last: shuts the library down (and re-initializes it).
+TEST_CASE("after shutdown(): destroying a fiber writes nothing; it is inert and harmless") {
+    ensure_init();
+    auto f = std::make_unique<svkt::Fiber>("outlives shutdown");
+    const uint64_t t = f->track_id();
+    zone_on(*f, 2);
+    svkt::shutdown();
+    const uint64_t w0 = written_total();
+    f.reset();
+    CHECK(written_total() == w0);
+    CHECK(end_level(t) == -1);
+    REQUIRE(svkt::init(fm_config()));
+    {
+        svkt::Fiber g2("after re-init");
+        zone_on(g2, 1);
+        const uint64_t t2 = g2.track_id();
+        (void)t2;
+    }
+}

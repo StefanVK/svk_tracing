@@ -70,6 +70,10 @@ record bodies never exceed 65535 bytes (excess args are dropped, flagged).
   When tier *k* is full its oldest record is demoted to tier *k+1* if its level
   qualifies, otherwise discarded (counted per thread, with the time range, for
   `TierCoverage`, whose ranges are record end times like the C++ client's).
+  There is no chunk pool, so recording never drops an event for lack of trace
+  memory: the C++ client's `events_dropped_no_chunk` (which also counts events
+  it drops when its pool lock is not available within the chunk-switch time
+  budget) has no counterpart here.
   Application threads only do an atomic `deque.append` into an intake queue;
   the server thread moves records into the tiers (background demotion) every
   `stream_interval_ms`, in batches with the lock released in between. If the
@@ -86,10 +90,15 @@ record bodies never exceed 65535 bytes (excess args are dropped, flagged).
   recorded (or, for a brand-new call site, recorded without a source location);
   they never deadlock. A signal handler that raises inside tracer code (Ctrl+C,
   a Jupyter interrupt, caught by the application) leaves no lock or state
-  behind.
+  behind, on every supported Python (the tracer's locked sections release the
+  lock inside their `try`, because up to 3.9 a `with` block's `__exit__` can be
+  skipped, bpo-29988), and a section it interrupts half-way is repaired before
+  the lock is released: at most the records being moved are lost. (Two such
+  exceptions within a few bytecodes can still leave the lock held.)
 * **Thread churn.** Metadata of ended threads / tasks is kept while retained
   records refer to it, plus the 65536 most recently ended; the rest is
-  forgotten (by the server thread, never on an application thread), so
+  forgotten (by the server thread, never on an application thread, with the
+  tracer lock held for well under a millisecond at a time), so
   thread-per-request servers stay at flat memory.
 * **Contexts and depth.** Threads get thread tracks. Each asyncio task gets its
   own fiber track, created lazily on the task's first event and identified via
@@ -97,6 +106,11 @@ record bodies never exceed 65535 bytes (excess args are dropped, flagged).
   task sees its parent's value, notices the task mismatch and starts its own
   fiber at depth 0 (parent recorded as `parent_track`). `@traced` coroutines
   additionally record `FiberSlice`s (which OS thread ran the task, when).
+  A task's metadata (name, parent, creation and end time) stays in the tracer
+  while any retained record refers to it, so saves and connect histories name
+  every task track and end every ended one with its real end time (the C++
+  client needs `FiberEnd` records in trace memory for this; here nothing
+  changes).
   Zone ends restore depth by assignment, so non-LIFO ends self-heal; a zone
   ended on another thread is flagged `CROSS_CONTEXT`, disappears from the open
   zones at once, and the owner pops it off its depth stack at its next zone.

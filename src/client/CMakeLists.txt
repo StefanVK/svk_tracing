@@ -17,6 +17,16 @@ add_library(svkt STATIC
 )
 add_library(svkt::svkt ALIAS svkt)
 
+# GCC 11's SLP vectorizer packs general-purpose values of the inlined hot path (zone begin/end,
+# record header words, chunk bookkeeping) into XMM vector stores in core.cpp, which made a named
+# zone with two args ~30% slower (pinned, Ryzen 5 3600: 45-51 ns -> 34 ns without it; static zones
+# unchanged). GCC 12 does not do this, and there the flag costs ~3 ns on the same zone, so it is
+# limited to GCC < 12. MSVC is not affected. Per file, not `#pragma GCC optimize`: the
+# always_inline helpers of core.hpp must keep matching options.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 12)
+  set_source_files_properties(core.cpp PROPERTIES COMPILE_OPTIONS "-fno-tree-slp-vectorize")
+endif()
+
 target_include_directories(svkt
   PUBLIC  ${PROJECT_SOURCE_DIR}/include
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

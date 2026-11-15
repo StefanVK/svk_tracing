@@ -423,6 +423,7 @@ inline void decode_message(File& f, Reader& m, uint32_t size) {
             d.t_create = m.u64();
             d.name = std::string(m.str());
             f.tracks[id] = d;
+            ++f.trackdefs_received;
             break;
         }
         case svkt::proto::Msg::Events:

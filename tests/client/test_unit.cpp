@@ -9,6 +9,7 @@
 #include "platform.hpp"
 #include "record.hpp"
 #include "save.hpp"
+#include "snapshot.hpp"
 
 #include <svkt/svkt.hpp>
 
@@ -395,6 +396,125 @@ TEST_CASE("PoolMutex: mutual exclusion between application (lock) and bulk (lock
     CHECK_FALSE(overlap.load());
     CHECK(counter == 3u * kIters + 2u * (kIters / 4));
     CHECK_FALSE(m.app_waiting());
+}
+
+TEST_CASE("PoolMutex: try_lock_until spins until its deadline only, never parks; the acquire hook runs on every acquisition") {
+    svkt::detail::PoolMutex m;
+    static std::atomic<int> hooks{0};
+    hooks = 0;
+    m.set_acquire_hook([](void*) noexcept { hooks.fetch_add(1); }, nullptr);
+    m.lock();
+    m.unlock();
+    REQUIRE(m.try_lock());
+    m.unlock();
+    REQUIRE(m.try_lock_until(svkt::detail::clk::monotonic_ns() + 1000));
+    m.unlock();
+    m.lock_bulk();
+    m.unlock();
+    m.lock_urgent();
+    m.unlock();
+    CHECK(hooks.load() == 5);
+    // Held by another thread: a deadline in the past makes exactly one try; a deadline 2 ms ahead
+    // gives up after about 2 ms (announcing itself to bulk users meanwhile), without the hook.
+    std::atomic<bool> held{false}, release{false};
+    std::thread h([&] {
+        m.lock();
+        held = true;
+        while (!release.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        m.unlock();
+    });
+    while (!held.load()) std::this_thread::yield();
+    const int hooks_held = hooks.load();
+    auto t0 = std::chrono::steady_clock::now();
+    CHECK_FALSE(m.try_lock_until(0));
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(1));
+    std::atomic<bool> saw_waiting{false}, spinning{true}, probing{false};
+    std::thread probe([&] {
+        probing = true;
+        while (spinning.load())
+            if (m.app_waiting()) saw_waiting = true;
+    });
+    while (!probing.load()) std::this_thread::yield();
+    t0 = std::chrono::steady_clock::now();
+    CHECK_FALSE(m.try_lock_until(svkt::detail::clk::monotonic_ns() + 2'000'000));
+    const auto el = std::chrono::steady_clock::now() - t0;
+    // (the probe may be descheduled during one spin on a loaded machine: a few more spins)
+    for (int i = 0; i < 50 && !saw_waiting.load(); ++i)
+        CHECK_FALSE(m.try_lock_until(svkt::detail::clk::monotonic_ns() + 2'000'000));
+    spinning = false;
+    probe.join();
+    CHECK(el >= std::chrono::microseconds(1900));
+    CHECK(el < std::chrono::milliseconds(200));
+    CHECK(saw_waiting.load());
+    CHECK_FALSE(m.app_waiting());
+    CHECK(hooks.load() == hooks_held);
+    // Bulk users sleep-poll while it stays held (R1: they never park), then get it.
+    const uint64_t sleeps0 = m.bulk_sleeps(), parks0 = m.parks();
+    std::thread bulk([&] {
+        m.lock_bulk();
+        m.unlock();
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    release = true;
+    h.join();
+    bulk.join();
+    CHECK(m.bulk_sleeps() > sleeps0);
+    CHECK(m.parks() == parks0);
+}
+
+TEST_CASE("ServiceTimer: sub-millisecond waits, interrupt before and during a wait, reset") {
+    svkt::detail::os::ServiceTimer t;
+    // 20 waits of 1 ms: about 20 ms (std::condition_variable::wait_for would take ~312 ms on Windows).
+    auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 20; ++i) CHECK(t.wait_us(1000));
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    MESSAGE("20 x wait_us(1000): " << ms << " ms");
+    CHECK(ms >= 19.0);
+    CHECK(ms < 120.0);
+    t.interrupt();  // before the wait: the next wait returns at once
+    t0 = std::chrono::steady_clock::now();
+    CHECK_FALSE(t.wait_us(2'000'000));
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(500));
+    CHECK(t.wait_us(1000));  // consumed
+    std::thread i([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        t.interrupt();
+    });
+    t0 = std::chrono::steady_clock::now();
+    CHECK_FALSE(t.wait_us(5'000'000));  // during the wait
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(2000));
+    i.join();
+    t.interrupt();
+    t.reset();
+    CHECK(t.wait_us(1000));
+    t0 = std::chrono::steady_clock::now();
+    t.sleep_us(500);
+    CHECK(std::chrono::steady_clock::now() - t0 >= std::chrono::microseconds(450));
+}
+
+TEST_CASE("SnapAllocator: page-mapped buffers carry no in-band header (a 32 KiB copy needs 8 pages, not 9)") {
+    using A = svkt::detail::SnapAllocator<uint8_t>;
+    A a;
+    uint8_t* p = a.allocate(32768);
+    REQUIRE(p != nullptr);
+    std::memset(p, 0xA5, 32768);  // the whole range is usable
+#if !defined(_WIN32)
+    // A mapping starts on a page boundary: nothing in front of the data (the old 64-byte header
+    // pushed the data to offset 64, so a full chunk copy touched a ninth page).
+    CHECK(reinterpret_cast<uintptr_t>(p) % 4096 == 0);
+    CHECK_FALSE(A::is_fallback(p));
+#endif
+    a.deallocate(p, 32768);
+#if !defined(_WIN32)
+    // The fallback (mapping failed) is told apart by the address alone.
+    uint8_t* f = A::allocate_fallback(40000);
+    CHECK(A::is_fallback(f));
+    std::memset(f, 0x5A, 40000);
+    a.deallocate(f, 40000);
+#endif
+    // small buffers: plain operator new
+    uint8_t* s = a.allocate(100);
+    a.deallocate(s, 100);
 }
 
 #if defined(_WIN32)

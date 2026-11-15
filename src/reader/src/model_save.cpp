@@ -363,9 +363,9 @@ bool save_svkt(const TraceModel& m, const std::string& path, std::string* error,
                 w.u64(d.t_to == kTimeMax ? 0 : to_ticks(d.t_to));
                 emit(sid, proto::Msg::Dropped);
             }
-            if (t.t_end != kTimeMax) {
+            if (t.ended || t.t_end != kTimeMax) {
                 w.u64(t.id);
-                w.u64(to_ticks(t.t_end));
+                w.u64(t.t_end != kTimeMax ? to_ticks(t.t_end) : 0);  // 0 = ended at an unknown time
                 emit(sid, proto::Msg::TrackEnd);
             }
         }

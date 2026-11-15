@@ -3,7 +3,8 @@
 // Every record is 8-byte aligned, variable length, never spans chunks:
 //
 //   u16 size        total bytes incl. header, multiple of 8
-//   u8  kind        proto::Rec value (Zone, Instant, Counter, Message, Frame, Flow, FiberSlice)
+//   u8  kind        proto::Rec value (Zone, Instant, Counter, Message, Frame, Flow, FiberSlice), or an
+//                   internal kind (kRecFiberEnd) that is never sent as a wire record
 //   u8  seq_hi      bits 32..39 of the per-thread record sequence number
 //   u16 flags       bits 0..7: wire flags (proto::flags), bits 8..9: level,
 //                   0x4000 HAS_SRC (u64 source thread track follows), 0x8000 HAS_TRACK (u64 track follows)
@@ -20,6 +21,12 @@
 //     Frame       u64 t
 //     Flow        u64 t, u64 flow_id, u8 phase, u8[7] reserved
 //     FiberSlice  u64 t_begin, u64 t_end, u64 fiber_track
+//     FiberEnd    u64 t_end, u64 fiber_track, u64 parent_track, u64 t_create        (kind kRecFiberEnd)
+//                 Metadata of a destroyed fiber, written by the destroying thread at ~Fiber on its own
+//                 track, at the highest level recorded on the fiber (so it ages and demotes together
+//                 with the fiber's records and, on the same thread, outlives them in every tier).
+//                 Payload: NAME = the fiber's final name (empty: no table entry). The encoder turns it
+//                 into TrackDef / TrackEnd metadata (DESIGN 1.8); it is never encoded as a record.
 //   payload (TLV items, up to the end of the record; a 0 tag or the end terminates):
 //     1 NAME  u16 len, bytes
 //     2 FLOW  u8 phase, u64 flow_id
@@ -58,6 +65,8 @@ inline constexpr uint16_t kHasSrc = 0x4000;
 inline constexpr uint16_t kHasTrack = 0x8000;
 inline constexpr uint64_t kSeqMask = (1ull << 40) - 1;
 inline constexpr uint32_t kMaxRecordSize = 0xFFF8;
+// Internal record kinds (outside the wire range of proto::Rec; never encoded as wire records).
+inline constexpr uint8_t kRecFiberEnd = 0x40;
 
 enum Tag : uint8_t { TagEnd = 0, TagName = 1, TagFlow = 2, TagArg = 3, TagText = 4 };
 
@@ -73,7 +82,7 @@ constexpr uint32_t body_size(uint8_t kind) {
         case proto::Rec::Frame: return 8;
         case proto::Rec::Flow: return 24;
         case proto::Rec::FiberSlice: return 24;
-        default: return 0;
+        default: return kind == kRecFiberEnd ? 32u : 0u;
     }
 }
 
@@ -102,7 +111,9 @@ struct View {
     double value = 0;         // counter
     uint64_t flow_id = 0;     // flow
     uint8_t phase = 0;        // flow
-    uint64_t fiber = 0;       // fiber slice
+    uint64_t fiber = 0;       // fiber slice / fiber end: the fiber's track
+    uint64_t parent = 0;      // fiber end
+    uint64_t t_create = 0;    // fiber end
     uint32_t color = 0;       // message
     const uint8_t* payload = nullptr;
     uint32_t payload_len = 0;
@@ -147,6 +158,8 @@ inline bool decode(const uint8_t* p, size_t avail, uint64_t owner_track, View& v
     v.flow_id = 0;
     v.phase = 0;
     v.fiber = 0;
+    v.parent = 0;
+    v.t_create = 0;
     v.color = 0;
     switch (static_cast<proto::Rec>(h.kind)) {
         case proto::Rec::Zone: v.t1 = load<uint64_t>(b + 8); break;
@@ -160,7 +173,13 @@ inline bool decode(const uint8_t* p, size_t avail, uint64_t owner_track, View& v
             v.t1 = load<uint64_t>(b + 8);
             v.fiber = load<uint64_t>(b + 16);
             break;
-        default: break;
+        default:
+            if (h.kind == kRecFiberEnd) {  // t0 = t1 = t_end
+                v.fiber = load<uint64_t>(b + 8);
+                v.parent = load<uint64_t>(b + 16);
+                v.t_create = load<uint64_t>(b + 24);
+            }
+            break;
     }
     off += bs;
     v.payload = p + off;

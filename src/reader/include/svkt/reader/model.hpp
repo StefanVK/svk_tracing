@@ -118,8 +118,13 @@ struct DroppedRange {
 struct FlowIndexEntry {
     int64_t t = 0;
     uint32_t point = 0;
+    // Ingest epoch of the session that delivered the point (a connection / file stream; a new epoch also starts at
+    // Hello and HistoryBegin). Only points of another epoch can be re-sent copies (TraceModel::add_flow_point).
+    // Occupies what was padding: the entry stays 16 bytes.
+    uint32_t epoch = 0;
     bool operator==(const FlowIndexEntry&) const = default;
 };
+static_assert(sizeof(FlowIndexEntry) == 16);
 inline uint64_t series_key_hash(const FlowIndexEntry& x) { return series_hash_mix(0, x.point); }
 
 class Track {
@@ -131,9 +136,12 @@ public:
     uint64_t os_thread_id = 0;
     uint64_t parent_track = 0;   // producer track id (0 = none)
     int64_t t_create = kTimeMin;  // local ns, kTimeMin = unknown
-    int64_t t_end = kTimeMax;     // TrackEnd (local ns), kTimeMax = still alive / unknown
+    int64_t t_end = kTimeMax;     // TrackEnd time (local ns), kTimeMax = still alive, or ended at an unknown time
     std::string name;
     bool defined = false;         // TrackDef received
+    // TrackEnd received (PROTOCOL 4: TrackEnd t = 0 ends the track at an unknown time, so t_end stays kTimeMax).
+    // A later TrackDef (metadata re-sent) does not revive it. Ended tracks are fully evictable.
+    bool ended = false;
 
     // Zones: lanes()[d] holds the zones recorded at depth d (non-overlapping). FiberSlices live here too.
     const std::vector<ZoneLane>& lanes() const { return lanes_; }
@@ -580,7 +588,7 @@ private:
     // Returns true when nothing mergeable is left.
     bool flush_all(uint64_t deadline_ns = ~0ull);
     uint64_t ingest_deadline_ns_ = ~0ull;  // end of the current ingest() budget (consumer monotonic), ~0 = none
-    void add_flow_point(FlowPointData fp);
+    void add_flow_point(FlowPointData fp, uint32_t epoch);
     void add_dropped(Track& t, DroppedRange r);
     void merge_dropped_pending(Track& t);  // merges Track::dropped_pending_ into dropped_ (flush_track)
     // Index of the counter / frame series named `name` (taken from location `loc` when the record had no name id),
@@ -593,7 +601,7 @@ private:
     void log(std::string line);
     bool ingest_source(Source& src, const IngestBudget& b, IngestStats& st, uint64_t t_start);
     void process_message(Source& src, uint32_t stream_id, uint8_t type, const uint8_t* p, size_t n, IngestStats& st);
-    void finish_source(Source& src);
+    void finish_source(Source& src, IngestStats* st = nullptr);
     void enforce_budget();
     void compact_flows();
     bool flow_point_retained(const FlowPointData& f) const;
@@ -618,6 +626,7 @@ private:
     uint64_t evicted_flow_points_ = 0;
     uint64_t flow_generation_ = 0;
     uint64_t data_generation_ = 0;
+    uint32_t next_epoch_ = 0;  // ingest epochs of sessions (FlowIndexEntry::epoch)
     size_t cached_memory_ = 0;
     uint64_t next_budget_check_ns_ = 0;  // enforce_budget: consumer monotonic time of the next check
     size_t budget_stuck_usage_ = 0;      // usage after an eviction that could not reach the budget (0 = none)

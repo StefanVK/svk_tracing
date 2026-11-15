@@ -15,6 +15,8 @@
 #include "svkt_test_consumer.hpp"
 #include "test_common.hpp"
 
+#include <svkt/coro.hpp>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -1046,35 +1048,6 @@ TEST_CASE("record seq numbers wrapping at 2^40 are streamed without loss") {
     wait_disconnected();
 }
 
-TEST_CASE("tracks unknown when defined (dead fiber, slot reused) are forgotten by track maintenance") {
-    REQUIRE(env().ok);
-    sd::Global* g = sd::G();
-    REQUIRE(g);
-    uint64_t dead = 0;
-    {
-        svkt::Fiber f("short-lived fiber");
-        dead = f.track_id();
-        SVKT_FIBER_ZONE(f, "dead_fiber_zone");
-    }
-    REQUIRE(dead != 0);
-    // Reuse every fiber table entry (ids are sequential per thread): the dead fiber's metadata is gone.
-    for (uint32_t i = 0; i < g->max_fibers + sd::kFiberProbe; ++i) svkt::Fiber f2("churn");
-    REQUIRE_FALSE(sd::lookup_track(*g, dead).known);
-
-    sd::Streamer st(*g);
-    st.start(0);
-    for (int i = 0; i < 1000 && st.in_history(); ++i) {
-        st.pump(64u << 20);
-        st.out().clear();
-    }
-    REQUIRE_FALSE(st.in_history());
-    REQUIRE(st.encoder().tracks().count(dead) == 1);  // referenced by the history: defined (as unknown)
-    CHECK_FALSE(st.encoder().tracks().at(dead).known);
-    st.track_maintenance();
-    CHECK(st.encoder().tracks().count(dead) == 0);
-    st.stop();
-}
-
 #if !defined(_WIN32)
 TEST_CASE("accept() out of descriptors does not make the server thread spin") {
     REQUIRE(env().ok);
@@ -1350,6 +1323,186 @@ void exited_thread_scenario(int level, int pre) {
     st.stop();
 }
 }  // namespace
+
+// ---------------------------------------------------------------------------------------
+// Fiber metadata in connect histories and live streams (DESIGN 1.8)
+// ---------------------------------------------------------------------------------------
+namespace {
+// Destroys `n` fibers without records until `track`'s table slot holds another fiber (next-fit reuse:
+// about max_fibers creations). Returns false if that never happened.
+bool churn_until_reused(uint64_t track) {
+    sd::Global* g = sd::G();
+    for (uint32_t i = 0; i < 8 * g->max_fibers; ++i) {
+        if (!sd::lookup_track(*g, track).known) return true;
+        svkt::Fiber f2("churn");
+    }
+    return !sd::lookup_track(*g, track).known;
+}
+}  // namespace
+
+TEST_CASE("connect history: a dead fiber whose slot was reused is defined from its FiberEnd, ended and forgotten") {
+    REQUIRE(env().ok);
+    sd::Global* g = sd::G();
+    REQUIRE(g);
+    uint64_t dead = 0, parent = 0;
+    {
+        svkt::Fiber f("short-lived fiber");
+        dead = f.track_id();
+        parent = sd::current_track();
+        SVKT_FIBER_ZONE(f, "dead_fiber_zone");
+    }
+    REQUIRE(dead != 0);
+    REQUIRE(churn_until_reused(dead));  // the fiber table has nothing about it any more
+
+    sd::Streamer st(*g);
+    st.start(0);
+    File f;
+    finish_history(st, f);
+    REQUIRE_FALSE(st.in_history());
+    check_clean(f);
+    REQUIRE(f.tracks.count(dead) == 1);
+    CHECK(f.tracks.at(dead).name == "short-lived fiber");  // from its FiberEnd record
+    CHECK(f.tracks.at(dead).parent == parent);
+    CHECK(f.tracks.at(dead).t_create != 0);
+    REQUIRE(f.track_end.count(dead) == 1);
+    CHECK(f.track_end.at(dead) != 0);  // its destruction tick
+    for (const auto& z : f.zones)
+        if (z.track == dead) CHECK(z.t1 <= f.track_end.at(dead));
+    CHECK(st.encoder().tracks().count(dead) == 0);  // ended at history end and forgotten
+    st.stop();
+}
+
+TEST_CASE("connect history: a dead fiber without FiberEnd and a reused slot is ended (TrackEnd t = 0)") {
+    REQUIRE(env().ok);
+    sd::Global* g = sd::G();
+    uint64_t dead = 0;
+    {
+        svkt::Fiber f("lost metadata fiber");
+        dead = f.track_id();
+        {
+            SVKT_FIBER_ZONE(f, "lost_meta_zone");
+        }
+        f.context()->levels_seen.store(0);  // as if its FiberEnd record had been lost
+    }
+    REQUIRE(churn_until_reused(dead));
+    sd::Streamer st(*g);
+    st.start(0);
+    File f;
+    finish_history(st, f);
+    check_clean(f);
+    REQUIRE(f.tracks.count(dead) == 1);
+    CHECK(f.tracks.at(dead).name.rfind("fiber ", 0) == 0);  // nothing known: fallback name
+    REQUIRE(f.track_end.count(dead) == 1);  // its slot holds another fiber: provably ended
+    CHECK(f.track_end.at(dead) == 0);       // at an unknown time
+    st.stop();
+}
+
+TEST_CASE("live stream: a fiber destroyed while connected is ended with its time; a late record re-defines it named") {
+    REQUIRE(env().ok);
+    sd::Global* g = sd::G();
+    sd::Streamer st(*g);
+    st.start(0);
+    File f;
+    finish_history(st, f);
+    REQUIRE_FALSE(st.in_history());
+    static constinit svkt::SourceLoc late_loc{"late_fiber_zone", "f", "test_server.cpp", 1, 0, svkt::Level::Normal};
+    uint64_t track = 0;
+    sd::ZoneState late;
+    {
+        svkt::Fiber fb("live fiber");
+        track = fb.track_id();
+        {
+            SVKT_FIBER_ZONE(fb, "live_fiber_zone");
+        }
+        // A zone of the fiber that ends after the fiber (and after its slot was reused): a record that
+        // arrives after the fiber was ended and forgotten.
+        sd::zone_begin_fiber(late, late_loc, fb);
+    }
+    live_passes(st, f, 10);  // records + FiberEnd streamed, TrackEnd(t_end) at a maintenance
+    check_clean(f);
+    REQUIRE(f.tracks.count(track) == 1);
+    CHECK(f.tracks.at(track).name == "live fiber");
+    REQUIRE(f.track_end.count(track) == 1);
+    const uint64_t t_end = f.track_end.at(track);
+    CHECK(t_end != 0);
+    CHECK(st.encoder().tracks().count(track) == 0);
+    REQUIRE(churn_until_reused(track));
+    const size_t defs = f.trackdefs_received;
+    sd::zone_end(late);
+    live_passes(st, f, 10);
+    check_clean(f);
+    CHECK(f.trackdefs_received > defs);              // defined again ...
+    CHECK(f.tracks.at(track).name == "live fiber");  // ... with its real name (live ended-fiber cache)
+    CHECK(count_zones(f, "late_fiber_zone") == 1);
+    REQUIRE(f.track_end.count(track) == 1);
+    CHECK(f.track_end.at(track) == t_end);
+    st.stop();
+}
+
+TEST_CASE("live stream: SetStreamLevel(Critical) still defines and ends fibers referenced by Critical records") {
+    REQUIRE(env().ok);
+    sd::Global* g = sd::G();
+    sd::Streamer st(*g);
+    st.start(0);
+    st.set_min_level(3);  // (start() resets it, like a new connection)
+    File f;
+    finish_history(st, f);
+    uint64_t track = 0;
+    {
+        svkt::Fiber fb("critical fiber");
+        track = fb.track_id();
+        svkt::FiberScope in(fb);
+        {
+            SVKT_ZONE("normal_in_critical_fiber");
+        }
+        SVKT_INSTANT_L("critical_in_fiber", svkt::Level::Critical);
+    }
+    live_passes(st, f, 10);
+    check_clean(f);
+    CHECK(count_instants(f, "critical_in_fiber") == 1);
+    CHECK(count_zones(f, "normal_in_critical_fiber") == 0);
+    REQUIRE(f.tracks.count(track) == 1);
+    CHECK(f.tracks.at(track).name == "critical fiber");
+    REQUIRE(f.track_end.count(track) == 1);
+    CHECK(f.track_end.at(track) != 0);
+    st.stop();
+}
+
+TEST_CASE("live stream: an untracked alive fiber (table full) is never ended while alive") {
+    REQUIRE(env().ok);
+    sd::Global* g = sd::G();
+    sd::Streamer st(*g);
+    st.start(0);
+    File f;
+    finish_history(st, f);
+    std::vector<std::unique_ptr<svkt::Fiber>> fill;
+    std::unique_ptr<svkt::Fiber> untracked;
+    for (uint32_t i = 0; i < 2 * g->max_fibers + 8 && !untracked; ++i) {
+        auto fb = std::make_unique<svkt::Fiber>("filler");
+        if (sd::fiber_track_slot(fb->track_id()) == sd::kFiberNoSlot) untracked = std::move(fb);
+        else fill.push_back(std::move(fb));
+    }
+    REQUIRE(untracked);
+    CHECK(g->untracked_fibers.load() >= 1);
+    const uint64_t ut = untracked->track_id();
+    for (int round = 0; round < 3; ++round) {
+        {
+            SVKT_FIBER_ZONE(*untracked, "untracked_zone");
+        }
+        live_passes(st, f, 20);
+    }
+    check_clean(f);
+    CHECK(count_zones(f, "untracked_zone") == 3);
+    CHECK(f.track_end.count(ut) == 0);  // alive: never ended (no flapping)
+    untracked.reset();
+    fill.clear();
+    live_passes(st, f, 20);
+    check_clean(f);
+    REQUIRE(f.track_end.count(ut) == 1);  // from its FiberEnd record
+    CHECK(f.track_end.at(ut) != 0);
+    CHECK(f.tracks.at(ut).name.rfind("fiber ", 0) == 0);
+    st.stop();
+}
 
 TEST_CASE("an exited thread's records recycled out of tier 0 before streaming are recovered or reported") {
     REQUIRE(env().ok);

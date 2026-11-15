@@ -200,12 +200,24 @@ or above 16 MiB is a framing violation (`Error{Protocol}`).
 | 0x07 | Dropped | `u64 source_track` (OS-thread track whose buffer lost data) · `u64 count` (records lost) · `u64 t_from` · `u64 t_to` (ticks bounding the gap: the end times of the last record before and the first record after it; 0 = unknown). A producer that reports a gap before any record after it exists may instead set `t_to` to the latest end time of a lost record; it still bounds every lost record. Consumers may merge overlapping or adjacent Dropped ranges of a thread (counts add up); a range with only one known end may be shown as a point at that end. |
 | 0x08 | HistoryBegin | `u8 reason` (0 = on connect, 1 = snapshot file) |
 | 0x09 | HistoryEnd | — everything after is live |
-| 0x0A | TrackEnd | `u64 track_id` · `u64 t` (ticks; 0 = unknown) |
+| 0x0A | TrackEnd | `u64 track_id` · `u64 t` (ticks; 0 = ended at an unknown time) — the track has ended, see below |
 | 0x0B | Pong | `u64 token` · `u64 consumer_ns` (echoed) · `u64 ticks` · `u64 monotonic_ns` · `u64 realtime_ns` |
 | 0x0C | Response | `u32 request_id` · `u8 status` (0 ok, 1 refused, 2 failed) · `str message` (e.g. the saved path) |
 | 0x0D | Goodbye | — producer shutting down |
 | 0x0E | Error | `u32 code` (1 Busy, 2 VersionMismatch, 3 Protocol) · `str message` |
 | 0x0F | TierCoverage | `u64 source_track` · `u8 tier` · `u8 min_level` · `u64 t_first` · `u64 t_last` · `u64 discarded` — describes retained history: in [t_first, t_last] this thread's data only contains events with level ≥ min_level (`discarded` = running count of this thread's records that were offered to tier `tier` — recorded into tier 0, or demoted out of tier `tier`−1 — and dropped because their level was below its `min_level`; records ageing out of the last tier are not counted). Per thread, a tier-k range starts after the newest record that has already left tier k (retained in an older tier, or discarded on entry to one) and after the thread's records that aged out of the last tier or were otherwise lost: ranges of different tiers of one thread are disjoint, and no range covers time whose data has left the retained history. TierCoverage describes the history of one connection. A consumer that merges several connections of one instance MUST NOT join ranges of different connections across the gap between them, and detail it already received live for a time span supersedes reduced-detail coverage reported for that span by a later connection. |
+
+`TrackEnd` ends a track for good: consumers MUST treat it as ended (not alive),
+e.g. for memory budgets, also when `t = 0` (ended at an unknown time; a consumer
+MAY then use the time of the track's last data as its end). A later `TrackDef` for
+the same id only re-sends metadata and does not revive the track. Producers SHOULD
+send a `TrackEnd`, after the track's records, for every thread / fiber track that a
+history (connect or snapshot file) refers to and that is not alive at the snapshot.
+
+A producer MAY lose records instead of blocking a recording thread, e.g. when it
+cannot obtain trace memory within a bounded time. Such loss is accounted like any
+other: reported with `Dropped` while streaming live, and in the producer's own
+statistics.
 
 Capabilities bits (`Hello.capabilities`): bit0 SaveRequest, bit1 SetStreamLevel,
 bit2 OpenZone records, bit3 Ping/Pong (MUST be set by all producers).

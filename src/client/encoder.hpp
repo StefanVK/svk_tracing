@@ -26,7 +26,9 @@
 //    interned ids/definitions (new connection) without reallocating.
 //  * opts.min_level implements SetStreamLevel (records below are skipped; add() returns false).
 //  * Track definitions are lazy: the first record/coverage/open-zone set referencing a track
-//    sends its TrackDef (from the thread table / graveyard / fiber table, never trace memory).
+//    sends its TrackDef (resolve_track(): thread table / graveyard; for fibers the fiber table, the
+//    snapshot's fiber-table captures and FiberEnd records, DESIGN 1.8). FiberEnd records (internal
+//    kind rec::kRecFiberEnd) are consumed by add() as metadata, never encoded or level-filtered.
 //    resend_track_if_renamed(track) re-sends a thread's TrackDef when its name_version changed.
 //  * Interned strings are bounded (opts.intern_max_entries / intern_max_bytes); when full the
 //    table is cleared and texts are re-sent with new (never reused) ids, as PROTOCOL 1 allows.
@@ -44,6 +46,7 @@
 #include <svkt/protocol.hpp>
 
 #include <cstdint>
+#include <deque>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -87,12 +90,31 @@ public:
     void flush_track(uint64_t track);
 
     void ensure_track(uint64_t track);
+    // Fiber metadata (DESIGN 1.8).
+    // Snapshot mode (saves, connect history): the snapshot's fiber-table captures and every FiberEnd
+    // record of the snapshot are loaded up front (a compact copy: the streamer frees history chunks
+    // progressively), so a fiber track is defined with its final metadata before its first record, and
+    // a fiber that is provably not alive at the capture resolves as ended (the caller sends TrackEnd
+    // after its records; t = 0 if its end time is unknown).
+    void preload_fibers(const Snapshot& s);
+    // Live mode: the fiber table first (alive fibers, renames), then a FIFO-bounded cache of ended
+    // fibers (fed by FiberEnd records and, at the switch, by the newest ended fibers of the history).
+    void end_snapshot_mode();
+    // Current metadata of a track (TrackInfo::busy: alive, name not readable right now).
+    TrackInfo resolve_track(uint64_t track);
     void resend_track_if_renamed(uint64_t track);
-    // Re-sends the TrackDef of a defined track if `now` (a fresh lookup_track) has another name.
+    // Re-sends the TrackDef of a defined track if `now` (a fresh resolve_track) has another name.
     void refresh_track(uint64_t track, const TrackInfo& now);
     // Forgets a defined track (after its TrackEnd): a later record re-sends its TrackDef. Keeps the
-    // per-connection track map bounded under thread/fiber churn.
+    // per-connection track map bounded under thread/fiber churn. A fiber track that was defined
+    // without metadata is remembered (FIFO-bounded): if its FiberEnd record arrives later, its real
+    // TrackDef and TrackEnd are sent then.
     void forget_track(uint64_t track);
+    // Bound of the live ended-fiber cache and of the remembered anonymous fibers (per connection).
+    static constexpr size_t kLiveFiberMetaCap = 16384;
+    size_t live_fiber_cache_size() const { return fiber_meta_.size(); }
+    size_t anon_forgotten_size() const { return anon_forgotten_.size(); }
+    bool snapshot_mode() const { return snapshot_mode_; }
     const std::unordered_map<uint64_t, TrackInfo>& tracks() const { return tracks_; }
     void reset();
 
@@ -108,6 +130,9 @@ private:
     void send_track_def(uint64_t track, const TrackInfo& info);
     void encode_record(std::vector<uint8_t>& buf, const rec::View& v);
     size_t encode_fast(uint8_t* dst, const rec::View& v);
+    void fiber_end(const rec::View& v);
+    void cache_ended_fiber(uint64_t track, TrackInfo info);
+    void remember_anon(uint64_t track);
 
     Global& g_;
     EncoderOptions opts_;
@@ -117,6 +142,24 @@ private:
     uint32_t next_string_ = 1;
     std::vector<uint8_t> loc_sent_;  // indexed by loc id: 0 = not sent, 1 = sent, 2 = unknown
     std::unordered_map<uint64_t, TrackInfo> tracks_;
+    // Snapshot mode (preload_fibers): one entry per fiber track, sorted by track; names in snap_names_.
+    struct SnapFiber {
+        uint64_t track, parent, t_create, t_end;
+        uint32_t name_off;
+        uint8_t name_len;
+        uint8_t ended;  // 1: not alive at the capture
+        uint8_t prio;   // 0 start capture, 1 end capture, 2 FiberEnd record (higher wins)
+        uint8_t busy;   // alive, name not read (Busy entry)
+    };
+    std::vector<SnapFiber> snap_meta_;
+    std::string snap_names_;
+    bool snapshot_mode_ = false;
+    uint32_t untracked_at_capture_ = 0;
+    // Live mode: ended fibers (FIFO-bounded) and fibers forgotten while undefined (FIFO-bounded).
+    std::unordered_map<uint64_t, TrackInfo> fiber_meta_;
+    std::deque<uint64_t> fiber_meta_fifo_;
+    std::unordered_set<uint64_t> anon_forgotten_;
+    std::deque<uint64_t> anon_fifo_;
     struct Pending {
         std::vector<uint8_t> bytes;
     };
