@@ -1,6 +1,22 @@
-build/
-out/
-.vs/
-.git/
+# Allowlist: the build context is only the source tree. Everything else in the checkout (build*/ dirs,
+# out/, .vs/, .git/, captures) stays out. A new top-level source directory must be added here.
+*
+!CMakeLists.txt
+!README.md
+!bench/
+!docker/
+!docs/
+!examples/
+!include/
+!python/
+!src/
+!tests/
+!tools/
+!viewer/
+
+# Generated files inside the allowed directories
 **/__pycache__/
-*.svkt
+**/*.pyc
+**/*.egg-info/
+python/build/
+**/*.svkt
