@@ -54,6 +54,9 @@ void Streamer::stop() noexcept {
     release(hist_open_);
     release(srcs_);
     release(open_sent_);
+    release(exit_seen_);
+    release(exit_cand_);
+    pending_exits_ = 0;
     enc_.reset();
     enc_.out().clear();
     try {
@@ -80,6 +83,8 @@ void Streamer::start(uint64_t caps) {
     {
         BulkLock lk(g_.mu);
         hist_ck_ = g_.close_seq;
+        // Taken in the same lock hold: a thread that exits (t_exit) or attaches later has a later time stamp.
+        hist_start_ticks_ = now();
         // The newest tier-0 chunk at this point is where the live passes continue (list_tier0_new); without
         // this anchor the first passes would walk the whole tier-0 FIFO under the pool lock to skip the chunks
         // the snapshot covers - on every pass while no new chunk closes.
@@ -89,7 +94,6 @@ void Streamer::start(uint64_t caps) {
                               g_.chunks[tail].owner_track, g_.chunks[tail].close_seq};
         t0_visit_ = t0_anchor_;
     }
-    hist_start_ticks_ = now();
     t0_cursor_ = hist_ck_;
     take_snapshot(snap_);
 
@@ -338,6 +342,109 @@ void Streamer::suspect(uint64_t owner) {
     add_gap(s, s.cursor + 1, ~0ull, s.last_t, 0);
 }
 
+// ---------------------------------------------------------------------------------------
+// Exited threads (see header)
+// ---------------------------------------------------------------------------------------
+void Streamer::on_exit_observed(Src& s, bool final_known, uint64_t final_seq40, uint64_t t_exit) {
+    if (s.exit != ExitState::None) return;
+    s.exit = ExitState::Pending;
+    s.final_known = final_known;
+    s.final_seq40 = final_seq40;
+    s.t_exit = t_exit;
+    s.exit_pass = pass_;
+    ++pending_exits_;
+}
+
+void Streamer::scan_exits() {
+    uint32_t lim = 0;
+    {
+        BulkLock lk(g_.mu);
+        lim = std::min(g_.next_unused, g_.max_threads);
+    }
+    if (exit_seen_.size() < lim) exit_seen_.resize(lim, 0);
+    exit_cand_.reserve(kListBatch);
+    for (uint32_t i = 0; i < lim;) {
+        exit_cand_.clear();
+        {
+            BulkLock lk(g_.mu);
+            for (int n = 0; n < kListBatch && i < lim; ++n, ++i) {
+                const ThreadSlot& t = g_.slots[i];
+                if (t.state.load(std::memory_order_relaxed) != SlotState::Exited) continue;
+                const uint64_t track = t.ctx.track.load(std::memory_order_relaxed);
+                if (exit_seen_[i] == track) continue;
+                exit_seen_[i] = track;
+                // Exits before the connection: the thread's records were all in the history snapshot (or discarded
+                // before it, which is tier coverage, not stream loss).
+                if (t.t_exit <= hist_start_ticks_) continue;
+                // t.seq is owner-only state; the owner's last write happened before it took the pool lock to mark
+                // the slot Exited, and a new owner only attaches under the pool lock (resetting state first).
+                exit_cand_.push_back(ExitCand{i, track, t.seq & ((1ull << 40) - 1), t.t_create, t.t_exit});
+                if (g_.mu.app_waiting()) {
+                    ++i;
+                    break;
+                }
+            }
+        }
+        for (const ExitCand& c : exit_cand_) {
+            auto it = srcs_.find(c.track);
+            if (it == srcs_.end()) {
+                // Never seen in this connection. If it started after the history snapshot, every record of it
+                // belongs to the live stream (seq 0 baseline, as source() does for running threads); otherwise its
+                // first records cannot be told from records discarded before the connection.
+                if (c.t_create < hist_start_ticks_) continue;
+                if (c.seq40 == 0) continue;  // recorded nothing
+                Src& s = srcs_[c.track];
+                s.baseline = true;
+                s.cursor = kSeqMod;
+                s.last_t = c.t_create;
+                s.ck = hist_ck_;
+                on_exit_observed(s, true, c.seq40, c.t_exit);
+            } else {
+                on_exit_observed(it->second, true, c.seq40, c.t_exit);
+            }
+        }
+    }
+}
+
+void Streamer::resolve_exits() {
+    for (auto& kv : srcs_) {
+        Src& s = kv.second;
+        if (s.exit != ExitState::Pending || s.exit_pass >= pass_) continue;
+        s.exit = ExitState::Resolved;
+        --pending_exits_;
+        if (!s.baseline) continue;
+        const bool open_gap = !s.gaps.empty() && s.gaps.back().hi == ~0ull;
+        if (s.final_known) {
+            const uint64_t fin = unwrap_seq(s.cursor, s.final_seq40);
+            if (fin > s.cursor) {
+                add_gap(s, s.cursor + 1, fin, s.last_t, s.t_exit);  // (bounds an open gap)
+            } else if (open_gap) {
+                s.gaps.pop_back();  // a recycled chunk had been streamed completely
+                --gap_count_;
+            }
+        } else if (!open_gap) {
+            // Slot reused before the exit was observed: recover what the lower tiers still hold.
+            add_gap(s, s.cursor + 1, ~0ull, s.last_t, 0);
+        }
+    }
+}
+
+// True if the cursor of `src` (an ended source thread) must be kept: its exit is not resolved yet.
+bool Streamer::exit_pending(uint64_t src, uint64_t t_end) {
+    auto it = srcs_.find(src);
+    if (it == srcs_.end()) return false;
+    Src& s = it->second;
+    if (s.exit == ExitState::None) {
+        // Not observed in the thread table (slot reused meanwhile, or the exit preceded the connection).
+        if (t_end <= hist_start_ticks_) {
+            s.exit = ExitState::Resolved;
+            return false;
+        }
+        on_exit_observed(s, false, 0, t_end);
+    }
+    return s.exit == ExitState::Pending;
+}
+
 uint64_t Streamer::ext_seq(const Src& s, uint64_t seq40) {
     return s.baseline ? unwrap_seq(s.cursor, seq40) : kSeqMod + seq40;
 }
@@ -414,6 +521,9 @@ void Streamer::live_pass(size_t high_water) {
     const uint64_t ck = t0_cursor_;
     list_writing(wl_);  // before tier 0 (see header)
     if (process_tier0(high_water, ck)) {
+        // Every record of a thread whose exit was observed before this pass has been streamed now, or was
+        // recycled out of tier 0 (its exiting thread closed its last chunk before it was marked Exited).
+        if (pending_exits_) resolve_exits();
         for (const LRef& r : wl_) {
             if (enc_.out().size() + enc_.pending_bytes() >= high_water) break;
             process_chunk(r, ck);
@@ -534,19 +644,23 @@ void Streamer::clock_sync() {
 void Streamer::open_zones() {
     if (!active_ || history_) return;
     oz_.clear();
+    // Tracks whose open-zone stack could not be read consistently (seqlock retries exhausted): their previous set
+    // stays in force. Only a successful read that finds no open zone replaces it by an empty set.
+    std::unordered_set<uint64_t> present;
+    auto read_ctx = [&](const Context& c) {
+        const uint64_t track = c.track.load(std::memory_order_relaxed);
+        if (c.depth.load(std::memory_order_relaxed) == 0 && !open_sent_.count(track)) return;
+        if (!read_open_zones(&c, oz_)) present.insert(track);
+    };
     for (uint32_t i = 0; i < g_.max_threads; ++i) {
         const ThreadSlot& s = g_.slots[i];
         if (s.state.load(std::memory_order_relaxed) != SlotState::Active) continue;
-        if (s.ctx.depth.load(std::memory_order_relaxed) == 0 && !open_sent_.count(s.ctx.track.load(std::memory_order_relaxed)))
-            continue;
-        read_open_zones(&s.ctx, oz_);
+        read_ctx(s.ctx);
     }
     for (uint32_t i = 0; i < g_.max_fibers; ++i) {
         const FiberEntry& e = g_.fibers[i];
         if (e.state.load(std::memory_order_acquire) != FiberAlive) continue;
-        if (e.ctx.depth.load(std::memory_order_relaxed) == 0 && !open_sent_.count(e.ctx.track.load(std::memory_order_relaxed)))
-            continue;
-        read_open_zones(&e.ctx, oz_);
+        read_ctx(e.ctx);
     }
     auto same = [](const std::vector<OpenZoneInfo>& a, const OpenZoneInfo* b, size_t n) {
         if (a.size() != n) return false;
@@ -556,7 +670,6 @@ void Streamer::open_zones() {
                 return false;
         return true;
     };
-    std::unordered_set<uint64_t> present;
     for (size_t i = 0; i < oz_.size();) {
         size_t j = i + 1;
         while (j < oz_.size() && oz_[j].track == oz_[i].track) ++j;
@@ -587,6 +700,7 @@ void Streamer::open_zones() {
 
 void Streamer::track_maintenance() {
     if (!active_ || history_) return;
+    scan_exits();
     std::vector<uint64_t> tracks;
     tracks.reserve(enc_.tracks().size());
     for (const auto& kv : enc_.tracks()) tracks.push_back(kv.first);
@@ -597,6 +711,9 @@ void Streamer::track_maintenance() {
             enc_.refresh_track(t, now_info);  // renamed thread (set_thread_name) or fiber (set_name)
             continue;
         }
+        // An exited thread's last records may still be on their way (tier 0 not walked yet, or a gap to recover):
+        // its TrackEnd follows them.
+        if (exit_pending(t, now_info.known ? now_info.t_end : ~0ull)) continue;
         // Ended, or gone from the thread table / graveyard / fiber table - including tracks that were already
         // unknown when they were defined (a dead fiber whose table slot was reused, a thread evicted from the
         // graveyard). Forgetting them keeps the per-connection maps bounded under thread/fiber churn; a later
@@ -618,7 +735,7 @@ void Streamer::track_maintenance() {
             continue;
         }
         const TrackInfo ti = lookup_track(g_, it->first);
-        if (!ti.known || ti.ended) {
+        if ((!ti.known || ti.ended) && !exit_pending(it->first, ti.known ? ti.t_end : ~0ull)) {
             it = srcs_.erase(it);
             cache_src_ptr_ = nullptr;
         } else {

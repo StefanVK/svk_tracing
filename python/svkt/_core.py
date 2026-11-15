@@ -459,8 +459,10 @@ class Tracer:
         self._tier0 = self.tiers[0]
         self._cap0 = self.tier_caps[0]
         self._lvl0 = self.tier_levels[0]
-        # (source thread track, tier) -> records discarded when they did not
-        # qualify for that tier during demotion.
+        # (source thread track, tier) -> [count, t_first, t_last]: records offered
+        # to that tier (recorded into tier 0 / demoted out of the tier before it)
+        # and discarded below its min_level, with the range of their end times
+        # (TierCoverage, PROTOCOL 4).
         self.discards = {}
         # Lock-free intake (see module docstring).
         self.intake = collections.deque()
@@ -736,9 +738,15 @@ class Tracer:
                 return e[0]
             if len(self.locs) >= MAX_LOCS:
                 return 0
-            name = _norm_text(name)[0]
+            name, trunc = _norm_text(name)
+            if not trunc and len(name) * 4 > P.MAX_TEXT_BYTES:
+                # <= 4096 characters but possibly > 4096 UTF-8 bytes: the
+                # SourceLocDef carries it truncated, so every record using the
+                # location's name is TRUNCATED (encoder), as with a runtime name.
+                trunc = P.encode_text(name)[1]
+            # [6]: the name is truncated (records using it get FLAG_TRUNCATED).
             self.locs.append((name, str(function), str(file), int(line) & 0xFFFFFFFF,
-                              int(color) & 0xFFFFFF, _norm_level(level)))
+                              int(color) & 0xFFFFFF, _norm_level(level), trunc))
             lid = len(self.locs)
             self.loc_keys[key] = (lid, name)
             return lid
@@ -825,9 +833,7 @@ class Tracer:
                 continue
             if rec[1] < lvl0:
                 # Below tier 0's level: not retained (and therefore not streamed).
-                self.n_discarded += 1
-                key = (rec[3], 0)
-                self.discards[key] = self.discards.get(key, 0) + 1
+                self._discard(rec, 0)
                 continue
             written += 1
             if t0.n >= cap0:
@@ -889,13 +895,47 @@ class Tracer:
                     continue
                 tier.append(rec)
                 return
+            # Discarded on entry to tier nk (inline: once per record in steady state).
             self.n_discarded += 1
             key = (rec[3], nk)
-            self.discards[key] = self.discards.get(key, 0) + 1
+            e = rec[5] if (rec[0] == P.REC_ZONE or rec[0] == P.REC_FIBER_SLICE) else rec[4]
+            d = self.discards.get(key)
+            if d is None:
+                self.discards[key] = [1, e, e]
+            else:
+                d[0] += 1
+                # Per source thread records arrive in end time order: e only grows
+                # (the min keeps t_first exact otherwise).
+                if e > d[2]:
+                    d[2] = e
+                elif e < d[1]:
+                    d[1] = e
             return
+
+    def _discard(self, rec, k):
+        """Accounts ``rec`` as discarded on entry to tier k (below its min_level):
+        per (source thread, tier) the count and the range of end times. Lock held."""
+        self.n_discarded += 1
+        key = (rec[3], k)
+        kind = rec[0]
+        e = rec[5] if (kind == P.REC_ZONE or kind == P.REC_FIBER_SLICE) else rec[4]
+        d = self.discards.get(key)
+        if d is None:
+            self.discards[key] = [1, e, e]
+        else:
+            d[0] += 1
+            if e > d[2]:
+                d[2] = e
+            elif e < d[1]:
+                d[1] = e
 
     def snapshot(self, start_live=False):
         """Copies all retained records (oldest tier first) atomically.
+
+        Returns (history, discards): history is [(tier, records)], oldest tier
+        first; discards maps (source thread, tier) to (count, t_first, t_last),
+        plus the key None -> end time before which records have aged out of the
+        last tier (0 if none has), for TierCoverage.
 
         With start_live, the live queue is (re)started inside the same critical
         section, so history and live data partition the record stream exactly."""
@@ -904,7 +944,15 @@ class Tracer:
             self._drain_locked()
             history = [(k, Records(self.tiers[k].chunks()))
                        for k in range(len(self.tiers) - 1, -1, -1)]
-            discards = dict(self.discards)
+            discards = {key: tuple(d) for key, d in self.discards.items()}
+            last = self.tiers[-1]
+            aged_before = 0
+            if self.n_aged_out and last.n:
+                # The tiers are FIFOs: every record aged out of the last tier was
+                # added before the oldest record still in it.
+                r = last.first()
+                aged_before = r[5] if (r[0] == P.REC_ZONE or r[0] == P.REC_FIBER_SLICE) else r[4]
+            discards[None] = aged_before
             if start_live:
                 self.live = _RecQueue()
                 self.live_drops = {}

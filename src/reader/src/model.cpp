@@ -51,6 +51,17 @@ uint32_t StringTable::add_placeholder(std::string_view s) {
     return id;
 }
 
+uint32_t StringTable::defined_empty() {
+    if (empty_id_ == 0) {
+        empty_id_ = static_cast<uint32_t>(texts_.size());
+        texts_.emplace_back();
+        canon_.push_back(0);  // aggregates with every other empty name
+        placeholder_.push_back(0);
+        bytes_ += sizeof(std::string) + 8;
+    }
+    return empty_id_;
+}
+
 void StringTable::redefine(uint32_t id, std::string_view s) {
     if (id >= texts_.size() || !placeholder_[id]) return;  // only placeholders may change (never mapped ones)
     texts_[id].assign(s.data(), s.size());
@@ -318,7 +329,14 @@ uint32_t TraceModel::zone_name_id(const Zone& z) const {
 uint32_t TraceModel::zone_color(const Zone& z) const {
     if (!(z.flags & zflags::FiberSlice) && z.loc < locs_.size() && locs_[z.loc].color) return locs_[z.loc].color & 0xFFFFFF;
     std::string_view n = zone_name(z);
-    uint64_t h = fnv1a(n.data(), n.size());
+    // Drawing asks for every visible zone's colour each frame and names can be 64 KiB long: hash a bounded prefix
+    // (and the length) of long names.
+    constexpr size_t kMaxHashed = 256;
+    uint64_t h = fnv1a(n.data(), std::min(n.size(), kMaxHashed));
+    if (n.size() > kMaxHashed) {
+        const uint64_t len = n.size();
+        h = fnv1a(&len, sizeof(len), h);
+    }
     // Map the hash to a pleasant, reasonably saturated colour (HSV with fixed s/v).
     double hue = double(h % 360);
     double s = 0.55 + double((h >> 16) % 20) / 100.0, v = 0.80 + double((h >> 24) % 15) / 100.0;
@@ -672,18 +690,31 @@ void TraceModel::update_alignments() {
     if (streams_.empty()) return;
     const int64_t local_rt = local_realtime_offset_ns();
     const std::string& local_domain = local_clock_domain_id();
+    // Which streams are still fed by a source (and by which live connection): one pass over all sessions, not one
+    // per stream - this runs on every ingest() and a source can carry thousands of streams.
+    struct Feed {
+        Connection* conn = nullptr;
+        bool active = false;
+    };
+    std::vector<Feed> feed(streams_.size());
+    bool any_open = false;
+    for (const auto& sp : streams_)
+        if (!sp->alignment.final) any_open = true;
+    if (!any_open) return;
+    for (auto& src : sources_) {
+        if (src->done) continue;
+        for (auto& [sid, sess] : src->sessions) {
+            if (sess->stream >= feed.size()) continue;
+            Feed& f = feed[sess->stream];
+            f.active = true;
+            if (src->conn) f.conn = src->conn.get();
+        }
+    }
     for (auto& sp : streams_) {
         Stream& s = *sp;
         if (s.alignment.final) continue;
-        Connection* conn = nullptr;
-        bool source_active = false;
-        for (auto& src : sources_) {
-            for (auto& [sid, sess] : src->sessions) {
-                if (sess->stream != s.index) continue;
-                if (!src->done) source_active = true;
-                if (src->conn && !src->done) conn = src->conn.get();
-            }
-        }
+        Connection* conn = feed[s.index].conn;
+        const bool source_active = feed[s.index].active;
         Alignment a;
         const bool have_clock = !s.clock.empty();
         const int64_t rt = s.clock.realtime_offset_ns();
@@ -1005,8 +1036,9 @@ void TraceModel::compact_flows() {
 }
 
 uint64_t TraceModel::total_zones() const {
+    // Streams keep the sum of their tracks' counts: O(streams), not O(tracks) (the viewer asks every frame).
     uint64_t n = 0;
-    for (const auto& t : tracks_) n += t->zone_count_;
+    for (const auto& s : streams_) n += s->zones_;
     return n;
 }
 

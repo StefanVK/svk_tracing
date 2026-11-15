@@ -126,6 +126,44 @@ class ChromeTests(TracerTestCase):
         for m in re.finditer(r'"(ts|dur)":([^,}]+)', raw):
             self.assertRegex(m.group(2), r"^\d+\.\d{3}$")
 
+    def test_strings_truncated_to_4096_utf8_bytes_like_native(self):
+        """Names, texts, arg keys and string values are cut to 4096 UTF-8 bytes
+        on a code point boundary, as in the .svkt file (so svkt.save() and
+        export_chrome_json() agree); lone surrogates become '?' as there."""
+        long = "é" * 4000                     # 4000 characters, 8000 bytes
+        svkt.set_thread_name("t" + long)
+        with svkt.zone("z" + long, **{"k" + long: "v" + long}):
+            svkt.instant("i" + long)
+            svkt.message("m" + long)
+            svkt.plot("c" + long, 1)
+            svkt.frame("f" + long)
+            svkt.flow_step(svkt.new_flow_id(), name="w" + long)
+        with svkt.zone("bad\udc80"):
+            pass
+        _raw, doc = self.export()
+        native = os.path.join(self.tmp, "same.svkt")
+        svkt.save(native)
+        from svkt_decoder import read_file
+        nm = read_file(native)[0]
+        expect = "é" * 2047
+        seen = set()
+        for e in doc["traceEvents"]:
+            texts = [e.get("name", "")]
+            for k, v in e.get("args", {}).items():
+                texts.append(k)
+                if isinstance(v, str):
+                    texts.append(v)
+            for t in texts:
+                if len(t) > 100:
+                    self.assertLessEqual(len(t.encode("utf-8")), 4096)
+                    self.assertEqual(t[1:], expect, (e["ph"], t[:1]))
+                    seen.add(t[0])
+        self.assertEqual(seen, set("tzkvimcfw"))
+        self.assertIn("bad?", {e["name"] for e in doc["traceEvents"]})
+        # The same strings as in the native file.
+        self.assertEqual(nm.zones("z" + expect)[0]["args_d"], {"k" + expect: "v" + expect})
+        self.assertIn("bad?", {z["name"] for z in nm.zones()})
+
     def test_empty_export(self):
         _raw, doc = self.export()
         self.assertTrue(all(e["ph"] == "M" for e in doc["traceEvents"]))

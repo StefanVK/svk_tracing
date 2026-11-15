@@ -4,17 +4,31 @@
 #include <doctest/doctest.h>
 
 #include "clock.hpp"
+#include "core.hpp"
 #include "json_check.hpp"
+#include "platform.hpp"
 #include "record.hpp"
 #include "save.hpp"
 
 #include <svkt/svkt.hpp>
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <string>
 #include <thread>
 #include <vector>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 using namespace svkt::detail;
 namespace rec = svkt::detail::rec;
@@ -349,3 +363,74 @@ TEST_CASE("API before init is safe") {
     svkt::Stats st = svkt::stats();
     CHECK(st.events_written == 0);
 }
+
+TEST_CASE("PoolMutex: mutual exclusion between application (lock) and bulk (lock_bulk) users") {
+    // lock() spins/yields before blocking, lock_bulk() never blocks on the mutex: both must still
+    // exclude each other, including holds longer than the spin phase.
+    svkt::detail::PoolMutex m;
+    uint64_t counter = 0;  // guarded by m (plain: a data race would show up under TSan / as a wrong sum)
+    std::atomic<int> inside{0};
+    std::atomic<bool> overlap{false};
+    constexpr int kIters = 4000;
+    auto body = [&](bool bulk, int n, int hold_every) {
+        for (int i = 0; i < n; ++i) {
+            if (bulk) m.lock_bulk();
+            else m.lock();
+            if (inside.fetch_add(1) != 0) overlap = true;
+            ++counter;
+            if (hold_every && i % hold_every == 0) {
+                // longer than the spin phase of lock(): waiters move on to yielding
+                const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(120);
+                while (std::chrono::steady_clock::now() < until) {
+                }
+            }
+            inside.fetch_sub(1);
+            m.unlock();
+        }
+    };
+    std::vector<std::thread> ts;
+    for (int i = 0; i < 3; ++i) ts.emplace_back(body, false, kIters, 0);
+    for (int i = 0; i < 2; ++i) ts.emplace_back(body, true, kIters / 4, 50);
+    for (auto& t : ts) t.join();
+    CHECK_FALSE(overlap.load());
+    CHECK(counter == 3u * kIters + 2u * (kIters / 4));
+    CHECK_FALSE(m.app_waiting());
+}
+
+#if defined(_WIN32)
+TEST_CASE("lock_pages respects a hard working-set maximum and restores the limits on failure") {
+    HANDLE proc = GetCurrentProcess();
+    SIZE_T mn0 = 0, mx0 = 0;
+    DWORD fl0 = 0;
+    REQUIRE(GetProcessWorkingSetSizeEx(proc, &mn0, &mx0, &fl0));
+    constexpr size_t kBytes = 64u << 20;
+    void* p = svkt::detail::os::alloc_pages(kBytes);
+    REQUIRE(p != nullptr);
+    // The application caps its working set (hard maximum) below what locking the pool needs.
+    SIZE_T cur_mn = 0, cur_mx = 0;
+    DWORD cur_fl = 0;
+    REQUIRE(GetProcessWorkingSetSizeEx(proc, &cur_mn, &cur_mx, &cur_fl));
+    const SIZE_T cap = cur_mn + (32u << 20);
+    if (SetProcessWorkingSetSizeEx(proc, cur_mn, cap, QUOTA_LIMITS_HARDWS_MAX_ENABLE | QUOTA_LIMITS_HARDWS_MIN_DISABLE)) {
+        SIZE_T mn1 = 0, mx1 = 0;
+        DWORD fl1 = 0;
+        REQUIRE(GetProcessWorkingSetSizeEx(proc, &mn1, &mx1, &fl1));
+        CHECK_FALSE(svkt::detail::os::lock_pages(p, kBytes));  // does not fit under the cap
+        SIZE_T mn2 = 0, mx2 = 0;
+        DWORD fl2 = 0;
+        REQUIRE(GetProcessWorkingSetSizeEx(proc, &mn2, &mx2, &fl2));
+        CHECK(mx2 == mx1);  // the hard maximum was not raised
+        CHECK(mn2 == mn1);
+        CHECK(fl2 == fl1);
+    } else {
+        MESSAGE("could not set a hard working-set maximum here; skipped");
+    }
+    // Soft limits (default): locking works, and failure would restore the previous sizes.
+    REQUIRE(SetProcessWorkingSetSizeEx(proc, mn0, mx0, QUOTA_LIMITS_HARDWS_MAX_DISABLE | QUOTA_LIMITS_HARDWS_MIN_DISABLE));
+    const bool locked = svkt::detail::os::lock_pages(p, 16u << 20);
+    MESSAGE("soft limits: lock_pages " << locked);
+    if (locked) VirtualUnlock(p, 16u << 20);
+    svkt::detail::os::free_pages(p, kBytes);
+    SetProcessWorkingSetSizeEx(proc, mn0, mx0, fl0 ? fl0 : (QUOTA_LIMITS_HARDWS_MAX_DISABLE | QUOTA_LIMITS_HARDWS_MIN_DISABLE));
+}
+#endif

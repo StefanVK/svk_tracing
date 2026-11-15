@@ -95,6 +95,32 @@ class BoundsTests(TracerTestCase):
         self.assertTrue(inst["flags"] & P.FLAG_TRUNCATED)
         self.assertEqual(len(inst["name"]), 4096)
 
+    def test_loc_name_over_4096_bytes_flags_every_record(self):
+        """A name of <= 4096 characters but > 4096 UTF-8 bytes that becomes the
+        call site's source location name is truncated in its SourceLocDef: every
+        record using it is TRUNCATED, as when the same name is a runtime name."""
+        name = "é" * 4000   # 8000 bytes
+        for _ in range(3):
+            svkt.instant(name)          # one call site: the loc name
+            with svkt.zone(name):       # another call site: the loc name
+                pass
+        svkt.instant("other")           # runtime name at a third call site ...
+        for n in ("other", name):
+            svkt.instant(n)             # ... and a call site named "other" first
+
+        @svkt.traced(name)
+        def work():
+            pass
+        work()
+        m = self.roundtrip()
+        recs = [r for r in m.records if r.get("name", "").startswith("éé")]
+        self.assertEqual(len(recs), 8)
+        for r in recs:
+            self.assertEqual(r["name"], "é" * 2048)
+            self.assertTrue(r["flags"] & P.FLAG_TRUNCATED, (r["kind"], r["loc"], r["name_id"]))
+        others = [r for r in m.records if r.get("name") == "other"]
+        self.assertTrue(others and not any(r["flags"] & P.FLAG_TRUNCATED for r in others))
+
     def test_record_body_never_exceeds_limit(self):
         with svkt.zone("big") as z:
             for i in range(100):

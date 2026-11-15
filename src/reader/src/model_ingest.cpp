@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
@@ -15,18 +16,25 @@ namespace svkt::reader {
 namespace {
 constexpr uint32_t kDenseIdLimit = 1u << 20;  // producer ids below this use a dense vector map
 
+// Producer id -> global id maps. Entries hold global id + 1 so that 0 means "not defined (yet)": a global id of 0 is
+// a real mapping (the empty string is global string 0; a StringDef with empty text must not become "<str N>").
+// lookup() returns kNone for an unknown id.
 uint32_t lookup(const std::vector<uint32_t>& small, const std::unordered_map<uint32_t, uint32_t>& big, uint32_t id) {
-    if (id < small.size()) return small[id];
-    if (id < kDenseIdLimit) return 0;
-    auto it = big.find(id);
-    return it == big.end() ? 0 : it->second;
+    uint32_t v = 0;
+    if (id < small.size()) {
+        v = small[id];
+    } else if (id >= kDenseIdLimit) {
+        auto it = big.find(id);
+        if (it != big.end()) v = it->second;
+    }
+    return v == 0 ? kNone : v - 1;
 }
 void store(std::vector<uint32_t>& small, std::unordered_map<uint32_t, uint32_t>& big, uint32_t id, uint32_t v) {
     if (id < kDenseIdLimit) {
         if (id >= small.size()) small.resize(std::max<size_t>(id + 1, small.size() * 2), 0);
-        small[id] = v;
+        small[id] = v + 1;
     } else {
-        big[id] = v;
+        big[id] = v + 1;
     }
 }
 uint8_t clamp_level(uint8_t l) { return l > proto::kLevelCritical ? proto::kLevelCritical : l; }
@@ -52,7 +60,7 @@ uint32_t TraceModel::Session::ensure_stream() {
 uint32_t TraceModel::Session::gstr(uint32_t pid) {
     if (pid == 0) return 0;
     uint32_t g = lookup(str_small, str_big, pid);
-    if (g) return g;
+    if (g != kNone) return g;
     char buf[32];
     std::snprintf(buf, sizeof(buf), "<str %u>", pid);
     g = m.strings_.add_placeholder(buf);
@@ -64,7 +72,7 @@ uint32_t TraceModel::Session::gstr(uint32_t pid) {
 uint32_t TraceModel::Session::gloc(uint32_t pid) {
     if (pid == 0) return 0;
     uint32_t g = lookup(loc_small, loc_big, pid);
-    if (g) return g;
+    if (g != kNone) return g;
     LocInfo li;
     char buf[32];
     std::snprintf(buf, sizeof(buf), "<loc %u>", pid);
@@ -222,7 +230,8 @@ void TraceModel::Session::on_string_def(uint32_t id, std::string_view text) {
         str_placeholders.erase(ph);
         return;
     }
-    store(str_small, str_big, id, m.strings_.intern(text));
+    // Defined as empty text: a string of its own (global id 0 means "no name", e.g. a zone named by its location).
+    store(str_small, str_big, id, text.empty() ? m.strings_.defined_empty() : m.strings_.intern(text));
 }
 
 void TraceModel::Session::on_source_loc_def(const SourceLocDefMsg& d) {
@@ -1063,18 +1072,56 @@ void TraceModel::flush_pending() {
 }
 
 void TraceModel::add_flow_point(FlowPointData fp) {
-    FlowChain& c = flow_map_[fp.flow_id];
-    // Duplicate (re-sent history): same track / phase / binding and time within tolerance. Long chains are not
-    // scanned (bounded work); their duplicates are harmless for drawing.
-    if (c.count > 0 && c.count <= 256) {
-        for (uint32_t i = c.head; i != kNone; i = flows_[i].next) {
-            const FlowPointData& o = flows_[i];
-            int64_t d = sat_sub(o.t, fp.t);
-            if (o.track == fp.track && o.phase == fp.phase && o.bound == fp.bound && d <= opt_.dedupe_tolerance_ns &&
-                d >= -opt_.dedupe_tolerance_ns)
-                return;
+    // Duplicates are re-sent copies of a point already stored (history re-sent after a reconnect, which may map to
+    // slightly different ns), never distinct points that happen to be close: a tight loop emits many steps of one
+    // flow within the tolerance. The rules follow the zone and series dedupe:
+    //  - zone-bound points: the same zone (depth, name, loc) whose extents overlap with begin and end within the
+    //    tolerance (ZoneLane::dup_of) - back-to-back zones of a loop never overlap;
+    //  - other points: an exact copy, or - only for a point that is late on its track (earlier than the newest
+    //    flow point stored there, as re-sent history is) - a copy within the tolerance (BlockSeries::flush).
+    // Candidates are found through the track's time index (a copy lies within the tolerance of fp.t), so the work is
+    // bounded and does not depend on how long the flow's chain is.
+    {
+        const int64_t tol = opt_.dedupe_tolerance_ns;
+        auto near = [tol](int64_t a, int64_t b) {
+            const int64_t d = sat_sub(a, b);
+            return d <= tol && d >= -tol;
+        };
+        bool near_copy = false;
+        // Returns true for an exact (or zone-overlap) duplicate; notes a tolerance copy in near_copy.
+        auto check = [&](uint32_t point) {
+            if (point >= flows_.size()) return false;
+            const FlowPointData& o = flows_[point];
+            if (o.flow_id != fp.flow_id || o.track != fp.track || o.phase != fp.phase || o.bound != fp.bound ||
+                o.depth != fp.depth || o.name != fp.name || o.zone_name != fp.zone_name || o.zone_loc != fp.zone_loc)
+                return false;
+            if (o.t == fp.t && o.zone_begin == fp.zone_begin && o.zone_end == fp.zone_end) return true;  // exact copy
+            if (fp.bound == 1) {
+                const bool overlap = o.zone_begin < fp.zone_end && fp.zone_begin < o.zone_end;
+                return overlap && near(o.zone_begin, fp.zone_begin) && near(o.zone_end, fp.zone_end);
+            }
+            if (near(o.t, fp.t) && near(o.zone_begin, fp.zone_begin) && near(o.zone_end, fp.zone_end)) near_copy = true;
+            return false;
+        };
+        const auto& index = tracks_[fp.track]->flow_index_;
+        constexpr int kMaxScan = 256;  // hostile input: thousands of points at one time
+        int scanned = 0;
+        const int64_t hi = sat_add(fp.t, tol);
+        for (auto p = index.lower_bound(sat_sub(fp.t, tol)); index.valid(p) && scanned < kMaxScan; index.next(p), ++scanned) {
+            const FlowIndexEntry& e = index.at(p);
+            if (e.t > hi) break;
+            if (check(e.point)) return;
         }
+        // Points staged out of order (merged into the index at the end of this ingest).
+        const auto& staged = index.pending;
+        bool late = !index.blocks().empty() && !index.blocks().back().empty() && index.blocks().back().back().t > fp.t;
+        for (size_t i = staged.size(), n = 0; i-- > 0 && n < size_t(kMaxScan); ++n) {
+            if (staged[i].t > fp.t) late = true;
+            if (near(staged[i].t, fp.t) && check(staged[i].point)) return;
+        }
+        if (near_copy && late) return;
     }
+    FlowChain& c = flow_map_[fp.flow_id];
     if (flows_.size() >= 0xFFFFFFF0u) return;
     uint32_t idx = static_cast<uint32_t>(flows_.size());
     fp.next = kNone;
@@ -1105,17 +1152,19 @@ void CounterSeries::update_summary() {
         const auto& v = blocks[b];
         auto& groups = group_mm_[b];
         groups.assign((v.size() + kGroup - 1) / kGroup, MinMax{0, 0});
+        // NaN samples are ignored by the summaries (fmin / fmax): one NaN must not hide the range of a series. A
+        // summary of only NaNs stays NaN.
         MinMax bm{v.empty() ? 0 : v[0].v, v.empty() ? 0 : v[0].v};
         for (size_t g = 0; g < groups.size(); ++g) {
             size_t i0 = g * kGroup, i1 = std::min(v.size(), i0 + kGroup);
             MinMax mm{v[i0].v, v[i0].v};
             for (size_t i = i0 + 1; i < i1; ++i) {
-                mm.mn = std::min(mm.mn, v[i].v);
-                mm.mx = std::max(mm.mx, v[i].v);
+                mm.mn = std::fmin(mm.mn, v[i].v);
+                mm.mx = std::fmax(mm.mx, v[i].v);
             }
             groups[g] = mm;
-            bm.mn = std::min(bm.mn, mm.mn);
-            bm.mx = std::max(bm.mx, mm.mx);
+            bm.mn = std::fmin(bm.mn, mm.mn);
+            bm.mx = std::fmax(bm.mx, mm.mx);
         }
         block_mm_[b] = bm;
     }
@@ -1124,8 +1173,8 @@ void CounterSeries::update_summary() {
         min_ = block_mm_[0].mn;
         max_ = block_mm_[0].mx;
         for (const MinMax& m : block_mm_) {
-            min_ = std::min(min_, m.mn);
-            max_ = std::max(max_, m.mx);
+            min_ = std::fmin(min_, m.mn);
+            max_ = std::fmax(max_, m.mx);
         }
     }
     samples_.clear_dirty();
@@ -1141,8 +1190,8 @@ void CounterSeries::range_minmax(uint64_t i, uint64_t j, double& mn, double& mx)
         const auto& blk = samples_.blocks()[p.block];
         uint64_t block_end = i - p.idx + blk.size();
         if (summaries && p.idx == 0 && block_end <= j) {
-            mn = std::min(mn, block_mm_[p.block].mn);
-            mx = std::max(mx, block_mm_[p.block].mx);
+            mn = std::fmin(mn, block_mm_[p.block].mn);
+            mx = std::fmax(mx, block_mm_[p.block].mx);
             i = block_end;
             continue;
         }
@@ -1151,14 +1200,14 @@ void CounterSeries::range_minmax(uint64_t i, uint64_t j, double& mn, double& mx)
         while (i < stop) {
             if (summaries && idx % kGroup == 0 && i + kGroup <= stop && idx / kGroup < group_mm_[p.block].size()) {
                 const MinMax& g = group_mm_[p.block][idx / kGroup];
-                mn = std::min(mn, g.mn);
-                mx = std::max(mx, g.mx);
+                mn = std::fmin(mn, g.mn);
+                mx = std::fmax(mx, g.mx);
                 i += kGroup;
                 idx += kGroup;
             } else {
                 double v = blk[idx].v;
-                mn = std::min(mn, v);
-                mx = std::max(mx, v);
+                mn = std::fmin(mn, v);
+                mx = std::fmax(mx, v);
                 ++i;
                 ++idx;
             }

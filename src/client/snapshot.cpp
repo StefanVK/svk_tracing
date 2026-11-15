@@ -314,6 +314,15 @@ bool take_snapshot(Snapshot& out) {
         BulkLock lk(g.mu);
         return g.tiers[k].gap_seq;
     };
+    // Records the snapshot itself ages out (see age_out): per (src, tier) the end-time range of
+    // those not qualifying for tier k+1 (like discards on entry to k+1), and per src the newest
+    // record aged out of the last tier (like ThreadSlot::t_lost). Used for TierCoverage.
+    std::unordered_map<uint64_t, Range> aged_discard;  // key(src, k+1)
+    std::unordered_map<uint64_t, uint64_t> aged_lost;  // src -> newest end time
+    auto note_lost = [&](uint64_t src, uint64_t t) {
+        uint64_t& l = aged_lost[src];
+        if (t > l) l = t;
+    };
     auto count_dropped = [&](const SnapChunk& c) {
         rec::View v;
         for (size_t off = 0; off < c.bytes.size();) {
@@ -341,7 +350,13 @@ bool take_snapshot(Snapshot& out) {
         for (Piece& pc : fifo[k]) {
             const SnapChunk& c = pc.sc;
             if (k == last) {
-                count_dropped(c);
+                rec::View v;
+                for (size_t off = 0; off < c.bytes.size();) {
+                    if (!rec::decode(c.bytes.data() + off, c.bytes.size() - off, c.owner_track, v)) break;
+                    off += v.size;
+                    ++out.records_aged;
+                    note_lost(v.src, rec::end_time(v));
+                }
                 continue;
             }
             const uint8_t min_level = g.tiers[k + 1].min_level;
@@ -353,8 +368,12 @@ bool take_snapshot(Snapshot& out) {
             for (size_t off = 0; off < c.bytes.size();) {
                 if (!rec::decode(c.bytes.data() + off, c.bytes.size() - off, c.owner_track, v)) break;
                 off += v.size;
-                if (v.level >= min_level) a.sc.bytes.insert(a.sc.bytes.end(), v.raw, v.raw + v.size);
-                else ++out.records_aged;
+                if (v.level >= min_level) {
+                    a.sc.bytes.insert(a.sc.bytes.end(), v.raw, v.raw + v.size);
+                } else {
+                    ++out.records_aged;
+                    aged_discard[Collector::key(v.src, k + 1)].add(rec::end_time(v));
+                }
             }
             if (!a.sc.bytes.empty()) aged[k + 1].push_back(std::move(a));
         }
@@ -442,24 +461,38 @@ bool take_snapshot(Snapshot& out) {
     for (auto& pc : writing) out.chunks.push_back(std::move(pc.sc));
 
     // 3. Tier coverage. For tier k >= 1 the range is the union of the thread's retained records
-    //    in tier k and the records discarded when entering tier k, clamped to start after the
-    //    thread's newest record in any older tier (> k) so coverage ranges don't overlap.
+    //    in tier k and the records discarded when entering tier k, clamped to start after
+    //    everything of the thread that has already left tier k: its newest record retained in an
+    //    older tier (> k), its newest record discarded on entry to tier k+1 (cumulative discard
+    //    ranges never shrink), and its newest record aged out of the last tier (ThreadSlot::t_lost:
+    //    nothing older is retained anywhere). So ranges of different tiers do not overlap, and
+    //    no range claims a time span whose data has aged out of the retained history.
+    //    (Records of one thread come in runs within a chunk: the range of the current run is
+    //    cached, one hash lookup per run instead of per record.)
     std::unordered_map<uint64_t, Range> ranges;  // (src, tier) -> end-time range of retained records
     {
         rec::View v;
+        uint64_t run_key = ~0ull;
+        Range* run = nullptr;
         for (const SnapChunk& c : out.chunks) {
             const uint8_t* p = c.bytes.data();
             const size_t n = c.bytes.size();
             for (size_t off = 0; off < n;) {
                 if (!rec::decode(p + off, n - off, c.owner_track, v)) break;
                 off += v.size;
-                ranges[Collector::key(v.src, c.tier)].add(rec::end_time(v));
+                const uint64_t key = Collector::key(v.src, c.tier);
+                if (key != run_key || !run) {
+                    run = &ranges[key];  // (pointers into an unordered_map stay valid on insert)
+                    run_key = key;
+                }
+                run->add(rec::end_time(v));
                 ++out.records;
             }
         }
     }
     std::unordered_map<uint64_t, bool> srcs;
     for (const auto& kv : ranges) srcs[kv.first >> 4] = true;
+    for (const auto& kv : aged_discard) srcs[kv.first >> 4] = true;
     for (uint32_t i = 0; i < g.max_threads; ++i) {
         const ThreadSlot& s = g.slots[i];
         if (s.state.load(std::memory_order_relaxed) == SlotState::Unused) continue;
@@ -473,23 +506,42 @@ bool take_snapshot(Snapshot& out) {
             const uint32_t si = static_cast<uint32_t>(src & (kMaxThreadsLimit - 1));
             if (si < g.max_threads && g.slots[si].ctx.track.load(std::memory_order_relaxed) == src) slot = &g.slots[si];
         }
+        // Discard ranges per tier (slot bookkeeping + the snapshot's own ageing), index k.
+        Range disc[kMaxTiers];
+        uint64_t ndisc[kMaxTiers] = {};
+        for (uint32_t k = 1; k < g.ntiers; ++k) {
+            if (slot) {
+                ndisc[k] = slot->cov[k].discarded.load(std::memory_order_relaxed);
+                if (ndisc[k]) {
+                    disc[k].add(slot->cov[k].t_first.load(std::memory_order_relaxed));
+                    disc[k].add(slot->cov[k].t_last.load(std::memory_order_relaxed));
+                }
+            }
+            auto at = aged_discard.find(Collector::key(src, k));
+            if (at != aged_discard.end() && !at->second.empty()) {
+                disc[k].add(at->second.lo);
+                disc[k].add(at->second.hi);
+            }
+        }
+        uint64_t lost = slot ? slot->t_lost.load(std::memory_order_relaxed) : 0;
+        if (auto lt = aged_lost.find(src); lt != aged_lost.end() && lt->second > lost) lost = lt->second;
         for (uint32_t k = 0; k < g.ntiers; ++k) {
             Range r;
             auto it = ranges.find(Collector::key(src, k));
             if (it != ranges.end()) r = it->second;
-            uint64_t discarded = 0;
-            if (k > 0 && slot) {
-                discarded = slot->cov[k].discarded.load(std::memory_order_relaxed);
-                if (discarded) {
-                    r.add(slot->cov[k].t_first.load(std::memory_order_relaxed));
-                    r.add(slot->cov[k].t_last.load(std::memory_order_relaxed));
+            if (k > 0) {
+                if (!disc[k].empty()) {
+                    r.add(disc[k].lo);
+                    r.add(disc[k].hi);
                 }
-                uint64_t floor = 0;
+                uint64_t floor = 0;  // newest record that has left tier k (retained or discarded further on)
                 for (uint32_t j = k + 1; j < g.ntiers; ++j) {
                     auto jt = ranges.find(Collector::key(src, j));
                     if (jt != ranges.end() && !jt->second.empty()) floor = std::max(floor, jt->second.hi);
+                    if (!disc[j].empty()) floor = std::max(floor, disc[j].hi);
                 }
                 if (floor && r.lo < floor) r.lo = floor;
+                if (lost && r.lo <= lost) r.lo = lost + 1;
             }
             if (r.empty()) continue;
             CoverageInfo ci;
@@ -498,7 +550,7 @@ bool take_snapshot(Snapshot& out) {
             ci.min_level = g.tiers[k].min_level;
             ci.t_first = r.lo;
             ci.t_last = r.hi;
-            ci.discarded = discarded;
+            ci.discarded = k > 0 ? ndisc[k] : 0;
             out.coverage.push_back(ci);
         }
     }

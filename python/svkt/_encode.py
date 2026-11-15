@@ -169,7 +169,7 @@ class Encoder:
         locs = self.tr.locs
         if lid > len(locs):
             return
-        name, function, file, line, color, level = locs[lid - 1]
+        name, function, file, line, color, level = locs[lid - 1][:6]
         self._msg(P.MSG_SOURCE_LOC_DEF, _LOCDEF.pack(
             lid, self.sid(name)[0], self.sid(function)[0] if function else 0,
             self.sid(file)[0] if file else 0, line, color, level))
@@ -229,9 +229,18 @@ class Encoder:
             self._msg(P.MSG_DROPPED, _DROPPED.pack(src, count, t0, t1))
 
     def tier_coverage(self, history, discards):
-        """TierCoverage per (source thread, tier) for the retained history.
+        """TierCoverage per (source thread, tier) for the retained history, like
+        the C++ client: the range of the end times of the thread's records
+        retained in the tier, extended by the end times of the records discarded
+        on entry to it. The discarded part starts after the thread's newest
+        record retained in an older tier (ranges do not overlap the older tiers'
+        data) and after the records that aged out of the last tier (it never
+        claims detail for time whose data is gone). Per source thread the tiers
+        are FIFOs in end time order, so this covers exactly the spans whose
+        missing records were discarded below the tier's min_level.
 
-        history: [(tier, [records])]; discards: {(src, tier): count}."""
+        history: [(tier, records)]; discards: {(src, tier): (count, t_first,
+        t_last)} plus None -> aged-out bound (Tracer.snapshot)."""
         levels = self.tr.tier_levels
         ranges = {}
         for k, recs in history:
@@ -240,20 +249,35 @@ class Encoder:
                 e = _rec_end(r)
                 cur = ranges.get(key)
                 if cur is None:
-                    ranges[key] = [r[4], e]
-                else:
-                    if r[4] < cur[0]:
-                        cur[0] = r[4]
-                    if e > cur[1]:
-                        cur[1] = e
-        keys = set(ranges) | set(discards)
-        for src, k in sorted(keys, key=lambda x: (x[1], x[0])):
-            if k >= len(levels):
-                continue
-            t0, t1 = ranges.get((src, k), (0, 0))
+                    ranges[key] = [e, e]
+                elif e < cur[0]:
+                    cur[0] = e
+                elif e > cur[1]:
+                    cur[1] = e
+        aged_before = discards.get(None, 0)
+        srcs = {key[0] for key in ranges}
+        srcs.update(key[0] for key, d in discards.items() if key is not None and d[0])
+        out = []
+        for src in srcs:
+            floor = 0   # newest retained end time of this thread in older tiers
+            for k in range(len(levels) - 1, -1, -1):
+                r = ranges.get((src, k))
+                lo, hi = r if r is not None else (U64_LIM, 0)
+                d = discards.get((src, k))
+                count = d[0] if d is not None else 0
+                if count:
+                    d0 = max(d[1], floor + 1 if floor else 0, aged_before + 1 if aged_before else 0)
+                    if d0 <= d[2]:
+                        lo = min(lo, d0)
+                        hi = max(hi, d[2])
+                if lo <= hi:
+                    out.append((src, k, lo, hi, count))
+                if r is not None and r[1] > floor:
+                    floor = r[1]
+        out.sort(key=lambda x: (x[0], -x[1]))
+        for src, k, lo, hi, count in out:
             self.track_def(src)
-            self._msg(P.MSG_TIER_COVERAGE, _COVERAGE.pack(src, k, levels[k], t0, t1,
-                                                          discards.get((src, k), 0)))
+            self._msg(P.MSG_TIER_COVERAGE, _COVERAGE.pack(src, k, levels[k], lo, hi, count))
 
     def open_zones(self, snapshot, allow_empty=True):
         """snapshot: [(track, [(level, depth, loc, name, t_begin), ...])]. Each
@@ -350,9 +374,12 @@ class Encoder:
         self.records += 1
 
     def _name_id(self, lid, name):
+        """(string id, truncated) of a record's runtime name; without one the
+        record shows its source location's name, truncated if that is."""
         self.loc_def(lid)
         if name is None:
-            return 0, False
+            locs = self.tr.locs
+            return 0, (0 < lid <= len(locs) and locs[lid - 1][6])
         return self.sid(name)
 
     def _zone(self, r):

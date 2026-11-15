@@ -110,6 +110,7 @@ public:
     // incrementally; a full rescan happens on eviction / clear and, rarely, to pick up rebinding by late zones.
     const std::vector<uint64_t>& flows_of(const reader::ZoneRef& ref);
     const DrawStats& stats() const { return stats_; }
+    float content_height() const { return content_h_; }  // laid-out height of all rows (pixels)
     bool animating() const { return animating_; }
     // True if the user clicked a zone this frame (the App switches to the selection panel).
     bool selection_changed() const { return selection_changed_; }
@@ -122,8 +123,9 @@ public:
     bool stream_visible(uint32_t s) const { return s < groups_.size() ? groups_[s].visible : true; }
     void set_stream_visible(uint32_t s, bool v);
     uint32_t stream_color(uint32_t s) const;
-    // Track label (thread / fiber name with fallback).
+    // Track label (thread / fiber name with fallback; very long names are shortened).
     std::string track_label(uint32_t track) const;
+    static constexpr size_t kMaxLabelBytes = 256;
 
 private:
     struct GroupState {
@@ -151,31 +153,36 @@ private:
         std::unordered_map<uint32_t, FiberLife> fiber_life;  // fiber track -> lifetime and row
         bool overcommitted = false;
         // Layout of the last build_layout() (fiber geometry is derived on demand, see geom_of).
-        uint32_t layout_frame = 0;
+        uint32_t layout_gen = 0;
         bool layout_collapsed = false, layout_fibers_collapsed = false;
         float collapsed_y = 0, fibers_collapsed_y = 0;
         std::vector<float> row_y;  // content y of each fiber row
     };
     struct TrackGeom {
-        uint32_t frame = 0;  // frame stamp when valid
+        uint32_t frame = 0;  // layout generation stamp when valid
         float header_y = 0;  // content y (relative to content top) of the track header row center
         float lanes_y = 0;   // top of lane 0
         uint32_t lanes = 0;  // rows available for depths
+        uint32_t overflow = 0;  // overflow rows below them
         bool collapsed = false;
     };
-    enum class RowType : uint8_t { ProcHeader, FrameSet, TrackHeader, Lane, FiberHeader, FiberRow, CounterHeader,
+    // Lanes: all lanes of a thread track in one row (only the visible lanes are drawn, as Lane rows); Lane: one lane.
+    enum class RowType : uint8_t { ProcHeader, FrameSet, TrackHeader, Lanes, Lane, FiberHeader, FiberRow, CounterHeader,
                                    Counter, Gap };
     struct Row {
         RowType type;
         float y, h;
         uint32_t stream;
-        uint32_t track;  // track index (TrackHeader / Lane), fiber row index (FiberRow), set/counter index
-        int32_t lane;    // Lane: depth lane (>=0) or overflow (-1 - i)
+        uint32_t track;  // track index (TrackHeader / Lanes / Lane), fiber row index (FiberRow), set/counter index
+        int32_t lane;    // Lane: depth lane (>=0) or overflow (-1 - i); Lanes: number of depth lanes
+        uint32_t count;  // Lanes: depth lanes + overflow rows
     };
 
     void ensure_groups();
     void update_origin();
     void build_layout();
+    uint64_t layout_signature() const;
+    uint32_t depth_rows(const reader::Track& t) const;  // lanes laid out for the depths of a thread track
     void pack_fibers(uint32_t stream, GroupState& g);
     void classify_tracks(uint32_t stream, GroupState& g);
     // Geometry of a track as laid out this frame (false if it is not laid out). Thread tracks are stored in geom_;
@@ -203,6 +210,9 @@ private:
                        float y, bool open_zone);
     void draw_tooltip();
 
+    // The part of a label that can be visible in max_w pixels (plus a little, so an ellipsis still triggers): names
+    // can be 64 KiB long, and measuring / drawing must not cost more than what fits on screen.
+    std::string_view fit_text(std::string_view s, float max_w) const;
     float x_of(int64_t t_tl) const;           // timeline -> screen x (clamped to a sane range)
     int64_t t_of(float x) const;              // screen x -> timeline
     bool row_y_for(uint32_t track, int depth, float content_top, float& y) const;
@@ -216,6 +226,10 @@ private:
     std::vector<Row> rows_;
     float content_h_ = 0;
     uint32_t frame_ = 0;
+    // Layout cache (build_layout).
+    uint32_t layout_gen_ = 0;
+    uint64_t layout_sig_ = 0, layout_ns_ = 0, layout_cost_ns_ = 0;
+    bool layout_dirty_ = true;
 
     // view
     int64_t start_ = 0;
@@ -226,6 +240,7 @@ private:
     bool user_navigated_ = false;
     bool animating_ = false;
     int64_t anim_t0_ = 0, anim_t1_ = 0;
+    int anim_frames_ = 0;
     int64_t origin_ = reader::kTimeMax;
 
     // interaction
@@ -253,6 +268,11 @@ private:
     DrawStats stats_;
     float mouse_x_ = -1, mouse_y_ = -1;
     float label_w_ = 230.0f;
+    // Narrowest glyph advance of the current font (fit_text), recomputed when the font changes.
+    float min_glyph_w_ = 1.0f;
+    const void* glyph_key_ = nullptr;
+    int glyph_key_n_ = 0;
+    float glyph_key_fs_ = 0;
     float lane_h_ = 20, header_h_ = 18, proc_h_ = 24, frame_h_ = 16, counter_h_ = 46;
     float content_top_screen_ = 0;
     float view_y0_ = 0, view_y1_ = 0;  // visible content y range
@@ -267,6 +287,33 @@ private:
     FlowCacheEntry flow_cache_[4];
     uint64_t flow_gen_ = ~0ull;  // TraceModel::flow_generation() the cache entries were built with
     uint32_t flow_cache_next_ = 0;
+    // Drawn flow chains (TraceModel::flow_chain binds every point: milliseconds for a long-lived flow id), cached
+    // per id and refreshed at a bounded rate when the chain grows, alignment changes or live data may rebind it.
+    struct ChainPoint {
+        int64_t t = 0, zb = 0, ze = 0;  // local times (the point; its zone's begin / end, ze = kTimeMax: open)
+        uint32_t track = 0;
+        uint32_t stream = 0;
+        uint16_t depth = 0;             // depth to draw at (innermost for unbound points)
+        bool bound = false;
+    };
+    struct ChainCache {
+        std::vector<ChainPoint> pts;    // the first kMaxChainPoints of the chain order
+        uint32_t size_seen = 0;         // flow_chain_size() when built
+        uint64_t offsets_sig = 0;       // alignment when built (it orders points of different processes)
+        uint64_t built_ns = 0, cost_ns = 0;
+        uint32_t used_frame = 0;
+    };
+    static constexpr size_t kMaxChainPoints = 1000;
+    const ChainCache* chain_of(uint64_t id, uint64_t now);
+    std::unordered_map<uint64_t, ChainCache> chain_cache_;
+    uint64_t chain_gen_ = ~0ull;      // flow_generation() of the cached chains
+    uint64_t chain_offsets_sig_ = 0;  // per frame
+    bool chain_live_ = false;         // per frame
+    uint64_t chain_build_ns_ = 0;     // building time spent this frame
+    // Tracks with flow points ("all flows in view"), refreshed at a bounded rate.
+    std::vector<uint32_t> flow_tracks_;
+    size_t flow_tracks_n_ = ~size_t(0), flow_tracks_pts_ = 0;
+    uint64_t flow_tracks_gen_ = 0, flow_tracks_ns_ = 0, flow_tracks_cost_ns_ = 0;
 };
 
 }  // namespace svkt::viewer

@@ -11,6 +11,10 @@
 //  * server_stop() is called by svkt::shutdown() and by the atexit handler (with
 //    g_process_exiting possibly set). It must not block indefinitely.
 //  * server_status() is called by svkt::stats() from any thread.
+//  * server_release() is called by the atexit handler of a Windows DLL (module unload) after
+//    server_stop(): it frees every server instance if none of their threads can still run and
+//    returns true (also when there is none); otherwise it frees nothing and returns false, and
+//    the core then keeps its own state too (a server thread may still use it).
 //
 // Useful building blocks for the server (see their headers):
 //  * snapshot.hpp  — take_snapshot() for SaveRequest / history on connect, read_open_zones,
@@ -37,5 +41,6 @@ struct ServerStatus {
 bool server_start(Global& g);
 void server_stop() noexcept;
 ServerStatus server_status() noexcept;
+bool server_release() noexcept;
 
 }  // namespace svkt::detail

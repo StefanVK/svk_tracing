@@ -20,12 +20,14 @@ Everything binds 127.0.0.1 with ephemeral ports and discovery disabled. Exit cod
 """
 
 import argparse
+import atexit
 import json
 import os
 import platform
 import queue
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -42,16 +44,33 @@ def log(msg):
     print(msg, flush=True)
 
 
+_LIVE = []  # every Proc started; killed (with their process groups) when this script ends
+
+
+def _kill_all():
+    for pr in _LIVE:
+        pr.kill()
+
+
+def _on_term(signum, frame):
+    _kill_all()
+    sys.exit(128 + signum)
+
+
 class Proc:
     """A child process whose combined stdout/stderr is collected line by line on a thread."""
 
-    def __init__(self, name, cmd, cwd=None):
+    def __init__(self, name, cmd, cwd=None, env=None):
         self.name = name
         self.lines = []
         self._q = queue.Queue()
         log("$ " + " ".join(cmd))
-        self.p = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                  stdin=subprocess.DEVNULL, text=True, errors="replace")
+        # POSIX: own process group, so a timeout also kills grandchildren (xvfb-run -> svkt_viewer)
+        # instead of leaving them orphaned.
+        extra = {"start_new_session": True} if os.name == "posix" else {}
+        self.p = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                  stdin=subprocess.DEVNULL, text=True, errors="replace", **extra)
+        _LIVE.append(self)
         self._t = threading.Thread(target=self._pump, daemon=True)
         self._t.start()
 
@@ -85,22 +104,33 @@ class Proc:
         try:
             rc = self.p.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
-            self.p.kill()
-            self.p.wait()
+            self._kill_tree()
             raise Failure("%s did not exit within %.0f s" % (self.name, timeout))
         self._t.join(5)
         if expect_rc is not None and rc != expect_rc:
             raise Failure("%s exited with %s (expected %s)" % (self.name, rc, expect_rc))
         return "\n".join(self.lines)
 
-    def kill(self):
+    def _kill_tree(self):
+        if os.name == "posix":
+            try:
+                os.killpg(self.p.pid, signal.SIGKILL)
+            except OSError:
+                pass
         if self.p.poll() is None:
             self.p.kill()
-            self.p.wait()
+        try:
+            self.p.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            pass
+
+    def kill(self):
+        if self.p.poll() is None:
+            self._kill_tree()
 
 
-def run(cmd, timeout=180.0, expect_rc=0, name=None):
-    p = Proc(name or os.path.basename(cmd[0]), cmd)
+def run(cmd, timeout=180.0, expect_rc=0, name=None, env=None):
+    p = Proc(name or os.path.basename(cmd[0]), cmd, env=env)
     return p.finish(timeout=timeout, expect_rc=expect_rc)
 
 
@@ -354,8 +384,12 @@ def scenario_viewer(a):
             return SKIP
         prefix = [xvfb, "-a", "-s", "-screen 0 1600x1000x24"]
     png = os.path.join(a.work, "viewer_mp_capture.png")
+    # Under ASan: the GL driver / X11 libraries leak at exit (not attributable to SVKT; the viewer's
+    # own code is leak-checked by the headless viewer_tests), so LeakSanitizer is off for this process.
+    env = dict(os.environ)
+    env["ASAN_OPTIONS"] = env.get("ASAN_OPTIONS", "") + ":detect_leaks=0"  # (ignored without ASan)
     out = run(prefix + [a.viewer, "--open", src, "--screenshot", png, "--width", "1600", "--height", "900",
-                        "--no-discovery", "--flows"], timeout=240, name="viewer")
+                        "--no-discovery", "--flows"], timeout=240, name="viewer", env=env)
     need("screenshot: wrote" in out, "viewer reports the screenshot")
     m = re.search(r"\((\d+)x(\d+), (\d+) streams, (\d+) zones\)", out)
     need(m is not None and int(m.group(3)) == 4 and int(m.group(4)) > 1000,
@@ -385,6 +419,9 @@ def main():
     ap.add_argument("--python-src", help="directory containing the svkt Python package")
     ap.add_argument("--fixture", help="multi_process capture shared with the viewer scenario")
     a = ap.parse_args()
+    atexit.register(_kill_all)
+    if os.name == "posix":
+        signal.signal(signal.SIGTERM, _on_term)
     a.here = os.path.dirname(os.path.abspath(__file__))
     a.work = os.path.abspath(os.path.join(a.work, a.scenario))
     shutil.rmtree(a.work, ignore_errors=True)

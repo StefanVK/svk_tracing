@@ -85,8 +85,8 @@ void App::draw_selection_panel() {
             ImGui::TextUnformatted(v.c_str());
         };
         row("duration", open ? "open (running " + format_duration_precise(sat_sub(e, b)) + ")" : format_duration_precise(zc.duration()));
-        row("begin", format_axis_time(b - tl.origin(), 1));
-        if (!open) row("end", format_axis_time(e - tl.origin(), 1));
+        row("begin", format_axis_time(sat_sub(b, tl.origin()), 1));
+        if (!open) row("end", format_axis_time(sat_sub(e, tl.origin()), 1));
         row("process", s.display_name());
         row("track", tl.track_label(ref.track) + (t.is_fiber() ? " (fiber)" : ""));
         row("depth", std::to_string(zc.depth) + (ref.lane < 0 && !open ? " (overflow row)" : ""));
@@ -199,7 +199,7 @@ void App::draw_selection_panel() {
                         ImGui::TableNextColumn();
                         ImGui::Text("%s / %s", model_.stream(rp.stream).info.process_name.c_str(), tl.track_label(rp.track).c_str());
                         ImGui::TableNextColumn();
-                        ImGui::TextDisabled("%s", format_axis_time(rp.t_timeline - tl.origin(), 1000).c_str());
+                        ImGui::TextDisabled("%s", format_axis_time(sat_sub(rp.t_timeline, tl.origin()), 1000).c_str());
                         ImGui::TableNextColumn();
                         if (rp.bound) {
                             const Zone* bz = model_.resolve(rp.zone);
@@ -270,7 +270,7 @@ void App::draw_stats_panel() {
     const auto& res = stats_.results();
     const auto& rp = stats_.result_params();
     const bool whole = rp.t0 == kTimeMin;
-    const int64_t span = whole ? 0 : rp.t1 - rp.t0;
+    const int64_t span = whole ? 0 : sat_sub(rp.t1, rp.t0);
     ImGui::TextDisabled("%s zones, %zu names over %s  (%.1f ms)", format_count(stats_.zones_in_results()).c_str(), res.size(),
                         whole ? "the whole trace" : format_duration(span).c_str(), stats_.last_duration_ms());
     // Sorting.
@@ -381,16 +381,20 @@ void App::draw_messages_panel() {
         while (clip.Step()) {
             for (int i = clip.DisplayStart; i < clip.DisplayEnd; ++i) {
                 const MessageRow& r = rows[size_t(i)];
-                if (r.stream >= model_.streams().size()) continue;
-                const Stream& s = model_.stream(r.stream);
-                if (r.index >= s.messages().size()) continue;
-                const LogMessage& m = s.messages()[r.index];
+                const LogMessage* mp = MessageIndex::resolve(model_, r);
                 ImGui::TableNextRow();
                 ImGui::TableNextColumn();
+                if (!mp) {
+                    ImGui::TextDisabled("(no longer available)");
+                    continue;
+                }
+                const Stream& s = model_.stream(r.stream);
+                const LogMessage& m = *mp;
+                const int64_t t_tl = s.to_timeline(m.t);  // current alignment, not the one at indexing time
                 ImGui::PushID(i);
-                if (ImGui::Selectable(format_timestamp(r.t_tl - timeline_.origin()).c_str(), false, ImGuiSelectableFlags_SpanAllColumns)) {
-                    timeline_.center_on(r.t_tl, true);
-                    timeline_.flash_time(r.t_tl);
+                if (ImGui::Selectable(format_timestamp(sat_sub(t_tl, timeline_.origin())).c_str(), false, ImGuiSelectableFlags_SpanAllColumns)) {
+                    timeline_.center_on(t_tl, true);
+                    timeline_.flash_time(t_tl);
                 }
                 ImGui::PopID();
                 ImGui::TableNextColumn();
@@ -432,7 +436,7 @@ void App::draw_find_panel() {
     // Prev / next relative to the selection (or the view centre).
     auto navigate = [&](int dir) {
         if (hits.empty()) return;
-        int64_t ref_t = timeline_.view_begin() + (timeline_.view_end() - timeline_.view_begin()) / 2;
+        int64_t ref_t = mid_point(timeline_.view_begin(), timeline_.view_end());
         if (const Zone* z = timeline_.selected().valid() ? model_.resolve(timeline_.selected()) : nullptr)
             ref_t = model_.stream(model_.track(timeline_.selected().track).stream).to_timeline(z->begin);
         auto it = std::upper_bound(hits.begin(), hits.end(), ref_t, [](int64_t t, const FindHit& h) { return t < h.begin_tl; });
@@ -491,7 +495,7 @@ void App::draw_find_panel() {
                 }
                 ImGui::PopID();
                 ImGui::TableNextColumn();
-                ImGui::TextUnformatted(format_timestamp(h.begin_tl - timeline_.origin()).c_str());
+                ImGui::TextUnformatted(format_timestamp(sat_sub(h.begin_tl, timeline_.origin())).c_str());
                 ImGui::TableNextColumn();
                 ImGui::TextUnformatted(format_duration(h.duration).c_str());
                 ImGui::TableNextColumn();

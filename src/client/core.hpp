@@ -16,16 +16,19 @@
 //   are never modified again until the chunk is recycled.
 // * Readers (snapshot, streamer) pin a chunk under the pool lock (pins++, generation check),
 //   copy [0, committed.load(acquire)) without the lock and unpin (atomic decrement, no lock).
-//   The recycler only takes chunks with pins == 0, and a thread closing an empty chunk only frees
-//   it if pins == 0 (both checked under the pool lock), so a pinned chunk is never reused while
-//   being copied.
+//   A pinned chunk is never reused while being copied: the recyclers that hand a chunk out for
+//   reuse only take chunks with pins == 0, except the service thread demoting a pinned FIFO head
+//   (reading it is fine), which then parks the chunk in the limbo list (Global::limbo_head, bytes
+//   and committed kept) until its pins drop to 0; a thread closing an empty chunk only frees it if
+//   pins == 0 (all checked under the pool lock).
 // * Records enter tier k+1 in tier k's FIFO order: demotion (copy or whole move) only takes the
 //   FIFO head. Pure discards may skip a pinned head; TierState::gap_seq records that.
 // * Demotion out of tier k (recycling) appends qualifying records to tier k+1's demotion chunk
 //   under `TierState::mu` of tier k+1. Lock order: tier mutexes in increasing tier order, the
 //   pool lock innermost (never held while acquiring a tier mutex).
 // * Open-zone stacks: per context, written by the thread that may mutate the context, read by
-//   snapshots under a seqlock (Context::seq odd = write in progress).
+//   snapshots under per-entry seqlocks (OpenEntry version odd = write in progress) and a context
+//   seqlock for owner changes (Context::seq).
 // * Fiber table entries: claimed by CAS on `state`; metadata guarded by a per-entry seqlock.
 // ---------------------------------------------------------------------------------------
 #pragma once
@@ -36,6 +39,7 @@
 #include <svkt/svkt.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
@@ -63,11 +67,21 @@ inline constexpr uint32_t kMaxMessageBytes = 1024;
 // ---------------------------------------------------------------------------------------
 // Pool lock. std::mutex (SRW lock / futex) is not fair: a "bulk" user that re-acquires it in a
 // tight loop (service thread demoting thousands of chunks, a snapshot pinning every chunk) can
-// starve an application thread that went to sleep waiting for it, for milliseconds. Application
-// threads therefore announce themselves (lock()), and bulk users (lock_bulk(), BulkLock) yield
-// while any application thread is waiting. Application-thread critical sections are O(1).
-// Fairness at acquisition does not bound how long a bulk user *holds* the lock: bulk users walk
-// large structures in bounded batches and stop a batch early when app_waiting() (see above).
+// starve an application thread waiting for it. Application threads therefore announce themselves
+// (lock()), and bulk users (lock_bulk(), BulkLock) give way while any application thread is
+// waiting. Application-thread critical sections are O(1). Fairness at acquisition does not bound
+// how long a bulk user *holds* the lock: bulk users walk large structures in bounded batches and
+// stop a batch early when app_waiting() (see above).
+//
+// Nobody parks in the kernel on the mutex in the normal case:
+//  * Application threads spin (pause) for kAppSpinNs, then alternate try_lock with yields; only
+//    after kAppBlockNs (a holder that lost its CPU for a long time, or a real-time-priority waiter
+//    whose yield cannot let a lower-priority holder run) do they block. A thread that sleeps in the
+//    kernel is woken and rescheduled late under CPU contention (milliseconds), far longer than any
+//    hold, so sleeping early turns a microsecond wait into a millisecond stall.
+//  * Bulk users never block on the mutex at all (try_lock + yield / short sleeps): an unlock by an
+//    application thread then never has a sleeping waiter to wake (no FUTEX_WAKE / SRW wake syscall
+//    on the application thread).
 // ---------------------------------------------------------------------------------------
 inline void cpu_relax() noexcept {
 #if SVKT_HAVE_RDTSC
@@ -79,27 +93,45 @@ inline void cpu_relax() noexcept {
 
 class PoolMutex {
 public:
-    // Application threads: critical sections under this lock are sub-microsecond, so spin briefly
-    // (bounded, ~tens of us) before blocking; a thread that sleeps in the kernel can take a long
-    // time to be woken and scheduled again (notably inside VMs).
+    static constexpr uint64_t kAppSpinNs = 50'000;      // pause-spin phase of lock()
+    static constexpr uint64_t kAppBlockNs = 2'000'000;  // lock() blocks in the kernel after this
+    static constexpr uint64_t kBulkCourtesyNs = 2'000'000;  // lock_bulk() gives way to app waiters this long
+
     void lock() noexcept {
         if (m_.try_lock()) return;
         waiters_.fetch_add(1, std::memory_order_relaxed);
-        for (int i = 0; i < 512; ++i) {
+        const uint64_t t0 = clk::monotonic_ns();
+        for (uint32_t i = 1;; ++i) {
             cpu_relax();
-            if (m_.try_lock()) {
-                waiters_.fetch_sub(1, std::memory_order_relaxed);
-                return;
+            if (m_.try_lock()) break;
+            if ((i & 31u) == 0) {
+                const uint64_t el = clk::monotonic_ns() - t0;
+                if (el >= kAppBlockNs) {
+                    m_.lock();
+                    break;
+                }
+                if (el >= kAppSpinNs) std::this_thread::yield();
             }
         }
-        m_.lock();
         waiters_.fetch_sub(1, std::memory_order_relaxed);
     }
     bool try_lock() noexcept { return m_.try_lock(); }
     void unlock() noexcept { m_.unlock(); }
     void lock_bulk() noexcept {
-        for (int i = 0; waiters_.load(std::memory_order_relaxed) != 0 && i < 100000; ++i) std::this_thread::yield();
-        m_.lock();
+        uint64_t t0 = 0;
+        for (uint32_t i = 0;; ++i) {
+            if (i >= 16) {
+                if (!t0) t0 = clk::monotonic_ns();
+                const uint64_t el = clk::monotonic_ns() - t0;
+                // give way to waiting application threads (bounded), then compete normally
+                if ((waiters_.load(std::memory_order_relaxed) == 0 || el >= kBulkCourtesyNs) && m_.try_lock()) return;
+                if (el >= 4 * kBulkCourtesyNs) std::this_thread::sleep_for(std::chrono::microseconds(200));
+                else std::this_thread::yield();
+            } else {
+                if (waiters_.load(std::memory_order_relaxed) == 0 && m_.try_lock()) return;
+                cpu_relax();
+            }
+        }
     }
     // True while an application thread waits in lock(). Bulk holders poll it to end a batch early.
     bool app_waiting() const noexcept { return waiters_.load(std::memory_order_relaxed) != 0; }
@@ -125,16 +157,26 @@ private:
 // ---------------------------------------------------------------------------------------
 // Execution contexts (thread or fiber): depth counter + open-zone stack.
 // ---------------------------------------------------------------------------------------
+// Open-stack entry. loc_level = loc_id (bits 0..31) | level << 32 (bits 32..33) | version << 34
+// (bits 34..63): the version is a per-entry seqlock (odd = the entry is being written), so a
+// reader validates each entry on its own and the outer entries of a deep stack stay readable
+// while inner zones churn (DESIGN 1.4). loc_id 0 = fiber slice marker (skipped by readers).
+// t_begin bit 63 (kOpenXEnd) marks a zone that ended in another context (CROSS_CONTEXT): readers
+// skip it and the owner pops it off its stack at its next zone begin.
 struct OpenEntry {
-    std::atomic<uint64_t> loc_level{0};  // loc_id | level << 32 (loc_id 0 = fiber slice marker, skipped)
+    std::atomic<uint64_t> loc_level{0};
     std::atomic<uint64_t> t_begin{0};
 };
+inline constexpr uint32_t kOpenVerShift = 34;
+inline constexpr uint64_t kOpenVerMask = (1ull << (64 - kOpenVerShift)) - 1;
+inline constexpr uint64_t kOpenPayloadMask = (1ull << kOpenVerShift) - 1;
+inline constexpr uint64_t kOpenXEnd = 1ull << 63;
 
 enum class CtxKind : uint8_t { Thread = 0, Fiber = 1 };
 
 struct Context {
     std::atomic<uint32_t> depth{0};
-    std::atomic<uint32_t> seq{0};    // seqlock over open[] entries
+    std::atomic<uint32_t> seq{0};    // seqlock over (depth, track) for ctx_reset() only
     std::atomic<uint32_t> owner{0};  // fiber: thread slot index + 1 holding it (fiber_enter), 0 = none
     CtxKind kind = CtxKind::Thread;
     std::atomic<uint64_t> track{0};
@@ -144,32 +186,56 @@ struct Context {
     std::atomic<uint64_t> wake_flow{0};
 };
 
-// Writer side of the open-stack seqlock (single writer at a time by construction): writes the
-// entry for depth d and sets depth = d + 1 inside one seqlock write section, so a reader that
-// validates its read sees a depth consistent with the entries. Zone end only assigns depth
-// (outside the seqlock): a reader may then report a just-closed zone as open, which consumers
-// handle (an OpenZone is superseded by the Zone with the same track/depth/t_begin).
+// Writer side of the open stack: writes the entry for depth d inside the entry's seqlock write
+// section and sets depth = d + 1. Thread contexts have a single writer (the owner thread). Fiber
+// contexts may be written by several threads at once (SVKT_FIBER_ZONE from any thread): the write
+// section is claimed with a CAS on the entry's version, and a writer that loses the race leaves
+// the entry alone (that zone is then not reported as open; depth itself is not synchronized
+// between concurrent writers - documented as undefined). Never leaves an entry odd. Zone end only
+// assigns depth (outside the seqlock): a reader may then report a just-closed zone as open,
+// which consumers handle (an OpenZone is superseded by the Zone with the same
+// track/depth/t_begin).
 inline void open_push(Context* c, uint32_t d, uint32_t loc, uint8_t level, uint64_t t) noexcept {
-    if (d >= c->open_cap) {
+    if (d < c->open_cap) {
+        OpenEntry& e = c->open[d];
+        const uint64_t cur = e.loc_level.load(std::memory_order_relaxed);
+        const uint64_t ver = ((cur >> kOpenVerShift) | 1u) & kOpenVerMask;  // odd
+        const uint64_t payload = static_cast<uint64_t>(loc) | (static_cast<uint64_t>(level & 3u) << 32);
+        const uint64_t busy = payload | (ver << kOpenVerShift);
+        if (c->kind == CtxKind::Thread) {
+            e.loc_level.store(busy, std::memory_order_relaxed);
+        } else {
+            uint64_t expected = cur;
+            if (((cur >> kOpenVerShift) & 1u) ||
+                !e.loc_level.compare_exchange_strong(expected, busy, std::memory_order_relaxed)) {
+                c->depth.store(d + 1, std::memory_order_relaxed);
+                return;
+            }
+        }
+        std::atomic_thread_fence(std::memory_order_release);
+        e.t_begin.store(t, std::memory_order_relaxed);
         c->depth.store(d + 1, std::memory_order_relaxed);
+        e.loc_level.store(payload | (((ver + 1) & kOpenVerMask) << kOpenVerShift), std::memory_order_release);
         return;
     }
-    uint32_t s = c->seq.load(std::memory_order_relaxed);
-    c->seq.store(s + 1, std::memory_order_relaxed);
-    std::atomic_thread_fence(std::memory_order_release);
-    c->open[d].loc_level.store(static_cast<uint64_t>(loc) | (static_cast<uint64_t>(level) << 32),
-                               std::memory_order_relaxed);
-    c->open[d].t_begin.store(t, std::memory_order_relaxed);
     c->depth.store(d + 1, std::memory_order_relaxed);
-    c->seq.store(c->seq.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+}
+
+// Depth for the next zone begin on c: pops the zones on top of the stack that ended in another
+// context (marked kOpenXEnd by end_common), so a CROSS_CONTEXT end does not leave the owner one
+// level deeper for good. Owner side (the thread that may mutate c).
+inline uint32_t open_pop_xended(const Context* c, uint32_t d) noexcept {
+    while (d > 0 && d <= c->open_cap && (c->open[d - 1].t_begin.load(std::memory_order_relaxed) & kOpenXEnd)) --d;
+    return d;
 }
 
 // Resets a context for a new owner (thread-slot reuse, fiber-entry reuse) inside a seqlock write
 // section: a concurrent read_open_zones() never pairs the previous owner's depth / entries with the
 // new track (it retries). The caller is the only writer (slot under the pool lock, fiber entry
-// in state FiberClaiming).
+// in state FiberClaiming). Always leaves seq even.
 inline void ctx_reset(Context* c, uint64_t track) noexcept {
-    const uint32_t s = c->seq.load(std::memory_order_relaxed);
+    uint32_t s = c->seq.load(std::memory_order_relaxed);
+    s += s & 1u;
     c->seq.store(s + 1, std::memory_order_relaxed);
     std::atomic_thread_fence(std::memory_order_release);
     c->depth.store(0, std::memory_order_relaxed);
@@ -186,8 +252,10 @@ struct OpenZoneInfo {
     uint16_t depth;
     uint8_t level;
 };
-// Reader side: appends the open zones of c (outermost first). Returns false if no consistent
-// read was obtained after a few retries (nothing appended then).
+// Reader side: appends the open zones of c (outermost first). Every zone open during the whole
+// call is reported (entries are validated one by one, no allocation inside a read window); zones
+// opened or closed meanwhile may or may not be. Returns false (nothing appended) only if the
+// context was reset for a new owner during every retry.
 bool read_open_zones(const Context* c, std::vector<OpenZoneInfo>& out);
 
 // ---------------------------------------------------------------------------------------
@@ -252,6 +320,10 @@ struct alignas(64) ThreadSlot {
     std::atomic<bool> exit_hook_lost{false};
     // ---- demotion bookkeeping per tier (written by recyclers) ----
     TierCov cov[kMaxTiers];
+    // Newest end time of this thread's records that aged out of the last tier (normally oldest
+    // first; an out-of-order drop behind a pinned head counts too, conservatively): TierCoverage
+    // ranges are clipped to start after it, so none covers time whose records are gone.
+    std::atomic<uint64_t> t_lost{0};
     // ---- metadata (pool lock) ----
     uint32_t index = 0;
     uint32_t generation = 0;
@@ -357,6 +429,9 @@ struct Global {
     uint32_t free_count = 0;
     std::atomic<uint32_t> free_count_pub{0};
     uint32_t reserve = 0;
+    // Chunks recycled while a reader still had them pinned (state Recycling, linked by
+    // ChunkHdr::next, pool lock): freed by release_limbo_locked() once pins == 0.
+    uint32_t limbo_head = kNone;
     uint32_t ntiers = 0;
     TierState tiers[kMaxTiers];
     uint64_t close_seq = 0;
@@ -370,6 +445,9 @@ struct Global {
     GraveEntry* grave = nullptr;   // ring of metadata of threads whose slot was reused
     uint32_t grave_cap = 0, grave_head = 0, grave_count = 0;
     std::atomic<uint32_t> active_threads{0};
+    // Incremented (under the pool lock) whenever a slot becomes reusable: a thread that found the
+    // table full retries attaching once this changed (TlsNoSlot).
+    std::atomic<uint32_t> slot_epoch{0};
 
     // fibers
     FiberEntry* fibers = nullptr;
@@ -432,7 +510,7 @@ void fifo_unlink_locked(Global& g, uint32_t tier, uint32_t idx) noexcept;
 // Lock policy for recycling: the service thread blocks on tier mutexes, application threads only
 // try them (they never wait behind a concurrent demotion).
 enum class Wait : uint8_t { Block, Try };
-enum class ReclaimResult : uint8_t { Failed, Moved, Freed };
+enum class ReclaimResult : uint8_t { Failed, Moved, Freed, Deferred };
 // One recycling step on the oldest unpinned closed chunk of `tier`:
 //  * Moved: every record qualifies for tier+1 (ChunkHdr::levels) -> the chunk moved whole to the
 //    tier+1 FIFO (O(1), keeps its generation and data).
@@ -440,7 +518,9 @@ enum class ReclaimResult : uint8_t { Failed, Moved, Freed };
 //    (or it is the last tier) and the chunk was discarded without taking the tier+1 mutex (O(1)
 //    for single-source chunks). *freed receives the chunk, owned by the caller (in no list, state
 //    Recycling, committed 0, new generation).
-//  * Failed: nothing to recycle, or (Wait::Try) the tier+1 mutex was busy.
+//  * Deferred (Wait::Block only): the FIFO head was pinned by a reader; its records were demoted
+//    or discarded like for Freed, but the chunk went to the limbo list (reused once unpinned).
+//  * Failed: nothing to recycle, or (Wait::Try) the tier+1 mutex was busy / the head pinned.
 ReclaimResult reclaim_step(Global& g, uint32_t tier, Wait w, uint32_t* freed) noexcept;
 // Gets a chunk for a writer feeding `min_tier`: a free chunk, or one recycled from an
 // over-budget tier >= min_tier (highest first), the oldest of min_tier, or the last tier.

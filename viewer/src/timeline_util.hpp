@@ -7,9 +7,67 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <string>
+#include <string_view>
 
 namespace svkt::viewer {
+
+// ---- overflow-safe time arithmetic -------------------------------------------------------------------------------
+// Timeline values may span the whole int64 range (corrupt or hostile timestamps saturate to kTimeMin / kTimeMax), so
+// spans, midpoints and pixel <-> ns conversions must never overflow (signed overflow is UB).
+
+// llround that saturates instead of overflowing (NaN -> 0).
+inline int64_t sat_llround(double v) {
+    if (!(v == v)) return 0;
+    if (v >= 9223372036854775807.0) return INT64_MAX;  // 2^63 as a double
+    if (v <= -9223372036854775807.0) return INT64_MIN;
+    return std::llround(v);
+}
+
+// floor((a + b) / 2) without overflow.
+inline int64_t mid_point(int64_t a, int64_t b) { return (a & b) + ((a ^ b) >> 1); }
+
+// b - a as a double: exact (to double precision) for any int64 inputs. Differences of large absolute times in double
+// would lose up to 1 us (1e18 has a ulp of 128 ns); the int64 difference overflows for spans above INT64_MAX.
+inline double span_ns(int64_t a, int64_t b) {
+    const int64_t d = reader::sat_sub(b, a);
+    if (d != INT64_MAX && d != INT64_MIN) return double(d);
+    return double(b) - double(a);
+}
+
+// base + off (ns, rounded), saturated: exact when the offset fits in int64, otherwise (a view wider than INT64_MAX ns)
+// computed in double.
+inline int64_t add_ns(int64_t base, double off) {
+    if (std::fabs(off) < 9.2e18) return reader::sat_add(base, sat_llround(off));
+    return sat_llround(double(base) + off);
+}
+
+// a * b, saturated.
+inline int64_t sat_mul(int64_t a, int64_t b) {
+    const double p = double(a) * double(b);
+    if (p >= 9.2e18) return INT64_MAX;
+    if (p <= -9.2e18) return INT64_MIN;
+    return a * b;
+}
+
+// Byte length of the longest prefix of s with at most max_chars UTF-8 characters (never splits a character).
+inline size_t utf8_prefix_bytes(std::string_view s, size_t max_chars) {
+    size_t chars = 0;
+    for (size_t i = 0; i < s.size(); ++i) {
+        if ((static_cast<unsigned char>(s[i]) & 0xC0) == 0x80) continue;  // continuation byte
+        if (chars == max_chars) return i;
+        ++chars;
+    }
+    return s.size();
+}
+
+// Hash of a name for colouring, bounded in cost: names can be 64 KiB long and are hashed per drawn item per frame.
+inline size_t name_hash(std::string_view s) {
+    constexpr size_t kMaxHashed = 256;
+    const size_t h = std::hash<std::string_view>()(s.substr(0, kMaxHashed));
+    return s.size() > kMaxHashed ? h ^ (s.size() * 0x9E3779B97F4A7C15ull) : h;
+}
 
 // HSV (h in [0, 360), s, v in [0, 1]) -> 0xRRGGBB.
 inline uint32_t hsv_rgb(double h, double s, double v) {

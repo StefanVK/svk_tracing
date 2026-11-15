@@ -122,6 +122,22 @@ def write_native(tr, f, stream_id=0):
 
 # ---------------------------------------------------------------------- chrome json
 _TWO53 = 1 << 53
+_QUICK_CHARS = P.MAX_TEXT_BYTES // 4   # at most 4 UTF-8 bytes per character
+
+
+def _text(s):
+    """A string as the native encoder stores it: at most 4096 UTF-8 bytes, cut
+    on a code point boundary, lone surrogates replaced (PROTOCOL 1), so the
+    direct export shows the same strings as an export of the .svkt file."""
+    if s.__class__ is not str:
+        s = str(s)
+    if len(s) <= _QUICK_CHARS and s.isascii():
+        return s
+    return P.encode_text(s)[0].decode("utf-8")
+
+
+def _jstr(s):
+    return json.dumps(_text(s))
 
 
 def _jnum(v):
@@ -137,14 +153,14 @@ def _jnum(v):
             return repr(v)
         # PROTOCOL 9: non-finite values as strings, spelled like the C++ exporters.
         return '"NaN"' if v != v else ('"Infinity"' if v > 0 else '"-Infinity"')
-    return json.dumps(str(v))
+    return _jstr(v)
 
 
 def _jargs(args):
     """Flat (key, value, ...) tuple -> JSON object text."""
     if not args:
         return "{}"
-    return "{" + ",".join("%s:%s" % (json.dumps(str(args[i])), _jnum(args[i + 1]))
+    return "{" + ",".join("%s:%s" % (_jstr(args[i]), _jnum(args[i + 1]))
                           for i in range(0, len(args) - 1, 2)) + "}"
 
 
@@ -212,8 +228,8 @@ def write_chrome_json(tr, f):
     out = []
     w = out.append
     w('{"name":"process_name","ph":"M","pid":1,"tid":0,"args":{"name":%s,"pid":%d,"host":%s,'
-      '"instance_id":"0x%016x"}}' % (json.dumps(tr.process_name), tr.pid,
-                                     json.dumps(tr.host_name), tr.instance_id))
+      '"instance_id":"0x%016x"}}' % (_jstr(tr.process_name), tr.pid,
+                                     _jstr(tr.host_name), tr.instance_id))
     w('{"name":"process_labels","ph":"M","pid":1,"tid":0,"args":{"labels":%s,'
       '"svkt_origin_realtime_ns":%s,"svkt_origin_monotonic_ns":%s,"clock_domain_id":%s}}'
       % (json.dumps("svkt pid %d" % tr.pid), json.dumps(str(origin_real)), _jnum(origin),
@@ -232,7 +248,7 @@ def write_chrome_json(tr, f):
         extra = (',"parent_track":"0x%016x"' % parent) if kind == P.TRACK_FIBER and parent else ""
         w('{"name":"thread_name","ph":"M","pid":1,"tid":%d,"args":{"name":%s,"track_id":"0x%016x",'
           '"track_kind":"%s","os_thread_id":%d%s}}'
-          % (tid, json.dumps(tname), track, kind_s, 0 if kind == P.TRACK_FIBER else os_tid, extra))
+          % (tid, _jstr(tname), track, kind_s, 0 if kind == P.TRACK_FIBER else os_tid, extra))
         w('{"name":"thread_sort_index","ph":"M","pid":1,"tid":%d,"args":{"sort_index":%d}}'
           % (tid, tid))
 
@@ -241,7 +257,7 @@ def write_chrome_json(tr, f):
         if ph is None:
             return
         bp = ',"bp":"e"' if ph != "s" else ""
-        args = ',"args":{"name":%s}' % json.dumps(fname) if fname else ""
+        args = ',"args":{"name":%s}' % _jstr(fname) if fname else ""
         w('{"name":"flow","cat":"svkt.flow","ph":"%s","id":"0x%016x","ts":%s,"pid":1,"tid":%d%s%s}'
           % (ph, fid, _us(ts - origin), tid, bp, args))
 
@@ -252,7 +268,7 @@ def write_chrome_json(tr, f):
             # (kind, level, track, src, t0, t1, depth, flags, loc, name, flows, args)
             nm = name_of(r[8], r[9])
             w('{"name":%s,"cat":"%s","ph":"X","ts":%s,"dur":%s,"pid":1,"tid":%d,"args":%s}'
-              % (json.dumps(nm), _level_name(r[1]), _us(r[4] - origin), _us(max(0, r[5] - r[4])), tid,
+              % (_jstr(nm), _level_name(r[1]), _us(r[4] - origin), _us(max(0, r[5] - r[4])), tid,
                  _jargs(r[11])))
             fl = r[10]
             if fl:
@@ -261,19 +277,19 @@ def write_chrome_json(tr, f):
         elif k == P.REC_INSTANT:
             # (kind, level, track, src, t, flags, loc, name, flows, args)
             w('{"name":%s,"cat":"%s","ph":"i","s":"t","ts":%s,"pid":1,"tid":%d,"args":%s}'
-              % (json.dumps(name_of(r[6], r[7])), _level_name(r[1]), _us(r[4] - origin), tid, _jargs(r[9])))
+              % (_jstr(name_of(r[6], r[7])), _level_name(r[1]), _us(r[4] - origin), tid, _jargs(r[9])))
         elif k == P.REC_COUNTER:
             w('{"name":%s,"cat":"counter","ph":"C","ts":%s,"pid":1,"tid":%d,"args":{%s:%s}}'
-              % (json.dumps(r[5]), _us(r[4] - origin), tid, json.dumps(r[5]), _jnum(r[6])))
+              % (_jstr(r[5]), _us(r[4] - origin), tid, _jstr(r[5]), _jnum(r[6])))
         elif k == P.REC_MESSAGE:
-            text = r[8]
+            text = _text(r[8])
             short = message_event_name(text)
             w('{"name":%s,"cat":"message","ph":"i","s":"t","ts":%s,"pid":1,"tid":%d,'
               '"args":{"text":%s,"level":"%s"}}'
               % (json.dumps(short), _us(r[4] - origin), tid, json.dumps(text), _level_name(r[1])))
         elif k == P.REC_FRAME:
             w('{"name":%s,"cat":"frame","ph":"i","s":"p","ts":%s,"pid":1,"tid":%d}'
-              % (json.dumps(r[5]), _us(r[4] - origin), tid))
+              % (_jstr(r[5]), _us(r[4] - origin), tid))
         elif k == P.REC_FLOW:
             flow_ev(r[5], r[6], r[4], tid, r[8])
         elif k == P.REC_FIBER_SLICE:
@@ -281,12 +297,12 @@ def write_chrome_json(tr, f):
             fname = (info[4] if info is not None and info[4] else "fiber %d" % r[6])
             w('{"name":%s,"cat":"fiber","ph":"X","ts":%s,"dur":%s,"pid":1,"tid":%d,'
               '"args":{"fiber_track":"0x%016x","fiber_tid":%d}}'
-              % (json.dumps(fname), _us(r[4] - origin), _us(max(0, r[5] - r[4])), tid, r[6], tids[r[6]]))
+              % (_jstr(fname), _us(r[4] - origin), _us(max(0, r[5] - r[4])), tid, r[6], tids[r[6]]))
     for track, entries in open_snap:
         tid = tids[track]
         for level, depth, lid, nm, t0 in entries:
             w('{"name":%s,"cat":"%s","ph":"B","ts":%s,"pid":1,"tid":%d,"args":{"svkt_open":true}}'
-              % (json.dumps(name_of(lid, nm)), _level_name(level), _us(t0 - origin), tid))
+              % (_jstr(name_of(lid, nm)), _level_name(level), _us(t0 - origin), tid))
 
     f.write('{"displayTimeUnit":"ns","traceEvents":[\n')
     for i, line in enumerate(out):

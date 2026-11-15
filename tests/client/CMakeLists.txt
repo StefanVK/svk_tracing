@@ -31,3 +31,18 @@ endif()
 add_executable(svkt_stream_bench stream_bench.cpp)
 target_link_libraries(svkt_stream_bench PRIVATE svkt::internal)
 svkt_set_warnings(svkt_stream_bench)
+
+# Windows: process exit with the library linked into a DLL (atexit runs in DLL_PROCESS_DETACH, after the other
+# threads were terminated). The test host runs itself as the child process that loads the plugin.
+if(WIN32)
+  add_library(svkt_test_dll_plugin SHARED test_dll_plugin.cpp)
+  target_link_libraries(svkt_test_dll_plugin PRIVATE svkt::svkt)
+  svkt_set_warnings(svkt_test_dll_plugin)
+  add_executable(svkt_client_dll_exit_tests test_dll_exit.cpp)
+  svkt_set_warnings(svkt_client_dll_exit_tests)
+  add_dependencies(svkt_client_dll_exit_tests svkt_test_dll_plugin)
+  target_compile_definitions(svkt_client_dll_exit_tests PRIVATE
+    SVKT_TEST_PLUGIN="$<TARGET_FILE:svkt_test_dll_plugin>")
+  add_test(NAME svkt_client_dll_exit_tests COMMAND svkt_client_dll_exit_tests)
+  set_tests_properties(svkt_client_dll_exit_tests PROPERTIES TIMEOUT 120)
+endif()

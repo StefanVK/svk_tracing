@@ -68,7 +68,8 @@ record bodies never exceed 65535 bytes (excess args are dropped, flagged).
 * **Shared tiers.** All threads write into one set of tiers with a
   record budget each; default `[(100000, DETAIL), (50000, NORMAL), (25000, IMPORTANT)]`.
   When tier *k* is full its oldest record is demoted to tier *k+1* if its level
-  qualifies, otherwise discarded (counted per thread for `TierCoverage`).
+  qualifies, otherwise discarded (counted per thread, with the time range, for
+  `TierCoverage`, whose ranges are record end times like the C++ client's).
   Application threads only do an atomic `deque.append` into an intake queue;
   the server thread moves records into the tiers (background demotion) every
   `stream_interval_ms`, in batches with the lock released in between. If the

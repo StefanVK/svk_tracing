@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <thread>
 
 namespace svkt::detail::os {
 
@@ -20,7 +21,17 @@ void current_thread_name(char* out, size_t cap) noexcept;
 void set_current_thread_name(const char* name) noexcept;
 // Allocates `bytes` of zeroed, committed, page-aligned memory (never freed). nullptr on failure.
 void* alloc_pages(size_t bytes) noexcept;
+void free_pages(void* p, size_t bytes) noexcept;
+// Locks the pages in RAM. Windows: raises the process minimum working set by `bytes` (and a
+// soft maximum; a hard maximum is respected), restored if locking fails.
 bool lock_pages(void* p, size_t bytes) noexcept;
+// True if this code runs in a DLL / shared object rather than the main executable.
+bool in_shared_module() noexcept;
+// Raises the calling thread's scheduling priority a little (best effort; the service thread).
+void raise_current_thread_priority() noexcept;
+// Windows: true if the (joinable) thread has already terminated, e.g. killed by ExitProcess before
+// a DLL's atexit handlers run. Always false on POSIX.
+bool thread_terminated(std::thread& t) noexcept;
 // fopen with a UTF-8 path.
 FILE* fopen_utf8(const char* path, const char* mode) noexcept;
 uint64_t random_u64() noexcept;
@@ -32,10 +43,15 @@ uint64_t random_u64() noexcept;
 // value is deleted (DeleteFiber), on the deleting thread, which need not be the owner. The
 // callback must therefore check that it runs on the owning thread (core: TLS slot match) and
 // that thread_exit_hook_is_exit(); otherwise the owner re-arms later (arm() again, on whatever
-// fiber it then runs). Limitation: a thread that exits while running another fiber than the one
-// holding the value gets no callback.
+// fiber it then runs). A thread that exits while running another fiber than the one holding the
+// value (or whose fiber value another thread overwrote) gets the callback from a thread_local
+// destructor instead, with the value it armed last; the callback must ignore a second call on a
+// thread it already retired.
 using ThreadExitFn = void (*)(void* value);
 bool install_thread_exit_hook(ThreadExitFn fn) noexcept;
+// Unregisters the hook (FlsFree / pthread_key_delete) so the OS never calls into this module for
+// it again: required before a DLL / shared object holding the library is unloaded. Not undone.
+void remove_thread_exit_hook() noexcept;
 void arm_thread_exit_hook(void* value) noexcept;
 // Called by the callback on the owning thread: false if it fired for a deleted fiber while the
 // thread keeps running (Windows), true for a real thread exit (always true on POSIX).

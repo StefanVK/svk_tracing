@@ -21,12 +21,17 @@ Normative keywords: MUST / SHOULD / MAY.
     A producer MAY forget interned strings (bounded intern table) and later
     re-send the same text with a new id; consumers MUST NOT assume one id per
     text and MUST key per-name aggregation by text.
+  * The empty text is a string like any other: a producer sends a `StringDef`
+    for `""` when it uses the empty text (a runtime name, an arg key, a counter
+    name), and id 0 always means **none**, never the empty string.
   * Track ids (`u64`, non-zero) are stable for the lifetime of a **process
     instance** (`Hello.instance_id`), across reconnects and snapshots, and are
     never reused within an instance.
 * Size limits: a message ≤ 16 MiB (producers SHOULD keep `Events` ≤ 256 KiB);
   a record body ≤ 65535 bytes; any text/string value inside a record ≤ 4096
-  bytes. Producers truncate and set the `TRUNCATED` flag.
+  bytes. Producers truncate and set the `TRUNCATED` flag. A producer may apply a
+  lower limit to some values (the C++ client keeps message text ≤ 1024 bytes;
+  the Python client uses 4096 for all text), likewise truncated and flagged.
 
 ## 2. Time
 
@@ -188,7 +193,7 @@ or above 16 MiB is a framing violation (`Error{Protocol}`).
 |------|------|---------|
 | 0x01 | Hello | `u16 protocol_version` · `u32 minor_revision` · `u64 capabilities` · `u32 pid` · `u64 instance_id` (random per process run, non-zero) · `f64 ns_per_tick` · `str process_name` · `str host_name` · `str clock_domain_id` · `str client_library` (e.g. `"svkt-cpp 0.1.0"`) |
 | 0x02 | ClockSync | `u64 ticks` · `u64 monotonic_ns` · `u64 realtime_ns` |
-| 0x03 | StringDef | `u32 id` · `str text` |
+| 0x03 | StringDef | `u32 id` · `str text` — defines a non-zero id; `text` may be empty, which defines the empty string (distinct from id 0 = none: a zone whose runtime name is defined as `""` has the empty name and does not fall back to its source location's name) |
 | 0x04 | SourceLocDef | `u32 id` · `u32 name_str` · `u32 function_str` · `u32 file_str` · `u32 line` · `u32 color` (0xRRGGBB, 0 = automatic) · `u8 level` |
 | 0x05 | TrackDef | `u64 track_id` · `u8 track_kind` (0 thread, 1 fiber, 2 custom/async) · `u64 os_thread_id` (0 if n/a) · `u64 parent_track` (0 = none) · `u64 t_create` (ticks, 0 = unknown) · `str name`. May be re-sent (rename). |
 | 0x06 | Events | `u64 track_id` · event records (section 5) until end of message |
@@ -200,7 +205,7 @@ or above 16 MiB is a framing violation (`Error{Protocol}`).
 | 0x0C | Response | `u32 request_id` · `u8 status` (0 ok, 1 refused, 2 failed) · `str message` (e.g. the saved path) |
 | 0x0D | Goodbye | — producer shutting down |
 | 0x0E | Error | `u32 code` (1 Busy, 2 VersionMismatch, 3 Protocol) · `str message` |
-| 0x0F | TierCoverage | `u64 source_track` · `u8 tier` · `u8 min_level` · `u64 t_first` · `u64 t_last` · `u64 discarded` — describes retained history: in [t_first, t_last] this thread's data only contains events with level ≥ min_level (`discarded` = running count of this thread's records that were offered to tier `tier` — recorded into tier 0, or demoted out of tier `tier`−1 — and dropped because their level was below its `min_level`; records ageing out of the last tier are not counted). TierCoverage describes the history of one connection. A consumer that merges several connections of one instance MUST NOT join ranges of different connections across the gap between them, and detail it already received live for a time span supersedes reduced-detail coverage reported for that span by a later connection. |
+| 0x0F | TierCoverage | `u64 source_track` · `u8 tier` · `u8 min_level` · `u64 t_first` · `u64 t_last` · `u64 discarded` — describes retained history: in [t_first, t_last] this thread's data only contains events with level ≥ min_level (`discarded` = running count of this thread's records that were offered to tier `tier` — recorded into tier 0, or demoted out of tier `tier`−1 — and dropped because their level was below its `min_level`; records ageing out of the last tier are not counted). Per thread, a tier-k range starts after the newest record that has already left tier k (retained in an older tier, or discarded on entry to one) and after the thread's records that aged out of the last tier or were otherwise lost: ranges of different tiers of one thread are disjoint, and no range covers time whose data has left the retained history. TierCoverage describes the history of one connection. A consumer that merges several connections of one instance MUST NOT join ranges of different connections across the gap between them, and detail it already received live for a time span supersedes reduced-detail coverage reported for that span by a later connection. |
 
 Capabilities bits (`Hello.capabilities`): bit0 SaveRequest, bit1 SetStreamLevel,
 bit2 OpenZone records, bit3 Ping/Pong (MUST be set by all producers).
@@ -235,7 +240,8 @@ duplicate records (see DESIGN, viewer model).
 | 7 | FiberSlice | `u64 fiber_track` · `u16 depth` · `u64 t_begin` · `u64 t_end` — on an OS-thread track: this thread executed `fiber_track` during the interval, at `depth` in the thread's zone stack. It has no level field: producers and consumers treat it as Normal (tier demotion, SetStreamLevel) |
 | 8 | OpenZone | `u8 level` · `u16 depth` · `u32 loc_id` · `u32 name_id` · `u64 t_begin` — a zone still running when this was sent. Superseded by a later Zone with the same (track, depth, t_begin), or by a newer OpenZone set for the track |
 
-Name resolution: `name_id != 0` ? `name_id` : `SourceLocDef(loc_id).name_str`.
+Name resolution: `name_id != 0` ? `name_id` : `SourceLocDef(loc_id).name_str`
+(a `name_id` defined as `""` is the empty name, see section 1).
 
 `depth` = nesting depth on the record's track when the zone began (0 =
 outermost). Well-behaved producers never emit overlapping zones at equal depth on
@@ -275,7 +281,7 @@ A flow point inside a Zone/Instant record is bound exactly to that record.
 u16 block_size      // bytes that follow in this block (lets consumers skip it)
 u8  count
 repeat count:
-    u32 key_str     // StringDef id
+    u32 key_str     // StringDef id; MUST be a defined id (never 0), "" for an empty key
     u8  type
     u16 value_size  // lets consumers skip unknown types
     u8  value[value_size]
@@ -411,8 +417,15 @@ Exporters (C++ library, reader library, Python client) MUST follow this mapping:
 * Flows → `"ph":"s"/"t"/"f"`, `"cat":"svkt.flow"`, `"name":"flow"`,
   `"id":"0x<16 hex>"` (string), `"bp":"e"` on `f`/`t`; `ts` = the bound zone's
   begin (s) / the flow point time; the SVKT flow name goes into args.
+* Exporters add no keys of their own to event args: a Zone's/Instant's args are
+  exactly the record's args (no `svkt_truncated`, `svkt_cross_context`, …), a
+  Message's args are exactly `{text, level}`, and the Counter args key is the counter
+  name even when it is empty. The only exporter-defined event args are
+  `svkt_open` (OpenZone), `fiber_track` (FiberSlice) and the flow name of flow
+  events, as listed above. Empty names stay `""` (no placeholder such as
+  `"<unnamed>"`).
 * Args map 1:1; 64-bit integers with magnitude > 2^53 are written as strings (this includes `svkt_origin_realtime_ns`, which is always above 2^53 and therefore always a string, and `svkt_origin_monotonic_ns`); non-finite floats as the strings `"NaN"`, `"Infinity"`, `"-Infinity"`.
-* Message events are named after their text truncated to 80 bytes; the full text is in `args.text`.
+* Message events are named after their text truncated to 80 bytes (on a code-point boundary; `""` for an empty text); the full text is in `args.text`.
 * Flow points inside a Zone/Instant flows block have no time of their own: `ts` of their `s`/`t`/`f` events is the zone's begin (the instant's time).
 * Fibers become separate tids named `"fiber: <name>"`.
 

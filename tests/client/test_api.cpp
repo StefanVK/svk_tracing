@@ -505,6 +505,203 @@ TEST_CASE("CROSS_CONTEXT: thread-context zone ending on another thread") {
     CHECK((bz[0]->flags & proto::flags::CrossContext) == 0);
 }
 
+namespace {
+constinit svkt::SourceLoc g_loc_xtask{"xctx_task", "test", "test_api.cpp", 3, 0, svkt::Level::Normal};
+constinit svkt::SourceLoc g_loc_xnext{"xctx_next", "test", "test_api.cpp", 4, 0, svkt::Level::Normal};
+constinit svkt::SourceLoc g_loc_xflow{"xctx_flow", "test", "test_api.cpp", 5, 0, svkt::Level::Normal};
+
+// Open zones currently reported for a context, restricted to one source location.
+size_t open_count(const svkt::detail::Context* c, const svkt::SourceLoc& loc) {
+    std::vector<svkt::detail::OpenZoneInfo> out;
+    REQUIRE(svkt::detail::read_open_zones(c, out));
+    return static_cast<size_t>(std::count_if(out.begin(), out.end(), [&](const svkt::detail::OpenZoneInfo& z) {
+        return z.loc == loc.id.load();
+    }));
+}
+}  // namespace
+
+TEST_CASE("CROSS_CONTEXT: a zone ended on another thread leaves no phantom open zone and no extra depth") {
+    // w0 begins 'task', w1 ends it (CROSS_CONTEXT), w0 then begins and ends 'next' (with a flow);
+    // twice. The origin's later zones and flows keep their depth, and the ended zone is no longer
+    // reported as open (live OpenZone sets, saves).
+    ensure_init();
+    std::unique_ptr<svkt::Zone> task;
+    svkt::detail::Context* w0_ctx = nullptr;
+    uint64_t w0_track = 0;
+    std::atomic<int> step{0};
+    size_t open_after_end[2] = {9, 9};
+    std::thread w0([&] {
+        svkt::set_thread_name("xctx-w0");
+        w0_ctx = &svkt::detail::current_slot()->ctx;
+        w0_track = svkt::detail::current_track();
+        for (int round = 0; round < 2; ++round) {
+            task = std::make_unique<svkt::Zone>(g_loc_xtask);
+            step.store(1 + 2 * round);
+            while (step.load() != 2 + 2 * round) std::this_thread::yield();
+            open_after_end[round] = open_count(w0_ctx, g_loc_xtask);
+            svkt::Zone next(g_loc_xnext);
+            svkt::detail::flow(g_loc_xflow, 1, svkt::new_flow_id());
+        }
+    });
+    std::thread w1([&] {
+        for (int round = 0; round < 2; ++round) {
+            while (step.load() != 1 + 2 * round) std::this_thread::yield();
+            task.reset();  // ends on w1
+            step.store(2 + 2 * round);
+        }
+    });
+    w1.join();
+    w0.join();
+    CHECK(open_after_end[0] == 0);
+    CHECK(open_after_end[1] == 0);
+    File f = save_and_load("xctx_depth.svkt");
+    check_clean(f);
+    auto nz = zones_named(f, "xctx_next");
+    REQUIRE(nz.size() == 2);
+    for (auto* z : nz) {
+        CHECK(z->track == w0_track);
+        CHECK(z->depth == 0);
+        CHECK((z->flags & proto::flags::CrossContext) == 0);
+    }
+    auto tz = zones_named(f, "xctx_task");
+    REQUIRE(tz.size() == 2);
+    for (auto* z : tz) {
+        CHECK(z->depth == 0);
+        CHECK((z->flags & proto::flags::CrossContext) != 0);
+    }
+    int flows = 0;
+    for (const auto& fl : f.flows) {
+        if (fl.track != w0_track) continue;
+        ++flows;
+        CHECK(fl.depth == 0);  // bound to 'next' at depth 0, not to a phantom
+    }
+    CHECK(flows == 2);
+    for (const auto& o : f.open_zones) CHECK(o.track != w0_track);
+}
+
+TEST_CASE("open zones of a busy deep stack are always read (outer zones survive inner churn)") {
+    // A thread keeps an outer zone open and runs short zones in a tight loop 40 levels deeper. A
+    // zone open during the whole read must be reported by every read_open_zones() call.
+    ensure_init();
+    static constinit svkt::SourceLoc outer{"busy_outer", "f", "test_api.cpp", 6, 0, svkt::Level::Normal};
+    static constinit svkt::SourceLoc mid{"busy_mid", "f", "test_api.cpp", 7, 0, svkt::Level::Detail};
+    static constinit svkt::SourceLoc inner{"busy_inner", "f", "test_api.cpp", 8, 0, svkt::Level::Detail};
+    std::atomic<bool> stop{false};
+    std::atomic<svkt::detail::Context*> ctx{nullptr};
+    std::thread hot([&] {
+        svkt::Zone o(outer);
+        std::vector<std::unique_ptr<svkt::Zone>> nest;
+        for (int i = 0; i < 40; ++i) nest.push_back(std::make_unique<svkt::Zone>(mid));
+        ctx = &svkt::detail::current_slot()->ctx;
+        while (!stop.load(std::memory_order_relaxed)) {
+            svkt::Zone z(inner);
+        }
+        while (!nest.empty()) nest.pop_back();
+    });
+    while (!ctx.load()) std::this_thread::yield();
+    // the outer and the 40 middle zones were opened before the reads: always reported
+    int reads = 0, failed = 0, missing_outer = 0, short_reads = 0;
+    const auto t_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(400);
+    while (std::chrono::steady_clock::now() < t_end || reads < 2000) {
+        std::vector<svkt::detail::OpenZoneInfo> out;  // fresh (allocating) vector every time
+        ++reads;
+        if (!svkt::detail::read_open_zones(ctx.load(), out)) {
+            ++failed;
+            continue;
+        }
+        if (out.empty() || out[0].loc != outer.id.load() || out[0].depth != 0) ++missing_outer;
+        if (out.size() < 41) ++short_reads;
+        if (reads > 200000) break;
+    }
+    stop = true;
+    hot.join();
+    MESSAGE("reads " << reads << ", failed " << failed << ", outer missing " << missing_outer << ", short "
+                     << short_reads);
+    CHECK(failed == 0);
+    CHECK(missing_outer == 0);
+    CHECK(short_reads == 0);
+}
+
+TEST_CASE("concurrent fiber zones on one fiber from several threads never make its open zones unreadable") {
+    // SVKT_FIBER_ZONE on one Fiber from two threads at once (e.g. an IO-completion thread and a
+    // worker): depth is undefined then, but the open-stack seqlock must never stay odd, so the
+    // fiber's (and a later fiber reusing the entry's) open zones stay readable.
+    ensure_init();
+    static constinit svkt::SourceLoc fz{"two_writer_zone", "f", "test_api.cpp", 9, 0, svkt::Level::Normal};
+    static constinit svkt::SourceLoc after{"two_writer_after", "f", "test_api.cpp", 10, 0, svkt::Level::Normal};
+    auto fiber = std::make_unique<svkt::Fiber>("two writers");
+    svkt::detail::Context* c = fiber->context();
+    REQUIRE(c != nullptr);
+    REQUIRE(c->open_cap > 0);  // a table entry (not the fallback context)
+    std::atomic<bool> stop{false};
+    auto writer = [&] {
+        while (!stop.load(std::memory_order_relaxed)) {
+            svkt::detail::ZoneState z;
+            svkt::detail::zone_begin_fiber(z, fz, *fiber);
+            svkt::detail::zone_end(z);
+        }
+    };
+    std::thread a(writer), b(writer);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    stop = true;
+    a.join();
+    b.join();
+    CHECK((c->seq.load() & 1u) == 0);
+    for (uint32_t i = 0; i < c->open_cap; ++i)
+        CHECK(((c->open[i].loc_level.load() >> svkt::detail::kOpenVerShift) & 1u) == 0);
+    // Correct use afterwards: one zone opened on the fiber is reported.
+    c->depth.store(0);  // (depth itself is undefined after concurrent use)
+    svkt::detail::ZoneState z;
+    svkt::detail::zone_begin_fiber(z, after, *fiber);
+    CHECK(open_count(c, after) == 1);
+    svkt::detail::zone_end(z);
+}
+
+TEST_CASE("a thread that found the thread table full counts every lost event and attaches once a slot is free") {
+    ensure_init();
+    static constinit svkt::SourceLoc late_loc{"late_zone", "f", "test_api.cpp", 11, 0, svkt::Level::Normal};
+    auto* Gp = svkt::detail::G();
+    // Occupy every free slot with blocked threads.
+    std::atomic<bool> release{false};
+    std::atomic<int> ready{0};
+    std::vector<std::thread> blockers;
+    for (uint32_t i = 0; i < Gp->max_threads; ++i) {
+        blockers.emplace_back([&] {
+            svkt::register_thread("blocker");
+            ready.fetch_add(1);
+            while (!release.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        });
+    }
+    while (ready.load() < static_cast<int>(Gp->max_threads)) std::this_thread::yield();
+    std::atomic<int> phase{0};
+    svkt::Stats s0{}, s1{}, s2{};
+    std::thread late([&] {
+        s0 = svkt::stats();
+        for (int i = 0; i < 1000; ++i) {
+            SVKT_ZONE("late_zone_full");
+        }
+        s1 = svkt::stats();
+        phase = 1;
+        while (phase.load() != 2) std::this_thread::yield();
+        for (int i = 0; i < 1000; ++i) {
+            svkt::Zone z(late_loc);
+        }
+        s2 = svkt::stats();
+    });
+    while (phase.load() != 1) std::this_thread::yield();
+    release = true;
+    for (auto& t : blockers) t.join();  // their slots are released at thread exit
+    phase = 2;
+    late.join();
+    CHECK(s1.events_dropped_no_chunk - s0.events_dropped_no_chunk == 1000);
+    CHECK(s1.events_written == s0.events_written);
+    CHECK(s2.events_dropped_no_chunk == s1.events_dropped_no_chunk);
+    CHECK(s2.events_written - s1.events_written == 1000);
+    File f = save_and_load("late_attach.svkt");
+    CHECK(zones_named(f, "late_zone").size() == 1000);
+    CHECK(zones_named(f, "late_zone_full").empty());
+}
+
 TEST_CASE("fibers: zones across threads keep the fiber track and depth") {
     ensure_init();
     auto* fiber = new svkt::Fiber("conn 17");
@@ -775,6 +972,36 @@ TEST_CASE("Win32 fibers: deleting the fiber that holds a thread's exit hook does
     check_clean(f);
     CHECK(zones_named(f, "main still records").size() == 1);
     CHECK(zones_named(f, "A after delete").size() == 40000);
+}
+
+namespace {
+LPVOID g_jf_sched = nullptr;
+VOID CALLBACK jf_job(LPVOID) {
+    {
+        SVKT_ZONE("job fiber first event");  // first event of the thread: exit hook armed on this fiber
+    }
+    SwitchToFiber(g_jf_sched);
+}
+}  // namespace
+
+TEST_CASE("Win32 fibers: a thread first traced in a job fiber is retired when it exits on another fiber") {
+    ensure_init();
+    for (int convert_back = 0; convert_back < 2; ++convert_back) {
+        CAPTURE(convert_back);
+        std::atomic<uint64_t> track{0};
+        std::thread A([&] {
+            g_jf_sched = ConvertThreadToFiber(nullptr);
+            LPVOID job = CreateFiber(0, &jf_job, nullptr);
+            SwitchToFiber(job);  // attaches while the job fiber runs
+            track = svkt::detail::current_track();
+            if (convert_back) ConvertFiberToThread();
+            // exits on the scheduler fiber (or as a plain thread): FLS never fires for the job fiber
+            // here, and the job fiber is never deleted
+        });
+        A.join();
+        REQUIRE(track.load() != 0);
+        CHECK(slot_state(track.load()) != svkt::detail::SlotState::Active);
+    }
 }
 #endif
 

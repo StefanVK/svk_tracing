@@ -231,8 +231,8 @@ consumer implements.
 
 ## Tests
 
-`ctest` runs 20 suites (≈ 75 s): library unit/API/tier/no-allocation/server/coroutine/C-API
-tests, reader tests (incl. fuzzing and brute-force LOD checks), viewer unit tests and a GL
+`ctest` runs 22 suites on Windows, 21 on Linux (≈ 2 min): library unit/API/tier/no-allocation/server/coroutine/C-API
+tests, a plugin-DLL unload/process-exit test (Windows), reader tests (incl. fuzzing and brute-force LOD checks), viewer unit tests and a GL
 self-test, example smoke tests, and the end-to-end integration scenarios in
 [tests/integration](tests/integration):
 
@@ -313,10 +313,27 @@ on both; the viewer stays well above 60 fps with 10 M zones in 3 processes.
   there, set `Config::use_tsc = false` (timestamps then come straight from
   CLOCK_MONOTONIC, ~10–20 ns more per zone). Snapshot files may show "realtime" alignment
   after the WSL wall clock was stepped; they stay exactly aligned among themselves.
-* Win32 fibers (`ConvertThreadToFiber`/`DeleteFiber`): deleting a fiber no longer retires
-  the thread early, but a thread that exits while running another fiber than the one it
-  first recorded on (or after `ConvertFiberToThread`) keeps its thread-table slot (a slot
-  leak, not a crash). SVKT fibers have no such limits.
+* **Win32 fibers** (`ConvertThreadToFiber`/`SwitchToFiber`/`DeleteFiber`): job systems
+  are supported. SVKT notices a thread's exit through fiber-local storage, backed by a
+  `thread_local` destructor, so a thread is retired when it exits whichever fiber it runs
+  then (also after `ConvertFiberToThread`, or when its first event was recorded in a job
+  fiber), and deleting a fiber never retires a thread early. Win32 fibers are not traced
+  as separate tracks: zones in a job fiber record on the OS thread that runs it; use SVKT
+  fibers (`SVKT_FIBER_ZONE`, `svkt::FiberScope`) for per-job tracks.
+* **Plugins (DLLs / shared objects)**: `svkt` is a static library. Every module that links
+  it (the executable and each plugin) gets an independent tracer with its own pool,
+  service thread, server port and instance id, and zones do not nest across modules. To
+  get one tracer, link `svkt` into one module and route the other modules'
+  instrumentation through it (e.g. wrapper functions exported by that module). Unloading a plugin that contains
+  SVKT is supported: at unload the thread-exit hook (FLS index / pthread key) is removed,
+  and on Windows the tracer's memory (pool, tables, server) is freed.
+* **`Config::lock_memory`** on Windows raises the process minimum working set by the pool
+  size (and a soft maximum with it). A hard maximum working set
+  (`QUOTA_LIMITS_HARDWS_MAX_ENABLE`) is respected, so locking then fails
+  (`stats().memory_locked == false`); the previous limits are restored if locking fails.
+* **Thread table full** (`Config::max_threads`): a thread that finds no free slot records
+  nothing, and every one of its events is counted in `events_dropped_no_chunk`; it starts
+  recording once another thread has exited and released its slot.
 * **fork()** (POSIX): tracing is disabled in the child (no locks are inherited held; the
   child gets no server thread and `init()` returns false there).
 * **Save directory** for `SaveRequest`s (and Python `svkt.save()` without a path): `%TEMP%\svkt` (Windows),
@@ -337,6 +354,9 @@ on both; the viewer stays well above 60 fps with 10 M zones in 3 processes.
   for a few seconds; process groups are reordered from a context menu (no drag and drop);
   HiDPI scaling is untested on real HiDPI monitors.
 * Python: FiberSlices only for `@svkt.traced` coroutines; tier budgets are in records, not bytes.
+* Text limits: names, arg keys/values and Python message text are cut to 4096 UTF-8 bytes,
+  C++ message text (`SVKT_MESSAGE`/`SVKT_MESSAGEF`) to 1 KiB, on a code point boundary
+  and flagged `TRUNCATED`.
 * Static zones on MSVC cost ~31 ns (target 25 ns).
 * Roadmap: multiple simultaneous consumers, IPv6 discovery, incremental (streamed) history
   on connect, a native file dialog, more client languages on top of the C API.

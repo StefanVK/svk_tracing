@@ -13,6 +13,7 @@
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
+#include <initializer_list>
 
 namespace svkt::viewer {
 
@@ -21,21 +22,80 @@ extern const size_t kFontRobotoSize;
 
 using namespace svkt::reader;
 
-bool setup_fonts_and_style(float scale) {
-    if (!(scale > 0.25f && scale < 8.0f)) scale = 1.0f;
+namespace {
+
+// Scripts the embedded Roboto covers: Latin (incl. extended and Vietnamese), Greek, Cyrillic, punctuation, symbols.
+const ImWchar kRobotoRanges[] = {0x0020, 0x024F, 0x0370, 0x03FF, 0x0400, 0x052F, 0x1E00, 0x1EFF, 0x2000, 0x206F,
+                                 0x20A0, 0x20CF, 0x2100, 0x214F, 0x2190, 0x21FF, 0x2200, 0x22FF, 0xFFFD, 0xFFFD, 0};
+// Merged from a system font when one is installed: Hebrew, Arabic (drawn left to right, without shaping).
+const ImWchar kRtlRanges[] = {0x0590, 0x05FF, 0x0600, 0x06FF, 0};
+
+bool readable_font_file(const char* path) {
+    // Only reasonably sized regular files (ImGui loads the whole file and asserts on a missing one).
+    FILE* f = std::fopen(path, "rb");
+    if (!f) return false;
+    const bool ok = std::fseek(f, 0, SEEK_END) == 0 && std::ftell(f) > 1024 && std::ftell(f) < (64l << 20);
+    std::fclose(f);
+    return ok;
+}
+
+const char* first_font(std::initializer_list<const char*> candidates) {
+    for (const char* c : candidates)
+        if (readable_font_file(c)) return c;
+    return nullptr;
+}
+
+void add_ui_fonts(float px, bool system_fallbacks) {
     ImGuiIO& io = ImGui::GetIO();
-    io.Fonts->Clear();
     ImFontConfig cfg;
     cfg.FontDataOwnedByAtlas = false;  // the TTF lives in static storage
     cfg.OversampleH = 2;
     cfg.OversampleV = 1;
-    ImFont* f = io.Fonts->AddFontFromMemoryTTF(const_cast<unsigned char*>(kFontRoboto), static_cast<int>(kFontRobotoSize),
-                                               std::round(15.0f * scale), &cfg, io.Fonts->GetGlyphRangesDefault());
+    ImFont* f = io.Fonts->AddFontFromMemoryTTF(const_cast<unsigned char*>(kFontRoboto), static_cast<int>(kFontRobotoSize), px,
+                                               &cfg, kRobotoRanges);
     if (!f) {
         ImFontConfig dc;
-        dc.SizePixels = std::round(13.0f * scale);
+        dc.SizePixels = px;
         io.Fonts->AddFontDefault(&dc);
+        return;
     }
+    if (!system_fallbacks) return;
+    // Names (threads, zones, messages) are UTF-8 in any script: merge glyphs for scripts Roboto lacks from fonts the
+    // system already has, so such names are readable instead of "????" (best effort; missing fonts are skipped).
+    ImFontConfig merge;
+    merge.MergeMode = true;
+    merge.OversampleH = 1;
+    merge.OversampleV = 1;
+    if (const char* cjk = first_font({"C:/Windows/Fonts/msyh.ttc", "C:/Windows/Fonts/msyh.ttf", "C:/Windows/Fonts/YuGothM.ttc",
+                                      "C:/Windows/Fonts/simsun.ttc", "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                                      "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+                                      "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+                                      "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+                                      "/System/Library/Fonts/Hiragino Sans GB.ttc"}))
+        io.Fonts->AddFontFromFileTTF(cjk, px, &merge, io.Fonts->GetGlyphRangesChineseSimplifiedCommon());
+    if (const char* rtl = first_font({"C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/arial.ttf",
+                                      "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                                      "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+                                      "/System/Library/Fonts/Supplemental/Arial.ttf"}))
+        io.Fonts->AddFontFromFileTTF(rtl, px, &merge, kRtlRanges);
+}
+
+}  // namespace
+
+bool setup_fonts_and_style(float scale) {
+    if (!(scale > 0.25f && scale < 8.0f)) scale = 1.0f;
+    ImGuiIO& io = ImGui::GetIO();
+    const float px = std::round(15.0f * scale);
+    io.Fonts->Clear();
+    add_ui_fonts(px, true);
+    if (!io.Fonts->Build()) {
+        // A system font that stb_truetype cannot use must not cost the UI its font.
+        io.Fonts->Clear();
+        add_ui_fonts(px, false);
+        io.Fonts->Build();
+    }
+    io.Fonts->ClearInputData();  // the glyphs are in the atlas now: drop the loaded font files (tens of MB for CJK)
+    const bool f = !io.Fonts->Fonts.empty();
     ImGuiStyle style;
     ImGui::StyleColorsDark(&style);
     style.WindowRounding = 4;
@@ -63,7 +123,7 @@ bool setup_fonts_and_style(float scale) {
     c[ImGuiCol_TableRowBgAlt] = ImVec4(1, 1, 1, 0.03f);
     style.ScaleAllSizes(scale);
     ImGui::GetStyle() = style;
-    return f != nullptr;
+    return f;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -154,9 +214,10 @@ void App::frame() {
     // arriving - but never spend more than ~2 % of the time on it (models with very many tracks).
     const uint64_t mem_gap = std::max<uint64_t>(last_ingest_.bytes > 0 ? 100000000ull : 1000000000ull, memory_cost_ns_ * 50);
     if (t_frame - memory_ns_ >= mem_gap) {
+        const uint64_t t_mem = monotonic_ns();  // the walk alone: not the save / ingest work of this frame
         memory_usage_ = model_.memory_usage();
         memory_ns_ = monotonic_ns();
-        memory_cost_ns_ = memory_ns_ - t_frame;
+        memory_cost_ns_ = memory_ns_ - t_mem;
     }
     for (auto& l : model_.take_log()) log(std::move(l));
     if (std::string req = timeline_.take_find_request(); !req.empty()) find(req);
@@ -426,7 +487,7 @@ void App::update_jobs() {
         }
         const bool params_changed = !(stats_desired_ == stats_.params()) || (!stats_.has_results() && !stats_.running());
         const bool settled = now - stats_desired_ns_ >= 150000000ull || stats_stable_frames_ >= 8;
-        const bool data_changed = model_.total_zones() != stats_.data_version();
+        const bool data_changed = stats_data_version(model_) != stats_.data_version();
         // While the range changes continuously (follow-live, a long pan) the debounce never settles: then an idle
         // job is restarted at most once per second so the numbers still track the view.
         const bool throttle_ok = now - stats_started_ns_ >= 1000000000ull;

@@ -47,6 +47,17 @@ double ZoneScan::progress() const {
 // ---------------------------------------------------------------------------------------------------------------
 // StatsJob
 // ---------------------------------------------------------------------------------------------------------------
+uint64_t stats_data_version(const TraceModel& m) {
+    uint64_t v = 1469598103934665603ull;
+    auto mix = [&](uint64_t x) {
+        v ^= x;
+        v *= 1099511628211ull;
+    };
+    mix(m.total_zones());
+    for (const auto& sp : m.streams()) mix(static_cast<uint64_t>(sp->display_offset()));
+    return v;
+}
+
 void StatsJob::start(const TraceModel& m, const Params& p) {
     params_ = p;
     if (p.tracks.empty() && p.stream < m.streams().size()) {
@@ -58,7 +69,7 @@ void StatsJob::start(const TraceModel& m, const Params& p) {
     by_id_.clear();
     by_text_.clear();
     zones_ = 0;
-    data_version_ = m.total_zones();
+    data_version_ = stats_data_version(m);
     started_ns_ = monotonic_ns();
     running_ = true;
 }
@@ -266,7 +277,7 @@ void MessageIndex::update(const TraceModel& m, double budget_ms, double min_inte
                 const LogMessage& lm = msgs.at(p);
                 if (lm.level < min_level_) continue;
                 if (!filter_.empty() && !icontains(m.message_text(s.index, lm), filter_)) continue;
-                out.push_back(MessageRow{s.to_timeline(lm.t), s.index, bi_});
+                out.push_back(MessageRow{s.to_timeline(lm.t), s.index, bi_, lm.t, lm.track, lm.hash});
             }
         }
         ++bs_;
@@ -333,6 +344,24 @@ void MessageIndex::finish_build(const TraceModel& m) {
     for (const auto& sp : m.streams()) seen_total_ += sp->messages().size();
     last_build_ns_ = monotonic_ns();
     building_ = false;
+}
+
+const LogMessage* MessageIndex::resolve(const TraceModel& m, const MessageRow& r) {
+    if (r.stream >= m.streams().size()) return nullptr;
+    const auto& msgs = m.stream(r.stream).messages();
+    auto same = [&](const LogMessage& lm) { return lm.t == r.t_local && lm.track == r.track && lm.hash == r.hash; };
+    if (r.index < msgs.size()) {
+        const LogMessage& lm = msgs[r.index];
+        if (same(lm)) return &lm;
+    }
+    // Shifted: messages are sorted by time, so it is among those with its time (normally one or very few).
+    int n = 0;
+    for (auto p = msgs.lower_bound(r.t_local); msgs.valid(p) && n < 4096; msgs.next(p), ++n) {
+        const LogMessage& lm = msgs.at(p);
+        if (lm.t != r.t_local) break;
+        if (same(lm)) return &lm;
+    }
+    return nullptr;
 }
 
 size_t MessageIndex::row_near(int64_t t_tl) const {

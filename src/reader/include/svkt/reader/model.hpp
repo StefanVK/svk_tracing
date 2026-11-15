@@ -56,6 +56,8 @@ public:
     uint32_t intern(std::string_view s);              // returns existing id for equal text
     uint32_t add_placeholder(std::string_view s);     // always a new id (text may be replaced later)
     void redefine(uint32_t id, std::string_view s);   // replace a placeholder's text
+    // A non-zero id with empty text (canonical 0): a producer string defined as "" is a name, while id 0 means "none".
+    uint32_t defined_empty();
     std::string_view text(uint32_t id) const { return id < texts_.size() ? std::string_view(texts_[id]) : std::string_view(); }
     // Canonical id for the text of `id` (equal texts -> equal canonical ids). Use it to aggregate by name text.
     uint32_t canonical(uint32_t id) const { return id < canon_.size() ? canon_[id] : id; }
@@ -70,6 +72,7 @@ private:
     std::vector<uint8_t> placeholder_;
     std::unordered_map<std::string_view, uint32_t> map_;
     size_t bytes_ = 0;
+    uint32_t empty_id_ = 0;  // defined_empty(), created on first use
 };
 
 struct LocInfo {
@@ -515,8 +518,14 @@ public:
 
     // ---- flows ----
     const std::vector<FlowPointData>& flow_points() const { return flows_; }
-    // All points of a flow, bound lazily, sorted by phase then timeline time (PROTOCOL 5.4).
+    // All points of a flow (at most the first 100000 stored), bound lazily, sorted by phase then timeline time
+    // (PROTOCOL 5.4).
     std::vector<ResolvedFlowPoint> flow_chain(uint64_t flow_id) const;
+    // The first max_points of that order only: the order needs no binding, so only the returned points are bound
+    // (a chain of 100000 points costs milliseconds to bind in full).
+    std::vector<ResolvedFlowPoint> flow_chain(uint64_t flow_id, size_t max_points) const;
+    // Number of points stored for a flow id (changes when points are added; eviction changes flow_generation()).
+    uint32_t flow_chain_size(uint64_t flow_id) const;
     // Flow ids attached to a zone (its own flows block + standalone points that bind to it).
     std::vector<uint64_t> zone_flows(const ZoneRef& r) const;
     // Flow ids with at least one point on the given tracks within [t0, t1] (timeline). Empty tracks = all.

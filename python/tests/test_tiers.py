@@ -109,6 +109,138 @@ class TierTests(TracerTestCase):
         cov0 = [c for c in m.coverage if c["tier"] == 0][0]
         self.assertEqual((cov0["min_level"], cov0["discarded"]), (svkt.NORMAL, 1))
 
+    def _coverage_property(self, seed, tiers, n=400):
+        """Feeds synthetic records with known times (two source threads, long
+        zones beginning far back, all levels) and checks the TierCoverage of a
+        snapshot against the reference model of the tier policy:
+        * a retained record's end lies in a range of its thread, and no range
+          containing it claims a min_level above its level;
+        * a record discarded on entry to a tier lies in a range claiming a
+          min_level above its level, unless it is older than everything
+          retained for its thread (indistinguishable from aged out);
+        * no range claims detail for the end time of a record that aged out;
+        * a tier's range starts after the thread's newest record retained in an
+          older tier (no overlap with older data)."""
+        import random
+        from svkt import _core, _proto as P
+        self.restart(tiers=tiers, enable_server=False)
+        tr = _core._tracer
+        main = tr.thread_ctx().track
+        got = []
+        ready = threading.Event()
+        done = threading.Event()
+
+        def helper():
+            got.append(tr.thread_ctx().track)
+            ready.set()
+            done.wait(30)
+        th = threading.Thread(target=helper)
+        th.start()
+        self.addCleanup(th.join, 30)
+        self.addCleanup(done.set)
+        self.assertTrue(ready.wait(30))
+        srcs = (main, got[0])
+        rng = random.Random(seed)
+        t = _core.now()
+        recs = []   # (name, src, level, end)
+        for i in range(n):
+            t += 10
+            src = srcs[rng.random() < 0.3]
+            level = rng.choice((svkt.DETAIL, svkt.DETAIL, svkt.NORMAL, svkt.IMPORTANT, svkt.CRITICAL))
+            name = "r%d" % i
+            if rng.random() < 0.7:
+                b = t - rng.choice((0, 5, 200, 3000))
+                tr.append((P.REC_ZONE, level, src, src, b, t, 0, 0, 0, name, None, None))
+            else:
+                tr.append((P.REC_INSTANT, level, src, src, t, 0, 0, name, None, None))
+            recs.append((name, src, level, t))
+        # Reference model: tier contents, discards and aged-out records.
+        contents = [[] for _ in tiers]
+        discarded, aged = set(), set()
+        for idx, (_nm, _s, lvl, _e) in enumerate(recs):
+            if lvl < tiers[0][1]:
+                discarded.add(idx)
+                continue
+            rec, k = idx, 0
+            while True:
+                contents[k].append(rec)
+                if len(contents[k]) <= tiers[k][0]:
+                    break
+                rec = contents[k].pop(0)
+                if k + 1 >= len(tiers):
+                    aged.add(rec)
+                    break
+                if recs[rec][2] < tiers[k + 1][1]:
+                    discarded.add(rec)
+                    break
+                k += 1
+        m = self.roundtrip()
+        retained = {r["name"] for r in m.records if r.get("name", "").startswith("r")}
+        expect = {recs[i][0] for c in contents for i in c}
+        self.assertEqual(retained, expect)
+        cov = {}
+        for c in m.coverage:
+            self.assertLessEqual(c["t_first"], c["t_last"])
+            cov.setdefault(c["source_track"], []).append(c)
+        tier_of = {i: k for k, c in enumerate(contents) for i in c}
+        newest = {}   # (src, tier) -> newest retained end
+        for i, k in tier_of.items():
+            key = (recs[i][1], k)
+            newest[key] = max(newest.get(key, 0), recs[i][3])
+        oldest = {}   # src -> oldest retained end
+        for i in tier_of:
+            s = recs[i][1]
+            oldest[s] = min(oldest.get(s, recs[i][3]), recs[i][3])
+        for i, (nm, src, lvl, e) in enumerate(recs):
+            inside = [c for c in cov.get(src, []) if c["t_first"] <= e <= c["t_last"]]
+            if i in tier_of:
+                self.assertTrue(inside, "%s retained outside every range" % nm)
+                self.assertTrue(all(c["min_level"] <= lvl for c in inside),
+                                "%s (level %d) inside %s" % (nm, lvl, inside))
+            elif i in aged:
+                self.assertFalse([c for c in inside if c["min_level"] <= lvl],
+                                 "%s aged out but claimed by %s" % (nm, inside))
+            elif src in oldest and e > oldest[src]:
+                self.assertTrue([c for c in inside if c["min_level"] > lvl],
+                                "%s (level %d) discarded without coverage: %s" % (nm, lvl, cov.get(src)))
+        for src, cs in cov.items():
+            for c in cs:
+                floor = max((newest.get((src, j), 0) for j in range(c["tier"] + 1, len(tiers))),
+                            default=0)
+                self.assertGreater(c["t_first"], floor, "tier %d range %s" % (c["tier"], c))
+
+    def test_coverage_accounts_for_discards_property(self):
+        for seed in range(12):
+            with self.subTest(seed=seed, tiers="detail"):
+                self._coverage_property(seed, [(24, svkt.DETAIL), (12, svkt.NORMAL), (6, svkt.IMPORTANT)])
+            with self.subTest(seed=seed, tiers="normal"):
+                self._coverage_property(seed, [(24, svkt.NORMAL), (12, svkt.IMPORTANT), (6, svkt.CRITICAL)])
+            with self.subTest(seed=seed, tiers="no aging"):
+                self._coverage_property(seed, [(200, svkt.DETAIL), (150, svkt.NORMAL), (400, svkt.IMPORTANT)])
+
+    def test_coverage_uses_end_times(self):
+        """A long zone retained in tier 0 does not make tier 0 claim full detail
+        from its begin time over data that was demoted or discarded."""
+        self.restart(tiers=[(3, svkt.DETAIL), (3, svkt.NORMAL)], enable_server=False)
+        with svkt.zone("long", level=svkt.CRITICAL):
+            with svkt.zone("n", level=svkt.NORMAL):
+                pass
+            for i in range(5):
+                with svkt.zone("d%d" % i, level=svkt.DETAIL):
+                    pass
+        # Completion order n, d0..d4, long: tier 1 holds n; d0..d2 were discarded
+        # on entry to tier 1; tier 0 holds d3, d4, long.
+        m = self.roundtrip()
+        self.assertEqual(sorted(z["name"] for z in m.zones()), ["d3", "d4", "long", "n"])
+        cov = {c["tier"]: c for c in m.coverage}
+        n, d3, long_ = m.zones("n")[0], m.zones("d3")[0], m.zones("long")[0]
+        self.assertEqual((cov[1]["discarded"], cov[0]["discarded"]), (3, 0))
+        self.assertEqual(cov[1]["t_first"], n["t_end"])
+        self.assertGreaterEqual(cov[1]["t_last"], n["t_end"])  # d0..d2 (Detail) are accounted
+        self.assertLessEqual(cov[1]["t_last"], d3["t_end"])
+        self.assertEqual(cov[0]["t_first"], d3["t_end"])      # not long's begin
+        self.assertEqual(cov[0]["t_last"], long_["t_end"])
+
     def test_invalid_tier_config(self):
         svkt.shutdown()
         with self.assertRaises(ValueError):

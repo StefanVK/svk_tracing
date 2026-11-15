@@ -29,7 +29,15 @@
 #include <thread>
 #include <vector>
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <cerrno>
 #include <pthread.h>
 #include <sys/stat.h>
@@ -122,6 +130,12 @@ public:
     void stop();
     // stop() timed out and a thread of this instance is still busy (a long save or snapshot).
     bool exiting() const { return !running_.load() && (thread_running_.load() || saver_running_.load()); }
+    // Safe to delete: stopped, and both threads joined or past their last access to this object (the running
+    // flags are their final stores). A thread that was never joined nor detached would std::terminate().
+    bool releasable() const {
+        return !running_.load(std::memory_order_acquire) && !thread_running_.load(std::memory_order_acquire) &&
+               !saver_running_.load(std::memory_order_acquire) && !thread_.joinable() && !saver_.joinable();
+    }
     Server* retired_next = nullptr;  // list of replaced instances (see g_server_retired); g_server_mu
     ServerStatus status() const {
         ServerStatus s;
@@ -271,24 +285,43 @@ bool Server::start(Global& g) {
     return true;
 }
 
+// True if thread `t` no longer exists although it may not have finished its work. Windows: when the library lives
+// in a DLL, the CRT runs its atexit handlers in DLL_PROCESS_DETACH, after ExitProcess has terminated every other
+// thread (their handles are signalled by then): waiting for them to clear their running flags is pointless, and a
+// lock they held stays locked forever. (POSIX: atexit handlers run while the other threads still exist.)
+bool thread_gone(std::thread& t) {
+#if defined(_WIN32)
+    return t.joinable() && WaitForSingleObject(static_cast<HANDLE>(t.native_handle()), 0) == WAIT_OBJECT_0;
+#else
+    (void)t;
+    return false;
+#endif
+}
+
 // Bounded join: shutdown()/atexit must never hang on a stuck thread.
 void bounded_join(std::thread& t, std::atomic<bool>& running, uint64_t timeout_ns) {
     if (!t.joinable()) return;
     const uint64_t deadline = mono() + timeout_ns;
-    while (running.load(std::memory_order_acquire) && mono() < deadline)
+    bool gone = false;
+    while (running.load(std::memory_order_acquire) && mono() < deadline) {
+        gone = thread_gone(t);
+        if (gone) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    if (!running.load(std::memory_order_acquire)) t.join();
+    }
+    if (gone || !running.load(std::memory_order_acquire)) t.join();
     else t.detach();  // the Server object is never destroyed, so the thread stays safe
 }
 
 void Server::stop() {
     if (!running_.load()) return;
     stop_.store(true);
-    {
-        std::lock_guard<std::mutex> lk(save_mu_);
-        save_stop_ = true;
+    if (!thread_gone(saver_)) {  // (a terminated saver may have held save_mu_)
+        {
+            std::lock_guard<std::mutex> lk(save_mu_);
+            save_stop_ = true;
+        }
+        save_cv_.notify_all();
     }
-    save_cv_.notify_all();
     const bool exiting = g_process_exiting.load(std::memory_order_acquire);
     bounded_join(thread_, thread_running_, exiting ? 1000000000ull : 3000000000ull);
     bounded_join(saver_, saver_running_, exiting ? 200000000ull : 3000000000ull);
@@ -891,7 +924,8 @@ SaveDone Server::execute_save(const SaveJob& job) {
     return d;
 }
 
-// The current instance; never destroyed (its threads may outlive a timed-out stop). Read without a lock by
+// The current instance; never destroyed while the library is loaded (its threads may outlive a timed-out stop;
+// server_release() frees it at the unload of a Windows DLL). Read without a lock by
 // server_status() / server_details(): those run on application threads (svkt::stats()) and also in a fork()ed
 // child, which must never block on a mutex some parent thread held at the moment of fork().
 std::atomic<Server*> g_server{nullptr};
@@ -1091,6 +1125,22 @@ void server_stop() noexcept {
     std::lock_guard<std::mutex> lk(g_server_mu);
     if (g_server_forked.load(std::memory_order_relaxed)) return;  // the server threads do not exist here
     if (Server* s = g_server.load(std::memory_order_relaxed)) s->stop();
+}
+
+bool server_release() noexcept {
+    std::lock_guard<std::mutex> lk(g_server_mu);
+    if (g_server_forked.load(std::memory_order_relaxed)) return false;
+    Server* s = g_server.load(std::memory_order_relaxed);
+    if (s && !s->releasable()) return false;
+    for (Server* r = g_server_retired; r; r = r->retired_next)
+        if (!r->releasable()) return false;
+    g_server.store(nullptr, std::memory_order_release);
+    delete s;
+    while (Server* r = g_server_retired) {
+        g_server_retired = r->retired_next;
+        delete r;
+    }
+    return true;
 }
 
 ServerStatus server_status() noexcept {

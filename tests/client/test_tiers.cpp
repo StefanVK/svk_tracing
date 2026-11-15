@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <map>
 #include <set>
 #include <thread>
@@ -416,8 +417,12 @@ TEST_CASE("snapshots under concurrent demotion have no silent holes inside the r
     while (!wtrack.load()) std::this_thread::yield();
     const uint64_t src = wtrack.load();
     uint64_t snaps = 0, checked = 0, holey = 0;
-    const auto t_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
-    while (std::chrono::steady_clock::now() < t_end) {
+    // At least 2.5 s and 20 checked snapshots (a slow build, e.g. under a sanitizer, skips more
+    // snapshots that overlapped a drop or a turnover), at most 60 s.
+    const auto t_start = std::chrono::steady_clock::now();
+    const auto t_end = t_start + std::chrono::milliseconds(2500);
+    const auto t_hard = t_start + std::chrono::seconds(60);
+    while (std::chrono::steady_clock::now() < t_end || (checked < 20 && std::chrono::steady_clock::now() < t_hard)) {
         Global& g = *G();
         const uint64_t dropped0 = slow_path_stats().chunks_dropped;
         const uint64_t removed0 = g.tiers[1].removed.load();
@@ -449,4 +454,111 @@ TEST_CASE("snapshots under concurrent demotion have no silent holes inside the r
     MESSAGE("snapshots " << snaps << ", checked " << checked << ", with holes " << holey);
     CHECK(checked > 0);
     CHECK(holey == 0);
+}
+
+TEST_CASE("a pinned FIFO head is demoted at once (no wait under the tier mutex) and reused only after unpin") {
+    ensure_init();
+    service_pause(true);
+    service_run_once();
+    Global& g = *G();
+    // Mixed Detail/Normal chunks in tier 0: recycling one copies its Normal records to tier 1.
+    std::thread([] {
+        for (int i = 0; i < 3000; ++i) svkt::detail::instant_args(g_locs[i % 2], "i", i);
+    }).join();
+    uint32_t head;
+    uint32_t gen;
+    {
+        std::lock_guard<PoolMutex> lk(g.mu);
+        head = g.tiers[0].head;
+        REQUIRE(head != kNone);
+        gen = g.chunks[head].generation.load();
+        REQUIRE((g.chunks[head].levels & 1u) != 0);  // not all-qualifying: no whole move
+    }
+    ChunkInfo info;
+    REQUIRE(pin_chunk(g, head, gen, &info));  // a reader is copying the head
+    const uint32_t committed = g.chunks[head].committed.load();
+    std::vector<uint8_t> before(chunk_data(g, head), chunk_data(g, head) + committed);
+    const uint64_t demoted0 = g.events_demoted.load();
+    uint32_t freed = kNone;
+    const auto t0 = std::chrono::steady_clock::now();
+    const ReclaimResult r = reclaim_step(g, 0, Wait::Block, &freed);
+    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+    MESSAGE("reclaim_step with a pinned head took " << us << " us");
+    CHECK(r == ReclaimResult::Deferred);
+    CHECK(freed == kNone);
+    CHECK(g.events_demoted.load() > demoted0);  // its Normal records went to tier 1
+    {
+        std::lock_guard<PoolMutex> lk(g.mu);
+        CHECK(g.tiers[0].head != head);
+        CHECK(g.chunks[head].state == ChunkState::Recycling);
+        CHECK(g.chunks[head].generation.load() != gen);  // no new pin
+        CHECK(g.limbo_head == head);
+    }
+    // The reader's copy is unaffected: same bytes, same committed count.
+    CHECK(g.chunks[head].committed.load(std::memory_order_acquire) == committed);
+    CHECK(std::memcmp(before.data(), chunk_data(g, head), committed) == 0);
+    // The tier-1 mutex is not held by anyone (application threads only try it).
+    CHECK(g.tiers[1].mu.try_lock());
+    g.tiers[1].mu.unlock();
+    // Still pinned: maintenance keeps it in limbo; once unpinned it is freed.
+    service_run_once();
+    {
+        std::lock_guard<PoolMutex> lk(g.mu);
+        CHECK(g.limbo_head == head);
+    }
+    unpin_chunk(g, head);
+    service_run_once();
+    {
+        std::lock_guard<PoolMutex> lk(g.mu);
+        CHECK(g.limbo_head == kNone);
+        CHECK(g.chunks[head].state == ChunkState::Free);
+    }
+    const TierCounts c = counts();
+    uint32_t used = 0;
+    for (uint32_t k = 0; k < c.ntiers; ++k) used += c.count[k];
+    CHECK(used + c.free_count == c.nchunks);
+    File f = save_and_load("limbo.svkt");
+    CHECK(f.errors.empty());
+    service_pause(false);
+}
+
+TEST_CASE("TierCoverage never claims history that aged out of the last tier, and tier ranges do not overlap") {
+    ensure_init();
+    service_pause(false);
+    uint64_t w0 = 0;
+    std::thread([&] {
+        w0 = current_track();
+        for (int i = 0; i < 3000; ++i) svkt::detail::instant_args(g_locs[i % 4], "i", i);
+        w0 = current_track();
+    }).join();
+    REQUIRE(w0 != 0);
+    // Push everything of w0 out of every tier (this thread records; the pool is 128 KiB).
+    auto w0_records = [&](const Snapshot& s) {
+        size_t n = 0;
+        for_each_record(s, [&](const rec::View& v) { n += v.src == w0; });
+        return n;
+    };
+    Snapshot s;
+    for (int round = 0; round < 200; ++round) {
+        for (int i = 0; i < 5000; ++i) svkt::detail::instant_args(g_locs[i % 4], "i", i);
+        REQUIRE(take_snapshot(s));
+        if (w0_records(s) == 0) break;
+    }
+    REQUIRE(w0_records(s) == 0);
+    for (const auto& ci : s.coverage) {
+        CHECK(ci.t_first <= ci.t_last);
+        if (ci.src == w0) FAIL_CHECK("coverage for a thread with no retained record: tier " << int(ci.tier) << " ["
+                                                                                              << ci.t_first << ", "
+                                                                                              << ci.t_last << "]");
+    }
+    // Per thread, older tiers cover older time: ranges of different tiers do not overlap.
+    std::map<uint64_t, std::map<uint8_t, std::pair<uint64_t, uint64_t>>> per;
+    for (const auto& ci : s.coverage) per[ci.src][ci.tier] = {ci.t_first, ci.t_last};
+    for (const auto& kv : per)
+        for (const auto& a : kv.second)
+            for (const auto& b : kv.second)
+                if (a.first < b.first) {
+                    INFO("src " << kv.first << " tier " << int(a.first) << " vs " << int(b.first));
+                    CHECK(a.second.first >= b.second.second);
+                }
 }

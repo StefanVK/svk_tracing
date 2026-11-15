@@ -31,15 +31,30 @@ ZoneRef TraceModel::zone_at(uint32_t track, int64_t t, uint16_t depth) const {
     ZoneRef out;
     if (track >= tracks_.size()) return out;
     const Track& tr = *tracks_[track];
+    // Zones in the overflow rows (CROSS_CONTEXT, overlapping a neighbour at their depth, deeper than the model's
+    // limit) keep their protocol depth and bind like any other zone (PROTOCOL 5.4). Calls f(row, zone) for every
+    // overflow zone containing t, in begin order per row.
+    auto for_overflow = [&](auto&& f) {
+        for (size_t i = 0; i < tr.overflow_.size(); ++i)
+            tr.overflow_[i].for_each_visible(t, t, [&](const Zone& z) { f(-1 - int32_t(i), z); });
+    };
     if (depth != proto::kFlowDepthInnermost) {
         if (depth < tr.lanes_.size()) {
             if (const Zone* z = tr.lanes_[depth].find_containing(t)) return ZoneRef{track, int32_t(depth), z->begin};
         }
+        // The latest-beginning overflow zone at this depth (like find_containing).
+        const Zone* best = nullptr;
+        for_overflow([&](int32_t row, const Zone& z) {
+            if (z.depth != depth || (best && z.begin < best->begin)) return;
+            best = &z;
+            out = ZoneRef{track, row, z.begin};
+        });
+        if (best) return out;
         for (const Zone& o : tr.open_)
             if (o.depth == depth && o.begin <= t) return ZoneRef{track, ZoneRef::kOpenLane, o.begin};
         return out;
     }
-    // Innermost: the deepest lane with a containing zone; open zones compete by depth.
+    // Innermost: the deepest containing zone (depth lanes, overflow rows); open zones compete by depth.
     int best_depth = -1;
     for (size_t d = tr.lanes_.size(); d-- > 0;) {
         if (const Zone* z = tr.lanes_[d].find_containing(t)) {
@@ -48,6 +63,13 @@ ZoneRef TraceModel::zone_at(uint32_t track, int64_t t, uint16_t depth) const {
             break;
         }
     }
+    int64_t best_begin = kTimeMin;
+    for_overflow([&](int32_t row, const Zone& z) {
+        if (int(z.depth) < best_depth || (int(z.depth) == best_depth && (out.lane >= 0 || z.begin < best_begin))) return;
+        best_depth = z.depth;
+        best_begin = z.begin;
+        out = ZoneRef{track, row, z.begin};
+    });
     for (const Zone& o : tr.open_) {
         if (o.begin <= t && int(o.depth) > best_depth) {
             best_depth = o.depth;
@@ -111,19 +133,46 @@ ResolvedFlowPoint TraceModel::resolve_flow_point(uint32_t point) const {
     return out;
 }
 
-std::vector<ResolvedFlowPoint> TraceModel::flow_chain(uint64_t flow_id) const {
+std::vector<ResolvedFlowPoint> TraceModel::flow_chain(uint64_t flow_id) const { return flow_chain(flow_id, 100000); }
+
+std::vector<ResolvedFlowPoint> TraceModel::flow_chain(uint64_t flow_id, size_t max_points) const {
     std::vector<ResolvedFlowPoint> out;
     auto it = flow_map_.find(flow_id);
-    if (it == flow_map_.end()) return out;
-    for (uint32_t i = it->second.head; i != kNone && out.size() < 100000; i = flows_[i].next)
-        out.push_back(resolve_flow_point(i));
-    // Ordered by phase first (begin, steps, end), then time among equal phases: cross-host clock error must not
-    // reverse arrows.
-    std::stable_sort(out.begin(), out.end(), [](const ResolvedFlowPoint& a, const ResolvedFlowPoint& b) {
+    if (it == flow_map_.end() || max_points == 0) return out;
+    // Ordered by phase first (begin, steps, end), then time among equal phases (cross-host clock error must not
+    // reverse arrows), then storage order. The key needs no binding: select first, bind only what is returned.
+    struct Key {
+        uint8_t phase;
+        int64_t t;
+        uint32_t seq;
+        uint32_t point;
+    };
+    std::vector<Key> keys;
+    keys.reserve(std::min<size_t>(it->second.count, 100000));
+    for (uint32_t i = it->second.head; i != kNone && keys.size() < 100000; i = flows_[i].next) {
+        const FlowPointData& fp = flows_[i];
+        const Stream& s = *streams_[tracks_[fp.track]->stream];
+        keys.push_back(Key{fp.phase, s.to_timeline(fp.t), static_cast<uint32_t>(keys.size()), i});
+    }
+    auto less = [](const Key& a, const Key& b) {
         if (a.phase != b.phase) return a.phase < b.phase;
-        return a.t_timeline < b.t_timeline;
-    });
+        if (a.t != b.t) return a.t < b.t;
+        return a.seq < b.seq;
+    };
+    if (keys.size() > max_points) {
+        std::partial_sort(keys.begin(), keys.begin() + static_cast<std::ptrdiff_t>(max_points), keys.end(), less);
+        keys.resize(max_points);
+    } else {
+        std::sort(keys.begin(), keys.end(), less);
+    }
+    out.reserve(keys.size());
+    for (const Key& k : keys) out.push_back(resolve_flow_point(k.point));
     return out;
+}
+
+uint32_t TraceModel::flow_chain_size(uint64_t flow_id) const {
+    auto it = flow_map_.find(flow_id);
+    return it == flow_map_.end() ? 0 : it->second.count;
 }
 
 std::vector<uint64_t> TraceModel::zone_flows(const ZoneRef& r) const {

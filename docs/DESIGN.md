@@ -127,7 +127,7 @@ mutex, strings copied into a preallocated arena); afterwards one relaxed load.
 | `SVKT_ZONE_ARGS("name", "k1", v1, "k2", v2, ...)` | zone with args at begin |
 | `SVKT_INSTANT("name")`, `SVKT_INSTANT_L`, `SVKT_INSTANT_ARGS("name", "k", v, ...)` | point event |
 | `SVKT_PLOT("name", value)`, `SVKT_PLOT_DYN(name_sv, value)` | counter sample |
-| `SVKT_MESSAGE(level, "text")`, `SVKT_MESSAGEF(level, fmt, ...)` | log message (snprintf into a stack buffer, ≤ 4096 bytes... truncated to payload limit) |
+| `SVKT_MESSAGE(level, "text")`, `SVKT_MESSAGEF(level, fmt, ...)` | log message; text ≤ 1 KiB (1024 bytes; `MESSAGEF` formats into a stack buffer of that size), longer text is cut on a UTF-8 code point boundary and flagged `TRUNCATED` |
 | `SVKT_FRAME("camera0")` | frame boundary on a named frame set |
 | `SVKT_FLOW_BEGIN(id)`, `SVKT_FLOW_STEP(id)`, `SVKT_FLOW_END(id)` | standalone flow point bound to the innermost zone of the current context |
 | `SVKT_THREAD_NAME("name")` | name the current thread |
@@ -183,13 +183,31 @@ Memory model (similar to Perfetto's shared-memory buffer / LTTng sub-buffers):
   holding the value is deleted (`DeleteFiber`), on the deleting thread. The callback
   acts only on the calling thread's own slot (TLS match) and only if the thread is
   running the fiber it armed the hook on. Otherwise the owner re-arms the hook on its
-  current fiber at its next chunk switch. Remaining limitations (slot leak, no
-  crash): a thread that exits while running another fiber than the one holding the
-  hook, or that calls `ConvertFiberToThread` after its first event, is not retired.
-* Global state is allocated once and **never destroyed** (no static destructor
-  races with detached threads at exit). `shutdown()` / an `atexit` handler stop the
-  server thread. `shutdown()` and the atexit handler may race; exactly one of them
-  joins or detaches the service thread.
+  current fiber at its next chunk switch. A thread that exits while running another
+  fiber than the one holding the hook (job systems: first event in a job fiber, exit
+  on the scheduler fiber or after `ConvertFiberToThread`) is retired by a backstop: a
+  `thread_local` guard armed on first use, whose destructor runs at every thread exit
+  whatever fiber is running (and never for `DeleteFiber`); a thread already retired
+  by the FLS callback ignores it.
+* **Thread table full**: a thread that finds no free slot records nothing; each of
+  its events is counted in `events_dropped_no_chunk`. It retries attaching (one
+  pool-lock hold) only after some slot was released since its last try (a
+  slot-release epoch), so the normal case stays O(1).
+* Global state is allocated once and **never destroyed** while the library is
+  loaded (no static destructor races with detached threads at exit). `shutdown()` /
+  an `atexit` handler stop the server thread. `shutdown()` and the atexit handler
+  may race; exactly one of them joins or detaches the service thread. Exception:
+  when the library lives in a DLL / shared object, the atexit handler (run at module
+  unload) frees the FLS index / pthread key so the OS never calls into the unloaded
+  module; on Windows (`FreeLibrary`: no library thread can run then, `std::thread`
+  pins the module) it also frees the pool, the tables and the server instances,
+  provided the service and server threads are known to have finished. An executable
+  never frees.
+* **One tracer per module**: `svkt` is a static library. Every module that links it
+  (the executable and each plugin DLL / shared object) gets an independent tracer:
+  its own pool, service thread, server port and instance id; zones do not nest
+  across modules. To get a single tracer, link `svkt` into one module and route the
+  instrumentation of the others through it.
 * **POSIX `fork()`**: every library mutex a child can reach is either held across
   `fork()` (`pthread_atfork`) or never taken in the child, so a child never blocks on
   a lock held by another parent thread. The server's status and details paths are
@@ -223,9 +241,18 @@ Memory model (similar to Perfetto's shared-memory buffer / LTTng sub-buffers):
   nothing at all can be recycled is the event dropped (`events_dropped_no_chunk`).
 * **The global pool lock is a `PoolMutex`**, not `std::mutex`: unfair SRW locks /
   futexes let the bulk users (service thread, snapshots) starve application threads
-  for milliseconds. Application threads spin briefly (≈512 pauses), then block, and
-  announce themselves as waiters; bulk users take a `BulkLock` that yields while an
-  application thread waits. Fair acquisition does not bound hold time: bulk users
+  for milliseconds, and a parked waiter pays the OS wake-up latency. Application
+  threads announce themselves as waiters, pause-spin with `try_lock` for 50 µs, then
+  alternate `try_lock` and `yield` until 2 ms, and only then block (typical holds,
+  and a holder preempted for a few ms, are waited out without parking; a priority
+  livelock is bounded at 2 ms). Bulk users (service, snapshot, streamer, track
+  lookups) take a `BulkLock` that never blocks on the mutex: `try_lock` with pause,
+  then with `yield`, giving way to waiting application threads for at most 2 ms, and
+  sleeping 200 µs between tries only after 8 ms of continuous contention (so an
+  application thread's unlock never has a sleeping bulk waiter to wake). The service
+  thread runs above normal priority (Windows `THREAD_PRIORITY_ABOVE_NORMAL`; Linux
+  best effort `nice -5`, effective only with `CAP_SYS_NICE`; never a real-time
+  class). Fair acquisition does not bound hold time: bulk users
   (service, snapshot, streamer, track lookups) walk FIFOs and tables in batches of at
   most a few hundred entries per hold and end a batch early when an application
   thread waits (`PoolMutex::app_waiting()`). Whether a demotion is still copying
@@ -243,8 +270,9 @@ Memory model (similar to Perfetto's shared-memory buffer / LTTng sub-buffers):
   deduplicate by (source, seq). A static zone is about 32 bytes.
 * **Payload** (runtime name, args, flows, message text) is encoded in a compact TLV
   form close to the wire encoding (strings inline, no pointers). The per-record
-  payload limit is the in-object buffer size of `ZoneEx` (see 1.4); messages up to
-  1 KiB. Excess is truncated and flagged `TRUNCATED`.
+  payload limit is the in-object buffer size of `ZoneEx` (see 1.4); message text up to
+  1 KiB (1024 bytes, C++ client; the Python client keeps up to the protocol's 4096
+  bytes). Excess is truncated and flagged `TRUNCATED`.
 
 ### 1.4 Zones
 
@@ -266,13 +294,27 @@ Memory model (similar to Perfetto's shared-memory buffer / LTTng sub-buffers):
     record on `ctx`'s track. Otherwise (thread-context zone that crossed a `co_await`
     and ended elsewhere) it does **not** touch `ctx`, and writes the record into the
     current thread's chunk on the original track with flag `CROSS_CONTEXT`.
+    Its open-stack entry on the origin context is **marked** (a CAS of `t_begin` to
+    `t_begin | 1 << 63`, which succeeds only if the entry still holds that zone):
+    readers stop reporting it as open, and the owner pops marked entries off the top
+    of its stack at its next zone begin (as the Python client's cross-context end
+    does). Instants and flows the owner records before that next begin still see the
+    old depth.
   * Rule (documented): a thread-context zone must not stay alive across `co_await`;
     use fiber zones (1.8).
 * **Open zones**: each context keeps a fixed open-zone stack (64 entries;
   deeper zones are not tracked as open). It is read by snapshots and by the streamer
-  (≈10 Hz) under the context's lock/seq-check and emitted as `OpenZone` records with
-  the static loc name. This makes hung zones and long-running outer loops visible
-  in saves and live view.
+  (≈10 Hz) and emitted as `OpenZone` records with the static loc name. This makes
+  hung zones and long-running outer loops visible in saves and live view. Each
+  entry has its own seqlock (a version in bits 34–63 of its `loc_level` word, odd
+  while being written): the reader validates the entries one by one from the bottom
+  and stops at the first one that changed (the stack dropped below that depth
+  meanwhile), so the outer zones of a busy deep stack are always reported however
+  fast the inner zones churn. The context's own `seq` only covers owner resets.
+  Fiber contexts: a writer claims an entry with a CAS (even → odd version).
+  Concurrent `SVKT_FIBER_ZONE`s on one `Fiber` from several threads (a usage error)
+  give an undefined depth, and a zone whose writer lost the claim is not reported
+  as open, but the stack never becomes unreadable.
 
 ### 1.5 Multi-tier demotion
 
@@ -287,11 +329,16 @@ are kept for `TierCoverage`). The last tier simply drops its oldest chunk.
 * Normally the **server thread** does this in the background, keeping
   `reserve_chunks` free chunks, so application threads almost never demote.
 * Demotion (and moving whole) into tier *k+1* takes strictly the **head** of tier
-  *k*'s FIFO, so every tier stays in time order. Readers pin chunks while copying; the
-  service thread waits for a pinned head (bounded yield loop, no pool lock held),
-  application threads never wait. A pure discard (no record qualifies) may skip a
-  pinned head; such an out-of-order recycle is recorded per tier (`TierState::gap_seq`,
-  `TierState::removed`). Work per chunk is bounded (scan ≤ chunk_size bytes, copy
+  *k*'s FIFO, so every tier stays in time order. Readers pin chunks while copying;
+  **nothing waits for a pin**. A pinned head may still be moved whole (bytes,
+  generation and owner do not change). The service thread demotes or discards a
+  pinned head at once (that only reads it): it unlinks the chunk, bumps its
+  generation (no new pins) and parks it, bytes intact, in a **limbo list** until its
+  pins drop to 0; limbo chunks are freed during later pool-lock holds (chunk
+  allocation, service passes; O(concurrent readers)). Application threads skip a
+  pinned head (fail, then fall back as in 1.3). A pure discard (no record qualifies)
+  may skip a pinned head; such an out-of-order recycle is recorded per tier
+  (`TierState::gap_seq`, `TierState::removed`). Work per chunk is bounded (scan ≤ chunk_size bytes, copy
   qualifying records) and the global mutex is not held while scanning/copying.
 * An empty chunk is freed only if it is not pinned (checked under the pool lock,
   where pins are taken); a pinned empty chunk is closed into the FIFO like any other
@@ -324,7 +371,13 @@ are kept for `TierCoverage`). The last tier simply drops its oldest chunk.
 Result: tier 0 = most recent, full detail, shared by all threads; tier 1 = older
 Normal+; tier 2 = oldest Important+. Per thread, the tiers are (nearly)
 time-disjoint. Snapshots emit `TierCoverage` so the viewer can show "Normal+ only
-before t".
+before t". Per thread, a tier-*k* range (end times of its records retained in tier
+*k* plus those discarded on entry to tier *k*) starts after the newest record that
+has already left tier *k* (retained in an older tier, or discarded on entry to one)
+and after the thread's newest record that left the retained history otherwise
+(`ThreadSlot::t_lost`: aged out of the last tier, also out of order behind a pinned
+head, or dropped from any tier under overload; conservative, it may under-claim). Ranges of different tiers are therefore disjoint, and no
+range covers time whose data has left the retained history.
 
 ### 1.6 Timestamps and clock log
 
@@ -381,6 +434,15 @@ exports so they never stall streaming.
   chunks and the tier-0 chunks closed since the last pass; gaps are recovered from
   D1/F1/D2/… (records demoted meanwhile) and only true losses become `Dropped`
   (t_from/t_to = end times of the records bracketing the gap).
+* **Exited threads**: once per second (track maintenance; pool-lock batches that end
+  early when an application thread waits) the streamer notes threads that exited
+  since the connection started and reads their final `seq` (race-free: the owner's
+  last write happens before it marks its slot exited under the pool lock). After the
+  next complete tier-0 walk, the gap between the stream cursor and that final `seq`
+  is recovered from the lower tiers or reported as `Dropped`, and only then is
+  `TrackEnd` sent, so it follows the thread's last records. If the thread's slot was
+  reused before the exit was observed, only what the lower tiers still hold can be
+  recovered.
 * Handles Ping (Pong), SaveRequest (forward to save worker; producer-generated
   name, exclusive create, quota, rate limit), SetStreamLevel (connection-scoped
   streaming filter), Bye.
@@ -532,7 +594,9 @@ Used by the viewer and CLI; no GUI dependency.
   * open zones per track (provisional, replaced per OpenZone set / by real Zones).
   * FiberSlices stored as zones in the OS-thread track's lanes (with fiber link).
   * instants, messages, frames: chunked arrays; counters: per series with a
-    min/max/count summary pyramid (blocks of 64 and 4096 samples) for LOD. A counter
+    min/max/count summary pyramid (blocks of 64 and 4096 samples) for LOD; summaries
+    ignore NaN samples (`fmin`/`fmax`), and the viewer scales plots to the finite
+    values in view, clamping non-finite ones to the plot edges. A counter
     sample is `{t, value, track}` (the global index of the recording track), so
     per-thread samples of one counter name stay apart (also through save/reload and
     in the Chrome export). Re-sent duplicates (reconnect, demotion) of instants,
@@ -541,7 +605,23 @@ Used by the viewer and CLI; no GUI dependency.
     tail, so many items at the same time stay O(log n) per lookup.
   * flows: flat append-only array `{flow_id, t, track, depth, phase, bound_zone?}`
     + open-addressing map `flow_id → first index` with intrusive next links; binding
-    lazily at query time (PROTOCOL §5.4).
+    lazily at query time (PROTOCOL §5.4). `flow_chain(id, max_points)` selects the
+    first points of a chain by cheap keys and binds only those (`flow_chain_size(id)`
+    gives the total), so a chain of millions of points costs the viewer a bounded
+    amount per frame. Duplicate flow points (re-sent data) follow the zone and series
+    rules: zone-bound points are duplicates only for the same zone (same depth, name
+    and loc, overlapping, begin and end within the tolerance); standalone and instant
+    points are duplicates if they are exact copies, or tolerance copies of a point that
+    is late on its track. Candidates come from the track's time index (bounded scan),
+    so the cost does not depend on the chain length.
+  * Strings: a `StringDef` with empty text defines the empty string, distinct from
+    id 0 = none: a zone whose runtime name is defined as `""` keeps the empty name
+    (also through `save_svkt` and Chrome export) and does not fall back to its
+    source location's name.
+  * `zone_at` (hover / picking) also searches the overflow rows: with an explicit
+    depth it takes the latest-beginning containing zone at that recorded depth; for
+    the innermost zone, the deepest containing zone (a depth lane wins at equal
+    depth).
   * TierCoverage and Dropped ranges per thread (for shading).
   * Per-name statistics computed over a requested time range (visible or
     selected), keyed by name text; a background-friendly incremental global table
@@ -602,9 +682,20 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   range select (measurement + range statistics), "follow live", double-click to zoom
   to zone, per-process time offset adjustment. Shading of Dropped ranges and
   reduced-detail (TierCoverage) ranges. Open zones drawn extending to "now" / end of
-  data with a distinct style.
+  data with a distinct style; open-zone rows are capped at `ModelOptions::max_depth`
+  (deeper ones are counted in the track tooltip). Fit / zoom allow up to 4e17 ns per
+  pixel, so any timeline range (even the whole int64 range) can be shown; all
+  time ↔ pixel math saturates instead of overflowing.
+* **Layout**: cached. Rebuilt at once on user-driven changes (an O(streams)
+  signature of group flags, order, settings and font metrics, plus a dirty flag on
+  track collapse); for data changes rebuilt every frame while cheap (< 1 ms), else at
+  most every max(100 ms, 20 × its cost). All depth lanes of a thread track form one
+  row whose visible lanes alone are drawn. Remaining limits: rebuild spikes of tens
+  of ms at ~1 M tracks; content heights above 2^24 px lose precision (ImGui
+  scrolling is float).
 * **Rendering**: per lane binary-search visible range, merge sub-pixel zones into
-  collapsed blocks, text only when it fits, colors from loc color or name hash,
+  collapsed blocks, text only when it fits (only the UTF-8-safe prefix that can fit
+  is measured; color hashes use at most 256 bytes of a name), colors from loc color or name hash,
   counters/instants via pyramids. Work per frame bounded by pixels, not event count.
   Target ≥ 60 fps with ≥ 10 M zones across ≥ 3 processes.
 * **Flows**: arrows for the hovered/selected zone's flows (also across processes);
@@ -650,7 +741,11 @@ zones are recorded as an arg (`"exception": "ValueError: ..."`).
 As implemented: all threads share **one** set of tier deques (capacities in records,
 default `[(100000, DETAIL), (50000, NORMAL), (25000, IMPORTANT)]`; a full tier
 demotes its oldest record to the next tier if its level qualifies, else counts it as
-discarded). Application threads only append to a lock-free intake deque (the small
+discarded, per source thread and tier with the range of the discarded records' end
+times). `TierCoverage` is computed as in the C++ client: per source thread and tier the
+range of the end times of its retained records plus that of its discarded records, the
+discarded part starting after the thread's newest record in an older tier and after
+the records aged out of the last tier. Application threads only append to a lock-free intake deque (the small
 per-thread-ish buffer); the server thread moves the intake into the shared tiers every
 stream interval in batches of 1024 records, releasing the lock between batches. Past
 8192 pending records an appending thread helps, but only with a non-blocking

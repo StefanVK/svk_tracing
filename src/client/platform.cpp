@@ -1,5 +1,6 @@
 #include "platform.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <random>
@@ -13,10 +14,13 @@
 #endif
 #include <windows.h>
 #else
+#include <link.h>
 #include <pthread.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <cerrno>
 #include <climits>
 #endif
 
@@ -158,13 +162,30 @@ void* alloc_pages(size_t bytes) noexcept {
     return VirtualAlloc(nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
 }
 
+void free_pages(void* p, size_t) noexcept {
+    if (p) VirtualFree(p, 0, MEM_RELEASE);
+}
+
 bool lock_pages(void* p, size_t bytes) noexcept {
+    // VirtualLock needs the pages to fit in the minimum working set: raise the minimum by the
+    // pool size, and the maximum only if it is a soft limit (default). A hard maximum
+    // (QUOTA_LIMITS_HARDWS_MAX_ENABLE, set by the application or an administrator) is left as it
+    // is; locking then fails if the pool does not fit. On failure the previous sizes and flags are
+    // restored.
     SIZE_T mn = 0, mx = 0;
+    DWORD flags = 0;
     HANDLE proc = GetCurrentProcess();
-    if (GetProcessWorkingSetSize(proc, &mn, &mx)) {
-        SetProcessWorkingSetSize(proc, mn + bytes + (1u << 20), mx + bytes + (1u << 20));
-    }
-    return VirtualLock(p, bytes) != 0;
+    if (!GetProcessWorkingSetSizeEx(proc, &mn, &mx, &flags)) return false;
+    const SIZE_T extra = static_cast<SIZE_T>(bytes) + (1u << 20);
+    const bool hard_max = (flags & QUOTA_LIMITS_HARDWS_MAX_ENABLE) != 0;
+    SIZE_T new_mn = mn + extra;
+    SIZE_T new_mx = hard_max ? mx : mx + extra;
+    if (new_mn > new_mx) return false;  // the pool cannot fit under the hard maximum
+    // flags 0: keep the current minimum/maximum enable state
+    if (!SetProcessWorkingSetSizeEx(proc, new_mn, new_mx, 0)) return false;
+    if (VirtualLock(p, bytes)) return true;
+    SetProcessWorkingSetSizeEx(proc, mn, mx, 0);
+    return false;
 }
 
 FILE* fopen_utf8(const char* path, const char* mode) noexcept {
@@ -180,35 +201,90 @@ FILE* fopen_utf8(const char* path, const char* mode) noexcept {
 }
 
 namespace {
-ThreadExitFn g_exit_fn = nullptr;
-DWORD g_fls = FLS_OUT_OF_INDEXES;
+std::atomic<ThreadExitFn> g_exit_fn{nullptr};
+std::atomic<DWORD> g_fls{FLS_OUT_OF_INDEXES};
 // Win32 fiber whose FLS holds this thread's value (nullptr: armed while not running as a fiber).
 // FLS values are per fiber, this variable is per thread.
 constinit thread_local void* t_armed_fiber = nullptr;
+// Backstop for the FLS hook. FLS values belong to a fiber, so the FLS callback misses a thread that
+// exits while running another fiber than the one holding its value (a job system: first event in
+// a job fiber, exit on the scheduler fiber or after ConvertFiberToThread), and a fiber that
+// migrates to another thread may have its value overwritten there. A thread_local destructor runs
+// at every thread exit whatever fiber is running (DLL_THREAD_DETACH / the exe's TLS callback), and
+// never for DeleteFiber. It calls the hook with the value armed last on this thread; the core
+// ignores the call if the FLS callback already retired the thread.
+constinit thread_local void* t_armed_value = nullptr;
+constinit thread_local bool t_in_exit_guard = false;
+struct ExitGuard {
+    bool armed = false;
+    ~ExitGuard() {
+        void* v = t_armed_value;
+        t_armed_value = nullptr;
+        if (!armed || !v) return;
+        // nullptr once the hook was removed (module unload): never call into a freed tracer
+        ThreadExitFn fn = g_exit_fn.load(std::memory_order_acquire);
+        if (!fn) return;
+        t_in_exit_guard = true;
+        fn(v);
+        t_in_exit_guard = false;
+    }
+};
+// Its destructor is registered on first use (arm_thread_exit_hook, a slow path), not by the
+// hot-path TLS accesses of the core.
+thread_local ExitGuard t_exit_guard;
 void* current_fiber() noexcept { return IsThreadAFiber() ? GetCurrentFiber() : nullptr; }
 VOID NTAPI fls_callback(PVOID v) {
-    if (v && g_exit_fn) g_exit_fn(v);
+    ThreadExitFn fn = g_exit_fn.load(std::memory_order_acquire);
+    if (v && fn) fn(v);
 }
 }  // namespace
 
 bool install_thread_exit_hook(ThreadExitFn fn) noexcept {
-    if (g_fls != FLS_OUT_OF_INDEXES) return true;
-    g_exit_fn = fn;
-    g_fls = FlsAlloc(&fls_callback);
-    return g_fls != FLS_OUT_OF_INDEXES;
+    if (g_fls.load(std::memory_order_acquire) != FLS_OUT_OF_INDEXES) return true;
+    g_exit_fn.store(fn, std::memory_order_release);
+    const DWORD idx = FlsAlloc(&fls_callback);
+    g_fls.store(idx, std::memory_order_release);
+    return idx != FLS_OUT_OF_INDEXES;
+}
+
+void remove_thread_exit_hook() noexcept {
+    const DWORD idx = g_fls.exchange(FLS_OUT_OF_INDEXES, std::memory_order_acq_rel);
+    if (idx == FLS_OUT_OF_INDEXES) return;
+    // FlsFree runs the callback for every fiber that still holds a value, on this thread (the core
+    // treats all but this thread's own slot as "hook lost"); afterwards the OS never calls into
+    // this module again for the index.
+    FlsFree(idx);
+    g_exit_fn.store(nullptr, std::memory_order_release);
 }
 
 void arm_thread_exit_hook(void* value) noexcept {
-    if (g_fls == FLS_OUT_OF_INDEXES) return;
-    if (FlsSetValue(g_fls, value)) t_armed_fiber = current_fiber();
+    const DWORD idx = g_fls.load(std::memory_order_acquire);
+    if (idx == FLS_OUT_OF_INDEXES) return;
+    if (FlsSetValue(idx, value)) t_armed_fiber = current_fiber();
+    t_armed_value = value;
+    t_exit_guard.armed = true;
+}
+
+bool in_shared_module() noexcept {
+    HMODULE self = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(&fls_callback), &self))
+        return false;
+    return self != GetModuleHandleW(nullptr);
+}
+
+void raise_current_thread_priority() noexcept { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL); }
+
+bool thread_terminated(std::thread& t) noexcept {
+    return t.joinable() && WaitForSingleObject(static_cast<HANDLE>(t.native_handle()), 0) == WAIT_OBJECT_0;
 }
 
 bool thread_exit_hook_is_exit() noexcept {
     // At thread exit the callback runs for the fiber that is running, which is the one holding
     // the value. Another running fiber means the holder was deleted (DeleteFiber) while this
     // thread continues. (Armed as a plain thread and later converted: indistinguishable, treated
-    // as an exit.)
-    return t_armed_fiber == nullptr || current_fiber() == t_armed_fiber;
+    // as an exit.) The thread_local backstop only runs at a real thread exit.
+    return t_in_exit_guard || t_armed_fiber == nullptr || current_fiber() == t_armed_fiber;
 }
 
 #else  // Linux / POSIX
@@ -278,28 +354,70 @@ void* alloc_pages(size_t bytes) noexcept {
     return p == MAP_FAILED ? nullptr : p;
 }
 
+void free_pages(void* p, size_t bytes) noexcept {
+    if (p) ::munmap(p, bytes);
+}
+
 bool lock_pages(void* p, size_t bytes) noexcept { return ::mlock(p, bytes) == 0; }
 
 FILE* fopen_utf8(const char* path, const char* mode) noexcept { return std::fopen(path, mode); }
 
 namespace {
-ThreadExitFn g_exit_fn = nullptr;
+std::atomic<ThreadExitFn> g_exit_fn{nullptr};
 pthread_key_t g_key;
-bool g_key_ok = false;
+std::atomic<bool> g_key_ok{false};
 void key_destructor(void* v) {
-    if (v && g_exit_fn) g_exit_fn(v);
+    ThreadExitFn fn = g_exit_fn.load(std::memory_order_acquire);
+    if (v && fn) fn(v);
+}
+int phdr_find(struct dl_phdr_info* info, size_t, void* data) {
+    // the first object reported is the main program
+    const uintptr_t a = *static_cast<uintptr_t*>(data);
+    bool in_main = false;
+    for (int i = 0; i < info->dlpi_phnum; ++i) {
+        const ElfW(Phdr)& ph = info->dlpi_phdr[i];
+        if (ph.p_type != PT_LOAD) continue;
+        const uintptr_t lo = info->dlpi_addr + ph.p_vaddr;
+        if (a >= lo && a < lo + ph.p_memsz) in_main = true;
+    }
+    *static_cast<uintptr_t*>(data) = in_main ? 1 : 2;
+    return 1;  // stop after the main program
 }
 }  // namespace
 
 bool install_thread_exit_hook(ThreadExitFn fn) noexcept {
-    if (g_key_ok) return true;
-    g_exit_fn = fn;
-    g_key_ok = pthread_key_create(&g_key, &key_destructor) == 0;
-    return g_key_ok;
+    if (g_key_ok.load(std::memory_order_acquire)) return true;
+    g_exit_fn.store(fn, std::memory_order_release);
+    const bool ok = pthread_key_create(&g_key, &key_destructor) == 0;
+    g_key_ok.store(ok, std::memory_order_release);
+    return ok;
+}
+
+void remove_thread_exit_hook() noexcept {
+    // pthread_key_delete runs no destructors; afterwards exiting threads never call into this
+    // module (a dlclose()d shared object) for the key.
+    if (!g_key_ok.exchange(false, std::memory_order_acq_rel)) return;
+    pthread_key_delete(g_key);
+    g_exit_fn.store(nullptr, std::memory_order_release);
 }
 
 void arm_thread_exit_hook(void* value) noexcept {
-    if (g_key_ok) pthread_setspecific(g_key, value);
+    if (g_key_ok.load(std::memory_order_acquire)) pthread_setspecific(g_key, value);
+}
+
+bool thread_terminated(std::thread&) noexcept { return false; }
+
+bool in_shared_module() noexcept {
+    uintptr_t a = reinterpret_cast<uintptr_t>(&key_destructor);
+    dl_iterate_phdr(&phdr_find, &a);
+    return a == 2;
+}
+
+void raise_current_thread_priority() noexcept {
+    // Best effort (needs CAP_SYS_NICE; otherwise a no-op): a slightly better nice value.
+    errno = 0;
+    const int cur = ::getpriority(PRIO_PROCESS, static_cast<id_t>(thread_id()));
+    if (errno == 0 && cur > -5) (void)::setpriority(PRIO_PROCESS, static_cast<id_t>(thread_id()), -5);
 }
 
 bool thread_exit_hook_is_exit() noexcept { return true; }

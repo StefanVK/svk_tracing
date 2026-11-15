@@ -5,6 +5,8 @@
 #include "app.hpp"
 #include "format.hpp"
 
+#include "../../tests/reader/builder.hpp"  // wire message builder (header-only)
+
 #include <imgui.h>
 #include <svkt/reader/export.hpp>
 #include <svkt/reader/platform.hpp>
@@ -13,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <limits>
 
 using namespace svkt::viewer;
 using namespace svkt::reader;
@@ -327,4 +330,181 @@ TEST_CASE("headless UI: shortcuts, dialogs, menus and context menus") {
     frame(app, &label, 0, false);
     frame(app, &label, 0, true);
     frame(app, &label);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Round 3 regressions
+// ---------------------------------------------------------------------------------------------------------------
+namespace {
+
+namespace P = svkt::proto;
+using svkt::test::Builder;
+
+Builder r3_stream(uint64_t instance = 5) {
+    Builder b;
+    b.hello(instance, 1.0, "r3-ui-domain");
+    b.clock(1000, 1000, 1700000000000001000ull);
+    b.clock(1000000000000ull, 1000000000000ull, 1700000000000000000ull + 1000000000000ull);
+    b.str(1, "work");
+    b.loc(1, 1, 0, 0, 10, 0, 1);
+    b.track(1, P::TrackKind::Thread, "main", 1);
+    return b;
+}
+
+void r3_feed(App& app, const Builder& b) {
+    TraceModel& m = app.model();
+    const SourceId s = m.add_manual_source("r3");
+    m.feed(s, 0, b.out.data(), b.out.size());
+    m.end_manual_source(s);
+    load(app);
+}
+
+bool draw_data_finite() {
+    const ImDrawData* dd = ImGui::GetDrawData();
+    if (!dd) return true;
+    for (int i = 0; i < dd->CmdListsCount; ++i)
+        for (const ImDrawVert& v : dd->CmdLists[i]->VtxBuffer)
+            if (!std::isfinite(v.pos.x) || !std::isfinite(v.pos.y)) return false;
+    return true;
+}
+
+}  // namespace
+
+TEST_CASE("headless UI: zoom animations end exactly on small targets at any time magnitude") {
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    frame(app);
+    Timeline& tl = app.timeline();
+    for (int64_t base : {int64_t(1000000000), int64_t(-94692031513165950ll), int64_t(-794692031513166727ll),
+                         int64_t(9000000000000000000ll)}) {
+        for (int64_t span : {int64_t(20), int64_t(50), int64_t(5000), int64_t(100000), int64_t(10000000)}) {
+            tl.set_view(base - 7000000000ll, 1e7);
+            const int64_t t0 = base + 12345;
+            tl.zoom_to(t0, t0 + span, true);
+            int frames = 0;
+            while (tl.animating() && frames < 2000) {
+                frame(app);
+                ++frames;
+            }
+            CAPTURE(base);
+            CAPTURE(span);
+            CHECK_FALSE(tl.animating());  // the viewer can go idle again
+            CHECK(frames < 300);  // converged on its own, not by the frame-count safety net
+            CHECK(tl.view_begin() == t0);
+            CHECK(std::llabs(tl.view_end() - (t0 + span)) <= 1);
+        }
+    }
+}
+
+TEST_CASE("headless UI: fit all shows a timeline that spans the whole int64 range") {
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    Builder b = r3_stream();
+    b.begin_events(1);
+    for (uint64_t i = 0; i < 1000; ++i) b.zone(1, 0, 1, 0, 5000000000ull + i * 1000, 5000000000ull + i * 1000 + 500);
+    b.zone(1, 0, 1, 0, 0, 10);                                   // corrupt outliers: tick 0 ...
+    b.zone(1, 0, 1, 0, ~0ull - 100, ~0ull);                      // ... and tick ~0
+    b.end_events();
+    r3_feed(app, b);
+    frame(app);
+    const TraceModel& m = app.model();
+    Timeline& tl = app.timeline();
+    REQUIRE(m.timeline_first() <= m.timeline_last());
+    CHECK(tl.view_begin() <= m.timeline_first());
+    CHECK(tl.view_end() >= m.timeline_last());
+    CHECK(tl.stats().items > 0);
+    tl.fit_all(true);
+    for (int i = 0; i < 700 && tl.animating(); ++i) frame(app);
+    CHECK_FALSE(tl.animating());
+    CHECK(tl.view_begin() <= m.timeline_first());
+    CHECK(tl.view_end() >= m.timeline_last());
+    CHECK(draw_data_finite());
+}
+
+TEST_CASE("headless UI: an open zone at depth 65535 does not add 65536 rows") {
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    Builder b = r3_stream();
+    b.begin_events(1);
+    b.zone(1, 0, 1, 0, 1000, 2000);
+    b.open_zone(1, 0, 1, 0, 3000);
+    b.open_zone(1, 65535, 1, 0, 4000);
+    b.end_events();
+    r3_feed(app, b);
+    for (int i = 0; i < 3; ++i) frame(app);
+    Timeline& tl = app.timeline();
+    const float lane_h = std::round(ImGui::GetFontSize() + 6);
+    CHECK(tl.content_height() > lane_h);
+    CHECK(tl.content_height() <= lane_h * float(app.model().options().max_depth + 8));
+    CHECK(tl.stats().rows_drawn < 100);
+    CHECK(tl.stats().items > 0);
+}
+
+TEST_CASE("headless UI: counters with non-finite or extreme samples still plot") {
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    Builder b = r3_stream();
+    b.str(2, "neg_inf");
+    b.str(3, "nan_first");
+    b.str(4, "huge");
+    b.begin_events(1);
+    b.counter(3, 900, std::numeric_limits<double>::quiet_NaN());
+    for (uint64_t i = 0; i < 100; ++i) {
+        const uint64_t t = 1000 + i * 1000;
+        b.counter(2, t, i == 50 ? -std::numeric_limits<double>::infinity() : double(i));
+        b.counter(3, t, double(i));
+        b.counter(4, t, (i % 2 ? 1.0 : -1.0) * 1.7e308);
+    }
+    b.end_events();
+    r3_feed(app, b);
+    for (int i = 0; i < 3; ++i) frame(app);
+    const TraceModel& m = app.model();
+    REQUIRE(m.stream(0).counters().size() == 3);
+    for (const auto& c : m.stream(0).counters())
+        if (m.str(c.name) == "nan_first") {
+            CHECK(c.min_value() == 0.0);
+            CHECK(c.max_value() == 99.0);
+        }
+    CHECK(app.timeline().stats().items > 0);
+    CHECK(draw_data_finite());
+}
+
+TEST_CASE("headless UI: very long names render with bounded work") {
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    Builder b;
+    b.hello(6, 1.0, "r3-names", 1, std::string(65535, 'P'));
+    b.clock(1000, 1000, 1700000000000001000ull);
+    b.clock(1000000000000ull, 1000000000000ull, 1700000000000000000ull + 1000000000000ull);
+    const std::string names[] = {std::string(65535, 'x'), std::string(65534, '\xd7'), "\xe6\xb8\xac\xe8\xa9\xa6 \xd0\x9a\xd0\xb0\xd0\xbc"};
+    for (uint32_t i = 0; i < 3; ++i) {
+        b.str(i + 1, names[i]);
+        b.track(i + 1, P::TrackKind::Thread, names[i], i + 1);
+        b.begin_events(i + 1);
+        for (uint64_t k = 0; k < 200; ++k) {
+            b.zone(1, 0, 0, i + 1, 2000 + k * 100000, 2000 + k * 100000 + 90000);
+            b.instant(1, 0, i + 1, 2000 + k * 100000 + 50);
+            b.counter(i + 1, 2000 + k * 100000, double(k));
+        }
+        b.end_events();
+    }
+    r3_feed(app, b);
+    Timeline& tl = app.timeline();
+    tl.set_auto_fit(false);
+    frame(app);
+    tl.set_view(app.model().timeline_first(), 250000.0 / double(tl.area_width()));  // ~3 zones: room for labels
+    for (int i = 0; i < 5; ++i) frame(app);
+    CHECK(tl.stats().labels > 0);
+    CHECK(app.timeline().track_label(app.model().find_track(0, 1)->index).size() <= Timeline::kMaxLabelBytes + 3);
+    CHECK(draw_data_finite());
 }

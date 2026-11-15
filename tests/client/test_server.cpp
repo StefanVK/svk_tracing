@@ -1239,6 +1239,270 @@ TEST_CASE("Chrome JSON export does not depend on the C locale; thread metadata u
     CHECK(os_thread);
 }
 
+namespace {
+// Decodes the complete messages in a Streamer's output buffer (framed messages, no stream header) into f.
+void feed(File& f, std::vector<uint8_t>& out) {
+    size_t off = 0;
+    while (out.size() - off >= 4) {
+        uint32_t size;
+        std::memcpy(&size, out.data() + off, 4);
+        if (out.size() - off - 4 < size) break;
+        svkt::proto::Reader m(out.data() + off + 4, size);
+        decode_message(f, m, size);
+        off += 4 + size;
+    }
+    out.erase(out.begin(), out.begin() + static_cast<ptrdiff_t>(off));
+}
+
+void finish_history(sd::Streamer& st, File& f) {
+    for (int i = 0; i < 1000 && st.in_history(); ++i) {
+        st.pump(64u << 20);
+        feed(f, st.out());
+    }
+}
+
+// Live passes as the server runs them (track maintenance about every 10th pass here).
+void live_passes(sd::Streamer& st, File& f, int n) {
+    for (int i = 0; i < n; ++i) {
+        st.pump(64u << 20);
+        feed(f, st.out());
+        if (i % 10 == 9) {
+            st.track_maintenance();
+            feed(f, st.out());
+        }
+    }
+}
+
+template <int kLevel>
+void exit_rec_zones(int n) {
+    for (int i = 0; i < n; ++i) {
+        SVKT_ZONE_L("exit_rec", static_cast<svkt::Level>(kLevel));
+    }
+}
+
+// A thread records `pre` zones (streamed while it runs), then 10 more, and exits; another thread then overruns
+// tier 0 before the streamer gets to the exited thread's last chunk.
+void exited_thread_scenario(int level, int pre) {
+    sd::Global* g = sd::G();
+    REQUIRE(g);
+    sd::Streamer st(*g);
+    st.start(0);
+    File f;
+    finish_history(st, f);
+    REQUIRE_FALSE(st.in_history());
+    live_passes(st, f, 2);
+
+    Latch pre_done, go_rest, filler_go;
+    std::atomic<uint64_t> wtrack{0};
+    auto zones = [level](int n) {
+        if (level == static_cast<int>(svkt::Level::Important)) exit_rec_zones<2>(n);
+        else exit_rec_zones<0>(n);
+    };
+    std::thread w([&] {
+        svkt::register_thread("exit-recovery writer");
+        zones(pre);
+        wtrack.store(sd::current_track());
+        pre_done.open();
+        go_rest.wait();
+        zones(10);
+    });
+    // Started before w exits, so that it never takes over w's thread slot.
+    std::thread filler([&] {
+        svkt::set_thread_name("exit-recovery filler");
+        filler_go.wait();
+        for (int i = 0; i < 1000000; ++i) {
+            SVKT_ZONE_L("exit_filler", svkt::Level::Detail);  // discarded when leaving tier 0
+        }
+    });
+    pre_done.wait();
+    const uint64_t tr = wtrack.load();
+    REQUIRE(tr != 0);
+    if (pre) {
+        live_passes(st, f, 2);  // the first records are streamed: the source has a cursor
+        st.track_maintenance();
+    }
+    go_rest.open();
+    w.join();
+    st.track_maintenance();  // sees the thread ended
+    feed(f, st.out());
+    filler_go.open();  // pushes w's last chunk out of tier 0 (4 MiB) many times over
+    filler.join();
+    live_passes(st, f, 40);
+    check_clean(f);
+
+    uint64_t received = 0, dropped = 0, dropped_msgs = 0;
+    for (const auto& z : f.zones) received += z.track == tr && f.name_of(z) == "exit_rec";
+    for (const auto& d : f.dropped)
+        if (d.src == tr) {
+            dropped += d.count;
+            ++dropped_msgs;
+            CHECK(d.t_from <= d.t_to);
+        }
+    INFO("level " << level << " pre " << pre << ": received " << received << " dropped " << dropped);
+    CHECK(received + dropped == static_cast<uint64_t>(pre) + 10);
+    if (level == static_cast<int>(svkt::Level::Important)) {
+        CHECK(received == static_cast<uint64_t>(pre) + 10);  // retained in tier 1: recovered
+    } else {
+        CHECK(received == static_cast<uint64_t>(pre));  // Detail records do not leave tier 0
+        CHECK(dropped_msgs == 1);
+    }
+    CHECK(f.track_end.count(tr) == 1);  // after its records
+    st.stop();
+}
+}  // namespace
+
+TEST_CASE("an exited thread's records recycled out of tier 0 before streaming are recovered or reported") {
+    REQUIRE(env().ok);
+    wait_disconnected();
+    for (int level : {static_cast<int>(svkt::Level::Important), static_cast<int>(svkt::Level::Detail)})
+        for (int pre : {0, 5}) exited_thread_scenario(level, pre);
+}
+
+TEST_CASE("an inconclusive open-zone read keeps the previous OpenZone set") {
+    REQUIRE(env().ok);
+    wait_disconnected();
+    sd::Global* g = sd::G();
+    REQUIRE(g);
+    Latch ready, release;
+    std::atomic<uint64_t> track{0};
+    std::thread th([&] {
+        svkt::set_thread_name("open-zone seqlock");
+        SVKT_ZONE("seqlock_outer");
+        track.store(sd::current_track());
+        ready.open();
+        release.wait();
+    });
+    ready.wait();
+    const uint64_t tr = track.load();
+    sd::Streamer st(*g);
+    st.start(0);
+    File f;
+    finish_history(st, f);
+    st.open_zones();
+    feed(f, st.out());
+    auto open_on = [&] {
+        size_t n = 0;
+        for (const auto& o : f.open_zones) n += o.track == tr && f.loc_name(o.loc) == "seqlock_outer";
+        return n;
+    };
+    auto empties = [&] { return std::count(f.empty_open_sets.begin(), f.empty_open_sets.end(), tr); };
+    REQUIRE(open_on() >= 1);
+    const auto empties0 = empties();
+
+    // A writer that never finishes its seqlock section (or keeps changing the stack): the read fails.
+    sd::Context& c = g->slots[tr & (sd::kMaxThreadsLimit - 1)].ctx;
+    const uint32_t s0 = c.seq.load();
+    c.seq.store(s0 + 1);
+    st.open_zones();
+    feed(f, st.out());
+    c.seq.store(s0);
+    CHECK(empties() == empties0);  // no "nothing open any more" for a zone that is still running
+    st.open_zones();               // unchanged set: nothing to send
+    feed(f, st.out());
+    CHECK(empties() == empties0);
+
+    release.open();
+    th.join();
+    st.open_zones();  // now really closed: the empty set follows
+    feed(f, st.out());
+    CHECK(empties() == empties0 + 1);
+    check_clean(f);
+    st.stop();
+}
+
+TEST_CASE("empty runtime names and arg keys are real strings; Chrome export follows PROTOCOL 9") {
+    REQUIRE(env().ok);
+    std::thread th([] {
+        svkt::set_thread_name("conformance writer");
+        {
+            SVKT_ZONE_NAMED(z, "conf_loc");
+            z.name("");
+            z.arg("", int64_t{7});
+            z.arg("svkt_truncated", int64_t{1});  // an application arg of that name
+        }
+        {
+            SVKT_ZONE_NAMED(z, "conf_trunc_loc");
+            z.name(std::string(2000, 'n'));  // does not fit: truncated
+        }
+        SVKT_MESSAGE(svkt::Level::Normal, "");
+        SVKT_PLOT_DYN("", 2.5);
+    });
+    th.join();
+
+    const std::string native = (fs::path(env().dir) / "conformance.svkt").string();
+    const std::string chrome = (fs::path(env().dir) / "conformance.json").string();
+    std::error_code ec;
+    fs::remove(native, ec);
+    fs::remove(chrome, ec);
+    REQUIRE(svkt::save(native.c_str()));
+    REQUIRE(svkt::export_chrome_json(chrome.c_str()));
+
+    const File f = load(native);
+    check_clean(f);  // includes: every arg key is a defined string
+    const uint64_t tr = track_by_name(f, "conformance writer");
+    REQUIRE(tr != 0);
+    bool zone = false, trunc = false;
+    for (const auto& z : f.zones) {
+        if (z.track != tr) continue;
+        if (f.loc_name(z.loc) == "conf_loc") {
+            zone = true;
+            CHECK(z.name_id != 0);  // "" is a name, not "use the loc's name"
+            CHECK(f.name_of(z).empty());
+            const Arg* a = f.arg(z.args, "");
+            REQUIRE(a);
+            CHECK(a->u == 7);
+        }
+        if (f.loc_name(z.loc) == "conf_trunc_loc") trunc = (z.flags & svkt::proto::flags::Truncated) != 0;
+    }
+    CHECK(zone);
+    CHECK(trunc);
+
+    const std::vector<uint8_t> bytes = read_all(chrome);
+    const std::string text(bytes.begin(), bytes.end());
+    json::Value root;
+    std::string err;
+    REQUIRE_MESSAGE(json::parse(text, root, err), err);
+    const json::Value* evs = root.get("traceEvents");
+    REQUIRE(evs);
+    double tid = -1;
+    for (const json::Value& e : evs->arr)
+        if (e.s("ph") == "M" && e.s("name") == "thread_name" && e.get("args") &&
+            e.get("args")->s("name") == "conformance writer")
+            tid = e.get("tid")->num;
+    REQUIRE(tid >= 0);
+    int zones = 0, messages = 0, counters = 0;
+    for (const json::Value& e : evs->arr) {
+        const json::Value* t = e.get("tid");
+        if (e.s("ph") == "M" || !t || t->num != tid) continue;
+        const json::Value* a = e.get("args");
+        REQUIRE(a);
+        CHECK(e.s("name") != "<unnamed>");
+        CHECK_FALSE(a->get("svkt_cross_context"));
+        if (e.s("ph") == "X") {
+            ++zones;
+            if (a->get("")) {  // conf_loc: args 1:1, the application's own svkt_truncated included
+                CHECK(e.s("name").empty());
+                CHECK(a->keys.size() == 2);
+                CHECK(a->get("svkt_truncated"));
+            } else {
+                CHECK_FALSE(a->get("svkt_truncated"));
+            }
+        } else if (e.s("cat") == "message") {
+            ++messages;
+            CHECK(e.s("name").empty());
+            CHECK(a->keys.size() == 2);  // text, level
+        } else if (e.s("ph") == "C") {
+            ++counters;
+            CHECK(e.s("name").empty());
+            REQUIRE(a->get(""));
+            CHECK(a->get("")->num == 2.5);
+        }
+    }
+    CHECK(zones == 2);
+    CHECK(messages == 1);
+    CHECK(counters == 1);
+}
+
 #if !defined(_WIN32)
 TEST_CASE("a fork()ed child never blocks in stats() while parent threads are inside it") {
     REQUIRE(env().ok);

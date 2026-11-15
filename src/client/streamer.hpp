@@ -23,6 +23,18 @@
 // Per source thread a record is emitted iff seq > cursor; a jump (seq > cursor + 1) means
 // records were lost from tier 0 before they could be streamed (slow consumer) -> a gap.
 //
+// Exited threads
+// --------------
+// A thread that exits has no later record that could reveal a jump: if its last tier-0 chunks
+// are recycled before they are streamed, nothing else would notice. Track maintenance therefore
+// observes thread exits (thread table, under the pool lock: the exiting thread closed its last
+// chunk into tier 0 before, in the same lock hold that marked it Exited, and its final seq is no
+// longer written). After the next live pass that completes the tier-0 walk, every record of the
+// thread was either streamed or recycled out of tier 0, so a final seq above the cursor is a gap
+// [cursor + 1, final] (recovered / reported like any other). If the slot was reused before the
+// exit was observed (final seq unknown), an open gap recovers what is still in the lower tiers.
+// The thread's TrackEnd and cursor wait until then.
+//
 // Recovery (DESIGN 1.7 "recovered from the tiers they were demoted into")
 // -----------------------------------------------------------------------
 // A gap's records were in tier-0 chunks closed after the source's checkpoint `ck` (the tier-0
@@ -109,6 +121,7 @@ private:
         uint64_t max_found = 0;
         uint64_t t_max_found = 0;
     };
+    enum class ExitState : uint8_t { None, Pending, Resolved };
     struct Src {
         // Seqs here (cursor, Gap::lo/hi/max_found) are extended to 64 bits (ext_seq): record seqs are 40 bits and
         // wrap, so they are never compared directly.
@@ -116,7 +129,17 @@ private:
         uint64_t last_t = 0;   // end time of the record at cursor
         uint64_t ck = 0;
         bool baseline = false; // cursor is meaningful (gaps can be detected)
+        // Thread exit (see "Exited threads" in the header comment).
+        ExitState exit = ExitState::None;
+        bool final_known = false;  // final_seq40 is the thread's last assigned seq
+        uint64_t final_seq40 = 0;
+        uint64_t t_exit = 0;
+        uint64_t exit_pass = 0;    // pass_ when the exit was observed
         std::vector<Gap> gaps;
+    };
+    struct ExitCand {
+        uint32_t slot;
+        uint64_t track, seq40, t_create, t_exit;
     };
 
     void history_step(size_t high_water);
@@ -130,6 +153,10 @@ private:
     static uint64_t ext_seq(const Src& s, uint64_t seq40);
     void add_gap(Src& s, uint64_t lo, uint64_t hi, uint64_t t_from, uint64_t t_to);
     void suspect(uint64_t owner);
+    void scan_exits();
+    void on_exit_observed(Src& s, bool final_known, uint64_t final_seq40, uint64_t t_exit);
+    void resolve_exits();
+    bool exit_pending(uint64_t src, uint64_t t_end);
     // (src, seq) pairs emitted during one recovery scan
     struct SeenKey {
         uint64_t src, seq;
@@ -192,6 +219,10 @@ private:
     uint32_t recovery_postponed_ = 0;
     std::vector<uint8_t> buf_;
     std::vector<LRef> wl_, fl_, rl_;
+    // exited threads
+    std::vector<uint64_t> exit_seen_;        // per thread slot: track whose exit was observed (0 = none)
+    std::vector<ExitCand> exit_cand_;
+    uint32_t pending_exits_ = 0;             // sources in ExitState::Pending
 
     // open zones: last set sent per track
     std::unordered_map<uint64_t, std::vector<OpenZoneInfo>> open_sent_;

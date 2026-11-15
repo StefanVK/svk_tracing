@@ -61,7 +61,11 @@ struct Config {
     uint32_t reserve_chunks = 16;             // background service keeps this many free chunks
     uint32_t max_threads = 1024;              // fixed-size thread metadata table
     uint32_t max_fibers = 4096;               // fixed-size fiber metadata table
-    bool lock_memory = false;                 // VirtualLock / mlock the chunk pool
+    // VirtualLock / mlock the chunk pool (stats().memory_locked tells whether it worked). Windows:
+    // the process minimum working set is raised by the pool size, and a soft maximum too; a hard
+    // maximum (QUOTA_LIMITS_HARDWS_MAX_ENABLE) is respected, so locking fails if the pool does
+    // not fit under it. The previous limits are restored if locking fails.
+    bool lock_memory = false;
     bool enable_server = true;
     std::string bind_address = "0.0.0.0";
     uint16_t port = 47474;                    // tries port..port+port_range-1; 0 = ephemeral
@@ -507,6 +511,9 @@ inline void instant_args(const SourceLoc& loc, const KV&... kv) noexcept {
         }                                                                                     \
     } while (0)
 
+// Log message on the current thread's track. The text (SVKT_MESSAGEF: the formatted text) is
+// limited to 1 KiB: longer text is cut on a UTF-8 code-point boundary and the record is flagged
+// TRUNCATED.
 #define SVKT_MESSAGE(lvl, text)                                          \
     do {                                                                 \
         if constexpr (SVKT_LEVEL_ON_(lvl)) {                             \

@@ -16,6 +16,11 @@ if(UNIX AND NOT APPLE AND "$ENV{DISPLAY}" STREQUAL "")
   endif()
   set(cmd ${XVFB_RUN} -a -s "-screen 0 1920x1080x24" ${VIEWER} ${args})
 endif()
+# Under AddressSanitizer: no leak check for this process. The GL driver (Mesa, dlclose'd at exit) and X11 leak at
+# exit and LeakSanitizer cannot attribute those allocations ("<unknown module>"), so suppressions cannot target
+# them. SVKT's own code (App, Timeline, model) is leak-checked by viewer_tests, which runs it headless. Every other
+# ASan check stays on, and the caller's ASAN_OPTIONS are kept (the last occurrence of a flag wins).
+set(ENV{ASAN_OPTIONS} "$ENV{ASAN_OPTIONS}:detect_leaks=0")
 execute_process(COMMAND ${cmd} WORKING_DIRECTORY ${WORK} RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err TIMEOUT 500)
 message("${out}")
 if(err)

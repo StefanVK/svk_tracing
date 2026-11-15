@@ -428,7 +428,7 @@ bool save_chrome_json(const char* path, bool exclusive, bool* created) {
     auto head = [&](std::string_view name, const char* cat, const char* ph, uint64_t track, int64_t ts) {
         sep();
         j.raw("{\"name\":");
-        j.str(name.empty() ? std::string_view("<unnamed>") : name);
+        j.str(name);  // as is, also when empty (same as the reader and Python exporters)
         j.raw(",\"cat\":\"");
         j.raw(cat);
         j.raw("\",\"ph\":\"");
@@ -438,7 +438,8 @@ bool save_chrome_json(const char* path, bool exclusive, bool* created) {
         j.raw(",\"ts\":");
         j.us(ts);
     };
-    auto args_obj = [&](const Decoded& dd, uint16_t flags, bool open_obj_only) {
+    // PROTOCOL 9: args map 1:1 (no extra keys that could collide with the application's own).
+    auto args_obj = [&](const Decoded& dd) {
         j.raw(",\"args\":{");
         bool fa = true;
         for (const auto& a : dd.args) {
@@ -448,18 +449,7 @@ bool save_chrome_json(const char* path, bool exclusive, bool* created) {
             j.raw(":");
             write_arg_value(j, a);
         }
-        if (flags & proto::flags::Truncated) {
-            if (!fa) j.raw(",");
-            fa = false;
-            j.raw("\"svkt_truncated\":true");
-        }
-        if (flags & proto::flags::CrossContext) {
-            if (!fa) j.raw(",");
-            fa = false;
-            j.raw("\"svkt_cross_context\":true");
-        }
-        if (!open_obj_only) j.raw("}");
-        return fa;
+        j.raw("}");
     };
     auto flow_ev = [&](uint8_t phase, uint64_t id, uint64_t track, int64_t ts, std::string_view name) {
         const char* ph = phase == 1 ? "s" : phase == 2 ? "t" : "f";
@@ -483,7 +473,6 @@ bool save_chrome_json(const char* path, bool exclusive, bool* created) {
 
     for_each_record(snap, [&](const rec::View& v) {
         d.parse(v);
-        const uint16_t flags = static_cast<uint16_t>(v.flags | (d.malformed ? proto::flags::Truncated : 0));
         const std::string_view name = d.has_name ? d.name : loc_name(v.loc);
         switch (static_cast<proto::Rec>(v.kind)) {
             case proto::Rec::Zone: {
@@ -491,7 +480,7 @@ bool save_chrome_json(const char* path, bool exclusive, bool* created) {
                 head(name, level_name(v.level), "X", v.track, b);
                 j.raw(",\"dur\":");
                 j.us(map.to_ns(v.t1) - map.to_ns(v.t0));
-                args_obj(d, flags, false);
+                args_obj(d);
                 j.raw("}");
                 for (const auto& fl : d.flows) flow_ev(fl.first, fl.second, v.track, b, {});
                 break;
@@ -500,7 +489,7 @@ bool save_chrome_json(const char* path, bool exclusive, bool* created) {
                 const int64_t t = ts_of(v.t0);
                 head(name, level_name(v.level), "i", v.track, t);
                 j.raw(",\"s\":\"t\"");
-                args_obj(d, flags, false);
+                args_obj(d);
                 j.raw("}");
                 for (const auto& fl : d.flows) flow_ev(fl.first, fl.second, v.track, t, {});
                 break;
@@ -508,7 +497,7 @@ bool save_chrome_json(const char* path, bool exclusive, bool* created) {
             case proto::Rec::Counter: {
                 head(name, "counter", "C", v.track, ts_of(v.t0));
                 j.raw(",\"args\":{");
-                j.str(name.empty() ? std::string_view("value") : name);
+                j.str(name);
                 j.raw(":");
                 j.f64(v.value);
                 j.raw("}}");
@@ -521,9 +510,7 @@ bool save_chrome_json(const char* path, bool exclusive, bool* created) {
                 j.str(d.text);
                 j.raw(",\"level\":\"");
                 j.raw(level_name(v.level));
-                j.raw("\"");
-                if (flags & proto::flags::Truncated) j.raw(",\"svkt_truncated\":true");
-                j.raw("}}");
+                j.raw("\"}}");
                 break;
             }
             case proto::Rec::Frame: {

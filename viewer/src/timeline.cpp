@@ -14,21 +14,30 @@ using namespace svkt::reader;
 
 namespace {
 constexpr double kMinNsPerPx = 0.002;   // ~500 px per ns
-constexpr double kMaxNsPerPx = 1e13;    // ~5 hours per px
+// Large enough that "fit all" can show any timeline range (the whole int64 range, 1.8e19 ns, fits in 50 px): a
+// single outlier timestamp must not leave the fitted view showing only empty padding.
+constexpr double kMaxNsPerPx = 4e17;
+constexpr int kMaxAnimationFrames = 600;  // safety net: an animation always ends
 }  // namespace
 
 Timeline::Timeline(TraceModel& model) : m_(model) {}
 
-int64_t Timeline::view_end() const { return sat_add(start_, static_cast<int64_t>(std::llround(double(area_w_) * npp_))); }
+int64_t Timeline::view_end() const { return add_ns(start_, double(area_w_) * npp_); }
 
 float Timeline::x_of(int64_t t) const {
-    double d = double(sat_sub(t, start_)) / npp_;
+    double d = span_ns(start_, t) / npp_;
     d = std::clamp(d, -1.0e7, 1.0e7);
     return area_x0_ + static_cast<float>(d);
 }
 
 int64_t Timeline::t_of(float x) const {
-    return sat_add(start_, static_cast<int64_t>(std::llround(double(x - area_x0_) * npp_)));
+    return add_ns(start_, double(x - area_x0_) * npp_);
+}
+
+std::string_view Timeline::fit_text(std::string_view s, float max_w) const {
+    if (!(max_w > 0)) return s.substr(0, 0);
+    const double chars = std::min(1e6, double(max_w) / double(min_glyph_w_)) + 2;
+    return s.substr(0, utf8_prefix_bytes(s, static_cast<size_t>(chars)));
 }
 
 uint32_t Timeline::stream_color(uint32_t s) const {
@@ -39,7 +48,12 @@ uint32_t Timeline::stream_color(uint32_t s) const {
 std::string Timeline::track_label(uint32_t ti) const {
     if (ti >= m_.tracks().size()) return "?";
     const Track& t = m_.track(ti);
-    if (!t.name.empty()) return t.name;
+    if (!t.name.empty()) {
+        if (t.name.size() <= kMaxLabelBytes) return t.name;
+        size_t n = kMaxLabelBytes;  // cut at a UTF-8 character boundary
+        while (n > 0 && (static_cast<unsigned char>(t.name[n]) & 0xC0) == 0x80) --n;
+        return t.name.substr(0, n) + "...";
+    }
     char buf[64];
     std::snprintf(buf, sizeof(buf), "%s 0x%llx", t.is_fiber() ? "fiber" : "track",
                   static_cast<unsigned long long>(t.id));
@@ -58,17 +72,21 @@ void Timeline::set_view(int64_t start, double ns_per_px) {
 
 void Timeline::zoom_to(int64_t t0, int64_t t1, bool animate) {
     if (t1 < t0) std::swap(t0, t1);
-    if (t1 - t0 < 10) {
-        const int64_t c = t0 + (t1 - t0) / 2;
-        t0 = c - 5;
-        t1 = c + 5;
+    // At least 10 ns, and no narrower than the finest zoom (the view could not reach the target otherwise).
+    const double w = std::max(1.0f, area_w_);
+    const int64_t min_span = std::max<int64_t>(10, static_cast<int64_t>(std::ceil(kMinNsPerPx * w)) + 1);
+    if (sat_sub(t1, t0) < min_span) {
+        const int64_t c = mid_point(t0, t1);
+        t0 = sat_sub(c, min_span / 2);
+        t1 = sat_add(t0, min_span);
     }
     if (!animate || !have_view_) {
-        set_view(t0, double(sat_sub(t1, t0)) / std::max(1.0f, area_w_));
+        set_view(t0, span_ns(t0, t1) / w);  // the span can exceed INT64_MAX
         return;
     }
     anim_t0_ = t0;
     anim_t1_ = t1;
+    anim_frames_ = 0;
     animating_ = true;
 }
 
@@ -76,7 +94,7 @@ void Timeline::fit_all(bool animate) {
     int64_t t0 = m_.timeline_first(), t1 = m_.timeline_last();
     if (t0 > t1) return;
     if (m_.any_live()) t1 = std::max(t1, m_.timeline_now());
-    const int64_t pad = std::max<int64_t>(1000, (t1 - t0) / 50);
+    const int64_t pad = std::max<int64_t>(1000, sat_sub(t1, t0) / 50);
     zoom_to(sat_sub(t0, pad), sat_add(t1, pad), animate);
 }
 
@@ -86,14 +104,14 @@ void Timeline::zoom_to_zone(const ZoneRef& ref, bool animate) {
     const Stream& s = m_.stream(m_.track(ref.track).stream);
     const int64_t b = s.to_timeline(z->begin);
     const int64_t e = z->end == kTimeMax ? stream_now(s) : s.to_timeline(z->end);
-    const int64_t pad = std::max<int64_t>(20, (e - b) / 8);
+    const int64_t pad = std::max<int64_t>(20, sat_sub(e, b) / 8);
     user_navigated_ = true;
     follow_live = false;
     zoom_to(sat_sub(b, pad), sat_add(e, pad), animate);
 }
 
 void Timeline::center_on(int64_t t, bool animate) {
-    const int64_t half = static_cast<int64_t>(std::llround(double(area_w_) * npp_ / 2));
+    const int64_t half = sat_llround(double(area_w_) * npp_ / 2);
     user_navigated_ = true;
     follow_live = false;
     zoom_to(sat_sub(t, half), sat_add(t, half), animate);
@@ -102,14 +120,14 @@ void Timeline::center_on(int64_t t, bool animate) {
 void Timeline::zoom_at(double factor, float x) {
     const int64_t t = t_of(area_x0_ + x);
     npp_ = std::clamp(npp_ * factor, kMinNsPerPx, kMaxNsPerPx);
-    start_ = sat_sub(t, static_cast<int64_t>(std::llround(double(x) * npp_)));
+    start_ = sat_sub(t, sat_llround(double(x) * npp_));
     user_navigated_ = true;
     animating_ = false;
 }
 
 void Timeline::pan_px(double dx) {
     if (dx == 0) return;
-    start_ = sat_sub(start_, static_cast<int64_t>(std::llround(dx * npp_)));
+    start_ = sat_sub(start_, sat_llround(dx * npp_));
     user_navigated_ = true;
     follow_live = false;
     animating_ = false;
@@ -119,19 +137,29 @@ void Timeline::step_animation() {
     if (!animating_) return;
     const float dt = std::clamp(ImGui::GetIO().DeltaTime, 0.0f, 0.1f);
     const double k = 1.0 - std::exp(-double(dt) * 14.0);
-    const double c0 = double(start_), c1 = double(view_end());
-    const double n0 = c0 + (double(anim_t0_) - c0) * k;
-    const double n1 = c1 + (double(anim_t1_) - c1) * k;
-    const double span = std::max(1.0, n1 - n0);
-    const double target_span = double(anim_t1_ - anim_t0_);
-    const bool close = std::fabs(n0 - double(anim_t0_)) < target_span / area_w_ * 0.5 &&
-                       std::fabs(n1 - double(anim_t1_)) < target_span / area_w_ * 0.5;
-    if (close) {
-        set_view(anim_t0_, target_span / std::max(1.0f, area_w_));
+    const double w = std::max(1.0f, area_w_);
+    const double target_span = span_ns(anim_t0_, anim_t1_);  // can exceed INT64_MAX
+    // Exponential approach of both view edges, computed on the exact int64 distance to the target (absolute times
+    // near 1e18 have a double ulp of 128 ns and more), moving at least 1 ns per frame so that rounding cannot stall
+    // it short of the target.
+    auto approach = [k](int64_t cur, int64_t target) {
+        const int64_t err = sat_sub(target, cur);
+        if (err == 0) return cur;
+        int64_t step = sat_llround(double(err) * k);
+        if (step == 0) step = err > 0 ? 1 : -1;
+        return sat_add(cur, step);
+    };
+    const int64_t n0 = approach(start_, anim_t0_), n1 = approach(view_end(), anim_t1_);
+    // Done once both edges are within half a pixel of the target (or, as a safety net, after a bounded number of
+    // frames): the view then snaps exactly onto the target.
+    const double tol = target_span / w * 0.5;
+    const bool close = std::fabs(span_ns(anim_t0_, n0)) <= tol && std::fabs(span_ns(anim_t1_, n1)) <= tol;
+    if (close || ++anim_frames_ >= kMaxAnimationFrames) {
+        set_view(anim_t0_, target_span / w);
         return;
     }
-    start_ = static_cast<int64_t>(std::llround(n0));
-    npp_ = std::clamp(span / std::max(1.0f, area_w_), kMinNsPerPx, kMaxNsPerPx);
+    start_ = n0;
+    npp_ = std::clamp(std::max(1.0, span_ns(n0, n1)) / w, kMinNsPerPx, kMaxNsPerPx);
 }
 
 void Timeline::select(const ZoneRef& ref, bool reveal) {
@@ -145,9 +173,9 @@ void Timeline::select(const ZoneRef& ref, bool reveal) {
     const int64_t b = s.to_timeline(z->begin);
     const int64_t e = z->end == kTimeMax ? stream_now(s) : s.to_timeline(z->end);
     const int64_t v0 = start_, v1 = view_end();
-    const int64_t span = v1 - v0;
-    if (e - b > span) zoom_to_zone(ref, true);
-    else if (b < v0 || e > v1) center_on(b + (e - b) / 2, true);
+    const int64_t span = sat_sub(v1, v0);
+    if (sat_sub(e, b) > span) zoom_to_zone(ref, true);
+    else if (b < v0 || e > v1) center_on(mid_point(b, e), true);
 }
 
 bool Timeline::screen_pos_of(const ZoneRef& ref, ImVec2& out) const {
@@ -160,6 +188,7 @@ bool Timeline::screen_pos_of(const ZoneRef& ref, ImVec2& out) const {
     const float xa = std::max(x_of(b), area_x0_), xb = std::min(x_of(e), area_x0_ + area_w_);
     int row = ref.lane >= 0 ? ref.lane : ref.lane == ZoneRef::kOpenLane ? int(z->depth) : int(g.lanes) + (-1 - ref.lane);
     if (g.collapsed) return false;
+    if (ref.lane == ZoneRef::kOpenLane && row >= int(g.lanes)) return false;  // deeper than the rows laid out
     out = ImVec2((xa + xb) * 0.5f, content_top_screen_ + g.lanes_y + lane_h_ * (float(row) + 0.5f));
     return true;
 }
@@ -261,6 +290,7 @@ void Timeline::ensure_groups() {
         range_valid_ = false;
         user_navigated_ = false;
         auto_fit_ = true;
+        layout_dirty_ = true;
     }
     while (groups_.size() < ns) {
         order_.push_back(static_cast<uint32_t>(groups_.size()));
@@ -302,16 +332,16 @@ void Timeline::classify_tracks(uint32_t si, GroupState& g) {
 
 bool Timeline::geom_of(uint32_t ti, TrackGeom& out) const {
     if (ti >= geom_.size() || ti >= m_.tracks().size()) return false;
-    if (geom_[ti].frame == frame_) {
+    if (geom_[ti].frame == layout_gen_) {
         out = geom_[ti];
         return true;
     }
     const uint32_t si = m_.track(ti).stream;
     if (si >= groups_.size()) return false;
     const GroupState& g = groups_[si];
-    if (g.layout_frame != frame_) return false;
+    if (g.layout_gen != layout_gen_) return false;
     out = TrackGeom{};
-    out.frame = frame_;
+    out.frame = layout_gen_;
     if (g.layout_collapsed) {
         out.header_y = out.lanes_y = g.collapsed_y;
         out.collapsed = true;
@@ -386,15 +416,63 @@ void Timeline::pack_fibers(uint32_t si, GroupState& g) {
         g.fiber_rows[r].push_back(fibers[k]);
         const int64_t prev = g.row_prefix_end[r].empty() ? kTimeMin : g.row_prefix_end[r].back();
         g.row_prefix_end[r].push_back(std::max(prev, iv[k].end));
-        uint32_t lanes = static_cast<uint32_t>(t.lanes().size() + t.overflow_lanes().size());
-        for (const Zone& z : t.open_zones()) lanes = std::max<uint32_t>(lanes, uint32_t(z.depth) + 1);
+        uint32_t lanes = static_cast<uint32_t>(std::min<size_t>(t.lanes().size() + t.overflow_lanes().size(), 32));
+        if (!t.open_zones().empty()) lanes = std::max<uint32_t>(lanes, std::min<uint32_t>(uint32_t(t.open_zones().back().depth) + 1, 32));
         g.row_lanes[r] = std::clamp<uint32_t>(std::max(g.row_lanes[r], lanes), 1, 32);
         g.fiber_life[fibers[k]] = GroupState::FiberLife{iv[k].begin, iv[k].end, r};
     }
     g.pack_cost_ns = monotonic_ns() - now;
 }
 
+uint32_t Timeline::depth_rows(const Track& t) const {
+    size_t nl = t.lanes().size();
+    // Open zones are sorted by strictly increasing depth (TraceModel): the last one is the deepest. Their rows are
+    // capped like closed zones (deeper ones go to the overflow rows there): a single OpenZone record at depth 65535
+    // must not add 65536 rows to the layout.
+    if (!t.open_zones().empty())
+        nl = std::max<size_t>(nl, std::min<size_t>(size_t(t.open_zones().back().depth) + 1, m_.options().max_depth));
+    if (settings.max_depth_shown > 0) nl = std::min<size_t>(nl, settings.max_depth_shown);
+    return static_cast<uint32_t>(nl);
+}
+
+uint64_t Timeline::layout_signature() const {
+    // Inputs of the layout that change by user action or rarely, O(streams): a change rebuilds the layout at once.
+    // Data-driven changes (new tracks, deeper lanes, open zones, fiber packing) are picked up by the periodic rebuild
+    // (build_layout).
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&](uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ull;
+    };
+    mix(m_.streams().size());
+    mix(order_.size());
+    for (uint32_t si : order_) {
+        mix(si);
+        if (si >= groups_.size()) continue;
+        const GroupState& g = groups_[si];
+        mix(uint64_t(g.visible) | uint64_t(g.collapsed) << 1 | uint64_t(g.fibers_collapsed) << 2 |
+            uint64_t(g.counters_collapsed) << 3);
+    }
+    mix(uint64_t(settings.show_empty_tracks) | uint64_t(settings.max_depth_shown) << 1 | uint64_t(settings.max_fiber_rows) << 33);
+    for (float f : {lane_h_, header_h_, proc_h_, frame_h_, counter_h_}) mix(uint64_t(std::lround(f * 16)));
+    return h;
+}
+
 void Timeline::build_layout() {
+    // The layout has a row per thread track: with hundreds of thousands of tracks (thread churn over a long run)
+    // rebuilding it costs milliseconds. It is rebuilt at once when something the user controls changed, every frame
+    // while that is cheap, and otherwise at most every max(100 ms, 20 x its cost) so that live data (new tracks,
+    // deeper lanes) shows up shortly while idle frames stay cheap.
+    const uint64_t now = monotonic_ns();
+    const uint64_t sig = layout_signature();
+    const bool forced = layout_dirty_ || sig != layout_sig_ || rows_.empty();
+    // (Fiber packing and track classification only advance here too, so the rows always match them.)
+    if (!forced && layout_cost_ns_ > 1000000ull && now - layout_ns_ < std::max<uint64_t>(100000000ull, layout_cost_ns_ * 20))
+        return;
+    layout_dirty_ = false;
+    layout_sig_ = sig;
+    layout_ns_ = now;
+    if (++layout_gen_ == 0) layout_gen_ = 1;
     rows_.clear();
     float y = 0;
     const float gap = std::round(lane_h_ * 0.3f);
@@ -404,10 +482,10 @@ void Timeline::build_layout() {
         const Stream& s = m_.stream(si);
         if (!g.visible) continue;
         const float proc_y = y;
-        rows_.push_back(Row{RowType::ProcHeader, y, proc_h_, si, 0, 0});
+        rows_.push_back(Row{RowType::ProcHeader, y, proc_h_, si, 0, 0, 0});
         y += proc_h_;
         classify_tracks(si, g);
-        g.layout_frame = frame_;
+        g.layout_gen = layout_gen_;
         g.layout_collapsed = g.collapsed;
         g.layout_fibers_collapsed = false;
         g.row_y.clear();
@@ -418,10 +496,11 @@ void Timeline::build_layout() {
             continue;
         }
         for (uint32_t i = 0; i < s.frame_sets().size(); ++i) {
-            rows_.push_back(Row{RowType::FrameSet, y, frame_h_, si, i, 0});
+            rows_.push_back(Row{RowType::FrameSet, y, frame_h_, si, i, 0, 0});
             y += frame_h_;
         }
-        // Thread (and custom) tracks.
+        // Thread (and custom) tracks: a header row and one row holding all their lanes (depth lanes, then the
+        // overflow rows), of which only the visible lanes are drawn.
         for (uint32_t ti : g.thread_tracks) {
             const Track& t = m_.track(ti);
             if (t.is_fiber()) continue;
@@ -430,39 +509,35 @@ void Timeline::build_layout() {
                 continue;
             }
             TrackGeom& tg = geom_[ti];
-            tg.frame = frame_;
-            rows_.push_back(Row{RowType::TrackHeader, y, header_h_, si, ti, 0});
+            tg.frame = layout_gen_;
+            rows_.push_back(Row{RowType::TrackHeader, y, header_h_, si, ti, 0, 0});
             tg.header_y = y + header_h_ * 0.5f;
             y += header_h_;
             tg.lanes_y = y;
             if (track_collapsed_[ti]) {
                 tg.lanes = 0;
+                tg.overflow = 0;
                 tg.collapsed = true;
                 continue;
             }
             tg.collapsed = false;
-            size_t nl = t.lanes().size();
-            for (const Zone& z : t.open_zones()) nl = std::max<size_t>(nl, size_t(z.depth) + 1);
-            if (settings.max_depth_shown > 0) nl = std::min<size_t>(nl, settings.max_depth_shown);
-            tg.lanes = static_cast<uint32_t>(nl);
-            for (size_t d = 0; d < nl; ++d) {
-                rows_.push_back(Row{RowType::Lane, y, lane_h_, si, ti, int32_t(d)});
-                y += lane_h_;
-            }
+            const uint32_t nl = depth_rows(t);
             // With a depth limit the overflow rows are hidden too (they are counted in the "+N deeper" hint).
-            const size_t n_over = settings.max_depth_shown > 0 ? 0 : t.overflow_lanes().size();
-            for (size_t o = 0; o < n_over; ++o) {
-                rows_.push_back(Row{RowType::Lane, y, lane_h_, si, ti, -1 - int32_t(o)});
-                y += lane_h_;
+            const uint32_t n_over = settings.max_depth_shown > 0 ? 0 : static_cast<uint32_t>(t.overflow_lanes().size());
+            tg.lanes = nl;
+            tg.overflow = n_over;
+            if (nl + n_over > 0) {
+                rows_.push_back(Row{RowType::Lanes, y, lane_h_ * float(nl + n_over), si, ti, int32_t(nl), nl + n_over});
+                y += lane_h_ * float(nl + n_over);
             }
-            rows_.push_back(Row{RowType::Gap, y, 3, si, ti, 0});
+            rows_.push_back(Row{RowType::Gap, y, 3, si, ti, 0, 0});
             y += 3;
         }
         // Fibers, packed into a bounded number of rows.
         pack_fibers(si, g);
         if (!g.fiber_rows.empty()) {
             const float hdr_y = y;
-            rows_.push_back(Row{RowType::FiberHeader, y, header_h_, si, 0, 0});
+            rows_.push_back(Row{RowType::FiberHeader, y, header_h_, si, 0, 0, 0});
             y += header_h_;
             if (g.fibers_collapsed) {
                 g.layout_fibers_collapsed = true;
@@ -470,21 +545,21 @@ void Timeline::build_layout() {
             } else {
                 for (uint32_t r = 0; r < g.fiber_rows.size(); ++r) {
                     const float h = lane_h_ * float(g.row_lanes[r]);
-                    rows_.push_back(Row{RowType::FiberRow, y, h, si, r, 0});
+                    rows_.push_back(Row{RowType::FiberRow, y, h, si, r, 0, 0});
                     g.row_y.push_back(y);
                     y += h;
                 }
-                rows_.push_back(Row{RowType::Gap, y, 3, si, 0, 0});
+                rows_.push_back(Row{RowType::Gap, y, 3, si, 0, 0, 0});
                 y += 3;
             }
         }
         // Counter plots.
         if (!s.counters().empty()) {
-            rows_.push_back(Row{RowType::CounterHeader, y, header_h_, si, 0, 0});
+            rows_.push_back(Row{RowType::CounterHeader, y, header_h_, si, 0, 0, 0});
             y += header_h_;
             if (!g.counters_collapsed) {
                 for (uint32_t i = 0; i < s.counters().size(); ++i) {
-                    rows_.push_back(Row{RowType::Counter, y, counter_h_, si, i, 0});
+                    rows_.push_back(Row{RowType::Counter, y, counter_h_, si, i, 0, 0});
                     y += counter_h_;
                 }
             }
@@ -492,6 +567,7 @@ void Timeline::build_layout() {
         y += gap;
     }
     content_h_ = y;
+    layout_cost_ns_ = monotonic_ns() - now;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -546,12 +622,12 @@ void Timeline::handle_input(const ImVec2& amin, const ImVec2& amax, bool hovered
         if (!dragging_) return;
         if (offset_drag_stream_ != kNone && offset_drag_stream_ < m_.streams().size()) {
             m_.set_user_offset(offset_drag_stream_,
-                               sat_add(offset_drag_start_, static_cast<int64_t>(std::llround(double(dx) * npp_))));
+                               sat_add(offset_drag_start_, sat_llround(double(dx) * npp_)));
             ImGui::SetTooltip("time offset %s", format_duration_precise(m_.stream(offset_drag_stream_).user_offset_ns).c_str());
         } else if (range_mode) {
             set_range(t_of(drag_start_.x), t_of(std::clamp(mp.x, amin.x, amax.x)));
         } else {
-            start_ = sat_sub(drag_start_view_, static_cast<int64_t>(std::llround(double(dx) * npp_)));
+            start_ = sat_sub(drag_start_view_, sat_llround(double(dx) * npp_));
             ImGui::SetScrollY(std::max(0.0f, drag_start_scroll_ - dy));
             if (std::fabs(dx) > 3) {
                 user_navigated_ = true;
@@ -568,12 +644,13 @@ void Timeline::handle_input(const ImVec2& amin, const ImVec2& amax, bool hovered
                 case Hover::Kind::Zone: select(hover_.ref, false); break;
                 case Hover::Kind::Merged:
                 case Hover::Kind::Instants:
-                case Hover::Kind::Messages:
+                case Hover::Kind::Messages: {
                     user_navigated_ = true;
                     follow_live = false;
-                    zoom_to(hover_.t0 - (hover_.t1 - hover_.t0) / 10 - 50, hover_.t1 + (hover_.t1 - hover_.t0) / 10 + 50,
-                            true);
+                    const int64_t pad = sat_add(sat_sub(hover_.t1, hover_.t0) / 10, 50);
+                    zoom_to(sat_sub(hover_.t0, pad), sat_add(hover_.t1, pad), true);
                     break;
+                }
                 case Hover::Kind::None: selected_ = {}; break;
                 default: break;
             }
@@ -583,7 +660,7 @@ void Timeline::handle_input(const ImVec2& amin, const ImVec2& amax, bool hovered
         } else if (drag_button_ == 1) {
             range_valid_ = false;
         }
-    } else if (range_mode && range_valid_ && range_t1_ - range_t0_ < static_cast<int64_t>(npp_ * 2)) {
+    } else if (range_mode && range_valid_ && sat_sub(range_t1_, range_t0_) < sat_llround(npp_ * 2)) {
         range_valid_ = false;  // a degenerate range is not useful
     }
     drag_button_ = -1;

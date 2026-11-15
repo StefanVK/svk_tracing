@@ -63,6 +63,10 @@ struct StatsRow {
     double mean_ns() const { return count ? double(total_ns) / double(count) : 0.0; }
 };
 
+// Changes whenever range statistics over timeline times may change without the parameters changing: zones added or
+// evicted, or a process moved on the timeline (user offset, alignment). O(streams).
+uint64_t stats_data_version(const reader::TraceModel& m);
+
 class StatsJob {
 public:
     struct Params {
@@ -83,7 +87,7 @@ public:
     const Params& result_params() const { return result_params_; }
     const std::vector<StatsRow>& results() const { return results_; }
     uint64_t zones_in_results() const { return result_zones_; }
-    uint64_t data_version() const { return data_version_; }   // model zone count when started
+    uint64_t data_version() const { return data_version_; }   // stats_data_version() when started
     double last_duration_ms() const { return last_ms_; }
 
 private:
@@ -149,7 +153,11 @@ private:
 struct MessageRow {
     int64_t t_tl = 0;
     uint32_t stream = 0;
-    uint64_t index = 0;  // index into Stream::messages()
+    uint64_t index = 0;  // position in Stream::messages() when indexed (a hint: see MessageIndex::resolve)
+    // Identity of the message (positions shift when late messages are merged in or old blocks are evicted).
+    int64_t t_local = 0;
+    uint32_t track = 0;
+    uint32_t hash = 0;
 };
 
 class MessageIndex {
@@ -163,6 +171,10 @@ public:
     uint64_t total_messages() const { return seen_total_; }
     // Row closest to a timeline time (for "jump to time" from the timeline); returns rows().size() if empty.
     size_t row_near(int64_t t_tl) const;
+    // The message a row refers to, or nullptr if it is gone (evicted). Rows store positions, which shift when late
+    // messages are merged in or front blocks are evicted until the next (throttled) rebuild: a row whose position
+    // no longer holds its message is looked up by time, so the panel never shows another message's data.
+    static const reader::LogMessage* resolve(const reader::TraceModel& m, const MessageRow& r);
 
 private:
     uint64_t signature(const reader::TraceModel& m) const;

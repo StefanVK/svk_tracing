@@ -38,8 +38,9 @@ void WireEncoder::end_msg(size_t token) {
     if (!w.end_message(token) && opts_.file_stream_prefix) out_.resize(token - 4);  // drop the prefix too
 }
 
+// Every text gets a real StringDef, the empty one too: id 0 means "none" (PROTOCOL 1), so an empty runtime name
+// would fall back to the loc's name and an empty arg key would reference an undefined string.
 uint32_t WireEncoder::intern(std::string_view s) {
-    if (s.empty()) return 0;
     std::string key(s);
     auto it = strings_.find(key);
     if (it != strings_.end()) return it->second;
@@ -68,9 +69,10 @@ uint32_t WireEncoder::ensure_loc(uint32_t loc) {
         loc_sent_[loc] = 2;
         return 0;
     }
+    // Optional loc fields: 0 = none when empty (as the Python client does); the name is always defined.
     const uint32_t name = intern(e.name ? e.name : "");
-    const uint32_t fn = intern(e.function ? e.function : "");
-    const uint32_t file = intern(e.file ? e.file : "");
+    const uint32_t fn = e.function && *e.function ? intern(e.function) : 0;
+    const uint32_t file = e.file && *e.file ? intern(e.file) : 0;
     size_t tok = begin_msg(Msg::SourceLocDef);
     Writer w(out_);
     w.u32(loc);

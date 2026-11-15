@@ -9,6 +9,7 @@
 #include "png.hpp"
 #include "synth.hpp"
 #include "timeline.hpp"
+#include "timeline_util.hpp"
 
 #include "../../tests/reader/builder.hpp"  // wire message builder (header-only)
 
@@ -16,6 +17,7 @@
 #include <svkt/reader/platform.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <map>
 #include <set>
@@ -256,8 +258,10 @@ TEST_CASE("realtime synthetic data follows the consumer clock") {
     so.streams = 2;
     so.threads = 3;
     so.gap_scale = 4;
-    SynthGenerator gen(so, [&](uint32_t sid, std::vector<uint8_t>&& b) { m.feed(src, sid, b.data(), b.size()); });
+    // Read before the generator anchors its stream time (in its constructor) to the consumer clock: construction can
+    // take milliseconds (sanitizer builds).
     const int64_t t0 = int64_t(monotonic_ns());
+    SynthGenerator gen(so, [&](uint32_t sid, std::vector<uint8_t>&& b) { m.feed(src, sid, b.data(), b.size()); });
     gen.step_until(300000000);  // pretend 300 ms have passed
     m.ingest_all();
     REQUIRE(m.streams().size() == 2);
@@ -418,4 +422,93 @@ TEST_CASE("timeline flow cache follows live flow points incrementally") {
     // Eviction / clear renumber flow points: the cache starts over.
     m.clear();
     CHECK(tl.flows_of(ref).empty());
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Round 3 regressions
+// ---------------------------------------------------------------------------------------------------------------
+TEST_CASE("overflow-safe time helpers") {
+    CHECK(sat_llround(1e30) == INT64_MAX);
+    CHECK(sat_llround(-1e30) == INT64_MIN);
+    CHECK(sat_llround(std::nan("")) == 0);
+    CHECK(sat_llround(-2.5) == -3);
+    CHECK(mid_point(INT64_MIN, INT64_MAX) == -1);
+    CHECK(mid_point(INT64_MAX, INT64_MAX) == INT64_MAX);
+    CHECK(mid_point(-7, 4) == -2);
+    CHECK(sat_mul(4611686018427387904ll, 2) == INT64_MAX);
+    CHECK(sat_mul(-4611686018427387904ll, 3) == INT64_MIN);
+    CHECK(sat_mul(-12345, 1000) == -12345000);
+    // UTF-8 prefixes never split a character.
+    const std::string s = "a\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80z";  // a, e-acute, euro, emoji, z
+    CHECK(utf8_prefix_bytes(s, 0) == 0);
+    CHECK(utf8_prefix_bytes(s, 1) == 1);
+    CHECK(utf8_prefix_bytes(s, 2) == 3);
+    CHECK(utf8_prefix_bytes(s, 3) == 6);
+    CHECK(utf8_prefix_bytes(s, 4) == 10);
+    CHECK(utf8_prefix_bytes(s, 99) == s.size());
+    CHECK(name_hash(std::string(70000, 'x')) != name_hash(std::string(70001, 'x')));
+}
+
+TEST_CASE("message rows resolve to their own message after late messages shift positions") {
+    namespace P = svkt::proto;
+    using svkt::test::Builder;
+    TraceModel m;
+    const SourceId src = m.add_manual_source("live");
+    Builder b;
+    b.hello(3, 1.0, "msg-domain");
+    b.clock(0, 0, 1700000000000000000ull);
+    b.clock(4000000000ull, 4000000000ull, 1700000004000000000ull);
+    b.track(1, P::TrackKind::Thread, "camera", 1);
+    b.track(2, P::TrackKind::Thread, "worker", 2);
+    b.begin_events(1);
+    for (int i = 0; i < 2000; ++i) b.message(uint64_t(i) * 1000 + 500, "camera " + std::to_string(i));
+    b.end_events();
+    m.feed(src, 0, b.out.data(), b.out.size());
+    m.ingest_all();
+    MessageIndex mi;
+    for (int i = 0; i < 100000 && (mi.rows().empty() || mi.building()); ++i) mi.update(m, 1000.0, 0);
+    REQUIRE(mi.rows().size() == 2000);
+    // The second thread's batch arrives later (normal per-thread batching), interleaved in time: positions shift.
+    Builder c;
+    c.begin_events(2);
+    for (int i = 0; i < 2000; ++i) c.message(uint64_t(i) * 1000 + 100, "worker " + std::to_string(i));
+    c.end_events();
+    m.feed(src, 0, c.out.data(), c.out.size());
+    m.ingest_all();
+    const Stream& st = m.stream(0);
+    REQUIRE(st.messages().size() == 4000);
+    size_t moved = 0;
+    for (size_t i = 0; i < mi.rows().size(); ++i) {
+        const MessageRow& r = mi.rows()[i];
+        if (r.index < st.messages().size() && st.messages()[r.index].t != r.t_local) ++moved;
+        const LogMessage* lm = MessageIndex::resolve(m, r);
+        REQUIRE(lm != nullptr);
+        CHECK(lm->t == r.t_local);
+        CHECK(lm->track == r.track);
+        CHECK(m.message_text(0, *lm) == "camera " + std::to_string(i));
+    }
+    CHECK(moved > 1000);  // the stale positions really point at other messages
+    // The next rebuild picks the new messages up.
+    for (int i = 0; i < 100000 && (mi.building() || mi.rows().size() != 4000); ++i) mi.update(m, 1000.0, 0);
+    CHECK(mi.rows().size() == 4000);
+}
+
+TEST_CASE("statistics data version follows process time offsets") {
+    Loaded L;
+    SynthOptions so;
+    so.zones = 5000;
+    so.streams = 2;
+    load_synth(L, so);
+    const uint64_t v0 = stats_data_version(L.m);
+    CHECK(stats_data_version(L.m) == v0);
+    L.m.set_user_offset(0, 3600000000000ll);
+    CHECK(stats_data_version(L.m) != v0);
+    L.m.set_user_offset(0, 0);
+    CHECK(stats_data_version(L.m) == v0);
+    StatsJob job;
+    StatsJob::Params params;
+    params.t0 = L.m.timeline_first();
+    params.t1 = L.m.timeline_last();
+    job.start(L.m, params);
+    CHECK(job.data_version() == v0);
 }
