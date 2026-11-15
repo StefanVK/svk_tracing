@@ -5,9 +5,11 @@ Chrome export names)."""
 
 import _thread
 import asyncio
+import faulthandler
 import gc
 import json
 import os
+import signal
 import socket
 import struct
 import sys
@@ -108,6 +110,122 @@ class ReentrancyTests(TracerTestCase):
                 with self.assertRaises(_core._Reentrant):
                     tr.stats()
         run_with_timeout(self, body)
+
+    def test_code_run_right_after_acquire_or_before_release_does_not_deadlock(self):
+        # The interpreter runs signal handlers (and, from 3.12, GC finalizers) at
+        # the eval-breaker check right after the underlying acquire() returns and
+        # right before release() is called, i.e. while the thread holds the lock
+        # but has not yet (or no longer) recorded itself as inside it. Such code
+        # must still see itself as re-entrant: registering a new call site
+        # (loc_lock) or draining (tier lock) there must not block on the lock.
+        tr = _core.current_tracer()
+        ran = []
+
+        class EvalBreakerLock:
+            """Stands in for threading.Lock: runs instrumentation at exactly the
+            points where the eval breaker would."""
+
+            def __init__(self, real, tag):
+                self.real = real
+                self.tag = tag
+                self.busy = False
+
+            def handler(self, where):
+                # Only on the test thread (the server thread takes the tier lock too).
+                if self.busy or threading.current_thread().name != "svkt-test-worker":
+                    return
+                self.busy = True
+                try:
+                    ran.append((self.tag, where))
+                    svkt.instant("%s %s %d" % (self.tag, where, len(ran)))   # new call site
+                    svkt.message("handler message %d" % len(ran))
+                    tr.drain()
+                finally:
+                    self.busy = False
+
+            def acquire(self, blocking=True, timeout=-1):
+                ok = self.real.acquire(blocking, timeout)
+                if ok:
+                    self.handler("after-acquire")
+                return ok
+
+            def release(self):
+                self.handler("before-release")
+                self.real.release()
+
+            def locked(self):
+                return self.real.locked()
+
+        real_loc, real_tier = tr.loc_lock._lock, tr.lock._lock
+        tr.loc_lock._lock = EvalBreakerLock(real_loc, "loc")
+        tr.lock._lock = EvalBreakerLock(real_tier, "tier")
+        tr.intake_limit = 0     # every append also tries to help draining (try_acquire)
+        try:
+            def body():
+                for i in range(3):
+                    svkt.instant("new call site %d" % i)
+                tr.drain()
+            run_with_timeout(self, body)
+        finally:
+            tr.loc_lock._lock, tr.lock._lock = real_loc, real_tier
+            tr.intake_limit = _core.INTAKE_LIMIT
+        wheres = set(ran)
+        for w in (("loc", "after-acquire"), ("loc", "before-release"),
+                  ("tier", "after-acquire"), ("tier", "before-release")):
+            self.assertIn(w, wheres)
+        self.assertFalse(tr.loc_lock.held_by_me())
+        self.assertFalse(tr.lock.held_by_me())
+        m = self.roundtrip()
+        self.assertEqual(len(m.zones()), 0)
+        self.assertEqual(len(m.of_kind("Instant")), 3 + len(ran))
+        self.assertEqual(len(m.of_kind("Message")), len(ran))
+
+    @unittest.skipUnless(hasattr(signal, "setitimer"), "needs POSIX interval timers")
+    def test_signal_handler_registering_call_sites_never_deadlocks(self):
+        # Real SIGALRM every 200 us; the handler registers new call sites while
+        # the main thread does the same (each holds loc_lock for microseconds).
+        # Before the fix this hung within about a second. A hang kills the run
+        # through faulthandler (a signal handler can only run on the main thread,
+        # so the hang cannot be detected from another thread).
+        tr = _core.current_tracer()
+        hits = [0, 0]   # signals, signals that found loc_lock held by this thread
+        in_handler = [False]
+
+        def handler(signum, frame):
+            if in_handler[0]:
+                return      # a slow machine must not stack handlers until RecursionError
+            in_handler[0] = True
+            try:
+                record()
+            finally:
+                in_handler[0] = False
+
+        def record():
+            hits[0] += 1
+            if tr.loc_lock.locked():
+                hits[1] += 1
+            # a never-seen call site per signal (what instrumentation at a new
+            # site does: register_loc under loc_lock)
+            tr.register_loc(("sig", hits[0]), "sig", "handler", "file.py", hits[0], 0, 1)
+            svkt.instant("signal")
+
+        faulthandler.dump_traceback_later(60, exit=True)
+        old = signal.signal(signal.SIGALRM, handler)
+        try:
+            signal.setitimer(signal.ITIMER_REAL, 0.0002, 0.0002)
+            t_end = time.monotonic() + 3.0
+            i = 0
+            while time.monotonic() < t_end:
+                i += 1
+                tr.register_loc(("main", i), "m", "f", "file.py", i, 0, 1)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0, 0)
+            signal.signal(signal.SIGALRM, old)
+            faulthandler.cancel_dump_traceback_later()
+        self.assertGreater(hits[0], 100)
+        self.assertGreater(i, 1000)
+        self.assertFalse(tr.loc_lock.held_by_me())
+        self.assertFalse(tr.loc_lock.locked())
 
 
 class NoStallTests(TracerTestCase):
@@ -346,7 +464,14 @@ class BadInputTests(TracerTestCase):
         svkt.plot("huge plot", big)      # not a float: ignored, does not raise
         m = self.roundtrip()
         a = m.zones("huge")[0]["args_d"]
-        self.assertTrue(isinstance(a["big"], str) and a["big"].startswith("0x"))
+        # Interpreters with an int -> str digit limit (3.11+, 3.10.7+) refuse
+        # str() of 10**5000: then hex text; older ones give (truncated) decimal.
+        limit = getattr(sys, "get_int_max_str_digits", lambda: 0)()
+        self.assertIsInstance(a["big"], str)
+        if limit and limit < 5001:
+            self.assertTrue(a["big"].startswith("0x"), a["big"][:20])
+        else:
+            self.assertTrue(a["big"].startswith("1000") and a["big"].isdigit(), a["big"][:20])
         self.assertEqual(a["neg"], str(-(10 ** 30)))
         self.assertEqual(a["u"], (1 << 64) - 1)
         path = os.path.join(self.tmp, "huge.json")
@@ -493,11 +618,84 @@ class TrackChurnTests(TracerTestCase):
         async def main():
             for _ in range(10):
                 await asyncio.gather(*(work(i) for i in range(200)))
-        asyncio.run(main())
-        self.assertTrue(c.wait_for(lambda m: len(m.track_ends) >= 2000, timeout=10, ping_every=0.5))
+
+        # The workload runs on its own thread while this thread keeps reading and
+        # pinging (PROTOCOL 3: a consumer silent for 10 s is closed). In asyncio
+        # debug mode (python -X dev) the workload alone takes several seconds.
+        done = threading.Event()
+        err = []
+
+        def run():
+            try:
+                asyncio.run(main())
+            except BaseException as e:  # noqa: BLE001 - reported below
+                err.append(e)
+            finally:
+                done.set()
+        th = threading.Thread(target=run, name="asyncio-churn", daemon=True)
+        th.start()
+        ok = c.wait_for(lambda m: done.is_set() and len(m.track_ends) >= 2000,
+                        timeout=120, ping_every=0.5)
+        th.join(5)
+        if err:
+            raise err[0]
+        self.assertTrue(done.is_set(), "asyncio workload did not finish")
+        self.assertFalse(c.closed, "consumer was disconnected")
+        self.assertTrue(ok, "only %d track ends" % len(c.model.track_ends))
         enc = tr.server._consumer.encoder
         self.assertLess(len(enc._tracks_sent), 100)
         self.assertLess(len(tr.task_fibers), 10)
+
+    def test_empty_open_zone_set_after_track_end_does_not_redefine_the_track(self):
+        # A track whose OpenZone set was streamed and which then ends (TrackEnd
+        # streamed, track forgotten) before the next open-zone pass gets the "none
+        # open any more" set after its TrackEnd. That set must not define the
+        # track again (TrackDef after TrackEnd; ended tracks would pile up in the
+        # encoder's memo under fiber churn).
+        old_interval = _server.OPEN_ZONE_INTERVAL_S
+        _server.OPEN_ZONE_INTERVAL_S = 1.0     # TrackEnd reliably lands between two passes
+        self.addCleanup(setattr, _server, "OPEN_ZONE_INTERVAL_S", old_interval)
+        self.restart(stream_interval_ms=5)
+        tr = _core.current_tracer()
+        c = Consumer(svkt.port())
+        self.addCleanup(c.close)
+        self.assertTrue(c.wait_for(history_done))
+        opened = threading.Event()
+        release = threading.Event()
+        track = []
+
+        def worker():
+            track.append(tr.thread_ctx().track)
+            with svkt.zone("held open"):
+                opened.set()
+                release.wait(10)
+        th = threading.Thread(target=worker, name="short-lived")
+        th.start()
+        try:
+            self.assertTrue(opened.wait(5))
+            tid = track[0]
+            self.assertTrue(c.wait_for(lambda m: m.open_sets.get(tid), timeout=5, ping_every=0.5))
+        finally:
+            release.set()
+            th.join(5)
+
+        def end_index(m):
+            for i, msg in enumerate(m.messages):
+                if msg["type"] == "TrackEnd" and msg["track_id"] == tid:
+                    return i
+            return None
+
+        def empty_set_after_end(m):
+            i = end_index(m)
+            return i is not None and any(
+                msg["type"] == "Events" and msg["track_id"] == tid and not msg["records"]
+                for msg in m.messages[i + 1:])
+        self.assertTrue(c.wait_for(empty_set_after_end, timeout=10, ping_every=0.5))
+        later = c.model.messages[end_index(c.model) + 1:]
+        self.assertEqual([m for m in later if m["type"] == "TrackDef" and m["track_id"] == tid], [])
+        self.assertEqual(c.model.open_sets.get(tid), [])
+        self.assertEqual(c.model.undefined, [])
+        self.assertNotIn(tid, tr.server._consumer.encoder._tracks_sent)
 
     def test_ended_thread_metadata_kept_while_records_are_retained(self):
         tr = _core.current_tracer()

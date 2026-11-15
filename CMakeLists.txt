@@ -6,15 +6,22 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+# Only a standalone build picks a default build type; an embedding project
+# (add_subdirectory) keeps its own.
+if(PROJECT_IS_TOP_LEVEL AND NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
 endif()
 
-option(SVKT_BUILD_VIEWER   "Build the Dear ImGui viewer" ON)
-option(SVKT_BUILD_TOOLS    "Build the svkt CLI" ON)
-option(SVKT_BUILD_TESTS    "Build tests" ON)
-option(SVKT_BUILD_EXAMPLES "Build examples" ON)
-option(SVKT_BUILD_BENCH    "Build benchmarks" ON)
+# Everything beyond the libraries (svkt::svkt, svkt::reader) is built by default
+# only in a standalone build. Embedded via add_subdirectory these default to OFF,
+# so the application's configure downloads nothing (doctest, Dear ImGui and GLFW
+# are fetched only for tests / the viewer) and its solution gains no extra
+# projects; set any of them ON before add_subdirectory to get that component.
+option(SVKT_BUILD_VIEWER   "Build the Dear ImGui viewer" ${PROJECT_IS_TOP_LEVEL})
+option(SVKT_BUILD_TOOLS    "Build the svkt CLI" ${PROJECT_IS_TOP_LEVEL})
+option(SVKT_BUILD_TESTS    "Build tests" ${PROJECT_IS_TOP_LEVEL})
+option(SVKT_BUILD_EXAMPLES "Build examples" ${PROJECT_IS_TOP_LEVEL})
+option(SVKT_BUILD_BENCH    "Build benchmarks" ${PROJECT_IS_TOP_LEVEL})
 
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)

@@ -69,6 +69,19 @@ class ChromeTests(TracerTestCase):
         self.assertIn("wthread", thread_names.values())
         fiber_tids = [t for t, n in thread_names.items() if n.startswith("fiber: ")]
         self.assertEqual(len(fiber_tids), 1)
+        # PROTOCOL 9 metadata keys (shared with the C++ library and the reader).
+        labels = names[("process_labels", 0)]
+        self.assertIn("svkt_origin_monotonic_ns", labels)
+        self.assertNotIn("svkt_origin_ticks", labels)
+        for e in meta:
+            if e["name"] != "thread_name":
+                continue
+            a = e["args"]
+            self.assertRegex(a["track_id"], r"^0x[0-9a-f]{16}$")
+            self.assertIn(a["track_kind"], ("thread", "fiber", "custom"))
+            self.assertIsInstance(a["os_thread_id"], int)
+            if a["track_kind"] == "fiber":
+                self.assertEqual(a["os_thread_id"], 0)
 
         by_name = {}
         for e in evs:
@@ -86,6 +99,9 @@ class ChromeTests(TracerTestCase):
         self.assertEqual(by_name["q"][0]["args"], {"q": 2.5})
         msg = [e for e in evs if e.get("cat") == "message"][0]
         self.assertEqual((msg["ph"], msg["s"], msg["args"]["text"]), ("i", "t", "log line"))
+        self.assertIn(msg["args"]["level"], ("detail", "normal", "important", "critical"))
+        self.assertIn(outer["cat"], ("detail", "normal", "important", "critical"))
+        self.assertEqual(by_name["q"][0]["cat"], "counter")
         frame = [e for e in evs if e.get("cat") == "frame"][0]
         self.assertEqual((frame["ph"], frame["s"], frame["name"]), ("i", "p", "cam"))
         flows = [e for e in evs if e.get("cat") == "svkt.flow"]

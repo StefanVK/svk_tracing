@@ -21,10 +21,12 @@ Concurrency model
   as well: contexts go through ``Tracer._new_ctxs``, track ends travel as
   pseudo-records through the intake; both are applied by the next drain,
   before the records that refer to them.
-* The lock is not re-entrant but knows its owner, so instrumentation that runs
+* The lock is not re-entrant but knows which threads are inside it (marked
+  before acquiring, unmarked after releasing), so instrumentation that runs
   inside a locked section on the same thread (a ``__del__`` / weakref callback
-  triggered by the cyclic GC, a signal handler) never deadlocks: it skips the
-  locked work instead (see ``_TracerLock``).
+  triggered by the cyclic GC, a signal handler), including right after the
+  acquire or right before the release, never deadlocks: it skips the locked
+  work instead (see ``_TracerLock``).
 * Anything that reads the tiers (snapshots, live streaming, stats) drains the
   intake first, inside the same critical section, so it sees every record
   that was appended before it started.
@@ -111,49 +113,74 @@ class _Reentrant(Exception):
 
 
 class _TracerLock:
-    """The tracer lock: a plain (non-reentrant, C) lock that records its owner.
+    """The tracer lock: a plain (non-reentrant, C) lock that knows which threads
+    are inside it.
 
     Python code can run inside any locked section on the same thread: the
     cyclic GC runs ``__del__`` methods and weakref callbacks on whatever thread
-    allocates, and signal handlers run between bytecodes of the main thread. If
-    such code records an SVKT event, a blocking re-acquire would deadlock this
-    thread and then every application thread. Callers on paths reachable from
+    allocates, and signal handlers (and, from 3.12, finalizers) run at the
+    eval-breaker check right after any call returns, so also between the
+    underlying ``acquire()`` returning and the next statement. If such code
+    records an SVKT event, a blocking re-acquire would deadlock this thread and
+    then every application thread. Callers on paths reachable from
     instrumentation therefore either ``try_acquire`` (never waits) or check
     ``held_by_me`` first; ``with lock`` raises ``_Reentrant`` instead of
-    deadlocking."""
-    __slots__ = ("_lock", "owner")
+    deadlocking.
+
+    A thread is marked in ``_inside`` *before* it acquires the lock and unmarked
+    only *after* it released it, so there is no window in which it holds the
+    lock while ``held_by_me()`` is False (code running in the windows around the
+    acquire/release merely sees itself as re-entrant and skips its locked
+    work). Each thread only adds and removes its own ident (atomic set
+    operations, also on free-threaded builds), so threads never clobber each
+    other's mark."""
+    __slots__ = ("_lock", "_inside")
 
     def __init__(self):
         self._lock = threading.Lock()
-        self.owner = 0
+        self._inside = set()
 
     def held_by_me(self):
-        return self.owner == _get_ident()
+        return _get_ident() in self._inside
 
     def locked(self):
         return self._lock.locked()
 
     def try_acquire(self):
-        if not self._lock.acquire(False):
+        me = _get_ident()
+        inside = self._inside
+        if me in inside:
             return False
-        self.owner = _get_ident()
-        return True
+        inside.add(me)
+        try:
+            if self._lock.acquire(False):
+                return True
+        except BaseException:
+            inside.discard(me)
+            raise
+        inside.discard(me)
+        return False
 
     def release(self):
-        self.owner = 0
         self._lock.release()
+        self._inside.discard(_get_ident())
 
     def __enter__(self):
         me = _get_ident()
-        if self.owner == me:
+        inside = self._inside
+        if me in inside:
             raise _Reentrant()
-        self._lock.acquire()
-        self.owner = me
+        inside.add(me)
+        try:
+            self._lock.acquire()
+        except BaseException:   # e.g. KeyboardInterrupt while waiting
+            inside.discard(me)
+            raise
         return self
 
     def __exit__(self, et, ev, tb):
-        self.owner = 0
         self._lock.release()
+        self._inside.discard(_get_ident())
         return False
 
 

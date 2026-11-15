@@ -8,9 +8,14 @@
 // Loss/duplication-free under concurrent recording and demotion: records only ever move
 // "forward" (thread's writing chunk -> tier-0 FIFO -> tier-1 demotion chunk -> tier-1 FIFO ->
 // tier-2 ...), and the snapshot visits the sources in exactly that order, listing each source
-// just before copying it. A record that moves while the snapshot runs is therefore seen at least
+// just before copying it (tier k's FIFO and demotion chunk in one consistent cut, see
+// take_snapshot). A record that moves while the snapshot runs is therefore seen at least
 // once; repeats are removed by (source thread, seq) deduplication. Records created after the
 // snapshot passed their source are not included (the snapshot is "as of" roughly its start).
+//
+// A chunk recycled between listing and copying loses its records below the next tier's
+// min_level; the chunks of its tier copied before it (older) are then aged in the snapshot the
+// same way, so no tier has a silent hole in the middle of its retained range.
 //
 // The result is ordered for emission: oldest tier first (FIFO oldest -> newest, then the
 // tier's demotion chunk), then tier 0, then the threads' current chunks.
@@ -48,6 +53,7 @@ struct Snapshot {
     uint64_t records = 0;
     uint64_t duplicates = 0;
     uint64_t chunks_missed = 0;  // chunks recycled between listing and pinning (data moved on)
+    uint64_t records_aged = 0;   // copied records dropped to keep each tier contiguous (see take_snapshot)
 };
 
 // Returns false if the library was never initialized.
@@ -77,7 +83,11 @@ struct ChunkRef {
 // Current (writing) chunks of all threads.
 std::vector<ChunkRef> list_writing(Global& g);
 // FIFO of `tier`, oldest first (listed in bounded batches; never holds the pool lock long).
-std::vector<ChunkRef> list_fifo(Global& g, uint32_t tier);
+// demo (optional) receives the tier's demotion chunk ({kNone, 0} if none) as of the end of the
+// listing, read in the same pool-lock hold as its last batch. `urgent`: take the pool lock like an
+// application thread instead of the polite bulk path (for callers holding a tier mutex, which the
+// service thread may be waiting for; batches stay bounded either way).
+std::vector<ChunkRef> list_fifo(Global& g, uint32_t tier, ChunkRef* demo = nullptr, bool urgent = false);
 // The open demotion chunk of `tier` (>= 1), if any.
 bool demo_chunk(Global& g, uint32_t tier, ChunkRef& out);
 // Pins the chunk, copies its bytes [from, committed) into dst (capacity >= chunk_size), unpins.

@@ -307,7 +307,7 @@ TEST_CASE("incremental statistics match the model's range_statistics") {
             int steps = 0;
             // A tiny budget forces many resumptions (exercises the resume-by-time logic).
             while (!job.advance(L.m, 0.0)) ++steps;
-            if (r.b - r.a > (l - f) / 2) CHECK(steps > 10);
+            if (sat_sub(r.b, r.a) > (l - f) / 2) CHECK(steps > 10);  // saturating: {kTimeMin, kTimeMax}
             StatsOptions so2;
             so2.clip = clip;
             const auto ref = as_map(L.m.range_statistics(r.a == kTimeMin ? kTimeMin : r.a, r.b == kTimeMax ? kTimeMax : r.b, so2));

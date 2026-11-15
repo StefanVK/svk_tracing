@@ -111,7 +111,9 @@ Stats stats();
 ```
 
 Macros (compile to nothing when `SVKT_ENABLED` is 0; `SVKT_MIN_COMPILE_LEVEL`
-strips lower-level zones at compile time). Each macro call site defines a
+strips lower-level zones at compile time; `svkt::coro::TracedPromise` compiles out
+the same way, see 1.8). Explicit API objects (`svkt::Fiber`, `svkt::FiberScope`,
+`svkt::Zone`) and the functions stay functional when `SVKT_ENABLED` is 0. Each macro call site defines a
 `static constinit svkt::SourceLoc` (name, function, file, line, color, level and an
 `std::atomic<uint32_t> id{0}`); the first execution registers it (slow path: short
 mutex, strings copied into a preallocated arena); afterwards one relaxed load.
@@ -162,7 +164,12 @@ Memory model (similar to Perfetto's shared-memory buffer / LTTng sub-buffers):
   activity.
 * `thread_local` state is a **trivially constructible/destructible** pointer +
   state enum `{uninit, active, dead}`. First event on a thread: claim a thread-table
-  slot and a free chunk (short global lock, no allocation). Thread exit is detected
+  slot and a free chunk (short global lock, no allocation by svkt; the thread-exit
+  hook below (`pthread_setspecific` / `FlsSetValue`, first use per thread) can make
+  libc / the OS allocate per-thread key / FLS storage once per thread (glibc for key
+  indices >= 32), and reading the OS thread name costs one syscall
+  (`prctl`/`pthread_getname_np` / `NtQueryInformationThread`) once per thread).
+  Thread exit is detected
   with `pthread_key_create` destructor (Linux) / `FlsAlloc` callback (Windows),
   registered on first use: the current chunk is closed (pushed onto the tier-0
   FIFO, keeping its data), the table slot is marked exited, state = `dead`:
@@ -183,8 +190,11 @@ Memory model (similar to Perfetto's shared-memory buffer / LTTng sub-buffers):
   races with detached threads at exit). `shutdown()` / an `atexit` handler stop the
   server thread. `shutdown()` and the atexit handler may race; exactly one of them
   joins or detaches the service thread.
-* **POSIX `fork()`**: every library mutex is held across `fork()`
-  (`pthread_atfork`), so a child never inherits a lock held by another thread.
+* **POSIX `fork()`**: every library mutex a child can reach is either held across
+  `fork()` (`pthread_atfork`) or never taken in the child, so a child never blocks on
+  a lock held by another parent thread. The server's status and details paths are
+  lock-free, and in a forked child they report no server (port 0, not connected),
+  because the child has no server thread.
   Tracing is disabled for good in the child: no service/server thread, the parent's
   instance id; `init()` returns false and instrumentation is a no-op.
 
@@ -276,9 +286,29 @@ are kept for `TierCoverage`). The last tier simply drops its oldest chunk.
 
 * Normally the **server thread** does this in the background, keeping
   `reserve_chunks` free chunks, so application threads almost never demote.
-* The recycler takes the oldest **unpinned** closed chunk (readers pin chunks while
-  copying); work per chunk is bounded (scan ≤ chunk_size bytes, copy qualifying
-  records) and the global mutex is not held while scanning/copying.
+* Demotion (and moving whole) into tier *k+1* takes strictly the **head** of tier
+  *k*'s FIFO, so every tier stays in time order. Readers pin chunks while copying; the
+  service thread waits for a pinned head (bounded yield loop, no pool lock held),
+  application threads never wait. A pure discard (no record qualifies) may skip a
+  pinned head; such an out-of-order recycle is recorded per tier (`TierState::gap_seq`,
+  `TierState::removed`). Work per chunk is bounded (scan ≤ chunk_size bytes, copy
+  qualifying records) and the global mutex is not held while scanning/copying.
+* An empty chunk is freed only if it is not pinned (checked under the pool lock,
+  where pins are taken); a pinned empty chunk is closed into the FIFO like any other
+  and recycled later at no cost.
+* **Snapshots** (`take_snapshot()`, used by saves and by the streamer's history)
+  read each tier *k ≥ 1* as one cut, in one hold of tier *k*'s mutex: a barrier for
+  in-flight demotions, the FIFO listing plus the demotion chunk's identity, and a
+  staleness decision. Copies from tier *k−1* whose source was recycled while tier *k*
+  removed chunks since before the copy are dropped (and un-deduplicated), so their
+  records are taken from tier *k* as it is at the cut. Copied chunks that precede a
+  recycled one (out-of-order recycle, failed copy) are **aged**: records that
+  qualify for tier *k+1* are kept as tier *k+1* data, the rest are dropped (in the
+  last tier all of them; `Snapshot::records_aged`). Coverage ranges are computed
+  from the chunks finally retained. So no tier has a silent hole. Residual: a tier
+  that turns over completely while the snapshot is still walking it (extreme rates
+  only, e.g. ~20 M events/s from one thread through a 768 KiB last tier) can still
+  leave a hole.
 * O(1) shortcuts (implemented): chunk headers record the levels present, the record
   count and the end-time range. A chunk whose records **all** qualify for the next
   tier **moves whole** into that tier's FIFO (same generation, bytes and owner; the
@@ -393,7 +423,13 @@ exports so they never stall streaming.
 
 **Optional automatic mode (for coroutine types you own):**
 
-* `svkt::coro::TracedPromise<Derived>` mixin: holds a `Fiber`; implements
+* `svkt::coro::TracedPromise<Derived>` mixin — an alias for
+  `BasicTracedPromise<Derived, On>` with
+  `On = SVKT_ENABLED && SVKT_MIN_COMPILE_LEVEL <= Normal` (an alias, not a definition,
+  so translation units built with different switches do not violate the ODR). With
+  `On = false` it only forwards the `svkt_*` hooks: no fiber, nothing recorded,
+  `await_transform` passes the operand through, `svkt_fiber()` is unavailable and
+  `note_wake(handle)` is a no-op. With `On = true` it holds a `Fiber`; implements
   `await_transform` (wraps **every** awaited expression), and wraps the awaiters of
   `initial_suspend`, `yield_value` and `final_suspend`, so the fiber is entered on
   every resumption and left at every suspension. While entered, ordinary
@@ -485,14 +521,24 @@ Used by the viewer and CLI; no GUI dependency.
     equality cannot survive re-mapping across reconnects) are dropped; a zone that
     overlaps a neighbour at the same depth goes to an **overflow lane** (enforces the
     non-overlap invariant instead of trusting producers). CROSS_CONTEXT zones go to
-    the overflow lane.
+    the overflow lane. Depth-lane growth is bounded per model: all tracks together
+    may allocate 65536 lanes plus 4 per zone stored in depth lanes; a zone whose
+    depth would exceed that allowance goes to the overflow rows (still counted and
+    shown, keeping its recorded depth). This bounds memory amplification from hostile
+    input (sparse huge depths); real nesting of thousands of levels is unaffected.
   * compact zone: `{int64 begin, int64 end, u32 name (global interned string id),
     u32 loc, u32 payload_ref (args/flows; 0 = none), u8 level, u8 flags}`;
     args/flows in a per-stream arena.
   * open zones per track (provisional, replaced per OpenZone set / by real Zones).
   * FiberSlices stored as zones in the OS-thread track's lanes (with fiber link).
   * instants, messages, frames: chunked arrays; counters: per series with a
-    min/max/count summary pyramid (blocks of 64 and 4096 samples) for LOD.
+    min/max/count summary pyramid (blocks of 64 and 4096 samples) for LOD. A counter
+    sample is `{t, value, track}` (the global index of the recording track), so
+    per-thread samples of one counter name stay apart (also through save/reload and
+    in the Chrome export). Re-sent duplicates (reconnect, demotion) of instants,
+    messages, frames and counter samples are detected per (track, content, time
+    within tolerance), using a per-type key hash and a sorted index of the stored
+    tail, so many items at the same time stay O(log n) per lookup.
   * flows: flat append-only array `{flow_id, t, track, depth, phase, bound_zone?}`
     + open-addressing map `flow_id → first index` with intrusive next links; binding
     lazily at query time (PROTOCOL §5.4).

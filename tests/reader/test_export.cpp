@@ -6,6 +6,7 @@
 #include <svkt/reader/file.hpp>
 #include <svkt/reader/model.hpp>
 
+#include <clocale>
 #include <cstdio>
 #include <fstream>
 #include <map>
@@ -299,6 +300,16 @@ TEST_CASE("chrome export: valid JSON with all event kinds") {
     CHECK(json.find("\"bp\":\"e\"") != std::string::npos);
     CHECK(json.find("\"svkt_origin_realtime_ns\":\"") != std::string::npos);  // a string (PROTOCOL 9)
     CHECK(json.find("fiber: fib") != std::string::npos);
+    // PROTOCOL 9 metadata keys and categories (shared with the C++ library and Python exporters).
+    CHECK(json.find("\"svkt_origin_monotonic_ns\":") != std::string::npos);
+    CHECK(json.find("\"track_id\":\"0x") != std::string::npos);
+    CHECK(json.find("\"track_kind\":\"fiber\"") != std::string::npos);
+    CHECK(json.find("\"track_kind\":\"thread\"") != std::string::npos);
+    CHECK(json.find("\"fiber_track\":\"0x") != std::string::npos);
+    CHECK(json.find("\"cat\":\"zone\"") == std::string::npos);  // zones carry their level name as cat
+    CHECK(json.find("\"cat\":\"counter\"") != std::string::npos);
+    CHECK(json.find("\"level\":\"") != std::string::npos);  // message level as its name
+    CHECK(json.find("\"level\":0") == std::string::npos);
     CHECK(json.find("\"ts\":-") == std::string::npos);  // relative to the earliest event
     CHECK(json.find("\\ufffd") == std::string::npos);    // invalid UTF-8 is replaced by the raw U+FFFD bytes
     CHECK(json.find("\xEF\xBF\xBD") != std::string::npos);
@@ -318,4 +329,42 @@ TEST_CASE("json escaping") {
     std::string out;
     json_escape_append(out, std::string("a\"b\\c\n\t\x01\x7f") + "\xC3\xA9" + "\xC0\xAF" + "\xED\xA0\x80");
     CHECK(out == "a\\\"b\\\\c\\n\\t\\u0001\\u007f\xC3\xA9\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD");
+}
+
+TEST_CASE("chrome export: numbers do not depend on the C locale of the embedding process") {
+    // An application embedding the reader may set a comma-decimal LC_NUMERIC; snprintf("%g") would then write
+    // "1,5" (invalid JSON). Skipped when no such locale is installed.
+    const std::string saved = std::setlocale(LC_NUMERIC, nullptr) ? std::setlocale(LC_NUMERIC, nullptr) : "C";
+    const char* names[] = {"de_DE.UTF-8", "de_DE.utf8", "de_DE", "de-DE", "German_Germany.1252", "nl_NL.UTF-8",
+                           "nl-NL", "fr_FR.UTF-8", "fr-FR"};
+    const char* used = nullptr;
+    for (const char* n : names) {
+        if (!std::setlocale(LC_NUMERIC, n)) continue;
+        char b[16];
+        std::snprintf(b, sizeof(b), "%.1f", 1.5);
+        if (std::string(b) == "1,5") {
+            used = n;
+            break;
+        }
+    }
+    if (!used) {
+        std::setlocale(LC_NUMERIC, saved.c_str());
+        MESSAGE("no comma-decimal locale installed: skipped");
+        return;
+    }
+    TraceModel m;
+    m.add_file_image(two_stream_file(), "two");
+    m.ingest_all();
+    const std::string path = "test_reader_export_locale.json";
+    ChromeJsonExporter ex(m);
+    const bool ok = ex.write(path);
+    std::setlocale(LC_NUMERIC, saved.c_str());
+    REQUIRE(ok);
+    std::string json = read_all(path);
+    std::remove(path.c_str());
+    INFO(used);
+    Json j(json);
+    CHECK(j.parse());
+    CHECK(json.find(":1.5}") != std::string::npos);   // counter value
+    CHECK(json.find(":0.25") != std::string::npos);   // F64 arg
 }

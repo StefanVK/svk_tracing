@@ -81,7 +81,7 @@ bool StatsJob::advance(const TraceModel& m, double budget_ms) {
         if (clip) {
             const Stream& s = m.stream(m.track(ti).stream);
             const int64_t l0 = s.to_local(params_.t0), l1 = s.to_local(params_.t1);
-            d = std::min(z.end, l1) - std::max(z.begin, l0);
+            d = sat_sub(std::min(z.end, l1), std::max(z.begin, l0));
             if (d < 0) d = 0;
         }
         ++zones_;

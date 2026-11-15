@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <queue>
+#include <utility>
 
 namespace svkt::reader {
 
@@ -122,6 +123,8 @@ void TraceModel::clear() {
     next_budget_check_ns_ = 0;
     budget_stuck_usage_ = 0;
     cached_memory_ = 0;
+    lanes_total_ = 0;
+    lane_zones_ = 0;
     ++flow_generation_;  // flow point indices are invalid now
 }
 
@@ -184,6 +187,9 @@ uint32_t TraceModel::intern_loc(const LocInfo& li) {
 // ---------------------------------------------------------------------------------------------------------------
 uint32_t TraceModel::alloc_payload(Stream& s, const uint8_t* data, size_t n) {
     if (n + 4 > kPageSize) return 0;
+    // Pages grow geometrically from kFirstPageSize to kPageSize: a stream with a handful of payloads (a short
+    // capture, or one of very many streams a hostile source opens with Hellos) must not commit 256 KiB each.
+    constexpr uint32_t kFirstPageSize = 1024;
     auto open_new_page = [&]() -> bool {
         uint32_t idx;
         if (!s.free_pages_.empty()) {
@@ -194,24 +200,28 @@ uint32_t TraceModel::alloc_payload(Stream& s, const uint8_t* data, size_t n) {
             idx = static_cast<uint32_t>(s.pages_.size());
             s.pages_.emplace_back();
         }
+        uint32_t cap = s.next_page_cap_ ? s.next_page_cap_ : kFirstPageSize;
+        while (cap < n + 4) cap *= 2;  // n + 4 <= kPageSize, a power of two
+        s.next_page_cap_ = std::min(kPageSize, cap * 2);
         Stream::Page& p = s.pages_[idx];
-        p.data.reset(new uint8_t[kPageSize]);
+        p.data.reset(new uint8_t[cap]);
+        p.cap = cap;
         p.used = 0;
         p.refs = 0;
-        s.arena_bytes_ += kPageSize;
+        s.arena_bytes_ += cap;
         // The previous current page may already be unreferenced (everything on it was evicted/dropped).
         if (s.cur_page_ != 0) {
             Stream::Page& old = s.pages_[s.cur_page_];
             if (old.refs == 0 && old.data) {
                 old.data.reset();
-                s.arena_bytes_ -= kPageSize;
+                s.arena_bytes_ -= old.cap;
                 s.free_pages_.push_back(s.cur_page_);
             }
         }
         s.cur_page_ = idx;
         return true;
     };
-    if (s.cur_page_ == 0 || s.pages_[s.cur_page_].used + n + 4 > kPageSize) {
+    if (s.cur_page_ == 0 || s.pages_[s.cur_page_].used + n + 4 > s.pages_[s.cur_page_].cap) {
         if (!open_new_page()) return 0;
     }
     Stream::Page& p = s.pages_[s.cur_page_];
@@ -232,7 +242,7 @@ void TraceModel::release_payload(Stream& s, uint32_t ref) {
     if (!p.data || p.refs == 0) return;
     if (--p.refs == 0 && page != s.cur_page_) {
         p.data.reset();
-        s.arena_bytes_ -= kPageSize;
+        s.arena_bytes_ -= p.cap;
         s.free_pages_.push_back(page);
     }
 }
@@ -757,7 +767,8 @@ size_t TraceModel::memory_usage() const {
         for (const auto& l : t.overflow_) b += sizeof(ZoneLane) + l.memory_bytes();
         b += t.instants_.memory_bytes() + t.flow_index_.memory_bytes();
         b += (t.open_.capacity() + t.overflow_pending_.capacity()) * sizeof(Zone);
-        b += t.tiers_.capacity() * sizeof(TierRange) + t.dropped_.capacity() * sizeof(DroppedRange);
+        b += t.tiers_.capacity() * sizeof(TierRange) +
+             (t.dropped_.capacity() + t.dropped_pending_.capacity()) * sizeof(DroppedRange);
     }
     for (const auto& sp : streams_) {
         const Stream& s = *sp;
@@ -768,7 +779,7 @@ size_t TraceModel::memory_usage() const {
             b += c.samples_.memory_bytes() + c.block_mm_.capacity() * sizeof(CounterSeries::MinMax);
             for (const auto& g : c.group_mm_) b += g.capacity() * sizeof(CounterSeries::MinMax);
         }
-        b += s.track_by_id_.size() * 32;
+        b += s.track_by_id_.size() * 32 + s.clock.memory_bytes();
     }
     return b;
 }

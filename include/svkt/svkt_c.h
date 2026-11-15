@@ -6,9 +6,18 @@
  * SVKT_NTS for NUL-terminated strings. Every function is safe to call before svkt_init() and
  * after svkt_shutdown() (events are then ignored).
  *
- *   svkt_config cfg; svkt_config_init(&cfg); cfg.process_name = "app"; svkt_init(&cfg);
- *   static uint32_t loc; if (!loc) loc = svkt_loc_register("decode", __func__, __FILE__, __LINE__, 0, SVKT_LEVEL_NORMAL);
- *   svkt_zone_ctx z; svkt_zone_begin(&z, loc); svkt_zone_arg_i64(&z, "frame", 42); ... svkt_zone_end(&z);
+ *   static uint32_t loc_decode;  // registered once, after svkt_init() and before worker threads start
+ *   void app_init(void) {
+ *       svkt_config cfg; svkt_config_init(&cfg); cfg.process_name = "app"; svkt_init(&cfg);
+ *       loc_decode = svkt_loc_register("decode", "decode_frame", __FILE__, __LINE__, 0, SVKT_LEVEL_NORMAL);
+ *   }
+ *   void decode_frame(int frame) {  // any thread
+ *       svkt_zone_ctx z; svkt_zone_begin(&z, loc_decode); svkt_zone_arg_i64(&z, "frame", frame); ... svkt_zone_end(&z);
+ *   }
+ *
+ * svkt_loc_register() is thread safe, but each call creates a new location: do not register lazily from code that
+ * several threads run (an unsynchronised "if (!loc) loc = ..." is a data race and registers duplicates); register
+ * at startup, or guard it with pthread_once / call_once / C11 atomics.
  */
 #ifndef SVKT_C_H
 #define SVKT_C_H
@@ -59,7 +68,7 @@ typedef struct svkt_config {
     int32_t use_tsc;
     int32_t allow_remote_save;
     int32_t allow_remote_save_from_network;
-    const char* save_directory; /* NULL or "" = <temp>/svkt */
+    const char* save_directory; /* NULL or "" = %TEMP%\svkt (Windows), <TMPDIR or /tmp>/svkt-<euid> (POSIX, private 0700) */
     uint32_t save_max_files;
     uint64_t save_max_bytes;
     uint8_t min_level;

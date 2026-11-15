@@ -31,6 +31,7 @@
 
 #if !defined(_WIN32)
 #include <cerrno>
+#include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -121,6 +122,7 @@ public:
     void stop();
     // stop() timed out and a thread of this instance is still busy (a long save or snapshot).
     bool exiting() const { return !running_.load() && (thread_running_.load() || saver_running_.load()); }
+    Server* retired_next = nullptr;  // list of replaced instances (see g_server_retired); g_server_mu
     ServerStatus status() const {
         ServerStatus s;
         s.running = running_.load(std::memory_order_acquire);
@@ -889,8 +891,25 @@ SaveDone Server::execute_save(const SaveJob& job) {
     return d;
 }
 
-Server* g_server = nullptr;  // never destroyed (its threads may outlive a timed-out stop)
+// The current instance; never destroyed (its threads may outlive a timed-out stop). Read without a lock by
+// server_status() / server_details(): those run on application threads (svkt::stats()) and also in a fork()ed
+// child, which must never block on a mutex some parent thread held at the moment of fork().
+std::atomic<Server*> g_server{nullptr};
+// Serialises server_start() / server_stop() (init(), shutdown(), the atexit handler) and nothing else. A child
+// may inherit it locked (fork() during one of those), but never takes it: init() fails in a fork()ed child and
+// the core clears server_started there, so neither function runs in it (both also check g_server_forked).
 std::mutex g_server_mu;
+// Set in a fork()ed child: it has no server thread, the parent's Server object (copied with fork) describes the
+// parent's server and its mutexes may have been held by threads that do not exist in the child.
+std::atomic<bool> g_server_forked{false};
+// Instances replaced by server_start() after a timed-out stop(). They are never freed (their detached threads
+// may still use them, and server_status() may still read one it loaded just before the swap), but stay
+// reachable from here: one bounded object per timed-out stop, not an untracked leak. Guarded by g_server_mu.
+Server* g_server_retired = nullptr;
+
+#if !defined(_WIN32)
+void server_atfork_child() noexcept { g_server_forked.store(true, std::memory_order_relaxed); }
+#endif
 
 }  // namespace
 
@@ -1030,8 +1049,9 @@ SaveDirUsage save_directory_usage(const std::string& dir) {
 }
 
 ServerDetails server_details() {
-    std::lock_guard<std::mutex> lk(g_server_mu);
-    return g_server ? g_server->details() : ServerDetails{};
+    if (g_server_forked.load(std::memory_order_relaxed)) return ServerDetails{};  // details_mu_ may be held
+    Server* s = g_server.load(std::memory_order_acquire);
+    return s ? s->details() : ServerDetails{};
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1039,33 +1059,44 @@ ServerDetails server_details() {
 // ---------------------------------------------------------------------------------------
 bool server_start(Global& g) {
     std::lock_guard<std::mutex> lk(g_server_mu);
+    if (g_server_forked.load(std::memory_order_relaxed)) return false;
+#if !defined(_WIN32)
+    static bool atfork_registered = false;
+    if (!atfork_registered) {
+        // Child handler only (an atomic store): no lock ordering against the core's handlers.
+        atfork_registered = pthread_atfork(nullptr, nullptr, &server_atfork_child) == 0;
+    }
+#endif
     try {
         // A previous instance whose stop() timed out (a long save or snapshot still running) cannot be restarted
-        // until its threads finish: run a fresh instance instead. The old one is deliberately leaked; its detached
-        // threads still use it, and it exits on its own.
-        if (g_server && g_server->exiting()) g_server = new Server;
-        if (!g_server) g_server = new Server;
-        return g_server->start(g);
+        // until its threads finish: run a fresh instance instead. The old one is kept (never freed, see
+        // g_server_retired); its detached threads still use it, and it exits on its own.
+        Server* s = g_server.load(std::memory_order_relaxed);
+        if (!s || s->exiting()) {
+            Server* old = s;
+            s = new Server;
+            if (old) {
+                old->retired_next = g_server_retired;
+                g_server_retired = old;
+            }
+            g_server.store(s, std::memory_order_release);
+        }
+        return s->start(g);
     } catch (...) {
         return false;
     }
 }
 
 void server_stop() noexcept {
-    Server* s;
-    {
-        std::lock_guard<std::mutex> lk(g_server_mu);
-        s = g_server;
-    }
-    if (s) s->stop();
+    std::lock_guard<std::mutex> lk(g_server_mu);
+    if (g_server_forked.load(std::memory_order_relaxed)) return;  // the server threads do not exist here
+    if (Server* s = g_server.load(std::memory_order_relaxed)) s->stop();
 }
 
 ServerStatus server_status() noexcept {
-    Server* s;
-    {
-        std::lock_guard<std::mutex> lk(g_server_mu);
-        s = g_server;
-    }
+    // Lock-free: called by svkt::stats() from any thread, including in a fork()ed child (no server there).
+    if (g_server_forked.load(std::memory_order_relaxed)) return ServerStatus{};
+    Server* s = g_server.load(std::memory_order_acquire);
     return s ? s->status() : ServerStatus{};
 }
 

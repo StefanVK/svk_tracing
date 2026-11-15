@@ -5,6 +5,7 @@
 
 #include "core.hpp"
 #include "json_check.hpp"
+#include "platform.hpp"
 #include "snapshot.hpp"
 #include "test_common.hpp"
 
@@ -318,6 +319,92 @@ TEST_CASE("levels: runtime min_level filter") {
     REQUIRE(zones_named(f, "lvl_important_kept").size() == 1);
     CHECK(zones_named(f, "lvl_important_kept")[0]->depth == 0);
     CHECK(zones_named(f, "lvl_detail_kept").size() == 1);
+}
+
+TEST_CASE("min_level() may be read while another thread changes it") {
+    // svkt::min_level() takes no lock: it must not race with set_min_level() (run under TSan).
+    ensure_init();
+    std::atomic<bool> stop{false};
+    std::atomic<int> bad{0};
+    std::thread reader([&] {
+        while (!stop.load(std::memory_order_relaxed)) {
+            const svkt::Level l = svkt::min_level();
+            if (l != svkt::Level::Detail && l != svkt::Level::Important) bad.fetch_add(1);
+        }
+    });
+    for (int i = 0; i < 2000; ++i) svkt::set_min_level((i & 1) ? svkt::Level::Important : svkt::Level::Detail);
+    svkt::set_min_level(svkt::Level::Detail);
+    stop = true;
+    reader.join();
+    CHECK(bad.load() == 0);
+    CHECK(svkt::min_level() == svkt::Level::Detail);
+}
+
+TEST_CASE("the OS thread name is picked up when a thread attaches") {
+    ensure_init();
+    std::string got;
+    std::thread([&] {
+        svkt::detail::os::set_current_thread_name("native-\xC3\xA4-name");  // "native-a-umlaut-name" (UTF-8)
+        got = svkt::detail::current_slot()->name;
+    }).join();
+    CHECK(got == "native-\xC3\xA4-name");
+#if defined(_WIN32)
+    // A description longer than the stack buffer: truncated to 63 bytes at a code-point boundary.
+    std::string long_name;
+    std::wstring long_wide;
+    for (int i = 0; i < 150; ++i) {
+        long_name += "\xC3\xA4";
+        long_wide += static_cast<wchar_t>(0x00E4);
+    }
+    std::thread([&] {
+        SetThreadDescription(GetCurrentThread(), long_wide.c_str());
+        got = svkt::detail::current_slot()->name;
+    }).join();
+    CHECK(got == long_name.substr(0, 62));
+#endif
+}
+
+TEST_CASE("open-zone reads never pair a reused fiber entry's new track with the previous fiber's zones") {
+    // Fiber entries are reused (max_fibers = 256 here). The reset of a reused entry (depth, track)
+    // must be inside the open-stack seqlock, or a concurrent read_open_zones() can validate the
+    // previous fiber's depth/entries together with the new fiber's track.
+    ensure_init();
+    static constinit svkt::SourceLoc loc_even{"reuse even", "f", "test_api.cpp", 1, 0, svkt::Level::Normal};
+    static constinit svkt::SourceLoc loc_odd{"reuse odd", "f", "test_api.cpp", 2, 0, svkt::Level::Normal};
+    auto Gp = svkt::detail::G();
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> mismatches{0}, zones_seen{0};
+    std::thread reader([&] {
+        std::vector<svkt::detail::OpenZoneInfo> out;
+        while (!stop.load(std::memory_order_relaxed)) {
+            for (uint32_t i = 0; i < Gp->max_fibers; ++i) {
+                out.clear();
+                svkt::detail::read_open_zones(&Gp->fibers[i].ctx, out);
+                for (const auto& z : out) {
+                    if (z.loc != loc_even.id.load() && z.loc != loc_odd.id.load()) continue;  // other tests
+                    zones_seen.fetch_add(1, std::memory_order_relaxed);
+                    const uint64_t id = z.track & ~svkt::detail::kFiberTrackBit;
+                    const uint32_t want = ((id >> 8) & 1) ? loc_odd.id.load() : loc_even.id.load();
+                    if (z.loc != want) mismatches.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        }
+    });
+    const auto t_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(600);
+    while (std::chrono::steady_clock::now() < t_end) {
+        for (int i = 0; i < 256; ++i) {
+            auto f = std::make_unique<svkt::Fiber>("reuse");
+            const uint64_t id = f->track_id() & ~svkt::detail::kFiberTrackBit;
+            svkt::detail::ZoneState z;
+            // left open: the entry is reused while its depth is 1 (a zone open when the fiber ended)
+            svkt::detail::zone_begin_fiber(z, ((id >> 8) & 1) ? loc_odd : loc_even, *f);
+        }
+    }
+    stop = true;
+    reader.join();
+    MESSAGE("open zones seen " << zones_seen.load() << ", mismatched " << mismatches.load());
+    CHECK(zones_seen.load() > 0);
+    CHECK(mismatches.load() == 0);
 }
 
 TEST_CASE("thread exit: records survive and names resolve") {

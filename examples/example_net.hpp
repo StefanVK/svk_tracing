@@ -34,11 +34,16 @@ namespace example::net {
 using sock_t = SOCKET;
 inline constexpr sock_t kBad = INVALID_SOCKET;
 inline void close_sock(sock_t s) { closesocket(s); }
+inline void shutdown_sock(sock_t s) { ::shutdown(s, SD_BOTH); }
 #else
 using sock_t = int;
 inline constexpr sock_t kBad = -1;
 inline void close_sock(sock_t s) { ::close(s); }
+inline void shutdown_sock(sock_t s) { ::shutdown(s, SHUT_RDWR); }
 #endif
+// To stop a thread blocked in recv() on a socket: shutdown_sock() (wakes it: recv() returns 0), join the thread,
+// then close_sock(). close() alone does not wake a recv() in another thread on POSIX, and the descriptor number
+// can be reused at once by an unrelated socket that the still-running thread would then read from.
 
 inline bool startup() {
 #if defined(_WIN32)

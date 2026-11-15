@@ -84,7 +84,7 @@ void App::draw_selection_panel() {
             ImGui::TableNextColumn();
             ImGui::TextUnformatted(v.c_str());
         };
-        row("duration", open ? "open (running " + format_duration_precise(e - b) + ")" : format_duration_precise(zc.duration()));
+        row("duration", open ? "open (running " + format_duration_precise(sat_sub(e, b)) + ")" : format_duration_precise(zc.duration()));
         row("begin", format_axis_time(b - tl.origin(), 1));
         if (!open) row("end", format_axis_time(e - tl.origin(), 1));
         row("process", s.display_name());
@@ -122,7 +122,7 @@ void App::draw_selection_panel() {
                     break;
                 }
                 if (c.begin >= zc.begin && c.end <= zc.end) {
-                    sum += c.duration();
+                    sum = sat_add(sum, c.duration());
                     ++n;
                 }
             }

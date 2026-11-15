@@ -57,9 +57,21 @@ ctest --test-dir build --output-on-failure
 ```
 
 Binaries land in `build/bin` (`build/bin/Release` with Visual Studio): `svkt_viewer`, `svkt`
-(CLI), `svkt_example_*`, `svkt_bench`. Options: `SVKT_BUILD_{VIEWER,TOOLS,TESTS,EXAMPLES,BENCH}`.
-Link your application against the static library target `svkt::svkt`
-(`add_subdirectory(svk_tracing)` + `target_link_libraries(app PRIVATE svkt::svkt)`).
+(CLI), `svkt_example_*`, `svkt_bench`. Options: `SVKT_BUILD_{VIEWER,TOOLS,TESTS,EXAMPLES,BENCH}`
+(the tests fetch doctest, the viewer Dear ImGui and GLFW from GitHub at configure time).
+
+Link your application against the static library target `svkt::svkt`:
+
+```cmake
+add_subdirectory(svk_tracing)        # path to this checkout
+target_link_libraries(app PRIVATE svkt::svkt)
+```
+
+Embedded like this, only the libraries (`svkt::svkt`, `svkt::reader`) are built: the
+`SVKT_BUILD_*` options default to OFF unless SVKT is the top-level project, so nothing is
+downloaded and your build type is left alone. To also build e.g. the CLI or the viewer
+inside your tree, `set(SVKT_BUILD_TOOLS ON)` / `set(SVKT_BUILD_VIEWER ON)` before
+`add_subdirectory` (or pass `-DSVKT_BUILD_TOOLS=ON`).
 
 A Linux container that builds everything and runs all tests (C++, integration, Python,
 viewer self-test under Xvfb): `docker build -t svkt-linux -f docker/Dockerfile .` then
@@ -122,7 +134,10 @@ svkt::export_chrome_json("run.json");                        // Perfetto / chrom
 * **Levels** (`Detail < Normal < Important < Critical`) drive tier retention, the runtime
   filter `svkt::set_min_level()`, the per-connection stream filter, and compile-time
   stripping (`-DSVKT_MIN_COMPILE_LEVEL=2` removes Detail and Normal macros entirely;
-  `-DSVKT_ENABLED=0` removes everything).
+  `-DSVKT_ENABLED=0` removes all `SVKT_*` macros and the `svkt::coro::TracedPromise`
+  instrumentation, which also compiles out with `SVKT_MIN_COMPILE_LEVEL` > 1; explicit API
+  objects such as `svkt::Fiber`, `svkt::FiberScope`, `svkt::Zone` and the functions stay
+  functional).
 * **Coroutines**: derive your promise from `svkt::coro::TracedPromise<P>` and every
   coroutine gets its own fiber track automatically, including arrows from the thread that
   woke it (`svkt::coro::note_wake`); see [include/svkt/coro.hpp](include/svkt/coro.hpp) and

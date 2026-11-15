@@ -190,7 +190,7 @@ std::vector<NameStats> TraceModel::range_statistics(int64_t t0, int64_t t1, cons
                 const bool fiber = (z.flags & zflags::FiberSlice) != 0;
                 if (fiber && !opt.include_fiber_slices) return;
                 if (opt.contained_only && (z.begin < l0 || z.end > l1)) return;
-                int64_t d = opt.clip ? std::min(z.end, l1) - std::max(z.begin, l0) : z.duration();
+                int64_t d = opt.clip ? sat_sub(std::min(z.end, l1), std::max(z.begin, l0)) : z.duration();
                 if (d < 0) d = 0;
                 if (fiber && !z.name) add(by_text[std::string(zone_name(z))], d);
                 else add(by_id[zone_name_id(z)], d);

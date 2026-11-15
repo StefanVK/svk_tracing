@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <mutex>
 #include <unordered_map>
 
 namespace svkt::detail {
@@ -21,6 +22,22 @@ public:
         if (ub == r.begin()) return false;
         --ub;
         return seq >= ub->first && seq <= ub->second;
+    }
+    // Forgets seqs [lo, hi] of src (records dropped from the snapshot again, see take_snapshot).
+    void remove(uint64_t src, uint64_t lo, uint64_t hi) {
+        auto it = committed_.find(src);
+        if (it == committed_.end()) return;
+        std::vector<std::pair<uint64_t, uint64_t>> kept;
+        kept.reserve(it->second.size() + 1);
+        for (const auto& x : it->second) {
+            if (x.second < lo || x.first > hi) {
+                kept.push_back(x);
+                continue;
+            }
+            if (x.first < lo) kept.push_back({x.first, lo - 1});
+            if (x.second > hi) kept.push_back({hi + 1, x.second});
+        }
+        it->second.swap(kept);
     }
     void add(uint64_t src, uint64_t seq) {
         if (!pending_.empty()) {
@@ -76,25 +93,20 @@ class Collector {
 public:
     Collector(Global& g, Snapshot& out) : g_(g), out_(out) { tmp_.resize(g.chunk_size); }
 
-    // Copies one chunk (if still the listed generation) and appends the non-duplicate records.
-    void copy(const ChunkRef& ref, uint8_t source, std::vector<SnapChunk>& dst) {
-        ChunkInfo info;
-        const uint32_t n = copy_chunk(g_, ref, 0, tmp_.data(), &info);
-        if (n == kNone) {
-            ++out_.chunks_missed;
-            return;
-        }
-        const uint64_t owner = info.owner_track;
-        const uint8_t tier = info.tier;  // tier at copy time (the chunk may have moved since listing)
+    // Copies one chunk's bytes (if still the listed generation) into the scratch buffer.
+    // Returns the byte count, or kNone if the chunk was recycled meanwhile.
+    uint32_t fetch(const ChunkRef& ref, ChunkInfo& info) { return copy_chunk(g_, ref, 0, tmp_.data(), &info); }
 
+    // Appends the non-duplicate records of the fetched bytes to dst.
+    void take(uint32_t n, const ChunkInfo& info, uint8_t source, std::vector<SnapChunk>& dst) {
         SnapChunk sc;
-        sc.tier = tier;
+        sc.tier = info.tier;  // tier at copy time (the chunk may have moved since listing)
         sc.source = source;
-        sc.owner_track = owner;
+        sc.owner_track = info.owner_track;
         sc.bytes.reserve(n);
         rec::View v;
         for (uint32_t off = 0; off < n;) {
-            if (!rec::decode(tmp_.data() + off, n - off, owner, v)) break;
+            if (!rec::decode(tmp_.data() + off, n - off, info.owner_track, v)) break;
             off += v.size;
             if (dedup_.seen(v.src, v.seq)) {
                 ++out_.duplicates;
@@ -102,22 +114,39 @@ public:
             }
             dedup_.add(v.src, v.seq);
             sc.bytes.insert(sc.bytes.end(), v.raw, v.raw + v.size);
-            ranges_[key(v.src, tier)].add(rec::end_time(v));
-            ++out_.records;
         }
         dedup_.commit();
         if (!sc.bytes.empty()) dst.push_back(std::move(sc));
     }
 
+    // Forgets the records of c (they are dropped from the snapshot and may be taken again from
+    // where they are now).
+    void forget(const SnapChunk& c) {
+        rec::View v;
+        uint64_t src = 0, lo = 0, hi = 0;
+        bool run = false;
+        for (size_t off = 0; off < c.bytes.size();) {
+            if (!rec::decode(c.bytes.data() + off, c.bytes.size() - off, c.owner_track, v)) break;
+            off += v.size;
+            if (run && v.src == src && v.seq == hi + 1) {
+                hi = v.seq;
+                continue;
+            }
+            if (run) dedup_.remove(src, lo, hi);
+            run = true;
+            src = v.src;
+            lo = hi = v.seq;
+        }
+        if (run) dedup_.remove(src, lo, hi);
+    }
+
     static uint64_t key(uint64_t src, uint32_t tier) { return (src << 4) | tier; }
-    const std::unordered_map<uint64_t, Range>& ranges() const { return ranges_; }
 
 private:
     Global& g_;
     Snapshot& out_;
     std::vector<uint8_t> tmp_;
     SeqDedup dedup_;
-    std::unordered_map<uint64_t, Range> ranges_;  // (src, tier) -> end-time range of retained records
 };
 
 }  // namespace
@@ -146,7 +175,8 @@ std::vector<ChunkRef> list_writing(Global& g) {
 // generation and tier); otherwise it was recycled/moved, which happens oldest first, so the walk
 // restarts at the head and skips chunks already listed. Skipped chunks count as visited, and the
 // whole walk is bounded (a FIFO that keeps changing under the walk ends the listing early).
-std::vector<ChunkRef> list_fifo(Global& g, uint32_t tier) {
+std::vector<ChunkRef> list_fifo(Global& g, uint32_t tier, ChunkRef* demo, bool urgent) {
+    if (demo) *demo = {kNone, 0};
     std::vector<ChunkRef> v;
     v.reserve(g.nchunks);
     std::vector<uint32_t> listed_gen;  // idx -> generation listed (after a restart only)
@@ -157,7 +187,9 @@ std::vector<ChunkRef> list_fifo(Global& g, uint32_t tier) {
     for (;;) {
         bool restart_needed = false;
         {
-            BulkLock lk(g.mu);
+            if (urgent) g.mu.lock();
+            else g.mu.lock_bulk();
+            std::lock_guard<PoolMutex> lk(g.mu, std::adopt_lock);
             if (anchor == kNone) {
                 cur = g.tiers[tier].head;
             } else {
@@ -184,6 +216,10 @@ std::vector<ChunkRef> list_fifo(Global& g, uint32_t tier) {
                     cur = g.chunks[cur].next;
                     if (g.mu.app_waiting()) break;
                 }
+            }
+            if (demo) {  // in the same hold as the batch that ends the walk: one consistent cut
+                const uint32_t d = g.tiers[tier].demo;
+                *demo = {d, d == kNone ? 0u : g.chunks[d].generation.load(std::memory_order_relaxed)};
             }
         }
         if (restart_needed) {
@@ -237,25 +273,191 @@ bool take_snapshot(Snapshot& out) {
     }
 
     // 2. Chunks, in data-flow order: W, F0, D1, F1, D2, F2, ...
+    //    For k >= 1:
+    //    * Barrier: tier k's mutex is acquired (and released) first. Every demotion into tier k
+    //      (reclaim_step phase 2) holds it from taking its source chunk out of F(k-1) until all
+    //      qualifying records are appended, so a chunk taken before the F(k-1) listing (hence
+    //      neither listed nor copied) has all its records in tier k after the barrier.
+    //    * Cut: the identity of D(k) is read in the same pool-lock hold as the last batch of the
+    //      F(k) listing, so D(k) holds the records newer than every listed chunk. (Copying D(k)
+    //      first and listing later lets F(k) churn in between: a D(k) chunk closed after the
+    //      copy could be recycled before the listing, a silent hole.) Demotion appends to D(k)
+    //      and closes it in order, so later appends only add newer records. If D(k) itself was
+    //      recycled before it could be copied, the listed chunks (older) are aged like below.
+    //    A listed F(k) chunk that can no longer be copied was recycled: its records below tier
+    //    k+1's min_level (all of them in the last tier) are gone. Recycling normally takes the
+    //    oldest chunk, but skips one a reader (this or an earlier snapshot, the streamer) has
+    //    pinned, so older chunks can survive in front of a recycled one: during this walk (the
+    //    copy fails), or before the listing (TierState::gap_seq: chunks closed before it precede
+    //    a hole). Such chunks would leave a silent hole inside tier k, so they are aged in the
+    //    snapshot exactly as recycling would have done: records qualifying for tier k+1 are kept
+    //    as tier k+1 data, the others dropped (age_out()).
+    //    Copies taken from tier k-1 (W, F, D, or aged into tier k) predate tier k's cut. If their
+    //    source chunk has been recycled since (demoted) and tier k removed chunks since before the
+    //    copy, tier k may already have discarded records that are newer than the copy but older
+    //    than its cut (a tier that turns over entirely while the snapshot runs): such a copy is
+    //    dropped and its records are taken from tier k as it is at the cut, if still retained.
+    //    This is decided in the same hold of tier k's mutex as the barrier and the cut
+    //    (mark_stale()): every recycled source has finished its demotion, so its records are in the
+    //    cut, and no demotion into tier k runs between the decision and the cut.
+    struct Piece {
+        SnapChunk sc;
+        ChunkRef src;           // pool chunk it was copied from
+        uint32_t src_tier = 0;  // the tier that chunk belonged to when copied
+    };
     Collector col(g, out);
-    std::vector<SnapChunk> writing, fifo[kMaxTiers], demo[kMaxTiers];
-    for (const ChunkRef& r : list_writing(g)) col.copy(r, 0, writing);
+    std::vector<Piece> writing, fifo[kMaxTiers], demo[kMaxTiers], aged[kMaxTiers];
+    uint64_t removed_base[kMaxTiers] = {};  // [k]: tiers[k].removed before the first copy from tier k-1
+    const uint32_t last = g.ntiers - 1;
+    auto removed_count = [&](uint32_t k) { return g.tiers[k].removed.load(std::memory_order_relaxed); };
+    auto gap_seq = [&](uint32_t k) {
+        BulkLock lk(g.mu);
+        return g.tiers[k].gap_seq;
+    };
+    auto count_dropped = [&](const SnapChunk& c) {
+        rec::View v;
+        for (size_t off = 0; off < c.bytes.size();) {
+            if (!rec::decode(c.bytes.data() + off, c.bytes.size() - off, c.owner_track, v)) break;
+            off += v.size;
+            ++out.records_aged;
+        }
+    };
+    // Copies chunk r (of tier src_tier) into dst. False if it was recycled meanwhile.
+    auto copy_piece = [&](const ChunkRef& r, uint8_t source, uint32_t src_tier, std::vector<Piece>& dst,
+                          ChunkInfo* info_out) {
+        ChunkInfo info;
+        const uint32_t n = col.fetch(r, info);
+        if (info_out) *info_out = info;
+        if (n == kNone) {
+            ++out.chunks_missed;
+            return false;
+        }
+        std::vector<SnapChunk> one;
+        col.take(n, info, source, one);
+        if (!one.empty()) dst.push_back(Piece{std::move(one[0]), r, src_tier});
+        return true;
+    };
+    auto age_out = [&](uint32_t k) {
+        for (Piece& pc : fifo[k]) {
+            const SnapChunk& c = pc.sc;
+            if (k == last) {
+                count_dropped(c);
+                continue;
+            }
+            const uint8_t min_level = g.tiers[k + 1].min_level;
+            Piece a{SnapChunk{}, pc.src, pc.src_tier};
+            a.sc.tier = static_cast<uint8_t>(k + 1);
+            a.sc.source = c.source;
+            a.sc.owner_track = c.owner_track;
+            rec::View v;
+            for (size_t off = 0; off < c.bytes.size();) {
+                if (!rec::decode(c.bytes.data() + off, c.bytes.size() - off, c.owner_track, v)) break;
+                off += v.size;
+                if (v.level >= min_level) a.sc.bytes.insert(a.sc.bytes.end(), v.raw, v.raw + v.size);
+                else ++out.records_aged;
+            }
+            if (!a.sc.bytes.empty()) aged[k + 1].push_back(std::move(a));
+        }
+        fifo[k].clear();
+    };
+    // The copies taken from tier k-1 that tier k's cut may have outrun (see above): marks them in
+    // `stale` (one flag per piece, lists in the order of stale_lists()). Caller holds tiers[k].mu.
+    // Atomics only (no pool lock, no allocation: `stale` is sized before).
+    auto stale_lists = [&](uint32_t k, std::vector<Piece>* (&lists)[4]) {
+        lists[0] = &fifo[k - 1];
+        lists[1] = &demo[k - 1];
+        lists[2] = &aged[k];
+        lists[3] = k == 1 ? &writing : nullptr;
+    };
+    auto mark_stale = [&](uint32_t k, std::vector<uint8_t>& stale) {
+        if (g.tiers[k].removed.load(std::memory_order_relaxed) == removed_base[k]) return;
+        std::vector<Piece>* lists[4];
+        stale_lists(k, lists);
+        size_t j = 0;
+        for (std::vector<Piece>* l : lists)
+            for (size_t i = 0; l && i < l->size(); ++i, ++j)
+                stale[j] = g.chunks[(*l)[i].src.idx].generation.load(std::memory_order_relaxed) != (*l)[i].src.gen;
+    };
+    auto drop_stale = [&](uint32_t k, const std::vector<uint8_t>& stale) {
+        std::vector<Piece>* lists[4];
+        stale_lists(k, lists);
+        size_t j = 0;
+        for (std::vector<Piece>* l : lists) {
+            if (!l) continue;
+            std::vector<Piece> kept;
+            for (size_t i = 0; i < l->size(); ++i, ++j) {
+                if (!stale[j]) {
+                    kept.push_back(std::move((*l)[i]));
+                    continue;
+                }
+                col.forget((*l)[i].sc);
+                count_dropped((*l)[i].sc);
+            }
+            l->swap(kept);
+        }
+    };
+
+    if (last >= 1) removed_base[1] = removed_count(1);
+    for (const ChunkRef& r : list_writing(g)) copy_piece(r, 0, 0, writing, nullptr);
     for (uint32_t k = 0; k < g.ntiers; ++k) {
-        ChunkRef d;
-        if (k > 0 && demo_chunk(g, k, d)) col.copy(d, 2, demo[k]);
-        for (const ChunkRef& r : list_fifo(g, k)) col.copy(r, 1, fifo[k]);
+        std::vector<ChunkRef> listed;
+        uint64_t gap = 0;
+        bool demo_lost = false;  // D(k) recycled before it could be copied: every listed chunk is older
+        if (k == 0) {
+            listed = list_fifo(g, 0);
+            gap = gap_seq(0);
+        } else {
+            std::vector<uint8_t> stale(fifo[k - 1].size() + demo[k - 1].size() + aged[k].size() +
+                                           (k == 1 ? writing.size() : 0), 0);
+            ChunkRef d;
+            {
+                // Barrier, cut and staleness decision in one hold. The service thread may wait for
+                // this mutex meanwhile (application threads never do); the hold is the listing.
+                std::lock_guard<std::mutex> hold(g.tiers[k].mu);
+                listed = list_fifo(g, k, &d, true);
+                mark_stale(k, stale);
+            }
+            drop_stale(k, stale);
+            gap = gap_seq(k);
+            if (k < last) removed_base[k + 1] = removed_count(k + 1);
+            if (d.idx != kNone && !copy_piece(d, 2, k, demo[k], nullptr)) demo_lost = true;
+        }
+        for (const ChunkRef& r : listed) {
+            ChunkInfo info;
+            if (!copy_piece(r, 1, k, fifo[k], &info)) {
+                if (!fifo[k].empty()) age_out(k);
+                continue;
+            }
+            if (info.state == ChunkState::Closed && info.tier == k && info.close_seq < gap)
+                age_out(k);  // this chunk and the ones before it precede a hole
+        }
+        if (demo_lost && !fifo[k].empty()) age_out(k);
     }
-    // Emission order: oldest tier first.
+    // Emission order: oldest tier first (consumers tolerate the small disorder of aged chunks).
     for (int k = static_cast<int>(g.ntiers) - 1; k >= 0; --k) {
-        for (auto& c : fifo[k]) out.chunks.push_back(std::move(c));
-        for (auto& c : demo[k]) out.chunks.push_back(std::move(c));
+        for (auto& pc : fifo[k]) out.chunks.push_back(std::move(pc.sc));
+        for (auto& pc : aged[k]) out.chunks.push_back(std::move(pc.sc));
+        for (auto& pc : demo[k]) out.chunks.push_back(std::move(pc.sc));
     }
-    for (auto& c : writing) out.chunks.push_back(std::move(c));
+    for (auto& pc : writing) out.chunks.push_back(std::move(pc.sc));
 
     // 3. Tier coverage. For tier k >= 1 the range is the union of the thread's retained records
     //    in tier k and the records discarded when entering tier k, clamped to start after the
     //    thread's newest record in any older tier (> k) so coverage ranges don't overlap.
-    const auto& ranges = col.ranges();
+    std::unordered_map<uint64_t, Range> ranges;  // (src, tier) -> end-time range of retained records
+    {
+        rec::View v;
+        for (const SnapChunk& c : out.chunks) {
+            const uint8_t* p = c.bytes.data();
+            const size_t n = c.bytes.size();
+            for (size_t off = 0; off < n;) {
+                if (!rec::decode(p + off, n - off, c.owner_track, v)) break;
+                off += v.size;
+                ranges[Collector::key(v.src, c.tier)].add(rec::end_time(v));
+                ++out.records;
+            }
+        }
+    }
     std::unordered_map<uint64_t, bool> srcs;
     for (const auto& kv : ranges) srcs[kv.first >> 4] = true;
     for (uint32_t i = 0; i < g.max_threads; ++i) {

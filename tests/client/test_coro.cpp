@@ -723,3 +723,78 @@ TEST_CASE("exception escaping through a rethrowing unhandled_exception(): the th
         CHECK(slice);
     }
 }
+
+namespace {
+// TracedPromise as compiled in a translation unit built with SVKT_ENABLED=0 or
+// SVKT_MIN_COMPILE_LEVEL > 1 (TracedPromise<P> is BasicTracedPromise<P, false> there).
+struct OffGen {
+    struct promise_type : svkt::coro::BasicTracedPromise<promise_type, false> {
+        int value = 0;
+        int transformed = 0;
+        OffGen get_return_object() { return OffGen{std::coroutine_handle<promise_type>::from_promise(*this)}; }
+        void return_void() noexcept {}
+        void unhandled_exception() { throw; }
+        std::suspend_always svkt_yield_value(int v) noexcept {
+            value = v;
+            return {};
+        }
+        template <class T>
+        T&& svkt_await_transform(T&& t) noexcept {
+            ++transformed;
+            return static_cast<T&&>(t);
+        }
+    };
+    std::coroutine_handle<promise_type> h;
+    explicit OffGen(std::coroutine_handle<promise_type> hh) : h(hh) {}
+    OffGen(OffGen&& o) noexcept : h(std::exchange(o.h, {})) {}
+    ~OffGen() {
+        if (h) h.destroy();
+    }
+    bool next() {
+        h.resume();
+        return !h.done();
+    }
+};
+
+OffGen off_gen(int n, uint64_t* track) {
+    co_await svkt::coro::rename{"renamed"};  // no-op
+    *track = svkt::detail::current_track();
+    co_await std::suspend_never{};
+    for (int i = 0; i < n; ++i) {
+        SVKT_ZONE_L("off body", svkt::Level::Detail);  // ordinary zone: still records (thread track)
+        co_yield i * 10;
+    }
+}
+
+struct OnProbe : TracedPromise<OnProbe> {};
+}  // namespace
+
+TEST_CASE("TracedPromise compiled out (SVKT_ENABLED=0 / SVKT_MIN_COMPILE_LEVEL > 1): no fiber, nothing recorded") {
+    ensure_init();
+    // This translation unit is built with the defaults: TracedPromise instruments.
+    static_assert(std::is_same_v<TracedPromise<OnProbe>, svkt::coro::BasicTracedPromise<OnProbe, true>>);
+    static_assert(std::is_base_of_v<TracedPromiseBase, OnProbe>);
+    static_assert(!std::is_base_of_v<TracedPromiseBase, OffGen::promise_type>);
+    svkt::register_thread("coro off main");
+    const uint64_t thread_track = svkt::detail::current_track();
+    const svkt::Stats s0 = svkt::stats();
+    const uint64_t fiber_ids0 = svkt::detail::current_slot()->fiber_next;
+    uint64_t track = 0;
+    std::vector<int> got;
+    {
+        OffGen g = off_gen(3, &track);
+        svkt::coro::note_wake(g.h);  // no-op
+        while (g.next()) {
+            got.push_back(g.h.promise().value);
+            CHECK(svkt::stats().fibers == s0.fibers);
+        }
+        CHECK(g.h.promise().transformed == 1);  // suspend_never went through svkt_await_transform
+        CHECK_FALSE(g.h.promise().svkt_entered());
+    }
+    const svkt::Stats s1 = svkt::stats();
+    CHECK(got == std::vector<int>{0, 10, 20});
+    CHECK(track == thread_track);  // the body ran on the thread's own track
+    CHECK(svkt::detail::current_slot()->fiber_next == fiber_ids0);  // no fiber id taken
+    CHECK(s1.fibers == s0.fibers);
+    CHECK(s1.events_written - s0.events_written == 3);  // only the 3 ordinary zones
+}

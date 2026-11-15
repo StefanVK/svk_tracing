@@ -17,11 +17,14 @@ struct Value {
     double num = 0;
     std::string str;  // also the raw number text
     std::vector<Value> arr;
-    std::vector<std::pair<std::string, Value>> obj;
+    // Object members as parallel vectors: std::pair<std::string, Value> would need Value complete here
+    // (vector<Value> of the incomplete type itself is allowed since C++17).
+    std::vector<std::string> keys;
+    std::vector<Value> vals;
 
     const Value* get(std::string_view key) const {
-        for (const auto& kv : obj)
-            if (kv.first == key) return &kv.second;
+        for (size_t i = 0; i < keys.size(); ++i)
+            if (keys[i] == key) return &vals[i];
         return nullptr;
     }
     std::string s(std::string_view key) const {
@@ -105,7 +108,8 @@ private:
             ws();
             Value child;
             if (!value(child, depth + 1)) return false;
-            v.obj.emplace_back(std::move(k), std::move(child));
+            v.keys.push_back(std::move(k));
+            v.vals.push_back(std::move(child));
             ws();
             if (p_ >= t_.size()) return fail("unterminated object");
             if (t_[p_] == ',') {

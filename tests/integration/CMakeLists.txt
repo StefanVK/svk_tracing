@@ -10,6 +10,19 @@ if(WIN32)
 endif()
 svkt_set_warnings(svkt_integration_check)
 
+# Embedding (README "Link your application"): add_subdirectory builds only the libraries, downloads
+# nothing and leaves the parent's build type alone.
+add_test(NAME integration_embed_add_subdirectory
+         COMMAND ${CMAKE_COMMAND}
+                 -DSVKT_SOURCE_DIR=${svkt_SOURCE_DIR}
+                 -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/embed_check
+                 -DGENERATOR=${CMAKE_GENERATOR}
+                 -DPLATFORM=${CMAKE_GENERATOR_PLATFORM}
+                 -DMAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/embed/run_embed_check.cmake)
+set_tests_properties(integration_embed_add_subdirectory PROPERTIES TIMEOUT 300 LABELS integration
+                     PASS_REGULAR_EXPRESSION "SVKT embedding check passed")
+
 find_package(Python3 3.8 COMPONENTS Interpreter)
 if(NOT Python3_Interpreter_FOUND)
   message(WARNING "SVKT integration tests need Python 3.8+; not registered")

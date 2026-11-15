@@ -40,7 +40,7 @@ TEST_CASE("clock: piecewise-linear mapping, extrapolation, single sample, no sam
     // Duplicates and non-monotonic samples are rejected.
     CHECK_FALSE(c.add({3000, 12000, 0}));
     CHECK_FALSE(c.add({4000, 11000, 0}));
-    CHECK(c.samples().size() == 3);
+    CHECK(c.size() == 3);
     // Samples inserted out of order end up sorted.
     ClockMap d;
     d.add({5000, 16000, 7});

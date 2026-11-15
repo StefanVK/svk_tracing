@@ -18,6 +18,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <clocale>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <map>
@@ -25,10 +27,15 @@
 #include <thread>
 #include <vector>
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#include <locale.h>
+#else
+#include <csignal>
 #include <fcntl.h>
+#include <locale.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -116,6 +123,59 @@ void check_clean(const File& f) {
 }
 
 std::vector<uint8_t> read_all(const std::string& p) { return read_file(p); }
+
+// Switches the calling thread (only) to a comma-decimal LC_NUMERIC locale, as an application calling
+// setlocale(LC_ALL, "") on a German system has. ok() is false when no such locale is installed.
+class CommaDecimalLocale {
+public:
+    CommaDecimalLocale() {
+#if defined(_WIN32)
+        prev_ = _configthreadlocale(_ENABLE_PER_THREAD_LOCALE);
+        for (const char* n : {"de-DE", "German_Germany.1252", "nl-NL", "fr-FR"})
+            if (std::setlocale(LC_NUMERIC, n)) {
+                ok_ = true;
+                break;
+            }
+#else
+        for (const char* n : {"de_DE.UTF-8", "de_DE.utf8", "de_DE", "nl_NL.UTF-8", "fr_FR.UTF-8", "ru_RU.UTF-8"}) {
+            loc_ = newlocale(LC_NUMERIC_MASK, n, static_cast<locale_t>(0));
+            if (loc_) {
+                old_ = uselocale(loc_);
+                ok_ = true;
+                break;
+            }
+        }
+#endif
+        if (ok_) {
+            char b[16];
+            std::snprintf(b, sizeof b, "%.1f", 1.5);
+            ok_ = std::strcmp(b, "1,5") == 0;
+        }
+    }
+    ~CommaDecimalLocale() {
+#if defined(_WIN32)
+        std::setlocale(LC_NUMERIC, "C");
+        _configthreadlocale(prev_);
+#else
+        if (loc_) {
+            uselocale(old_);
+            freelocale(loc_);
+        }
+#endif
+    }
+    CommaDecimalLocale(const CommaDecimalLocale&) = delete;
+    CommaDecimalLocale& operator=(const CommaDecimalLocale&) = delete;
+    bool ok() const { return ok_; }
+
+private:
+    bool ok_ = false;
+#if defined(_WIN32)
+    int prev_ = 0;
+#else
+    locale_t loc_ = static_cast<locale_t>(0);
+    locale_t old_ = static_cast<locale_t>(0);
+#endif
+};
 
 }  // namespace
 
@@ -1123,6 +1183,99 @@ TEST_CASE("default save directory is private to the user") {
     CHECK(err.find("symbolic link") != std::string::npos);
     // configured directories are used as they are
     CHECK(sd::prepare_save_directory(p3.string(), false, &err));
+}
+#endif
+
+TEST_CASE("Chrome JSON export does not depend on the C locale; thread metadata uses the TrackDef key names") {
+    REQUIRE(env().ok);
+    {
+        SVKT_ZONE_NAMED(z, "locale_zone");
+        z.arg("locale_ratio", 0.25);
+        SVKT_PLOT("locale_gain", 1.5);
+    }
+    const std::string path = (fs::path(env().dir) / "locale.json").string();
+    std::error_code ec;
+    fs::remove(path, ec);
+    bool exported = false, comma = false;
+    {
+        CommaDecimalLocale cl;  // the export runs on this thread
+        comma = cl.ok();
+        exported = svkt::export_chrome_json(path.c_str());
+    }
+    if (!comma) MESSAGE("no comma-decimal locale installed: this run exported in the C locale only");
+    REQUIRE(exported);
+    const std::vector<uint8_t> bytes = read_all(path);
+    const std::string text(bytes.begin(), bytes.end());
+    json::Value root;
+    std::string err;
+    REQUIRE_MESSAGE(json::parse(text, root, err), err);
+    const json::Value* evs = root.get("traceEvents");
+    REQUIRE(evs);
+    bool gain = false, ratio = false, os_thread = false;
+    size_t thread_meta = 0;
+    for (const json::Value& e : evs->arr) {
+        const json::Value* a = e.get("args");
+        if (e.s("ph") == "C" && e.s("name") == "locale_gain" && a && a->get("locale_gain"))
+            gain = a->get("locale_gain")->type == json::Value::Number && a->get("locale_gain")->num == 1.5;
+        if (e.s("ph") == "X" && e.s("name") == "locale_zone" && a && a->get("locale_ratio"))
+            ratio = a->get("locale_ratio")->type == json::Value::Number && a->get("locale_ratio")->num == 0.25;
+        if (e.s("ph") == "M" && e.s("name") == "thread_name") {
+            ++thread_meta;
+            REQUIRE(a);
+            const std::string kind = a->s("track_kind");
+            CHECK((kind == "thread" || kind == "fiber" || kind == "custom"));
+            const json::Value* tid = a->get("os_thread_id");
+            REQUIRE(tid);
+            CHECK(tid->type == json::Value::Number);
+            if (kind == "thread" && tid->num > 0) os_thread = true;
+            CHECK(a->s("track_id").rfind("0x", 0) == 0);
+            CHECK_FALSE(a->get("kind"));
+            CHECK_FALSE(a->get("os_tid"));
+        }
+    }
+    CHECK(gain);
+    CHECK(ratio);
+    CHECK(thread_meta > 0);
+    CHECK(os_thread);
+}
+
+#if !defined(_WIN32)
+TEST_CASE("a fork()ed child never blocks in stats() while parent threads are inside it") {
+    REQUIRE(env().ok);
+    REQUIRE(svkt::stats().port != 0);
+    // Parent threads keep entering the server status/details paths, so a fork() regularly lands while one of them
+    // (or the server thread) holds a server mutex. The child has no server: it must neither block nor report it.
+    std::atomic<bool> stop{false};
+    std::vector<std::thread> pollers;
+    for (int i = 0; i < 4; ++i)
+        pollers.emplace_back([&stop] {
+            while (!stop.load(std::memory_order_relaxed)) {
+                (void)svkt::stats();
+                (void)sd::server_details();
+            }
+        });
+    int forks = 0, hung = 0, bad = 0;
+    const auto t_end = Clock::now() + std::chrono::seconds(20);
+    for (; forks < 2000 && hung == 0 && Clock::now() < t_end; ++forks) {
+        const pid_t p = ::fork();
+        if (p == 0) {
+            ::alarm(5);  // a hang ends with SIGALRM
+            const svkt::Stats s = svkt::stats();
+            const sd::ServerDetails d = sd::server_details();
+            ::_exit(s.port == 0 && !s.client_connected && !d.running && d.port == 0 ? 0 : 3);
+        }
+        REQUIRE(p > 0);
+        int st = 0;
+        REQUIRE(::waitpid(p, &st, 0) == p);
+        if (WIFSIGNALED(st) && WTERMSIG(st) == SIGALRM) ++hung;
+        else if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) ++bad;
+    }
+    stop = true;
+    for (auto& t : pollers) t.join();
+    MESSAGE(forks << " forks");
+    CHECK(hung == 0);
+    CHECK(bad == 0);
+    CHECK(svkt::stats().port != 0);  // the parent's server is untouched
 }
 #endif
 

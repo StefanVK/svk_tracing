@@ -54,6 +54,16 @@ bool parse_u64(const char* s, uint64_t& out) {
     return true;
 }
 
+// Durations in seconds may be fractional ("--seconds 0.5"); 0 means no limit where the option allows it.
+bool parse_seconds(const char* s, double& out) {
+    if (!s || !*s) return false;
+    char* end = nullptr;
+    double d = std::strtod(s, &end);
+    if (!end || *end || !(d >= 0) || d > 1e9) return false;  // also rejects NaN
+    out = d;
+    return true;
+}
+
 std::string fmt_ns(int64_t ns) {
     char buf[64];
     double a = double(ns < 0 ? -ns : ns);
@@ -72,10 +82,10 @@ double now_s() {
 // ---------------------------------------------------------------------------------------------------------------
 int cmd_discover(int argc, char** argv) {
     DiscoveryOptions o;
-    uint64_t seconds = 2;
+    double seconds = 2;
     for (int i = 0; i < argc; ++i) {
         std::string a = argv[i];
-        if (a == "--seconds" && i + 1 < argc && parse_u64(argv[i + 1], seconds)) ++i;
+        if (a == "--seconds" && i + 1 < argc && parse_seconds(argv[i + 1], seconds)) ++i;
         else if (a == "--no-multicast") o.multicast = false;
         else if (a == "--registry-dir" && i + 1 < argc) o.registry_dir = argv[++i];
         else return usage();
@@ -83,7 +93,7 @@ int cmd_discover(int argc, char** argv) {
     Discovery d(o);
     if (!d.start()) std::fprintf(stderr, "warning: multicast listener unavailable: %s\n", d.multicast_error().c_str());
     std::signal(SIGINT, on_sigint);
-    double end = now_s() + double(seconds);
+    double end = now_s() + seconds;
     while (now_s() < end && !g_interrupted) std::this_thread::sleep_for(std::chrono::milliseconds(50));
     d.stop();
     auto list = d.producers();
@@ -107,11 +117,12 @@ int cmd_discover(int argc, char** argv) {
 int cmd_capture(int argc, char** argv) {
     std::vector<std::string> endpoints;
     std::string out;
-    uint64_t seconds = 0, queue_mb = 256;
+    double seconds = 0;  // 0 = until Ctrl+C
+    uint64_t queue_mb = 256;
     for (int i = 0; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "-o" && i + 1 < argc) out = argv[++i];
-        else if (a == "--seconds" && i + 1 < argc && parse_u64(argv[i + 1], seconds)) ++i;
+        else if (a == "--seconds" && i + 1 < argc && parse_seconds(argv[i + 1], seconds)) ++i;
         else if (a == "--queue-mb" && i + 1 < argc && parse_u64(argv[i + 1], queue_mb)) ++i;
         else if (!a.empty() && a[0] == '-') return usage();
         else endpoints.push_back(a);
@@ -136,8 +147,8 @@ int cmd_capture(int argc, char** argv) {
     }
     std::signal(SIGINT, on_sigint);
     std::fprintf(stderr, "capturing from %zu producer(s) to %s%s\n", conns.size(), out.c_str(),
-                 seconds ? "" : " (Ctrl+C to stop)");
-    const double t_end = seconds ? now_s() + double(seconds) : 1e300;
+                 seconds > 0 ? "" : " (Ctrl+C to stop)");
+    const double t_end = seconds > 0 ? now_s() + seconds : 1e300;
     double next_status = now_s() + 1.0;
     std::vector<uint64_t> bytes(conns.size(), 0);
     auto drain = [&](bool wait) {
@@ -173,6 +184,9 @@ int cmd_capture(int argc, char** argv) {
     for (auto& c : conns) status.push_back(c->status());
     for (auto& c : conns) c->stop(true);
     drain(false);
+    // The connection threads have ended: an attempt that failed after the snapshot reports its error now.
+    for (size_t i = 0; i < conns.size(); ++i)
+        if (!status[i].have_hello && status[i].error.empty()) status[i].error = conns[i]->status().error;
     int rc = 0;
     for (size_t i = 0; i < conns.size(); ++i) {
         const ConnectionStatus& st = status[i];
@@ -189,8 +203,11 @@ int cmd_capture(int argc, char** argv) {
                          st.hello.process_name.c_str(), st.hello.pid, double(bytes[i]) / 1048576.0,
                          align_method_name(a.method), fmt_ns(a.offset_ns).c_str(), a.approximate ? " (approx)" : "");
         } else {
-            std::fprintf(stderr, "stream %zu: %s: no data (%s)\n", i, conns[i]->endpoint().c_str(),
-                         st.error.empty() ? conn_state_name(st.state) : st.error.c_str());
+            const char* why = !st.error.empty()                  ? st.error.c_str()
+                              : st.state == ConnState::Connecting ? "still connecting when the capture ended"
+                              : st.state == ConnState::Handshake  ? "connected, but no Hello before the capture ended"
+                                                                  : conn_state_name(st.state);
+            std::fprintf(stderr, "stream %zu: %s: no data (%s)\n", i, conns[i]->endpoint().c_str(), why);
             rc = 1;
         }
     }
@@ -337,7 +354,7 @@ int cmd_info(int argc, char** argv) {
                     static_cast<unsigned long long>(s.info.instance_id), s.info.host_name.c_str(),
                     s.info.client_library.c_str(), s.info.protocol_version, s.info.minor_revision);
         std::printf("  clock domain '%s', ns/tick %.6g, %zu clock samples%s\n", s.info.clock_domain_id.c_str(),
-                    s.info.ns_per_tick, s.clock.samples().size(), s.synchronized() ? "" : " (unsynchronised)");
+                    s.info.ns_per_tick, s.clock.size(), s.synchronized() ? "" : " (unsynchronised)");
         std::printf("  alignment: %s, offset %s%s%s, user offset %s\n", align_method_name(s.alignment.method),
                     fmt_ns(s.alignment.offset_ns).c_str(), s.alignment.approximate ? " (approximate)" : "",
                     s.alignment.from_file ? " (from file)" : "", fmt_ns(s.user_offset_ns).c_str());

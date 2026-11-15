@@ -9,6 +9,7 @@
 #pragma once
 
 #include <algorithm>
+#include <concepts>
 #include <cstdint>
 #include <limits>
 #include <vector>
@@ -50,7 +51,8 @@ struct Zone {
     uint8_t level = 0;     // 0 Detail .. 3 Critical
     uint8_t flags = 0;     // zflags
     uint16_t depth = 0;    // depth as recorded by the producer
-    int64_t duration() const { return end >= begin ? end - begin : 0; }
+    // Saturating: times come from untrusted input and may span more than the int64 range (begin < 0 < end).
+    int64_t duration() const { return end >= begin ? sat_sub(end, begin) : 0; }
     bool operator==(const Zone&) const = default;
 };
 static_assert(sizeof(Zone) == 32, "Zone must stay compact");
@@ -285,14 +287,67 @@ public:
         size_ -= old.size();
         blocks_.resize(first_block);
         block_start_.resize(first_block);
+        // Duplicate lookup. Normally only a few stored items lie within +-tol of a pending one and a scan is cheapest.
+        // Thousands of items at (nearly) one timestamp - a coarse producer clock, or hostile input - would make the
+        // scan O(pending x stored) inside one ingest() call; once a scan gets long, the stored items are indexed by
+        // series_key_hash (all fields except t, see model.hpp) and each lookup becomes a binary search.
+        struct Key {
+            uint64_t h;
+            size_t i;  // index into old (old is sorted by t, so equal hashes stay in t order)
+        };
+        std::vector<Key> index;
+        bool indexed = false;
+        constexpr bool kHasKeyHash = requires(const T& v) {
+            { series_key_hash(v) } -> std::convertible_to<uint64_t>;
+        };
+        constexpr size_t kMaxScan = 32;
         auto dup_of_old = [&](const T& x, size_t i) {
-            // old[i] is the first stored item with t > x.t (not yet emitted); scan both directions within tol.
-            for (size_t k = i; k-- > 0;) {
-                if (old[k].t < sat_sub(x.t, tol)) break;
-                if (equal_tol(old[k], x, tol)) return true;
+            const int64_t lo = sat_sub(x.t, tol), hi = sat_add(x.t, tol);
+            if (!indexed) {
+                // old[i] is the first stored item with t > x.t (not yet emitted); scan both directions within tol.
+                bool long_window = false;
+                size_t steps = 0;
+                for (size_t k = i; k > 0 && old[k - 1].t >= lo; --k) {
+                    if (equal_tol(old[k - 1], x, tol)) return true;
+                    if (++steps == kMaxScan) {
+                        long_window = true;
+                        break;
+                    }
+                }
+                if (!long_window) {
+                    steps = 0;
+                    for (size_t k = i; k < old.size() && old[k].t <= hi; ++k) {
+                        if (equal_tol(old[k], x, tol)) return true;
+                        if (++steps == kMaxScan) {
+                            long_window = true;
+                            break;
+                        }
+                    }
+                }
+                if (!long_window) return false;
+                if constexpr (!kHasKeyHash) {
+                    // No key hash for this item type: scan the whole window.
+                    auto it = std::lower_bound(old.begin(), old.end(), lo, [](const T& a, int64_t t) { return a.t < t; });
+                    for (; it != old.end() && it->t <= hi; ++it)
+                        if (equal_tol(*it, x, tol)) return true;
+                    return false;
+                } else {
+                    index.reserve(old.size());
+                    for (size_t k = 0; k < old.size(); ++k) index.push_back(Key{series_key_hash(old[k]), k});
+                    std::sort(index.begin(), index.end(),
+                              [](const Key& a, const Key& b) { return a.h != b.h ? a.h < b.h : a.i < b.i; });
+                    indexed = true;
+                }
             }
-            for (size_t k = i; k < old.size() && old[k].t <= sat_add(x.t, tol); ++k)
-                if (equal_tol(old[k], x, tol)) return true;
+            if constexpr (kHasKeyHash) {
+                const uint64_t h = series_key_hash(x);
+                // Entries of one hash are in t order: jump straight to the window [lo, hi].
+                auto it = std::lower_bound(index.begin(), index.end(), h, [&](const Key& k, uint64_t hh) {
+                    return k.h < hh || (k.h == hh && old[k.i].t < lo);
+                });
+                for (; it != index.end() && it->h == h && old[it->i].t <= hi; ++it)
+                    if (equal_tol(old[it->i], x, tol)) return true;
+            }
             return false;
         };
         size_t i = 0, j = 0;

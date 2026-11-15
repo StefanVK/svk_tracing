@@ -13,6 +13,10 @@ namespace svkt::reader {
 inline constexpr uint32_t kPageBits = 18;
 inline constexpr uint32_t kPageSize = 1u << kPageBits;  // 256 KiB payload arena pages
 inline constexpr uint32_t kMaxPages = (1u << (32 - kPageBits)) - 1;
+// Depth lanes all tracks may allocate beyond 4 per zone stored in lanes (TraceModel::add_zone).
+inline constexpr uint64_t kLaneAllowance = 65536;
+// Dropped ranges kept per track; further reports fold into a neighbour (counts stay exact).
+inline constexpr size_t kMaxDroppedRanges = 100000;
 
 // Payload encoding (model-internal, in the stream arena):
 //   u32 length (of what follows) · u8 nflows · nflows x (u8 phase, u64 id) · u8 nargs ·

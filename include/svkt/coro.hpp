@@ -30,6 +30,13 @@
 //    use the svkt_* hooks instead (the mixin wraps their results).
 //    Rename at runtime from inside the coroutine: co_await svkt::coro::rename{"conn 17"};
 //
+//    Compile-time switches: everything TracedPromise records is Normal level, so like the SVKT_*
+//    macros it compiles out in translation units built with SVKT_ENABLED=0 or
+//    SVKT_MIN_COMPILE_LEVEL > 1: TracedPromise<D> is then BasicTracedPromise<D, false>, which
+//    only forwards the svkt_* hooks (no fiber, nothing recorded; svkt_fiber() does not exist,
+//    note_wake(handle) is a no-op). FiberScope, like Fiber and Zone, is explicit API and stays
+//    functional (guard it yourself, or use SVKT_FIBER_ZONE, if it must vanish too).
+//
 //  * svkt::coro::note_wake(fiber_or_handle) — executors call it when posting a coroutine for
 //    resumption (before handing the handle to another thread): it records a flow begin in the
 //    poster's current zone and stores the id in the fiber; the next resumption records the
@@ -190,12 +197,26 @@ private:
     char name_[48];
 };
 
+// Base of BasicTracedPromise<D, false> (compiled-out TracedPromise): the TracedPromiseBase
+// interface without a fiber, all no-ops.
+class TracedPromiseOff {
+public:
+    bool svkt_entered() const noexcept { return false; }
+    void svkt_enter() noexcept {}
+    void svkt_leave() noexcept {}
+    void svkt_finish() noexcept {}
+    void svkt_rename(std::string_view) noexcept {}
+};
+
 // note_wake for coroutines whose promise derives from TracedPromise.
 template <class P>
     requires std::is_base_of_v<TracedPromiseBase, P>
 inline void note_wake(std::coroutine_handle<P> h) noexcept {
     svkt::detail::fiber_note_wake(static_cast<TracedPromiseBase&>(h.promise()).svkt_fiber());
 }
+template <class P>
+    requires std::is_base_of_v<TracedPromiseOff, P>
+inline void note_wake(std::coroutine_handle<P>) noexcept {}
 
 namespace detail {
 
@@ -275,10 +296,14 @@ constexpr const char* promise_name() {
 
 }  // namespace detail
 
+// On = true: instrumented (see the header comment); On = false: compiled out.
+template <class Derived, bool On>
+class BasicTracedPromise;
+
 template <class Derived>
-class TracedPromise : public TracedPromiseBase {
+class BasicTracedPromise<Derived, true> : public TracedPromiseBase {
 public:
-    TracedPromise() noexcept : TracedPromiseBase(detail::promise_name<Derived>()) {}
+    BasicTracedPromise() noexcept : TracedPromiseBase(detail::promise_name<Derived>()) {}
 
     auto initial_suspend() {
         using A = decltype(derived().svkt_initial_suspend());
@@ -319,6 +344,51 @@ public:
 private:
     Derived& derived() noexcept { return static_cast<Derived&>(*this); }
 };
+
+template <class Derived>
+class BasicTracedPromise<Derived, false> : public TracedPromiseOff {
+public:
+    decltype(auto) initial_suspend() { return derived().svkt_initial_suspend(); }
+
+    auto final_suspend() noexcept {
+        using A = decltype(derived().svkt_final_suspend());
+        static_assert(!std::is_reference_v<A>, "svkt_final_suspend() must return the awaiter by value");
+        return derived().svkt_final_suspend();
+    }
+
+    std::suspend_never await_transform(coro::rename) noexcept { return {}; }
+
+    // The awaitable is passed through unchanged (a reference to the operand, which lives until
+    // the end of the co_await full-expression).
+    template <class T>
+    decltype(auto) await_transform(T&& expr) {
+        if constexpr (requires { derived().svkt_await_transform(static_cast<T&&>(expr)); }) {
+            return derived().svkt_await_transform(static_cast<T&&>(expr));
+        } else {
+            return static_cast<T&&>(expr);
+        }
+    }
+
+    template <class T>
+    decltype(auto) yield_value(T&& value) {
+        return derived().svkt_yield_value(static_cast<T&&>(value));
+    }
+
+    std::suspend_always svkt_initial_suspend() noexcept { return {}; }
+    std::suspend_always svkt_final_suspend() noexcept { return {}; }
+
+private:
+    Derived& derived() noexcept { return static_cast<Derived&>(*this); }
+};
+
+// Whether TracedPromise instruments coroutines in this translation unit (see the header comment).
+// Selected through an alias declaration (not a definition), so translation units built with
+// different switches use different specializations instead of conflicting definitions of one class.
+#define SVKT_CORO_ON_ \
+    ((SVKT_ENABLED) != 0 && ::svkt::detail::level_ge(static_cast<int>(::svkt::Level::Normal), SVKT_MIN_COMPILE_LEVEL))
+
+template <class Derived>
+using TracedPromise = BasicTracedPromise<Derived, SVKT_CORO_ON_>;
 
 }  // namespace coro
 }  // namespace svkt

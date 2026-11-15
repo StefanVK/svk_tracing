@@ -390,12 +390,24 @@ Exporters (C++ library, reader library, Python client) MUST follow this mapping:
   `"M"` metadata (`process_name`, `thread_name`, `process_sort_index`,
   `thread_sort_index`) and args.
 * `ts`/`dur` in µs relative to the earliest exported event, written with 3
-  decimals; the absolute origin goes into metadata (`"svkt_origin_realtime_ns"`
-  in a `process_labels`/args metadata event).
-* Zone → `"ph":"X"`; Instant → `"ph":"i"`, `"s":"t"`; Counter → `"ph":"C"`
-  (args `{name: value}`); Message → `"ph":"i"`, `"s":"t"`, `"cat":"message"`,
-  args.text; Frame → `"ph":"i"`, `"s":"p"`, `"cat":"frame"`; OpenZone → `"ph":"B"`
-  without matching `"E"`; FiberSlice → `"ph":"X"` named after the fiber, `"cat":"fiber"`.
+  decimals; the absolute origin goes into metadata: a `process_labels` metadata
+  event per process with args `svkt_origin_realtime_ns` (realtime of the origin)
+  and `svkt_origin_monotonic_ns` (the origin in that process's monotonic clock,
+  ns). Exporters may add further keys (`pid`, `host`, `instance_id`,
+  `clock_domain_id`, `svkt_alignment`); there is no `svkt_origin_ticks`.
+* `thread_name` metadata args: `name`; `track_kind`: `"thread"` | `"fiber"` |
+  `"custom"`; `os_thread_id` (integer, 0 for fibers); `track_id`: `"0x<16 hex>"`
+  (a string: track ids exceed 2^53, same format as flow ids); `parent_track`:
+  `"0x<16 hex>"` (fibers with a parent only).
+* Zone → `"ph":"X"`; Instant → `"ph":"i"`, `"s":"t"`; Counter → `"ph":"C"`,
+  `"cat":"counter"` (args `{name: value}`); Message → `"ph":"i"`, `"s":"t"`,
+  `"cat":"message"`, args `{text, level}` with `level` the level name
+  (`"detail"` | `"normal"` | `"important"` | `"critical"`); Frame → `"ph":"i"`,
+  `"s":"p"`, `"cat":"frame"`; OpenZone → `"ph":"B"` without matching `"E"`, args
+  `{"svkt_open": true}`; FiberSlice → `"ph":"X"` named after the fiber,
+  `"cat":"fiber"`, args `fiber_track` (`"0x<16 hex>"`).
+* The `cat` of Zones, Instants and OpenZones is their level name (`"detail"`,
+  `"normal"`, `"important"`, `"critical"`), so viewers can filter by level.
 * Flows → `"ph":"s"/"t"/"f"`, `"cat":"svkt.flow"`, `"name":"flow"`,
   `"id":"0x<16 hex>"` (string), `"bp":"e"` on `f`/`t`; `ts` = the bound zone's
   begin (s) / the flow point time; the SVKT flow name goes into args.

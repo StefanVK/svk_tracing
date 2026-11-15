@@ -7,6 +7,7 @@
 #include "snapshot.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
@@ -227,9 +228,15 @@ public:
             str(std::isnan(v) ? "NaN" : (v > 0 ? "Infinity" : "-Infinity"));
             return;
         }
-        char b[40];
-        std::snprintf(b, sizeof b, "%.17g", v);
-        s += b;
+        // std::to_chars: shortest round-trip form, independent of the C locale (printf's "%g" writes "1,5" under
+        // a comma-decimal LC_NUMERIC, which the application may have set, and that is not JSON).
+        char b[64];
+        const std::to_chars_result r = std::to_chars(b, b + sizeof b, v);
+        if (r.ec != std::errc()) {
+            s += "0";  // unreachable: 64 bytes hold any double
+            return;
+        }
+        s.append(b, r.ptr);
     }
 
 private:
@@ -391,14 +398,14 @@ bool save_chrome_json(const char* path, bool exclusive, bool* created) {
         j.u64(tid[track]);
         j.raw(",\"args\":{\"name\":");
         j.str(fiber ? "fiber: " + info.name : info.name);
+        // Key names as in the TrackDef message (PROTOCOL 4) and the reader / Python exporters.
         j.raw(",\"track_id\":");
         j.hex(track);
-        j.raw(",\"kind\":");
-        j.str(fiber ? "fiber" : "thread");
-        if (!fiber) {
-            j.raw(",\"os_tid\":");
-            j.u64(info.os_tid);
-        } else if (info.parent) {
+        j.raw(",\"track_kind\":");
+        j.str(fiber ? "fiber" : info.kind == proto::TrackKind::Thread ? "thread" : "custom");
+        j.raw(",\"os_thread_id\":");
+        j.u64(fiber ? 0 : info.os_tid);
+        if (fiber && info.parent) {
             j.raw(",\"parent_track\":");
             j.hex(info.parent);
         }

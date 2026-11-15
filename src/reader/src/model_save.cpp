@@ -339,10 +339,9 @@ bool save_svkt(const TraceModel& m, const std::string& path, std::string* error,
             }
         }
         for (const CounterSeries& c : s.counters()) {
-            uint64_t tid = m.track(c.track).id;
             for (const auto& blk : c.samples().blocks()) {
                 for (const CounterSample& cs : blk) {
-                    proto::Writer& rw = ev.begin(tid);
+                    proto::Writer& rw = ev.begin(m.track(cs.track).id);  // the thread that recorded the sample
                     size_t tok = rw.begin_record(proto::Rec::Counter);
                     rw.u8(0);
                     rw.u16(0);

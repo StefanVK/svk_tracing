@@ -27,6 +27,7 @@
 #include <svkt/reader/series.hpp>
 
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <memory>
 #include <string>
@@ -82,6 +83,13 @@ struct LocInfo {
 // ---------------------------------------------------------------------------------------------------------------
 // Per-track data
 // ---------------------------------------------------------------------------------------------------------------
+// Duplicate-detection keys of the time series items: a hash of every field their operator== compares except t
+// (BlockSeries::flush uses it to look up re-sent items, see series.hpp).
+inline uint64_t series_hash_mix(uint64_t h, uint64_t v) {
+    h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+    return h * 0xff51afd7ed558ccdull;
+}
+
 struct Instant {
     int64_t t = 0;
     uint32_t name = 0, loc = 0, payload = 0;
@@ -91,6 +99,9 @@ struct Instant {
         return t == o.t && name == o.name && loc == o.loc && hash == o.hash && level == o.level;
     }
 };
+inline uint64_t series_key_hash(const Instant& x) {
+    return series_hash_mix(series_hash_mix(uint64_t(x.name) << 32 | x.loc, x.hash), x.level);
+}
 struct TierRange {
     int64_t t_first = 0, t_last = 0;  // local ns
     uint8_t tier = 0, min_level = 0;
@@ -106,6 +117,7 @@ struct FlowIndexEntry {
     uint32_t point = 0;
     bool operator==(const FlowIndexEntry&) const = default;
 };
+inline uint64_t series_key_hash(const FlowIndexEntry& x) { return series_hash_mix(0, x.point); }
 
 class Track {
 public:
@@ -155,6 +167,7 @@ private:
     BlockSeries<FlowIndexEntry> flow_index_;
     std::vector<TierRange> tiers_;
     std::vector<DroppedRange> dropped_;
+    std::vector<DroppedRange> dropped_pending_;  // reported out of time order: merged by flush_track (sort + merge)
     uint64_t dropped_count_ = 0;
     std::vector<Zone> overflow_pending_;
     int64_t evicted_before_ = kTimeMin;
@@ -179,27 +192,41 @@ struct LogMessage {
         return t == o.t && track == o.track && color == o.color && level == o.level && loc == o.loc && hash == o.hash;
     }
 };
+inline uint64_t series_key_hash(const LogMessage& x) {
+    return series_hash_mix(series_hash_mix(series_hash_mix(uint64_t(x.track) << 32 | x.color, x.loc), x.hash), x.level);
+}
 struct FrameMark {
     int64_t t = 0;
     uint32_t track = 0;
     uint8_t level = 0;
     bool operator==(const FrameMark&) const = default;
 };
+inline uint64_t series_key_hash(const FrameMark& x) { return series_hash_mix(uint64_t(x.track) << 8 | x.level, 0); }
 struct FrameSet {
     uint32_t name = 0;  // global string id
     BlockSeries<FrameMark> marks;
 };
+// A counter series is shared by all threads of a stream that plot the same name; each sample keeps the track that
+// recorded it, so equal values reported by different threads at (nearly) the same time are not duplicates.
 struct CounterSample {
     int64_t t = 0;
     double v = 0;
+    uint32_t track = 0;  // global index of the track that recorded the sample
     bool operator==(const CounterSample&) const = default;
 };
+inline uint64_t series_key_hash(const CounterSample& x) {
+    const double v = x.v == 0 ? 0.0 : x.v;  // -0.0 == 0.0
+    uint64_t bits = 0;
+    static_assert(sizeof(bits) == sizeof(v));
+    std::memcpy(&bits, &v, sizeof(bits));
+    return series_hash_mix(series_hash_mix(0, bits), x.track);
+}
 // Counter series with a min/max summary pyramid: level 1 = groups of 64 samples, level 2 = blocks of 4096.
 class CounterSeries {
 public:
     static constexpr uint32_t kGroup = 64;
     uint32_t name = 0;   // global string id
-    uint32_t track = 0;  // global index of the track that first reported it
+    uint32_t track = 0;  // global index of the track that first reported it (samples carry their own track)
     const BlockSeries<CounterSample>& samples() const { return samples_; }
     double min_value() const { return min_; }
     double max_value() const { return max_; }
@@ -281,10 +308,12 @@ private:
         std::unique_ptr<uint8_t[]> data;
         uint32_t used = 0;
         uint32_t refs = 0;
+        uint32_t cap = 0;  // bytes allocated (pages grow geometrically up to 256 KiB, see alloc_payload)
     };
     std::vector<Page> pages_;  // payload arena (args, flows, message text); page 0 is unused (ref 0 = none)
     std::vector<uint32_t> free_pages_;
     uint32_t cur_page_ = 0;
+    uint32_t next_page_cap_ = 0;  // capacity of the next page (0 = first page)
     size_t arena_bytes_ = 0;
     int64_t first_ = kTimeMax, last_ = kTimeMin;
     uint64_t zones_ = 0, events_ = 0, dropped_total_ = 0, dups_ = 0, overflow_zones_ = 0, malformed_ = 0;
@@ -539,6 +568,7 @@ private:
     uint64_t ingest_deadline_ns_ = ~0ull;  // end of the current ingest() budget (consumer monotonic), ~0 = none
     void add_flow_point(FlowPointData fp);
     void add_dropped(Track& t, DroppedRange r);
+    void merge_dropped_pending(Track& t);  // merges Track::dropped_pending_ into dropped_ (flush_track)
     // Index of the counter / frame series named `name` (taken from location `loc` when the record had no name id),
     // creating it with `create` if new. Keyed by the canonical text id plus stable aliases (the raw placeholder id,
     // the location index), so late definitions never split a series.
@@ -577,6 +607,9 @@ private:
     uint64_t next_budget_check_ns_ = 0;  // enforce_budget: consumer monotonic time of the next check
     size_t budget_stuck_usage_ = 0;      // usage after an eviction that could not reach the budget (0 = none)
     size_t rr_next_ = 0;  // round-robin start so one busy source cannot starve the others
+    // Depth lanes allocated over all tracks, and zones routed to depth lanes (see add_zone: lane allowance).
+    uint64_t lanes_total_ = 0;
+    uint64_t lane_zones_ = 0;
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -587,7 +620,7 @@ void CounterSeries::for_each_lod(int64_t t0, int64_t t1, int64_t bucket_ns, F&& 
     const auto& s = samples_;
     if (s.empty()) return;
     if (bucket_ns < 1) bucket_ns = 1;
-    if (t0 < s.front().t) t0 = s.front().t;  // also keeps the bucket arithmetic below free of overflow
+    if (t0 < s.front().t) t0 = s.front().t;
     uint64_t i = s.lower_bound_index(t0);
     if (i > 0) --i;  // include the sample before the range
     const uint64_t n = s.size();
@@ -595,7 +628,13 @@ void CounterSeries::for_each_lod(int64_t t0, int64_t t1, int64_t bucket_ns, F&& 
         const CounterSample& first = s[i];
         if (first.t > t1) break;
         // Bucket boundaries aligned to t0 so buckets are stable while panning by whole buckets.
-        int64_t bstart = first.t < t0 ? t0 - bucket_ns : t0 + ((first.t - t0) / bucket_ns) * bucket_ns;
+        // Unsigned arithmetic: first.t - t0 may exceed the int64 range (times are wire-controlled). The result lies
+        // in [t0, first.t], so converting back is exact.
+        int64_t bstart = sat_sub(t0, bucket_ns);
+        if (first.t >= t0) {
+            const uint64_t span = uint64_t(first.t) - uint64_t(t0);
+            bstart = int64_t(uint64_t(t0) + span / uint64_t(bucket_ns) * uint64_t(bucket_ns));
+        }
         int64_t bend = sat_add(bstart, bucket_ns);
         uint64_t j = s.lower_bound_index(bend);
         if (j <= i) j = i + 1;

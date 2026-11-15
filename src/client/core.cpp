@@ -120,6 +120,7 @@ void fifo_unlink_locked(Global& g, uint32_t tier, uint32_t idx) noexcept {
     else t.tail = c.prev;
     c.prev = c.next = kNone;
     --t.fifo_count;
+    t.removed.store(t.removed.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
 }
 
 namespace {
@@ -140,7 +141,10 @@ private:
     PoolMutex& m_;
 };
 
-// Oldest unpinned chunk of a tier FIFO (bounded walk), kNone if none.
+// Oldest unpinned chunk of a tier FIFO (bounded walk), kNone if none. A pinned head (a reader is
+// copying it, for microseconds) is skipped rather than waited for by the recycling paths that only
+// discard (reclaim_step phase 1, reclaim_drop); discarding the chunk returned then leaves the head
+// behind a hole, which note_recycle_locked() records. Demotion takes the head only (phase 2).
 uint32_t oldest_unpinned_locked(Global& g, uint32_t tier) noexcept {
     uint32_t idx = g.tiers[tier].head;
     for (int steps = 0; idx != kNone && steps < 64; ++steps) {
@@ -148,6 +152,12 @@ uint32_t oldest_unpinned_locked(Global& g, uint32_t tier) noexcept {
         idx = g.chunks[idx].next;
     }
     return kNone;
+}
+
+// Called before chunk idx is recycled out of tier's FIFO (its records demoted or discarded).
+void note_recycle_locked(Global& g, uint32_t tier, uint32_t idx) noexcept {
+    TierState& T = g.tiers[tier];
+    if (T.head != idx && g.chunks[idx].close_seq > T.gap_seq) T.gap_seq = g.chunks[idx].close_seq;
 }
 
 void make_writing_locked(Global& g, ThreadSlot* t, uint32_t idx) noexcept {
@@ -172,6 +182,9 @@ void make_writing_locked(Global& g, ThreadSlot* t, uint32_t idx) noexcept {
 }
 
 // Closes the thread's current chunk: non-empty -> tier-0 FIFO (data kept), empty -> free.
+// An empty chunk that a reader has pinned (snapshot / streamer between pin_chunk() and its
+// committed load) is closed into the FIFO as well instead of being freed: a pinned chunk is never
+// reused (it is recycled later like any other closed chunk, at no cost: it holds no record).
 void close_writing_locked(Global& g, ThreadSlot* t) noexcept {
     uint32_t idx = t->chunk;
     t->chunk = kNone;
@@ -194,7 +207,7 @@ void close_writing_locked(Global& g, ThreadSlot* t) noexcept {
                        : c.t_first;
         if (c.t_last < c.t_first) c.t_last = c.t_first;
     }
-    if (n == 0) {
+    if (n == 0 && c.pins.load(std::memory_order_acquire) == 0) {
         --g.tiers[0].count;
         push_free_locked(g, idx);
     } else {
@@ -206,10 +219,10 @@ void close_writing_locked(Global& g, ThreadSlot* t) noexcept {
 void close_demo_locked(Global& g, uint32_t j) noexcept {
     TierState& T = g.tiers[j];
     if (T.demo == kNone) return;
-    if (T.demo_off == 0) {
+    if (T.demo_off == 0 && g.chunks[T.demo].pins.load(std::memory_order_acquire) == 0) {
         --T.count;
         push_free_locked(g, T.demo);
-    } else {
+    } else {  // (an empty pinned chunk is closed too: never reuse a pinned chunk)
         fifo_push_locked(g, j, T.demo);  // count unchanged: the demotion chunk is already attributed
     }
     T.demo = kNone;
@@ -219,46 +232,54 @@ void close_demo_locked(Global& g, uint32_t j) noexcept {
 // Mask of level bits below `min_level`.
 inline uint8_t below_mask(uint8_t min_level) noexcept { return static_cast<uint8_t>((1u << min_level) - 1u); }
 
-// Discard bookkeeping for TierCoverage, batched per source thread.
+// Credits `count` records of thread track `src` discarded on entry to `tier` (TierCoverage).
+// Pool lock held: the slot cannot be reused for another thread (attach_slow resets cov and stores
+// the new track under the pool lock) between the track check and the update.
+void cov_add_locked(Global& g, uint32_t tier, uint64_t src, uint64_t count, uint64_t t_first,
+                    uint64_t t_last) noexcept {
+    if (!count || !src || is_fiber_track(src)) return;
+    const uint32_t slot = static_cast<uint32_t>(src & (kMaxThreadsLimit - 1));
+    if (slot >= g.max_threads) return;
+    ThreadSlot& s = g.slots[slot];
+    if (s.ctx.track.load(std::memory_order_relaxed) != src) return;  // slot reused: that thread's coverage is gone
+    TierCov& cv = s.cov[tier];
+    cv.discarded.fetch_add(count, std::memory_order_relaxed);
+    atomic_min(cv.t_first, t_first);
+    atomic_max(cv.t_last, t_last);
+}
+
+// Discard bookkeeping for TierCoverage of a multi-source chunk, batched per source thread and
+// applied under one pool-lock hold (see cov_add_locked) at flush() or when the batch is full.
 struct DiscardAcc {
+    struct Entry {
+        uint64_t src, count, t_first, t_last;
+    };
+    static constexpr uint32_t kCap = 16;
+    DiscardAcc(Global& gr, uint32_t tr, Wait wt) noexcept : g(gr), tier(tr), w(wt) {}
     Global& g;
     uint32_t tier;
-    uint64_t src = 0;
-    uint64_t count = 0, t_first = ~0ull, t_last = 0;
-    void add(uint64_t s, uint64_t t) {
-        if (s != src) {
-            flush();
-            src = s;
+    Wait w;
+    Entry e[kCap];  // [0, n) valid
+    uint32_t n = 0;
+    void add(uint64_t s, uint64_t t) noexcept {
+        if (!s || is_fiber_track(s)) return;
+        Entry* p = (n && e[n - 1].src == s) ? &e[n - 1] : nullptr;
+        for (uint32_t i = 0; !p && i < n; ++i)
+            if (e[i].src == s) p = &e[i];
+        if (!p) {
+            if (n == kCap) flush();
+            p = &e[n++];
+            *p = Entry{s, 0, ~0ull, 0};
         }
-        ++count;
-        if (t < t_first) t_first = t;
-        if (t > t_last) t_last = t;
+        ++p->count;
+        if (t < p->t_first) p->t_first = t;
+        if (t > p->t_last) p->t_last = t;
     }
-    void add_batch(uint64_t s, uint64_t n, uint64_t tf, uint64_t tl) {
-        if (s != src) {
-            flush();
-            src = s;
-        }
-        count += n;
-        if (tf < t_first) t_first = tf;
-        if (tl > t_last) t_last = tl;
-    }
-    void flush() {
-        if (count && src && !is_fiber_track(src)) {
-            uint32_t slot = static_cast<uint32_t>(src & (kMaxThreadsLimit - 1));
-            if (slot < g.max_threads) {
-                ThreadSlot& s = g.slots[slot];
-                if (s.ctx.track.load(std::memory_order_relaxed) == src) {
-                    TierCov& cv = s.cov[tier];
-                    cv.discarded.fetch_add(count, std::memory_order_relaxed);
-                    atomic_min(cv.t_first, t_first);
-                    atomic_max(cv.t_last, t_last);
-                }
-            }
-        }
-        count = 0;
-        t_first = ~0ull;
-        t_last = 0;
+    void flush() noexcept {
+        if (!n) return;
+        PoolGuard lk(g, w);
+        for (uint32_t i = 0; i < n; ++i) cov_add_locked(g, tier, e[i].src, e[i].count, e[i].t_first, e[i].t_last);
+        n = 0;
     }
 };
 
@@ -322,7 +343,7 @@ void demote_records(Global& g, uint32_t k, uint32_t idx, uint64_t owner, Wait w)
     const uint8_t min_level = g.tiers[k + 1].min_level;
     uint64_t demoted = 0, discarded = 0;
     rec::View v;
-    DiscardAcc acc{g, k + 1};
+    DiscardAcc acc{g, k + 1, w};
     for (uint32_t off = 0; off < n;) {
         if (!rec::decode(p + off, n - off, owner, v)) break;
         off += v.size;
@@ -344,6 +365,7 @@ namespace {
 
 // Unlinks chunk idx from tier's FIFO for recycling (pool lock held).
 void take_for_recycle_locked(Global& g, uint32_t tier, uint32_t idx) noexcept {
+    note_recycle_locked(g, tier, idx);
     fifo_unlink_locked(g, tier, idx);
     --g.tiers[tier].count;
     ChunkHdr& c = g.chunks[idx];
@@ -358,14 +380,12 @@ void finish_recycle(Global& g, uint32_t idx) noexcept {
     g.recycles_in_flight.fetch_sub(1, std::memory_order_release);
 }
 
-// Discards a chunk none of whose records qualify for tier `next` (no tier lock needed):
-// coverage bookkeeping in O(1) for single-source chunks, by scanning headers otherwise.
-void discard_unqualified(Global& g, uint32_t next, uint32_t idx, uint64_t owner, uint32_t nrec, uint64_t t_first,
-                         uint64_t t_last) noexcept {
-    DiscardAcc acc{g, next};
-    if (owner != 0) {
-        acc.add_batch(owner, nrec, t_first, t_last);
-    } else {
+// Discards a chunk none of whose records qualify for tier `next` (no tier lock needed). The
+// coverage of single-source chunks was credited by the caller under the pool lock (O(1));
+// demotion chunks (several sources) are scanned here.
+void discard_unqualified(Global& g, uint32_t next, uint32_t idx, uint64_t owner, uint32_t nrec, Wait w) noexcept {
+    if (owner == 0) {
+        DiscardAcc acc{g, next, w};
         const uint8_t* p = chunk_data(g, idx);
         const uint32_t n = g.chunks[idx].committed.load(std::memory_order_acquire);
         rec::View v;
@@ -374,8 +394,8 @@ void discard_unqualified(Global& g, uint32_t next, uint32_t idx, uint64_t owner,
             off += v.size;
             acc.add(v.src, rec::end_time(v));
         }
+        acc.flush();
     }
-    acc.flush();
     g.events_discarded.fetch_add(nrec, std::memory_order_relaxed);
 }
 
@@ -389,7 +409,7 @@ ReclaimResult reclaim_step(Global& g, uint32_t tier, Wait w, uint32_t* freed) no
     // tier, are recycled without touching the next tier, hence without its mutex.
     {
         uint32_t idx;
-        uint64_t owner = 0, t_first = 0, t_last = 0;
+        uint64_t owner = 0;
         uint32_t nrec;
         bool unqualified = false;
         {
@@ -406,13 +426,12 @@ ReclaimResult reclaim_step(Global& g, uint32_t tier, Wait w, uint32_t* freed) no
                 return ReclaimResult::Failed;  // header scan too long for an application thread
             } else {
                 owner = c.owner_track;
-                t_first = c.t_first;
-                t_last = c.t_last;
+                if (unqualified) cov_add_locked(g, tier + 1, owner, nrec, c.t_first, c.t_last);
                 take_for_recycle_locked(g, tier, idx);
             }
         }
         if (idx != kNone) {
-            if (unqualified) discard_unqualified(g, tier + 1, idx, owner, nrec, t_first, t_last);
+            if (unqualified) discard_unqualified(g, tier + 1, idx, owner, nrec, w);
             else g.events_discarded.fetch_add(nrec, std::memory_order_relaxed);  // oldest data of the last tier
             finish_recycle(g, idx);
             *freed = idx;
@@ -428,49 +447,61 @@ ReclaimResult reclaim_step(Global& g, uint32_t tier, Wait w, uint32_t* freed) no
         tl.lock();
     }
     uint32_t idx;
-    uint64_t owner, t_first, t_last;
+    uint64_t owner;
     uint32_t nrec;
     bool unqualified;
-    {
-        PoolGuard lk(g, w);
-        idx = oldest_unpinned_locked(g, tier);  // re-pick: the FIFO may have changed meanwhile
-        if (idx == kNone) return ReclaimResult::Failed;
-        ChunkHdr& c = g.chunks[idx];
-        nrec = c.nrec;
-        const uint32_t used = c.committed.load(std::memory_order_relaxed);
-        const TierState& next = g.tiers[tier + 1];
-        // Whole-chunk move only for well-filled chunks, and only if the next tier's demotion chunk
-        // (closed first, see below) is empty or well filled: sparse chunks (idle or short-lived
-        // threads) are compacted into the demotion chunk instead, so the next tier's budget holds
-        // records, not mostly-empty chunks.
-        // (An application thread that may not copy this chunk moves it regardless of the latter.)
-        const bool too_big_for_app = w == Wait::Try && used > kAppDemoteMaxBytes;
-        const bool dense = used >= g.chunk_size - g.chunk_size / 4 &&
-                           (next.demo == kNone || next.demo_off == 0 || next.demo_off >= g.chunk_size / 2 ||
-                            too_big_for_app);
-        if ((c.levels & below_mask(next_min)) == 0 && dense) {
-            // Every record qualifies for the next tier: move the chunk as a whole (O(1), no copy).
-            // The next tier's demotion chunk holds older records, so it is closed first to keep
-            // the FIFO in time order. The chunk keeps its generation and data.
-            close_demo_locked(g, tier + 1);
-            fifo_unlink_locked(g, tier, idx);
-            --g.tiers[tier].count;
-            fifo_push_locked(g, tier + 1, idx);
-            ++g.tiers[tier + 1].count;
-            g.events_demoted.fetch_add(nrec, std::memory_order_relaxed);
-            return ReclaimResult::Moved;
+    // Re-pick (the FIFO may have changed meanwhile), strictly the head: records enter tier+1 in
+    // FIFO order only. Demoting or moving a younger chunk while a reader has the head pinned would
+    // put its records into tier+1 before the head's, and tier+1 recycles (and snapshots age) by
+    // chunk order, so a younger chunk's records could age out before older ones: a hole inside the
+    // retained history. A pin lasts one chunk copy: the service thread waits for it (bounded,
+    // without the pool lock); application threads never wait (they fall back, see obtain_chunk).
+    for (int attempt = 0;; ++attempt) {
+        {
+            PoolGuard lk(g, w);
+            idx = g.tiers[tier].head;
+            if (idx == kNone) return ReclaimResult::Failed;
+            if (g.chunks[idx].pins.load(std::memory_order_acquire) == 0) {
+                ChunkHdr& c = g.chunks[idx];
+                nrec = c.nrec;
+                const uint32_t used = c.committed.load(std::memory_order_relaxed);
+                const TierState& next = g.tiers[tier + 1];
+                // Whole-chunk move only for well-filled chunks, and only if the next tier's demotion chunk
+                // (closed first, see below) is empty or well filled: sparse chunks (idle or short-lived
+                // threads) are compacted into the demotion chunk instead, so the next tier's budget holds
+                // records, not mostly-empty chunks.
+                // (An application thread that may not copy this chunk moves it regardless of the latter.)
+                const bool too_big_for_app = w == Wait::Try && used > kAppDemoteMaxBytes;
+                const bool dense = used >= g.chunk_size - g.chunk_size / 4 &&
+                                   (next.demo == kNone || next.demo_off == 0 || next.demo_off >= g.chunk_size / 2 ||
+                                    too_big_for_app);
+                if ((c.levels & below_mask(next_min)) == 0 && dense) {
+                    // Every record qualifies for the next tier: move the chunk as a whole (O(1), no copy).
+                    // The next tier's demotion chunk holds older records, so it is closed first to keep
+                    // the FIFO in time order. The chunk keeps its generation and data.
+                    close_demo_locked(g, tier + 1);
+                    fifo_unlink_locked(g, tier, idx);
+                    --g.tiers[tier].count;
+                    fifo_push_locked(g, tier + 1, idx);
+                    ++g.tiers[tier + 1].count;
+                    g.events_demoted.fetch_add(nrec, std::memory_order_relaxed);
+                    return ReclaimResult::Moved;
+                }
+                unqualified = (c.levels & static_cast<uint8_t>(~below_mask(next_min))) == 0;
+                // Application threads (reserve exhausted) copy at most kAppDemoteMaxBytes per step: a
+                // larger chunk is left to the service thread (the caller falls back to dropping).
+                if (too_big_for_app && !(unqualified && c.owner_track != 0)) return ReclaimResult::Failed;
+                owner = c.owner_track;
+                if (unqualified) cov_add_locked(g, tier + 1, owner, nrec, c.t_first, c.t_last);
+                take_for_recycle_locked(g, tier, idx);
+                break;
+            }
+            if (w == Wait::Try || attempt >= 2000) return ReclaimResult::Failed;
         }
-        unqualified = (c.levels & static_cast<uint8_t>(~below_mask(next_min))) == 0;
-        // Application threads (reserve exhausted) copy at most kAppDemoteMaxBytes per step: a
-        // larger chunk is left to the service thread (the caller falls back to dropping).
-        if (too_big_for_app && !(unqualified && c.owner_track != 0)) return ReclaimResult::Failed;
-        owner = c.owner_track;
-        t_first = c.t_first;
-        t_last = c.t_last;
-        take_for_recycle_locked(g, tier, idx);
+        std::this_thread::yield();
     }
     // Scan + copy without the pool lock (bounded: one chunk).
-    if (unqualified) discard_unqualified(g, tier + 1, idx, owner, nrec, t_first, t_last);
+    if (unqualified) discard_unqualified(g, tier + 1, idx, owner, nrec, w);
     else demote_records(g, tier, idx, owner, w);
     finish_recycle(g, idx);
     *freed = idx;
@@ -523,6 +554,7 @@ uint32_t reclaim_drop(Global& g, uint32_t min_tier) noexcept {
         for (uint32_t j = g.ntiers; j-- > min_tier && idx == kNone;) {
             idx = oldest_unpinned_locked(g, j);
             if (idx == kNone) continue;
+            note_recycle_locked(g, j, idx);
             fifo_unlink_locked(g, j, idx);
             --g.tiers[j].count;
             ChunkHdr& c = g.chunks[idx];
@@ -682,9 +714,7 @@ ThreadSlot* attach_slow() noexcept {
         t->in_write = 0;
         t->ctx_sp = 0;
         t->cur = &t->ctx;
-        t->ctx.depth.store(0, std::memory_order_relaxed);
-        t->ctx.owner.store(0, std::memory_order_relaxed);
-        t->ctx.track.store(track, std::memory_order_relaxed);
+        ctx_reset(&t->ctx, track);
         t->fiber_next = t->fiber_end = 0;
         t->exit_hook_lost.store(false, std::memory_order_relaxed);
         for (TierCov& cv : t->cov) {
@@ -1105,10 +1135,7 @@ void Fiber::create(std::string_view name, uint64_t parent_track) noexcept {
         e.t_create.store(t_create, std::memory_order_relaxed);
         e.t_end.store(0, std::memory_order_relaxed);
         fiber_store_name(e, name);
-        e.ctx.depth.store(0, std::memory_order_relaxed);
-        e.ctx.owner.store(0, std::memory_order_relaxed);
-        e.ctx.wake_flow.store(0, std::memory_order_relaxed);
-        e.ctx.track.store(track_, std::memory_order_relaxed);
+        ctx_reset(&e.ctx, track_);
         fiber_meta_end(e);
         e.state.store(FiberAlive, std::memory_order_release);
         ctx_ = &e.ctx;
@@ -1596,6 +1623,7 @@ bool init(const Config& cfg_in) {
     if (g) {
         if (g_gate.load() != 0xFF) return true;  // already active: config ignored
         g->cfg.min_level = cfg_in.min_level;
+        g->min_level_pub.store(static_cast<uint8_t>(cfg_in.min_level), std::memory_order_relaxed);
         if (!start_service(g)) return false;
         g_gate.store(gate_for(*g, g->cfg.min_level), std::memory_order_release);
         if (g->cfg.enable_server && server_start(*g)) g->server_started.store(true);
@@ -1617,6 +1645,7 @@ bool init(const Config& cfg_in) {
     if (!g) return false;
     try {
         g->cfg = cfg;
+        g->min_level_pub.store(static_cast<uint8_t>(cfg.min_level), std::memory_order_relaxed);
         g->chunk_size = cfg.chunk_size;
         g->ntiers = static_cast<uint32_t>(cfg.tiers.size());
         uint64_t total = cfg.reserve_chunks;
@@ -1730,12 +1759,13 @@ void set_min_level(Level level) {
     Global* g = G();
     if (!g) return;
     g->cfg.min_level = level;
+    g->min_level_pub.store(static_cast<uint8_t>(level), std::memory_order_relaxed);
     if (g_gate.load() != 0xFF) g_gate.store(gate_for(*g, level), std::memory_order_release);
 }
 
 Level min_level() {
     Global* g = G();
-    return g ? g->cfg.min_level : Level::Detail;
+    return g ? static_cast<Level>(g->min_level_pub.load(std::memory_order_relaxed) & 3u) : Level::Detail;
 }
 
 void set_thread_name(std::string_view name) {

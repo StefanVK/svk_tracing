@@ -8,6 +8,9 @@
 #include "snapshot.hpp"
 #include "test_common.hpp"
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <map>
 #include <set>
 #include <thread>
@@ -327,4 +330,123 @@ TEST_CASE("sparse chunks of short-lived threads are compacted into the next tier
     const TierCounts c = counts();
     for (uint32_t k = 0; k < c.ntiers; ++k) CHECK(c.count[k] <= c.budget[k]);
     service_pause(false);
+}
+
+TEST_CASE("an empty chunk pinned by a reader is never freed or reused by its exiting owner") {
+    // A thread that attached without recording (register_thread, Fiber creation, new_flow_id)
+    // exits while a reader (snapshot / streamer) has its empty writing chunk pinned, between
+    // pin_chunk() and copy_chunk()'s committed load. The chunk must not be reused meanwhile:
+    // another thread's records would be copied and decoded as the exited thread's.
+    ensure_init();
+    Global& g = *G();
+    std::atomic<int> step{0};
+    uint64_t track_a = 0;
+    std::thread a([&] {
+        svkt::register_thread("pinned-empty owner");
+        track_a = current_track();
+        step = 1;
+        while (step.load() != 2) std::this_thread::yield();
+    });
+    while (step.load() != 1) std::this_thread::yield();
+    ChunkRef ref{kNone, 0};
+    ChunkInfo info;
+    for (const ChunkRef& r : list_writing(g)) {
+        ChunkInfo ci;
+        if (!pin_chunk(g, r.idx, r.gen, &ci)) continue;
+        if (ci.owner_track == track_a && ref.idx == kNone) {
+            ref = r;
+            info = ci;
+            continue;  // keep this one pinned
+        }
+        unpin_chunk(g, r.idx);
+    }
+    REQUIRE(ref.idx != kNone);
+    step = 2;
+    a.join();  // closes the empty, pinned chunk
+    {
+        std::lock_guard<PoolMutex> lk(g.mu);
+        CHECK(g.chunks[ref.idx].generation.load() == ref.gen);
+        CHECK(g.chunks[ref.idx].state != ChunkState::Free);
+    }
+    // Other threads attach and record (each takes a free chunk; LIFO would hand out the pinned one).
+    for (int i = 0; i < 4; ++i) {
+        std::thread([] {
+            for (int k = 0; k < 10; ++k) svkt::detail::instant_args(g_locs[3], "i", k);
+        }).join();
+    }
+    // The rest of copy_chunk(): the pinned chunk still holds nothing.
+    const uint32_t n = g.chunks[ref.idx].committed.load(std::memory_order_acquire);
+    CHECK(n == 0);
+    CHECK(g.chunks[ref.idx].generation.load() == ref.gen);
+    unpin_chunk(g, ref.idx);
+    // The empty chunk is recycled normally afterwards (budgets hold).
+    service_run_once();
+    const TierCounts c = counts();
+    for (uint32_t k = 0; k < c.ntiers; ++k) CHECK(c.count[k] <= c.budget[k]);
+}
+
+TEST_CASE("snapshots under concurrent demotion have no silent holes inside the retained history") {
+    // One writer alternates Detail and Normal zones; tier 1 keeps Normal, tier 2 Important only,
+    // so tier-0 chunks are copied record by record into tier 1 and tier-1 chunks are discarded.
+    // In every snapshot, the writer's Normal records must form one contiguous seq range: no
+    // records lost while a demotion was in flight (tier 1's demotion chunk copied too early), and
+    // no hole behind a pinned chunk that the recycler skipped, no records demoted out of order, no
+    // copy outrun by the next tier's cut. Not checked: snapshots during which an application
+    // thread dropped a chunk without demotion (overload, counted in chunks_dropped), or during
+    // which tier 1 turned over completely (the snapshot cannot keep up with the recycler then).
+    ensure_init();
+    service_pause(false);
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> wtrack{0};
+    static constinit svkt::SourceLoc warm{"warm", "f", "test_tiers.cpp", 10, 0, svkt::Level::Normal};
+    std::thread w([&] {
+        { svkt::Zone z(warm); }  // seq 1 (Normal); then Detail = even, Normal = odd seqs
+        wtrack = current_track();
+        while (!stop.load(std::memory_order_relaxed)) {
+            // ~1 us per pair: the reserve keeps up, tier 1 (680 Normal records) lasts ~1.4 ms
+            const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(16);
+            for (int i = 0; i < 16; ++i) {
+                { svkt::Zone z(g_locs[0]); }
+                { svkt::Zone z(g_locs[1]); }
+            }
+            while (std::chrono::steady_clock::now() < until) {
+            }
+        }
+    });
+    while (!wtrack.load()) std::this_thread::yield();
+    const uint64_t src = wtrack.load();
+    uint64_t snaps = 0, checked = 0, holey = 0;
+    const auto t_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
+    while (std::chrono::steady_clock::now() < t_end) {
+        Global& g = *G();
+        const uint64_t dropped0 = slow_path_stats().chunks_dropped;
+        const uint64_t removed0 = g.tiers[1].removed.load();
+        Snapshot s;
+        REQUIRE(take_snapshot(s));
+        const uint64_t dropped1 = slow_path_stats().chunks_dropped;
+        const bool turned_over = g.tiers[1].removed.load() - removed0 >= g.tiers[1].budget;
+        ++snaps;
+        std::vector<uint64_t> seqs;
+        for_each_record(s, [&](const rec::View& v) {
+            if (v.src == src && v.level >= 1) seqs.push_back(v.seq);
+        });
+        if (dropped0 != dropped1 || turned_over || seqs.size() < 2) continue;
+        ++checked;
+        std::sort(seqs.begin(), seqs.end());
+        seqs.erase(std::unique(seqs.begin(), seqs.end()), seqs.end());
+        for (size_t i = 1; i < seqs.size(); ++i) {
+            if (seqs[i] - seqs[i - 1] != 2) {
+                ++holey;
+                if (holey <= 3)
+                    MESSAGE("snapshot " << snaps << ": Normal records missing after seq " << seqs[i - 1] << " (next "
+                                        << seqs[i] << "), chunks_missed " << s.chunks_missed);
+                break;
+            }
+        }
+    }
+    stop = true;
+    w.join();
+    MESSAGE("snapshots " << snaps << ", checked " << checked << ", with holes " << holey);
+    CHECK(checked > 0);
+    CHECK(holey == 0);
 }

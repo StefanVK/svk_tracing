@@ -16,8 +16,11 @@
 //   are never modified again until the chunk is recycled.
 // * Readers (snapshot, streamer) pin a chunk under the pool lock (pins++, generation check),
 //   copy [0, committed.load(acquire)) without the lock and unpin (atomic decrement, no lock).
-//   The recycler only takes chunks with pins == 0 (checked under the pool lock), so a pinned
-//   chunk is never reused while being copied.
+//   The recycler only takes chunks with pins == 0, and a thread closing an empty chunk only frees
+//   it if pins == 0 (both checked under the pool lock), so a pinned chunk is never reused while
+//   being copied.
+// * Records enter tier k+1 in tier k's FIFO order: demotion (copy or whole move) only takes the
+//   FIFO head. Pure discards may skip a pinned head; TierState::gap_seq records that.
 // * Demotion out of tier k (recycling) appends qualifying records to tier k+1's demotion chunk
 //   under `TierState::mu` of tier k+1. Lock order: tier mutexes in increasing tier order, the
 //   pool lock innermost (never held while acquiring a tier mutex).
@@ -159,6 +162,21 @@ inline void open_push(Context* c, uint32_t d, uint32_t loc, uint8_t level, uint6
     c->open[d].t_begin.store(t, std::memory_order_relaxed);
     c->depth.store(d + 1, std::memory_order_relaxed);
     c->seq.store(c->seq.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+}
+
+// Resets a context for a new owner (thread-slot reuse, fiber-entry reuse) inside a seqlock write
+// section: a concurrent read_open_zones() never pairs the previous owner's depth / entries with the
+// new track (it retries). The caller is the only writer (slot under the pool lock, fiber entry
+// in state FiberClaiming).
+inline void ctx_reset(Context* c, uint64_t track) noexcept {
+    const uint32_t s = c->seq.load(std::memory_order_relaxed);
+    c->seq.store(s + 1, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    c->depth.store(0, std::memory_order_relaxed);
+    c->owner.store(0, std::memory_order_relaxed);
+    c->wake_flow.store(0, std::memory_order_relaxed);
+    c->track.store(track, std::memory_order_relaxed);
+    c->seq.store(s + 2, std::memory_order_release);
 }
 
 struct OpenZoneInfo {
@@ -307,13 +325,21 @@ struct TierState {
     uint32_t fifo_count = 0;
     uint32_t count = 0;      // chunks attributed to this tier (FIFO + writing (tier 0) + demotion chunk)
     uint32_t demo = kNone;   // demotion chunk (tiers >= 1); swapped under pool lock + mu
+    // close_seq of the newest chunk recycled out of FIFO order (an older one was pinned and
+    // skipped): the chunks of this FIFO closed before it are followed by a hole, see take_snapshot.
+    uint64_t gap_seq = 0;
+    // Chunks ever removed from the FIFO (recycled or moved on). Written under the pool lock, read
+    // anywhere (snapshot staleness checks).
+    std::atomic<uint64_t> removed{0};
     // mu:
     uint32_t demo_off = 0;
     std::mutex mu;           // serializes writers of the demotion chunk
 };
 
 struct Global {
-    Config cfg;
+    Config cfg;  // immutable after init(), except min_level (written under the init mutex only)
+    // cfg.min_level as read by svkt::min_level() without the init mutex.
+    std::atomic<uint8_t> min_level_pub{0};
     std::string process_name, host_name, clock_domain;
     uint64_t instance_id = 0;
     double ns_per_tick = 1.0;

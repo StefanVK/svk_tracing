@@ -189,6 +189,7 @@ int run_parent(const example::Options& o) {
     std::fflush(stdout);
 
     std::atomic<uint64_t> results{0};
+    std::atomic<int> readers_done{0};
     std::vector<std::thread> readers;
     std::mutex t_mu;
     std::vector<Clock::time_point> sent_at(1u << 20);
@@ -210,6 +211,7 @@ int run_parent(const example::Options& o) {
                 SVKT_PLOT("round trip ms", rtt_ms);
                 results.fetch_add(1);
             }
+            readers_done.fetch_add(1);
         });
     }
 
@@ -241,8 +243,14 @@ int run_parent(const example::Options& o) {
     }
     int failures = 0;
     for (auto& c : children) failures += xn::wait_child(c) != 0;
-    for (auto s : conns) xn::close_sock(s);  // unblocks the collectors
+    // The children have exited, so each collector reads the remaining results and then sees end of stream. Should
+    // one still be blocked after a grace period, shutdown_sock() wakes it; sockets are closed only after the join
+    // (see example_net.hpp).
+    const auto t_grace = Clock::now() + std::chrono::seconds(5);
+    while (readers_done.load() < k && Clock::now() < t_grace) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    for (auto s : conns) xn::shutdown_sock(s);
     for (auto& t : readers) t.join();
+    for (auto s : conns) xn::close_sock(s);
     std::printf("dispatched %u items, %llu results, %d child failures\n", item,
                 static_cast<unsigned long long>(results.load()), failures);
     example::print_stats();

@@ -85,20 +85,59 @@ std::string clock_domain_id(uint64_t realtime_ns, uint64_t monotonic_ns) {
     return g + tail;
 }
 
+namespace {
+// UTF-16 -> UTF-8 into out (NUL-terminated, truncated at a code-point boundary to cap - 1 bytes),
+// without heap allocation.
+void wide_to_utf8_buf(const wchar_t* w, int wlen, char* out, size_t cap) noexcept {
+    out[0] = '\0';
+    if (!w || wlen <= 0) return;
+    if (wlen > 256) wlen = 256;
+    char tmp[256 * 3 + 1];
+    int n = WideCharToMultiByte(CP_UTF8, 0, w, wlen, tmp, static_cast<int>(sizeof tmp - 1), nullptr, nullptr);
+    if (n <= 0) return;
+    size_t len = static_cast<size_t>(n);
+    if (len > cap - 1) {
+        len = cap - 1;
+        while (len > 0 && (static_cast<unsigned char>(tmp[len]) & 0xC0) == 0x80) --len;  // tmp[len]: first byte cut off
+    }
+    std::memcpy(out, tmp, len);
+    out[len] = '\0';
+}
+}  // namespace
+
 void current_thread_name(char* out, size_t cap) noexcept {
     if (!out || cap == 0) return;
     out[0] = '\0';
-    // GetThreadDescription is available on Windows 10 1607+; resolve dynamically so older
-    // systems still load the binary.
+    // Called when a thread attaches (its first event, on the application thread): read the
+    // description with NtQueryInformationThread(ThreadNameInformation) into a stack buffer, which
+    // is what GetThreadDescription does internally minus its heap allocation (LocalAlloc).
+    // Windows 10 1607+; resolved dynamically so older systems still load the binary.
+    using NtQit = LONG(WINAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+    static const NtQit nt = reinterpret_cast<NtQit>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationThread")));
+    struct NameInfo {  // THREAD_NAME_INFORMATION { UNICODE_STRING ThreadName; }, then the string
+        USHORT length;  // bytes
+        USHORT max_length;
+        PWSTR buffer;
+    };
+    constexpr ULONG kThreadNameInformation = 38;
+    alignas(8) unsigned char buf[sizeof(NameInfo) + 128 * sizeof(wchar_t)];
+    ULONG ret = 0;
+    if (nt && nt(GetCurrentThread(), kThreadNameInformation, buf, sizeof buf, &ret) >= 0) {
+        NameInfo ni;
+        std::memcpy(&ni, buf, sizeof ni);
+        wide_to_utf8_buf(ni.buffer, ni.length / static_cast<int>(sizeof(wchar_t)), out, cap);
+        return;
+    }
+    // Description longer than the buffer (rare), or NtQueryInformationThread unavailable:
+    // GetThreadDescription (allocates; absent where the information class is unsupported).
     using Fn = HRESULT(WINAPI*)(HANDLE, PWSTR*);
-    static Fn fn = reinterpret_cast<Fn>(
+    static const Fn fn = reinterpret_cast<Fn>(
         reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetThreadDescription")));
     if (!fn) return;
     PWSTR desc = nullptr;
     if (SUCCEEDED(fn(GetCurrentThread(), &desc)) && desc) {
-        int n = WideCharToMultiByte(CP_UTF8, 0, desc, -1, out, static_cast<int>(cap), nullptr, nullptr);
-        if (n <= 0) out[0] = '\0';
-        out[cap - 1] = '\0';
+        wide_to_utf8_buf(desc, static_cast<int>(wcsnlen(desc, 256)), out, cap);
         LocalFree(desc);
     }
 }

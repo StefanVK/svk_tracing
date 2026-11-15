@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <cinttypes>
 #include <cmath>
 #include <cstring>
@@ -70,6 +71,17 @@ void json_escape_append(std::string& out, std::string_view s) {
 
 namespace {
 
+// PROTOCOL 9: the cat of zones / instants / open zones and args.level of messages.
+const char* level_cat(uint8_t level) {
+    switch (level) {
+        case 0: return "detail";
+        case 1: return "normal";
+        case 2: return "important";
+        case 3: return "critical";
+        default: return "normal";
+    }
+}
+
 class JsonOut {
 public:
     explicit JsonOut(std::FILE* f) : f_(f) { buf_.reserve(1 << 20); }
@@ -109,9 +121,11 @@ public:
             buf_ += std::isnan(v) ? "\"NaN\"" : (v > 0 ? "\"Infinity\"" : "\"-Infinity\"");
             return;
         }
+        // std::to_chars: shortest round-trip form, independent of the C locale (snprintf would write "1,5" under
+        // a comma-decimal LC_NUMERIC set by an embedding application, which is invalid JSON).
         char t[40];
-        std::snprintf(t, sizeof(t), "%.17g", v);
-        buf_ += t;
+        const auto r = std::to_chars(t, t + sizeof(t), v);
+        buf_.append(t, r.ptr);
     }
     // Microseconds with 3 decimals from a non-negative or negative ns offset (exact integer formatting).
     void us(int64_t ns) {
@@ -247,6 +261,8 @@ bool ChromeJsonExporter::write(std::FILE* f, const ChromeExportOptions& opt, std
         char rt[32];
         std::snprintf(rt, sizeof(rt), "%" PRId64, sat_add(sat_sub(origin, off), s.clock.realtime_offset_ns()));
         o.str(rt);
+        o.raw(",\"svkt_origin_monotonic_ns\":");
+        o.i64(sat_sub(origin, off));  // origin in the stream's own monotonic clock (local ns)
         o.raw(",\"svkt_alignment\":");
         o.str(align_method_name(s.alignment.method));
         o.raw("}}");
@@ -260,10 +276,20 @@ bool ChromeJsonExporter::write(std::FILE* f, const ChromeExportOptions& opt, std
             head("M", tid);
             o.raw(",\"name\":\"thread_name\",\"args\":{\"name\":");
             o.str(t.is_fiber() ? "fiber: " + t.name : t.name);
-            o.raw(",\"os_thread_id\":");
-            o.u64(t.os_thread_id);
+            // Keys as PROTOCOL 9 names them (same set as the C++ library and Python exporters).
+            char tidb[24];
+            std::snprintf(tidb, sizeof(tidb), "0x%016" PRIx64, t.id);
+            o.raw(",\"track_id\":");
+            o.str(tidb);
             o.raw(",\"track_kind\":");
             o.str(t.kind == proto::TrackKind::Thread ? "thread" : t.kind == proto::TrackKind::Fiber ? "fiber" : "custom");
+            o.raw(",\"os_thread_id\":");
+            o.u64(t.is_fiber() ? 0 : t.os_thread_id);
+            if (t.is_fiber() && t.parent_track) {
+                std::snprintf(tidb, sizeof(tidb), "0x%016" PRIx64, t.parent_track);
+                o.raw(",\"parent_track\":");
+                o.str(tidb);
+            }
             o.raw("}}");
             begin_event();
             head("M", tid);
@@ -279,12 +305,19 @@ bool ChromeJsonExporter::write(std::FILE* f, const ChromeExportOptions& opt, std
                 head("X", tid);
                 o.raw(",\"name\":");
                 o.str(m.zone_name(z));
-                o.raw(fiber ? ",\"cat\":\"fiber\"" : ",\"cat\":\"zone\"");
-                o.raw(",\"ts\":");
+                o.raw(",\"cat\":\"");
+                o.raw(fiber ? "fiber" : level_cat(z.level));
+                o.raw("\",\"ts\":");
                 ts(z.begin);
                 o.raw(",\"dur\":");
                 o.us(z.duration());
-                args_from_payload(si, z.payload, nullptr, {});
+                if (fiber && z.loc < m.tracks().size()) {
+                    char fb[24];
+                    std::snprintf(fb, sizeof(fb), "0x%016" PRIx64, m.track(z.loc).id);
+                    args_from_payload(si, z.payload, "fiber_track", fb);
+                } else {
+                    args_from_payload(si, z.payload, nullptr, {});
+                }
                 o.raw("}");
                 o.maybe_flush();
             };
@@ -301,7 +334,9 @@ bool ChromeJsonExporter::write(std::FILE* f, const ChromeExportOptions& opt, std
                     head("B", tid);
                     o.raw(",\"name\":");
                     o.str(m.zone_name(z));
-                    o.raw(",\"cat\":\"zone\",\"ts\":");
+                    o.raw(",\"cat\":\"");
+                    o.raw(level_cat(z.level));
+                    o.raw("\",\"ts\":");
                     ts(z.begin);
                     o.raw(",\"args\":{\"svkt_open\":true}}");
                 }
@@ -310,7 +345,9 @@ bool ChromeJsonExporter::write(std::FILE* f, const ChromeExportOptions& opt, std
                 t.instants().for_range(l0, l1, [&](const Instant& e) {
                     begin_event();
                     head("i", tid);
-                    o.raw(",\"s\":\"t\",\"name\":");
+                    o.raw(",\"s\":\"t\",\"cat\":\"");
+                    o.raw(level_cat(e.level));
+                    o.raw("\",\"name\":");
                     o.str(e.name ? m.str(e.name) : m.str(m.loc(e.loc).name));
                     o.raw(",\"ts\":");
                     ts(e.t);
@@ -322,11 +359,10 @@ bool ChromeJsonExporter::write(std::FILE* f, const ChromeExportOptions& opt, std
         }
         if (opt.counters) {
             for (const CounterSeries& c : s.counters()) {
-                uint32_t tid = tid_of[c.track];
                 c.samples().for_range(l0, l1, [&](const CounterSample& cs) {
                     begin_event();
-                    head("C", tid);
-                    o.raw(",\"name\":");
+                    head("C", tid_of[cs.track]);
+                    o.raw(",\"cat\":\"counter\",\"name\":");
                     o.str(m.str(c.name));
                     o.raw(",\"ts\":");
                     ts(cs.t);
@@ -350,9 +386,9 @@ bool ChromeJsonExporter::write(std::FILE* f, const ChromeExportOptions& opt, std
                 ts(lm.t);
                 o.raw(",\"args\":{\"text\":");
                 o.str(text);
-                o.raw(",\"level\":");
-                o.u64(lm.level);
-                o.raw("}}");
+                o.raw(",\"level\":\"");
+                o.raw(level_cat(lm.level));
+                o.raw("\"}}");
                 o.maybe_flush();
             });
         }

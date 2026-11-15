@@ -259,7 +259,9 @@ class Encoder:
         """snapshot: [(track, [(level, depth, loc, name, t_begin), ...])]. Each
         track's set is emitted as one complete Events message. A set that is
         empty (no entries, or all below the stream level) is sent as an Events
-        message without records, which PROTOCOL 5.1 defines as "no open zones"."""
+        message without records, which PROTOCOL 5.1 defines as "no open zones".
+        A track with an empty entry list must have had a set sent before on this
+        connection (it is not defined again)."""
         self.flush()
         for track, entries in snapshot:
             buf = bytearray()
@@ -272,7 +274,13 @@ class Encoder:
                 buf += P.S_REC_HDR.pack(P.REC_OPEN_ZONE, len(body))
                 buf += body
             if buf or allow_empty:
-                self.track_def(track)
+                if entries:
+                    self.track_def(track)
+                # else: the "none open any more" set for a track whose earlier set,
+                # sent with its TrackDef on this connection, the consumer has. The
+                # track may have ended since (TrackEnd sent and forgotten): do not
+                # define it again (a TrackDef after its TrackEnd; ended fibers would
+                # pile up in _tracks_sent under task churn).
                 self.out += P.S_MSG_HDR.pack(len(buf) + 9, P.MSG_EVENTS)
                 self.out += P.S_U64.pack(track)
                 self.out += buf

@@ -15,6 +15,7 @@
 #include <svkt/reader/series.hpp>  // sat_add / sat_sub
 
 #include <cstdint>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -30,8 +31,10 @@ struct ClockSample {
 //  * >= 2 samples: interpolate between the bracketing samples, extrapolate from the nearest segment beyond the ends.
 //  * 1 sample: anchored at the sample with Hello.ns_per_tick ("unsynchronised").
 //  * 0 samples: ticks * ns_per_tick ("unsynchronised").
-// Samples are kept sorted by ticks; samples that would make the mapping non-monotonic are rejected.
-// Not thread-safe (has a mutable last-segment cache); owned by the single model thread.
+// Samples are kept sorted by ticks; samples that would make the mapping non-monotonic are rejected. They are held in
+// a balanced tree, so samples arriving out of order (merged files, re-sent clock logs, hostile input) cost O(log n)
+// each; to_ns() works from a cached segment (no tree access while consecutive ticks stay in one segment).
+// Not thread-safe (has a mutable segment cache); owned by the single model thread.
 class ClockMap {
 public:
     void set_ns_per_tick(double v);
@@ -42,18 +45,46 @@ public:
     // Inverse mapping (approximate; used when re-encoding).
     uint64_t to_ticks(int64_t ns) const;
     bool synchronized() const { return samples_.size() >= 2; }
-    const std::vector<ClockSample>& samples() const { return samples_; }
+    size_t size() const { return samples_.size(); }
     bool empty() const { return samples_.empty(); }
+    // The sample with the largest ticks (the newest). Requires !empty().
+    const ClockSample& back() const { return *samples_.rbegin(); }
+    // Calls f(const ClockSample&) for every sample in tick order.
+    template <class F>
+    void for_each(F&& f) const {
+        for (const ClockSample& s : samples_) f(s);
+    }
     // realtime_ns - monotonic_ns of the most recent sample (0 if none).
     int64_t realtime_offset_ns() const;
+    size_t memory_bytes() const { return samples_.size() * (sizeof(ClockSample) + 4 * sizeof(void*)); }
     void clear();
 
 private:
-    void rebuild_slopes();
-    std::vector<ClockSample> samples_;
-    std::vector<double> slope_;  // slope_[i]: ns per tick between samples i and i+1
+    struct MonoKey {
+        int64_t ns;
+    };
+    // Orders samples by ticks. Lookups by monotonic ns use the same order: add() keeps monotonic_ns strictly
+    // increasing with ticks.
+    struct Less {
+        using is_transparent = void;
+        bool operator()(const ClockSample& a, const ClockSample& b) const { return a.ticks < b.ticks; }
+        bool operator()(const ClockSample& a, MonoKey k) const { return k.ns >= 0 && a.monotonic_ns < uint64_t(k.ns); }
+        bool operator()(MonoKey k, const ClockSample& a) const { return k.ns < 0 || uint64_t(k.ns) < a.monotonic_ns; }
+    };
+    using Set = std::set<ClockSample, Less>;
+    // Segment [a, b) of two consecutive samples; the first segment extends to -inf, the last one to +inf.
+    struct Segment {
+        bool valid = false;
+        bool open_lo = true, open_hi = true;
+        uint64_t lo = 0, hi = 0;  // a.ticks, b.ticks
+        uint64_t a_mono = 0;
+        double slope = 1.0;  // ns per tick
+    };
+    Segment segment_from(Set::const_iterator a) const;  // a: first sample of the segment; requires size() >= 2
+    double slope_between(const ClockSample& a, const ClockSample& b) const;
+    Set samples_;
     double ns_per_tick_ = 1.0;
-    mutable size_t cache_seg_ = 0;
+    mutable Segment cache_;
 };
 
 // How a stream is placed on the timeline.

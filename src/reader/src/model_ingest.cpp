@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
+#include <iterator>
 
 namespace svkt::reader {
 
@@ -129,7 +130,7 @@ namespace {
 int64_t stream_now_local(const Stream& s) {
     int64_t t = s.last_ns();
     if (!s.clock.empty()) {
-        const uint64_t mono = s.clock.samples().back().monotonic_ns;
+        const uint64_t mono = s.clock.back().monotonic_ns;
         t = std::max<int64_t>(t, mono > uint64_t(kTimeMax) ? kTimeMax : int64_t(mono));
     }
     return t;
@@ -277,14 +278,16 @@ void TraceModel::Session::on_zone(uint64_t track_id, const ZoneRec& r) {
         if (!r.args.empty()) z.flags |= zflags::HasArgs;
         if (trunc) z.flags |= zflags::Truncated;
     }
-    // A completed zone supersedes the provisional open zone with the same (depth, t_begin).
+    // A completed zone supersedes the provisional open zone with the same (depth, t_begin). open_ holds one OpenZone
+    // set, sorted by strictly increasing depth (on_open_zone): binary search, as a set can hold up to 65535 entries
+    // and every Zone record of the track looks here.
     if (!t.open_.empty()) {
-        for (size_t i = 0; i < t.open_.size(); ++i) {
-            if (t.open_[i].depth == r.depth && t.open_raw_[i] == r.t_begin) {
-                t.open_.erase(t.open_.begin() + static_cast<std::ptrdiff_t>(i));
-                t.open_raw_.erase(t.open_raw_.begin() + static_cast<std::ptrdiff_t>(i));
-                break;
-            }
+        auto it = std::lower_bound(t.open_.begin(), t.open_.end(), r.depth,
+                                   [](const Zone& o, uint16_t d) { return o.depth < d; });
+        const auto i = it - t.open_.begin();
+        if (it != t.open_.end() && it->depth == r.depth && t.open_raw_[size_t(i)] == r.t_begin) {
+            t.open_.erase(it);
+            t.open_raw_.erase(t.open_raw_.begin() + i);
         }
     }
     for (size_t i = 0; i < r.flows.count(); ++i) {
@@ -430,7 +433,7 @@ void TraceModel::Session::on_counter(uint64_t track_id, const CounterRec& r) {
         static_cast<uint32_t>(s.counters_.size()));
     if (renamed) s.counters_[ci].name = renamed;  // resolved name of a series created under a placeholder
     int64_t tn = ns(r.t);
-    if (!s.counters_[ci].samples_.push(CounterSample{tn, r.value})) {
+    if (!s.counters_[ci].samples_.push(CounterSample{tn, r.value, t.index})) {
         ++s.dups_;
         return;
     }
@@ -671,7 +674,7 @@ bool TraceModel::Session::should_defer(const uint8_t* p, size_t n, uint64_t& max
     if (stream == kNone || n < 8) return false;
     const ClockMap& c = m.stream(stream).clock;
     if (c.empty()) return false;
-    const ClockSample& last = c.samples().back();
+    const ClockSample& last = c.back();
     // Ticks that are monotonic ns (identity clock) extrapolate exactly: nothing to wait for.
     if (c.ns_per_tick() == 1.0 && last.ticks == last.monotonic_ns) return false;
     max_tick = events_max_tick(p, n);
@@ -702,7 +705,7 @@ bool TraceModel::Session::drain_deferred(bool force_all, uint64_t force_before_n
         bool go = force_all || (force_before_ns && f.since_ns < force_before_ns);
         if (!go && stream != kNone) {
             const ClockMap& c = m.stream(stream).clock;
-            go = !c.empty() && f.max_tick <= c.samples().back().ticks;
+            go = !c.empty() && f.max_tick <= c.back().ticks;
         }
         if (!go) break;
         deferred_bytes -= f.payload.size();
@@ -761,7 +764,15 @@ void TraceModel::add_dropped(Track& t, DroppedRange r) {
     if (r.t_from == kTimeMin) r.t_from = r.t_to;
     if (r.t_to == kTimeMax) r.t_to = r.t_from;
     const size_t first = !v.empty() && v.front().t_from == kTimeMin && v.front().t_to == kTimeMax ? 1 : 0;
-    // Producers report gaps in time order, so this is almost always an append / merge with the last entry.
+    // Producers report gaps in time order, so this is almost always an append / merge with the last entry. An earlier
+    // range is staged and merged by flush_track in one sort + sweep: inserting each one into the sorted vector would
+    // cost O(n) per report (quadratic for reverse-ordered input).
+    if (v.size() > first && r.t_from < v.back().t_from) {
+        t.dropped_pending_.push_back(r);
+        if (!t.dirty_) dirty_tracks_.push_back(t.index);
+        t.dirty_ = true;
+        return;
+    }
     auto it = std::upper_bound(v.begin() + std::ptrdiff_t(first), v.end(), r.t_from,
                                [](int64_t t, const DroppedRange& d) { return t < d.t_from; });
     // Merge with the predecessor if it overlaps or touches.
@@ -782,7 +793,7 @@ void TraceModel::add_dropped(Track& t, DroppedRange r) {
             return;
         }
     }
-    if (v.size() >= 100000) {
+    if (v.size() >= kMaxDroppedRanges) {
         // Bounded: fold into the nearest neighbour (the count stays exact, the extent grows).
         auto tgt = it == v.end() ? it - 1 : it;
         tgt->t_from = std::min(tgt->t_from, r.t_from);
@@ -800,6 +811,31 @@ void TraceModel::add_dropped(Track& t, DroppedRange r) {
     v.erase(it + 1, nx);
 }
 
+void TraceModel::merge_dropped_pending(Track& t) {
+    auto& p = t.dropped_pending_;
+    if (p.empty()) return;
+    auto& v = t.dropped_;
+    const size_t first = !v.empty() && v.front().t_from == kTimeMin && v.front().t_to == kTimeMax ? 1 : 0;
+    auto by_from = [](const DroppedRange& a, const DroppedRange& b) { return a.t_from < b.t_from; };
+    std::sort(p.begin(), p.end(), by_from);
+    std::vector<DroppedRange> all;
+    all.reserve(v.size() - first + p.size());
+    std::merge(v.begin() + std::ptrdiff_t(first), v.end(), p.begin(), p.end(), std::back_inserter(all), by_from);
+    v.resize(first);
+    // Same rules as add_dropped: overlapping / touching ranges merge; beyond the cap a range folds into its
+    // predecessor (the count stays exact, the extent grows).
+    for (const DroppedRange& r : all) {
+        if (v.size() > first && (v.back().t_to >= r.t_from || v.size() >= kMaxDroppedRanges)) {
+            v.back().t_to = std::max(v.back().t_to, r.t_to);
+            v.back().count += r.count;
+        } else {
+            v.push_back(r);
+        }
+    }
+    p.clear();
+    p.shrink_to_fit();
+}
+
 void TraceModel::add_zone(Track& t, Zone z, bool history) {
     Stream& s = *streams_[t.stream];
     t.first_ = std::min(t.first_, z.begin);
@@ -812,7 +848,23 @@ void TraceModel::add_zone(Track& t, Zone z, bool history) {
         t.dirty_ = true;
         return;
     }
-    if (z.depth >= t.lanes_.size()) t.lanes_.resize(size_t(z.depth) + 1);
+    if (z.depth >= t.lanes_.size()) {
+        // Depth lanes are dense per track (about 100 bytes each, even when empty), so a zone far below a track's
+        // existing rows allocates every row in between: one 45-byte record on a fresh track at depth 1023 costs
+        // ~100 KB. Bound that amplification (hostile / corrupt input): lanes may grow while all tracks together hold
+        // fewer than kLaneAllowance + 4 per zone stored in lanes (real nesting has far more zones than lanes). Beyond
+        // that a zone goes to the overflow rows (still shown, with its recorded depth).
+        const uint64_t grow = uint64_t(z.depth) + 1 - t.lanes_.size();
+        if (lanes_total_ + grow > kLaneAllowance + 4 * lane_zones_) {
+            t.overflow_pending_.push_back(z);
+            if (!t.dirty_) dirty_tracks_.push_back(t.index);
+            t.dirty_ = true;
+            return;
+        }
+        t.lanes_.resize(size_t(z.depth) + 1);
+        lanes_total_ += grow;
+    }
+    ++lane_zones_;
     ZoneLane& lane = t.lanes_[z.depth];
     if (history || !lane.pending.empty()) {
         lane.pending.push_back(z);
@@ -919,12 +971,27 @@ bool TraceModel::flush_track(Track& t, uint64_t deadline_ns) {
     for (const Instant& i : idups) release_payload(s, i.payload);
     s.dups_ += idups.size();
     t.flow_index_.flush(0);
-    // Open zones whose completed Zone has been merged meanwhile are no longer open.
-    for (size_t i = t.open_.size(); i-- > 0;) {
-        const Zone& o = t.open_[i];
-        if (o.depth < t.lanes_.size() && t.lanes_[o.depth].find_begin(o.begin)) {
-            t.open_.erase(t.open_.begin() + static_cast<std::ptrdiff_t>(i));
-            t.open_raw_.erase(t.open_raw_.begin() + static_cast<std::ptrdiff_t>(i));
+    merge_dropped_pending(t);
+    // Open zones whose completed Zone has been merged meanwhile are no longer open. open_ is sorted by depth, so only
+    // its prefix with a depth lane can match; compact in one pass (an erase per match would be quadratic).
+    {
+        const size_t n = t.open_.size();
+        size_t i = 0, w = 0;
+        for (; i < n && t.open_[i].depth < t.lanes_.size(); ++i) {
+            if (t.lanes_[t.open_[i].depth].find_begin(t.open_[i].begin)) continue;
+            if (w != i) {
+                t.open_[w] = t.open_[i];
+                t.open_raw_[w] = t.open_raw_[i];
+            }
+            ++w;
+        }
+        if (w != i) {  // entries were removed: move the deeper rest down
+            for (; i < n; ++i, ++w) {
+                t.open_[w] = t.open_[i];
+                t.open_raw_[w] = t.open_raw_[i];
+            }
+            t.open_.resize(w);
+            t.open_raw_.resize(w);
         }
     }
     t.dirty_ = false;

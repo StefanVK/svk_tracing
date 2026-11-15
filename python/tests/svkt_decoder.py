@@ -117,8 +117,13 @@ def decode_args(r):
         elif typ == 5:
             if vsize > 4096:
                 raise DecodeError("inline string arg too long: %d" % vsize)
-            v = val.decode("utf-8")
+            try:
+                v = val.decode("utf-8")
+            except UnicodeDecodeError as e:
+                raise DecodeError("invalid UTF-8 in inline string arg: %s" % e)
         elif typ == 6:
+            if vsize != 4:
+                raise DecodeError("string id arg size %d" % vsize)
             v = ("strid", struct.unpack("<I", val)[0])
         else:
             v = ("unknown", typ, val)
@@ -370,6 +375,8 @@ def read_file(path):
     models = {}
     while off + 8 <= len(data):
         sid, size = struct.unpack_from("<II", data, off)
+        if size < 1 or size > 16 * 1024 * 1024:
+            raise DecodeError("invalid file record size %d at offset %d" % (size, off))
         if off + 8 + size > len(data):
             break  # truncated last record
         mtype = data[off + 8]

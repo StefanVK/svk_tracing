@@ -158,6 +158,13 @@ def _us(ns):
 
 _PH = {P.FLOW_BEGIN: "s", P.FLOW_STEP: "t", P.FLOW_END: "f"}
 
+_LEVEL_NAMES = ("detail", "normal", "important", "critical")
+
+
+def _level_name(level):
+    """PROTOCOL 9: the cat of zones / instants / open zones and args.level of messages."""
+    return _LEVEL_NAMES[level] if 0 <= level < 4 else "normal"
+
 MESSAGE_NAME_BYTES = 80
 
 
@@ -208,21 +215,24 @@ def write_chrome_json(tr, f):
       '"instance_id":"0x%016x"}}' % (json.dumps(tr.process_name), tr.pid,
                                      json.dumps(tr.host_name), tr.instance_id))
     w('{"name":"process_labels","ph":"M","pid":1,"tid":0,"args":{"labels":%s,'
-      '"svkt_origin_realtime_ns":%s,"svkt_origin_ticks":%s,"clock_domain_id":%s}}'
+      '"svkt_origin_realtime_ns":%s,"svkt_origin_monotonic_ns":%s,"clock_domain_id":%s}}'
       % (json.dumps("svkt pid %d" % tr.pid), json.dumps(str(origin_real)), _jnum(origin),
          json.dumps(tr.clock_domain_id)))
     w('{"name":"process_sort_index","ph":"M","pid":1,"tid":0,"args":{"sort_index":1}}')
     for track, tid in tids.items():
         info = tr.track_info(track)
         if info is None:
-            kind, os_tid, tname = P.TRACK_CUSTOM, 0, "track %d" % track
+            kind, os_tid, parent, tname = P.TRACK_CUSTOM, 0, 0, "track %d" % track
         else:
-            kind, os_tid, tname = info[0], info[1], info[4]
+            kind, os_tid, parent, tname = info[0], info[1], info[2], info[4]
         if kind == P.TRACK_FIBER:
             tname = "fiber: %s" % (tname or "fiber %d" % track)
         kind_s = {P.TRACK_THREAD: "thread", P.TRACK_FIBER: "fiber"}.get(kind, "custom")
-        w('{"name":"thread_name","ph":"M","pid":1,"tid":%d,"args":{"name":%s,"os_thread_id":%d,'
-          '"track_kind":"%s","track_id":%d}}' % (tid, json.dumps(tname), os_tid, kind_s, track))
+        # PROTOCOL 9: track ids as "0x<16 hex>" strings (they may exceed 2^53).
+        extra = (',"parent_track":"0x%016x"' % parent) if kind == P.TRACK_FIBER and parent else ""
+        w('{"name":"thread_name","ph":"M","pid":1,"tid":%d,"args":{"name":%s,"track_id":"0x%016x",'
+          '"track_kind":"%s","os_thread_id":%d%s}}'
+          % (tid, json.dumps(tname), track, kind_s, 0 if kind == P.TRACK_FIBER else os_tid, extra))
         w('{"name":"thread_sort_index","ph":"M","pid":1,"tid":%d,"args":{"sort_index":%d}}'
           % (tid, tid))
 
@@ -241,24 +251,26 @@ def write_chrome_json(tr, f):
         if k == P.REC_ZONE:
             # (kind, level, track, src, t0, t1, depth, flags, loc, name, flows, args)
             nm = name_of(r[8], r[9])
-            w('{"name":%s,"cat":"zone","ph":"X","ts":%s,"dur":%s,"pid":1,"tid":%d,"args":%s}'
-              % (json.dumps(nm), _us(r[4] - origin), _us(max(0, r[5] - r[4])), tid, _jargs(r[11])))
+            w('{"name":%s,"cat":"%s","ph":"X","ts":%s,"dur":%s,"pid":1,"tid":%d,"args":%s}'
+              % (json.dumps(nm), _level_name(r[1]), _us(r[4] - origin), _us(max(0, r[5] - r[4])), tid,
+                 _jargs(r[11])))
             fl = r[10]
             if fl:
                 for i in range(0, len(fl) - 1, 2):
                     flow_ev(fl[i], fl[i + 1], r[4], tid, None)
         elif k == P.REC_INSTANT:
             # (kind, level, track, src, t, flags, loc, name, flows, args)
-            w('{"name":%s,"cat":"instant","ph":"i","s":"t","ts":%s,"pid":1,"tid":%d,"args":%s}'
-              % (json.dumps(name_of(r[6], r[7])), _us(r[4] - origin), tid, _jargs(r[9])))
+            w('{"name":%s,"cat":"%s","ph":"i","s":"t","ts":%s,"pid":1,"tid":%d,"args":%s}'
+              % (json.dumps(name_of(r[6], r[7])), _level_name(r[1]), _us(r[4] - origin), tid, _jargs(r[9])))
         elif k == P.REC_COUNTER:
-            w('{"name":%s,"ph":"C","ts":%s,"pid":1,"tid":%d,"args":{%s:%s}}'
+            w('{"name":%s,"cat":"counter","ph":"C","ts":%s,"pid":1,"tid":%d,"args":{%s:%s}}'
               % (json.dumps(r[5]), _us(r[4] - origin), tid, json.dumps(r[5]), _jnum(r[6])))
         elif k == P.REC_MESSAGE:
             text = r[8]
             short = message_event_name(text)
             w('{"name":%s,"cat":"message","ph":"i","s":"t","ts":%s,"pid":1,"tid":%d,'
-              '"args":{"text":%s}}' % (json.dumps(short), _us(r[4] - origin), tid, json.dumps(text)))
+              '"args":{"text":%s,"level":"%s"}}'
+              % (json.dumps(short), _us(r[4] - origin), tid, json.dumps(text), _level_name(r[1])))
         elif k == P.REC_FRAME:
             w('{"name":%s,"cat":"frame","ph":"i","s":"p","ts":%s,"pid":1,"tid":%d}'
               % (json.dumps(r[5]), _us(r[4] - origin), tid))
@@ -268,13 +280,13 @@ def write_chrome_json(tr, f):
             info = tr.track_info(r[6])
             fname = (info[4] if info is not None and info[4] else "fiber %d" % r[6])
             w('{"name":%s,"cat":"fiber","ph":"X","ts":%s,"dur":%s,"pid":1,"tid":%d,'
-              '"args":{"fiber_tid":%d}}' % (json.dumps(fname), _us(r[4] - origin),
-                                             _us(max(0, r[5] - r[4])), tid, tids[r[6]]))
+              '"args":{"fiber_track":"0x%016x","fiber_tid":%d}}'
+              % (json.dumps(fname), _us(r[4] - origin), _us(max(0, r[5] - r[4])), tid, r[6], tids[r[6]]))
     for track, entries in open_snap:
         tid = tids[track]
         for level, depth, lid, nm, t0 in entries:
-            w('{"name":%s,"cat":"zone","ph":"B","ts":%s,"pid":1,"tid":%d,"args":{"svkt_open":true}}'
-              % (json.dumps(name_of(lid, nm)), _us(t0 - origin), tid))
+            w('{"name":%s,"cat":"%s","ph":"B","ts":%s,"pid":1,"tid":%d,"args":{"svkt_open":true}}'
+              % (json.dumps(name_of(lid, nm)), _level_name(level), _us(t0 - origin), tid))
 
     f.write('{"displayTimeUnit":"ns","traceEvents":[\n')
     for i, line in enumerate(out):

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -20,91 +21,78 @@ int64_t clamp_to_i64(double v) {
 void ClockMap::set_ns_per_tick(double v) {
     // Reject nonsense (0, negative, NaN, inf); keep 1.0 then.
     ns_per_tick_ = (std::isfinite(v) && v > 0) ? v : 1.0;
+    cache_.valid = false;  // the slope fallback depends on it
 }
 
 void ClockMap::clear() {
     samples_.clear();
-    slope_.clear();
-    cache_seg_ = 0;
+    cache_.valid = false;
 }
 
 bool ClockMap::add(const ClockSample& s) {
-    auto it = std::lower_bound(samples_.begin(), samples_.end(), s.ticks,
-                               [](const ClockSample& a, uint64_t t) { return a.ticks < t; });
+    auto it = samples_.lower_bound(s);  // first sample with ticks >= s.ticks
     if (it != samples_.end() && it->ticks == s.ticks) return false;  // duplicate (e.g. re-sent on reconnect)
     // Monotonic consistency: monotonic_ns must increase with ticks.
     if (it != samples_.begin() && std::prev(it)->monotonic_ns >= s.monotonic_ns) return false;
     if (it != samples_.end() && it->monotonic_ns <= s.monotonic_ns) return false;
-    const bool append = it == samples_.end();
     samples_.insert(it, s);
-    if (append && samples_.size() >= 2 && slope_.size() + 2 == samples_.size()) {
-        // Common case (live ClockSync, ~10/s): only the new last segment changes. O(1) instead of a full rebuild.
-        const ClockSample& a = samples_[samples_.size() - 2];
-        const double dt = static_cast<double>(s.ticks - a.ticks);
-        const double dn = static_cast<double>(s.monotonic_ns - a.monotonic_ns);
-        const double sl = dn / dt;
-        slope_.push_back((std::isfinite(sl) && sl > 0) ? sl : ns_per_tick_);
-    } else {
-        rebuild_slopes();
-    }
+    cache_.valid = false;
     return true;
 }
 
-void ClockMap::rebuild_slopes() {
-    slope_.resize(samples_.size() > 1 ? samples_.size() - 1 : 0);
-    for (size_t i = 0; i + 1 < samples_.size(); ++i) {
-        double dt = static_cast<double>(samples_[i + 1].ticks - samples_[i].ticks);
-        double dn = static_cast<double>(samples_[i + 1].monotonic_ns - samples_[i].monotonic_ns);
-        double s = dn / dt;
-        slope_[i] = (std::isfinite(s) && s > 0) ? s : ns_per_tick_;
-    }
-    if (cache_seg_ >= slope_.size()) cache_seg_ = 0;
+double ClockMap::slope_between(const ClockSample& a, const ClockSample& b) const {
+    const double dt = static_cast<double>(b.ticks - a.ticks);
+    const double dn = static_cast<double>(b.monotonic_ns - a.monotonic_ns);
+    const double sl = dn / dt;
+    return (std::isfinite(sl) && sl > 0) ? sl : ns_per_tick_;
+}
+
+ClockMap::Segment ClockMap::segment_from(Set::const_iterator a) const {
+    if (std::next(a) == samples_.end()) --a;  // beyond the last sample: extrapolate the last segment
+    const auto b = std::next(a);
+    Segment g;
+    g.valid = true;
+    g.open_lo = a == samples_.begin();
+    g.open_hi = std::next(b) == samples_.end();
+    g.lo = a->ticks;
+    g.hi = b->ticks;
+    g.a_mono = a->monotonic_ns;
+    g.slope = slope_between(*a, *b);
+    return g;
 }
 
 int64_t ClockMap::to_ns(uint64_t ticks) const {
     const size_t n = samples_.size();
     if (n == 0) return clamp_to_i64(static_cast<double>(ticks) * ns_per_tick_);
     if (n == 1) {
-        const ClockSample& s = samples_[0];
+        const ClockSample& s = *samples_.begin();
         double d = ticks >= s.ticks ? static_cast<double>(ticks - s.ticks) : -static_cast<double>(s.ticks - ticks);
         return clamp_to_i64(static_cast<double>(s.monotonic_ns) + d * ns_per_tick_);
     }
-    // Segment i covers [samples_[i].ticks, samples_[i+1].ticks). Check the cached segment first: consecutive
-    // lookups are almost always in the same segment.
-    size_t seg = cache_seg_;
-    auto in_seg = [&](size_t i) {
-        bool lo = i == 0 || ticks >= samples_[i].ticks;
-        bool hi = i + 2 == n || ticks < samples_[i + 1].ticks;
-        return lo && hi;
-    };
-    if (!in_seg(seg)) {
-        auto it = std::upper_bound(samples_.begin(), samples_.end(), ticks,
-                                   [](uint64_t t, const ClockSample& a) { return t < a.ticks; });
-        size_t idx = static_cast<size_t>(it - samples_.begin());  // first sample with ticks > t
-        seg = idx == 0 ? 0 : std::min(idx - 1, n - 2);
-        cache_seg_ = seg;
+    // Segment [samples[i].ticks, samples[i+1].ticks). Consecutive lookups are almost always in the cached segment.
+    if (!cache_.valid || (!cache_.open_lo && ticks < cache_.lo) || (!cache_.open_hi && ticks >= cache_.hi)) {
+        auto it = samples_.upper_bound(ClockSample{ticks, 0, 0});  // first sample with ticks > t
+        cache_ = segment_from(it == samples_.begin() ? it : std::prev(it));
     }
-    const ClockSample& a = samples_[seg];
-    // Exact integer path for the common ns_per_tick == 1 identity-like case is not needed: doubles represent
-    // tick deltas up to 2^53 exactly, i.e. > 100 days at 1 GHz.
-    double d = ticks >= a.ticks ? static_cast<double>(ticks - a.ticks) : -static_cast<double>(a.ticks - ticks);
-    return clamp_to_i64(static_cast<double>(a.monotonic_ns) + d * slope_[seg]);
+    // Doubles represent tick deltas up to 2^53 exactly, i.e. > 100 days at 1 GHz.
+    const double d =
+        ticks >= cache_.lo ? static_cast<double>(ticks - cache_.lo) : -static_cast<double>(cache_.lo - ticks);
+    return clamp_to_i64(static_cast<double>(cache_.a_mono) + d * cache_.slope);
 }
 
 uint64_t ClockMap::to_ticks(int64_t ns) const {
     const size_t n = samples_.size();
     if (n == 0) return ns <= 0 ? 0 : static_cast<uint64_t>(static_cast<double>(ns) / ns_per_tick_);
-    size_t seg = 0;
+    uint64_t a_ticks = samples_.begin()->ticks, a_mono = samples_.begin()->monotonic_ns;
     double slope = ns_per_tick_;
     if (n >= 2) {
-        auto it = std::upper_bound(samples_.begin(), samples_.end(), ns,
-                                   [](int64_t t, const ClockSample& a) { return t < static_cast<int64_t>(a.monotonic_ns); });
-        size_t idx = static_cast<size_t>(it - samples_.begin());
-        seg = idx == 0 ? 0 : std::min(idx - 1, n - 2);
-        slope = slope_[seg];
+        auto it = samples_.upper_bound(MonoKey{ns});  // first sample with monotonic_ns > ns
+        const Segment g = segment_from(it == samples_.begin() ? it : std::prev(it));
+        a_ticks = g.lo;
+        a_mono = g.a_mono;
+        slope = g.slope;
     }
-    const ClockSample& a = samples_[seg];
-    double t = static_cast<double>(a.ticks) + (static_cast<double>(ns) - static_cast<double>(a.monotonic_ns)) / slope;
+    double t = static_cast<double>(a_ticks) + (static_cast<double>(ns) - static_cast<double>(a_mono)) / slope;
     if (t <= 0) return 0;
     if (t >= 1.8e19) return ~0ull;
     return static_cast<uint64_t>(t);
@@ -113,7 +101,7 @@ uint64_t ClockMap::to_ticks(int64_t ns) const {
 int64_t ClockMap::realtime_offset_ns() const {
     if (samples_.empty()) return 0;
     // The most recent sample by ticks.
-    const ClockSample& s = samples_.back();
+    const ClockSample& s = back();
     return sat_sub(static_cast<int64_t>(s.realtime_ns), static_cast<int64_t>(s.monotonic_ns));
 }
 
@@ -190,9 +178,10 @@ bool PingEstimator::refinement_available() const {
     // Offer a refinement only if the new sample is substantially more precise and actually differs by more than
     // its own uncertainty (rtt/2).
     if (best_after_freeze_.rtt_ns * 2 > frozen_value_.rtt_ns) return false;
-    int64_t d = best_after_freeze_.offset_ns - frozen_value_.offset_ns;
-    if (d < 0) d = -d;
-    return static_cast<uint64_t>(d) > best_after_freeze_.rtt_ns / 2;
+    // Offsets derive from Pong.monotonic_ns (wire values): take the distance in unsigned arithmetic (exact).
+    const int64_t a = best_after_freeze_.offset_ns, b = frozen_value_.offset_ns;
+    const uint64_t d = a >= b ? uint64_t(a) - uint64_t(b) : uint64_t(b) - uint64_t(a);
+    return d > best_after_freeze_.rtt_ns / 2;
 }
 
 PingEstimator::Sample PingEstimator::apply_refinement() {

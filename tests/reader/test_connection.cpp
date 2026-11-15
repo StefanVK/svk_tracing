@@ -532,4 +532,31 @@ TEST_CASE("cli: svkt capture records a live producer (with StreamAlignment) and 
     fs::remove_all(dir);
     std::remove(log.c_str());
 }
+
+TEST_CASE("cli: capture --seconds accepts fractions; a stream without data says why") {
+    // A listener that never accepts: the TCP connection completes (backlog), but no producer header / Hello comes.
+    net_init();
+    net::socket_t ls = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    sockaddr_in sa{};
+    sa.sin_family = AF_INET;
+    inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+    REQUIRE(::bind(ls, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) == 0);
+    REQUIRE(::listen(ls, 4) == 0);
+    socklen_t len = sizeof(sa);
+    getsockname(ls, reinterpret_cast<sockaddr*>(&sa), &len);
+    const uint16_t port = ntohs(sa.sin_port);
+    const std::string out = "test_cli_fraction.svkt", log = "test_cli_fraction.log";
+    const auto t0 = Clock::now();
+    int rc = run_cmd("capture 127.0.0.1:" + std::to_string(port) + " -o " + out + " --seconds 1.5", log);
+    const double elapsed = std::chrono::duration<double>(Clock::now() - t0).count();
+    net::close_socket(ls);
+    std::string text = slurp(log);
+    INFO(text);
+    CHECK(rc != 0);  // exit code 1 (std::system returns a wait status on POSIX)
+    CHECK(elapsed >= 1.4);  // was truncated to 1 s (and anything below 1 s meant "until Ctrl+C")
+    CHECK(elapsed < 30.0);
+    CHECK(text.find("no Hello before the capture ended") != std::string::npos);
+    std::remove(out.c_str());
+    std::remove(log.c_str());
+}
 #endif
