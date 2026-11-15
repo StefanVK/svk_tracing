@@ -150,10 +150,13 @@ void App::frame() {
         rate_bytes_ = 0;
         rate_last_ns_ = t_frame;
     }
-    // Memory accounting walks all lanes: refresh it once per second, or sooner (100 ms) while data is arriving.
-    if (t_frame - memory_ns_ >= 1000000000ull || (last_ingest_.bytes > 0 && t_frame - memory_ns_ >= 100000000ull)) {
+    // Memory accounting walks all tracks and lanes: refresh it once per second, or sooner (100 ms) while data is
+    // arriving - but never spend more than ~2 % of the time on it (models with very many tracks).
+    const uint64_t mem_gap = std::max<uint64_t>(last_ingest_.bytes > 0 ? 100000000ull : 1000000000ull, memory_cost_ns_ * 50);
+    if (t_frame - memory_ns_ >= mem_gap) {
         memory_usage_ = model_.memory_usage();
-        memory_ns_ = t_frame;
+        memory_ns_ = monotonic_ns();
+        memory_cost_ns_ = memory_ns_ - t_frame;
     }
     for (auto& l : model_.take_log()) log(std::move(l));
     if (std::string req = timeline_.take_find_request(); !req.empty()) find(req);
@@ -411,7 +414,7 @@ void App::update_jobs() {
             p.t1 = kTimeMax;
         }
         if (stats_scope_ >= 0 && static_cast<size_t>(stats_scope_) < model_.streams().size())
-            p.tracks = model_.stream(static_cast<uint32_t>(stats_scope_)).tracks();
+            p.stream = static_cast<uint32_t>(stats_scope_);  // not a copy of its track list (every frame)
         p.include_fiber_slices = stats_fibers_;
         p.clip = stats_clip_;
         if (!(p == stats_desired_)) {

@@ -173,26 +173,36 @@ bool listen_tcp(const std::string& addr, uint16_t port, uint16_t range, Socket& 
     return false;
 }
 
-bool accept_conn(const Socket& listener, Socket& out, Addr4* peer) noexcept {
+AcceptResult accept_conn(const Socket& listener, Socket& out, Addr4* peer) noexcept {
     sockaddr_in sa;
     socklen_t len = sizeof sa;
 #if defined(_WIN32)
     SOCKET s = ::accept(static_cast<SOCKET>(listener.get()), reinterpret_cast<sockaddr*>(&sa), &len);
-    if (s == INVALID_SOCKET) return false;
+    if (s == INVALID_SOCKET) {
+        const int e = WSAGetLastError();
+        if (e == WSAEWOULDBLOCK) return AcceptResult::None;
+        if (e == WSAEMFILE || e == WSAENOBUFS) return AcceptResult::Exhausted;
+        return AcceptResult::Transient;
+    }
     no_inherit(static_cast<sock_t>(s));
     Socket r(static_cast<sock_t>(s));
 #else
     int s = ::accept4(listener.get(), reinterpret_cast<sockaddr*>(&sa), &len, SOCK_CLOEXEC | SOCK_NONBLOCK);
-    if (s < 0) return false;
+    if (s < 0) {
+        const int e = errno;
+        if (e == EAGAIN || e == EWOULDBLOCK) return AcceptResult::None;
+        if (e == EMFILE || e == ENFILE || e == ENOBUFS || e == ENOMEM) return AcceptResult::Exhausted;
+        return AcceptResult::Transient;  // ECONNABORTED, EINTR, EPROTO, pending network errors (accept(2))
+    }
     Socket r(s);
 #endif
-    if (!set_nonblocking(r.get(), true)) return false;
+    if (!set_nonblocking(r.get(), true)) return AcceptResult::Transient;
     if (peer) {
         peer->ip = sa.sin_family == AF_INET ? ntohl(sa.sin_addr.s_addr) : 0;
         peer->port = sa.sin_family == AF_INET ? ntohs(sa.sin_port) : 0;
     }
     out = std::move(r);
-    return true;
+    return AcceptResult::Accepted;
 }
 
 void tune_stream(sock_t s, int sndbuf) noexcept {

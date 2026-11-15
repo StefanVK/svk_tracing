@@ -28,6 +28,7 @@ struct TraceModel::Session final : DecodeHandler {
     uint32_t file_stream_id = 0;
     uint32_t stream = kNone;
     bool in_history = false;
+    int64_t live_span = -1;  // index into Stream::live_spans_ of this live session's span (-1 = none)
 
     // producer string id -> global string id (dense vector for small ids, map for the rest)
     std::vector<uint32_t> str_small;
@@ -84,6 +85,8 @@ struct TraceModel::Session final : DecodeHandler {
     uint32_t encode_payload(const FlowsView& flows, const ArgsView& args, bool& truncated);
     void begin_history();
     void end_history();
+    // Live sessions: closes this session's live span (end of the connection).
+    void close_live_span();
 
     void on_hello(const HelloMsg&) override;
     void on_clock_sync(const ClockSyncMsg&) override;

@@ -9,6 +9,7 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <shellapi.h>
 #else
 #include <csignal>
 #include <ctime>
@@ -230,4 +231,27 @@ bool send_all(socket_t s, const uint8_t* p, size_t n, int timeout_ms) {
 }
 
 }  // namespace net
+std::vector<std::string> utf8_args(int argc, char** argv) {
+    std::vector<std::string> out;
+#ifdef _WIN32
+    int wargc = 0;
+    if (LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc)) {
+        if (wargc == argc) {
+            for (int i = 0; i < wargc; ++i) {
+                const int wl = static_cast<int>(wcslen(wargv[i]));
+                const int n = WideCharToMultiByte(CP_UTF8, 0, wargv[i], wl, nullptr, 0, nullptr, nullptr);
+                std::string a(static_cast<size_t>(n > 0 ? n : 0), ' ');
+                if (n > 0) WideCharToMultiByte(CP_UTF8, 0, wargv[i], wl, a.data(), n, nullptr, nullptr);
+                out.push_back(std::move(a));
+            }
+        }
+        LocalFree(wargv);
+        if (static_cast<int>(out.size()) == argc) return out;
+        out.clear();
+    }
+#endif
+    for (int i = 0; i < argc; ++i) out.emplace_back(argv[i] ? argv[i] : "");
+    return out;
+}
+
 }  // namespace svkt::reader

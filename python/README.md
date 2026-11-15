@@ -35,7 +35,7 @@ with svkt.zone("enqueue") as z:
 with svkt.zone("process") as z:
     z.flow_end(fid)
 
-svkt.save()                                      # <temp>/svkt/<process>_<pid>_<UTC>.svkt
+svkt.save()                                      # <save dir>/<process>_<pid>_<UTC>.svkt
 svkt.export_chrome_json("trace.json")
 ```
 
@@ -65,14 +65,25 @@ record bodies never exceed 65535 bytes (excess args are dropped, flagged).
 
 ## How it works
 
-* **Shared tiers.** All threads write into one set of tiers (deques) with a
+* **Shared tiers.** All threads write into one set of tiers with a
   record budget each; default `[(100000, DETAIL), (50000, NORMAL), (25000, IMPORTANT)]`.
   When tier *k* is full its oldest record is demoted to tier *k+1* if its level
   qualifies, otherwise discarded (counted per thread for `TierCoverage`).
   Application threads only do an atomic `deque.append` into an intake queue;
   the server thread moves records into the tiers (background demotion) every
-  `stream_interval_ms`. Snapshots / streaming drain the intake first under the
+  `stream_interval_ms`, in batches with the lock released in between. If the
+  server falls behind (intake > 8192 records), an application thread moves at
+  most 64 records itself, and only if the lock is free at that moment: recording
+  never waits for the tracer lock. New threads / tasks / call sites register
+  without it as well. Snapshots / streaming drain the intake first under the
   tiers lock, so they never miss a record.
+* **Garbage collector.** Records hold only atomic values and flat tuples, and
+  the tiers store them in frozen chunks of 512, so CPython's cyclic GC untracks
+  them and full collections do not grow with the retained history.
+* **Re-entrancy.** Events recorded from `__del__` methods, weakref callbacks or
+  signal handlers that run while the same thread is inside tracer code are
+  recorded (or, for a brand-new call site, recorded without a source location);
+  they never deadlock.
 * **Contexts and depth.** Threads get thread tracks. Each asyncio task gets its
   own fiber track, created lazily on the task's first event and identified via
   a `contextvars` variable holding `(weakref(task), fiber, tracer)`; a child
@@ -80,25 +91,37 @@ record bodies never exceed 65535 bytes (excess args are dropped, flagged).
   fiber at depth 0 (parent recorded as `parent_track`). `@traced` coroutines
   additionally record `FiberSlice`s (which OS thread ran the task, when).
   Zone ends restore depth by assignment, so non-LIFO ends self-heal; a zone
-  ended on another thread is flagged `CROSS_CONTEXT`.
+  ended on another thread is flagged `CROSS_CONTEXT`, disappears from the open
+  zones at once, and the owner pops it off its depth stack at its next zone.
+  Threads not started by `threading` (native SDK/camera threads calling Python
+  through ctypes/cffi/pybind11) keep one track per native thread id, although
+  CPython gives each such callback a fresh thread state.
 * **Timestamps.** `time.perf_counter_ns()` (QPC on Windows, `CLOCK_MONOTONIC`
   on Linux), `ns_per_tick = 1`. Clock samples are retained independent of any
   consumer (init + 1/s for 60 s + 1/min ring of 1024) and sent on connect and
   in every saved file. `clock_domain_id`: Linux boot_id, Windows
   `MachineGuid-<boot time s>`.
-* **Server.** One consumer at a time (second one gets `Error{Busy}` unless the
-  first was silent > 5 s), heartbeat timeout 10 s, a connection whose sends
+* **Server.** One consumer at a time (second one gets `Error{Busy}` right after
+  accept unless the first was silent > 5 s), heartbeat timeout 10 s, a connection whose sends
   make no progress for 5 s *and* that sent nothing for 5 s is closed (a consumer
   that still pings but stopped reading is kept and gets `Dropped` reports),
   TCP keepalive, Windows `SO_EXCLUSIVEADDRUSE`. When a track's open zones are
   all gone an empty OpenZone set is sent (PROTOCOL 5.1). On connect: Hello, clock log,
   history (oldest tier first, TierCoverage, open zones), then live data.
-  Slow consumers get `Dropped` reports instead of stalling the application.
-  `SaveRequest`: loopback peers only by default, producer-chosen exclusive file
+  Slow consumers get `Dropped` reports instead of stalling the application;
+  while 8 MiB are unsent nothing else is queued for them either (no Pongs,
+  ClockSync or OpenZone sets), so a peer that never reads cannot grow memory.
+  `SaveRequest`: loopback peers need `allow_remote_save`, other peers
+  `allow_remote_save_from_network` (off by default), producer-chosen exclusive file
   name `<process>_<pid>_<UTC yyyymmdd-hhmmss>[_<tag>].svkt/.json` in
-  `<temp>/svkt`, 1 in flight, >= 5 s apart, quota (50 files / 2 GiB).
-* **Discovery.** Multicast announcement every second (239.255.47.73:47473) and
-  a registry file `<temp>/svkt-registry/<instance_id>.ann` (deleted on exit).
+  the save directory (default Windows `%TEMP%\svkt`; POSIX `<TMPDIR or /tmp>/svkt-<euid>`,
+  created 0700 and refused unless it is a real directory owned by the user),
+  1 in flight, >= 5 s apart, quota (50 files / 2 GiB).
+* **Discovery.** Multicast announcement every second (239.255.47.73:47473) on
+  every up IPv4 interface (re-enumerated every 30 s; Linux via ioctls) and a
+  registry file `<temp>/svkt-registry/<instance_id>.ann` (deleted on exit;
+  written through a randomly named O_EXCL temp file; a directory the producer
+  creates is mode 1777).
 
 ## Interop: viewing Python and C++ processes together
 
@@ -155,7 +178,9 @@ loopback unicast), decodes and validates every message, and reads `.svkt` files.
 
 * The GIL: the server thread's encoding work (~4 µs per record, e.g. ~0.4 s
   for a 100k-record history sent on connect) competes with application
-  threads for the interpreter. Application threads never block on the network.
+  threads for the interpreter, so a busy application thread can wait up to the
+  interpreter switch interval (`sys.getswitchinterval()`, 5 ms) for it.
+  Application threads never block on the network or on the tracer lock.
 * Forked children have tracing disabled until they call `init()` again.
 * `FiberSlice` records are only produced by `@traced` coroutines (asyncio has
   no portable hook for task resumption); zones inside any task still land on

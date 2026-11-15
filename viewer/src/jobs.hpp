@@ -67,7 +67,8 @@ class StatsJob {
 public:
     struct Params {
         int64_t t0 = 0, t1 = 0;          // timeline range
-        std::vector<uint32_t> tracks;    // empty = all tracks
+        std::vector<uint32_t> tracks;    // empty = all tracks (or all tracks of `stream`)
+        uint32_t stream = reader::kNone; // restrict to one stream (resolved when the job starts; cheap to compare)
         bool include_fiber_slices = false;
         bool clip = false;               // clip durations to the range
         bool operator==(const Params&) const = default;
@@ -165,6 +166,8 @@ public:
 
 private:
     uint64_t signature(const reader::TraceModel& m) const;
+    bool merge_step(WorkBudget& budget);  // true when the merge is complete
+    void finish_build(const reader::TraceModel& m);
     std::string filter_;
     uint8_t min_level_ = 0;
     bool dirty_ = true;
@@ -177,6 +180,10 @@ private:
     size_t bs_ = 0;      // stream being scanned
     uint64_t bi_ = 0;    // message index within it
     std::vector<std::vector<MessageRow>> per_stream_;
+    // Merge phase (also budgeted): k-way merge of the per-stream lists (each sorted by time) into next_rows_.
+    bool merging_ = false;
+    std::vector<size_t> merge_pos_;
+    std::vector<MessageRow> next_rows_;
     std::vector<MessageRow> rows_;
 };
 

@@ -5,6 +5,7 @@
 #include "timeline_util.hpp"
 
 #include <imgui.h>
+#include <svkt/reader/platform.hpp>
 
 #include <algorithm>
 #include <cinttypes>
@@ -110,16 +111,21 @@ void App::draw_selection_panel() {
             int64_t sum = 0;
             uint64_t n = 0;
             bool capped = false;
-            child.for_each_visible(zc.begin, zc.end, [&](const Zone& c) {
+            // Explicit loop: the cap must stop the iteration (for_each_visible cannot), or a zone with millions
+            // of children would cost a full scan every frame.
+            for (ZoneLane::Pos p = child.first_visible(zc.begin); child.valid(p); child.next(p)) {
+                const Zone& c = child.at(p);
+                if (c.begin > zc.end) break;
+                if (c.end < zc.begin) continue;
                 if (n >= 200000) {
                     capped = true;
-                    return;
+                    break;
                 }
                 if (c.begin >= zc.begin && c.end <= zc.end) {
                     sum += c.duration();
                     ++n;
                 }
-            });
+            }
             row("children", format_count(n) + (capped ? "+" : ""));
             row("self time", (capped ? "<= " : "") + format_duration_precise(std::max<int64_t>(0, zc.duration() - sum)));
         }
@@ -160,11 +166,26 @@ void App::draw_selection_panel() {
     }
     // Flows: every point of every chain, with navigation.
     const std::vector<uint64_t> flows = tl.flows_of(ref);
+    {
+        SelChains& sc = sel_chains_;
+        const uint64_t now = monotonic_ns();
+        const size_t npts = model_.flow_points().size();
+        const bool stale = !(sc.ref == ref) || sc.gen != model_.flow_generation() || sc.chains.size() != std::min<size_t>(flows.size(), 32) ||
+                           (sc.points != npts && now - sc.built_ns >= 250000000ull);
+        if (stale) {
+            sc.ref = ref;
+            sc.gen = model_.flow_generation();
+            sc.points = npts;
+            sc.built_ns = now;
+            sc.chains.clear();
+            for (size_t fi = 0; fi < flows.size() && fi < 32; ++fi) sc.chains.push_back(model_.flow_chain(flows[fi]));
+        }
+    }
     if (!flows.empty()) {
         ImGui::TextDisabled("Flows");
-        for (size_t fi = 0; fi < flows.size() && fi < 32; ++fi) {
+        for (size_t fi = 0; fi < flows.size() && fi < 32 && fi < sel_chains_.chains.size(); ++fi) {
             ImGui::PushID(static_cast<int>(fi));
-            const auto chain = model_.flow_chain(flows[fi]);
+            const auto& chain = sel_chains_.chains[fi];
             const uint32_t fc = hash_color(flows[fi], 0.55, 1.0);
             if (ImGui::TreeNodeEx("##flow", ImGuiTreeNodeFlags_DefaultOpen, "flow 0x%016" PRIx64 " (%zu points)", flows[fi], chain.size())) {
                 if (ImGui::BeginTable("##pts", 4, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg)) {

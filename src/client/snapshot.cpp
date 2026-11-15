@@ -126,38 +126,45 @@ private:
 std::vector<ChunkRef> list_writing(Global& g) {
     std::vector<ChunkRef> v;
     v.reserve(g.max_threads);
-    BulkLock lk(g.mu);
-    for (uint32_t i = 0; i < g.next_unused && i < g.max_threads; ++i) {
-        uint32_t c = g.slots[i].chunk;
-        if (c != kNone) v.push_back({c, g.chunks[c].generation.load(std::memory_order_relaxed)});
+    // Slot ranges of 256 per pool-lock hold (max_threads can be large).
+    for (uint32_t base = 0;; base += 256) {
+        BulkLock lk(g.mu);
+        const uint32_t lim = std::min(g.next_unused, g.max_threads);
+        if (base >= lim) break;
+        const uint32_t end = std::min(lim, base + 256u);
+        for (uint32_t i = base; i < end; ++i) {
+            uint32_t c = g.slots[i].chunk;
+            if (c != kNone) v.push_back({c, g.chunks[c].generation.load(std::memory_order_relaxed)});
+        }
     }
     return v;
 }
 
-// Lists a tier FIFO oldest -> newest in batches of 256 entries so the pool lock is never held
-// for long. Between batches the walk continues after the last listed chunk if it is still in
-// this FIFO (same generation and tier); otherwise it was recycled/moved, which happens oldest
-// first, so the walk restarts at the head and skips chunks already listed.
+// Lists a tier FIFO oldest -> newest in batches (at most 256 FIFO entries visited per pool-lock
+// hold, fewer when an application thread waits) so the pool lock is never held for long. Between
+// batches the walk continues after the last visited chunk if it is still in this FIFO (same
+// generation and tier); otherwise it was recycled/moved, which happens oldest first, so the walk
+// restarts at the head and skips chunks already listed. Skipped chunks count as visited, and the
+// whole walk is bounded (a FIFO that keeps changing under the walk ends the listing early).
 std::vector<ChunkRef> list_fifo(Global& g, uint32_t tier) {
     std::vector<ChunkRef> v;
     v.reserve(g.nchunks);
     std::vector<uint32_t> listed_gen;  // idx -> generation listed (after a restart only)
     bool restarted = false;
     uint32_t cur = kNone;
-    bool first = true;
+    uint32_t anchor = kNone, anchor_gen = 0;  // last visited chunk
+    uint64_t budget = 4ull * g.nchunks + 1024;  // total visits
     for (;;) {
         bool restart_needed = false;
         {
             BulkLock lk(g.mu);
-            if (first) {
+            if (anchor == kNone) {
                 cur = g.tiers[tier].head;
-                first = false;
-            } else if (!restarted || !listed_gen.empty()) {
-                const ChunkRef& last = v.back();
-                const ChunkHdr& lc = g.chunks[last.idx];
-                if (lc.generation.load(std::memory_order_relaxed) == last.gen && lc.state == ChunkState::Closed &&
-                    lc.tier == tier) {
-                    cur = lc.next;
+            } else {
+                const ChunkHdr& a = g.chunks[anchor];
+                if (a.generation.load(std::memory_order_relaxed) == anchor_gen && a.state == ChunkState::Closed &&
+                    a.tier == tier) {
+                    cur = a.next;
                 } else if (!restarted) {
                     restart_needed = true;  // build the skip table outside the lock, then restart
                 } else {
@@ -165,14 +172,17 @@ std::vector<ChunkRef> list_fifo(Global& g, uint32_t tier) {
                 }
             }
             if (!restart_needed) {
-                for (int n = 0; n < 256 && cur != kNone && v.size() < g.nchunks; cur = g.chunks[cur].next) {
+                for (int n = 0; n < 256 && cur != kNone && v.size() < g.nchunks && budget > 0; ++n) {
+                    --budget;
                     const uint32_t gen = g.chunks[cur].generation.load(std::memory_order_relaxed);
-                    if (restarted) {
-                        if (listed_gen[cur] == gen) continue;
-                        listed_gen[cur] = gen;
+                    anchor = cur;
+                    anchor_gen = gen;
+                    if (!restarted || listed_gen[cur] != gen) {
+                        if (restarted) listed_gen[cur] = gen;
+                        v.push_back({cur, gen});
                     }
-                    v.push_back({cur, gen});
-                    ++n;
+                    cur = g.chunks[cur].next;
+                    if (g.mu.app_waiting()) break;
                 }
             }
         }
@@ -183,7 +193,7 @@ std::vector<ChunkRef> list_fifo(Global& g, uint32_t tier) {
             // next iteration: anchor check fails again (or not) and walks from the head
             continue;
         }
-        if (cur == kNone || v.empty() || v.size() >= g.nchunks) break;
+        if (cur == kNone || v.size() >= g.nchunks || budget == 0) break;
     }
     return v;
 }

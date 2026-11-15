@@ -8,21 +8,40 @@ Concurrency model
   The GIL alone is not enough because the capacity check, the eviction /
   demotion cascade, the tier append and the live-queue append form one
   compound operation.
-* Application threads do not take that lock: they append finished records to
-  a shared *intake* deque (``collections.deque.append`` is atomic in CPython,
-  including free-threaded builds). The server thread drains the intake into
-  the tiers every stream interval (background demotion, as in the C++
-  design). If the intake exceeds ``INTAKE_LIMIT`` (server starved), the
-  appending thread drains it itself under the lock (bounded work).
+* Application threads never wait for that lock on the recording path: they
+  append finished records to a shared *intake* deque
+  (``collections.deque.append`` is atomic in CPython, including free-threaded
+  builds). The server thread drains the intake into the tiers every stream
+  interval, in batches of ``DRAIN_BATCH`` records with the lock released in
+  between (background demotion, as in the C++ design). If the intake exceeds
+  ``INTAKE_LIMIT`` (server starved), the appending thread moves at most
+  ``ASSIST_BATCH`` records itself, and only if the lock is free right now
+  (``try_acquire``): bounded work, no waiting.
+* New thread / fiber contexts and track ends are registered without the lock
+  as well: contexts go through ``Tracer._new_ctxs``, track ends travel as
+  pseudo-records through the intake; both are applied by the next drain,
+  before the records that refer to them.
+* The lock is not re-entrant but knows its owner, so instrumentation that runs
+  inside a locked section on the same thread (a ``__del__`` / weakref callback
+  triggered by the cyclic GC, a signal handler) never deadlocks: it skips the
+  locked work instead (see ``_TracerLock``).
 * Anything that reads the tiers (snapshots, live streaming, stats) drains the
   intake first, inside the same critical section, so it sees every record
   that was appended before it started.
 * Records are immutable tuples; nothing in them refers to user objects (arg
-  values are normalised to bool/int/float/str when recorded).
+  values are normalised to bool/int/float/str when recorded). Args and flows
+  are *flat* tuples ``(k1, v1, k2, v2, ...)`` / ``(phase1, id1, ...)``: a record
+  then holds only atomic values and tuples of atomic values, which CPython's
+  cyclic GC untracks within one or two young collections. (With nested
+  ``(k, v)`` pairs the args tuples reach the oldest generation still tracked,
+  and full collections, run by whichever application thread allocates, slow
+  down with the amount of retained history.)
 * Per-context state (depth counter + open-zone stack) is only mutated by the
   thread that owns the context (the OS thread for a thread context, the event
   loop thread for an asyncio-task fiber). The server thread only *reads* the
-  open-zone stacks, by taking a list slice (atomic in CPython).
+  open-zone stacks, by taking a list slice (atomic in CPython). A zone that
+  ends on another thread only adds its key to the owner's ``xend`` set; the
+  owner pops such zones off its stack at its next zone begin.
 """
 
 import asyncio
@@ -51,8 +70,11 @@ CRITICAL = P.LEVEL_CRITICAL
 MAX_OPEN_DEPTH = 64          # open-zone stack entries tracked per context
 MAX_TEXT_CHARS = P.MAX_TEXT_BYTES  # cheap char-based pre-truncation at record time
 MAX_LOCS = 65536             # source location table bound
-MAX_ENDED_TRACKS = 65536     # metadata kept for ended threads / fibers
-INTAKE_LIMIT = 8192          # records waiting for the server before a thread drains itself
+MAX_ENDED_TRACKS = 65536     # ended threads / fibers kept regardless of retained data
+MAX_FOREIGN_THREADS = 1024   # tracks kept for threads not started by ``threading``
+INTAKE_LIMIT = 8192          # records waiting for the server before app threads help
+ASSIST_BATCH = 64            # records an app thread moves per help (bounded, ~0.2 ms)
+DRAIN_BATCH = 1024           # records moved per lock hold by the server thread
 
 # Pseudo-record kinds: pass through the intake (to keep their order relative to
 # the track's records) into the live queue only, never into the tiers.
@@ -80,14 +102,71 @@ _TASK_CTX = ContextVar("svkt_task_ctx", default=None)
 _tracer = None
 
 
+_DummyThread = getattr(threading, "_DummyThread", None)
+
+
+class _Reentrant(Exception):
+    """Raised by ``_TracerLock.__enter__`` when the calling thread already holds
+    the lock (instrumentation re-entered from a finalizer / signal handler)."""
+
+
+class _TracerLock:
+    """The tracer lock: a plain (non-reentrant, C) lock that records its owner.
+
+    Python code can run inside any locked section on the same thread: the
+    cyclic GC runs ``__del__`` methods and weakref callbacks on whatever thread
+    allocates, and signal handlers run between bytecodes of the main thread. If
+    such code records an SVKT event, a blocking re-acquire would deadlock this
+    thread and then every application thread. Callers on paths reachable from
+    instrumentation therefore either ``try_acquire`` (never waits) or check
+    ``held_by_me`` first; ``with lock`` raises ``_Reentrant`` instead of
+    deadlocking."""
+    __slots__ = ("_lock", "owner")
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.owner = 0
+
+    def held_by_me(self):
+        return self.owner == _get_ident()
+
+    def locked(self):
+        return self._lock.locked()
+
+    def try_acquire(self):
+        if not self._lock.acquire(False):
+            return False
+        self.owner = _get_ident()
+        return True
+
+    def release(self):
+        self.owner = 0
+        self._lock.release()
+
+    def __enter__(self):
+        me = _get_ident()
+        if self.owner == me:
+            raise _Reentrant()
+        self._lock.acquire()
+        self.owner = me
+        return self
+
+    def __exit__(self, et, ev, tb):
+        self.owner = 0
+        self._lock.release()
+        return False
+
+
 class Ctx:
     """An execution context: an OS thread or an asyncio task (fiber).
 
-    ``depth`` and ``open`` are only mutated by the owning thread (``ident``)."""
-    __slots__ = ("track", "depth", "open", "ident", "fiber", "task_ref",
-                 "in_slice", "_sentinel_ref", "__weakref__")
+    ``depth`` and ``open`` are only mutated by the owning thread (``ident``).
+    ``xend`` holds (depth, t_begin) keys of this context's zones that were ended
+    on another thread (added by that thread, consumed by the owner)."""
+    __slots__ = ("track", "depth", "open", "ident", "fiber", "task_ref", "task_id",
+                 "info", "native", "xend", "in_slice", "_sentinel_ref", "__weakref__")
 
-    def __init__(self, track, ident, fiber):
+    def __init__(self, track, ident, fiber, info):
         self.track = track
         self.depth = 0
         # Open-zone stack entries: (level, depth, loc, name, t_begin).
@@ -95,8 +174,100 @@ class Ctx:
         self.ident = ident
         self.fiber = fiber
         self.task_ref = None
+        self.task_id = None
+        self.info = info          # the track's [kind, os_tid, parent, t_create, name, t_end]
+        self.native = None        # native thread id for foreign (non-threading) threads
+        self.xend = None
         self.in_slice = False
         self._sentinel_ref = None
+
+
+REC_CHUNK = 512
+
+
+class _RecQueue:
+    """FIFO of records for the tiers and the live queue.
+
+    Records are kept in frozen tuples of up to REC_CHUNK records plus a short
+    list tail. A full cyclic-GC collection visits every element of a deque or
+    list (about 13 ms for 375k records even though the records themselves are
+    untracked), on whichever application thread triggers it; it does not
+    traverse untracked chunk tuples at all. Not thread safe: lock held."""
+    __slots__ = ("_chunks", "_head", "_tail", "n")
+
+    def __init__(self):
+        self._chunks = collections.deque()
+        self._head = 0           # index of the oldest record in _chunks[0]
+        self._tail = []
+        self.n = 0
+
+    def __len__(self):
+        return self.n
+
+    def append(self, rec):
+        tail = self._tail
+        tail.append(rec)
+        self.n += 1
+        if len(tail) >= REC_CHUNK:
+            self._chunks.append(tuple(tail))
+            self._tail = []
+
+    def popleft(self):
+        chunks = self._chunks
+        if not chunks:
+            if not self._tail:
+                raise IndexError("pop from an empty _RecQueue")
+            chunks.append(tuple(self._tail))
+            self._tail = []
+        c = chunks[0]
+        h = self._head
+        rec = c[h]
+        h += 1
+        if h >= len(c):
+            chunks.popleft()
+            h = 0
+        self._head = h
+        self.n -= 1
+        return rec
+
+    def first(self):
+        """The oldest record (queue must not be empty)."""
+        if self._chunks:
+            return self._chunks[0][self._head]
+        return self._tail[0]
+
+    def chunks(self):
+        """The records, oldest first, as a list of tuples (cheap copy)."""
+        out = []
+        ch = self._chunks
+        if ch:
+            h = self._head
+            out.append(ch[0][h:] if h else ch[0])
+            out.extend(itertools.islice(ch, 1, None))
+        if self._tail:
+            out.append(tuple(self._tail))
+        return out
+
+    def __iter__(self):
+        for c in self.chunks():
+            yield from c
+
+
+class Records:
+    """Read-only view of records stored as a list of tuples (a snapshot of a
+    _RecQueue): iterable and sized, without one big GC-visited list."""
+    __slots__ = ("_chunks", "_n")
+
+    def __init__(self, chunks):
+        self._chunks = chunks
+        self._n = sum(len(c) for c in chunks)
+
+    def __len__(self):
+        return self._n
+
+    def __iter__(self):
+        for c in self._chunks:
+            yield from c
 
 
 class _ThreadSentinel:
@@ -143,6 +314,21 @@ def _exception_text(et, ev):
         msg = "<unprintable>"
     name = getattr(et, "__name__", "Exception")
     return ("%s: %s" % (name, msg)) if msg else name
+
+
+def _norm_level(level):
+    """Clamps a level to DETAIL..CRITICAL (PROTOCOL 5: 0..3). Non-integers are
+    truncated (``1.5`` -> NORMAL); unusable values become NORMAL. Records keep
+    only valid levels, so a bad level can never break encoding."""
+    try:
+        v = int(level)
+    except (TypeError, ValueError, OverflowError):
+        return NORMAL
+    if v < DETAIL:
+        return DETAIL
+    if v > CRITICAL:
+        return CRITICAL
+    return v
 
 
 class Config:
@@ -223,7 +409,7 @@ class Tracer:
 
     def __init__(self, cfg):
         self.cfg = cfg
-        self.lock = threading.Lock()
+        self.lock = _TracerLock()
         self.min_level = cfg.min_level
         self.active = True
         self.instance_id = 0
@@ -240,7 +426,7 @@ class Tracer:
         self.clock_domain_id = clock_domain_id()
 
         # Shared tiers (guarded by self.lock).
-        self.tiers = [collections.deque() for _ in cfg.tiers]
+        self.tiers = [_RecQueue() for _ in cfg.tiers]
         self.tier_caps = [c for c, _ in cfg.tiers]
         self.tier_levels = [lv for _, lv in cfg.tiers]
         self._tier0 = self.tiers[0]
@@ -256,7 +442,13 @@ class Tracer:
         # the server thread under the lock.
         self.live = None
         self.live_max = cfg.max_live_records
-        self.live_drops = {}          # src track -> [count, t_from, t_to]
+        # Track end / def pseudo-records may exceed live_max by this much.
+        self.live_pseudo_max = cfg.max_live_records + max(1024, cfg.max_live_records // 4)
+        # Gaps in the live stream per source track (see _live_drop / take_live).
+        self.live_drops = {}
+        self.live_last_end = {}       # src track -> end time of its last streamed record
+        self.ended_soft_max = MAX_ENDED_TRACKS
+        self.ended_hard_max = max(MAX_ENDED_TRACKS, sum(self.tier_caps) + cfg.max_live_records)
 
         self.n_written = 0
         self.n_demoted = 0
@@ -272,11 +464,16 @@ class Tracer:
         self.ended_tracks = collections.OrderedDict()   # bounded
         self.contexts = {}            # track id -> Ctx for alive contexts (open-zone scan)
         self.task_fibers = {}         # id(task) -> Ctx (fallback if the ContextVar was lost)
+        self.foreign = {}             # native thread id -> Ctx of a non-``threading`` thread
+        self._new_ctxs = collections.deque()   # contexts created but not yet registered
         self.tls = threading.local()
 
         # Source locations: id (1-based) -> (name, function, file, line, color, level).
+        # Own lock, held for microseconds only: registering a new call site never
+        # waits for a drain or snapshot holding the tier lock.
         self.locs = []
         self.loc_keys = {}
+        self.loc_lock = _TracerLock()
 
         self.server = None
 
@@ -293,20 +490,55 @@ class Tracer:
             native = threading.get_native_id()
         except AttributeError:  # pragma: no cover - Python < 3.8
             native = _get_ident()
+        foreign = _DummyThread is not None and isinstance(th, _DummyThread)
+        if foreign:
+            # A thread not started by ``threading`` (a native camera / SDK thread
+            # calling into Python via ctypes, cffi, pybind11...). CPython gives
+            # such a thread a fresh thread state, and therefore fresh
+            # threading.local storage, for every callback: key its context by the
+            # native thread id instead, so all callbacks share one track. Its exit
+            # cannot be observed; the track ends when evicted (MAX_FOREIGN_THREADS).
+            ctx = self.foreign.get(native)
+            if ctx is not None:
+                self.tls.ctx = ctx
+                return ctx
         track = next(self._track_ids)
-        ctx = Ctx(track, _get_ident(), False)
+        info = [P.TRACK_THREAD, native, 0, now(), th.name or ("thread %d" % native), 0]
+        ctx = Ctx(track, _get_ident(), False, info)
+        if foreign:
+            ctx.native = native
+            prev = self.foreign.setdefault(native, ctx)   # atomic
+            if prev is not ctx:   # pragma: no cover - one native thread cannot race itself
+                self.tls.ctx = prev
+                return prev
+            self._new_ctxs.append(ctx)
+            self.tls.ctx = ctx
+            return ctx
         sentinel = _ThreadSentinel()
         # When the thread exits its threading.local storage is released, the
         # sentinel dies and the callback ends the track (runs on whichever thread
-        # releases it; it only takes self.lock briefly).
+        # releases it; lock-free).
         ctx._sentinel_ref = weakref.ref(sentinel, functools.partial(_thread_exited, weakref.ref(self), track))
-        info = [P.TRACK_THREAD, native, 0, now(), th.name or ("thread %d" % native), 0]
-        with self.lock:
-            self.tracks[track] = info
-            self.contexts[track] = ctx
+        # Registered by the next drain: lock-free here, because this may run in a
+        # finalizer on a thread that already holds the tracer lock.
+        self._new_ctxs.append(ctx)
         self.tls.ctx = ctx
         self.tls.sentinel = sentinel
         return ctx
+
+    def _flush_new_ctxs(self):
+        """Registers contexts created since the last call. Lock held."""
+        q = self._new_ctxs
+        while q:
+            ctx = q.popleft()
+            self.tracks[ctx.track] = ctx.info
+            self.contexts[ctx.track] = ctx
+        if len(self.foreign) > MAX_FOREIGN_THREADS:
+            # Only lock holders remove entries; foreign threads only insert.
+            for native in list(self.foreign)[:len(self.foreign) - MAX_FOREIGN_THREADS]:
+                ctx = self.foreign.pop(native, None)
+                if ctx is not None:
+                    self.end_track(ctx.track)
 
     def current_ctx(self):
         """Returns (context to record on, OS-thread context)."""
@@ -336,8 +568,6 @@ class Tracer:
             return f
         parent = cv[1].track if (cv is not None and cv[2] is self) else tctx.track
         track = next(self._track_ids)
-        f = Ctx(track, tctx.ident, True)
-        f.task_ref = weakref.ref(task)
         try:
             name = task.get_name()
         except AttributeError:  # pragma: no cover
@@ -349,36 +579,65 @@ class Tracer:
                 name = "%s (%s)" % (name, qn)
         except AttributeError:  # pragma: no cover
             pass
-        info = [P.TRACK_FIBER, 0, parent, now(), name, 0]
-        with self.lock:
-            self.tracks[track] = info
-            self.contexts[track] = f
-            self.task_fibers[id(task)] = f
+        f = Ctx(track, tctx.ident, True, [P.TRACK_FIBER, 0, parent, now(), name, 0])
+        f.task_ref = weakref.ref(task)
+        f.task_id = id(task)
+        self.task_fibers[f.task_id] = f      # atomic; removed by the drain at track end
+        self._new_ctxs.append(f)             # registered by the next drain
         try:
-            task.add_done_callback(functools.partial(self._fiber_done, f, id(task)))
+            task.add_done_callback(functools.partial(self._fiber_done, f))
         except RuntimeError:  # pragma: no cover - loop closing
             pass
         _TASK_CTX.set((f.task_ref, f, self))
         return f
 
-    def _fiber_done(self, f, task_id, _task):
+    def _fiber_done(self, f, _task):
         self.end_track(f.track)
-        with self.lock:
-            if self.task_fibers.get(task_id) is f:
-                del self.task_fibers[task_id]
 
     def end_track(self, track):
-        t = now()
-        with self.lock:
-            self.contexts.pop(track, None)
-            info = self.tracks.pop(track, None)
-            if info is None:
-                return
-            info[5] = t
-            self.ended_tracks[track] = info
-            while len(self.ended_tracks) > MAX_ENDED_TRACKS:
-                self.ended_tracks.popitem(last=False)
-        self.append((K_TRACK_END, CRITICAL, track, track, t))
+        """Ends a track. Lock-free: the end travels through the intake (after the
+        track's own records) and the drain retires the track's metadata."""
+        self.append((K_TRACK_END, CRITICAL, track, track, now()))
+
+    def _retire_track(self, track, t):
+        """Applies a track end (lock held). Returns False if the track was not alive."""
+        ctx = self.contexts.pop(track, None)
+        info = self.tracks.pop(track, None)
+        if ctx is not None:
+            if ctx.task_id is not None and self.task_fibers.get(ctx.task_id) is ctx:
+                del self.task_fibers[ctx.task_id]
+            if ctx.native is not None and self.foreign.get(ctx.native) is ctx:
+                del self.foreign[ctx.native]
+        if info is None:
+            return False
+        info[5] = t
+        # A tuple: immutable from now on, and untracked by the cyclic GC.
+        self.ended_tracks[track] = tuple(info)
+        return True
+
+    def _prune_ended_tracks(self):
+        """Forgets ended tracks no retained record can refer to any more: beyond
+        ``ended_soft_max`` entries, those that ended before the oldest retained
+        record began; beyond ``ended_hard_max`` (>= retained + live capacity),
+        the oldest regardless. Lock held."""
+        ended = self.ended_tracks
+        if len(ended) <= self.ended_soft_max:
+            return
+        oldest = None
+        for tier in self.tiers:
+            if tier.n:
+                t = tier.first()[4]
+                if oldest is None or t < oldest:
+                    oldest = t
+        while len(ended) > self.ended_soft_max:
+            info = next(iter(ended.values()))
+            if len(ended) <= self.ended_hard_max and (oldest is None or info[5] >= oldest):
+                break
+            track, _info = ended.popitem(last=False)
+            # Its per-tier discard counters go with it (bounded under thread churn).
+            if self.discards:
+                for k in range(len(self.tiers)):
+                    self.discards.pop((track, k), None)
 
     def track_info(self, track):
         """[kind, os_tid, parent, t_create, name, t_end] or None. Thread safe (dict get)."""
@@ -390,15 +649,13 @@ class Tracer:
     def set_thread_name(self, name):
         name = str(name)
         ctx = self.thread_ctx()
-        with self.lock:
-            info = self.tracks.get(ctx.track)
-            if info is not None:
-                info[4] = name
+        ctx.info[4] = name   # atomic item store; the same list is in self.tracks
         self.append((K_TRACK_DEF, CRITICAL, ctx.track, ctx.track, 0))
 
     def snapshot_open_zones(self):
         """[(track, [entries...]), ...] for all alive contexts with open zones."""
         with self.lock:
+            self._flush_new_ctxs()
             ctxs = list(self.contexts.values())
         out = []
         for c in ctxs:
@@ -407,6 +664,12 @@ class Tracer:
                 # A context whose task was collected without finishing: forget it.
                 if c.fiber and c.task_ref() is None:
                     continue
+                x = c.xend
+                if x:
+                    # Zones ended on another thread are no longer open.
+                    entries = [e for e in entries if (e[1], e[4]) not in x]
+                    if not entries:
+                        continue
                 out.append((c.track, entries))
         return out
 
@@ -435,8 +698,12 @@ class Tracer:
 
     def register_loc(self, key, name, function, file, line, color, level):
         """Registers (once) a source location under ``key``; returns its id (0 if
-        the table is full). ``loc_keys[key]`` holds (id, name)."""
-        with self.lock:
+        the table is full, or when called re-entrantly from inside a locked
+        section, e.g. by a finalizer). ``loc_keys[key]`` holds (id, name)."""
+        lock = self.loc_lock
+        if lock.held_by_me():
+            return 0
+        with lock:
             e = self.loc_keys.get(key)
             if e is not None:
                 return e[0]
@@ -444,7 +711,7 @@ class Tracer:
                 return 0
             name = _norm_text(name)[0]
             self.locs.append((name, str(function), str(file), int(line) & 0xFFFFFFFF,
-                              int(color) & 0xFFFFFF, int(level) & 0xFF))
+                              int(color) & 0xFFFFFF, _norm_level(level)))
             lid = len(self.locs)
             self.loc_keys[key] = (lid, name)
             return lid
@@ -457,35 +724,76 @@ class Tracer:
     # ------------------------------------------------------------------ records
     def append(self, rec):
         """Hands a finished record to the shared intake. Lock-free (atomic
-        deque append) unless the intake is over its limit."""
+        deque append); over the intake limit the caller helps draining, bounded
+        and without ever waiting for the lock."""
         intake = self.intake
         intake.append(rec)
         if len(intake) > self.intake_limit:
-            self.drain()
+            self.assist_drain()
+
+    def assist_drain(self):
+        """Moves at most ASSIST_BATCH intake records into the tiers if the lock
+        is free right now. Called by application threads when the server thread
+        falls behind; never blocks (a held lock means someone is draining, or
+        this very thread is inside a locked section, e.g. in a finalizer)."""
+        lock = self.lock
+        if lock.try_acquire():
+            try:
+                self._drain_locked(ASSIST_BATCH)
+            finally:
+                lock.release()
 
     def drain(self):
-        with self.lock:
-            self._drain_locked()
+        """Moves the intake into the tiers in batches of DRAIN_BATCH records,
+        releasing the lock between batches so it is never held for long. Moves
+        at most what was queued when called, so a fast producer cannot keep the
+        caller here forever. Not re-entrant: from inside a locked section of the
+        same thread it does nothing."""
+        lock = self.lock
+        if lock.held_by_me():
+            return
+        n = len(self.intake)
+        while n > 0:
+            with lock:
+                done = self._drain_locked(min(n, DRAIN_BATCH))
+            if not done:
+                break
+            n -= done
 
-    def _drain_locked(self):
-        """Moves intake records into tier 0 (demoting evicted records) and into
-        the live queue. Lock held. Only lock holders pop from the intake, so the
-        n records counted here are guaranteed to be there."""
+    def _drain_locked(self, limit=None):
+        """Moves up to ``limit`` intake records (all if None) into tier 0
+        (demoting evicted records) and into the live queue. Lock held. Only lock
+        holders pop from the intake, so the n records counted here are
+        guaranteed to be there. Returns the number of records moved."""
         intake = self.intake
         n = len(intake)
+        if limit is not None and n > limit:
+            n = limit
+        # After counting: every context created before a counted record was
+        # appended is registered before that record is processed.
+        if self._new_ctxs or len(self.foreign) > MAX_FOREIGN_THREADS:
+            self._flush_new_ctxs()
         if not n:
-            return
+            return 0
         pop = intake.popleft
         t0 = self._tier0
         cap0 = self._cap0
         lvl0 = self._lvl0
         live = self.live
         live_max = self.live_max
+        drops = self.live_drops
+        last_end = self.live_last_end
         written = 0
+        retired = False
         for _ in range(n):
             rec = pop()
-            if rec[0] >= K_TRACK_END:
-                if live is not None:
+            k = rec[0]
+            if k >= K_TRACK_END:
+                if k == K_TRACK_END:
+                    if not self._retire_track(rec[2], rec[4]):
+                        continue   # already ended (or never registered)
+                    retired = True
+                if live is not None and live.n < self.live_pseudo_max:
                     live.append(rec)
                 continue
             if rec[1] < lvl0:
@@ -495,29 +803,44 @@ class Tracer:
                 self.discards[key] = self.discards.get(key, 0) + 1
                 continue
             written += 1
-            if len(t0) >= cap0:
+            if t0.n >= cap0:
                 self._evict(0)
             t0.append(rec)
             if live is not None:
-                if len(live) < live_max:
+                if live.n < live_max:
                     live.append(rec)
+                    src = rec[3]
+                    e = rec[5] if (k == P.REC_ZONE or k == P.REC_FIBER_SLICE) else rec[4]
+                    last_end[src] = e
+                    if drops:
+                        d = drops.get(src)
+                        if d is not None and d[3]:
+                            d[2] = e        # the first record after the gap closes it
+                            d[3] = False
                 else:
                     self._live_drop(rec)
         self.n_written += written
+        if retired:
+            self._prune_ended_tracks()
+        return n
 
     def _live_drop(self, rec):
-        # lock held
+        """Accounts a record lost from the live stream (lock held). Per source
+        thread a gap spans [end of the last streamed record before it, end of
+        the first streamed record after it] (PROTOCOL 4, Dropped)."""
         self.n_dropped_stream += 1
-        t = rec[4]
-        d = self.live_drops.get(rec[3])
+        src = rec[3]
+        k = rec[0]
+        e = rec[5] if (k == P.REC_ZONE or k == P.REC_FIBER_SLICE) else rec[4]
+        d = self.live_drops.get(src)
         if d is None:
-            self.live_drops[rec[3]] = [1, t, t]
+            # [count, t_from, t_to, open, latest end of a lost record, takes seen open]
+            self.live_drops[src] = [1, self.live_last_end.get(src, 0), 0, True, e, 0]
         else:
             d[0] += 1
-            if t < d[1]:
-                d[1] = t
-            if t > d[2]:
-                d[2] = t
+            d[3] = True
+            if e > d[4]:
+                d[4] = e
 
     def _evict(self, k):
         """Removes the oldest record of tier k and demotes it (cascading). Lock held."""
@@ -531,7 +854,7 @@ class Tracer:
             if rec[1] >= self.tier_levels[nk]:
                 self.n_demoted += 1
                 tier = self.tiers[nk]
-                if len(tier) >= self.tier_caps[nk]:
+                if tier.n >= self.tier_caps[nk]:
                     old = tier.popleft()
                     tier.append(rec)
                     rec = old
@@ -549,35 +872,57 @@ class Tracer:
 
         With start_live, the live queue is (re)started inside the same critical
         section, so history and live data partition the record stream exactly."""
+        self.drain()   # bounded lock holds; the final drain below is short
         with self.lock:
             self._drain_locked()
-            history = [(k, list(self.tiers[k])) for k in range(len(self.tiers) - 1, -1, -1)]
+            history = [(k, Records(self.tiers[k].chunks()))
+                       for k in range(len(self.tiers) - 1, -1, -1)]
             discards = dict(self.discards)
             if start_live:
-                self.live = []
+                self.live = _RecQueue()
                 self.live_drops = {}
+                self.live_last_end = {}
         return history, discards
 
     def take_live(self):
+        """(records, drops) streamed since the last call. ``drops`` maps a source
+        track to (count, t_from, t_to). A gap is reported once the first record
+        after it was streamed (t_to = that record's end); a gap still open after
+        two calls is reported with t_to = the latest end of a lost record."""
+        self.drain()
         with self.lock:
             self._drain_locked()
             recs = self.live
             if recs is None:
-                return [], {}
-            self.live = []
+                return (), {}
+            self.live = _RecQueue()
             drops = self.live_drops
-            self.live_drops = {}
-        return recs, drops
+            if not drops:
+                return recs, {}
+            report = {}
+            keep = {}
+            for src, d in drops.items():
+                if not d[3]:
+                    report[src] = (d[0], d[1], d[2])
+                elif d[5] >= 2:
+                    report[src] = (d[0], d[1], d[4])
+                else:
+                    d[5] += 1
+                    keep[src] = d
+            self.live_drops = keep
+        return recs, report
 
     def stop_live(self):
         with self.lock:
             self.live = None
             self.live_drops = {}
+            self.live_last_end = {}
 
     def new_flow_id(self):
         return (self.flow_base + next(self._flow_counter) * 0x9E3779B97F4A7C15) & P.U64_MASK
 
     def stats(self):
+        self.drain()
         with self.lock:
             self._drain_locked()
             st = {
@@ -596,6 +941,29 @@ class Tracer:
         st["client_connected"] = bool(srv and srv.connected)
         st["port"] = srv.port if srv else 0
         return st
+
+
+def _pop_ended_elsewhere(ctx, d):
+    """Owner side of a cross-thread zone end (``Ctx.xend``): pops zones that
+    were ended on another thread off the top of the open-zone stack and returns
+    the depth for the next zone. Keys of zones no longer on the stack are
+    forgotten, so ``xend`` is normally empty again afterwards."""
+    x = ctx.xend
+    op = ctx.open
+    while 0 < d <= len(op):
+        e = op[d - 1]
+        key = (e[1], e[4])
+        if key not in x:
+            break
+        x.discard(key)
+        d -= 1
+        del op[d:]
+    if x:
+        on_stack = {(e[1], e[4]) for e in op[:d]}
+        for key in list(x):
+            if key not in on_stack:
+                x.discard(key)
+    return d
 
 
 def _thread_exited(tracer_ref, track, _ref):
@@ -625,7 +993,13 @@ class zone:  # noqa: N801 - public API name
 
     def __init__(self, name, level=NORMAL, color=0, **args):
         tr = _tracer
-        if tr is None or level < tr.min_level:
+        if tr is None:
+            self._tr = None
+            self._ctx = None
+            return
+        if level.__class__ is not int or not DETAIL <= level <= CRITICAL:
+            level = _norm_level(level)
+        if level < tr.min_level:
             self._tr = None
             self._ctx = None
             return
@@ -657,8 +1031,9 @@ class zone:  # noqa: N801 - public API name
                     v, t = _norm_value(v)
                     if t:
                         self._flags |= P.FLAG_TRUNCATED
-                lst.append((k, v))
-            self._args = lst
+                lst.append(k)
+                lst.append(v)
+            self._args = lst    # flat: k1, v1, k2, v2, ...
         else:
             self._args = None
 
@@ -686,6 +1061,8 @@ class zone:  # noqa: N801 - public API name
         loop = _get_running_loop()
         ctx = tctx if loop is None else tr.task_ctx(loop, tctx)
         d = ctx.depth
+        if ctx.xend:
+            d = _pop_ended_elsewhere(ctx, d)
         ctx.depth = d + 1
         self._ctx = ctx
         self._src = tctx.track
@@ -716,21 +1093,39 @@ class zone:  # noqa: N801 - public API name
                 del op[d:]
             src = self._src
         else:
-            # Ended on another thread: never touch the owner's state.
+            # Ended on another thread: never touch the owner's stack or depth (the
+            # owner may be changing them right now). Publish the end instead
+            # (atomic set add): open-zone snapshots stop reporting the zone and
+            # the owner pops it off its stack at its next zone begin.
             flags |= P.FLAG_CROSS_CONTEXT
+            if d < MAX_OPEN_DEPTH:
+                x = ctx.xend
+                if x is None:
+                    x = ctx.xend = set()
+                x.add((d, self._t0))
             src = tr.thread_ctx().track
         args = self._args
         if et is not None:
             if args is None:
                 args = self._args = []
-            args.append(("exception", _norm_text(_exception_text(et, ev))[0]))
+            args.append("exception")
+            args.append(_norm_text(_exception_text(et, ev))[0])
+        # Records hold flat tuples only (no lists): tuples of atomic values are
+        # untracked by the cyclic GC, so hundreds of thousands of retained
+        # records do not turn every full collection into a long pause of
+        # whichever application thread triggers it.
+        if args is not None:
+            args = tuple(args)
+        flows = self._flows
+        if flows is not None:
+            flows = tuple(flows)
         # HAS_ARGS / HAS_FLOWS are derived by the encoder from the record contents.
         if tr is _tracer:  # not shut down / re-initialised meanwhile
             intake = tr.intake
             intake.append((P.REC_ZONE, self._level, ctx.track, src, self._t0, t1, d, flags,
-                           self._loc, self._name, self._flows, args))
+                           self._loc, self._name, flows, args))
             if len(intake) > tr.intake_limit:
-                tr.drain()
+                tr.assist_drain()
         return False
 
     async def __aenter__(self):
@@ -747,7 +1142,8 @@ class zone:  # noqa: N801 - public API name
                 self._flags |= P.FLAG_TRUNCATED
             if self._args is None:
                 self._args = []
-            self._args.append((_norm_text(key)[0], value))
+            self._args.append(_norm_text(key)[0])
+            self._args.append(value)
         return self
 
     def set_name(self, name):
@@ -763,7 +1159,8 @@ class zone:  # noqa: N801 - public API name
         if self._tr is not None:
             if self._flows is None:
                 self._flows = []
-            self._flows.append((phase, int(flow_id) & P.U64_MASK))
+            self._flows.append(phase)     # flat: phase1, id1, phase2, id2, ...
+            self._flows.append(int(flow_id) & P.U64_MASK)
         return self
 
     def flow_begin(self, flow_id):
@@ -851,6 +1248,7 @@ def traced(func=None, *, name=None, level=NORMAL, color=0):
     would be misleading)."""
     if isinstance(func, str):
         name, func = func, None
+    level = _norm_level(level)
 
     def deco(fn):
         if inspect.isgeneratorfunction(fn) or inspect.isasyncgenfunction(fn):
@@ -866,6 +1264,8 @@ def traced(func=None, *, name=None, level=NORMAL, color=0):
         def loc_for(tr):
             if cache[0] is not tr:
                 lid = tr.register_loc(key, zname, qual, file, line, color, level)
+                if not lid:
+                    return 0   # table full or re-entrant call: retry next time
                 cache[0], cache[1] = tr, lid
             return cache[1]
 
@@ -897,19 +1297,23 @@ def traced(func=None, *, name=None, level=NORMAL, color=0):
 
 # ---------------------------------------------------------------------- point events
 def _args_list(args):
+    """kwargs -> (flat args tuple k1, v1, k2, v2, ..., flags)."""
     flags = 0
     lst = []
     for k, v in args.items():
         v, t = _norm_value(v)
         if t:
             flags |= P.FLAG_TRUNCATED
-        lst.append((k, v))
-    return lst, flags | P.FLAG_HAS_ARGS
+        lst.append(k)
+        lst.append(v)
+    return tuple(lst), flags | P.FLAG_HAS_ARGS
 
 
 def instant(name, level=NORMAL, color=0, **args):
     """Point event on the current context's track."""
     tr = _tracer
+    if level.__class__ is not int or not DETAIL <= level <= CRITICAL:
+        level = _norm_level(level)
     if tr is None or level < tr.min_level:
         return
     t = now()
@@ -928,12 +1332,14 @@ def instant(name, level=NORMAL, color=0, **args):
 def plot(name, value, level=NORMAL):
     """Counter sample ``name = value`` (number)."""
     tr = _tracer
+    if level.__class__ is not int or not DETAIL <= level <= CRITICAL:
+        level = _norm_level(level)
     if tr is None or level < tr.min_level:
         return
     t = now()
     try:
         value = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return
     name = _norm_text(name)[0]
     ctx, tctx = tr.current_ctx()
@@ -943,6 +1349,8 @@ def plot(name, value, level=NORMAL):
 def message(text, level=NORMAL, color=0):
     """Log message (text truncated to 4096 UTF-8 bytes)."""
     tr = _tracer
+    if level.__class__ is not int or not DETAIL <= level <= CRITICAL:
+        level = _norm_level(level)
     if tr is None or level < tr.min_level:
         return
     t = now()
@@ -956,6 +1364,8 @@ def message(text, level=NORMAL, color=0):
 def frame(name="frame", level=NORMAL):
     """Frame boundary on the named frame set (e.g. one camera image)."""
     tr = _tracer
+    if level.__class__ is not int or not DETAIL <= level <= CRITICAL:
+        level = _norm_level(level)
     if tr is None or level < tr.min_level:
         return
     t = now()
@@ -970,6 +1380,8 @@ def _flow_point(phase, flow_id, name, level):
         return flow_id
     if flow_id is None:
         flow_id = tr.new_flow_id()
+    if level.__class__ is not int or not DETAIL <= level <= CRITICAL:
+        level = _norm_level(level)
     if level < tr.min_level:
         return flow_id
     t = now()

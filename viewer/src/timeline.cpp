@@ -152,8 +152,8 @@ void Timeline::select(const ZoneRef& ref, bool reveal) {
 
 bool Timeline::screen_pos_of(const ZoneRef& ref, ImVec2& out) const {
     const Zone* z = m_.resolve(ref);
-    if (!z || ref.track >= geom_.size() || geom_[ref.track].frame != frame_) return false;
-    const TrackGeom& g = geom_[ref.track];
+    TrackGeom g;
+    if (!z || !geom_of(ref.track, g)) return false;
     const Stream& s = m_.stream(m_.track(ref.track).stream);
     const int64_t b = s.to_timeline(z->begin);
     const int64_t e = z->end == kTimeMax ? stream_now(s) : s.to_timeline(z->end);
@@ -165,15 +165,50 @@ bool Timeline::screen_pos_of(const ZoneRef& ref, ImVec2& out) const {
 }
 
 const std::vector<uint64_t>& Timeline::flows_of(const ZoneRef& ref) {
-    // Version: any newly ingested event may add flow points (standalone points bind lazily to zones).
-    const uint64_t version = m_.total_events() ^ (uint64_t(m_.flow_points().size()) << 40);
-    for (FlowCacheEntry& e : flow_cache_)
-        if (e.ref == ref && e.version == version) return e.ids;
-    FlowCacheEntry& e = flow_cache_[flow_cache_next_++ % 4];
-    e.ref = ref;
-    e.version = version;
-    e.ids = ref.valid() ? m_.zone_flows(ref) : std::vector<uint64_t>{};
-    return e.ids;
+    // Flow points are only appended between flow_generation() changes (eviction / clear renumber them). A cached
+    // entry is therefore brought up to date by checking just the points added since it was built: live data must
+    // not re-run the full zone_flows() scan (every point inside a long zone) every frame.
+    const auto& pts = m_.flow_points();
+    if (m_.flow_generation() != flow_gen_) {
+        flow_gen_ = m_.flow_generation();
+        for (FlowCacheEntry& c : flow_cache_) c = FlowCacheEntry{};
+    }
+    const uint64_t now = monotonic_ns();
+    FlowCacheEntry* e = nullptr;
+    for (FlowCacheEntry& c : flow_cache_)
+        if (c.ref == ref && c.points_seen <= pts.size()) e = &c;
+    // A late zone can take over standalone points bound earlier: refresh fully now and then, at most ~1 % of the
+    // time even when the scan is expensive.
+    const bool refresh = e && e->points_seen < pts.size() &&
+                         now - e->built_ns >= std::max<uint64_t>(5000000000ull, e->cost_ns * 100);
+    if (!e || refresh) {
+        if (!e) e = &flow_cache_[flow_cache_next_++ % 4];
+        e->ref = ref;
+        e->ids = ref.valid() ? m_.zone_flows(ref) : std::vector<uint64_t>{};
+        e->points_seen = pts.size();
+        e->built_ns = monotonic_ns();
+        e->cost_ns = e->built_ns - now;
+        return e->ids;
+    }
+    if (e->points_seen < pts.size() && ref.valid()) {
+        const Zone* z = m_.resolve(ref);
+        bool added = false;
+        if (z) {
+            for (size_t i = e->points_seen; i < pts.size(); ++i) {
+                const FlowPointData& fp = pts[i];
+                if (fp.track != ref.track || fp.t < z->begin || fp.t > z->end) continue;
+                const ResolvedFlowPoint rp = m_.resolve_flow_point(static_cast<uint32_t>(i));
+                if (!rp.bound || !(rp.zone == ref)) continue;
+                if (std::find(e->ids.begin(), e->ids.end(), fp.flow_id) == e->ids.end()) {
+                    e->ids.push_back(fp.flow_id);
+                    added = true;
+                }
+            }
+        }
+        if (added) std::sort(e->ids.begin(), e->ids.end());
+    }
+    e->points_seen = pts.size();
+    return e->ids;
 }
 
 void Timeline::set_range(int64_t t0, int64_t t1) {
@@ -247,23 +282,77 @@ static bool track_has_data(const Track& t) {
     return t.zone_count() > 0 || !t.instants().empty() || !t.open_zones().empty() || !t.flow_points().empty();
 }
 
+void Timeline::classify_tracks(uint32_t si, GroupState& g) {
+    const auto& all = m_.stream(si).tracks();
+    const uint64_t now = monotonic_ns();
+    const bool full = g.classified > all.size() ||
+                      now - g.classify_ns >= std::max<uint64_t>(1000000000ull, g.classify_cost_ns * 50);
+    if (full) {
+        g.thread_tracks.clear();
+        g.fiber_tracks.clear();
+        g.classified = 0;
+        g.classify_ns = now;
+    }
+    for (; g.classified < all.size(); ++g.classified) {
+        const uint32_t ti = all[g.classified];
+        (m_.track(ti).is_fiber() ? g.fiber_tracks : g.thread_tracks).push_back(ti);
+    }
+    if (full) g.classify_cost_ns = monotonic_ns() - now;
+}
+
+bool Timeline::geom_of(uint32_t ti, TrackGeom& out) const {
+    if (ti >= geom_.size() || ti >= m_.tracks().size()) return false;
+    if (geom_[ti].frame == frame_) {
+        out = geom_[ti];
+        return true;
+    }
+    const uint32_t si = m_.track(ti).stream;
+    if (si >= groups_.size()) return false;
+    const GroupState& g = groups_[si];
+    if (g.layout_frame != frame_) return false;
+    out = TrackGeom{};
+    out.frame = frame_;
+    if (g.layout_collapsed) {
+        out.header_y = out.lanes_y = g.collapsed_y;
+        out.collapsed = true;
+        return true;
+    }
+    auto it = g.fiber_life.find(ti);
+    if (it == g.fiber_life.end()) return false;
+    if (g.layout_fibers_collapsed) {
+        out.header_y = out.lanes_y = g.fibers_collapsed_y;
+        out.collapsed = true;
+        return true;
+    }
+    const uint32_t r = it->second.row;
+    if (r >= g.row_y.size() || r >= g.row_lanes.size()) return false;
+    out.header_y = g.row_y[r] + lane_h_ * 0.5f;
+    out.lanes_y = g.row_y[r];
+    out.lanes = g.row_lanes[r];
+    out.collapsed = false;
+    return true;
+}
+
 void Timeline::pack_fibers(uint32_t si, GroupState& g) {
     const Stream& s = m_.stream(si);
-    uint64_t nfib = 0;
-    for (uint32_t ti : s.tracks())
-        if (m_.track(ti).is_fiber()) ++nfib;
+    const uint64_t nfib = g.fiber_tracks.size();
     const uint64_t sig = (nfib << 40) ^ s.zone_count() ^ (uint64_t(settings.max_fiber_rows) << 56) ^
                          (settings.show_empty_tracks ? 1ull << 39 : 0);
     if (sig == g.pack_sig) return;
     const uint64_t now = monotonic_ns();
-    // New/removed fibers re-pack immediately; growing extents (live data) at most twice per second.
+    // New/removed fibers re-pack right away and growing extents (live data) at most twice per second - but a
+    // re-pack is O(fibers log fibers), so under fiber churn with very many fibers it is spaced to keep it below
+    // ~10 % of the time (new fibers then appear with a short delay instead of the UI stalling every frame).
     const bool count_changed = (g.pack_sig >> 40) != (sig >> 40) || g.pack_sig == ~0ull;
-    if (!count_changed && now - g.pack_ns < 500000000ull) return;
+    const uint64_t min_gap = count_changed ? g.pack_cost_ns * 10 : std::max<uint64_t>(500000000ull, g.pack_cost_ns * 10);
+    if (g.pack_sig != ~0ull && now - g.pack_ns < min_gap) return;
     g.pack_sig = sig;
     g.pack_ns = now;
     std::vector<uint32_t> fibers;
     std::vector<Interval> iv;
-    for (uint32_t ti : s.tracks()) {
+    fibers.reserve(g.fiber_tracks.size());
+    iv.reserve(g.fiber_tracks.size());
+    for (uint32_t ti : g.fiber_tracks) {
         const Track& t = m_.track(ti);
         if (!t.is_fiber()) continue;
         const bool has = track_has_data(t);
@@ -300,8 +389,9 @@ void Timeline::pack_fibers(uint32_t si, GroupState& g) {
         uint32_t lanes = static_cast<uint32_t>(t.lanes().size() + t.overflow_lanes().size());
         for (const Zone& z : t.open_zones()) lanes = std::max<uint32_t>(lanes, uint32_t(z.depth) + 1);
         g.row_lanes[r] = std::clamp<uint32_t>(std::max(g.row_lanes[r], lanes), 1, 32);
-        g.fiber_life[fibers[k]] = {iv[k].begin, iv[k].end};
+        g.fiber_life[fibers[k]] = GroupState::FiberLife{iv[k].begin, iv[k].end, r};
     }
+    g.pack_cost_ns = monotonic_ns() - now;
 }
 
 void Timeline::build_layout() {
@@ -316,18 +406,14 @@ void Timeline::build_layout() {
         const float proc_y = y;
         rows_.push_back(Row{RowType::ProcHeader, y, proc_h_, si, 0, 0});
         y += proc_h_;
-        auto collapse_all = [&](float cy) {
-            for (uint32_t ti : s.tracks()) {
-                TrackGeom& tg = geom_[ti];
-                tg.frame = frame_;
-                tg.header_y = cy;
-                tg.lanes_y = cy;
-                tg.lanes = 0;
-                tg.collapsed = true;
-            }
-        };
+        classify_tracks(si, g);
+        g.layout_frame = frame_;
+        g.layout_collapsed = g.collapsed;
+        g.layout_fibers_collapsed = false;
+        g.row_y.clear();
         if (g.collapsed) {
-            collapse_all(proc_y + proc_h_ * 0.5f);
+            // Every track of the group sits on the process header (geom_of derives it).
+            g.collapsed_y = proc_y + proc_h_ * 0.5f;
             y += gap;
             continue;
         }
@@ -336,7 +422,7 @@ void Timeline::build_layout() {
             y += frame_h_;
         }
         // Thread (and custom) tracks.
-        for (uint32_t ti : s.tracks()) {
+        for (uint32_t ti : g.thread_tracks) {
             const Track& t = m_.track(ti);
             if (t.is_fiber()) continue;
             if (!settings.show_empty_tracks && !track_has_data(t)) {
@@ -379,25 +465,13 @@ void Timeline::build_layout() {
             rows_.push_back(Row{RowType::FiberHeader, y, header_h_, si, 0, 0});
             y += header_h_;
             if (g.fibers_collapsed) {
-                for (auto& [ti, life] : g.fiber_life) {
-                    TrackGeom& tg = geom_[ti];
-                    tg.frame = frame_;
-                    tg.header_y = tg.lanes_y = hdr_y + header_h_ * 0.5f;
-                    tg.lanes = 0;
-                    tg.collapsed = true;
-                }
+                g.layout_fibers_collapsed = true;
+                g.fibers_collapsed_y = hdr_y + header_h_ * 0.5f;
             } else {
                 for (uint32_t r = 0; r < g.fiber_rows.size(); ++r) {
                     const float h = lane_h_ * float(g.row_lanes[r]);
                     rows_.push_back(Row{RowType::FiberRow, y, h, si, r, 0});
-                    for (uint32_t ti : g.fiber_rows[r]) {
-                        TrackGeom& tg = geom_[ti];
-                        tg.frame = frame_;
-                        tg.header_y = y + lane_h_ * 0.5f;
-                        tg.lanes_y = y;
-                        tg.lanes = g.row_lanes[r];
-                        tg.collapsed = false;
-                    }
+                    g.row_y.push_back(y);
                     y += h;
                 }
                 rows_.push_back(Row{RowType::Gap, y, 3, si, 0, 0});

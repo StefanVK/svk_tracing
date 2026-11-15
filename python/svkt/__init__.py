@@ -58,7 +58,8 @@ def init(process_name=None, port=P.DEFAULT_PORT, **options):
     * ``min_level`` (DETAIL): runtime recording filter.
     * ``stream_interval_ms`` (10), ``max_live_records`` (200000)
     * ``allow_remote_save`` (True, loopback peers only),
-      ``allow_remote_save_from_network`` (False), ``save_directory`` (<temp>/svkt),
+      ``allow_remote_save_from_network`` (False), ``save_directory`` (Windows %TEMP%/svkt;
+      POSIX <TMPDIR or /tmp>/svkt-<euid>, private),
       ``save_max_files`` (50), ``save_max_bytes`` (2 GiB)
 
     Returns True if started, False if already active. Raises ValueError /
@@ -140,13 +141,14 @@ def save(path=None):
     """Saves all retained data (all tiers, open zones, clock log) as a native
     ``.svkt`` file. Without ``path`` a name ``<process>_<pid>_<UTC time>.svkt``
     in the save directory is used. Runs on the calling thread. Returns the path."""
-    from ._save import default_save_directory, save_file_name, save_to_path
+    from ._save import default_save_directory, prepare_save_directory, save_file_name, save_to_path
     tr = _require()
     if path is not None:
         return save_to_path(tr, path, P.SAVE_NATIVE)
     # Default name: created exclusively, never overwriting an earlier save
     # (a numeric tag is added when two saves fall into the same second).
     d = tr.cfg.save_directory or default_save_directory()
+    prepare_save_directory(d, not tr.cfg.save_directory)
     when = time.time()
     for i in range(1000):
         name = save_file_name(tr.process_name, tr.pid, str(i) if i else "", P.SAVE_NATIVE, when)

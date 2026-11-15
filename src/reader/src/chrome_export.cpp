@@ -243,7 +243,10 @@ bool ChromeJsonExporter::write(std::FILE* f, const ChromeExportOptions& opt, std
         o.str(s.info.host_name);
         o.raw(",\"svkt_origin_realtime_ns\":");
         // Realtime of the exported origin: origin (timeline) -> local -> realtime via the stream's clock log.
-        o.i64(sat_add(sat_sub(origin, off), s.clock.realtime_offset_ns()));
+        // Always above 2^53: a string (PROTOCOL 9), so JavaScript tools do not round it.
+        char rt[32];
+        std::snprintf(rt, sizeof(rt), "%" PRId64, sat_add(sat_sub(origin, off), s.clock.realtime_offset_ns()));
+        o.str(rt);
         o.raw(",\"svkt_alignment\":");
         o.str(align_method_name(s.alignment.method));
         o.raw("}}");

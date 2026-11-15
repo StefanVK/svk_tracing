@@ -298,8 +298,18 @@ on both; the viewer stays well above 60 fps with 10 M zones in 3 processes.
   there, set `Config::use_tsc = false` (timestamps then come straight from
   CLOCK_MONOTONIC, ~10–20 ns more per zone). Snapshot files may show "realtime" alignment
   after the WSL wall clock was stepped; they stay exactly aligned among themselves.
-* Win32 fibers (`ConvertThreadToFiber`/`DeleteFiber`) trigger the thread-exit callback early;
-  use SVKT fibers instead.
+* Win32 fibers (`ConvertThreadToFiber`/`DeleteFiber`): deleting a fiber no longer retires
+  the thread early, but a thread that exits while running another fiber than the one it
+  first recorded on (or after `ConvertFiberToThread`) keeps its thread-table slot (a slot
+  leak, not a crash). SVKT fibers have no such limits.
+* **fork()** (POSIX): tracing is disabled in the child (no locks are inherited held; the
+  child gets no server thread and `init()` returns false there).
+* **Save directory** for `SaveRequest`s (and Python `svkt.save()` without a path): `%TEMP%\svkt` (Windows),
+  `<TMPDIR or /tmp>/svkt-<euid>` (POSIX: created 0700, refused unless it is a real directory
+  owned by the user). `Config::save_directory` overrides it.
+* **Slow or stuck consumers**: the producer queues at most 8 MiB per connection; beyond that
+  periodic messages wait and Pongs/Responses may be dropped. Consumers close a connection
+  that delivers nothing for 15 s while they are reading.
 
 ## Limitations and roadmap
 

@@ -2,11 +2,16 @@
 
 import os
 import socket
+import stat
+import struct
 import sys
 import tempfile
 import threading
+import time
 
 from ._encode import announcement
+
+IFACE_REFRESH_S = 30.0   # interfaces come and go (DHCP, VPN, cables): re-enumerate
 
 
 def default_registry_dir():
@@ -16,14 +21,97 @@ def default_registry_dir():
     return "/tmp/svkt-registry"
 
 
-def _local_ipv4_addresses():
-    addrs = {"127.0.0.1"}
+# Linux ioctls (linux/sockios.h, linux/if.h).
+_SIOCGIFFLAGS = 0x8913
+_SIOCGIFADDR = 0x8915
+_IFF_UP = 0x1
+_IFF_LOOPBACK = 0x8
+_IFF_MULTICAST = 0x1000
+
+
+def _linux_interfaces():
+    """IPv4 address of every up, multicast-capable interface (ioctl on each
+    name from if_nameindex). None if not available on this platform."""
+    if not sys.platform.startswith("linux") or not hasattr(socket, "if_nameindex"):
+        return None
     try:
-        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
-            addrs.add(info[4][0])
+        import fcntl
+    except ImportError:  # pragma: no cover
+        return None
+    out = []
+    try:
+        names = socket.if_nameindex()
     except OSError:
-        pass
+        return None
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        for _idx, name in names:
+            req = struct.pack("256s", name.encode("ascii", "replace")[:15])
+            try:
+                flags = struct.unpack_from("H", fcntl.ioctl(s.fileno(), _SIOCGIFFLAGS, req), 16)[0]
+                if not flags & _IFF_UP:
+                    continue
+                if not flags & (_IFF_MULTICAST | _IFF_LOOPBACK):
+                    continue
+                addr = socket.inet_ntoa(fcntl.ioctl(s.fileno(), _SIOCGIFADDR, req)[20:24])
+            except OSError:
+                continue   # no IPv4 address on this interface
+            out.append(addr)
+    finally:
+        s.close()
+    return out
+
+
+def _default_route_address():
+    """Source address the OS would use towards the discovery group (no packet
+    is sent by connecting a UDP socket)."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("239.255.47.73", 47473))
+        return s.getsockname()[0]
+    except OSError:
+        return None
+    finally:
+        s.close()
+
+
+def _local_ipv4_addresses():
+    """IPv4 addresses of the host's up interfaces, loopback included (PROTOCOL
+    7.1: announce on every up interface). Linux: enumerated with ioctls,
+    because the host name often only resolves to 127.0.1.1 (Debian/Ubuntu
+    /etc/hosts). Elsewhere: the host name's addresses (on Windows these are the
+    addresses of all adapters). Plus the default-route source address."""
+    addrs = {"127.0.0.1"}
+    found = _linux_interfaces()
+    if found:
+        addrs.update(found)
+    else:
+        try:
+            for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+                addrs.add(info[4][0])
+        except OSError:
+            pass
+    d = _default_route_address()
+    if d and d != "0.0.0.0":
+        addrs.add(d)
     return sorted(addrs)
+
+
+def _ensure_registry_dir(path):
+    """Creates the registry directory world-writable with the sticky bit
+    (PROTOCOL 7.2) so producers of all users can register; an existing
+    directory is left as it is."""
+    if os.path.isdir(path):
+        return
+    try:
+        os.makedirs(path)
+    except FileExistsError:
+        return
+    if sys.platform != "win32":
+        try:
+            os.chmod(path, 0o1777)   # makedirs' mode is reduced by the umask
+        except OSError:
+            pass
 
 
 class Announcer:
@@ -40,13 +128,31 @@ class Announcer:
         self._sock = None
         self._last_state = None
         self._ifaces = self.interfaces
-        if self._ifaces is None:
-            # Resolving the host's addresses may block on DNS: never on the server
-            # thread. Until it finishes, announce on loopback + the default interface.
+        self._resolving = False
+        self._next_resolve = 0.0
+
+    def _maybe_resolve(self):
+        """Enumerates interfaces on a helper thread (may block on DNS: never on
+        the server thread), at start and every IFACE_REFRESH_S."""
+        if self.interfaces is not None or self._resolving:
+            return
+        t = time.monotonic()
+        if t < self._next_resolve:
+            return
+        self._next_resolve = t + IFACE_REFRESH_S
+        self._resolving = True
+        try:
             threading.Thread(target=self._resolve, name="svkt-ifaces", daemon=True).start()
+        except RuntimeError:   # pragma: no cover - interpreter shutting down
+            self._resolving = False
 
     def _resolve(self):
-        self._ifaces = _local_ipv4_addresses()
+        try:
+            self._ifaces = _local_ipv4_addresses()
+        except Exception:  # noqa: BLE001 - keep the previous list
+            pass
+        finally:
+            self._resolving = False
 
     def _socket(self):
         if self._sock is None:
@@ -68,6 +174,7 @@ class Announcer:
         if state != self._last_state:
             self._write_registry(data)
             self._last_state = state
+        self._maybe_resolve()
         try:
             s = self._socket()
         except OSError:
@@ -87,14 +194,32 @@ class Announcer:
                 pass
 
     def _write_registry(self, data):
+        """Atomically replaces <id>.ann. The temporary file is created with a
+        random name and O_EXCL (tempfile.mkstemp), so a symlink planted in the
+        shared, world-writable directory is never followed; os.replace swaps
+        the directory entry itself."""
+        tmp = None
         try:
-            os.makedirs(self.registry_dir, exist_ok=True)
-            tmp = self.registry_path + ".tmp"
-            with open(tmp, "wb") as f:
+            _ensure_registry_dir(self.registry_dir)
+            fd, tmp = tempfile.mkstemp(prefix="%016x." % self.tr.instance_id, suffix=".tmp",
+                                       dir=self.registry_dir)
+            with os.fdopen(fd, "wb") as f:
                 f.write(data)
+            if sys.platform != "win32":
+                try:
+                    os.chmod(tmp, stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IROTH)
+                except OSError:
+                    pass
             os.replace(tmp, self.registry_path)
+            tmp = None
         except OSError:
             pass
+        finally:
+            if tmp is not None:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
 
     def close(self):
         try:

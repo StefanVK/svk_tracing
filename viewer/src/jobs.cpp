@@ -49,7 +49,12 @@ double ZoneScan::progress() const {
 // ---------------------------------------------------------------------------------------------------------------
 void StatsJob::start(const TraceModel& m, const Params& p) {
     params_ = p;
-    scan_.reset(m, p.tracks, ZoneScan::Range{p.t0, p.t1});
+    if (p.tracks.empty() && p.stream < m.streams().size()) {
+        const auto& st = m.stream(p.stream).tracks();
+        scan_.reset(m, st.empty() ? std::vector<uint32_t>{kNone} : st, ZoneScan::Range{p.t0, p.t1});
+    } else {
+        scan_.reset(m, p.tracks, ZoneScan::Range{p.t0, p.t1});
+    }
     by_id_.clear();
     by_text_.clear();
     zones_ = 0;
@@ -236,6 +241,7 @@ void MessageIndex::update(const TraceModel& m, double budget_ms, double min_inte
         // New data alone: throttle full rebuilds.
         if (!dirty_ && double(now - last_build_ns_) < min_interval_ms * 1e6) return;
         building_ = true;
+        merging_ = false;
         dirty_ = false;
         pending_sig_ = sig;
         bs_ = 0;
@@ -243,6 +249,11 @@ void MessageIndex::update(const TraceModel& m, double budget_ms, double min_inte
         per_stream_.assign(m.streams().size(), {});
     }
     WorkBudget budget(budget_ms);
+    if (merging_) {
+        if (!merge_step(budget)) return;
+        finish_build(m);
+        return;
+    }
     // A stream added mid-build is picked up by the next rebuild (the signature changes).
     while (bs_ < per_stream_.size() && bs_ < m.streams().size()) {
         const Stream& s = m.stream(static_cast<uint32_t>(bs_));
@@ -261,14 +272,61 @@ void MessageIndex::update(const TraceModel& m, double budget_ms, double min_inte
         ++bs_;
         bi_ = 0;
     }
-    // Merge the per-stream lists (each already sorted by time) into one list ordered by timeline time.
+    // Merge the per-stream lists (each already sorted by time) into one list ordered by timeline time - also within
+    // the budget (millions of messages would otherwise stall one frame on every rebuild).
+    merging_ = true;
+    merge_pos_.assign(per_stream_.size(), 0);
+    next_rows_.clear();
     size_t total = 0;
     for (auto& v : per_stream_) total += v.size();
-    rows_.clear();
-    rows_.reserve(total);
-    for (auto& v : per_stream_) rows_.insert(rows_.end(), v.begin(), v.end());
-    std::stable_sort(rows_.begin(), rows_.end(),
-                     [](const MessageRow& a, const MessageRow& b) { return a.t_tl < b.t_tl; });
+    next_rows_.reserve(total);
+    if (!merge_step(budget)) return;
+    finish_build(m);
+}
+
+bool MessageIndex::merge_step(WorkBudget& budget) {
+    // Ties keep stream order, then per-stream order (the order a stable sort of the concatenation gives).
+    const size_t k = per_stream_.size();
+    for (;;) {
+        size_t best = k;
+        int64_t bt = 0;
+        for (size_t i = 0; i < k; ++i) {
+            if (merge_pos_[i] >= per_stream_[i].size()) continue;
+            const int64_t t = per_stream_[i][merge_pos_[i]].t_tl;
+            if (best == k || t < bt) {
+                best = i;
+                bt = t;
+            }
+        }
+        if (best == k) return true;
+        // Copy the whole run of this stream that precedes every other stream's head.
+        int64_t limit = kTimeMax;
+        bool limit_inclusive = true;  // equal times: the lower stream index goes first
+        for (size_t i = 0; i < k; ++i) {
+            if (i == best || merge_pos_[i] >= per_stream_[i].size()) continue;
+            const int64_t t = per_stream_[i][merge_pos_[i]].t_tl;
+            if (t < limit) {
+                limit = t;
+                limit_inclusive = i > best;
+            } else if (t == limit && i < best) {
+                limit_inclusive = false;
+            }
+        }
+        const auto& v = per_stream_[best];
+        size_t& p = merge_pos_[best];
+        while (p < v.size() && (v[p].t_tl < limit || (limit_inclusive && v[p].t_tl == limit))) {
+            next_rows_.push_back(v[p++]);
+            if (budget.expired()) return false;
+        }
+    }
+}
+
+void MessageIndex::finish_build(const TraceModel& m) {
+    rows_.swap(next_rows_);
+    next_rows_.clear();
+    next_rows_.shrink_to_fit();
+    merging_ = false;
+    merge_pos_.clear();
     per_stream_.clear();
     built_sig_ = pending_sig_;
     seen_total_ = 0;

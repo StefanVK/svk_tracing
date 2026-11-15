@@ -24,9 +24,16 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <thread>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <cerrno>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace svkt::detail {
 
@@ -39,7 +46,17 @@ ServerTestHooks g_hooks;
 
 constexpr size_t kLowWater = 512u * 1024u;     // generate more output when less than this is pending
 constexpr size_t kHighWater = 4u << 20;        // ... up to about this much per pump
-constexpr size_t kMaxInbound = 64u * 1024u;    // consumer -> producer messages are tiny
+// Consumer -> producer messages are buffered up to this size (covers every known request; the largest is a
+// SaveRequest with a 65535-byte tag). Larger ones (up to the 16 MiB framing limit) are skipped without being
+// buffered, like unknown message types (PROTOCOL 3.2).
+constexpr size_t kMaxInbound = 128u * 1024u;
+// Output a connection may queue beyond what the socket accepted. Streaming data is produced only below
+// kLowWater (backpressure); periodic messages (ClockSync, OpenZone sets, TrackDef/TrackEnd) and control replies
+// (Pong, Response) are only queued while the backlog is below this bound, so a consumer that keeps sending but
+// stops reading (stalled UI, or a hostile peer flooding Pings) cannot grow producer memory without limit.
+constexpr size_t kMaxBacklog = 8u << 20;
+constexpr uint64_t kAcceptBackoffNs = 100000000ull;  // accept() out of descriptors: retry after 100 ms
+constexpr uint64_t kAcceptRetryNs = 10000000ull;     // other accept() failures: 10 ms
 constexpr size_t kMaxReadPerIteration = 1u << 20;
 constexpr int kSendBuffer = 4 << 20;
 constexpr size_t kMaxLingering = 16;
@@ -73,6 +90,7 @@ struct Conn {
     uint64_t t_last_rx = 0;
     uint64_t t_last_progress = 0;
     size_t sent = 0;  // bytes of the Streamer's out() already sent
+    size_t skip = 0;  // bytes of an oversized inbound message still to be discarded
     std::vector<uint8_t> in;
 };
 
@@ -101,6 +119,8 @@ class Server {
 public:
     bool start(Global& g);
     void stop();
+    // stop() timed out and a thread of this instance is still busy (a long save or snapshot).
+    bool exiting() const { return !running_.load() && (thread_running_.load() || saver_running_.load()); }
     ServerStatus status() const {
         ServerStatus s;
         s.running = running_.load(std::memory_order_acquire);
@@ -120,6 +140,11 @@ public:
 
 private:
     void run();
+    void iterate(std::vector<uint8_t>& rbuf);
+    void on_exception() noexcept;
+    void drop_conn() noexcept;
+    bool room_for_reply();
+    void reply(uint32_t request_id, proto::ResponseStatus status, std::string_view msg);
     void save_main();
     SaveDone execute_save(const SaveJob& job);
 
@@ -146,6 +171,8 @@ private:
     std::optional<Conn> conn_;
     std::deque<Lingering> lingering_;
     uint64_t next_conn_id_ = 1;
+    uint64_t accept_pause_until_ = 0;
+    size_t out_peak_ = 0;
     Discovery disc_;
     ServerTestHooks hooks_;
 
@@ -273,54 +300,108 @@ void Server::stop() {
 // ---------------------------------------------------------------------------------------
 void Server::run() {
     os::set_current_thread_name("svkt-server");
-    std::vector<uint8_t> rbuf(64u * 1024u);
+    std::vector<uint8_t> rbuf;
+    // An exception on this thread (std::bad_alloc while snapshotting a large pool, ...) must never reach
+    // std::terminate: it costs the current connection only.
     while (!stop_.load(std::memory_order_acquire)) {
-        hooks_ = server_test_hooks();
-        net::PollItem items[32];
-        size_t n = 0;
+        try {
+            iterate(rbuf);
+        } catch (...) {
+            on_exception();
+        }
+    }
+    try {
+        goodbye_and_close();
+    } catch (...) {
+        drop_conn();
+    }
+    lingering_.clear();
+    try {
+        disc_.stop();
+    } catch (...) {
+    }
+    listen_.close();
+    try {
+        publish();
+    } catch (...) {
+    }
+    connected_.store(false);
+    thread_running_.store(false, std::memory_order_release);
+}
+
+void Server::iterate(std::vector<uint8_t>& rbuf) {
+    if (rbuf.empty()) rbuf.resize(64u * 1024u);
+    net::PollItem items[32];
+    size_t n = 0;
+    const uint64_t t_poll = mono();
+    // While accept() is out of descriptors the pending connection keeps the listener readable: leave it out of
+    // the poll set (otherwise this thread would spin) until the back-off ends.
+    const bool listening = t_poll >= accept_pause_until_;
+    if (listening) {
         items[n].fd = listen_.get();
         items[n].want_read = true;
         ++n;
-        bool pump_now = false;
-        if (conn_) {
-            items[n].fd = conn_->s.get();
-            items[n].want_read = true;
-            items[n].want_write = conn_->streaming && streamer_->out().size() > conn_->sent;
-            // history: keep generating as soon as the socket drains
-            pump_now = conn_->streaming && streamer_->in_history() &&
-                       streamer_->out().size() - conn_->sent < kLowWater;
-            ++n;
-        }
-        for (auto& l : lingering_) {
-            if (n >= 32) break;
-            items[n].fd = l.s.get();
-            items[n].want_read = true;
-            items[n].want_write = l.sent < l.out.size();
-            ++n;
-        }
-        // stream interval while a consumer is connected; otherwise only accept/discovery work
-        int timeout_ms = pump_now ? 0 : (conn_ ? static_cast<int>(interval_ns_ / 1000000ull) : 50);
-        if (net::poll_items(items, n, timeout_ms) < 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-
-        const uint64_t now = mono();
-        accept_all(now);
-        if (conn_) service_conn(now, rbuf);
-        service_lingering(now, rbuf);
-        deliver_save_results();
-        if (disc_.running()) {
-            disc_.set_busy(conn_.has_value() && conn_->streaming);
-            disc_.tick(now);
-        }
-        publish();
     }
-    goodbye_and_close();
-    for (auto& l : lingering_) l.s.close();
-    lingering_.clear();
-    disc_.stop();
-    listen_.close();
+    bool pump_now = false;
+    if (conn_) {
+        items[n].fd = conn_->s.get();
+        items[n].want_read = true;
+        items[n].want_write = conn_->streaming && streamer_->out().size() > conn_->sent;
+        // history: keep generating as soon as the socket drains
+        pump_now = conn_->streaming && streamer_->in_history() &&
+                   streamer_->out().size() - conn_->sent < kLowWater;
+        ++n;
+    }
+    for (auto& l : lingering_) {
+        if (n >= 32) break;
+        items[n].fd = l.s.get();
+        items[n].want_read = true;
+        items[n].want_write = l.sent < l.out.size();
+        ++n;
+    }
+    // stream interval while a consumer is connected; otherwise only accept/discovery work
+    int timeout_ms = pump_now ? 0 : (conn_ ? static_cast<int>(interval_ns_ / 1000000ull) : 50);
+    if (!listening) {
+        const int pause_ms = static_cast<int>((accept_pause_until_ - t_poll) / 1000000ull) + 1;
+        timeout_ms = std::min(timeout_ms, pause_ms);
+    }
+    if (net::poll_items(items, n, timeout_ms) < 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
+    hooks_ = server_test_hooks();  // after the wait: changes apply to everything handled below
+    const uint64_t now = mono();
+    accept_all(now);
+    if (conn_) service_conn(now, rbuf);
+    service_lingering(now, rbuf);
+    deliver_save_results();
+    if (disc_.running() && !stop_.load(std::memory_order_relaxed)) {
+        disc_.set_busy(conn_.has_value() && conn_->streaming);
+        disc_.tick(now);
+    }
     publish();
-    connected_.store(false);
-    thread_running_.store(false, std::memory_order_release);
+    std::lock_guard<std::mutex> lk(details_mu_);
+    ++details_.loop_iterations;
+}
+
+void Server::on_exception() noexcept {
+    try {
+        std::lock_guard<std::mutex> lk(details_mu_);
+        ++details_.exceptions;
+    } catch (...) {
+    }
+    drop_conn();
+    lingering_.clear();
+    // A persistent failure (memory exhausted) must not turn this thread into a busy loop.
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+}
+
+void Server::drop_conn() noexcept {
+    if (!conn_) return;
+    try {
+        close_conn();
+    } catch (...) {
+        conn_.reset();  // closes the socket
+        connected_.store(false, std::memory_order_relaxed);
+    }
 }
 
 void Server::publish() {
@@ -333,6 +414,7 @@ void Server::publish() {
     details_.records_lost = c.records_lost;
     details_.records_recovered = c.records_recovered;
     details_.recovery_scans = c.recovery_scans;
+    details_.out_buffer_peak = out_peak_;
 }
 
 void Server::goodbye_and_close() {
@@ -357,10 +439,21 @@ void Server::goodbye_and_close() {
 }
 
 void Server::accept_all(uint64_t now) {
+    if (now < accept_pause_until_) return;
     for (int i = 0; i < 16; ++i) {
         net::Socket s;
         net::Addr4 peer;
-        if (!net::accept_conn(listen_, s, &peer)) return;
+        const net::AcceptResult ar = net::accept_conn(listen_, s, &peer);
+        if (ar == net::AcceptResult::None) return;
+        if (ar != net::AcceptResult::Accepted) {
+            {
+                std::lock_guard<std::mutex> lk(details_mu_);
+                ++details_.accept_errors;
+            }
+            // EMFILE & co. leave the connection pending: back off instead of retrying in a tight loop.
+            accept_pause_until_ = now + (ar == net::AcceptResult::Exhausted ? kAcceptBackoffNs : kAcceptRetryNs);
+            return;
+        }
         net::tune_stream(s.get(), kSendBuffer);
         {
             std::lock_guard<std::mutex> lk(details_mu_);
@@ -490,11 +583,13 @@ void Server::service_conn(uint64_t now, std::vector<uint8_t>& rbuf) {
     // ---- produce ----
     Streamer& st = *streamer_;
     std::vector<uint8_t>& out = st.out();
-    if (now >= next_clock_) {
+    // Periodic messages wait (their timers stay due) while the consumer is not reading.
+    const bool room = out.size() - conn_->sent < kMaxBacklog;
+    if (room && now >= next_clock_) {
         st.clock_sync();
         next_clock_ = now + kClockSyncIntervalNs;
     }
-    if (!st.in_history()) {
+    if (room && !st.in_history()) {
         if (now >= next_open_) {
             st.open_zones();  // before the pass: zones that closed meanwhile follow as Zone records
             next_open_ = now + 100000000ull;
@@ -513,6 +608,7 @@ void Server::service_conn(uint64_t now, std::vector<uint8_t>& rbuf) {
         st.pump(kHighWater);
         if (!was_history) next_pass_ = now + interval_ns_;
     }
+    out_peak_ = std::max(out_peak_, out.size());
     flush_conn(now);
 }
 
@@ -532,6 +628,12 @@ void Server::flush_conn(uint64_t now) {
         out.clear();
         conn_->sent = 0;
         conn_->t_last_progress = now;
+    } else if (conn_->sent >= kLowWater && conn_->sent >= out.size() - conn_->sent) {
+        // Drop the sent prefix here too (not only before a pump): a peer that reads slowly but keeps the backlog
+        // full with requests would otherwise grow the buffer by everything it ever read. Moves at most as many
+        // bytes as were sent since the last erase.
+        out.erase(out.begin(), out.begin() + static_cast<ptrdiff_t>(conn_->sent));
+        conn_->sent = 0;
     } else if (now - conn_->t_last_progress > ms_to_ns(hooks_.send_deadline_ms) &&
                now - conn_->t_last_rx > ms_to_ns(hooks_.send_deadline_ms)) {
         // No bytes accepted for the deadline AND nothing heard from the consumer either: the peer is gone without
@@ -565,7 +667,9 @@ void Server::handshake(uint64_t now) {
         return;
     }
     conn_->streaming = true;
+    out_peak_ = 0;
     streamer_->start(caps_);  // snapshot + Hello, clock log, HistoryBegin, TierCoverage
+    if (hooks_.throw_in_handshake) throw std::bad_alloc();
     std::vector<uint8_t> hdr;
     proto::write_stream_header(hdr, proto::Role::Producer);
     std::vector<uint8_t>& out = streamer_->out();
@@ -582,13 +686,28 @@ void Server::handshake(uint64_t now) {
 void Server::parse_messages(uint64_t now) {
     std::vector<uint8_t>& in = conn_->in;
     size_t off = 0;
-    while (in.size() - off >= 4) {
+    for (;;) {
+        if (conn_->skip) {
+            const size_t n = std::min(conn_->skip, in.size() - off);
+            off += n;
+            conn_->skip -= n;
+            if (conn_->skip) break;  // the rest arrives later
+            continue;
+        }
+        if (in.size() - off < 4) break;
         uint32_t size;
         std::memcpy(&size, in.data() + off, 4);
-        if (size == 0 || size > kMaxInbound) {
+        if (size == 0 || size > proto::kMaxMessageSize) {
             // framing violated: the stream cannot be resynchronised
             reject_conn(proto::ErrorCode::Protocol, "invalid message size");
             return;
+        }
+        if (size > kMaxInbound) {
+            // Larger than any request this producer knows (a newer message type, or unknown trailing fields):
+            // skipped without being buffered (PROTOCOL 3.2).
+            off += 4;
+            conn_->skip = size;
+            continue;
         }
         if (in.size() - off - 4 < size) break;
         const uint8_t type = in[off + 4];
@@ -600,12 +719,24 @@ void Server::parse_messages(uint64_t now) {
     in.erase(in.begin(), in.begin() + static_cast<ptrdiff_t>(off));
 }
 
+bool Server::room_for_reply() {
+    if (streamer_->out().size() - conn_->sent < kMaxBacklog) return true;
+    std::lock_guard<std::mutex> lk(details_mu_);
+    ++details_.control_replies_dropped;
+    return false;
+}
+
+void Server::reply(uint32_t request_id, proto::ResponseStatus status, std::string_view msg) {
+    if (room_for_reply()) streamer_->response(request_id, static_cast<uint8_t>(status), msg);
+}
+
 void Server::handle_message(uint8_t type, proto::Reader& r, uint64_t now) {
     switch (static_cast<proto::Msg>(type)) {
         case proto::Msg::Ping: {
             const uint64_t token = r.u64();
             const uint64_t cns = r.u64();
-            if (r.ok()) streamer_->pong(token, cns);
+            // A peer that floods Pings without reading gets no more Pongs once the backlog is full.
+            if (r.ok() && room_for_reply()) streamer_->pong(token, cns);
             break;
         }
         case proto::Msg::SaveRequest: {
@@ -627,7 +758,7 @@ void Server::handle_message(uint8_t type, proto::Reader& r, uint64_t now) {
 
 void Server::handle_save(uint32_t request_id, uint8_t format, std::string_view tag, uint64_t now) {
     auto refuse = [&](const char* msg) {
-        streamer_->response(request_id, static_cast<uint8_t>(proto::ResponseStatus::Refused), msg);
+        reply(request_id, proto::ResponseStatus::Refused, msg);
         std::lock_guard<std::mutex> lk(details_mu_);
         ++details_.saves_refused;
     };
@@ -643,7 +774,7 @@ void Server::handle_save(uint32_t request_id, uint8_t format, std::string_view t
         if (last_save_start_ != 0 && now - last_save_start_ < ms_to_ns(hooks_.save_min_interval_ms)) {
             char msg[96];
             std::snprintf(msg, sizeof msg, "rate limited: at most one save every %u ms", hooks_.save_min_interval_ms);
-            streamer_->response(request_id, static_cast<uint8_t>(proto::ResponseStatus::Refused), msg);
+            reply(request_id, proto::ResponseStatus::Refused, msg);
             std::lock_guard<std::mutex> lk2(details_mu_);
             ++details_.saves_refused;
             return;
@@ -675,8 +806,7 @@ void Server::deliver_save_results() {
             else ++details_.saves_failed;
         }
         // The response belongs to the connection that asked (a new consumer has new request ids).
-        if (conn_ && conn_->streaming && conn_->id == d.conn_id)
-            streamer_->response(d.request_id, static_cast<uint8_t>(d.status), d.message);
+        if (conn_ && conn_->streaming && conn_->id == d.conn_id) reply(d.request_id, d.status, d.message);
     }
 }
 
@@ -704,7 +834,11 @@ void Server::save_main() {
         d.conn_id = job.conn_id;
         d.request_id = job.request_id;
         std::lock_guard<std::mutex> lk(save_mu_);
-        done_.push_back(std::move(d));
+        try {
+            done_.push_back(std::move(d));
+        } catch (...) {
+            // out of memory: this result is lost (no Response), the worker carries on
+        }
         save_busy_ = false;
     }
     saver_running_.store(false, std::memory_order_release);
@@ -712,14 +846,17 @@ void Server::save_main() {
 
 SaveDone Server::execute_save(const SaveJob& job) {
     SaveDone d;
+    if (const uint32_t delay = server_test_hooks().save_delay_ms)
+        std::this_thread::sleep_for(std::chrono::milliseconds(delay));
     const Config& cfg = g_->cfg;
-    const std::string dir_s = cfg.save_directory.empty() ? default_save_directory() : cfg.save_directory;
+    const bool default_dir = cfg.save_directory.empty();
+    const std::string dir_s = default_dir ? default_save_directory() : cfg.save_directory;
     const fs::path dir = fsu::from_utf8(dir_s);
     std::error_code ec;
-    fs::create_directories(dir, ec);
-    if (!fs::is_directory(dir, ec)) {
+    std::string dir_err;
+    if (!prepare_save_directory(dir_s, default_dir, &dir_err)) {
         d.status = proto::ResponseStatus::Failed;
-        d.message = "cannot create save directory " + dir_s;
+        d.message = dir_err;
         return d;
     }
     const SaveDirUsage use = save_directory_usage(dir_s);
@@ -825,16 +962,55 @@ std::string make_save_file_name(std::string_view process, uint32_t pid, uint64_t
 }
 
 std::string default_save_directory() {
+    std::error_code ec;
+    fs::path p = fs::temp_directory_path(ec);
 #if defined(_WIN32)
-    std::error_code ec;
-    fs::path p = fs::temp_directory_path(ec);
     if (ec) p = fs::path("C:\\Windows\\Temp");
+    return fsu::to_utf8(p / "svkt");  // %TEMP% is per-user
 #else
-    std::error_code ec;
-    fs::path p = fs::temp_directory_path(ec);
     if (ec) p = fs::path("/tmp");
+    // /tmp is shared: a fixed name could be pre-created (or symlinked) by another local user, who could then read
+    // or tamper with the saved traces or fill the quota. One private directory per user instead.
+    return fsu::to_utf8(p / ("svkt-" + std::to_string(static_cast<unsigned long>(::geteuid()))));
 #endif
-    return fsu::to_utf8(p / "svkt");
+}
+
+bool prepare_save_directory(const std::string& dir_s, bool private_dir, std::string* err) {
+    const fs::path dir = fsu::from_utf8(dir_s);
+    std::error_code ec;
+#if !defined(_WIN32)
+    if (private_dir) {
+        if (::mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST) {
+            fs::create_directories(dir.parent_path(), ec);  // e.g. TMPDIR does not exist yet
+            if (::mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST) {
+                if (err) *err = "cannot create save directory " + dir_s;
+                return false;
+            }
+        }
+        struct stat st;
+        if (::lstat(dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
+            if (err) *err = "save directory " + dir_s + " is not a directory (or is a symbolic link)";
+            return false;
+        }
+        if (st.st_uid != ::geteuid()) {
+            if (err) *err = "save directory " + dir_s + " is owned by another user";
+            return false;
+        }
+        if ((st.st_mode & 077) != 0 && ::chmod(dir.c_str(), 0700) != 0) {
+            if (err) *err = "cannot make save directory " + dir_s + " private";
+            return false;
+        }
+        return true;
+    }
+#else
+    (void)private_dir;
+#endif
+    fs::create_directories(dir, ec);
+    if (!fs::is_directory(dir, ec)) {
+        if (err) *err = "cannot create save directory " + dir_s;
+        return false;
+    }
+    return true;
 }
 
 SaveDirUsage save_directory_usage(const std::string& dir) {
@@ -864,6 +1040,10 @@ ServerDetails server_details() {
 bool server_start(Global& g) {
     std::lock_guard<std::mutex> lk(g_server_mu);
     try {
+        // A previous instance whose stop() timed out (a long save or snapshot still running) cannot be restarted
+        // until its threads finish: run a fresh instance instead. The old one is deliberately leaked; its detached
+        // threads still use it, and it exits on its own.
+        if (g_server && g_server->exiting()) g_server = new Server;
         if (!g_server) g_server = new Server;
         return g_server->start(g);
     } catch (...) {

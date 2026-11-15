@@ -13,6 +13,7 @@
 #include <span>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace svkt::reader {
@@ -58,6 +59,10 @@ struct DiscoveryOptions {
 
 class Discovery {
 public:
+    // At most this many producers are tracked (announcements of further unknown instances are ignored until
+    // entries expire); protects against announcement floods.
+    static constexpr size_t kMaxProducers = 1024;
+
     explicit Discovery(DiscoveryOptions opt = {});
     ~Discovery();
     Discovery(const Discovery&) = delete;
@@ -73,6 +78,11 @@ public:
     // Synchronous registry scan (also usable without start()).
     void scan_registry_now();
     std::string multicast_error() const;
+    // Announcements ignored because kMaxProducers entries were already tracked.
+    uint64_t flood_dropped() const {
+        std::lock_guard lk(mu_);
+        return flood_dropped_;
+    }
     const DiscoveryOptions& options() const { return opt_; }
     std::string registry_dir() const;
 
@@ -81,6 +91,8 @@ public:
 
 private:
     void run();
+    void run_loop();
+    void rebuild_index();
     bool open_multicast();
     void upsert(const Announcement& a, const std::string& address, bool via_multicast, bool via_registry);
     void expire();
@@ -90,6 +102,8 @@ private:
     std::atomic<bool> stop_{false};
     mutable std::mutex mu_;
     std::vector<ProducerInfo> list_;
+    std::unordered_map<uint64_t, size_t> index_;  // instance_id -> list_ position
+    uint64_t flood_dropped_ = 0;
     std::string mc_error_;
     std::vector<std::string> local_addrs_;  // this machine's IPv4 addresses (refreshed periodically)
     uint64_t sock_ = ~0ull;

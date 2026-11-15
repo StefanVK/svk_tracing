@@ -121,6 +121,49 @@ TEST_CASE("discovery: registry scan, dead pid pruning, unrelated files untouched
     fs::remove_all(dir);
 }
 
+TEST_CASE("discovery: registry files with non-ASCII names are ignored without throwing") {
+    fs::path dir = fs::path("test_registry_u8_" + std::to_string(current_pid()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const uint64_t alive = 0x00000000000B0B0Bull;
+    write_file(dir / (hex16(alive) + ".ann"), encode_announcement(ann(alive, current_pid(), 40011, "me")));
+    // CJK + Cyrillic: not representable in any single ANSI code page (path::string() throws on Windows).
+    write_file(dir / fs::path(u8"中文Ж.ann"), encode_announcement(ann(0x42, current_pid(), 40012)));
+    write_file(dir / fs::path(u8"中文Ж中文Ж中文Ж中文Ж中文Ж中.ann"),
+               encode_announcement(ann(0x43, current_pid(), 40013)));
+    DiscoveryOptions o;
+    o.multicast = false;
+    o.registry_dir = dir.string();
+    Discovery d(o);
+    CHECK_NOTHROW(d.scan_registry_now());
+    auto list = d.producers();
+    REQUIRE(list.size() == 1);
+    CHECK(list[0].ann.instance_id == alive);
+    // The background thread survives the same directory.
+    REQUIRE(d.start());
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    d.stop();
+    CHECK(d.producers().size() == 1);
+    fs::remove_all(dir);
+}
+
+TEST_CASE("discovery: an announcement flood is bounded") {
+    DiscoveryOptions o;
+    o.multicast = false;
+    o.registry = false;
+    Discovery d(o);
+    for (uint64_t i = 1; i <= Discovery::kMaxProducers + 500; ++i)
+        d.ingest_datagram(encode_announcement(ann(i, 1, 5000)), "10.1.2.3");
+    CHECK(d.producers().size() == Discovery::kMaxProducers);
+    CHECK(d.flood_dropped() == 500);
+    // Known instances keep being refreshed.
+    d.ingest_datagram(encode_announcement(ann(7, 1, 5007)), "10.1.2.3");
+    bool found = false;
+    for (const ProducerInfo& p : d.producers())
+        if (p.ann.instance_id == 7) found = p.ann.tcp_port == 5007;
+    CHECK(found);
+}
+
 TEST_CASE("platform helpers") {
     uint64_t a = monotonic_ns();
     std::this_thread::sleep_for(std::chrono::milliseconds(2));

@@ -417,6 +417,12 @@ int cmd_gen(int argc, char** argv) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // UTF-8 arguments (Windows: re-read from the wide command line; paths go to open_file_utf8).
+    std::vector<std::string> args = svkt::reader::utf8_args(argc, argv);
+    std::vector<char*> argp;
+    for (std::string& a : args) argp.push_back(a.data());
+    argp.push_back(nullptr);
+    argv = argp.data();
     if (argc < 2) return usage();
     std::string cmd = argv[1];
     if (cmd == "discover") return cmd_discover(argc - 2, argv + 2);

@@ -37,6 +37,10 @@ struct ConnectionOptions {
     int initial_ping_count = 4;           // fast pings right after the handshake (>= 4 per PROTOCOL 2.3)
     int initial_ping_spacing_ms = 20;
     int send_timeout_ms = 5000;           // give up on a send that makes no progress for this long
+    // Fail the connection when the producer sent nothing for this long while we were reading (producers send a
+    // ClockSync at least once per second and answer every Ping, PROTOCOL 2.2 / 3). Time spent not reading because
+    // our own queue is full (backpressure) does not count. <= 0 disables the check.
+    int idle_timeout_ms = 15000;
 };
 
 // Parses "host", "host:port", "[v6]:port" is not supported (IPv4 only). Returns false on syntax error.

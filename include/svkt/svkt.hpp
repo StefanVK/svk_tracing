@@ -71,7 +71,9 @@ struct Config {
     bool use_tsc = true;                      // rdtsc when an invariant TSC is available
     bool allow_remote_save = true;            // SaveRequest from loopback peers
     bool allow_remote_save_from_network = false;  // SaveRequest from non-loopback peers
-    std::string save_directory;               // default: <temp>/svkt
+    // default: Windows %TEMP%/svkt; POSIX <TMPDIR or /tmp>/svkt-<euid> (created 0700, refused unless it is
+    // a real directory owned by the user). A configured directory is used as-is.
+    std::string save_directory;
     uint32_t save_max_files = 50;
     uint64_t save_max_bytes = 2ull << 30;
     Level min_level = Level::Detail;          // runtime recording filter
@@ -172,7 +174,7 @@ inline void pl_name(Payload& p, std::string_view name) noexcept {
     pl_put8(p, kPlTagName);
     const uint16_t n16 = static_cast<uint16_t>(n);
     pl_put(p, &n16, 2);
-    pl_put(p, name.data(), n);
+    if (n) pl_put(p, name.data(), n);  // data() may be null for an empty view
 }
 
 inline void pl_flow(Payload& p, uint8_t phase, uint64_t flow_id) noexcept {
@@ -201,7 +203,7 @@ inline bool pl_arg_head(Payload& p, std::string_view key, uint8_t type, size_t v
     }
     uint8_t h[3] = {kPlTagArg, type, static_cast<uint8_t>(kl)};
     pl_put(p, h, 3);
-    pl_put(p, key.data(), kl);
+    if (kl) pl_put(p, key.data(), kl);
     return true;
 }
 inline void pl_arg_i64(Payload& p, std::string_view key, int64_t v) noexcept {
@@ -222,7 +224,7 @@ inline void pl_arg_str(Payload& p, std::string_view key, std::string_view v) noe
     if (n < v.size()) p.flags |= kPlTruncated;
     const uint16_t n16 = static_cast<uint16_t>(n);
     pl_put(p, &n16, 2);
-    pl_put(p, v.data(), n);
+    if (n) pl_put(p, v.data(), n);
 }
 
 template <class>
@@ -358,6 +360,8 @@ private:
 // carry the fiber's track id and depth regardless of the OS thread that runs them.
 // Declare it as a local in the coroutine body (it lives in the coroutine frame).
 // Fibers created before init() are inert.
+// Destroying a Fiber that is still entered (fiber_enter without fiber_leave) on the calling
+// thread leaves it there; destroying one that is entered on another thread is a usage error.
 class Fiber {
 public:
     explicit Fiber(std::string_view name) noexcept;

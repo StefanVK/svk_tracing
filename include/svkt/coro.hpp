@@ -67,18 +67,16 @@ extern SourceLoc g_coro_lifetime_loc;
 }  // namespace detail
 
 // Manual enter/leave of a fiber on the current thread (see the header comment).
+// The layout and the stores do not depend on NDEBUG (only the assert does), so translation units
+// compiled with and without NDEBUG can share this inline class.
 class FiberScope {
 public:
-    explicit FiberScope(Fiber& fiber) noexcept : entered_(detail::fiber_enter(fiber)) {
+    explicit FiberScope(Fiber& fiber) noexcept
+        : entered_(detail::fiber_enter(fiber)), thread_(std::this_thread::get_id()) {
         if (entered_) detail::fiber_resumed(fiber);
-#ifndef NDEBUG
-        thread_ = std::this_thread::get_id();
-#endif
     }
     ~FiberScope() {
-#ifndef NDEBUG
         assert(thread_ == std::this_thread::get_id() && "svkt::FiberScope destroyed on another thread (spanned a co_await?)");
-#endif
         if (entered_) detail::fiber_leave();
     }
     FiberScope(const FiberScope&) = delete;
@@ -89,9 +87,7 @@ public:
 
 private:
     bool entered_;
-#ifndef NDEBUG
     std::thread::id thread_;
-#endif
 };
 
 namespace coro {
@@ -147,12 +143,7 @@ public:
     }
     // At the final suspend point: ends the lifetime zone and leaves for good.
     void svkt_finish() noexcept {
-        if (life_begun_ && life_.ctx) {
-            svkt::detail::Payload p;
-            if (name_[0]) svkt::detail::pl_name(p, std::string_view(name_));
-            svkt::detail::zone_end_payload(life_, p);
-            life_.ctx = nullptr;
-        }
+        end_life();
         svkt_leave();
     }
     void svkt_rename(std::string_view name) noexcept {
@@ -165,14 +156,30 @@ protected:
         set_name_buf(name);
         life_.ctx = nullptr;
     }
-    ~TracedPromiseBase() = default;
+    // Destroyed without passing final_suspend: suspended at another point (cancellation), or the
+    // body's exception escaped through a rethrowing unhandled_exception() (the coroutine then
+    // counts as suspended at its final point, but final_suspend() is never evaluated, so the
+    // fiber may still be entered on the thread that ran it). The lifetime zone ends here, and
+    // ~Fiber (member, destroyed right after) leaves the fiber if it is still entered on the
+    // calling thread. Destroying such a frame on another thread than the one the exception
+    // escaped on, while that thread has not left the fiber, cannot be repaired: do not.
+    ~TracedPromiseBase() { end_life(); }
     TracedPromiseBase(const TracedPromiseBase&) = delete;
     TracedPromiseBase& operator=(const TracedPromiseBase&) = delete;
 
 private:
+    void end_life() noexcept {
+        if (life_begun_ && life_.ctx) {
+            svkt::detail::Payload p;
+            if (name_[0]) svkt::detail::pl_name(p, std::string_view(name_));
+            svkt::detail::zone_end_payload(life_, p);
+            life_.ctx = nullptr;
+        }
+    }
+
     void set_name_buf(std::string_view name) noexcept {
         const size_t n = svkt::detail::utf8_fit(name, sizeof(name_) - 1);
-        std::memcpy(name_, name.data(), n);
+        if (n) std::memcpy(name_, name.data(), n);
         name_[n] = '\0';
     }
 

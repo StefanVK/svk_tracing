@@ -124,6 +124,18 @@ void TraceModel::Session::begin_history() {
     if (stream != kNone) ++m.stream_mut(stream).in_history_;
 }
 
+namespace {
+// Newest local time known to be covered by a stream's data / clock log (its latest ClockSync or data time).
+int64_t stream_now_local(const Stream& s) {
+    int64_t t = s.last_ns();
+    if (!s.clock.empty()) {
+        const uint64_t mono = s.clock.samples().back().monotonic_ns;
+        t = std::max<int64_t>(t, mono > uint64_t(kTimeMax) ? kTimeMax : int64_t(mono));
+    }
+    return t;
+}
+}  // namespace
+
 void TraceModel::Session::end_history() {
     if (!in_history) return;
     in_history = false;
@@ -132,7 +144,22 @@ void TraceModel::Session::end_history() {
         if (s.in_history_ > 0) --s.in_history_;
         s.history_complete = true;
         s.dirty_ = true;
+        // From here on a live connection (or a manual feed of one) streams everything the producer records
+        // (losses arrive as Dropped). Files are snapshots: nothing follows their history.
+        if (src.kind != SourceKind::File && live_span < 0) {
+            if (s.live_spans_.size() >= 1024) s.live_spans_.erase(s.live_spans_.begin());  // bounded
+            s.live_spans_.emplace_back(stream_now_local(s), kTimeMax);
+            live_span = static_cast<int64_t>(s.live_spans_.size()) - 1;
+        }
     }
+}
+
+void TraceModel::Session::close_live_span() {
+    if (live_span < 0 || stream == kNone) return;
+    Stream& s = m.stream_mut(stream);
+    if (size_t(live_span) < s.live_spans_.size() && s.live_spans_[size_t(live_span)].second == kTimeMax)
+        s.live_spans_[size_t(live_span)].second = std::max(s.live_spans_[size_t(live_span)].first, stream_now_local(s));
+    live_span = -1;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -389,20 +416,19 @@ void TraceModel::Session::on_counter(uint64_t track_id, const CounterRec& r) {
     Track& t = track(track_id);
     Stream& s = S();
     uint32_t name = gstr(r.name_id);
-    if (name == 0) name = m.locs_[gloc(r.loc_id)].name;
-    // Key by canonical text id; placeholders are distinct until resolved (then they still key by their own id).
-    uint32_t key = m.strings_.canonical(name);
-    auto it = s.counter_by_name_.find(key);
-    uint32_t ci;
-    if (it == s.counter_by_name_.end()) {
-        ci = static_cast<uint32_t>(s.counters_.size());
-        s.counters_.emplace_back();
-        s.counters_.back().name = name;
-        s.counters_.back().track = t.index;
-        s.counter_by_name_.emplace(key, ci);
-    } else {
-        ci = it->second;
-    }
+    const bool from_loc = name == 0;
+    const uint32_t loc = from_loc ? gloc(r.loc_id) : 0;
+    if (from_loc) name = m.locs_[loc].name;
+    uint32_t renamed = 0;
+    const uint32_t ci = m.series_index(
+        s.counter_by_name_, name, loc, from_loc, renamed,
+        [&] {
+            s.counters_.emplace_back();
+            s.counters_.back().name = name;
+            s.counters_.back().track = t.index;
+        },
+        static_cast<uint32_t>(s.counters_.size()));
+    if (renamed) s.counters_[ci].name = renamed;  // resolved name of a series created under a placeholder
     int64_t tn = ns(r.t);
     if (!s.counters_[ci].samples_.push(CounterSample{tn, r.value})) {
         ++s.dups_;
@@ -445,18 +471,18 @@ void TraceModel::Session::on_frame(uint64_t track_id, const FrameRec& r) {
     Track& t = track(track_id);
     Stream& s = S();
     uint32_t name = gstr(r.name_id);
-    if (name == 0) name = m.locs_[gloc(r.loc_id)].name;
-    uint32_t key = m.strings_.canonical(name);
-    auto it = s.frame_by_name_.find(key);
-    uint32_t fi;
-    if (it == s.frame_by_name_.end()) {
-        fi = static_cast<uint32_t>(s.frames_.size());
-        s.frames_.emplace_back();
-        s.frames_.back().name = name;
-        s.frame_by_name_.emplace(key, fi);
-    } else {
-        fi = it->second;
-    }
+    const bool from_loc = name == 0;
+    const uint32_t loc = from_loc ? gloc(r.loc_id) : 0;
+    if (from_loc) name = m.locs_[loc].name;
+    uint32_t renamed = 0;
+    const uint32_t fi = m.series_index(
+        s.frame_by_name_, name, loc, from_loc, renamed,
+        [&] {
+            s.frames_.emplace_back();
+            s.frames_.back().name = name;
+        },
+        static_cast<uint32_t>(s.frames_.size()));
+    if (renamed) s.frames_[fi].name = renamed;
     int64_t tn = ns(r.t);
     if (!s.frames_[fi].marks.push(FrameMark{tn, t.index, clamp_level(r.level)})) {
         ++s.dups_;
@@ -495,7 +521,8 @@ void TraceModel::Session::on_dropped(const DroppedMsg& d) {
     r.t_from = d.t_from ? ns(d.t_from) : kTimeMin;
     r.t_to = d.t_to ? ns(d.t_to) : kTimeMax;
     r.count = d.count;
-    if (t.dropped_.size() < 100000) t.dropped_.push_back(r);
+    if (r.t_from != kTimeMin && r.t_to != kTimeMax && r.t_to < r.t_from) std::swap(r.t_from, r.t_to);
+    m.add_dropped(t, r);
     S().dropped_total_ += d.count;
 }
 
@@ -516,16 +543,45 @@ void TraceModel::Session::on_tier_coverage(const TierCoverageMsg& c) {
     r.tier = c.tier;
     r.min_level = clamp_level(c.min_level);
     r.discarded = c.discarded;
-    // One entry per (tier, min_level); reconnects extend it.
-    for (TierRange& e : t.tiers_) {
-        if (e.tier == r.tier && e.min_level == r.min_level) {
-            e.t_first = std::min(e.t_first, r.t_first);
-            e.t_last = std::max(e.t_last, r.t_last);
-            e.discarded = std::max(e.discarded, r.discarded);
-            return;
+    // Detail that an earlier connection of this instance streamed live is complete in the model even though this
+    // connection's history only retained the higher levels: clip those spans out.
+    std::vector<TierRange> pieces{r};
+    for (const auto& [a, b] : S().live_spans_) {
+        std::vector<TierRange> next;
+        for (const TierRange& p : pieces) {
+            if (b < p.t_first || a > p.t_last) {
+                next.push_back(p);
+                continue;
+            }
+            if (a > p.t_first) {
+                TierRange l = p;
+                l.t_last = a - 1;
+                next.push_back(l);
+            }
+            if (b < p.t_last) {
+                TierRange h = p;
+                h.t_first = b + 1;
+                next.push_back(h);
+            }
         }
+        pieces.swap(next);
+        if (pieces.empty()) return;
     }
-    if (t.tiers_.size() < 64) t.tiers_.push_back(r);
+    // Ranges of one (tier, min_level) merge only where they overlap: a reconnect's range must not be joined with
+    // an older one across the gap in between (that time may have been received in full).
+    for (const TierRange& p : pieces) {
+        bool merged = false;
+        for (TierRange& e : t.tiers_) {
+            if (e.tier != p.tier || e.min_level != p.min_level) continue;
+            if (p.t_last < e.t_first || p.t_first > e.t_last) continue;
+            e.t_first = std::min(e.t_first, p.t_first);
+            e.t_last = std::max(e.t_last, p.t_last);
+            e.discarded = std::max(e.discarded, p.discarded);
+            merged = true;
+            break;
+        }
+        if (!merged && t.tiers_.size() < 256) t.tiers_.push_back(p);
+    }
 }
 
 void TraceModel::Session::on_time_offset(int64_t off) { S().user_offset_ns = off; }
@@ -657,6 +713,93 @@ bool TraceModel::Session::drain_deferred(bool force_all, uint64_t force_before_n
     return true;
 }
 
+template <class Create>
+uint32_t TraceModel::series_index(std::unordered_map<uint32_t, uint32_t>& map, uint32_t name, uint32_t loc,
+                                  bool from_loc, uint32_t& series_name, Create&& create, uint32_t count) {
+    // Location-derived names alias by location index (the location may still be a placeholder whose definition
+    // replaces the name id later); placeholder string ids alias by their own id (a late StringDef whose text is
+    // already interned changes canonical() of the placeholder). Key spaces: string ids < 2^31, locations >= 2^31.
+    constexpr uint32_t kLocKey = 0x80000000u;
+    const uint32_t key = strings_.canonical(name);
+    series_name = 0;
+    auto it = map.find(key);
+    if (it != map.end()) return it->second;
+    const uint32_t alias_loc = from_loc && loc ? (kLocKey | loc) : 0;
+    uint32_t idx = kNone;
+    if (alias_loc) {
+        auto a = map.find(alias_loc);
+        if (a != map.end()) idx = a->second;
+    }
+    if (idx == kNone && key != name) {
+        auto a = map.find(name);
+        if (a != map.end()) idx = a->second;
+    }
+    if (idx != kNone) {
+        // Known series under an alias: its name has been resolved since it was created.
+        series_name = name;
+        map.emplace(key, idx);
+        return idx;
+    }
+    create();
+    idx = count;
+    map.emplace(key, idx);
+    if (key != name) map.emplace(name, idx);
+    if (alias_loc) map.emplace(alias_loc, idx);
+    return idx;
+}
+
+void TraceModel::add_dropped(Track& t, DroppedRange r) {
+    t.dropped_count_ += r.count;
+    auto& v = t.dropped_;
+    const bool unknown = r.t_from == kTimeMin && r.t_to == kTimeMax;
+    if (unknown) {
+        if (!v.empty() && v.front().t_from == kTimeMin && v.front().t_to == kTimeMax) v.front().count += r.count;
+        else v.insert(v.begin(), r);
+        return;
+    }
+    // A range with one unknown end is kept as a point at its known end (it cannot be placed any better).
+    if (r.t_from == kTimeMin) r.t_from = r.t_to;
+    if (r.t_to == kTimeMax) r.t_to = r.t_from;
+    const size_t first = !v.empty() && v.front().t_from == kTimeMin && v.front().t_to == kTimeMax ? 1 : 0;
+    // Producers report gaps in time order, so this is almost always an append / merge with the last entry.
+    auto it = std::upper_bound(v.begin() + std::ptrdiff_t(first), v.end(), r.t_from,
+                               [](int64_t t, const DroppedRange& d) { return t < d.t_from; });
+    // Merge with the predecessor if it overlaps or touches.
+    if (it != v.begin() + std::ptrdiff_t(first)) {
+        auto prev = it - 1;
+        if (prev->t_to >= r.t_from) {
+            prev->t_to = std::max(prev->t_to, r.t_to);
+            prev->count += r.count;
+            it = prev;
+            // Absorb successors that now overlap.
+            auto nx = it + 1;
+            while (nx != v.end() && nx->t_from <= it->t_to) {
+                it->t_to = std::max(it->t_to, nx->t_to);
+                it->count += nx->count;
+                ++nx;
+            }
+            v.erase(it + 1, nx);
+            return;
+        }
+    }
+    if (v.size() >= 100000) {
+        // Bounded: fold into the nearest neighbour (the count stays exact, the extent grows).
+        auto tgt = it == v.end() ? it - 1 : it;
+        tgt->t_from = std::min(tgt->t_from, r.t_from);
+        tgt->t_to = std::max(tgt->t_to, r.t_to);
+        tgt->count += r.count;
+        return;
+    }
+    it = v.insert(it, r);
+    auto nx = it + 1;
+    while (nx != v.end() && nx->t_from <= it->t_to) {
+        it->t_to = std::max(it->t_to, nx->t_to);
+        it->count += nx->count;
+        ++nx;
+    }
+    v.erase(it + 1, nx);
+}
+
 void TraceModel::add_zone(Track& t, Zone z, bool history) {
     Stream& s = *streams_[t.stream];
     t.first_ = std::min(t.first_, z.begin);
@@ -733,12 +876,19 @@ void TraceModel::insert_overflow(Track& t, const Zone& z) {
     ++s.overflow_zones_;
 }
 
-void TraceModel::flush_track(Track& t) {
+bool TraceModel::flush_track(Track& t, uint64_t deadline_ns) {
     Stream& s = *streams_[t.stream];
     const int64_t tol = opt_.dedupe_tolerance_ns;
     std::vector<Zone> conflicts, dups;
+    bool lanes_done = true, merged_one = false;
     for (ZoneLane& lane : t.lanes_) {
         if (lane.pending.empty()) continue;
+        // Time-sliced per lane: a single huge track (one busy thread's history) must not stall one frame.
+        if (merged_one && deadline_ns != ~0ull && monotonic_ns() >= deadline_ns) {
+            lanes_done = false;
+            break;
+        }
+        merged_one = true;
         size_t before = lane.size();
         std::vector<Zone> batch;
         batch.swap(lane.pending);
@@ -749,6 +899,13 @@ void TraceModel::flush_track(Track& t) {
     }
     for (const Zone& d : dups) release_payload(s, d.payload);
     s.dups_ += dups.size();
+    if (!lanes_done) {
+        // Resume with the remaining lanes next call; this call's conflicts go to the overflow rows now.
+        std::sort(conflicts.begin(), conflicts.end(),
+                  [](const Zone& a, const Zone& b) { return a.begin != b.begin ? a.begin < b.begin : a.end < b.end; });
+        for (const Zone& z : conflicts) insert_overflow(t, z);
+        return false;
+    }
     if (!conflicts.empty() || !t.overflow_pending_.empty()) {
         conflicts.insert(conflicts.end(), t.overflow_pending_.begin(), t.overflow_pending_.end());
         t.overflow_pending_.clear();
@@ -771,6 +928,7 @@ void TraceModel::flush_track(Track& t) {
         }
     }
     t.dirty_ = false;
+    return true;
 }
 
 bool TraceModel::flush_all(uint64_t deadline_ns) {
@@ -793,8 +951,11 @@ bool TraceModel::flush_all(uint64_t deadline_ns) {
             complete = false;
             continue;
         }
-        flush_track(t);
         flushed_one = true;
+        if (!flush_track(t, deadline_ns)) {  // at least one lane per call; the rest when time is left
+            keep.push_back(ti);
+            complete = false;
+        }
     }
     dirty_tracks_.swap(keep);
     for (auto& sp : streams_) {

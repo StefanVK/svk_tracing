@@ -12,6 +12,7 @@
 #pragma once
 
 #include <svkt/protocol.hpp>
+#include <svkt/reader/series.hpp>  // sat_add / sat_sub
 
 #include <cstdint>
 #include <string>
@@ -75,7 +76,7 @@ bool same_clock_domain(const std::string& domain_a, int64_t realtime_offset_a, c
 
 // Realtime fallback offset (stream_mono - reference_mono) assuming both realtime clocks agree.
 inline int64_t realtime_alignment_offset(int64_t stream_realtime_offset, int64_t reference_realtime_offset) {
-    return reference_realtime_offset - stream_realtime_offset;
+    return sat_sub(reference_realtime_offset, stream_realtime_offset);  // inputs come from the wire
 }
 
 // Min-RTT Ping/Pong offset estimator (PROTOCOL 2.3).

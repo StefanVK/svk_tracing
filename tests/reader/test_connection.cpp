@@ -40,7 +40,8 @@ bool wait_for(Pred p, int ms) {
 // Minimal producer: listens on 127.0.0.1:0, serves one consumer.
 class MockProducer {
 public:
-    enum class Mode { Normal, Flood, Busy };
+    // Silent: sends its history, then nothing at all (a dead peer). FewPongs: answers only the first two Pings.
+    enum class Mode { Normal, Flood, Busy, Silent, FewPongs };
     static constexpr int64_t kOffset = 5'000'000'000;  // producer monotonic = consumer monotonic + 5 s
 
     explicit MockProducer(Mode mode, uint64_t flood_bytes = 0) : mode_(mode), flood_bytes_(flood_bytes) {
@@ -188,6 +189,7 @@ private:
             H(MockProducer& pp, net::socket_t cc) : p(pp), c(cc) {}
             void on_ping(const PingMsg& m) override {
                 ++p.pings;
+                if (p.mode_ == Mode::Silent || (p.mode_ == Mode::FewPongs && p.pings.load() > 2)) return;
                 Builder b;
                 uint64_t mono = monotonic_ns() + kOffset;
                 b.pong(m.token, m.consumer_ns, mono, mono, realtime_ns());
@@ -368,6 +370,87 @@ TEST_CASE("connection: busy producer and refused connections fail cleanly") {
         CHECK(c.finished());
         CHECK_FALSE(c.save_request(P::SaveFormat::Native, "x"));
     }
+}
+
+TEST_CASE("connection: a producer that goes silent times out; a stop while connecting ends 'closed'") {
+    {
+        MockProducer mock(MockProducer::Mode::Silent);
+        ConnectionOptions o;
+        o.host = "127.0.0.1";
+        o.port = mock.port;
+        o.idle_timeout_ms = 400;
+        Connection c(o);
+        REQUIRE(c.start());
+        REQUIRE(wait_for([&] { return c.status().state == ConnState::Failed; }, 5000));
+        CHECK(c.status().error.find("no data from producer") != std::string::npos);
+        CHECK(wait_for([&] { return c.finished() || c.status().queue_bytes > 0; }, 1000));
+    }
+    {
+        // Normal producers keep the connection alive (ClockSync / Pong traffic) far beyond the idle timeout.
+        MockProducer mock(MockProducer::Mode::Normal);
+        ConnectionOptions o;
+        o.host = "127.0.0.1";
+        o.port = mock.port;
+        o.idle_timeout_ms = 1500;
+        o.ping_interval_ms = 200;
+        Connection c(o);
+        REQUIRE(c.start());
+        std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+        CHECK(c.status().state == ConnState::Streaming);
+        c.stop(true);
+    }
+    {
+        // Stop during connect: never stays "connecting". (On Windows a refused loopback connect takes ~2 s.)
+        net_init();
+        net::socket_t s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        sockaddr_in sa{};
+        sa.sin_family = AF_INET;
+        inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+        ::bind(s, reinterpret_cast<sockaddr*>(&sa), sizeof(sa));
+        socklen_t len = sizeof(sa);
+        getsockname(s, reinterpret_cast<sockaddr*>(&sa), &len);
+        net::close_socket(s);
+        ConnectionOptions o;
+        o.host = "127.0.0.1";
+        o.port = ntohs(sa.sin_port);
+        Connection c(o);
+        c.start();
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        c.stop(true);
+        const ConnState st = c.status().state;
+        CHECK((st == ConnState::Closed || st == ConnState::Failed));
+        CHECK(c.finished());
+    }
+}
+
+TEST_CASE("model: a provisional Ping alignment survives the end of its live source") {
+    MockProducer mock(MockProducer::Mode::FewPongs);
+    ConnectionOptions o;
+    o.host = "127.0.0.1";
+    o.port = mock.port;
+    auto conn = std::make_shared<Connection>(o);
+    REQUIRE(conn->start());
+    TraceModel m;
+    m.add_connection(conn);
+    REQUIRE(wait_for([&] {
+        m.ingest();
+        return m.total_zones() == 10 && conn->status().offset_valid;
+    }, 5000));
+    m.ingest();
+    REQUIRE(m.streams().size() == 1);
+    CHECK(m.stream(0).alignment.method == P::AlignMethod::Ping);
+    CHECK_FALSE(conn->status().offset_frozen);
+    const int64_t off = m.stream(0).alignment.offset_ns;
+    conn->stop(true);
+    REQUIRE(wait_for([&] {
+        m.ingest();
+        return m.sources()[0].done;
+    }, 3000));
+    m.ingest();
+    // Not re-placed by the realtime clocks after the fact: same method and offset, now settled.
+    CHECK(m.stream(0).alignment.method == P::AlignMethod::Ping);
+    CHECK(m.stream(0).alignment.offset_ns == off);
+    CHECK(m.stream(0).alignment.final);
 }
 
 TEST_CASE("connection: host:port parsing") {

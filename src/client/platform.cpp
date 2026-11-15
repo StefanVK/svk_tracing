@@ -143,6 +143,10 @@ FILE* fopen_utf8(const char* path, const char* mode) noexcept {
 namespace {
 ThreadExitFn g_exit_fn = nullptr;
 DWORD g_fls = FLS_OUT_OF_INDEXES;
+// Win32 fiber whose FLS holds this thread's value (nullptr: armed while not running as a fiber).
+// FLS values are per fiber, this variable is per thread.
+constinit thread_local void* t_armed_fiber = nullptr;
+void* current_fiber() noexcept { return IsThreadAFiber() ? GetCurrentFiber() : nullptr; }
 VOID NTAPI fls_callback(PVOID v) {
     if (v && g_exit_fn) g_exit_fn(v);
 }
@@ -156,7 +160,16 @@ bool install_thread_exit_hook(ThreadExitFn fn) noexcept {
 }
 
 void arm_thread_exit_hook(void* value) noexcept {
-    if (g_fls != FLS_OUT_OF_INDEXES) FlsSetValue(g_fls, value);
+    if (g_fls == FLS_OUT_OF_INDEXES) return;
+    if (FlsSetValue(g_fls, value)) t_armed_fiber = current_fiber();
+}
+
+bool thread_exit_hook_is_exit() noexcept {
+    // At thread exit the callback runs for the fiber that is running, which is the one holding
+    // the value. Another running fiber means the holder was deleted (DeleteFiber) while this
+    // thread continues. (Armed as a plain thread and later converted: indistinguishable, treated
+    // as an exit.)
+    return t_armed_fiber == nullptr || current_fiber() == t_armed_fiber;
 }
 
 #else  // Linux / POSIX
@@ -249,6 +262,8 @@ bool install_thread_exit_hook(ThreadExitFn fn) noexcept {
 void arm_thread_exit_hook(void* value) noexcept {
     if (g_key_ok) pthread_setspecific(g_key, value);
 }
+
+bool thread_exit_hook_is_exit() noexcept { return true; }
 
 #endif
 

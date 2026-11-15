@@ -278,20 +278,21 @@ struct Decoded {
     }
 };
 
+// PROTOCOL 9: 64-bit integers with magnitude > 2^53 are written as strings (JSON numbers are doubles).
+void write_i64_safe(JsonOut& j, int64_t v) {
+    const uint64_t mag = v < 0 ? (0ull - static_cast<uint64_t>(v)) : static_cast<uint64_t>(v);
+    if (mag > kTwo53) {
+        char b[32];
+        std::snprintf(b, sizeof b, "%" PRId64, v);
+        j.str(b);
+    } else {
+        j.i64(v);
+    }
+}
+
 void write_arg_value(JsonOut& j, const rec::Item& a) {
     switch (static_cast<proto::ArgType>(a.arg_type)) {
-        case proto::ArgType::I64: {
-            int64_t v = static_cast<int64_t>(a.u);
-            uint64_t mag = v < 0 ? (0ull - static_cast<uint64_t>(v)) : static_cast<uint64_t>(v);
-            if (mag > kTwo53) {
-                char b[32];
-                std::snprintf(b, sizeof b, "%" PRId64, v);
-                j.str(b);
-            } else {
-                j.i64(v);
-            }
-            break;
-        }
+        case proto::ArgType::I64: write_i64_safe(j, static_cast<int64_t>(a.u)); break;
         case proto::ArgType::U64:
             if (a.u > kTwo53) {
                 char b[32];
@@ -368,9 +369,9 @@ bool save_chrome_json(const char* path, bool exclusive, bool* created) {
         j.str(lbl);
     }
     j.raw(",\"svkt_origin_realtime_ns\":");
-    j.i64(map.mono_to_real(origin_ns));
+    write_i64_safe(j, map.mono_to_real(origin_ns));  // a string in practice (> 2^53), as PROTOCOL 9 says
     j.raw(",\"svkt_origin_monotonic_ns\":");
-    j.i64(origin_ns);
+    write_i64_safe(j, origin_ns);
     j.raw(",\"pid\":");
     j.u64(pid);
     j.raw(",\"host\":");

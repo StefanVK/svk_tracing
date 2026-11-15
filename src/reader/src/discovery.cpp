@@ -4,7 +4,9 @@
 #include "net.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
+#include <exception>
 #include <filesystem>
 #include <set>
 #include <system_error>
@@ -62,6 +64,21 @@ std::string addr_to_string(const in_addr& a) {
     char buf[INET_ADDRSTRLEN] = {};
     inet_ntop(AF_INET, &a, buf, sizeof(buf));
     return buf;
+}
+
+// The file name of a registry entry as ASCII, or "" if it contains anything else. Never throws: path::string() on
+// Windows converts to the ANSI code page and throws for names it cannot represent (any process may create files in
+// the registry directory).
+std::string ascii_filename(const fs::path& p) {
+    const fs::path fname = p.filename();
+    const auto& native = fname.native();
+    std::string out;
+    out.reserve(native.size());
+    for (auto c : native) {
+        if (static_cast<uint32_t>(c) == 0 || static_cast<uint32_t>(c) > 0x7F) return {};
+        out.push_back(static_cast<char>(c));
+    }
+    return out;
 }
 
 bool is_hex16_ann(const std::string& name) {
@@ -214,8 +231,9 @@ void Discovery::upsert(const Announcement& a, const std::string& address, bool v
         for (const std::string& ia : local_addrs_)
             if (ia == address) is_local = true;
     }
-    for (ProducerInfo& p : list_) {
-        if (p.ann.instance_id != a.instance_id) continue;
+    auto found = index_.find(a.instance_id);
+    if (found != index_.end() && found->second < list_.size() && list_[found->second].ann.instance_id == a.instance_id) {
+        ProducerInfo& p = list_[found->second];
         p.ann = a;
         if (is_local) {
             p.local = true;
@@ -228,6 +246,12 @@ void Discovery::upsert(const Announcement& a, const std::string& address, bool v
         p.last_seen_ns = now;
         return;
     }
+    // Bounded: a flood of announcements with random instance ids (anything on the LAN can send them) must not grow
+    // the list without limit. Registry entries (local directory, validated by pid) get extra room.
+    if (list_.size() >= (via_reg ? 4 * kMaxProducers : kMaxProducers)) {
+        ++flood_dropped_;
+        return;
+    }
     ProducerInfo p;
     p.ann = a;
     p.local = is_local;
@@ -235,7 +259,14 @@ void Discovery::upsert(const Announcement& a, const std::string& address, bool v
     p.via_multicast = via_mc;
     p.via_registry = via_reg;
     p.last_seen_ns = now;
+    index_[a.instance_id] = list_.size();
     list_.push_back(std::move(p));
+}
+
+void Discovery::rebuild_index() {
+    // caller holds mu_
+    index_.clear();
+    for (size_t i = 0; i < list_.size(); ++i) index_[list_[i].ann.instance_id] = i;
 }
 
 void Discovery::ingest_datagram(std::span<const uint8_t> bytes, const std::string& source_address) {
@@ -251,7 +282,7 @@ void Discovery::scan_registry_now() {
     std::set<uint64_t> seen;
     std::vector<std::pair<Announcement, bool>> found;
     for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
-        std::string name = it->path().filename().string();
+        const std::string name = ascii_filename(it->path());
         if (!is_hex16_ann(name)) continue;
         std::error_code ec2;
         uintmax_t sz = it->file_size(ec2);
@@ -292,6 +323,7 @@ void Discovery::scan_registry_now() {
                                    return true;
                                }),
                 list_.end());
+    rebuild_index();
     for (ProducerInfo& p : list_)
         if (p.via_registry && !seen.count(p.ann.instance_id)) p.via_registry = false;
 }
@@ -300,9 +332,11 @@ void Discovery::expire() {
     std::lock_guard lk(mu_);
     uint64_t now = monotonic_ns();
     uint64_t limit = uint64_t(opt_.expire_ms) * 1000000ull;
+    const size_t before = list_.size();
     list_.erase(std::remove_if(list_.begin(), list_.end(),
                                [&](const ProducerInfo& p) { return now - p.last_seen_ns > limit; }),
                 list_.end());
+    if (list_.size() != before) rebuild_index();
 }
 
 std::vector<ProducerInfo> Discovery::producers() const {
@@ -316,6 +350,24 @@ std::vector<ProducerInfo> Discovery::producers() const {
 }
 
 void Discovery::run() {
+    // Nothing in the discovery thread may terminate the process (an escaping exception would call std::terminate):
+    // a failed iteration is logged and retried later.
+    while (!stop_.load()) {
+        try {
+            run_loop();
+            return;
+        } catch (const std::exception& e) {
+            std::lock_guard lk(mu_);
+            mc_error_ = std::string("discovery: ") + e.what();
+        } catch (...) {
+            std::lock_guard lk(mu_);
+            mc_error_ = "discovery: unknown error";
+        }
+        for (int i = 0; i < 50 && !stop_.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+}
+
+void Discovery::run_loop() {
     uint64_t next_scan = 0;
     std::vector<uint8_t> buf(65536);
     while (!stop_.load()) {
@@ -341,7 +393,9 @@ void Discovery::run() {
         pf.fd = s;
         pf.events = POLLIN;
         if (net::poll_fds(&pf, 1, 100) <= 0) continue;
-        for (;;) {
+        // Drain a bounded number of datagrams per wakeup so a flood cannot keep this loop from seeing stop_ and
+        // from running the registry scan / expiry.
+        for (int k = 0; k < 256 && !stop_.load(); ++k) {
             sockaddr_in from{};
             socklen_t fl = sizeof(from);
 #ifdef _WIN32

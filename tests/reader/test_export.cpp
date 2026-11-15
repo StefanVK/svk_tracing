@@ -297,7 +297,7 @@ TEST_CASE("chrome export: valid JSON with all event kinds") {
     CHECK(j.ph_counts["M"] >= 2 * 3 + 4 * 2);
     CHECK(json.find("\"id\":\"0x") != std::string::npos);
     CHECK(json.find("\"bp\":\"e\"") != std::string::npos);
-    CHECK(json.find("svkt_origin_realtime_ns") != std::string::npos);
+    CHECK(json.find("\"svkt_origin_realtime_ns\":\"") != std::string::npos);  // a string (PROTOCOL 9)
     CHECK(json.find("fiber: fib") != std::string::npos);
     CHECK(json.find("\"ts\":-") == std::string::npos);  // relative to the earliest event
     CHECK(json.find("\\ufffd") == std::string::npos);    // invalid UTF-8 is replaced by the raw U+FFFD bytes

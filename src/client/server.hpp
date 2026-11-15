@@ -28,6 +28,8 @@ struct ServerTestHooks {
     uint32_t heartbeat_timeout_ms = 10000;   // no inbound bytes -> close
     uint32_t replace_silence_ms = 5000;      // a silent consumer may be replaced by a new one
     uint32_t send_deadline_ms = 5000;        // pending output without progress -> close
+    bool throw_in_handshake = false;         // simulate an allocation failure on the server thread
+    uint32_t save_delay_ms = 0;              // simulate a slow save (the save worker sleeps first)
 };
 // Applies to subsequently started servers and to the running one (read on every use).
 void server_set_test_hooks(const ServerTestHooks& h);
@@ -41,8 +43,13 @@ std::string sanitize_process_name(std::string_view name);
 // <process>_<pid>_<UTC yyyymmdd-hhmmss>[_<tag>].svkt / .json (format 0 native, 1 Chrome JSON).
 std::string make_save_file_name(std::string_view process, uint32_t pid, uint64_t realtime_ns, std::string_view tag,
                                 uint8_t format);
-// <temp>/svkt
+// Windows: %TEMP%\svkt (per-user). POSIX: <TMPDIR or /tmp>/svkt-<euid> (a shared /tmp/svkt could be
+// pre-created or symlinked by another local user).
 std::string default_save_directory();
+// Creates `dir` if needed. With `private_dir` (the default directory on POSIX) it must be a real
+// directory (not a symlink) owned by the effective user; group/other permissions are removed.
+// Returns false with a message if the directory cannot be used.
+bool prepare_save_directory(const std::string& dir, bool private_dir, std::string* err);
 struct SaveDirUsage {
     uint32_t files = 0;   // regular *.svkt / *.json files
     uint64_t bytes = 0;
@@ -65,6 +72,11 @@ struct ServerDetails {
     uint64_t saves_ok = 0;
     uint64_t saves_refused = 0;
     uint64_t saves_failed = 0;
+    uint64_t loop_iterations = 0;     // server thread poll/service iterations
+    uint64_t out_buffer_peak = 0;     // largest output buffer of the current/last connection
+    uint64_t control_replies_dropped = 0;  // Pong/Response not queued: the consumer stopped reading
+    uint64_t exceptions = 0;          // exceptions caught on the server thread (connection dropped)
+    uint64_t accept_errors = 0;       // accept() failures other than "no pending connection"
     std::string registry_path;
 };
 ServerDetails server_details();

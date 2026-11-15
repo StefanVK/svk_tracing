@@ -22,7 +22,7 @@ target_include_directories(svkt_reader PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/includ
 target_link_libraries(svkt_reader PUBLIC svkt::protocol Threads::Threads)
 target_compile_features(svkt_reader PUBLIC cxx_std_20)
 if(WIN32)
-  target_link_libraries(svkt_reader PRIVATE ws2_32 iphlpapi advapi32)
+  target_link_libraries(svkt_reader PRIVATE ws2_32 iphlpapi advapi32 shell32)
   target_compile_definitions(svkt_reader PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
 endif()
 svkt_set_warnings(svkt_reader)

@@ -9,13 +9,30 @@
 #include "test_common.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <set>
 #include <sstream>
 #include <thread>
 #include <vector>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <csignal>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 using namespace svkt_test;
 namespace proto = svkt::proto;
@@ -509,6 +526,223 @@ TEST_CASE("fiber_enter/leave: ordinary zones record on the fiber, slices on the 
         if (f.name_of(i) == "enter_instant_in_fiber") inst = i.track == fiber.track_id();
     CHECK(inst);
 }
+
+TEST_CASE("a fiber destroyed while entered on this thread is left (innermost, below others, fallback)") {
+    ensure_init();
+    svkt::register_thread("dead-fiber-main");
+    const uint64_t main_track = svkt::detail::current_track();
+    REQUIRE(main_track != 0);
+    REQUIRE_FALSE(svkt::detail::is_fiber_track(main_track));
+    uint64_t dead_inner = 0, dead_below = 0, live_track = 0;
+    {
+        SVKT_ZONE("dead_fiber_outer");
+        // innermost: an ordinary leave happens in ~Fiber
+        auto* f1 = new svkt::Fiber("dead innermost");
+        dead_inner = f1->track_id();
+        REQUIRE(svkt::detail::fiber_enter(*f1));
+        {
+            SVKT_ZONE("in_dead_inner");
+        }
+        delete f1;
+        CHECK(svkt::detail::current_track() == main_track);
+
+        // below another entered fiber: the frame above returns to the thread, not to the dead one
+        auto* dead = new svkt::Fiber("dead below");
+        dead_below = dead->track_id();
+        svkt::Fiber live("live above");
+        live_track = live.track_id();
+        REQUIRE(svkt::detail::fiber_enter(*dead));
+        REQUIRE(svkt::detail::fiber_enter(live));
+        delete dead;
+        CHECK(svkt::detail::current_track() == live_track);
+        {
+            SVKT_ZONE("in_live_above");
+        }
+        svkt::detail::fiber_leave();
+        CHECK(svkt::detail::current_track() == main_track);
+        svkt::Fiber reuse("reuses the table entries");
+        CHECK(svkt::detail::current_track() == main_track);
+    }
+    {
+        // Fiber table full: the fiber's context lives inside the Fiber object itself.
+        svkt::detail::Global& g = *svkt::detail::G();
+        auto in_table = [&](const svkt::Fiber& f) {
+            const auto* c = reinterpret_cast<const unsigned char*>(f.context());
+            const auto* lo = reinterpret_cast<const unsigned char*>(g.fibers);
+            return c >= lo && c < reinterpret_cast<const unsigned char*>(g.fibers + g.max_fibers);
+        };
+        std::vector<std::unique_ptr<svkt::Fiber>> fill;
+        std::unique_ptr<svkt::Fiber> fb;
+        for (int i = 0; i < 4 * static_cast<int>(g.max_fibers) && !fb; ++i) {
+            auto f = std::make_unique<svkt::Fiber>("filler");
+            if (in_table(*f)) fill.push_back(std::move(f));
+            else fb = std::move(f);
+        }
+        REQUIRE(fb);
+        REQUIRE(svkt::detail::fiber_enter(*fb));
+        fb.reset();  // its memory (and the context in it) is gone
+        CHECK(svkt::detail::current_track() == main_track);
+    }
+    {
+        SVKT_ZONE("after_dead_fibers");
+    }
+    File f = save_and_load("dead_fibers.svkt");
+    check_clean(f);
+    auto outer = zones_named(f, "dead_fiber_outer");
+    auto after = zones_named(f, "after_dead_fibers");
+    REQUIRE(outer.size() == 1);
+    REQUIRE(after.size() == 1);
+    CHECK(after[0]->depth == outer[0]->depth);  // thread depth restored
+    auto in1 = zones_named(f, "in_dead_inner");
+    auto in2 = zones_named(f, "in_live_above");
+    REQUIRE(in1.size() == 1);
+    REQUIRE(in2.size() == 1);
+    CHECK(in1[0]->track == dead_inner);
+    CHECK(in2[0]->track == live_track);
+    const Slice* s_below = nullptr;
+    const Slice* s_live = nullptr;
+    for (const auto& sl : f.slices) {
+        if (sl.fiber == dead_below) s_below = &sl;
+        if (sl.fiber == live_track) s_live = &sl;
+    }
+    REQUIRE(s_below);
+    REQUIRE(s_live);
+    // the dead fiber's slice still encloses the slice entered above it
+    CHECK(s_below->track == main_track);
+    CHECK(s_live->track == main_track);
+    CHECK(s_live->depth == s_below->depth + 1);
+    CHECK(s_below->t0 <= s_live->t0);
+    CHECK(s_below->t1 >= s_live->t1);
+}
+
+#if defined(_WIN32)
+namespace {
+LPVOID g_wf_primary = nullptr;
+LPVOID g_wf_x = nullptr;
+LPVOID g_wf_y = nullptr;
+VOID CALLBACK wf_attach_in_x(LPVOID) {
+    {
+        SVKT_ZONE("attached inside fiber X");  // first event: the exit hook is armed on fiber X
+    }
+    SwitchToFiber(g_wf_primary);
+}
+VOID CALLBACK wf_delete_x_from_y(LPVOID) {
+    DeleteFiber(g_wf_x);  // the owner deletes the fiber holding its own exit hook
+    SwitchToFiber(g_wf_primary);
+}
+svkt::detail::SlotState slot_state(uint64_t track) {
+    svkt::detail::Global& g = *svkt::detail::G();
+    std::lock_guard<svkt::detail::PoolMutex> lk(g.mu);
+    const svkt::detail::ThreadSlot& s = g.slots[track & (svkt::detail::kMaxThreadsLimit - 1)];
+    if (s.ctx.track.load() != track) return svkt::detail::SlotState::Unused;  // reused meanwhile
+    return s.state.load();
+}
+}  // namespace
+
+TEST_CASE("Win32 fibers: deleting the fiber that holds a thread's exit hook does not retire the thread") {
+    ensure_init();
+    svkt::register_thread("winfiber-main");
+    for (int same_thread = 0; same_thread < 2; ++same_thread) {
+        CAPTURE(same_thread);
+        std::atomic<int> phase{0};
+        std::atomic<bool> go_on{false};
+        std::atomic<uint64_t> a_track{0};
+        std::atomic<bool> a_alive_after{false};
+        std::thread A([&] {
+            g_wf_primary = ConvertThreadToFiber(nullptr);
+            g_wf_x = CreateFiber(0, &wf_attach_in_x, nullptr);
+            SwitchToFiber(g_wf_x);  // attaches this thread while fiber X runs
+            a_track = svkt::detail::current_track();
+            if (same_thread) {
+                g_wf_y = CreateFiber(0, &wf_delete_x_from_y, nullptr);
+                SwitchToFiber(g_wf_y);
+                DeleteFiber(g_wf_y);
+            } else {
+                phase = 1;
+                while (!go_on.load()) std::this_thread::yield();
+            }
+            a_alive_after = svkt::detail::current_track() == a_track.load();
+            // enough events for several chunk switches (re-arms the exit hook)
+            for (int i = 0; i < 20000; ++i) {
+                SVKT_ZONE_NAMED(z, "A after delete");
+                z.arg("i", i);
+            }
+        });
+        if (!same_thread) {
+            while (phase.load() != 1) std::this_thread::yield();
+            DeleteFiber(g_wf_x);  // the FLS callback runs here, on this thread, with A's slot
+            CHECK(svkt::detail::current_slot() != nullptr);  // this thread is not marked dead
+            CHECK(svkt::detail::current_track() != a_track.load());
+            CHECK(slot_state(a_track.load()) == svkt::detail::SlotState::Active);
+            go_on = true;
+        }
+        A.join();
+        CHECK(a_alive_after.load());
+        // A exited after re-arming its exit hook: its slot was retired normally (or reused since)
+        CHECK(slot_state(a_track.load()) != svkt::detail::SlotState::Active);
+    }
+    {
+        SVKT_ZONE("main still records");
+    }
+    File f = save_and_load("winfiber.svkt");
+    check_clean(f);
+    CHECK(zones_named(f, "main still records").size() == 1);
+    CHECK(zones_named(f, "A after delete").size() == 40000);
+}
+#endif
+
+#if !defined(_WIN32)
+TEST_CASE("fork() while other threads hold library locks: the child never hangs, tracing is off in it") {
+    ensure_init();
+    std::atomic<bool> stop{false};
+    std::vector<std::thread> writers;
+    for (int w = 0; w < 4; ++w)
+        writers.emplace_back([&] {
+            while (!stop.load(std::memory_order_relaxed)) {
+                for (int i = 0; i < 50; ++i) {
+                    SVKT_ZONE("fork writer");
+                }
+                svkt::detail::flush_current_thread();  // pool lock churn
+                svkt::set_thread_name("fork writer");
+            }
+        });
+    int hung = 0, bad = 0;
+    for (int k = 0; k < 40 && hung == 0; ++k) {
+        std::this_thread::sleep_for(std::chrono::microseconds(500));
+        const pid_t pid = fork();
+        if (pid == 0) {
+            signal(SIGALRM, SIG_DFL);
+            alarm(5);  // a hang shows up as SIGALRM
+            {
+                SVKT_ZONE("in child");
+            }
+            svkt::set_thread_name("child");
+            svkt::detail::flush_current_thread();
+            const bool off = !svkt::is_active() && !svkt::init(test_config());
+            svkt::shutdown();
+            _exit(off ? 0 : 3);
+        }
+        REQUIRE(pid > 0);
+        int status = 0;
+        const pid_t r = waitpid(pid, &status, 0);
+        REQUIRE(r == pid);
+        if (WIFSIGNALED(status)) ++hung;
+        else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) ++bad;
+    }
+    stop = true;
+    for (auto& t : writers) t.join();
+    CHECK(hung == 0);
+    CHECK(bad == 0);
+    CHECK(svkt::is_active());
+    {
+        SVKT_ZONE("parent after forks");
+    }
+    File f = save_and_load("fork.svkt");
+    check_clean(f);
+    CHECK(zones_named(f, "parent after forks").size() == 1);
+    CHECK(zones_named(f, "in child").empty());
+}
+#endif
 
 TEST_CASE("open zones are visible in snapshots") {
     ensure_init();

@@ -65,7 +65,7 @@ public:
     // TierCoverage. `caps` = Hello capabilities.
     void start(uint64_t caps);
     // Releases per-connection memory (connection closed).
-    void stop();
+    void stop() noexcept;
     bool active() const { return active_; }
     bool in_history() const { return history_; }
 
@@ -110,6 +110,8 @@ private:
         uint64_t t_max_found = 0;
     };
     struct Src {
+        // Seqs here (cursor, Gap::lo/hi/max_found) are extended to 64 bits (ext_seq): record seqs are 40 bits and
+        // wrap, so they are never compared directly.
         uint64_t cursor = 0;   // highest seq streamed (or passed by the level filter)
         uint64_t last_t = 0;   // end time of the record at cursor
         uint64_t ck = 0;
@@ -125,6 +127,7 @@ private:
     void on_record(const rec::View& v, uint64_t ck);
     bool emit(const rec::View& v);
     Src& source(uint64_t src);
+    static uint64_t ext_seq(const Src& s, uint64_t seq40);
     void add_gap(Src& s, uint64_t lo, uint64_t hi, uint64_t t_from, uint64_t t_to);
     void suspect(uint64_t owner);
     // (src, seq) pairs emitted during one recovery scan
@@ -146,7 +149,7 @@ private:
 
     // listings (pool lock, no allocation under it: vectors are reserved beforehand)
     void list_writing(std::vector<LRef>& out);
-    void list_tier0_new(std::vector<LRef>& out, size_t max);
+    bool list_tier0_new(std::vector<LRef>& out, size_t max);  // true: more entries may follow
     void list_fifo_after(uint32_t tier, uint64_t after, std::vector<LRef>& out);
     bool demo_ref(uint32_t tier, LRef& out);
 
@@ -179,6 +182,8 @@ private:
     uint64_t pass_ = 0;
     uint64_t t0_cursor_ = 0;                 // completion seq of the newest tier-0 chunk handled
     LRef t0_anchor_{kNone, 0, 0, 0};         // that chunk (continue the FIFO walk after it)
+    LRef t0_visit_{kNone, 0, 0, 0};          // last tier-0 entry visited by list_tier0_new
+    uint64_t t0_visits_ = 0;                 // entries visited in the current process_tier0 call
     std::vector<ChunkPos> pos_;              // per chunk index: streamed offset of generation gen
     std::unordered_map<uint64_t, Src> srcs_;
     uint64_t cache_src_ = 0;

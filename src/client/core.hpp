@@ -7,8 +7,10 @@
 // * Global mutex `Global::mu` ("pool lock") guards: the free-chunk stack, every tier FIFO
 //   (intrusive list via ChunkHdr::prev/next), tier counts, chunk state/tier/owner_track/
 //   close_seq transitions, pin increments, each slot's `chunk` index and metadata (name,
-//   state, track), the exited-slot queue and the graveyard. It is held for O(1) work only,
-//   except while a snapshot lists one tier FIFO (O(chunks of that tier), a few us).
+//   state, track), the exited-slot queue and the graveyard. Application threads hold it for
+//   O(1) work only. Bulk users (service thread, snapshots, streamer, track lookups) must keep
+//   every hold bounded independently of the pool size: walks over FIFOs / tables are done in
+//   batches (a few hundred entries) and a batch ends early when PoolMutex::app_waiting().
 // * Hot path (owner thread, no lock): appends a record at ThreadSlot::write_off inside its
 //   current chunk and publishes it with `committed.store(release)`. Bytes below `committed`
 //   are never modified again until the chunk is recycled.
@@ -61,6 +63,8 @@ inline constexpr uint32_t kMaxMessageBytes = 1024;
 // starve an application thread that went to sleep waiting for it, for milliseconds. Application
 // threads therefore announce themselves (lock()), and bulk users (lock_bulk(), BulkLock) yield
 // while any application thread is waiting. Application-thread critical sections are O(1).
+// Fairness at acquisition does not bound how long a bulk user *holds* the lock: bulk users walk
+// large structures in bounded batches and stop a batch early when app_waiting() (see above).
 // ---------------------------------------------------------------------------------------
 inline void cpu_relax() noexcept {
 #if SVKT_HAVE_RDTSC
@@ -94,6 +98,10 @@ public:
         for (int i = 0; waiters_.load(std::memory_order_relaxed) != 0 && i < 100000; ++i) std::this_thread::yield();
         m_.lock();
     }
+    // True while an application thread waits in lock(). Bulk holders poll it to end a batch early.
+    bool app_waiting() const noexcept { return waiters_.load(std::memory_order_relaxed) != 0; }
+    // fork() child: the threads counted in waiters_ do not exist there.
+    void reset_waiters_after_fork() noexcept { waiters_.store(0, std::memory_order_relaxed); }
 
 private:
     std::mutex m_;
@@ -220,6 +228,10 @@ struct alignas(64) ThreadSlot {
     std::atomic<uint64_t> n_written{0};
     std::atomic<uint64_t> n_dropped_no_chunk{0};
     std::atomic<uint64_t> n_dropped_reentrant{0};
+    // Set when the thread-exit hook value of this slot was consumed without the thread exiting
+    // (Windows: the Win32 fiber holding the FLS value was deleted, possibly by another thread).
+    // The owner re-arms the hook at its next chunk switch.
+    std::atomic<bool> exit_hook_lost{false};
     // ---- demotion bookkeeping per tier (written by recyclers) ----
     TierCov cov[kMaxTiers];
     // ---- metadata (pool lock) ----
@@ -347,6 +359,10 @@ struct Global {
     std::atomic<uint64_t> events_discarded{0};
     std::atomic<uint64_t> dropped_no_slot{0};
     std::atomic<uint64_t> chunks_dropped{0};  // chunks discarded without demotion (overload fallback)
+    // Chunks taken for recycling (state Recycling) whose records are still being copied into the
+    // next tier / accounted. O(1) replacement for scanning the chunk headers: a reader that must
+    // see demoted records in the next tier waits until this is 0 (acquire).
+    std::atomic<uint32_t> recycles_in_flight{0};
     // slow-path diagnostics (updated once per chunk switch)
     std::atomic<uint64_t> switch_count{0};
     std::atomic<uint64_t> switch_self_recycle{0};  // reserve was empty: the app thread recycled
@@ -364,6 +380,7 @@ struct Global {
     std::atomic<bool> svc_wake_hint{false};
     std::atomic<bool> svc_running{false};
     std::atomic<bool> svc_paused{false};  // tests: suspend background demotion
+    std::atomic<bool> svc_stop_claimed{false};  // one caller of stop_service() joins/detaches
     std::atomic<bool> server_started{false};
 };
 
@@ -449,6 +466,17 @@ bool get_loc(const Global& g, uint32_t id, LocEntry& out) noexcept;
 uint64_t now() noexcept;
 void wake_service(Global& g) noexcept;
 ThreadSlot* current_slot() noexcept;  // attaches the calling thread if needed; nullptr if impossible
+// Called by ~Fiber: if the fiber is still entered on the calling thread (e.g. a coroutine whose
+// exception escaped through unhandled_exception() is destroyed), it is left so that the thread
+// never keeps a pointer to the dead context. A fiber entered on another thread cannot be repaired
+// (destroying it there is a usage error, like destroying a mutex locked by another thread).
+void fiber_destroyed(Context* c) noexcept;
+
+// Records of at most this many bytes are demoted by an application thread that has to recycle a
+// chunk itself (reserve exhausted). Larger chunks are left to the service thread; the application
+// thread drops the oldest chunk of the highest tier instead (bounded work per chunk switch,
+// independent of Config::chunk_size).
+inline constexpr uint32_t kAppDemoteMaxBytes = 64u * 1024u;
 
 // ---- diagnostics ----
 struct SlowPathStats {

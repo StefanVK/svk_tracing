@@ -130,8 +130,12 @@ public:
     const BlockSeries<Instant>& instants() const { return instants_; }
     const BlockSeries<FlowIndexEntry>& flow_points() const { return flow_index_; }
     const std::vector<TierRange>& tier_coverage() const { return tiers_; }
+    // Sorted by t_from; ranges with known ends are disjoint (overlapping / adjacent reports are merged). A range
+    // with both ends unknown is kept as one entry (kTimeMin, kTimeMax) at the front.
     const std::vector<DroppedRange>& dropped() const { return dropped_; }
-    // Data evicted by the memory budget before this local time (kTimeMin = nothing evicted).
+    uint64_t dropped_count() const { return dropped_count_; }  // sum of dropped()[i].count
+    // Data evicted by the memory budget before this local time (kTimeMin = nothing evicted). Eviction works per
+    // lane block, so before this time the track's data is incomplete (some depths may still be fully present).
     int64_t evicted_before() const { return evicted_before_; }
 
     uint64_t zone_count() const { return zone_count_; }
@@ -151,8 +155,10 @@ private:
     BlockSeries<FlowIndexEntry> flow_index_;
     std::vector<TierRange> tiers_;
     std::vector<DroppedRange> dropped_;
+    uint64_t dropped_count_ = 0;
     std::vector<Zone> overflow_pending_;
     int64_t evicted_before_ = kTimeMin;
+    int64_t instants_evicted_before_ = kTimeMin;  // instants up to this time were evicted
     uint64_t zone_count_ = 0;
     int64_t first_ = kTimeMax, last_ = kTimeMin;
     bool dirty_ = false;  // has pending data to merge
@@ -268,7 +274,9 @@ private:
     std::vector<FrameSet> frames_;
     std::unordered_map<uint32_t, uint32_t> frame_by_name_;    // canonical name id -> frames_ index
     std::vector<CounterSeries> counters_;
-    std::unordered_map<uint32_t, uint32_t> counter_by_name_;  // canonical name id -> counters_ index
+    // canonical name id -> counters_ index; also aliases (see TraceModel::series_index) so a series keeps receiving
+    // samples after a late StringDef / SourceLocDef changed the canonical id of its name.
+    std::unordered_map<uint32_t, uint32_t> counter_by_name_;
     struct Page {
         std::unique_ptr<uint8_t[]> data;
         uint32_t used = 0;
@@ -281,6 +289,9 @@ private:
     int64_t first_ = kTimeMax, last_ = kTimeMin;
     uint64_t zones_ = 0, events_ = 0, dropped_total_ = 0, dups_ = 0, overflow_zones_ = 0, malformed_ = 0;
     int in_history_ = 0;  // sessions currently inside HistoryBegin..HistoryEnd (merging is deferred meanwhile)
+    // Local time spans for which a live connection delivered complete (streamed) data: from its HistoryEnd to its
+    // end. TierCoverage of a later connection is clipped against them (that detail was received live).
+    std::vector<std::pair<int64_t, int64_t>> live_spans_;
     bool dirty_ = false;
     bool alignment_logged_ = false;
 };
@@ -482,6 +493,11 @@ public:
     // Flow ids with at least one point on the given tracks within [t0, t1] (timeline). Empty tracks = all.
     std::vector<uint64_t> flows_in_range(int64_t t0, int64_t t1, const std::vector<uint32_t>& tracks = {}) const;
     ResolvedFlowPoint resolve_flow_point(uint32_t point) const;
+    // Number of flow points removed by memory-budget eviction so far.
+    uint64_t evicted_flow_points() const { return evicted_flow_points_; }
+    // Changes whenever existing flow point indices become invalid (eviction compaction, clear()). Between changes
+    // flow_points() only grows by appending.
+    uint64_t flow_generation() const { return flow_generation_; }
 
     // ---- statistics ----
     // Per-name statistics over zones intersecting [t0, t1] (timeline), keyed by name text, sorted by total desc.
@@ -514,12 +530,21 @@ private:
     const uint8_t* payload_ptr(const Stream& s, uint32_t ref, size_t* len) const;
     void add_zone(Track& t, Zone z, bool history);
     void insert_overflow(Track& t, const Zone& z);
-    void flush_track(Track& t);
-    // Merges dirty tracks until deadline_ns (monotonic; ~0 = no limit; at least one track per call).
+    // Merges a track's staged data. Lanes are merged one by one until deadline_ns (consumer monotonic; ~0 = no
+    // limit; at least one lane per call). Returns true when the track is fully merged (no longer dirty).
+    bool flush_track(Track& t, uint64_t deadline_ns = ~0ull);
+    // Merges dirty tracks until deadline_ns (monotonic; ~0 = no limit; at least one lane per call).
     // Returns true when nothing mergeable is left.
     bool flush_all(uint64_t deadline_ns = ~0ull);
     uint64_t ingest_deadline_ns_ = ~0ull;  // end of the current ingest() budget (consumer monotonic), ~0 = none
     void add_flow_point(FlowPointData fp);
+    void add_dropped(Track& t, DroppedRange r);
+    // Index of the counter / frame series named `name` (taken from location `loc` when the record had no name id),
+    // creating it with `create` if new. Keyed by the canonical text id plus stable aliases (the raw placeholder id,
+    // the location index), so late definitions never split a series.
+    template <class Create>
+    uint32_t series_index(std::unordered_map<uint32_t, uint32_t>& map, uint32_t name, uint32_t loc, bool from_loc,
+                          uint32_t& series_name, Create&& create, uint32_t count);
     void update_alignments();
     void log(std::string line);
     bool ingest_source(Source& src, const IngestBudget& b, IngestStats& st, uint64_t t_start);
@@ -527,6 +552,7 @@ private:
     void finish_source(Source& src);
     void enforce_budget();
     void compact_flows();
+    bool flow_point_retained(const FlowPointData& f) const;
     const Zone* find_zone_for_flow(const FlowPointData& fp, ZoneRef* ref) const;
 
     ModelOptions opt_;
@@ -546,7 +572,10 @@ private:
     std::vector<uint32_t> dirty_tracks_;
     std::vector<std::string> log_;
     uint64_t evicted_flow_points_ = 0;
+    uint64_t flow_generation_ = 0;
     size_t cached_memory_ = 0;
+    uint64_t next_budget_check_ns_ = 0;  // enforce_budget: consumer monotonic time of the next check
+    size_t budget_stuck_usage_ = 0;      // usage after an eviction that could not reach the budget (0 = none)
     size_t rr_next_ = 0;  // round-robin start so one busy source cannot starve the others
 };
 

@@ -134,6 +134,7 @@ private:
     uint64_t rate_last_ns_ = 0, rate_bytes_ = 0;
     size_t memory_usage_ = 0;
     uint64_t memory_ns_ = 0;
+    uint64_t memory_cost_ns_ = 0;  // duration of the last memory_usage() walk
 
     // jobs
     StatsJob stats_;
@@ -156,6 +157,15 @@ private:
     int msg_level_ = 0;
     bool msg_autoscroll_ = true;
     bool msgs_visible_ = false;
+    // Selection panel: resolved flow chains of the selected zone (re-resolved when the zone, the flow data
+    // generation or - at most 4x per second - the number of flow points changes; not every frame).
+    struct SelChains {
+        reader::ZoneRef ref;
+        uint64_t gen = ~0ull;
+        size_t points = 0;
+        uint64_t built_ns = 0;
+        std::vector<std::vector<reader::ResolvedFlowPoint>> chains;
+    } sel_chains_;
 
     // UI state
     bool show_sources_ = true, show_bottom_ = true;

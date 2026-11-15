@@ -38,11 +38,15 @@ U64_LIM = 1 << 64
 
 MAX_INTERN_ENTRIES = 65536
 MAX_INTERN_BYTES = 8 << 20
+MAX_TRACKS_SENT = 65536       # defined-tracks memo; forgotten (and re-sent) beyond this
+MAX_ANNOUNCE_STR = 256        # announcement strings, as the C++ client (fits one datagram)
 
 
 def hello_payload(tr):
     caps = P.CAP_SET_STREAM_LEVEL | P.CAP_OPEN_ZONES | P.CAP_PING_PONG
-    if tr.cfg.allow_remote_save:
+    # PROTOCOL 6: loopback peers are gated by allow_remote_save, others by
+    # allow_remote_save_from_network; advertise if any peer may save.
+    if tr.cfg.allow_remote_save or tr.cfg.allow_remote_save_from_network:
         caps |= P.CAP_SAVE_REQUEST
     out = _HELLO.pack(P.VERSION, P.MINOR_REVISION, caps, tr.pid & 0xFFFFFFFF,
                       tr.instance_id, 1.0)
@@ -56,7 +60,7 @@ def announcement(tr, port, busy):
     out = P.ANNOUNCE_MAGIC + struct.pack("<HHIQB", P.VERSION, port, tr.pid & 0xFFFFFFFF,
                                          tr.instance_id, 1 if busy else 0)
     for s in (tr.process_name, tr.host_name, tr.clock_domain_id):
-        out += P.pack_str(s, 0xFFFF)[0]
+        out += P.pack_str(s, MAX_ANNOUNCE_STR)[0]
     return out
 
 
@@ -71,6 +75,16 @@ def response(request_id, status, msg):
 
 def error(code, msg):
     return P.frame(P.MSG_ERROR, _ERROR.pack(code) + P.pack_str(msg)[0])
+
+
+def int_text(v):
+    """Decimal text of an int of any size. Python refuses str() of ints with
+    more than ~4300 digits (ValueError); those are written in hex instead.
+    The caller truncates to MAX_TEXT_BYTES."""
+    try:
+        return str(v)
+    except ValueError:
+        return hex(v)
 
 
 def _rec_end(rec):
@@ -93,6 +107,7 @@ class Encoder:
         self._tracks_sent = set()
         self._pending = {}            # track -> bytearray of encoded records
         self.records = 0
+        self.bad_records = 0          # records that could not be encoded (skipped)
 
     # ------------------------------------------------------------------ output
     def take(self):
@@ -161,9 +176,13 @@ class Encoder:
         self._locs_sent.add(lid)
 
     def track_def(self, track, force=False):
-        if not force and track in self._tracks_sent:
+        sent = self._tracks_sent
+        if not force and track in sent:
             return
-        self._tracks_sent.add(track)
+        if len(sent) >= MAX_TRACKS_SENT:
+            # Bounded memo: forgetting only means a TrackDef may be sent again.
+            sent.clear()
+        sent.add(track)
         info = self.tr.track_info(track)
         if info is None:
             kind, os_tid, parent, t_create, name = P.TRACK_CUSTOM, 0, 0, 0, "track %d" % track
@@ -196,9 +215,12 @@ class Encoder:
         self.flush()
         self.track_def(track)
         self._msg(P.MSG_TRACK_END, _TRACKEND.pack(track, t))
+        # An ended track is not referenced again: forget it (bounded memory under
+        # thread / task churn; like the C++ encoder's forget_track).
+        self._tracks_sent.discard(track)
 
     def dropped(self, drops):
-        """drops: {src_track: [count, t_from, t_to]}"""
+        """drops: {src_track: (count, t_from, t_to)}"""
         if not drops:
             return
         self.flush()
@@ -257,10 +279,15 @@ class Encoder:
 
     # ------------------------------------------------------------------ records
     def records_(self, recs):
-        """Encodes a sequence of records (skipping those below min_level)."""
+        """Encodes a sequence of records (skipping those below min_level). A
+        record that cannot be encoded is skipped instead of failing the whole
+        stream / save (each record is packed completely before it is added)."""
         enc = self.encode
         for r in recs:
-            enc(r)
+            try:
+                enc(r)
+            except Exception:  # noqa: BLE001 - never let one record poison a stream
+                self.bad_records += 1
 
     def encode(self, r):
         kind = r[0]
@@ -347,15 +374,19 @@ class Encoder:
         buf += body
 
     def _tail(self, flows, args, budget):
-        """Flows block + args block within ``budget`` bytes. Returns (bytes, flags)."""
+        """Flows block + args block within ``budget`` bytes. Returns (bytes, flags).
+        ``flows`` / ``args`` are flat tuples (phase, id, ...) / (key, value, ...)."""
         out = b""
         flags = 0
         if flows:
-            n = min(len(flows), 255, (budget - 1) // _FLOW_ENT.size)
-            if n < len(flows):
+            nf = len(flows) >> 1
+            n = min(nf, 255, (budget - 1) // _FLOW_ENT.size)
+            if n < nf:
                 flags |= P.FLAG_TRUNCATED
             if n > 0:
-                out = bytes((n,)) + b"".join(_FLOW_ENT.pack(ph, fid) for ph, fid in flows[:n])
+                pack = _FLOW_ENT.pack
+                out = bytes((n,)) + b"".join(pack(flows[2 * i], flows[2 * i + 1])
+                                             for i in range(n))
                 flags |= P.FLAG_HAS_FLOWS
                 budget -= len(out)
         if args and budget >= 3:
@@ -374,7 +405,9 @@ class Encoder:
         size = 3            # u16 block_size + u8 count
         trunc = False
         n = 0
-        for k, v in args:
+        for i in range(0, len(args) - 1, 2):
+            k = args[i]
+            v = args[i + 1]
             if n == 255:
                 trunc = True
                 break
@@ -389,7 +422,11 @@ class Encoder:
                 elif I64_LIM <= v < U64_LIM:
                     t, val = P.ARG_U64, P.S_U64.pack(v)
                 else:
-                    t, val = P.ARG_STR_INLINE, str(v).encode("ascii")[:P.MAX_TEXT_BYTES]
+                    val = int_text(v).encode("ascii")
+                    if len(val) > P.MAX_TEXT_BYTES:
+                        val = val[:P.MAX_TEXT_BYTES]
+                        trunc = True
+                    t = P.ARG_STR_INLINE
             elif c is float:
                 t, val = P.ARG_F64, P.S_F64.pack(v)
             else:
@@ -415,10 +452,11 @@ class Encoder:
         for _k, recs in history:
             self.records_(recs)
         self.flush()
-        # TrackEnd for referenced tracks that have already ended.
+        # TrackEnd for referenced tracks that have already ended (then forgotten).
         for track in sorted(self._tracks_sent):
             info = self.tr.track_info(track)
             if info is not None and info[5]:
                 self._msg(P.MSG_TRACK_END, _TRACKEND.pack(track, info[5]))
+                self._tracks_sent.discard(track)
         self.open_zones(open_snapshot, allow_empty=False)
         self.history_end()

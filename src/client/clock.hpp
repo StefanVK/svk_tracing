@@ -76,6 +76,8 @@ public:
     // All retained samples sorted by ticks (duplicates removed).
     std::vector<Sample> all() const;
     Sample latest() const;
+    // fork() handling (POSIX): held across fork() so the child inherits it unlocked.
+    std::mutex& fork_mutex() const noexcept { return mu_; }
 
 private:
     struct Ring {

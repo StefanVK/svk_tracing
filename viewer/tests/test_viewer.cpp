@@ -8,6 +8,9 @@
 #include "jobs.hpp"
 #include "png.hpp"
 #include "synth.hpp"
+#include "timeline.hpp"
+
+#include "../../tests/reader/builder.hpp"  // wire message builder (header-only)
 
 #include <svkt/reader/model.hpp>
 #include <svkt/reader/platform.hpp>
@@ -345,9 +348,25 @@ TEST_CASE("find job and message index") {
     MessageIndex mi;
     uint64_t total = 0;
     for (const auto& s : L.m.streams()) total += s->messages().size();
-    for (int i = 0; i < 1000 && (mi.rows().empty() || mi.building()); ++i) mi.update(L.m, 0.0, 0);
+    int updates = 0;
+    for (int i = 0; i < 100000 && (mi.rows().empty() || mi.building()); ++i, ++updates) mi.update(L.m, 0.0, 0);
     CHECK(mi.rows().size() == total);
     CHECK(std::is_sorted(mi.rows().begin(), mi.rows().end(), [](const MessageRow& a, const MessageRow& b) { return a.t_tl < b.t_tl; }));
+    // The budgeted k-way merge gives exactly the stable order of the concatenated per-stream lists.
+    {
+        std::vector<MessageRow> expect_rows;
+        for (const auto& s : L.m.streams())
+            for (uint64_t i = 0; i < s->messages().size(); ++i)
+                expect_rows.push_back(MessageRow{s->to_timeline(s->messages()[i].t), s->index, i});
+        std::stable_sort(expect_rows.begin(), expect_rows.end(), [](const MessageRow& a, const MessageRow& b) { return a.t_tl < b.t_tl; });
+        REQUIRE(expect_rows.size() == mi.rows().size());
+        size_t mismatches = 0;
+        for (size_t i = 0; i < expect_rows.size(); ++i)
+            if (expect_rows[i].stream != mi.rows()[i].stream || expect_rows[i].index != mi.rows()[i].index) ++mismatches;
+        CHECK(mismatches == 0);
+        // With a zero budget every update does a bounded slice: the merge took more than one update.
+        CHECK(updates > int(total / 512));
+    }
     mi.set_filter("00 FRAMES", 0);
     for (int i = 0; i < 1000; ++i) {
         mi.update(L.m, 0.0, 0);
@@ -361,4 +380,42 @@ TEST_CASE("find job and message index") {
         if (!mi.building()) break;
     }
     for (const auto& r : mi.rows()) CHECK(L.m.stream(r.stream).messages()[r.index].level >= 2);
+}
+
+TEST_CASE("timeline flow cache follows live flow points incrementally") {
+    namespace P = svkt::proto;
+    using svkt::test::Builder;
+    TraceModel m;
+    const SourceId src = m.add_manual_source("live");
+    auto feed = [&](const Builder& b) {
+        m.feed(src, 0, b.out.data(), b.out.size());
+        m.ingest();
+        m.flush_pending();
+    };
+    Builder b;
+    b.hello(9, 1.0, "flow-domain");
+    b.clock(0, 0, 1700000000000000000ull);
+    b.clock(4000000000ull, 4000000000ull, 1700000004000000000ull);
+    b.str(1, "loop");
+    b.loc(1, 1);
+    b.track(1, P::TrackKind::Thread, "main", 1);
+    b.zone_msg(1, 0, 1, 0, 1000, 3000000000ull);
+    b.begin_events(1);
+    b.flow(1, 0x101, 5000);
+    b.end_events();
+    feed(b);
+    const ZoneRef ref{m.find_track(0, 1)->index, 0, 1000};
+    Timeline tl(m);
+    CHECK(tl.flows_of(ref) == std::vector<uint64_t>{0x101});
+    Builder c;
+    c.begin_events(1);
+    c.flow(1, 0x102, 6000);           // inside the zone: picked up without a full rescan
+    c.flow(1, 0x103, 3500000000ull);  // outside
+    c.end_events();
+    feed(c);
+    CHECK(tl.flows_of(ref) == std::vector<uint64_t>{0x101, 0x102});
+    CHECK(tl.flows_of(ref) == m.zone_flows(ref));
+    // Eviction / clear renumber flow points: the cache starts over.
+    m.clear();
+    CHECK(tl.flows_of(ref).empty());
 }

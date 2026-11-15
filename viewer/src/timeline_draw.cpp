@@ -115,8 +115,9 @@ void Timeline::draw(const ImVec2& size) {
     float scroll = ImGui::GetScrollY();
     // Reveal a track (selection from a panel) by scrolling it into view.
     if (reveal_track_ != kNone) {
-        if (reveal_track_ < geom_.size() && geom_[reveal_track_].frame == frame_) {
-            const float y = geom_[reveal_track_].header_y;
+        TrackGeom rg;
+        if (geom_of(reveal_track_, rg)) {
+            const float y = rg.header_y;
             if (y < scroll + lane_h_ || y > scroll + child_h - lane_h_ * 2) {
                 scroll = std::max(0.0f, y - child_h * 0.3f);
                 ImGui::SetScrollY(scroll);
@@ -431,8 +432,7 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
                 if (!t.instants().empty()) ImGui::Text("%s instants", format_count(t.instants().size()).c_str());
                 if (!t.open_zones().empty()) ImGui::Text("%zu open zones", t.open_zones().size());
                 if (t.t_end != kTimeMax) ImGui::TextDisabled("thread ended at %s", format_axis_time(sat_sub(s.to_timeline(t.t_end), origin_), 1000).c_str());
-                uint64_t dropped = 0;
-                for (const auto& d : t.dropped()) dropped += d.count;
+                const uint64_t dropped = t.dropped_count();
                 if (dropped) ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), "%s records dropped by the producer", format_count(dropped).c_str());
                 ImGui::TextDisabled("click to collapse / expand");
                 ImGui::EndTooltip();
@@ -468,14 +468,18 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
         case RowType::FiberRow: {
             // Name of the fiber at the view centre (or the first visible one).
             const auto& row = g.fiber_rows[r.track];
+            const auto& pend = g.row_prefix_end[r.track];
             const int64_t c = sat_sub(sat_add(start_, (view_end() - start_) / 2), s.display_offset());
             std::string label;
             size_t visible = 0;
-            for (uint32_t ti : row) {
+            const int64_t lv0 = sat_sub(start_, s.display_offset());
+            for (size_t i = size_t(std::lower_bound(pend.begin(), pend.end(), lv0) - pend.begin()); i < row.size(); ++i) {
+                const uint32_t ti = row[i];
                 auto it = g.fiber_life.find(ti);
                 if (it == g.fiber_life.end()) continue;
                 const int64_t b = s.to_timeline(it->second.first), e = s.to_timeline(it->second.second);
-                if (e < start_ || b > view_end()) continue;
+                if (b > view_end()) break;  // rows are sorted by begin
+                if (e < start_) continue;
                 ++visible;
                 if (label.empty() || (it->second.first <= c && c <= it->second.second)) label = track_label(ti);
             }
@@ -966,10 +970,28 @@ void Timeline::draw_track_shading(ImDrawList* dl, uint32_t ti, float y0, float y
             hover_.text = buf;
         }
     }
-    for (const DroppedRange& d : t.dropped()) {
+    // Dropped ranges: sorted, disjoint (TraceModel merges them), so only those in view are visited, and ranges
+    // closer than a few pixels are drawn as one - the cost is bounded by pixels, not by the Dropped history.
+    const auto& drops = t.dropped();
+    const int64_t lv0 = s.to_local(start_), lv1 = s.to_local(view_end());
+    size_t di = static_cast<size_t>(std::partition_point(drops.begin(), drops.end(), [&](const DroppedRange& d) {
+                                        return d.t_from == kTimeMin || d.t_to < lv0;  // the unknown range sorts first
+                                    }) -
+                                    drops.begin());
+    while (di < drops.size()) {
+        DroppedRange d = drops[di++];
+        if (d.t_from > lv1) break;
         float xa, xb;
-        if (d.t_from == kTimeMin && d.t_to == kTimeMax) continue;  // unknown range: reported in the track tooltip
         if (!xr(d.t_from, d.t_to, xa, xb)) continue;
+        while (di < drops.size() && drops[di].t_from <= lv1) {
+            float na, nb;
+            xr(drops[di].t_from, drops[di].t_to, na, nb);
+            if (na > std::max(xb, xa + 2) + 3) break;
+            d.t_to = std::max(d.t_to, drops[di].t_to);
+            d.count += drops[di].count;
+            xb = std::max(xb, nb);
+            ++di;
+        }
         xb = std::max(xb, xa + 2);
         dl->AddRectFilled(ImVec2(xa, y0), ImVec2(xb, y1), IM_COL32(255, 40, 40, 50));
         dl->AddLine(ImVec2(xa, y0), ImVec2(xa, y1), IM_COL32(255, 70, 70, 200));
@@ -994,7 +1016,8 @@ void Timeline::draw_track_shading(ImDrawList* dl, uint32_t ti, float y0, float y
             dl->AddRectFilled(ImVec2(xa, y0), ImVec2(xb, y1), IM_COL32(128, 128, 128, 40));
             if (mouse_on_header && mp.x < xb && hover_.kind == Hover::Kind::None) {
                 hover_.kind = Hover::Kind::Shading;
-                hover_.text = "Older data of this track was evicted by the viewer's memory budget.";
+                hover_.text = "Data of this track before here was partly evicted by the viewer's memory budget\n"
+                              "(oldest blocks first; some depths may still be complete).";
             }
         }
     }
@@ -1004,9 +1027,8 @@ void Timeline::draw_track_shading(ImDrawList* dl, uint32_t ti, float y0, float y
 // Flows
 // ---------------------------------------------------------------------------------------------------------------
 bool Timeline::row_y_for(uint32_t track, int depth, float content_top, float& y) const {
-    if (track >= geom_.size()) return false;
-    const TrackGeom& g = geom_[track];
-    if (g.frame != frame_) return false;
+    TrackGeom g;
+    if (!geom_of(track, g)) return false;
     if (g.collapsed || depth < 0 || depth >= int(g.lanes) || depth == proto::kFlowDepthInnermost) y = content_top + g.header_y;
     else y = content_top + g.lanes_y + lane_h_ * float(depth) + lane_h_ * 0.5f;
     return true;
@@ -1063,9 +1085,10 @@ void Timeline::draw_flows(ImDrawList* dl, float content_top) {
     if (settings.all_flows_in_view) {
         std::unordered_set<uint64_t> ids;
         for (uint32_t ti = 0; ti < m_.tracks().size() && ids.size() < settings.max_flows_in_view; ++ti) {
-            if (ti >= geom_.size() || geom_[ti].frame != frame_) continue;
             const Track& t = m_.track(ti);
             if (t.flow_points().empty()) continue;
+            TrackGeom tg;
+            if (!geom_of(ti, tg)) continue;
             const Stream& s = m_.stream(t.stream);
             const int64_t off = s.display_offset();
             const int64_t l0 = sat_sub(start_, off), l1 = sat_sub(view_end(), off);

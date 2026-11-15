@@ -12,7 +12,7 @@ import threading
 import time
 
 from . import _proto as P
-from ._encode import Encoder
+from ._encode import Encoder, int_text
 
 _SANITIZE_RE = re.compile(r"[^A-Za-z0-9_-]")
 
@@ -23,7 +23,40 @@ def sanitize(text, max_len):
 
 
 def default_save_directory():
-    return os.path.join(tempfile.gettempdir(), "svkt")
+    """Windows: ``%TEMP%/svkt`` (per user). POSIX: ``<TMPDIR or /tmp>/svkt-<euid>``:
+    /tmp is shared, so a fixed name could be pre-created or symlinked by another
+    local user (see prepare_save_directory)."""
+    if os.name == "nt" or not hasattr(os, "geteuid"):
+        return os.path.join(tempfile.gettempdir(), "svkt")
+    return os.path.join(tempfile.gettempdir(), "svkt-%d" % os.geteuid())
+
+
+def prepare_save_directory(d, private):
+    """Creates the save directory. ``private`` (the POSIX default directory): it
+    is created 0700 and refused unless it is a real directory (not a symbolic
+    link) owned by the effective user; group/other permissions are removed.
+    Raises OSError with a readable message."""
+    if not private or os.name == "nt" or not hasattr(os, "geteuid"):
+        os.makedirs(d, exist_ok=True)
+        return
+    import stat
+    try:
+        os.mkdir(d, 0o700)
+    except FileExistsError:
+        pass
+    except FileNotFoundError:
+        os.makedirs(os.path.dirname(d), exist_ok=True)  # e.g. TMPDIR does not exist yet
+        try:
+            os.mkdir(d, 0o700)
+        except FileExistsError:
+            pass
+    st = os.lstat(d)
+    if not stat.S_ISDIR(st.st_mode):
+        raise OSError("save directory %s is not a directory (or is a symbolic link)" % d)
+    if st.st_uid != os.geteuid():
+        raise OSError("save directory %s is owned by another user" % d)
+    if st.st_mode & 0o077:
+        os.chmod(d, 0o700)
 
 
 def save_file_name(process_name, pid, tag, fmt, when=None):
@@ -98,7 +131,7 @@ def _jnum(v):
     if c is int:
         if -_TWO53 <= v <= _TWO53:
             return str(v)
-        return json.dumps(str(v))
+        return json.dumps(int_text(v)[:P.MAX_TEXT_BYTES])
     if c is float:
         if math.isfinite(v):
             return repr(v)
@@ -108,9 +141,11 @@ def _jnum(v):
 
 
 def _jargs(args):
+    """Flat (key, value, ...) tuple -> JSON object text."""
     if not args:
         return "{}"
-    return "{" + ",".join("%s:%s" % (json.dumps(str(k)), _jnum(v)) for k, v in args) + "}"
+    return "{" + ",".join("%s:%s" % (json.dumps(str(args[i])), _jnum(args[i + 1]))
+                          for i in range(0, len(args) - 1, 2)) + "}"
 
 
 def _us(ns):
@@ -122,6 +157,17 @@ def _us(ns):
 
 
 _PH = {P.FLOW_BEGIN: "s", P.FLOW_STEP: "t", P.FLOW_END: "f"}
+
+MESSAGE_NAME_BYTES = 80
+
+
+def message_event_name(text):
+    """PROTOCOL 9: a Message event is named after its text truncated to 80
+    UTF-8 bytes on a code point boundary (no ellipsis, like the C++ exporters)."""
+    if len(text) * 4 <= MESSAGE_NAME_BYTES:
+        return text
+    b, trunc = P.encode_text(text, MESSAGE_NAME_BYTES)
+    return b.decode("utf-8") if trunc else text
 
 
 def write_chrome_json(tr, f):
@@ -163,7 +209,7 @@ def write_chrome_json(tr, f):
                                      json.dumps(tr.host_name), tr.instance_id))
     w('{"name":"process_labels","ph":"M","pid":1,"tid":0,"args":{"labels":%s,'
       '"svkt_origin_realtime_ns":%s,"svkt_origin_ticks":%s,"clock_domain_id":%s}}'
-      % (json.dumps("svkt pid %d" % tr.pid), _jnum(origin_real), _jnum(origin),
+      % (json.dumps("svkt pid %d" % tr.pid), json.dumps(str(origin_real)), _jnum(origin),
          json.dumps(tr.clock_domain_id)))
     w('{"name":"process_sort_index","ph":"M","pid":1,"tid":0,"args":{"sort_index":1}}')
     for track, tid in tids.items():
@@ -197,9 +243,10 @@ def write_chrome_json(tr, f):
             nm = name_of(r[8], r[9])
             w('{"name":%s,"cat":"zone","ph":"X","ts":%s,"dur":%s,"pid":1,"tid":%d,"args":%s}'
               % (json.dumps(nm), _us(r[4] - origin), _us(max(0, r[5] - r[4])), tid, _jargs(r[11])))
-            if r[10]:
-                for phase, fid in r[10]:
-                    flow_ev(phase, fid, r[4], tid, None)
+            fl = r[10]
+            if fl:
+                for i in range(0, len(fl) - 1, 2):
+                    flow_ev(fl[i], fl[i + 1], r[4], tid, None)
         elif k == P.REC_INSTANT:
             # (kind, level, track, src, t, flags, loc, name, flows, args)
             w('{"name":%s,"cat":"instant","ph":"i","s":"t","ts":%s,"pid":1,"tid":%d,"args":%s}'
@@ -209,7 +256,7 @@ def write_chrome_json(tr, f):
               % (json.dumps(r[5]), _us(r[4] - origin), tid, json.dumps(r[5]), _jnum(r[6])))
         elif k == P.REC_MESSAGE:
             text = r[8]
-            short = text if len(text) <= 80 else text[:77] + "..."
+            short = message_event_name(text)
             w('{"name":%s,"cat":"message","ph":"i","s":"t","ts":%s,"pid":1,"tid":%d,'
               '"args":{"text":%s}}' % (json.dumps(short), _us(r[4] - origin), tid, json.dumps(text)))
         elif k == P.REC_FRAME:
@@ -291,16 +338,20 @@ class SaveManager:
         self.tr = tr
         cfg = tr.cfg
         self.directory = cfg.save_directory or default_save_directory()
+        self._private_dir = not cfg.save_directory
         self.min_interval = float(cfg.save_min_interval_s)
         self._lock = threading.Lock()
         self._busy = False
         self._last_start = None
 
     def check_peer(self, peer_is_loopback):
+        """PROTOCOL 6: loopback peers need allow_remote_save, all other peers
+        allow_remote_save_from_network (independently)."""
         cfg = self.tr.cfg
-        if not cfg.allow_remote_save:
-            return "remote save disabled"
-        if not peer_is_loopback and not cfg.allow_remote_save_from_network:
+        if peer_is_loopback:
+            if not cfg.allow_remote_save:
+                return "remote save disabled"
+        elif not cfg.allow_remote_save_from_network:
             return "remote save from the network not allowed"
         return None
 
@@ -331,7 +382,7 @@ class SaveManager:
         try:
             cfg = self.tr.cfg
             try:
-                os.makedirs(self.directory, exist_ok=True)
+                prepare_save_directory(self.directory, self._private_dir)
             except OSError as e:
                 done(request_id, P.RESP_FAILED, "cannot create save directory: %s" % e)
                 return

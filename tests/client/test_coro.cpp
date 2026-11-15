@@ -619,3 +619,107 @@ TEST_CASE("co_yield: generator resumed from different threads") {
         if (s.fiber == ft) slice_threads.insert(s.track);
     CHECK(slice_threads.size() == 2);  // main thread and t
 }
+
+namespace {
+// Lazy task whose unhandled_exception() rethrows (common for synchronous / lazily started tasks):
+// final_suspend() is then never evaluated, so the fiber is still entered when the exception
+// reaches the resumer.
+struct RethrowTask {
+    struct promise_type : TracedPromise<promise_type> {
+        static constexpr const char* svkt_name = "rethrower";
+        RethrowTask get_return_object() { return RethrowTask{std::coroutine_handle<promise_type>::from_promise(*this)}; }
+        void return_void() noexcept {}
+        void unhandled_exception() { throw; }
+    };
+    std::coroutine_handle<promise_type> h;
+    explicit RethrowTask(std::coroutine_handle<promise_type> hh) : h(hh) {}
+    RethrowTask(RethrowTask&& o) noexcept : h(std::exchange(o.h, {})) {}
+    ~RethrowTask() {
+        if (h) h.destroy();
+    }
+};
+
+struct Hop {  // suspends; resumed explicitly by the test
+    bool await_ready() const noexcept { return false; }
+    void await_suspend(std::coroutine_handle<>) const noexcept {}
+    void await_resume() const noexcept {}
+};
+
+RethrowTask rethrower(uint64_t* track, bool hop, Pool*) {
+    *track = svkt::detail::current_track();
+    if (hop) co_await Hop{};
+    {
+        SVKT_ZONE("before_throw");
+    }
+    throw std::runtime_error("boom");
+}
+}  // namespace
+
+TEST_CASE("exception escaping through a rethrowing unhandled_exception(): the thread leaves the fiber") {
+    ensure_init();
+    svkt::register_thread("rethrow main");
+    const uint64_t main_track = svkt::detail::current_track();
+    REQUIRE_FALSE(svkt::detail::is_fiber_track(main_track));
+    uint64_t fiber_track = 0;
+    bool caught = false;
+    {
+        RethrowTask t = rethrower(&fiber_track, false, nullptr);
+        try {
+            t.h.resume();
+        } catch (const std::runtime_error&) {
+            caught = true;
+        }
+        CHECK(t.h.done());  // suspended at the final point
+    }  // frame destroyed on the thread the exception escaped on
+    CHECK(caught);
+    CHECK(svkt::detail::is_fiber_track(fiber_track));
+    CHECK(svkt::detail::current_track() == main_track);
+    // with a live fiber entered on top while the dead one is still entered below it
+    uint64_t fiber_track2 = 0;
+    {
+        svkt::Fiber outer("outer while rethrowing");
+        svkt::FiberScope fs(outer);
+        REQUIRE(fs.entered());
+        RethrowTask t = rethrower(&fiber_track2, false, nullptr);
+        CHECK_THROWS_AS(t.h.resume(), std::runtime_error);
+        CHECK(svkt::detail::current_track() == fiber_track2);  // still entered (no final_suspend)
+    }  // ~t (inner fiber left), then ~fs (outer left)
+    CHECK(svkt::detail::current_track() == main_track);
+    // started on this thread, resumed (and failing) on another thread, destroyed there
+    uint64_t fiber_track3 = 0;
+    bool other_ok = false;
+    {
+        RethrowTask t = rethrower(&fiber_track3, true, nullptr);
+        t.h.resume();  // runs to the co_await of the hop (suspends)
+        CHECK(svkt::detail::current_track() == main_track);
+        std::thread([&] {
+            svkt::register_thread("rethrow other");
+            const uint64_t mine = svkt::detail::current_track();
+            try {
+                t.h.resume();
+            } catch (const std::runtime_error&) {
+            }
+            t.h.destroy();
+            t.h = {};
+            other_ok = svkt::detail::current_track() == mine;
+        }).join();
+    }
+    CHECK(other_ok);
+    {
+        SVKT_ZONE("after_rethrow");
+    }
+    File f = save_and_load("coro_rethrow.svkt");
+    for (const auto& e : f.errors) FAIL_CHECK(e);
+    auto after = zones_named(f, "after_rethrow");
+    REQUIRE(after.size() == 1);
+    CHECK(after[0]->track == main_track);
+    CHECK(after[0]->depth == 0);
+    for (uint64_t ft : {fiber_track, fiber_track2, fiber_track3}) {
+        // the lifetime zone ended (at destruction) and the slice was recorded on the main thread
+        bool life = false, slice = false;
+        for (const auto& z : f.zones) life = life || (z.track == ft && z.depth == 0 && f.name_of(z) == "rethrower");
+        for (const auto& s : f.slices) slice = slice || s.fiber == ft;
+        CHECK(life);
+        CHECK(slice);
+    }
+}

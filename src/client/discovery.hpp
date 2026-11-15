@@ -38,7 +38,7 @@ public:
     void set_busy(bool busy);
     // Sends the announcement on every interface if at least 1 s passed since the last one.
     void tick(uint64_t mono_ns);
-    // Deletes the registry file and closes the socket.
+    // Deletes the registry file (unless another instance rewrote it meanwhile) and closes the socket.
     void stop();
     bool running() const { return running_; }
     const std::string& registry_path() const { return path_; }
@@ -51,6 +51,7 @@ private:
     bool multicast_ = false;
     AnnounceInfo info_;
     std::string path_;
+    std::vector<uint8_t> written_;  // content of the registry file as last written by this instance
     net::Socket udp_;
     std::vector<uint32_t> ifaces_;
     uint64_t next_announce_ns_ = 0;

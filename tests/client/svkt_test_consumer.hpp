@@ -4,6 +4,8 @@
 // layout, ...). Sends Ping / SaveRequest / SetStreamLevel / Bye.
 #pragma once
 
+#include <algorithm>
+
 #include "svkt_test_decoder.hpp"
 
 #include "net.hpp"
@@ -97,12 +99,13 @@ public:
         pump_until([](const File&) { return false; }, ms);
     }
 
-    // One receive step (waits up to wait_ms for data). Returns false once the peer closed.
-    bool receive_some(int wait_ms) {
+    // One receive step (waits up to wait_ms for data, reads at most max_bytes). Returns false once the peer
+    // closed.
+    bool receive_some(int wait_ms, size_t max_bytes = 256 * 1024) {
         if (closed_) return false;
         if (rbuf_.empty()) rbuf_.resize(256 * 1024);
         uint8_t* tmp = rbuf_.data();
-        long r = net::recv_timeout(sock_.get(), tmp, rbuf_.size(), wait_ms);
+        long r = net::recv_timeout(sock_.get(), tmp, std::min(rbuf_.size(), max_bytes), wait_ms);
         if (r < 0) {
             closed_ = true;
             return false;

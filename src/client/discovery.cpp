@@ -11,6 +11,13 @@
 #include <mutex>
 #include <system_error>
 
+#if !defined(_WIN32)
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 namespace svkt::detail {
 
 namespace fs = std::filesystem;
@@ -29,6 +36,60 @@ fs::path temp_root() {
 #else
     return fs::path("/tmp");  // PROTOCOL 7.2: fixed, so every consumer finds it regardless of TMPDIR
 #endif
+}
+
+// Creates `p` (which must not exist) and writes `b`. On POSIX the registry directory is shared by all users
+// (sticky, world-writable): the file is created with O_EXCL | O_NOFOLLOW, so a name planted by another user
+// (e.g. a symlink to one of our files) is never written through.
+bool write_new_file(const fs::path& p, const std::vector<uint8_t>& b) {
+#if defined(_WIN32)
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, p.wstring().c_str(), L"wb") != 0 || !f) return false;
+    const bool ok = std::fwrite(b.data(), 1, b.size(), f) == b.size();
+    const bool closed = std::fclose(f) == 0;
+    return ok && closed;
+#else
+    ::unlink(p.c_str());  // a stale temporary file of ours (a planted one can only be removed by its owner)
+    const int fd = ::open(p.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (fd < 0) return false;
+    size_t off = 0;
+    while (off < b.size()) {
+        const ssize_t r = ::write(fd, b.data() + off, b.size() - off);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        off += static_cast<size_t>(r);
+    }
+    const bool closed = ::close(fd) == 0;
+    return off == b.size() && closed;
+#endif
+}
+
+// The registry directory must be a real directory (not a symlink planted in /tmp by another user).
+bool registry_dir_ok(const fs::path& dir) {
+#if defined(_WIN32)
+    std::error_code ec;
+    return fs::is_directory(dir, ec);
+#else
+    struct stat st;
+    return ::lstat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+#endif
+}
+
+// Small files only (announcements are < 1 KiB).
+bool read_small_file(const fs::path& p, std::vector<uint8_t>& out) {
+    out.clear();
+    FILE* f = nullptr;
+#if defined(_WIN32)
+    if (_wfopen_s(&f, p.wstring().c_str(), L"rb") != 0) f = nullptr;
+#else
+    f = std::fopen(p.c_str(), "rb");
+#endif
+    if (!f) return false;
+    uint8_t buf[4096];
+    const size_t n = std::fread(buf, 1, sizeof buf, f);
+    std::fclose(f);
+    out.assign(buf, buf + n);
+    return true;
 }
 }  // namespace
 
@@ -100,23 +161,19 @@ void Discovery::write_registry() {
             fs::permissions(dir, fs::perms::all | fs::perms::sticky_bit, ec);
 #endif
         }
+        if (!registry_dir_ok(dir)) return;
         fs::path tmp = final_path;
         tmp += ".tmp";
-        FILE* f = nullptr;
-#if defined(_WIN32)
-        if (_wfopen_s(&f, tmp.wstring().c_str(), L"wb") != 0) f = nullptr;
-#else
-        f = std::fopen(tmp.c_str(), "wb");
-#endif
-        if (!f) return;
-        const bool ok = std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
-        const bool closed = std::fclose(f) == 0;
-        if (!ok || !closed) {
+        if (!write_new_file(tmp, bytes)) {
             fs::remove(tmp, ec);
             return;
         }
-        fs::rename(tmp, final_path, ec);
-        if (ec) fs::remove(tmp, ec);
+        fs::rename(tmp, final_path, ec);  // replaces a planted final name itself, never its target
+        if (ec) {
+            fs::remove(tmp, ec);
+            return;
+        }
+        written_ = bytes;
     } catch (...) {
     }
 }
@@ -163,8 +220,17 @@ void Discovery::stop() {
     if (!running_) return;
     running_ = false;
     udp_.close();
-    std::error_code ec;
-    if (!path_.empty()) fs::remove(fsu::from_utf8(path_), ec);
+    try {
+        // A newer server instance (started while this one was still exiting) may have rewritten the file.
+        std::vector<uint8_t> cur;
+        const fs::path p = fsu::from_utf8(path_);
+        if (!path_.empty() && read_small_file(p, cur) && cur == written_) {
+            std::error_code ec;
+            fs::remove(p, ec);
+        }
+    } catch (...) {
+    }
+    written_.clear();
 }
 
 }  // namespace svkt::detail

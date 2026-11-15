@@ -114,7 +114,7 @@ int64_t ClockMap::realtime_offset_ns() const {
     if (samples_.empty()) return 0;
     // The most recent sample by ticks.
     const ClockSample& s = samples_.back();
-    return static_cast<int64_t>(s.realtime_ns) - static_cast<int64_t>(s.monotonic_ns);
+    return sat_sub(static_cast<int64_t>(s.realtime_ns), static_cast<int64_t>(s.monotonic_ns));
 }
 
 const char* align_method_name(proto::AlignMethod m) {
@@ -155,9 +155,8 @@ bool same_clock_domain(const std::string& a, int64_t rt_a, const std::string& b,
         if (!split_boot_suffix(a, pa, sa) || !split_boot_suffix(b, pb, sb) || pa != pb || sa - sb > 1 || sb - sa > 1)
             return false;
     }
-    int64_t d = rt_a - rt_b;
-    if (d < 0) d = -d;
-    return d < kSameDomainRealtimeTolerance;
+    const int64_t d = sat_sub(rt_a, rt_b);  // wire values: must not overflow
+    return d < kSameDomainRealtimeTolerance && d > -kSameDomainRealtimeTolerance;
 }
 
 // ---------------------------------------------------------------------------------------------------------------

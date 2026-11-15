@@ -374,6 +374,11 @@ void Connection::handle_message(uint8_t type, const uint8_t* p, size_t n) {
 
 void Connection::run() {
     if (!do_connect()) {
+        {
+            // Stopped while connecting (do_connect only reports real errors): do not stay "connecting" forever.
+            std::lock_guard lk(mu_);
+            if (status_.state != ConnState::Failed) status_.state = ConnState::Closed;
+        }
         thread_done_.store(true);
         cv_.notify_all();
         return;
@@ -402,9 +407,16 @@ void Connection::run() {
     bool streaming = false;
     bool closed_by_peer = false;
     bool waiting_for_space = false;
+    uint64_t last_rx_ns = monotonic_ns();  // last inbound bytes (or end of a backpressure pause)
+    const uint64_t idle_limit_ns = opt_.idle_timeout_ms > 0 ? uint64_t(opt_.idle_timeout_ms) * 1000000ull : 0;
 
     while (!stop_.load()) {
         uint64_t now = monotonic_ns();
+        if (idle_limit_ns && now - last_rx_ns > idle_limit_ns) {
+            set_failed("no data from producer for " + std::to_string(opt_.idle_timeout_ms / 1000) +
+                       " s (peer dead or network down)");
+            break;
+        }
         if (streaming && now >= next_ping) {
             send_ping();
             if (initial_left > 0) --initial_left;
@@ -436,6 +448,7 @@ void Connection::run() {
                 }
                 cv_.wait_for(lk, std::chrono::milliseconds(kPollSliceMs),
                              [&] { return stop_.load() || queue_bytes_ < opt_.max_queue_bytes; });
+                last_rx_ns = monotonic_ns();  // we are not reading: the producer's silence is our own doing
                 continue;
             }
             waiting_for_space = false;
@@ -472,6 +485,7 @@ void Connection::run() {
             set_failed("recv: " + net::error_string(e));
             break;
         }
+        last_rx_ns = monotonic_ns();
         framer.feed(rbuf.data(), static_cast<size_t>(got));
         std::vector<uint8_t> batch;
         FramedMessage m;
@@ -541,7 +555,8 @@ void Connection::run() {
 Alignment compute_live_alignment(const ConnectionStatus& st) {
     Alignment a;
     if (st.have_hello && st.have_clock) {
-        int64_t prod_rt = static_cast<int64_t>(st.last_clock.realtime_ns) - static_cast<int64_t>(st.last_clock.monotonic_ns);
+        const int64_t prod_rt =
+            sat_sub(static_cast<int64_t>(st.last_clock.realtime_ns), static_cast<int64_t>(st.last_clock.monotonic_ns));
         int64_t local_rt = local_realtime_offset_ns();
         if (same_clock_domain(st.hello.clock_domain_id, prod_rt, local_clock_domain_id(), local_rt)) {
             a.method = proto::AlignMethod::SameDomain;

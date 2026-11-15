@@ -9,6 +9,7 @@
 #include "test_common.hpp"
 
 #include <map>
+#include <set>
 #include <thread>
 #include <vector>
 
@@ -294,5 +295,36 @@ TEST_CASE("application threads never block on tier mutexes (overload fallback dr
     CHECK(used + c.free_count == c.nchunks);
     File f = save_and_load("fallback.svkt");
     CHECK(f.errors.empty());
+    service_pause(false);
+}
+
+TEST_CASE("sparse chunks of short-lived threads are compacted into the next tier, not moved whole") {
+    ensure_init();
+    service_pause(true);
+    service_run_once();
+    constexpr int kThreads = 200;
+    constexpr int64_t kBase = 7000000;
+    for (int i = 0; i < kThreads; ++i) {
+        // one Normal record per thread: its chunk is closed (nearly empty) when the thread exits
+        std::thread([i] { svkt::detail::instant_args(g_locs[1], "i", kBase + i); }).join();
+    }
+    service_run_once();
+    Snapshot s;
+    REQUIRE(take_snapshot(s));
+    std::set<int64_t> found;
+    for (const auto& ch : s.chunks) {
+        rec::View v;
+        for (size_t off = 0; off < ch.bytes.size();) {
+            REQUIRE(rec::decode(ch.bytes.data() + off, ch.bytes.size() - off, ch.owner_track, v));
+            off += v.size;
+            const int64_t a = arg_i(v);
+            if (a >= kBase && a < kBase + kThreads) found.insert(a);
+        }
+    }
+    // tier 0 keeps 16 chunks (16 records); tier 1 (8 chunks of 4 KiB) has room for all the others
+    // once they are compacted. Moving the sparse chunks whole kept only ~8 of them.
+    CHECK(found.size() >= static_cast<size_t>(kThreads - 8));
+    const TierCounts c = counts();
+    for (uint32_t k = 0; k < c.ntiers; ++k) CHECK(c.count[k] <= c.budget[k]);
     service_pause(false);
 }

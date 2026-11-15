@@ -84,11 +84,11 @@ bool save_svkt(const TraceModel& m, const std::string& path, std::string* error,
         // Identity clock samples keep the realtime offset (needed for realtime / same-domain alignment).
         const int64_t rt = s.clock.realtime_offset_ns();
         int64_t a = std::max<int64_t>(0, s.first_ns() <= s.last_ns() ? s.first_ns() : 0);
-        int64_t b = std::max<int64_t>(a + 1, s.last_ns());
+        int64_t b = std::max<int64_t>(sat_add(a, 1), s.last_ns());
         for (int64_t x : {a, b}) {
             w.u64(to_ticks(x));
             w.u64(to_ticks(x));
-            w.u64(static_cast<uint64_t>(x + rt));
+            w.u64(static_cast<uint64_t>(sat_add(x, rt)));
             emit(sid, proto::Msg::ClockSync);
         }
         w.u8(1);

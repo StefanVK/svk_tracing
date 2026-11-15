@@ -11,6 +11,7 @@
 #include "json_check.hpp"
 #include "platform.hpp"
 #include "server.hpp"
+#include "streamer.hpp"
 #include "svkt_test_consumer.hpp"
 #include "test_common.hpp"
 
@@ -23,6 +24,13 @@
 #include <set>
 #include <thread>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 using namespace svkt_test;
 namespace fs = std::filesystem;
@@ -560,6 +568,18 @@ TEST_CASE("SaveRequest: producer-chosen names, exclusive files, rate limit, quot
         json::Value v;
         std::string err;
         CHECK_MESSAGE(json::parse(text, v, err), err);
+        // PROTOCOL 9: the absolute origin (> 2^53) is a string
+        bool origin = false;
+        if (const json::Value* evs = v.get("traceEvents"))
+            for (const auto& ev : evs->arr) {
+                const json::Value* args = ev.get("args");
+                const json::Value* o = args ? args->get("svkt_origin_realtime_ns") : nullptr;
+                if (!o) continue;
+                origin = true;
+                REQUIRE(o->type == json::Value::String);
+                CHECK(std::strtoll(o->str.c_str(), nullptr, 10) > 1500000000000000000ll);
+            }
+        CHECK(origin);
     }
 
     // quota: save_max_files = 3
@@ -768,6 +788,344 @@ TEST_CASE("discovery: registry file announces port, pid, instance and busy state
     wait_disconnected();
 }
 
+TEST_CASE("a consumer that floods Pings without reading cannot grow the producer's output buffer") {
+    REQUIRE(env().ok);
+    wait_disconnected();
+    Consumer a;
+    REQUIRE(connect_history(a));
+    const uint64_t dropped0 = sd::server_details().control_replies_dropped;
+    std::vector<uint8_t> pings;
+    {
+        proto::Writer w(pings);
+        for (int i = 0; i < 4096; ++i) {
+            size_t t = w.begin_message(proto::Msg::Ping);
+            w.u64(static_cast<uint64_t>(i));
+            w.u64(0);
+            w.end_message(t);
+        }
+    }
+    // ~48 MB of Pings, never reading: the Pongs alone would be ~100 MB.
+    bool sent = true;
+    for (int i = 0; i < 560 && sent; ++i) sent = a.send(pings);
+    REQUIRE(sent);
+    const auto t_end = Clock::now() + std::chrono::seconds(10);
+    while (sd::server_details().control_replies_dropped == dropped0 && Clock::now() < t_end)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    const sd::ServerDetails d = sd::server_details();
+    INFO("out_buffer_peak " << d.out_buffer_peak << " replies dropped " << d.control_replies_dropped - dropped0);
+    CHECK(d.control_replies_dropped > dropped0);
+    CHECK(d.out_buffer_peak < (28u << 20));
+    CHECK(svkt::stats().client_connected);  // still pinging: kept (PROTOCOL 3 backpressure path)
+
+    // Reading, but slower than the Pongs are generated: the backlog stays full while the consumer keeps reading,
+    // so the bytes already sent must not accumulate in the buffer either.
+    const uint64_t rx0 = a.bytes_received;
+    const auto t_read_end = Clock::now() + std::chrono::seconds(10);
+    while (a.bytes_received - rx0 < (40u << 20) && Clock::now() < t_read_end && !a.closed()) {
+        for (int i = 0; i < 2 && sent; ++i) sent = a.send(pings);  // ~370 KB of Pongs per 64 KiB read
+        a.receive_some(1, 64 * 1024);
+    }
+    const sd::ServerDetails d2 = sd::server_details();
+    MESSAGE("read while flooding: " << a.bytes_received - rx0 << " bytes, out_buffer_peak " << d2.out_buffer_peak
+                                     << ", replies dropped " << d2.control_replies_dropped - dropped0);
+    CHECK(a.bytes_received - rx0 >= (16u << 20));
+    CHECK(d2.out_buffer_peak < (28u << 20));
+
+    // Reading again: the stream is intact and replies resume once the backlog has drained (Pings that arrive
+    // while it is full get no Pong).
+    bool pong = false;
+    for (uint64_t token = 0x5151; token < 0x5151 + 40 && !pong && !a.closed(); ++token) {
+        a.ping(token);
+        pong = a.pump_until(
+            [token](const File& x) {
+                for (const auto& p : x.pongs)
+                    if (p.token == token) return true;
+                return false;
+            },
+            500);
+    }
+    CHECK(pong);
+    check_clean(a.f);
+    a.bye();
+    a.pump_for(200);
+    wait_disconnected();
+}
+
+TEST_CASE("oversized consumer messages are skipped like unknown types") {
+    REQUIRE(env().ok);
+    wait_disconnected();
+    Consumer a;
+    REQUIRE(connect_history(a));
+    std::vector<uint8_t> big;
+    proto::Writer w(big);
+    for (size_t n : {size_t(200) * 1024, size_t(3) << 20}) {
+        size_t t = w.begin_message(static_cast<proto::Msg>(0xEE));
+        for (size_t i = 0; i < n; ++i) w.u8(static_cast<uint8_t>(i));
+        w.end_message(t);
+    }
+    // a known type with unknown trailing bytes beyond the buffering limit is skipped too
+    {
+        size_t t = w.begin_message(proto::Msg::SetStreamLevel);
+        w.u8(0);
+        for (size_t i = 0; i < 300 * 1024; ++i) w.u8(0x5A);
+        w.end_message(t);
+    }
+    REQUIRE(a.send(big));
+    a.ping(0x6262);
+    CHECK(a.pump_until(
+        [](const File& x) {
+            for (const auto& p : x.pongs)
+                if (p.token == 0x6262) return true;
+            return false;
+        },
+        10000));
+    CHECK_FALSE(a.closed());
+    CHECK(a.f.error_msgs.empty());
+    a.bye();
+    a.pump_for(200);
+    wait_disconnected();
+}
+
+TEST_CASE("an exception on the server thread drops the connection, not the application") {
+    REQUIRE(env().ok);
+    wait_disconnected();
+    const uint64_t ex0 = sd::server_details().exceptions;
+    sd::ServerTestHooks h = test_hooks();
+    h.throw_in_handshake = true;  // std::bad_alloc after the history snapshot was taken
+    sd::server_set_test_hooks(h);
+    {
+        Consumer a;
+        a.auto_ping = false;
+        REQUIRE(a.connect(env().port));
+        a.pump_until([](const File&) { return false; }, 3000);
+        CHECK(a.closed());
+        CHECK_FALSE(a.f.history_end);
+    }
+    sd::server_set_test_hooks(test_hooks());
+    CHECK(sd::server_details().exceptions == ex0 + 1);
+    CHECK(svkt::stats().port == env().port);
+    wait_disconnected();
+    Consumer b;
+    REQUIRE(connect_history(b));
+    check_clean(b.f);
+    b.bye();
+    b.pump_for(200);
+    wait_disconnected();
+}
+
+namespace {
+// Moves the calling thread's record sequence counter (owner-thread state) close to the 40-bit wrap.
+// (Runs on worker threads: no doctest assertions here.)
+bool set_my_seq(uint64_t seq) {
+    sd::Global* g = sd::G();
+    const uint64_t track = svkt::detail::current_track();
+    if (!g || track == 0) return false;
+    g->slots[track & (sd::kMaxThreadsLimit - 1)].seq = seq;
+    return true;
+}
+}  // namespace
+
+TEST_CASE("record seq numbers wrapping at 2^40 are streamed without loss") {
+    REQUIRE(env().ok);
+    wait_disconnected();
+    constexpr uint64_t kWrap = 1ull << 40;
+    Latch h_done, l_ready, go, exit_latch;
+    std::atomic<int> finished{0}, seq_set{0};
+    // Its records cross the wrap before the consumer connects (history), then continue live.
+    std::thread th([&] {
+        svkt::register_thread("wrap history");
+        seq_set.fetch_add(set_my_seq(kWrap - 60) ? 1 : 0);
+        for (int i = 0; i < 100; ++i) {
+            SVKT_ZONE("wrap_h");
+        }
+        h_done.open();
+        go.wait();
+        for (int i = 0; i < 100; ++i) {
+            SVKT_ZONE("wrap_h2");
+        }
+        finished.fetch_add(1);
+        exit_latch.wait();
+    });
+    // Wraps while the connection is open.
+    std::thread tl([&] {
+        svkt::register_thread("wrap live");
+        seq_set.fetch_add(set_my_seq(kWrap - 60) ? 1 : 0);
+        l_ready.open();
+        go.wait();
+        for (int i = 0; i < 200; ++i) {
+            SVKT_ZONE("wrap_l");
+        }
+        finished.fetch_add(1);
+        exit_latch.wait();
+    });
+    h_done.wait();
+    l_ready.wait();
+    CHECK(seq_set.load() == 2);
+    Consumer c;
+    REQUIRE(connect_history(c));
+    go.open();
+    while (finished.load() < 2) std::this_thread::yield();
+    CHECK(c.pump_until(
+        [](const File& x) { return count_zones(x, "wrap_h2") == 100 && count_zones(x, "wrap_l") == 200; }, 5000));
+    CHECK(count_zones(c.f, "wrap_h") == 100);
+    CHECK(count_zones(c.f, "wrap_h2") == 100);
+    CHECK(count_zones(c.f, "wrap_l") == 200);
+    const uint64_t t1 = track_by_name(c.f, "wrap history");
+    const uint64_t t2 = track_by_name(c.f, "wrap live");
+    for (const auto& d : c.f.dropped) {
+        CHECK(d.src != t1);
+        CHECK(d.src != t2);
+    }
+    check_clean(c.f);
+    exit_latch.open();
+    th.join();
+    tl.join();
+    c.bye();
+    c.pump_for(200);
+    wait_disconnected();
+}
+
+TEST_CASE("tracks unknown when defined (dead fiber, slot reused) are forgotten by track maintenance") {
+    REQUIRE(env().ok);
+    sd::Global* g = sd::G();
+    REQUIRE(g);
+    uint64_t dead = 0;
+    {
+        svkt::Fiber f("short-lived fiber");
+        dead = f.track_id();
+        SVKT_FIBER_ZONE(f, "dead_fiber_zone");
+    }
+    REQUIRE(dead != 0);
+    // Reuse every fiber table entry (ids are sequential per thread): the dead fiber's metadata is gone.
+    for (uint32_t i = 0; i < g->max_fibers + sd::kFiberProbe; ++i) svkt::Fiber f2("churn");
+    REQUIRE_FALSE(sd::lookup_track(*g, dead).known);
+
+    sd::Streamer st(*g);
+    st.start(0);
+    for (int i = 0; i < 1000 && st.in_history(); ++i) {
+        st.pump(64u << 20);
+        st.out().clear();
+    }
+    REQUIRE_FALSE(st.in_history());
+    REQUIRE(st.encoder().tracks().count(dead) == 1);  // referenced by the history: defined (as unknown)
+    CHECK_FALSE(st.encoder().tracks().at(dead).known);
+    st.track_maintenance();
+    CHECK(st.encoder().tracks().count(dead) == 0);
+    st.stop();
+}
+
+#if !defined(_WIN32)
+TEST_CASE("accept() out of descriptors does not make the server thread spin") {
+    REQUIRE(env().ok);
+    wait_disconnected();
+    rlimit old{};
+    REQUIRE(getrlimit(RLIMIT_NOFILE, &old) == 0);
+    // Fill the descriptor table up to a lowered limit, then free exactly one descriptor for the client socket.
+    size_t open_fds = 0;
+    for (const auto& e : fs::directory_iterator("/proc/self/fd")) {
+        (void)e;
+        ++open_fds;
+    }
+    rlimit low = old;
+    low.rlim_cur = std::min<rlim_t>(old.rlim_cur, static_cast<rlim_t>(open_fds + 64));
+    REQUIRE(setrlimit(RLIMIT_NOFILE, &low) == 0);
+    std::vector<int> fillers;
+    for (;;) {
+        const int fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+        if (fd < 0) break;
+        fillers.push_back(fd);
+    }
+    REQUIRE(!fillers.empty());
+    ::close(fillers.back());
+    fillers.pop_back();
+    const sd::ServerDetails d0 = sd::server_details();
+    Consumer a;
+    a.auto_ping = false;
+    const bool connected = a.connect(env().port, false);  // the server's accept() now fails with EMFILE
+    std::this_thread::sleep_for(std::chrono::milliseconds(600));
+    const sd::ServerDetails d1 = sd::server_details();
+    for (int fd : fillers) ::close(fd);
+    setrlimit(RLIMIT_NOFILE, &old);
+    REQUIRE(connected);
+    INFO("iterations " << d1.loop_iterations - d0.loop_iterations << " accept errors "
+                       << d1.accept_errors - d0.accept_errors);
+    CHECK(d1.accept_errors > d0.accept_errors);
+    CHECK(d1.loop_iterations - d0.loop_iterations < 200);  // a spinning thread does 100k+ in 600 ms
+    // descriptors are available again: the pending connection is accepted
+    const auto t_end = Clock::now() + std::chrono::seconds(3);
+    while (sd::server_details().connections_accepted == d1.connections_accepted && Clock::now() < t_end)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(sd::server_details().connections_accepted > d1.connections_accepted);
+    a.disconnect();
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    wait_disconnected();
+}
+
+TEST_CASE("registry file is never written through a planted symlink") {
+    REQUIRE(env().ok);
+    const fs::path dir = temp_path("reg_symlink");
+    fs::create_directories(dir);
+    const fs::path victim = dir / "victim.txt";
+    {
+        std::FILE* f = std::fopen(victim.c_str(), "wb");
+        REQUIRE(f);
+        std::fputs("precious", f);
+        std::fclose(f);
+    }
+    const uint64_t inst = 0x5EC0DE0000000001ull;
+    const std::string reg = sd::registry_file_path(inst);
+    std::error_code ec;
+    fs::remove(reg, ec);
+    fs::remove(reg + ".tmp", ec);
+    REQUIRE(::symlink(victim.c_str(), (reg + ".tmp").c_str()) == 0);
+    sd::Discovery disc;
+    sd::AnnounceInfo info;
+    info.instance_id = inst;
+    info.tcp_port = 1;
+    info.process_name = "symlink test";
+    disc.start(info, false);
+    const std::vector<uint8_t> v = read_all(victim.string());
+    CHECK(std::string(v.begin(), v.end()) == "precious");
+    const std::vector<uint8_t> ann = read_all(reg);
+    CHECK((ann.size() > 8 && std::memcmp(ann.data(), proto::kAnnounceMagic, 8) == 0));
+    CHECK_FALSE(fs::is_symlink(fs::symlink_status(reg, ec)));
+    disc.stop();
+    CHECK_FALSE(fs::exists(reg));
+    fs::remove(reg + ".tmp", ec);
+}
+
+TEST_CASE("default save directory is private to the user") {
+    const std::string def = sd::default_save_directory();
+    CHECK(def.find("svkt-" + std::to_string(::geteuid())) != std::string::npos);
+    const fs::path base = temp_path("private_save");
+    fs::create_directories(base);
+    // created 0700
+    const fs::path p1 = base / "new";
+    std::string err;
+    REQUIRE(sd::prepare_save_directory(p1.string(), true, &err));
+    struct stat st;
+    REQUIRE(::lstat(p1.c_str(), &st) == 0);
+    CHECK((st.st_mode & 0777) == 0700);
+    // an existing permissive directory of ours is made private
+    const fs::path p2 = base / "open";
+    fs::create_directories(p2);
+    ::chmod(p2.c_str(), 0777);
+    REQUIRE(sd::prepare_save_directory(p2.string(), true, &err));
+    REQUIRE(::lstat(p2.c_str(), &st) == 0);
+    CHECK((st.st_mode & 0777) == 0700);
+    // a symlink (to a directory someone else could control) is refused
+    const fs::path p3 = base / "link";
+    std::error_code ec;
+    fs::remove(p3, ec);
+    REQUIRE(::symlink(p2.c_str(), p3.c_str()) == 0);
+    CHECK_FALSE(sd::prepare_save_directory(p3.string(), true, &err));
+    CHECK(err.find("symbolic link") != std::string::npos);
+    // configured directories are used as they are
+    CHECK(sd::prepare_save_directory(p3.string(), false, &err));
+}
+#endif
+
 TEST_CASE("shutdown sends Goodbye and removes the registry file") {
     REQUIRE(env().ok);
     const std::string path = sd::registry_file_path(svkt::instance_id());
@@ -798,4 +1156,36 @@ TEST_CASE("shutdown sends Goodbye and removes the registry file") {
     b.pump_for(200);
     svkt::shutdown();
     CHECK_FALSE(fs::exists(path));
+}
+
+TEST_CASE("init() after a shutdown that timed out on a long save restarts the server") {
+    REQUIRE(env().ok);
+    sd::ServerTestHooks h = test_hooks();
+    h.save_delay_ms = 4500;  // longer than shutdown() waits for the save worker (3 s)
+    sd::server_set_test_hooks(h);
+    REQUIRE(svkt::init(svkt::Config{}));
+    const uint16_t port = svkt::stats().port;
+    REQUIRE(port != 0);
+    {
+        Consumer a;
+        REQUIRE(a.connect(port));
+        REQUIRE(a.pump_until([](const File& x) { return x.history_end; }, 20000));
+        a.save_request(1, 0, "slow");
+        a.pump_for(300);  // the save worker took the job
+        svkt::shutdown();
+    }
+    sd::server_set_test_hooks(test_hooks());
+    REQUIRE(svkt::init(svkt::Config{}));
+    const uint16_t port2 = svkt::stats().port;
+    CHECK(port2 != 0);
+    if (port2 != 0) {
+        Consumer b;
+        REQUIRE(b.connect(port2));
+        CHECK(b.pump_until([](const File& x) { return x.history_end; }, 20000));
+        check_clean(b.f);
+        b.bye();
+        b.pump_for(200);
+    }
+    svkt::shutdown();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2000));  // the old save worker finishes
 }

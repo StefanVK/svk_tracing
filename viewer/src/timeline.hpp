@@ -105,8 +105,9 @@ public:
     const Hover& hover() const { return hover_; }
     // Screen position of the centre of a zone as drawn in the last frame (false if its row was not laid out).
     bool screen_pos_of(const reader::ZoneRef& ref, ImVec2& out) const;
-    // Flow ids of a zone (TraceModel::zone_flows), cached per zone until the data changes: for a long outer zone
-    // the lookup scans every flow point inside it, which must not happen every frame.
+    // Flow ids of a zone (TraceModel::zone_flows), cached per zone: for a long outer zone the lookup scans every
+    // flow point inside it, which must not happen every frame. Flow points added later (live data) are checked
+    // incrementally; a full rescan happens on eviction / clear and, rarely, to pick up rebinding by late zones.
     const std::vector<uint64_t>& flows_of(const reader::ZoneRef& ref);
     const DrawStats& stats() const { return stats_; }
     bool animating() const { return animating_; }
@@ -130,14 +131,30 @@ private:
         bool collapsed = false;
         bool fibers_collapsed = false;
         bool counters_collapsed = false;
+        // Track classification of the stream (thread/custom vs fiber), maintained incrementally (tracks are only
+        // appended) with a periodic full re-check (a late TrackDef can change a track's kind). Keeps the per-frame
+        // layout independent of the number of fiber tracks.
+        std::vector<uint32_t> thread_tracks, fiber_tracks;
+        size_t classified = 0;  // s.tracks() entries classified so far
+        uint64_t classify_ns = 0, classify_cost_ns = 0;
         // Fiber packing cache.
         uint64_t pack_sig = ~0ull;
         uint64_t pack_ns = 0;
+        uint64_t pack_cost_ns = 0;  // duration of the last full re-pack (throttles re-packing under fiber churn)
         std::vector<std::vector<uint32_t>> fiber_rows;   // per row: fiber track indices sorted by begin
         std::vector<std::vector<int64_t>> row_prefix_end;  // per row: running max of lifetime ends
         std::vector<uint32_t> row_lanes;                  // lanes per fiber row
-        std::unordered_map<uint32_t, std::pair<int64_t, int64_t>> fiber_life;  // track -> lifetime (local ns)
+        struct FiberLife {
+            int64_t first = 0, second = 0;  // lifetime (local ns)
+            uint32_t row = 0;               // packed row
+        };
+        std::unordered_map<uint32_t, FiberLife> fiber_life;  // fiber track -> lifetime and row
         bool overcommitted = false;
+        // Layout of the last build_layout() (fiber geometry is derived on demand, see geom_of).
+        uint32_t layout_frame = 0;
+        bool layout_collapsed = false, layout_fibers_collapsed = false;
+        float collapsed_y = 0, fibers_collapsed_y = 0;
+        std::vector<float> row_y;  // content y of each fiber row
     };
     struct TrackGeom {
         uint32_t frame = 0;  // frame stamp when valid
@@ -160,6 +177,10 @@ private:
     void update_origin();
     void build_layout();
     void pack_fibers(uint32_t stream, GroupState& g);
+    void classify_tracks(uint32_t stream, GroupState& g);
+    // Geometry of a track as laid out this frame (false if it is not laid out). Thread tracks are stored in geom_;
+    // tracks of collapsed groups and fibers are derived from their group's layout (no per-track work per frame).
+    bool geom_of(uint32_t track, TrackGeom& out) const;
     void handle_input(const ImVec2& area_min, const ImVec2& area_max, bool hovered);
     void step_animation();
 
@@ -238,10 +259,13 @@ private:
     uint32_t reveal_track_ = reader::kNone;
     struct FlowCacheEntry {
         reader::ZoneRef ref;
-        uint64_t version = ~0ull;
+        size_t points_seen = 0;    // flow_points().size() covered by ids (newer points are checked incrementally)
+        uint64_t built_ns = 0;     // last full zone_flows() (refreshed rarely: late zones can rebind old points)
+        uint64_t cost_ns = 0;      // its duration
         std::vector<uint64_t> ids;
     };
     FlowCacheEntry flow_cache_[4];
+    uint64_t flow_gen_ = ~0ull;  // TraceModel::flow_generation() the cache entries were built with
     uint32_t flow_cache_next_ = 0;
 };
 

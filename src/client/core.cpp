@@ -13,6 +13,10 @@
 #include <cstring>
 #include <new>
 
+#if !defined(_WIN32)
+#include <pthread.h>
+#endif
+
 #if defined(_MSC_VER)
 #pragma warning(disable : 4324)  // structure was padded due to alignment specifier
 #endif
@@ -48,7 +52,7 @@ std::mutex& init_mutex() {
 
 void copy_name(char (&dst)[64], std::string_view s) noexcept {
     size_t n = proto::Writer::utf8_truncate_len(s, 63);
-    std::memcpy(dst, s.data(), n);
+    if (n) std::memcpy(dst, s.data(), n);
     dst[n] = '\0';
 }
 
@@ -345,6 +349,13 @@ void take_for_recycle_locked(Global& g, uint32_t tier, uint32_t idx) noexcept {
     ChunkHdr& c = g.chunks[idx];
     c.state = ChunkState::Recycling;
     c.generation.fetch_add(1, std::memory_order_relaxed);  // readers can no longer pin it
+    g.recycles_in_flight.fetch_add(1, std::memory_order_relaxed);
+}
+
+// End of a recycle started under the pool lock: the records were copied / accounted for.
+void finish_recycle(Global& g, uint32_t idx) noexcept {
+    g.chunks[idx].committed.store(0, std::memory_order_relaxed);
+    g.recycles_in_flight.fetch_sub(1, std::memory_order_release);
 }
 
 // Discards a chunk none of whose records qualify for tier `next` (no tier lock needed):
@@ -390,6 +401,9 @@ ReclaimResult reclaim_step(Global& g, uint32_t tier, Wait w, uint32_t* freed) no
             unqualified = has_next && (c.levels & static_cast<uint8_t>(~below_mask(next_min))) == 0;
             if (has_next && !unqualified) {
                 idx = kNone;  // needs the next tier: phase 2
+            } else if (w == Wait::Try && unqualified && c.owner_track == 0 &&
+                       c.committed.load(std::memory_order_relaxed) > kAppDemoteMaxBytes) {
+                return ReclaimResult::Failed;  // header scan too long for an application thread
             } else {
                 owner = c.owner_track;
                 t_first = c.t_first;
@@ -400,7 +414,7 @@ ReclaimResult reclaim_step(Global& g, uint32_t tier, Wait w, uint32_t* freed) no
         if (idx != kNone) {
             if (unqualified) discard_unqualified(g, tier + 1, idx, owner, nrec, t_first, t_last);
             else g.events_discarded.fetch_add(nrec, std::memory_order_relaxed);  // oldest data of the last tier
-            g.chunks[idx].committed.store(0, std::memory_order_relaxed);
+            finish_recycle(g, idx);
             *freed = idx;
             return ReclaimResult::Freed;
         }
@@ -423,7 +437,18 @@ ReclaimResult reclaim_step(Global& g, uint32_t tier, Wait w, uint32_t* freed) no
         if (idx == kNone) return ReclaimResult::Failed;
         ChunkHdr& c = g.chunks[idx];
         nrec = c.nrec;
-        if ((c.levels & below_mask(next_min)) == 0) {
+        const uint32_t used = c.committed.load(std::memory_order_relaxed);
+        const TierState& next = g.tiers[tier + 1];
+        // Whole-chunk move only for well-filled chunks, and only if the next tier's demotion chunk
+        // (closed first, see below) is empty or well filled: sparse chunks (idle or short-lived
+        // threads) are compacted into the demotion chunk instead, so the next tier's budget holds
+        // records, not mostly-empty chunks.
+        // (An application thread that may not copy this chunk moves it regardless of the latter.)
+        const bool too_big_for_app = w == Wait::Try && used > kAppDemoteMaxBytes;
+        const bool dense = used >= g.chunk_size - g.chunk_size / 4 &&
+                           (next.demo == kNone || next.demo_off == 0 || next.demo_off >= g.chunk_size / 2 ||
+                            too_big_for_app);
+        if ((c.levels & below_mask(next_min)) == 0 && dense) {
             // Every record qualifies for the next tier: move the chunk as a whole (O(1), no copy).
             // The next tier's demotion chunk holds older records, so it is closed first to keep
             // the FIFO in time order. The chunk keeps its generation and data.
@@ -436,6 +461,9 @@ ReclaimResult reclaim_step(Global& g, uint32_t tier, Wait w, uint32_t* freed) no
             return ReclaimResult::Moved;
         }
         unqualified = (c.levels & static_cast<uint8_t>(~below_mask(next_min))) == 0;
+        // Application threads (reserve exhausted) copy at most kAppDemoteMaxBytes per step: a
+        // larger chunk is left to the service thread (the caller falls back to dropping).
+        if (too_big_for_app && !(unqualified && c.owner_track != 0)) return ReclaimResult::Failed;
         owner = c.owner_track;
         t_first = c.t_first;
         t_last = c.t_last;
@@ -444,7 +472,7 @@ ReclaimResult reclaim_step(Global& g, uint32_t tier, Wait w, uint32_t* freed) no
     // Scan + copy without the pool lock (bounded: one chunk).
     if (unqualified) discard_unqualified(g, tier + 1, idx, owner, nrec, t_first, t_last);
     else demote_records(g, tier, idx, owner, w);
-    g.chunks[idx].committed.store(0, std::memory_order_relaxed);
+    finish_recycle(g, idx);
     *freed = idx;
     return ReclaimResult::Freed;
 }
@@ -500,13 +528,14 @@ uint32_t reclaim_drop(Global& g, uint32_t min_tier) noexcept {
             ChunkHdr& c = g.chunks[idx];
             c.state = ChunkState::Recycling;
             c.generation.fetch_add(1, std::memory_order_relaxed);
+            g.recycles_in_flight.fetch_add(1, std::memory_order_relaxed);
             nrec = c.nrec;
         }
     }
     if (idx == kNone) return kNone;
     g.events_discarded.fetch_add(nrec, std::memory_order_relaxed);
     g.chunks_dropped.fetch_add(1, std::memory_order_relaxed);
-    g.chunks[idx].committed.store(0, std::memory_order_relaxed);
+    finish_recycle(g, idx);
     return idx;
 }
 
@@ -577,14 +606,23 @@ void bury_locked(Global& g, ThreadSlot& s) noexcept {
 
 void on_thread_exit(void* v) {
     ThreadSlot* t = static_cast<ThreadSlot*>(v);
+    if (!t) return;
+    // The hook must only retire the calling thread's own slot. Windows: FLS callbacks also run
+    // when a Win32 fiber holding the value is deleted (DeleteFiber), on the deleting thread, which
+    // may be another thread while the owner keeps recording into its chunk; or on the owner while
+    // it runs another fiber. In both cases the owner is alive: it re-arms the hook later.
+    if (tls.slot != t || !os::thread_exit_hook_is_exit()) {
+        t->exit_hook_lost.store(true, std::memory_order_relaxed);
+        return;
+    }
     tls.state = TlsDead;
     tls.slot = nullptr;
     Global* g = G();
-    if (!g || !t) return;
+    if (!g) return;
     // Release fibers this thread still holds (no records: the thread is going away).
     while (t->ctx_sp > 0) {
         --t->ctx_sp;
-        t->ctx_stack[t->ctx_sp].fiber->owner.store(0, std::memory_order_release);
+        if (Context* fc = t->ctx_stack[t->ctx_sp].fiber) fc->owner.store(0, std::memory_order_release);
     }
     t->cur = &t->ctx;
     if (g_process_exiting.load(std::memory_order_acquire)) return;
@@ -648,6 +686,7 @@ ThreadSlot* attach_slow() noexcept {
         t->ctx.owner.store(0, std::memory_order_relaxed);
         t->ctx.track.store(track, std::memory_order_relaxed);
         t->fiber_next = t->fiber_end = 0;
+        t->exit_hook_lost.store(false, std::memory_order_relaxed);
         for (TierCov& cv : t->cov) {
             cv.discarded.store(0, std::memory_order_relaxed);
             cv.t_first.store(~0ull, std::memory_order_relaxed);
@@ -684,6 +723,10 @@ inline ThreadSlot* slot_or_attach() noexcept {
 // Chunk handoff (short pool lock). Called inside the reentrancy guard.
 bool switch_chunk_impl(Global& g, ThreadSlot* t) noexcept;
 bool switch_chunk(Global& g, ThreadSlot* t) noexcept {
+    if (t->exit_hook_lost.load(std::memory_order_relaxed)) {
+        t->exit_hook_lost.store(false, std::memory_order_relaxed);
+        os::arm_thread_exit_hook(t);  // re-register the exit notification on the current fiber
+    }
     const uint64_t t0 = now();
     const bool ok = switch_chunk_impl(g, t);
     const uint64_t dt = now() - t0;
@@ -916,7 +959,7 @@ void message_impl(const SourceLoc& loc, std::string_view text, bool truncated) n
     pl[0] = rec::TagText;
     const uint16_t n16 = static_cast<uint16_t>(n);
     std::memcpy(pl + 1, &n16, 2);
-    std::memcpy(pl + 3, text.data(), n);
+    if (n) std::memcpy(pl + 3, text.data(), n);
     uint8_t body[16] = {};
     const uint64_t ts = now();
     std::memcpy(body, &ts, 8);
@@ -1011,7 +1054,7 @@ void fiber_meta_end(FiberEntry& e) noexcept {
 void fiber_store_name(FiberEntry& e, std::string_view name) noexcept {
     char buf[48] = {};
     size_t n = proto::Writer::utf8_truncate_len(name, 47);
-    std::memcpy(buf, name.data(), n);
+    if (n) std::memcpy(buf, name.data(), n);
     for (int i = 0; i < 6; ++i) {
         uint64_t w;
         std::memcpy(&w, buf + i * 8, 8);
@@ -1082,6 +1125,7 @@ void Fiber::create(std::string_view name, uint64_t parent_track) noexcept {
 
 Fiber::~Fiber() {
     if (!ctx_) return;
+    detail::fiber_destroyed(ctx_);
     Global* g = G();
     if (entry_ != 0xFFFFFFFFu && g) {
         FiberEntry& e = g->fibers[entry_];
@@ -1130,16 +1174,52 @@ bool fiber_enter(Fiber& fiber) noexcept {
     return true;
 }
 
+// Context-stack frames whose fiber was destroyed while entered on this thread below the innermost
+// frame are "zombies" (fiber == nullptr, ownership already released). They are popped together
+// with the frame above them, so the slices still nest and the thread never returns to a dead
+// context.
 void fiber_leave() noexcept {
     ThreadSlot* t = tls.slot;
     if (!t || t->ctx_sp == 0) return;
     const uint64_t t_leave = now();
-    ThreadSlot::CtxFrame f = t->ctx_stack[--t->ctx_sp];
-    t->cur = f.prev;
-    t->ctx.depth.store(f.depth, std::memory_order_relaxed);
+    const uint32_t top = t->ctx_sp - 1;
+    const ThreadSlot::CtxFrame f = t->ctx_stack[top];
+    uint32_t base = top;
+    while (base > 0 && t->ctx_stack[base - 1].fiber == nullptr) --base;
+    ThreadSlot::CtxFrame zombies[kCtxStackDepth];
+    const uint32_t nz = top - base;
+    for (uint32_t i = 0; i < nz; ++i) zombies[i] = t->ctx_stack[base + i];
+    t->ctx_sp = base;
+    const ThreadSlot::CtxFrame& outer = nz ? zombies[0] : f;
+    t->cur = outer.prev;
+    t->ctx.depth.store(outer.depth, std::memory_order_relaxed);
     uint64_t body[3] = {f.t_enter, t_leave, f.fiber_track};
     emit(t, proto::Rec::FiberSlice, proto::kLevelNormal, 0, clamp_depth(f.depth), 0, 0, body, 24, nullptr, 0);
     f.fiber->owner.store(0, std::memory_order_release);  // only after recording (leave protocol)
+    for (uint32_t i = nz; i-- > 0;) {
+        uint64_t zb[3] = {zombies[i].t_enter, t_leave, zombies[i].fiber_track};
+        emit(t, proto::Rec::FiberSlice, proto::kLevelNormal, 0, clamp_depth(zombies[i].depth), 0, 0, zb, 24, nullptr, 0);
+    }
+}
+
+void fiber_destroyed(Context* c) noexcept {
+    if (c->owner.load(std::memory_order_acquire) == 0) return;
+    ThreadSlot* t = tls.slot;
+    if (!t || c->owner.load(std::memory_order_relaxed) != t->index + 1) return;  // not entered on this thread
+    for (uint32_t i = t->ctx_sp; i-- > 0;) {
+        ThreadSlot::CtxFrame& f = t->ctx_stack[i];
+        if (f.fiber != c) continue;
+        if (i + 1 == t->ctx_sp) {
+            fiber_leave();  // innermost: an ordinary leave (slice recorded, previous context restored)
+            return;
+        }
+        // Entered below other fibers: becomes a zombie frame (see fiber_leave). The frame above
+        // returns to this frame's previous context instead of the dead one.
+        t->ctx_stack[i + 1].prev = f.prev;
+        f.fiber = nullptr;
+        c->owner.store(0, std::memory_order_release);
+        return;
+    }
 }
 
 uint64_t current_track() noexcept {
@@ -1283,6 +1363,7 @@ TrackInfo lookup_track(Global& g, uint64_t track) {
     }
     info.kind = proto::TrackKind::Thread;
     char name[64] = {};
+    bool in_table = false;
     {
         // copy into locals under the lock; no allocation while holding it
         BulkLock lk(g.mu);
@@ -1290,6 +1371,7 @@ TrackInfo lookup_track(Global& g, uint64_t track) {
         if (slot < g.max_threads && g.slots[slot].ctx.track.load(std::memory_order_relaxed) == track &&
             g.slots[slot].state.load(std::memory_order_relaxed) != SlotState::Unused) {
             const ThreadSlot& s = g.slots[slot];
+            in_table = true;
             info.known = true;
             info.os_tid = s.os_tid;
             info.t_create = s.t_create;
@@ -1297,8 +1379,17 @@ TrackInfo lookup_track(Global& g, uint64_t track) {
             info.t_end = s.t_exit;
             info.name_version = s.name_version;
             std::memcpy(name, s.name, sizeof name);
-        } else {
-            for (uint32_t i = 0; i < g.grave_count; ++i) {
+        }
+    }
+    if (!in_table) {
+        // The graveyard holds 4 x max_threads entries: scan it in short batches so the pool lock
+        // is never held for long (entries are only ever overwritten in place, so a batched scan
+        // misses at most entries that are being replaced anyway).
+        constexpr uint32_t kBatch = 256;
+        for (uint32_t i = 0; !info.known;) {
+            BulkLock lk(g.mu);
+            if (i >= g.grave_count) break;
+            for (uint32_t n = 0; n < kBatch && i < g.grave_count; ++n, ++i) {
                 const GraveEntry& e = g.grave[i];
                 if (e.track == track) {
                     info.known = true;
@@ -1307,6 +1398,10 @@ TrackInfo lookup_track(Global& g, uint64_t track) {
                     info.ended = true;
                     info.t_end = e.t_exit;
                     std::memcpy(name, e.name, sizeof name);
+                    break;
+                }
+                if (g.mu.app_waiting()) {
+                    ++i;
                     break;
                 }
             }
@@ -1350,7 +1445,9 @@ void service_main(Global* g) {
     g->svc_running.store(false, std::memory_order_release);
 }
 
+// Caller holds init_mutex().
 bool start_service(Global* g) {
+    if (g->service.joinable()) return true;  // still running (a concurrent stop gave up waiting)
     {
         std::lock_guard<std::mutex> lk(g->svc_mu);
         g->svc_stop = false;
@@ -1363,10 +1460,14 @@ bool start_service(Global* g) {
         g->svc_running.store(false);
         return false;
     }
+    g->svc_stop_claimed.store(false, std::memory_order_release);
     return true;
 }
 
+// Called by shutdown() (under init_mutex()) and by the atexit handler (without it: another thread
+// may hold it forever during process teardown). Exactly one caller joins or detaches the thread.
 void stop_service(Global* g, int timeout_ms) {
+    if (g->svc_stop_claimed.exchange(true, std::memory_order_acq_rel)) return;
     if (!g->service.joinable()) return;
     {
         std::lock_guard<std::mutex> lk(g->svc_mu);
@@ -1393,6 +1494,52 @@ void at_exit_handler() {
 uint8_t gate_for(const Global& g, Level l) {
     return std::max<uint8_t>(static_cast<uint8_t>(l), g.tiers[0].min_level);
 }
+
+// ---------------------------------------------------------------------------------------
+// fork() (POSIX): every library mutex is held across fork() so the child never inherits one
+// locked by a thread that does not exist there. The child has neither the service nor the server
+// thread and shares the parent's instance id: tracing is disabled in it for good (init() fails).
+// ---------------------------------------------------------------------------------------
+std::atomic<bool> g_forked_child{false};
+
+#if !defined(_WIN32)
+// Lock order: init mutex, tier mutexes (increasing), loc table, service mutex, clock log, pool.
+void atfork_prepare() noexcept {
+    init_mutex().lock();
+    Global* g = G();
+    if (!g) return;
+    for (uint32_t k = 0; k < g->ntiers; ++k) g->tiers[k].mu.lock();
+    g->locs.mu.lock();
+    g->svc_mu.lock();
+    g->clock_log.fork_mutex().lock();
+    g->mu.lock();
+}
+void atfork_release() noexcept {
+    Global* g = G();
+    if (g) {
+        g->mu.unlock();
+        g->clock_log.fork_mutex().unlock();
+        g->svc_mu.unlock();
+        g->locs.mu.unlock();
+        for (uint32_t k = g->ntiers; k-- > 0;) g->tiers[k].mu.unlock();
+    }
+    init_mutex().unlock();
+}
+void atfork_parent() noexcept { atfork_release(); }
+void atfork_child() noexcept {
+    Global* g = G();
+    if (g) {
+        g->mu.reset_waiters_after_fork();
+        g_forked_child.store(true, std::memory_order_relaxed);
+        g_gate.store(0xFF, std::memory_order_relaxed);
+        // The service and server threads do not exist here: never join or stop them.
+        g->server_started.store(false, std::memory_order_relaxed);
+        g->svc_stop_claimed.store(true, std::memory_order_relaxed);
+        g->svc_running.store(false, std::memory_order_relaxed);
+    }
+    atfork_release();
+}
+#endif
 
 }  // namespace
 
@@ -1444,6 +1591,7 @@ using namespace detail;
 
 bool init(const Config& cfg_in) {
     std::lock_guard<std::mutex> lk(init_mutex());
+    if (g_forked_child.load(std::memory_order_relaxed)) return false;  // see atfork_child()
     Global* g = G();
     if (g) {
         if (g_gate.load() != 0xFF) return true;  // already active: config ignored
@@ -1556,6 +1704,9 @@ bool init(const Config& cfg_in) {
     if (!atexit_registered) {
         atexit_registered = true;
         std::atexit(&at_exit_handler);
+#if !defined(_WIN32)
+        pthread_atfork(&atfork_prepare, &atfork_parent, &atfork_child);
+#endif
     }
     if (!start_service(g)) return false;
     g_gate.store(gate_for(*g, cfg.min_level), std::memory_order_release);

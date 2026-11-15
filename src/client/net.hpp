@@ -71,8 +71,14 @@ bool listen_tcp(const std::string& addr, uint16_t port, uint16_t range, Socket& 
                 std::string* err);
 
 // Accepts one pending connection (non-blocking listener). The accepted socket is non-blocking.
-// Returns false if nothing is pending or on error.
-bool accept_conn(const Socket& listener, Socket& out, Addr4* peer) noexcept;
+enum class AcceptResult {
+    Accepted,
+    None,       // nothing pending
+    Transient,  // a pending connection failed (reset/aborted before accept, network error): try again later
+    Exhausted,  // out of descriptors/buffers (EMFILE, ENFILE, ENOBUFS, ENOMEM): the connection stays
+                // pending and the listener stays readable, so the caller must back off
+};
+AcceptResult accept_conn(const Socket& listener, Socket& out, Addr4* peer) noexcept;
 
 bool set_nonblocking(sock_t s, bool on) noexcept;
 // TCP_NODELAY, SO_KEEPALIVE (+ short keepalive timers where supported), larger send buffer.

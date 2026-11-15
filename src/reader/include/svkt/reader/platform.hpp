@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace svkt::reader {
 
@@ -24,6 +25,11 @@ bool process_alive(uint32_t pid);
 // Temporary directory: %TEMP% on Windows, /tmp on Linux (TMPDIR is deliberately ignored to match PROTOCOL 7.2).
 std::string temp_directory();
 std::string local_host_name();
+
+// The program's command-line arguments as UTF-8 (what open_file_utf8 and the rest of the library expect). On
+// Windows the narrow argv of main() is in the ANSI code page, so non-ASCII paths would not open: the arguments are
+// re-read from the wide command line. Elsewhere argv is returned as is.
+std::vector<std::string> utf8_args(int argc, char** argv);
 
 // Initialise sockets (WSAStartup on Windows, SIGPIPE ignore on Linux). Idempotent and thread-safe.
 bool net_init();

@@ -23,7 +23,13 @@ from ._save import SaveManager
 _PING = struct.Struct("<QQ")
 _SAVE = struct.Struct("<IB")
 
-OUT_HIGH_WATER = 8 << 20          # stop pulling live records while this much is unsent
+# Outbound queue bound. At or above it the producer stops producing for the
+# consumer (PROTOCOL 3 backpressure): no live records (they lap -> Dropped), no
+# Pongs, ClockSync or OpenZone sets (the latest clock sample is kept and sent
+# later; open-zone sets are recomputed once below). Only a handshake's history
+# and save Responses (rate limited) can exceed it.
+OUT_HIGH_WATER = 8 << 20
+COALESCE_BYTES = 64 << 10         # small messages are merged into chunks of this size
 MAX_PENDING_CONNS = 8
 OPEN_ZONE_INTERVAL_S = 0.1
 ANNOUNCE_INTERVAL_S = 1.0
@@ -83,16 +89,29 @@ class _Conn:
         self.last_progress = now
         self.state = "handshake"        # handshake | consumer | closing
         self.close_at = None
+        self.half_closed = False
         self.encoder = None
         self.open_sent = {}
+        self.clock_pending = None
         self.want_write = False
 
     def push(self, data, now):
         if data:
-            if not self.out:
+            out = self.out
+            if not out:
                 self.last_progress = now
-            self.out.append(data)
-            self.out_bytes += len(data)
+            n = len(data)
+            self.out_bytes += n
+            # Merge small messages (Pongs, ClockSync...) into the last chunk unless
+            # it is the one being sent (out[0]): bounded per-chunk overhead.
+            if n < COALESCE_BYTES and len(out) >= 2:
+                last = out[-1]
+                if len(last) + n <= COALESCE_BYTES:
+                    if last.__class__ is not bytearray:
+                        last = out[-1] = bytearray(last)
+                    last += data
+                    return
+            out.append(data)
 
 
 class Server(threading.Thread):
@@ -212,7 +231,28 @@ class Server(threading.Thread):
                 pass
             conn = _Conn(sock, peer, now)
             self._pending.append(conn)
-            self._sel.register(sock, selectors.EVENT_READ, conn)
+            try:
+                self._sel.register(sock, selectors.EVENT_READ, conn)
+            except (KeyError, ValueError, OSError):
+                self._close(conn)
+                continue
+            if self._busy(now):
+                # PROTOCOL 3: Busy right after accept, without waiting for the
+                # newcomer's stream header.
+                self._reply_error(conn, now, P.ERR_BUSY, "another consumer is connected")
+
+    def _busy(self, now):
+        """True if a live consumer holds the producer (one that has been silent
+        longer than consumer_stale_s may be replaced by a new connection)."""
+        cur = self._consumer
+        return (cur is not None and cur.sock is not None and cur.state == "consumer"
+                and now - cur.last_rx <= self.cfg.consumer_stale_s)
+
+    def _reply_error(self, conn, now, code, text):
+        """Stream header + Error, then close after flushing (pre-handshake)."""
+        conn.state = "closing"
+        conn.push(P.stream_header(P.ROLE_PRODUCER) + error_msg(code, text), now)
+        self._close_after_flush(conn, now)
 
     def _close(self, conn):
         if conn.sock is None:
@@ -240,8 +280,24 @@ class Server(threading.Thread):
         conn.state = "closing"
         conn.close_at = now + CLOSE_LINGER_S
         self._write(conn, now)
-        if not conn.out:
+        if conn.sock is not None and not conn.out:
+            self._half_close(conn)
+
+    def _half_close(self, conn):
+        """Everything was sent: end our direction and keep reading (discarding)
+        until the peer closes or close_at passes. Closing right away while the
+        peer's bytes (e.g. its stream header) sit unread makes the OS send a
+        reset (Windows always), which can destroy the Error/Goodbye before the
+        peer has read it."""
+        if conn.half_closed:
+            return
+        conn.half_closed = True
+        try:
+            conn.sock.shutdown(socket.SHUT_WR)
+        except OSError:
             self._close(conn)
+            return
+        self._update_interest(conn)
 
     def _update_interest(self, conn):
         want = bool(conn.out)
@@ -274,7 +330,7 @@ class Server(threading.Thread):
                 conn.out_off = 0
         if conn.sock is not None:
             if conn.state == "closing" and not conn.out:
-                self._close(conn)
+                self._half_close(conn)
                 return
             self._update_interest(conn)
 
@@ -289,9 +345,9 @@ class Server(threading.Thread):
         if not data:
             self._close(conn)
             return
-        conn.last_rx = now
         if conn.state == "closing":
-            return  # ignore anything after we decided to close
+            return  # discarded: anything after we decided to close (see _half_close)
+        conn.last_rx = now
         conn.inbuf += data
         if conn.state == "handshake":
             if len(conn.inbuf) < P.STREAM_HEADER_SIZE:
@@ -318,7 +374,7 @@ class Server(threading.Thread):
             return
         cur = self._consumer
         if cur is not None:
-            if now - cur.last_rx <= self.cfg.consumer_stale_s:
+            if self._busy(now):
                 conn.push(hdr + error_msg(P.ERR_BUSY, "another consumer is connected"), now)
                 self._close_after_flush(conn, now)
                 return
@@ -377,8 +433,11 @@ class Server(threading.Thread):
                 self._protocol_error(conn, now, "short Ping")
                 return False
             token, consumer_ns = _PING.unpack_from(payload, 0)
-            conn.push(pong_msg(token, consumer_ns, clock_sample()), now)
-            self._write(conn, now)
+            if conn.out_bytes < OUT_HIGH_WATER:
+                # A peer that pings but does not read gets no Pongs: the queue
+                # stays bounded (the Ping still counts for liveness).
+                conn.push(pong_msg(token, consumer_ns, clock_sample()), now)
+                self._write(conn, now)
         elif mtype == P.MSG_SAVE_REQUEST:
             if len(payload) < _SAVE.size + 2:
                 self._protocol_error(conn, now, "short SaveRequest")
@@ -423,6 +482,10 @@ class Server(threading.Thread):
 
     def _periodic(self, now):
         tr = self.tr
+        # Background demotion into the shared tiers, whatever the consumer state
+        # (also while it is backpressured): application threads only help when
+        # the intake overflows, so this keeps their hot path short.
+        tr.drain()
         sample = tr.clock.tick()   # retained independent of any consumer
         c = self._consumer
         if c is not None and c.sock is not None:
@@ -443,8 +506,12 @@ class Server(threading.Thread):
         if c is not None and c.sock is not None and c.state == "consumer":
             enc = c.encoder
             if sample is not None:
-                enc.clock_sync(sample)
-            if now >= self._next_open:
+                c.clock_pending = sample
+            backpressured = c.out_bytes >= OUT_HIGH_WATER
+            if c.clock_pending is not None and not backpressured:
+                enc.clock_sync(c.clock_pending)
+                c.clock_pending = None
+            if now >= self._next_open and not backpressured:
                 # Snapshot open zones BEFORE taking live records, so a zone that
                 # closes in between is superseded by its Zone record afterwards.
                 self._next_open = now + OPEN_ZONE_INTERVAL_S
@@ -474,7 +541,6 @@ class Server(threading.Thread):
                 self._write(c, now)
         else:
             self._responses.clear()
-            tr.drain()   # background demotion into the shared tiers
         for p in list(self._pending):
             if p.state == "closing":
                 if p.close_at is not None and now >= p.close_at:

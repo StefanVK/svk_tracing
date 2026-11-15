@@ -1,0 +1,618 @@
+"""Robustness regressions: application threads never stall or deadlock because
+of tracing, bounded memory, bad inputs never poison the stream, and a few
+protocol conformance details (Busy at accept, Dropped interval, save gating,
+Chrome export names)."""
+
+import _thread
+import asyncio
+import gc
+import json
+import os
+import socket
+import struct
+import sys
+import threading
+import time
+import unittest
+
+import svkt
+from svkt import _core
+from svkt import _proto as P
+from svkt import _server
+from helpers import TracerTestCase
+from svkt_decoder import Consumer
+
+
+def history_done(m):
+    return m.history_end_index is not None
+
+
+def run_with_timeout(test, fn, timeout=10.0):
+    """Runs fn on a fresh thread; fails the test if it does not finish (deadlock)."""
+    err = []
+
+    def body():
+        try:
+            fn()
+        except BaseException as e:  # noqa: BLE001 - reported below
+            err.append(e)
+    th = threading.Thread(target=body, name="svkt-test-worker", daemon=True)
+    th.start()
+    th.join(timeout)
+    test.assertFalse(th.is_alive(), "deadlocked (still running after %.0f s)" % timeout)
+    if err:
+        raise err[0]
+
+
+class ReentrancyTests(TracerTestCase):
+    """Instrumentation from finalizers / signal handlers that run while the same
+    thread holds the tracer lock must not deadlock."""
+
+    def test_events_recorded_inside_locked_section_do_not_deadlock(self):
+        tr = _core.current_tracer()
+        tr.intake_limit = 0     # every append tries to help draining
+
+        def body():
+            # Fresh thread (no context yet), new call sites, intake over its limit.
+            with tr.lock:
+                svkt.instant("reentrant instant", k=1)
+                with svkt.zone("reentrant zone"):
+                    pass
+                svkt.message("reentrant message")
+                svkt.set_thread_name("reentrant-thread")
+                svkt.stats   # noqa: B018 - attribute only; stats() would raise _Reentrant
+        run_with_timeout(self, body)
+        tr.intake_limit = _core.INTAKE_LIMIT
+        m = self.roundtrip()
+        names = {r.get("name") for r in m.records}
+        self.assertIn("reentrant instant", names)
+        self.assertIn("reentrant zone", names)
+        msgs = [r["text"] for r in m.of_kind("Message")]
+        self.assertIn("reentrant message", msgs)
+        self.assertIn("reentrant-thread", [t["name"] for t in m.tracks.values()])
+
+    def test_gc_finalizer_inside_locked_section(self):
+        tr = _core.current_tracer()
+        freed = []
+
+        class Frame:
+            def __init__(self):
+                self.me = self          # cycle: only the cyclic GC frees it
+
+            def __del__(self):
+                freed.append(threading.current_thread().name)
+                svkt.instant("frame freed")
+                with svkt.zone("finalizer zone"):
+                    pass
+
+        def body():
+            Frame()
+            with tr.lock:           # e.g. snapshot_open_zones' list() triggering a collection
+                gc.collect()
+        tr.intake_limit = 0
+        try:
+            run_with_timeout(self, body)
+        finally:
+            tr.intake_limit = _core.INTAKE_LIMIT
+        self.assertEqual(freed, ["svkt-test-worker"])
+        m = self.roundtrip()
+        names = {r.get("name") for r in m.records}
+        self.assertIn("frame freed", names)
+        self.assertIn("finalizer zone", names)
+
+    def test_stats_reentrant_raises_instead_of_deadlocking(self):
+        tr = _core.current_tracer()
+
+        def body():
+            with tr.lock:
+                with self.assertRaises(_core._Reentrant):
+                    tr.stats()
+        run_with_timeout(self, body)
+
+
+class NoStallTests(TracerTestCase):
+    init_options = {"stream_interval_ms": 5}
+
+    def test_recording_never_waits_for_the_lock(self):
+        tr = _core.current_tracer()
+        tr.intake_limit = 100
+        held = threading.Event()
+        release = threading.Event()
+
+        def holder():
+            with tr.lock:
+                held.set()
+                release.wait(1.0)
+        th = threading.Thread(target=holder)
+        th.start()
+        try:
+            self.assertTrue(held.wait(5))
+            worst = 0
+            for i in range(5000):
+                t0 = time.perf_counter()
+                with svkt.zone("while locked", i=i):
+                    pass
+                worst = max(worst, time.perf_counter() - t0)
+            self.assertLess(worst, 0.2, "a zone waited for the tracer lock")
+        finally:
+            release.set()
+            th.join()
+            tr.intake_limit = _core.INTAKE_LIMIT
+        m = self.roundtrip()
+        self.assertEqual(len(m.zones("while locked")), 5000)
+
+    def test_drain_holds_lock_in_bounded_batches(self):
+        tr = _core.current_tracer()
+        holds = []
+        real = tr._drain_locked
+
+        def spy(limit=None):
+            n = real(limit)
+            holds.append((limit, n))
+            return n
+        tr._drain_locked = spy
+        try:
+            with tr.lock:      # keep the server out while the intake fills
+                for i in range(5000):
+                    with svkt.zone("batch", i=i):
+                        pass
+            tr.drain()
+        finally:
+            del tr._drain_locked
+        self.assertTrue(holds)
+        self.assertTrue(all(lim is not None and lim <= _core.DRAIN_BATCH and n <= lim
+                            for lim, n in holds), holds[:5])
+        self.assertEqual(len(tr.intake), 0)
+
+    def test_server_drains_while_consumer_is_backpressured(self):
+        tr = _core.current_tracer()
+        c = Consumer(svkt.port())
+        self.addCleanup(c.close)
+        self.assertTrue(c.wait_for(history_done))
+        srv = tr.server
+        old = _server.OUT_HIGH_WATER
+        _server.OUT_HIGH_WATER = 0   # every consumer counts as backpressured
+        self.addCleanup(setattr, _server, "OUT_HIGH_WATER", old)
+        time.sleep(0.05)
+        for i in range(1000):
+            with svkt.zone("bp", i=i):
+                pass
+        deadline = time.monotonic() + 5
+        while len(tr.intake) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(len(tr.intake), 0, "server stopped draining under backpressure")
+        self.assertIsNotNone(srv._consumer)
+
+    def test_retained_records_are_untracked_by_gc(self):
+        tr = _core.current_tracer()
+        fid = svkt.new_flow_id()
+        for i in range(3000):
+            with svkt.zone("gc", i=i, s="x", f=1.5) as z:
+                z.flow_step(fid)
+            svkt.instant("gci", k=i)
+        tr.drain()
+        for _ in range(3):
+            gc.collect()
+        with tr.lock:
+            recs = [r for t in tr.tiers for r in t]
+            chunks = [c for t in tr.tiers for c in t._chunks]
+        self.assertGreaterEqual(len(recs), 6000)
+        self.assertEqual(sum(1 for r in recs if gc.is_tracked(r)), 0)
+        self.assertEqual(sum(1 for c in chunks if gc.is_tracked(c)), 0)
+
+
+class ForeignThreadTests(TracerTestCase):
+    def test_foreign_thread_keeps_one_track_across_thread_states(self):
+        tr = _core.current_tracer()
+        done = threading.Event()
+        tracks = []
+
+        def native_like():
+            # A thread not started by ``threading``: CPython creates a new thread
+            # state (and threading.local) for every callback from such a thread.
+            try:
+                for i in range(5):
+                    with svkt.zone("callback", i=i):
+                        tracks.append(tr.thread_ctx().track)
+                    for attr in ("ctx", "sentinel"):   # what releasing the tstate does
+                        try:
+                            delattr(tr.tls, attr)
+                        except AttributeError:
+                            pass
+            finally:
+                done.set()
+        _thread.start_new_thread(native_like, ())
+        self.assertTrue(done.wait(10))
+        self.assertEqual(len(set(tracks)), 1)
+        m = self.roundtrip()
+        zs = m.zones("callback")
+        self.assertEqual(len(zs), 5)
+        self.assertEqual(len({z["track"] for z in zs}), 1)
+        self.assertEqual(m.tracks[zs[0]["track"]]["track_kind"], P.TRACK_THREAD)
+        self.assertNotIn(zs[0]["track"], m.track_ends)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows timer-queue thread")
+    def test_ctypes_callbacks_from_native_thread_share_one_track(self):
+        import ctypes
+        from ctypes import wintypes
+        tr = _core.current_tracer()
+        seen = []
+        CB = ctypes.WINFUNCTYPE(None, ctypes.c_void_p, wintypes.BOOLEAN)
+
+        @CB
+        def cb(_p, _f):
+            with svkt.zone("native callback"):
+                seen.append((threading.get_native_id(), tr.thread_ctx().track))
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateTimerQueueTimer.argtypes = [ctypes.POINTER(wintypes.HANDLE), wintypes.HANDLE, CB,
+                                              ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD,
+                                              wintypes.ULONG]
+        k32.CreateTimerQueueTimer.restype = wintypes.BOOL
+        k32.DeleteTimerQueueTimer.argtypes = [wintypes.HANDLE, wintypes.HANDLE, wintypes.HANDLE]
+        h = wintypes.HANDLE()
+        self.assertTrue(k32.CreateTimerQueueTimer(ctypes.byref(h), None, cb, None, 5, 5, 0x20))
+        deadline = time.monotonic() + 5
+        while len(seen) < 20 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        k32.DeleteTimerQueueTimer(None, h, wintypes.HANDLE(-1))   # waits for callbacks
+        self.assertGreaterEqual(len(seen), 20)
+        by_thread = {}
+        for native, track in seen:
+            by_thread.setdefault(native, set()).add(track)
+        for native, tracks in by_thread.items():
+            self.assertEqual(len(tracks), 1, "native thread %d got %d tracks" % (native, len(tracks)))
+
+
+class CrossThreadEndTests(TracerTestCase):
+    def test_zone_ended_on_other_thread_heals_owner(self):
+        tr = _core.current_tracer()
+        z = svkt.zone("handoff")
+        z.__enter__()
+        t = threading.Thread(target=lambda: z.__exit__(None, None, None))
+        t.start()
+        t.join()
+        self.assertEqual(tr.snapshot_open_zones(), [])
+        with svkt.zone("later"):
+            pass
+        ctx = tr.thread_ctx()
+        self.assertEqual(ctx.depth, 0)
+        self.assertEqual(ctx.open, [])
+        self.assertFalse(ctx.xend)
+        m = self.roundtrip()
+        h = m.zones("handoff")[0]
+        self.assertTrue(h["flags"] & P.FLAG_CROSS_CONTEXT)
+        self.assertEqual(h["depth"], 0)
+        self.assertEqual(m.zones("later")[0]["depth"], 0)
+
+    def test_inner_zone_ended_elsewhere_inside_open_outer(self):
+        tr = _core.current_tracer()
+        with svkt.zone("outer"):
+            inner = svkt.zone("inner")
+            inner.__enter__()
+            t = threading.Thread(target=lambda: inner.__exit__(None, None, None))
+            t.start()
+            t.join()
+            snap = dict(tr.snapshot_open_zones())
+            track = tr.thread_ctx().track
+            self.assertEqual([e[1] for e in snap[track]], [0])   # only "outer" is open
+            with svkt.zone("next"):
+                pass
+        m = self.roundtrip()
+        self.assertEqual(m.zones("next")[0]["depth"], 1)
+        self.assertEqual(m.zones("outer")[0]["depth"], 0)
+        self.assertEqual(tr.thread_ctx().depth, 0)
+
+
+class BadInputTests(TracerTestCase):
+    def test_invalid_levels_are_clamped_and_never_poison_the_stream(self):
+        with svkt.zone("float level", level=1.5):
+            pass
+        with svkt.zone("big level", level=256):
+            pass
+        with svkt.zone("negative level", level=-4):
+            pass
+        with svkt.zone("str level", level="x"):
+            pass
+        svkt.instant("instant level", level=7)
+        svkt.message("message level", level=2.9)
+        svkt.frame("frame level", level=99)
+        svkt.plot("plot level", 1, level=-1)
+        svkt.flow_begin(level=1e9)
+
+        @svkt.traced(level=17)
+        def f():
+            pass
+        f()
+        m = self.roundtrip()
+        levels = {r.get("name"): r["level"] for r in m.records if "level" in r}
+        self.assertEqual(levels["float level"], svkt.NORMAL)
+        self.assertEqual(levels["big level"], svkt.CRITICAL)
+        self.assertEqual(levels["negative level"], svkt.DETAIL)
+        self.assertEqual(levels["str level"], svkt.NORMAL)
+        self.assertEqual(levels["instant level"], svkt.CRITICAL)
+        self.assertTrue(all(0 <= r["level"] <= 3 for r in m.records if "level" in r))
+        for loc in m.locs.values():
+            self.assertLessEqual(loc["level"], 3)
+        # a consumer still gets the whole history
+        c = Consumer(svkt.port())
+        self.addCleanup(c.close)
+        self.assertTrue(c.wait_for(history_done))
+        self.assertTrue(c.model.zones("big level"))
+
+    def test_huge_int_args_do_not_break_encoding(self):
+        big = 10 ** 5000
+        with svkt.zone("huge", big=big, neg=-(10 ** 30), u=(1 << 64) - 1):
+            pass
+        svkt.plot("huge plot", big)      # not a float: ignored, does not raise
+        m = self.roundtrip()
+        a = m.zones("huge")[0]["args_d"]
+        self.assertTrue(isinstance(a["big"], str) and a["big"].startswith("0x"))
+        self.assertEqual(a["neg"], str(-(10 ** 30)))
+        self.assertEqual(a["u"], (1 << 64) - 1)
+        path = os.path.join(self.tmp, "huge.json")
+        svkt.export_chrome_json(path)
+        with open(path, encoding="utf-8") as f:
+            doc = json.load(f)
+        ev = [e for e in doc["traceEvents"] if e.get("name") == "huge"][0]
+        self.assertIsInstance(ev["args"]["big"], str)
+
+    def test_unencodable_record_is_skipped(self):
+        tr = _core.current_tracer()
+        with svkt.zone("good before"):
+            pass
+        # A record that cannot be packed (bypassing the API's normalisation).
+        tr.append((P.REC_ZONE, 1000, tr.thread_ctx().track, tr.thread_ctx().track,
+                   1, 2, 0, 0, 0, "bad", None, None))
+        with svkt.zone("good after"):
+            pass
+        m = self.roundtrip()
+        self.assertTrue(m.zones("good before"))
+        self.assertTrue(m.zones("good after"))
+
+
+class ConnectionTests(TracerTestCase):
+    init_options = {"consumer_stale_s": 5.0, "handshake_timeout_s": 5.0}
+
+    def test_busy_sent_right_after_accept(self):
+        c1 = Consumer(svkt.port())
+        self.addCleanup(c1.close)
+        self.assertTrue(c1.wait_for(history_done))
+        c2 = Consumer(svkt.port(), send_header=False)   # waits for the producer first
+        self.addCleanup(c2.close)
+        t0 = time.monotonic()
+        self.assertTrue(c2.wait_for(lambda m: m.errors, timeout=3, ping_every=None))
+        self.assertLess(time.monotonic() - t0, 3)
+        self.assertEqual(c2.header, (b"SVKT", 1, 0))
+        self.assertEqual(c2.model.errors[0]["code"], P.ERR_BUSY)
+        self.assertTrue(c2.wait_closed(3))
+        c1.ping()
+        self.assertTrue(c1.wait_for(lambda m: m.pongs))   # first consumer unaffected
+
+    def test_outbound_queue_bounded_for_peer_that_pings_but_never_reads(self):
+        tr = _core.current_tracer()
+        old = _server.OUT_HIGH_WATER
+        limit = 64 << 10
+        _server.OUT_HIGH_WATER = limit
+        self.addCleanup(setattr, _server, "OUT_HIGH_WATER", old)
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.addCleanup(s.close)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        s.connect(("127.0.0.1", svkt.port()))
+        s.sendall(b"SVKT" + struct.pack("<HH", 1, 1))
+        ping = struct.pack("<IB", 17, 0x81) + struct.pack("<QQ", 1, 0)
+        burst = ping * 5000
+        s.settimeout(10)
+        for _ in range(30):          # 150k Pings (3 MB) -> would queue 6 MB of Pongs
+            s.sendall(burst)
+        srv = tr.server
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            c = srv._consumer
+            if c is not None and not c.inbuf and time.monotonic() - c.last_rx > 0.2:
+                break
+            time.sleep(0.05)
+        c = srv._consumer
+        self.assertIsNotNone(c, "a pinging consumer must be kept")
+        # history + at most one Pong / ClockSync beyond the limit
+        self.assertLess(c.out_bytes, limit + (256 << 10))
+        self.assertLess(len(c.out), 64)
+
+    def _burst_overflowing_live_queue(self, n=500):
+        """Connects, then records a burst that reaches the live queue in one drain
+        (max_live_records=20). Returns (consumer, t_last_lost_end_upper_bound)."""
+        tr = _core.current_tracer()
+        c = Consumer(svkt.port())
+        self.addCleanup(c.close)
+        self.assertTrue(c.wait_for(history_done))
+        with tr.lock:                # the server cannot drain until the burst is complete
+            for i in range(n):
+                with svkt.zone("burst", i=i):
+                    pass
+            t_burst_end = svkt.now_ticks()
+        deadline = time.monotonic() + 5
+        while len(tr.intake) and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertEqual(len(tr.intake), 0)
+        return c, t_burst_end
+
+    def test_dropped_interval_bounded_by_neighbouring_records(self):
+        # Long stream interval: the gap is still open (no record after it yet)
+        # when the follow-up zone arrives, which then closes it.
+        self.restart(max_live_records=20, stream_interval_ms=300)
+        c, _t = self._burst_overflowing_live_queue()
+        with svkt.zone("after"):
+            pass
+        self.assertTrue(c.wait_for(lambda m: m.dropped and m.zones("after"), timeout=5))
+        burst = c.model.zones("burst")
+        after = c.model.zones("after")[0]
+        d = c.model.dropped[0]
+        self.assertEqual(len(c.model.dropped), 1)
+        self.assertEqual(d["source_track"], after["track"])
+        self.assertEqual(len(burst), 20)
+        self.assertEqual(d["count"], 480)
+        # PROTOCOL 4: end of the last record before the gap / of the first after it.
+        self.assertEqual(d["t_from"], max(z["t_end"] for z in burst))
+        self.assertEqual(d["t_to"], after["t_end"])
+
+    def test_dropped_gap_without_following_record_is_still_reported(self):
+        self.restart(max_live_records=20, stream_interval_ms=10)
+        c, t_burst_end = self._burst_overflowing_live_queue()
+        self.assertTrue(c.wait_for(lambda m: m.dropped, timeout=5, ping_every=0.5))
+        d = c.model.dropped[0]
+        burst = c.model.zones("burst")
+        self.assertEqual(d["count"] + len(burst), 500)
+        self.assertEqual(d["t_from"], max(z["t_end"] for z in burst))
+        # bounded by the latest end of a lost record
+        self.assertGreater(d["t_to"], d["t_from"])
+        self.assertLessEqual(d["t_to"], t_burst_end)
+
+    def test_save_permissions_gate_loopback_and_network_independently(self):
+        from svkt._save import SaveManager
+        self.restart(allow_remote_save=False, allow_remote_save_from_network=True)
+        tr = _core.current_tracer()
+        sm = SaveManager(tr)
+        self.assertIsNotNone(sm.check_peer(True))
+        self.assertIsNone(sm.check_peer(False))
+        c = Consumer(svkt.port())
+        self.addCleanup(c.close)
+        self.assertTrue(c.wait_for(lambda m: m.hello is not None))
+        self.assertTrue(c.model.hello["capabilities"] & P.CAP_SAVE_REQUEST)
+
+
+class TrackChurnTests(TracerTestCase):
+    def test_encoder_forgets_ended_fibers(self):
+        tr = _core.current_tracer()
+        c = Consumer(svkt.port())
+        self.addCleanup(c.close)
+        self.assertTrue(c.wait_for(history_done))
+
+        async def work(i):
+            with svkt.zone("task", i=i):
+                await asyncio.sleep(0)
+
+        async def main():
+            for _ in range(10):
+                await asyncio.gather(*(work(i) for i in range(200)))
+        asyncio.run(main())
+        self.assertTrue(c.wait_for(lambda m: len(m.track_ends) >= 2000, timeout=10, ping_every=0.5))
+        enc = tr.server._consumer.encoder
+        self.assertLess(len(enc._tracks_sent), 100)
+        self.assertLess(len(tr.task_fibers), 10)
+
+    def test_ended_thread_metadata_kept_while_records_are_retained(self):
+        tr = _core.current_tracer()
+        tr.ended_soft_max = 5
+
+        def worker(i):
+            with svkt.zone("short-lived", i=i):
+                pass
+        for i in range(30):
+            th = threading.Thread(target=worker, args=(i,), name="worker-%d" % i)
+            th.start()
+            th.join()
+        gc.collect()
+        tr.drain()
+        m = self.roundtrip()
+        zs = m.zones("short-lived")
+        self.assertEqual(len(zs), 30)
+        for z in zs:
+            t = m.tracks[z["track"]]
+            self.assertEqual(t["track_kind"], P.TRACK_THREAD)
+            self.assertTrue(t["name"].startswith("worker-"), t["name"])
+        tr.ended_hard_max = 10
+        with svkt.zone("trigger"):
+            pass
+        threading.Thread(target=worker, args=(99,)).start()
+        time.sleep(0.2)
+        gc.collect()
+        tr.drain()
+        self.assertLessEqual(len(tr.ended_tracks), 10)
+
+
+class ChromeConformanceTests(TracerTestCase):
+    def test_message_name_truncated_to_80_utf8_bytes_and_origin_is_string(self):
+        text = "é" * 100 + " tail"     # 2 bytes per char
+        svkt.message(text)
+        svkt.message("short")
+        path = os.path.join(self.tmp, "msg.json")
+        svkt.export_chrome_json(path)
+        with open(path, encoding="utf-8") as f:
+            doc = json.load(f)
+        msgs = [e for e in doc["traceEvents"] if e.get("cat") == "message"]
+        long = [e for e in msgs if e["args"]["text"] == text][0]
+        self.assertEqual(long["name"], "é" * 40)
+        self.assertLessEqual(len(long["name"].encode("utf-8")), 80)
+        self.assertEqual([e for e in msgs if e["args"]["text"] == "short"][0]["name"], "short")
+        labels = [e for e in doc["traceEvents"] if e.get("name") == "process_labels"][0]
+        self.assertIsInstance(labels["args"]["svkt_origin_realtime_ns"], str)
+        int(labels["args"]["svkt_origin_realtime_ns"])
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "POSIX registry permissions / interfaces")
+class LinuxDiscoveryTests(TracerTestCase):
+    def test_registry_dir_sticky_world_writable_and_symlink_safe(self):
+        from svkt._discovery import Announcer
+        reg = os.path.join(self.tmp, "registry")
+        tr = _core.current_tracer()
+        tr.cfg.registry_dir = reg
+        a = Announcer(tr)
+        a.interfaces = a._ifaces = []          # no datagrams from this test
+        victim = os.path.join(self.tmp, "victim")
+        with open(victim, "w") as f:
+            f.write("precious")
+        os.makedirs(reg)
+        os.chmod(reg, 0o1777)
+        for name in ("%016x.ann.tmp" % tr.instance_id, "%016x.tmp" % tr.instance_id):
+            os.symlink(victim, os.path.join(reg, name))
+        a.announce(1234, False)
+        with open(victim) as f:
+            self.assertEqual(f.read(), "precious")
+        st = os.lstat(a.registry_path)
+        self.assertTrue(os.path.isfile(a.registry_path) and not os.path.islink(a.registry_path))
+        self.assertEqual(st.st_mode & 0o777, 0o644)
+        a.close()
+        # A directory the producer creates itself: world-writable + sticky.
+        reg2 = os.path.join(self.tmp, "registry2")
+        tr.cfg.registry_dir = reg2
+        b = Announcer(tr)
+        b.interfaces = b._ifaces = []
+        b.announce(1234, False)
+        self.assertEqual(os.stat(reg2).st_mode & 0o7777, 0o1777)
+        b.close()
+
+    def test_default_save_directory_private(self):
+        from svkt import _save
+        import tempfile
+        d = _save.default_save_directory()
+        self.assertEqual(os.path.basename(d), "svkt-%d" % os.geteuid())
+        self.assertEqual(os.path.dirname(d), tempfile.gettempdir())
+        # created 0700; group/other bits are removed from an existing directory
+        mine = os.path.join(self.tmp, "svkt-mine")
+        _save.prepare_save_directory(mine, True)
+        self.assertEqual(os.stat(mine).st_mode & 0o777, 0o700)
+        os.chmod(mine, 0o777)
+        _save.prepare_save_directory(mine, True)
+        self.assertEqual(os.stat(mine).st_mode & 0o777, 0o700)
+        # a planted symbolic link is refused (never followed)
+        target = os.path.join(self.tmp, "elsewhere")
+        os.mkdir(target)
+        link = os.path.join(self.tmp, "svkt-link")
+        os.symlink(target, link)
+        with self.assertRaises(OSError):
+            _save.prepare_save_directory(link, True)
+        # a configured directory is used as-is
+        cfgd = os.path.join(self.tmp, "cfg", "saves")
+        _save.prepare_save_directory(cfgd, False)
+        self.assertTrue(os.path.isdir(cfgd))
+
+    def test_interfaces_enumerated_not_resolved_from_hostname(self):
+        from svkt._discovery import _linux_interfaces, _local_ipv4_addresses
+        ifs = _linux_interfaces()
+        self.assertIsNotNone(ifs)
+        self.assertIn("127.0.0.1", ifs)
+        addrs = _local_ipv4_addresses()
+        self.assertTrue(set(ifs) <= set(addrs))
+
+
+if __name__ == "__main__":
+    unittest.main()

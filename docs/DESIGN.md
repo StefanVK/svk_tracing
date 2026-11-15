@@ -79,7 +79,9 @@ struct Config {
     bool     use_tsc = true;                  // rdtsc when an invariant TSC is available
     bool     allow_remote_save = true;        // SaveRequest from loopback peers
     bool     allow_remote_save_from_network = false;  // SaveRequest from non-loopback peers
-    std::string save_directory;               // default: <temp>/svkt
+    // default: Windows %TEMP%/svkt; POSIX <TMPDIR or /tmp>/svkt-<euid> (created 0700, refused unless it is
+    // a real directory owned by the user). A configured directory is used as-is.
+    std::string save_directory;
     uint32_t save_max_files = 50;
     uint64_t save_max_bytes = 2ull << 30;
     Level    min_level = Level::Detail;       // runtime recording filter
@@ -170,11 +172,21 @@ Memory model (similar to Perfetto's shared-memory buffer / LTTng sub-buffers):
   name, tid) moves to a graveyard ring of `4 × max_threads` (min 256) entries so
   records still in the tiers keep resolving their names. Thread track id =
   `(generation << 20) | slot` (never reused); fiber track ids have bit 62 set.
-  Note: `FlsAlloc` callbacks also fire when a Win32 fiber (`DeleteFiber`) is deleted,
-  so applications using Win32 fibers may see the thread marked dead early.
+  Note: `FlsAlloc` callbacks are per Win32 fiber: they also fire when a fiber
+  holding the value is deleted (`DeleteFiber`), on the deleting thread. The callback
+  acts only on the calling thread's own slot (TLS match) and only if the thread is
+  running the fiber it armed the hook on. Otherwise the owner re-arms the hook on its
+  current fiber at its next chunk switch. Remaining limitations (slot leak, no
+  crash): a thread that exits while running another fiber than the one holding the
+  hook, or that calls `ConvertFiberToThread` after its first event, is not retired.
 * Global state is allocated once and **never destroyed** (no static destructor
   races with detached threads at exit). `shutdown()` / an `atexit` handler stop the
-  server thread.
+  server thread. `shutdown()` and the atexit handler may race; exactly one of them
+  joins or detaches the service thread.
+* **POSIX `fork()`**: every library mutex is held across `fork()`
+  (`pthread_atfork`), so a child never inherits a lock held by another thread.
+  Tracing is disabled for good in the child: no service/server thread, the parent's
+  instance id; `init()` returns false and instrumentation is a no-op.
 
 ### 1.3 Chunks and records
 
@@ -190,8 +202,12 @@ Memory model (similar to Perfetto's shared-memory buffer / LTTng sub-buffers):
   takes the global mutex, closes its chunk (append to tier-0 FIFO) and pops a free
   chunk from the reserve — O(1), no allocation, no syscalls, held for well under a
   microsecond. If the reserve is empty (burst faster than the service thread refills)
-  the thread recycles the oldest unpinned tier-0 chunk itself (demotion, 1.5) —
-  bounded work (one chunk, µs), never ms. Application threads only ever *try* the
+  the thread recycles the oldest unpinned tier-0 chunk itself: an O(1) move, or a
+  demotion copying at most 64 KiB of records (`kAppDemoteMaxBytes`; with larger
+  chunk sizes such chunks are left to the service thread and the thread drops the
+  oldest chunk of the highest non-empty tier instead, counted in
+  `events_discarded` / `chunks_dropped`) — bounded work independent of
+  `chunk_size`, never ms. Application threads only ever *try* the
   per-tier demotion mutexes; if one is busy they drop the oldest chunk of the
   highest non-empty tier instead of waiting (counted in `events_discarded`). Only if
   nothing at all can be recycled is the event dropped (`events_dropped_no_chunk`).
@@ -199,7 +215,11 @@ Memory model (similar to Perfetto's shared-memory buffer / LTTng sub-buffers):
   futexes let the bulk users (service thread, snapshots) starve application threads
   for milliseconds. Application threads spin briefly (≈512 pauses), then block, and
   announce themselves as waiters; bulk users take a `BulkLock` that yields while an
-  application thread waits.
+  application thread waits. Fair acquisition does not bound hold time: bulk users
+  (service, snapshot, streamer, track lookups) walk FIFOs and tables in batches of at
+  most a few hundred entries per hold and end a batch early when an application
+  thread waits (`PoolMutex::app_waiting()`). Whether a demotion is still copying
+  records is an O(1) counter (`recycles_in_flight`), not a scan of the chunk headers.
 * **Reentrancy**: a per-thread `in_write` flag (with signal fence) guards record
   appends; a re-entrant call (signal handler, APC) drops its event
   (`events_dropped_reentrant`).
@@ -263,7 +283,11 @@ are kept for `TierCoverage`). The last tier simply drops its oldest chunk.
   count and the end-time range. A chunk whose records **all** qualify for the next
   tier **moves whole** into that tier's FIFO (same generation, bytes and owner; the
   next tier's demotion chunk is closed first to keep order) — consumers must expect
-  a tier-0 chunk to reappear in tier 1 unchanged. A chunk with **no** qualifying
+  a tier-0 chunk to reappear in tier 1 unchanged. It is moved whole only if it is at
+  least 3/4 full and the next tier's demotion chunk is empty or at least half full;
+  otherwise its records are compacted into the demotion chunk, so sparse chunks
+  (idle / short-lived threads) do not consume the next tier's budget. (An
+  application thread that may not copy the chunk, see 1.3, still moves it.) A chunk with **no** qualifying
   record is discarded without taking the next tier's mutex. Tiers still hold only
   qualifying levels.
 
@@ -335,6 +359,14 @@ exports so they never stall streaming.
   pinging but stops reading (full queue) is kept connected; the connection is closed
   only when sends make no progress for 5 s **and** the peer has been silent for 5 s,
   or on the 10 s heartbeat timeout.
+* Output queued per connection is bounded (8 MiB not yet accepted by the socket):
+  above it ClockSync, OpenZone sets and TrackDef/TrackEnd wait and Pong/Response are
+  dropped (`control_replies_dropped`). Consumer messages up to 128 KiB are buffered;
+  larger ones (up to the 16 MiB framing limit) are skipped unread. The server loop has
+  an exception boundary per iteration (a failure drops the connection, never the
+  process), and `accept` backs off on descriptor exhaustion (EMFILE/ENFILE/ENOBUFS).
+* The default save directory is `%TEMP%\svkt` (Windows) or `<TMPDIR or /tmp>/svkt-<euid>`
+  (POSIX, created 0700 and refused unless it is a real directory owned by the user).
 * Implementation: `src/client/server.cpp` (listener, connection, save worker
   "svkt-save"), `streamer.cpp` (socket-independent history/live/recovery algorithm,
   documented in `streamer.hpp`), `discovery.cpp`, `net.cpp` (Winsock / BSD sockets,
@@ -386,6 +418,13 @@ exports so they never stall streaming.
 * As implemented, `TracedPromise` also records one **lifetime zone** per coroutine
   (depth 0 on its fiber track, named after the fiber), so zones inside the
   coroutine sit at depth ≥ 1 and waker-flow ends always have a zone to bind to.
+* Destroying a `Fiber` that is still entered on the calling thread leaves it (also
+  below other entered fibers; the slices still nest). Destroying it while it is
+  entered on another thread is a usage error. `TracedPromise`: if
+  `unhandled_exception()` rethrows, `final_suspend` is never evaluated; the fiber is
+  left when the frame is destroyed (on the thread the exception escaped on), and the
+  lifetime zone ends at destruction. A coroutine destroyed while suspended likewise
+  ends its lifetime zone at destruction.
   Because of the leave protocol, a `note_wake()` made by an executor *inside*
   `await_suspend` binds its flow begin to the thread's current zone. The pending
   waker flow id lives in `Context::wake_flow`.
@@ -461,8 +500,20 @@ Used by the viewer and CLI; no GUI dependency.
   * Per-name statistics computed over a requested time range (visible or
     selected), keyed by name text; a background-friendly incremental global table
     is a convenience, not authoritative.
-  * Memory budget (configurable): when exceeded during live capture, evict whole
-    oldest chunks below a level threshold first (mirrors producer tiers), then oldest.
+  * Memory budget (configurable): when exceeded during live capture, eviction
+    removes the oldest block of a lane or series, lowest level first, then oldest.
+    The newest block of a lane stays while its track is alive; tracks that ended
+    (TrackEnd) can be evicted completely. A track's `evicted_before` marks the time
+    before which its data may be incomplete (some depths can still be complete).
+    Flow points stay while the zone or instant they bind to is retained. Budget
+    checks are throttled; if nothing more is evictable, the check backs off until
+    the model grows. Track objects, string/location tables and the flow map are not
+    reclaimed (retiring tracks would renumber global track indices).
+  * Dropped ranges per thread are kept sorted and merged (overlapping or adjacent
+    ranges combine, counts add up; a range with one unknown end becomes a point at
+    its known end). TierCoverage received from a connection is clipped against the
+    spans the stream already received live, and ranges of different connections
+    are not joined across the gap between them.
   * LOD helpers: `visible_range(lane, t0, t1)` via binary search over blocks then
     within block; iteration that merges zones narrower than a ns-per-pixel threshold
     into collapsed runs by jumping with binary search (O(pixels · log n)).
@@ -554,10 +605,18 @@ As implemented: all threads share **one** set of tier deques (capacities in reco
 default `[(100000, DETAIL), (50000, NORMAL), (25000, IMPORTANT)]`; a full tier
 demotes its oldest record to the next tier if its level qualifies, else counts it as
 discarded). Application threads only append to a lock-free intake deque (the small
-per-thread-ish buffer); the server thread moves the intake into the shared tiers under
-one lock every stream interval (an appending thread does it itself past 8192 pending
-records). Snapshots, live streaming and stats drain the intake inside the same
-critical section, so history and live data split the record stream exactly. Ticks are
+per-thread-ish buffer); the server thread moves the intake into the shared tiers every
+stream interval in batches of 1024 records, releasing the lock between batches. Past
+8192 pending records an appending thread helps, but only with a non-blocking
+try-acquire and at most 64 records, so application threads never wait for the tier
+lock (and a re-entrant call from a finalizer or signal handler never deadlocks).
+Thread/fiber registration and track ends are lock-free (processed by the drain).
+Records store args/flows as flat tuples and tiers keep frozen chunks of records, so
+the garbage collector does not visit every retained record. Snapshots, live
+streaming and stats finish draining the intake before they read, so history and live
+data split the record stream exactly. Native threads not started by `threading`
+share one track per OS thread id. The default save directory follows the C++ client
+(1.7). Ticks are
 `perf_counter_ns` (identity clock), so consumers never need to hold Python records back.
 
 ## 6. Performance targets

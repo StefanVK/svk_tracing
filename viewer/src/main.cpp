@@ -548,6 +548,12 @@ int run_screenshot(GLFWwindow* window, App& app, const Options& o) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // UTF-8 arguments (Windows: re-read from the wide command line; paths go to open_file_utf8).
+    std::vector<std::string> args = svkt::reader::utf8_args(argc, argv);
+    std::vector<char*> argp;
+    for (std::string& a : args) argp.push_back(a.data());
+    argp.push_back(nullptr);
+    argv = argp.data();
     Options o;
     if (!parse_args(argc, argv, o)) return 2;
     const bool automated = o.selftest || !o.screenshot.empty();
