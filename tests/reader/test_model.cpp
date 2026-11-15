@@ -1,0 +1,702 @@
+// TraceModel: lanes, duplicates, overflow, late data, history, reconnect merge, open zones, fibers, flows, stats,
+// eviction, counters, alignment rules.
+#include "builder.hpp"
+
+#include <doctest/doctest.h>
+#include <svkt/reader/model.hpp>
+#include <svkt/reader/platform.hpp>
+
+#include <algorithm>
+#include <cstdlib>
+#include <random>
+
+using namespace svkt::reader;
+using svkt::test::Builder;
+using svkt::test::TestArg;
+namespace P = svkt::proto;
+
+namespace {
+
+constexpr uint64_t kReal = 1700000000000000000ull;
+
+// Identity clock (ticks == mono ns), foreign clock domain unless told otherwise.
+Builder preamble(uint64_t instance = 1, const std::string& domain = "test-domain", uint64_t real = kReal) {
+    Builder b;
+    b.hello(instance, 1.0, domain);
+    b.clock(1000, 1000, real + 1000);
+    b.clock(1000000000000ull, 1000000000000ull, real + 1000000000000ull);
+    b.str(1, "outer");
+    b.str(2, "inner");
+    b.str(3, "leaf");
+    b.str(4, "main");
+    b.loc(1, 1, 0, 0, 10, 0, 2);
+    b.loc(2, 2, 0, 0, 20, 0x123456, 1);
+    b.loc(3, 3, 0, 0, 30, 0, 0);
+    b.track(100, P::TrackKind::Thread, "main", 1);
+    b.track(200, P::TrackKind::Thread, "worker", 2);
+    return b;
+}
+
+void ingest(TraceModel& m, const Builder& b, SourceId* sid = nullptr) {
+    SourceId s = m.add_manual_source("test");
+    m.feed(s, 0, b.out.data(), b.out.size());
+    m.end_manual_source(s);
+    m.ingest_all();
+    if (sid) *sid = s;
+}
+
+std::vector<Zone> lane_zones(const ZoneLane& l) {
+    std::vector<Zone> v;
+    for (const auto& b : l.blocks()) v.insert(v.end(), b.z.begin(), b.z.end());
+    return v;
+}
+
+const Track& T(const TraceModel& m, uint64_t id, uint32_t stream = 0) {
+    const Track* t = m.find_track(stream, id);
+    REQUIRE(t != nullptr);
+    return *t;
+}
+
+}  // namespace
+
+TEST_CASE("model: live zones out of order are sorted; duplicates dropped") {
+    Builder b = preamble();
+    // Live (no history): depth 0 zones arrive in reverse order, plus duplicates (exact and 300 ns drift).
+    for (int i = 9; i >= 0; --i) b.zone_msg(100, 0, 1, 0, 10000 + i * 1000, 10000 + i * 1000 + 500);
+    b.zone_msg(100, 0, 1, 0, 13000, 13500);            // exact duplicate
+    b.zone_msg(100, 0, 1, 0, 14000 + 300, 14500 + 300);  // duplicate within tolerance
+    TraceModel m;
+    ingest(m, b);
+    const Track& t = T(m, 100);
+    REQUIRE(t.lanes().size() == 1);
+    auto z = lane_zones(t.lanes()[0]);
+    REQUIRE(z.size() == 10);
+    for (size_t i = 0; i < z.size(); ++i) CHECK(z[i].begin == int64_t(10000 + i * 1000));
+    CHECK(m.stream(0).duplicates_dropped() == 2);
+    CHECK(t.overflow_lanes().empty());
+    CHECK(m.zone_name(z[0]) == "outer");
+}
+
+TEST_CASE("model: overlaps at equal depth and CROSS_CONTEXT zones go to overflow rows") {
+    Builder b = preamble();
+    b.zone_msg(100, 0, 1, 0, 1000, 5000);
+    b.zone_msg(100, 0, 1, 0, 4000, 8000);   // overlaps the first
+    b.zone_msg(100, 0, 1, 0, 2500, 4200);   // overlaps both -> second overflow row
+    b.zone_msg(100, 0, 1, 0, 9000, 9500);   // fine
+    b.zone_msg(100, 1, 2, 0, 1200, 1300, P::flags::CrossContext);
+    TraceModel m;
+    ingest(m, b);
+    const Track& t = T(m, 100);
+    CHECK(lane_zones(t.lanes()[0]).size() == 2);
+    REQUIRE(t.overflow_lanes().size() >= 2);
+    size_t total_overflow = 0;
+    for (const auto& l : t.overflow_lanes()) {
+        auto v = lane_zones(l);
+        total_overflow += v.size();
+        // Each overflow row keeps the non-overlap invariant.
+        for (size_t i = 1; i < v.size(); ++i) CHECK(v[i].begin >= v[i - 1].end);
+        CHECK_FALSE(l.may_overlap());
+    }
+    CHECK(total_overflow == 3);
+    CHECK(m.stream(0).overflow_count() == 3);
+    CHECK(t.zone_count() == 5);
+}
+
+TEST_CASE("model: live late buffer merges late zones into place") {
+    Builder b = preamble();
+    for (int i = 0; i < 100; ++i) b.zone_msg(100, 0, 1, 0, 1000000 + i * 10000, 1000000 + i * 10000 + 5000);
+    TraceModel m;
+    SourceId s = m.add_manual_source("live");
+    m.feed(s, 0, b.out.data(), b.out.size());
+    m.ingest();
+    CHECK(T(m, 100).zone_count() == 100);
+    Builder late;
+    late.zone_msg(100, 0, 1, 0, 1000000 + 50 * 10000 + 6000, 1000000 + 50 * 10000 + 8000);  // fits in a gap
+    late.zone_msg(100, 0, 1, 0, 1000000 + 20 * 10000 + 1000, 1000000 + 20 * 10000 + 2000);  // overlaps -> overflow
+    late.zone_msg(100, 0, 1, 0, 500, 600);                                                  // before everything
+    m.feed(s, 0, late.out.data(), late.out.size());
+    m.ingest();
+    const Track& t = T(m, 100);
+    auto z = lane_zones(t.lanes()[0]);
+    CHECK(z.size() == 102);
+    CHECK(std::is_sorted(z.begin(), z.end(), [](const Zone& a, const Zone& c) { return a.begin < c.begin; }));
+    CHECK(z.front().begin == 500);
+    CHECK(t.overflow_lanes().size() == 1);
+}
+
+TEST_CASE("model: history is merged once at HistoryEnd") {
+    Builder b = preamble();
+    b.history_begin(0);
+    std::vector<int> order(200);
+    for (int i = 0; i < 200; ++i) order[i] = i;
+    std::shuffle(order.begin(), order.end(), std::mt19937(7));
+    for (int i : order) b.zone_msg(100, 0, 1, 0, 1000 + i * 100, 1000 + i * 100 + 50);
+    Builder end;
+    end.history_end();
+    TraceModel m;
+    SourceId s = m.add_manual_source("hist");
+    m.feed(s, 0, b.out.data(), b.out.size());
+    m.ingest();
+    // Still inside the history: nothing merged into the lanes yet.
+    CHECK(T(m, 100).lanes()[0].size() == 0);
+    m.feed(s, 0, end.out.data(), end.out.size());
+    m.ingest();
+    auto z = lane_zones(T(m, 100).lanes()[0]);
+    REQUIRE(z.size() == 200);
+    for (size_t i = 1; i < z.size(); ++i) CHECK(z[i].begin > z[i - 1].begin);
+    CHECK(m.stream(0).history_complete);
+}
+
+TEST_CASE("model: reconnect to the same instance merges, ids are per connection, text is the key") {
+    Builder a = preamble(77);
+    a.history_begin(0);
+    for (int i = 0; i < 50; ++i) a.zone_msg(100, 0, 1, 0, 1000 + i * 100, 1000 + i * 100 + 50);
+    a.history_end();
+    // Second connection: different string/loc ids for the same texts, overlapping history + new zones.
+    Builder c;
+    c.hello(77, 1.0, "test-domain");
+    c.clock(1000, 1000, kReal + 1000);
+    c.str(9, "outer");
+    c.loc(5, 9, 0, 0, 10, 0, 2);
+    c.history_begin(0);
+    for (int i = 25; i < 80; ++i) c.zone_msg(100, 0, 5, 0, 1000 + i * 100, 1000 + i * 100 + 50);
+    c.history_end();
+    TraceModel m;
+    ingest(m, a);
+    ingest(m, c);
+    REQUIRE(m.streams().size() == 1);
+    const Track& t = T(m, 100);
+    auto z = lane_zones(t.lanes()[0]);
+    CHECK(z.size() == 80);
+    CHECK(t.overflow_lanes().empty());
+    CHECK(m.stream(0).duplicates_dropped() == 25);
+    // Both connections' locations resolve to the same interned location.
+    CHECK(z[10].loc == z[70].loc);
+    CHECK(m.stream(0).sources.size() == 1);
+}
+
+TEST_CASE("model: late string / location definitions resolve placeholders") {
+    Builder b;
+    b.hello(3);
+    b.clock(0, 0, kReal);
+    b.zone_msg(100, 0, 7, 0, 100, 200);   // loc 7 unknown yet
+    b.zone_msg(100, 1, 1, 5, 120, 150);   // name 5 unknown yet, loc 1 unknown
+    TraceModel m;
+    SourceId s = m.add_manual_source("p");
+    m.feed(s, 0, b.out.data(), b.out.size());
+    m.ingest();
+    const Track& t = T(m, 100);
+    Zone z0 = lane_zones(t.lanes()[0])[0], z1 = lane_zones(t.lanes()[1])[0];
+    CHECK(m.zone_name(z0) == "<loc 7>");
+    CHECK(m.zone_name(z1) == "<str 5>");
+    CHECK(t.name == "track 0x64");
+    Builder d;
+    d.str(5, "late name");
+    d.str(6, "loc name");
+    d.loc(7, 6, 0, 0, 1, 0xABCDEF, 1);
+    d.track(100, P::TrackKind::Thread, "named later");
+    m.feed(s, 0, d.out.data(), d.out.size());
+    m.ingest();
+    CHECK(m.zone_name(z0) == "loc name");
+    CHECK(m.zone_name(z1) == "late name");
+    CHECK(m.zone_color(z0) == 0xABCDEF);
+    CHECK(t.name == "named later");
+}
+
+TEST_CASE("model: open zones are provisional, replaced per set and superseded by real zones") {
+    Builder b = preamble();
+    b.begin_events(100);
+    b.open_zone(2, 0, 1, 0, 1000);
+    b.open_zone(1, 1, 2, 0, 1100);
+    b.open_zone(0, 2, 3, 0, 1200);
+    b.end_events();
+    TraceModel m;
+    SourceId s = m.add_manual_source("p");
+    m.feed(s, 0, b.out.data(), b.out.size());
+    m.ingest();
+    CHECK(T(m, 100).open_zones().size() == 3);
+    CHECK(T(m, 100).open_zones()[0].end == kTimeMax);
+    // The depth-2 zone completes.
+    Builder c;
+    c.zone_msg(100, 2, 3, 0, 1200, 1300);
+    m.feed(s, 0, c.out.data(), c.out.size());
+    m.ingest();
+    CHECK(T(m, 100).open_zones().size() == 2);
+    // A new set replaces the previous one completely.
+    Builder d;
+    d.begin_events(100);
+    d.open_zone(2, 0, 1, 0, 1000);
+    d.open_zone(1, 1, 2, 0, 1400);
+    d.end_events();
+    m.feed(s, 0, d.out.data(), d.out.size());
+    m.ingest();
+    REQUIRE(T(m, 100).open_zones().size() == 2);
+    CHECK(T(m, 100).open_zones()[1].begin == 1400);
+    // zone_at sees open zones.
+    ZoneRef r = m.zone_at(T(m, 100).index, 1500);
+    CHECK(r.lane == ZoneRef::kOpenLane);
+    CHECK(r.begin == 1400);
+}
+
+TEST_CASE("model: fiber slices live in the thread's lanes and link to the fiber track") {
+    Builder b = preamble();
+    b.track(900, P::TrackKind::Fiber, "conn 7", 0, 200);
+    b.begin_events(200);
+    b.zone(1, 0, 1, 0, 1000, 9000);
+    b.fiber_slice(900, 1, 2000, 3000);
+    b.end_events();
+    b.begin_events(900);
+    b.zone(1, 0, 2, 0, 2100, 2900);
+    b.end_events();
+    TraceModel m;
+    ingest(m, b);
+    const Track& w = T(m, 200);
+    REQUIRE(w.lanes().size() == 2);
+    Zone fs = lane_zones(w.lanes()[1])[0];
+    CHECK((fs.flags & zflags::FiberSlice) != 0);
+    CHECK(m.zone_name(fs) == "conn 7");
+    CHECK(m.track(fs.loc).is_fiber());
+    CHECK(T(m, 900).zone_count() == 1);
+}
+
+TEST_CASE("model: flows bind lazily (zone-bound, innermost, explicit depth, open zone, unbound)") {
+    Builder b = preamble();
+    const uint64_t F1 = P::make_flow_id(1, 1), F2 = P::make_flow_id(1, 2), F3 = P::make_flow_id(1, 3);
+    b.begin_events(100);
+    b.zone(1, 1, 2, 0, 1100, 1200, {{1, F1}});  // begin, bound to this zone
+    b.zone(1, 0, 1, 0, 1000, 2000);
+    b.end_events();
+    b.begin_events(200);
+    b.zone(1, 2, 3, 0, 5200, 5300);
+    b.zone(1, 1, 2, 0, 5100, 5900);
+    b.zone(1, 0, 1, 0, 5000, 6000);
+    b.flow(3, F1, 5250);                // end: innermost -> depth-2 leaf
+    b.flow(2, F1, 5150, 0);             // step: explicit depth 0
+    b.flow(1, F2, 7000);                // outside any zone -> unbound
+    b.open_zone(1, 0, 1, 0, 8000);
+    b.end_events();
+    b.begin_events(200);
+    b.flow(3, F3, 8500);                // binds to the open zone
+    b.end_events();
+    TraceModel m;
+    ingest(m, b);
+    auto chain = m.flow_chain(F1);
+    REQUIRE(chain.size() == 3);
+    CHECK(chain[0].phase == 1);
+    CHECK(chain[0].bound);
+    CHECK(chain[0].zone.lane == 1);
+    CHECK(chain[1].phase == 2);
+    CHECK(chain[1].zone.lane == 0);
+    CHECK(chain[2].phase == 3);
+    CHECK(chain[2].bound);
+    CHECK(chain[2].zone.lane == 2);
+    CHECK(chain[2].zone.begin == 5200);
+    auto c2 = m.flow_chain(F2);
+    REQUIRE(c2.size() == 1);
+    CHECK_FALSE(c2[0].bound);
+    auto c3 = m.flow_chain(F3);
+    REQUIRE(c3.size() == 1);
+    CHECK(c3[0].zone.lane == ZoneRef::kOpenLane);
+    // zone_flows: the leaf on track 200 has F1 (standalone end), the zone on track 100 carries it in its block.
+    uint32_t t200 = T(m, 200).index, t100 = T(m, 100).index;
+    auto ids = m.zone_flows(ZoneRef{t200, 2, 5200});
+    REQUIRE(ids.size() == 1);
+    CHECK(ids[0] == F1);
+    CHECK(m.zone_flows(ZoneRef{t100, 1, 1100}) == std::vector<uint64_t>{F1});
+    CHECK(m.zone_flows(ZoneRef{t200, 1, 5100}).empty());
+    auto in_range = m.flows_in_range(kTimeMin, kTimeMax);
+    CHECK(in_range.size() == 3);
+    // Phase order wins over time order (cross-host clock error must not reverse arrows).
+    Builder c = preamble(2);
+    const uint64_t F4 = P::make_flow_id(2, 1);
+    c.begin_events(100);
+    c.flow(3, F4, 100);
+    c.flow(1, F4, 900);
+    c.end_events();
+    TraceModel m2;
+    ingest(m2, c);
+    auto c4 = m2.flow_chain(F4);
+    REQUIRE(c4.size() == 2);
+    CHECK(c4[0].phase == 1);
+    CHECK(c4[1].phase == 3);
+}
+
+TEST_CASE("model: args payloads are stored and decoded") {
+    Builder b = preamble();
+    b.str(10, "key_i");
+    b.str(11, "key_s");
+    b.str(12, "interned value");
+    b.begin_events(100);
+    b.zone(1, 0, 1, 0, 100, 200, {}, {TestArg::I(10, -42), TestArg::S(11, "inline"), TestArg::Id(11, 12),
+                                      TestArg::F(10, 1.5), TestArg::B(11, true), TestArg::U(10, 1ull << 60)});
+    b.instant(1, 0, 3, 150, {}, {TestArg::I(10, 7)});
+    b.end_events();
+    TraceModel m;
+    ingest(m, b);
+    const Track& t = T(m, 100);
+    Zone z = lane_zones(t.lanes()[0])[0];
+    REQUIRE(z.payload != 0);
+    Payload p = m.payload(0, z.payload);
+    REQUIRE(p.args.size() == 6);
+    CHECK(p.args[0].key == "key_i");
+    CHECK(p.args[0].i == -42);
+    CHECK(p.args[1].s == "inline");
+    CHECK(p.args[2].s == "interned value");
+    CHECK(p.args[3].f == 1.5);
+    CHECK(p.args[4].b);
+    CHECK(p.args[5].u == (1ull << 60));
+    CHECK(format_arg_value(p.args[0]) == "-42");
+    REQUIRE(t.instants().size() == 1);
+    CHECK(m.payload(0, t.instants()[0].payload).args.size() == 1);
+}
+
+TEST_CASE("model: range statistics are keyed by name text across streams") {
+    Builder a = preamble(1);
+    a.zone_msg(100, 0, 1, 0, 1000, 2000);  // outer 1000
+    a.zone_msg(100, 0, 1, 0, 3000, 6000);  // outer 3000
+    a.zone_msg(100, 1, 2, 0, 3500, 4000);  // inner 500
+    Builder c;
+    c.hello(2, 1.0, "test-domain");
+    c.clock(1000, 1000, kReal + 1000);
+    c.str(40, "outer");  // same text, different id
+    c.loc(41, 40);
+    c.zone_msg(300, 0, 41, 0, 1000, 1500);
+    TraceModel m;
+    ingest(m, a);
+    ingest(m, c);
+    REQUIRE(m.streams().size() == 2);
+    // Both streams share the same domain + realtime: aligned to each other exactly.
+    CHECK(m.stream(0).alignment.offset_ns == m.stream(1).alignment.offset_ns);
+    const Stream& s0 = m.stream(0);
+    auto st = m.range_statistics(s0.to_timeline(0), s0.to_timeline(100000));
+    REQUIRE(st.size() == 2);
+    CHECK(st[0].name == "outer");
+    CHECK(st[0].count == 3);
+    CHECK(st[0].total_ns == 4500);
+    CHECK(st[0].min_ns == 500);
+    CHECK(st[0].max_ns == 3000);
+    CHECK(st[1].name == "inner");
+    StatsOptions o;
+    o.clip = true;
+    auto clipped = m.range_statistics(s0.to_timeline(1500), s0.to_timeline(3500), o);
+    REQUIRE(!clipped.empty());
+    CHECK(clipped[0].name == "outer");
+    CHECK(clipped[0].total_ns == 500 + 500);  // [1500,2000] + [3000,3500]
+    o = {};
+    o.filter = "INN";
+    auto f = m.range_statistics(kTimeMin, kTimeMax, o);
+    REQUIRE(f.size() == 1);
+    CHECK(f[0].name == "inner");
+}
+
+TEST_CASE("model: counters, messages, frames, dropped, tiers, track end") {
+    Builder b = preamble();
+    b.str(20, "queue");
+    b.str(21, "camera");
+    b.begin_events(100);
+    for (int i = 0; i < 10000; ++i) b.counter(20, 1000 + uint64_t(i) * 10, double((i * 37) % 101));
+    b.message(5000, "hello log", 0xff0000, 2);
+    b.frame(21, 1000);
+    b.frame(21, 2000);
+    b.end_events();
+    b.dropped(100, 55, 3000, 4000);
+    b.tier(100, 1, 1, 100, 900, 5);
+    b.track_end(100, 200000);
+    TraceModel m;
+    ingest(m, b);
+    const Stream& s = m.stream(0);
+    REQUIRE(s.counters().size() == 1);
+    const CounterSeries& c = s.counters()[0];
+    CHECK(c.samples().size() == 10000);
+    CHECK(c.min_value() == 0);
+    CHECK(c.max_value() == 100);
+    // LOD vs brute force: every bucket's min/max equals the exact min/max of its samples.
+    std::vector<CounterSample> all;
+    for (const auto& blk : c.samples().blocks()) all.insert(all.end(), blk.begin(), blk.end());
+    for (int64_t bucket : {7, 100, 640, 5000, 100000}) {
+        uint64_t total = 0;
+        c.for_each_lod(1000, 1000 + 10000 * 10, bucket,
+                       [&](int64_t tf, int64_t tt, double mn, double mx, double, double, uint64_t n) {
+                           double emn = 1e300, emx = -1e300;
+                           uint64_t cnt = 0;
+                           for (const auto& smp : all)
+                               if (smp.t >= tf && smp.t <= tt) {
+                                   emn = std::min(emn, smp.v);
+                                   emx = std::max(emx, smp.v);
+                                   ++cnt;
+                               }
+                           CHECK(cnt == n);
+                           CHECK(mn == emn);
+                           CHECK(mx == emx);
+                           total += n;
+                       });
+        CHECK(total == 10000);
+    }
+    REQUIRE(s.messages().size() == 1);
+    CHECK(m.message_text(0, s.messages()[0]) == "hello log");
+    REQUIRE(s.frame_sets().size() == 1);
+    CHECK(m.str(s.frame_sets()[0].name) == "camera");
+    CHECK(s.frame_sets()[0].marks.size() == 2);
+    const Track& t = T(m, 100);
+    REQUIRE(t.dropped().size() == 1);
+    CHECK(t.dropped()[0].count == 55);
+    CHECK(s.dropped_count() == 55);
+    REQUIRE(t.tier_coverage().size() == 1);
+    CHECK(t.tier_coverage()[0].min_level == 1);
+    CHECK(t.t_end == 200000);
+}
+
+TEST_CASE("model: memory budget eviction removes oldest low-level blocks first") {
+    Builder b = preamble();
+    // Track 100: 4 blocks of Detail zones (old) ; track 200: 4 blocks of Critical zones (older still).
+    const int N = int(ZoneLane::kBlockZones) * 4;
+    b.begin_events(200);
+    for (int i = 0; i < N; ++i) b.zone(3, 0, 1, 0, 1000 + uint64_t(i) * 100, 1000 + uint64_t(i) * 100 + 50);
+    b.end_events();
+    b.begin_events(100);
+    for (int i = 0; i < N; ++i) {
+        if (i % 2000 == 0) {
+            b.end_events();
+            b.begin_events(100);
+        }
+        b.zone(0, 0, 3, 0, 100000000 + uint64_t(i) * 100, 100000000 + uint64_t(i) * 100 + 50, {}, {TestArg::I(4, i)});
+    }
+    b.end_events();
+    TraceModel m;
+    ingest(m, b);
+    const Track& det = T(m, 100);
+    const Track& crit = T(m, 200);
+    CHECK(det.zone_count() == uint64_t(N));
+    size_t before = m.memory_usage();
+    size_t freed = m.evict_to(before - 2 * ZoneLane::kBlockZones * sizeof(Zone));
+    CHECK(freed > 0);
+    // Detail blocks go first even though the Critical ones are older.
+    CHECK(det.zone_count() < uint64_t(N));
+    CHECK(crit.zone_count() == uint64_t(N));
+    CHECK(det.evicted_before() > kTimeMin);
+    CHECK(m.memory_usage() < before);
+    // Evicting much more also takes Critical blocks, but always keeps the newest block of each lane.
+    m.evict_to(0);
+    CHECK(det.lanes()[0].blocks().size() == 1);
+    CHECK(crit.lanes()[0].blocks().size() == 1);
+}
+
+TEST_CASE("model: alignment rules (same domain, realtime agreement, files, foreign domains)") {
+    const std::string& local = local_clock_domain_id();
+    const int64_t lrt = local_realtime_offset_ns();
+    SUBCASE("same clock domain as the consumer -> offset 0") {
+        if (local.empty()) return;  // unknown platform domain: nothing to test
+        Builder b;
+        b.hello(1, 1.0, local);
+        b.clock(5000, 5000, uint64_t(5000 + lrt));
+        b.zone_msg(1, 0, 0, 0, 6000, 7000);
+        TraceModel m;
+        ingest(m, b);
+        CHECK(m.stream(0).alignment.method == P::AlignMethod::SameDomain);
+        CHECK(m.stream(0).alignment.offset_ns == 0);
+        CHECK_FALSE(m.stream(0).alignment.approximate);
+    }
+    SUBCASE("same domain id but realtime offsets disagree by > 50 ms -> realtime fallback") {
+        if (local.empty()) return;
+        Builder b;
+        b.hello(1, 1.0, local);
+        b.clock(5000, 5000, uint64_t(5000 + lrt + 200000000));
+        TraceModel m;
+        ingest(m, b);
+        CHECK(m.stream(0).alignment.method == P::AlignMethod::Realtime);
+        CHECK(m.stream(0).alignment.approximate);
+        CHECK(std::llabs(m.stream(0).alignment.offset_ns - (-200000000)) < 1000000);
+    }
+    SUBCASE("foreign domain: realtime fallback, a second stream of that domain aligns exactly to the first") {
+        Builder a;
+        a.hello(1, 1.0, "far-away");
+        a.clock(0, 0, kReal);
+        Builder c;
+        c.hello(2, 1.0, "far-away");
+        c.clock(0, 500, kReal + 500 + 10000000);  // realtime offset differs by 10 ms (< 50 ms)
+        TraceModel m;
+        ingest(m, a);
+        ingest(m, c);
+        CHECK(m.stream(0).alignment.method == P::AlignMethod::Realtime);
+        CHECK(std::llabs(m.stream(0).alignment.offset_ns - realtime_alignment_offset(int64_t(kReal), lrt)) < 1000000);
+        CHECK(m.stream(1).alignment.method == P::AlignMethod::SameDomain);
+        CHECK(m.stream(1).alignment.offset_ns == m.stream(0).alignment.offset_ns);
+        CHECK(m.stream(1).alignment.final);
+    }
+    SUBCASE("file StreamAlignment and TimeOffset records are applied") {
+        Builder b;
+        b.hello(1, 1.0, "x");
+        b.clock(0, 0, kReal);
+        b.zone_msg(1, 0, 0, 0, 1000, 2000);
+        b.stream_alignment(1, 5000, 40);
+        b.time_offset(-300);
+        TraceModel m;
+        m.add_file_image(b.file_image(), "img");
+        m.ingest_all();
+        const Stream& s = m.stream(0);
+        CHECK(s.alignment.method == P::AlignMethod::Ping);
+        CHECK(s.alignment.from_file);
+        CHECK(s.alignment.offset_ns == 5000);
+        CHECK(s.user_offset_ns == -300);
+        CHECK(s.to_timeline(1000) == 1000 - 5000 - 300);
+        CHECK(s.to_local(s.to_timeline(1234)) == 1234);
+    }
+    SUBCASE("manual alignment and reset") {
+        Builder b;
+        b.hello(1, 1.0, "x");
+        b.clock(0, 0, kReal);
+        TraceModel m;
+        ingest(m, b);
+        m.set_manual_alignment(0, 777);
+        CHECK(m.stream(0).alignment.method == P::AlignMethod::Manual);
+        m.ingest();
+        CHECK(m.stream(0).alignment.offset_ns == 777);
+        m.reset_alignment(0);
+        CHECK(m.stream(0).alignment.method == P::AlignMethod::Realtime);
+    }
+}
+
+TEST_CASE("model: data before Hello goes to an anonymous stream that the Hello adopts") {
+    Builder b;
+    b.zone_msg(5, 0, 0, 0, 10, 20);
+    b.hello(99, 1.0, "d", 4, "late-hello");
+    TraceModel m;
+    ingest(m, b);
+    REQUIRE(m.streams().size() == 1);
+    CHECK(m.stream(0).info.process_name == "late-hello");
+    CHECK(m.stream(0).zone_count() == 1);
+}
+
+TEST_CASE("model: tight loops (same name closer than the dedupe tolerance) are not mistaken for duplicates") {
+    Builder b = preamble();
+    b.begin_events(100);
+    for (int i = 0; i < 1000; ++i) b.zone(0, 0, 3, 0, 1000 + uint64_t(i) * 100, 1000 + uint64_t(i) * 100 + 60);
+    for (int i = 0; i < 1000; ++i) b.instant(0, 3, 0, 500000 + uint64_t(i) * 50);
+    b.end_events();
+    // A reconnect re-sends part of it with 20 ns mapping drift: those are duplicates.
+    Builder c;
+    c.hello(1, 1.0, "test-domain");
+    c.clock(1000, 1000, kReal + 1000);
+    c.str(3, "leaf");
+    c.loc(3, 3, 0, 0, 30, 0, 0);
+    c.history_begin(0);
+    c.begin_events(100);
+    for (int i = 500; i < 600; ++i) c.zone(0, 0, 3, 0, 1000 + uint64_t(i) * 100 + 20, 1000 + uint64_t(i) * 100 + 80);
+    c.end_events();
+    c.history_end();
+    TraceModel m;
+    ingest(m, b);
+    const Track& t = T(m, 100);
+    CHECK(t.lanes()[0].size() == 1000);
+    CHECK(t.instants().size() == 1000);
+    CHECK(m.stream(0).duplicates_dropped() == 0);
+    ingest(m, c);
+    CHECK(t.lanes()[0].size() == 1000);
+    CHECK(t.overflow_lanes().empty());
+    CHECK(m.stream(0).duplicates_dropped() == 100);
+}
+
+// Ticks newer than the latest ClockSync are held back until a sample covers them, so a change of the producer's
+// tick rate (NTP-slewed CLOCK_MONOTONIC) does not displace them by (rate change x time since the last sample).
+TEST_CASE("model: events beyond the clock log wait for a covering ClockSync") {
+    // Tick clock: 2 ticks per ns (ns_per_tick 0.5) up to tick 2e9 (= 1e9 ns), then the rate changes by 5 %.
+    Builder b;
+    b.hello(7, 0.5, "slewed-domain");
+    b.clock(0, 1000000000ull, kReal);
+    b.clock(2000000000ull, 2000000000ull, kReal + 1000000000ull);
+    b.str(1, "z");
+    b.loc(1, 1);
+    b.track(100, P::TrackKind::Thread, "main", 1);
+    const uint64_t tb = 3000000000ull, te = 3000002000ull;  // beyond the last sample
+    b.zone_msg(100, 0, 1, 0, tb, te);
+    TraceModel m;
+    SourceId s = m.add_manual_source("live");
+    m.feed(s, 0, b.out.data(), b.out.size());
+    m.ingest();
+    CHECK(m.total_zones() == 0);  // waiting: extrapolation would be off by 5 % of 0.5 s = 25 ms
+
+    // The covering sample: from tick 2e9 the clock ran at 1.05 ns per 2 ticks (0.525 ns/tick).
+    Builder c;
+    const uint64_t t2 = 4000000000ull;
+    const uint64_t mono2 = 2000000000ull + static_cast<uint64_t>(0.525 * double(t2 - 2000000000ull));
+    c.clock(t2, mono2, kReal + mono2 - 1000000000ull);
+    m.feed(s, 0, c.out.data(), c.out.size());
+    m.ingest();
+    REQUIRE(m.total_zones() == 1);
+    const Track& t = *m.tracks()[0];
+    const Zone z = t.lanes()[0].blocks()[0].z[0];
+    const int64_t want_b = 2000000000ll + static_cast<int64_t>(0.525 * double(tb - 2000000000ull));
+    CHECK(std::llabs(z.begin - want_b) <= 2);  // interpolated, not extrapolated with 0.5 ns/tick
+    CHECK(std::llabs((z.end - z.begin) - 1050) <= 2);
+
+    // Events after the newest sample keep their arrival order and are forced out when the source ends.
+    Builder d;
+    d.zone_msg(100, 0, 1, 0, 5000000000ull, 5000001000ull);
+    d.zone_msg(100, 0, 1, 0, 3500000000ull, 3500001000ull);  // covered, but queued behind the first
+    m.feed(s, 0, d.out.data(), d.out.size());
+    m.ingest();
+    CHECK(m.total_zones() == 1);
+    m.end_manual_source(s);
+    m.ingest_all();
+    CHECK(m.total_zones() == 3);
+}
+
+// Identity clocks (ticks are monotonic ns, e.g. the Python client) extrapolate exactly and never wait.
+TEST_CASE("model: identity-clock streams are not held back") {
+    Builder b = preamble();
+    b.zone_msg(100, 0, 1, 0, 2000000000000ull, 2000000001000ull);  // beyond the last sample
+    TraceModel m;
+    SourceId s = m.add_manual_source("live");
+    m.feed(s, 0, b.out.data(), b.out.size());
+    m.ingest();
+    CHECK(m.total_zones() == 1);
+}
+
+// PROTOCOL 5.1: an Events message without records is an empty OpenZone set.
+TEST_CASE("model: an empty Events message clears the track's open zones") {
+    Builder b = preamble();
+    b.begin_events(100);
+    b.open_zone(1, 0, 1, 0, 5000);
+    b.open_zone(1, 1, 2, 0, 6000);
+    b.end_events();
+    TraceModel m;
+    SourceId s = m.add_manual_source("live");
+    m.feed(s, 0, b.out.data(), b.out.size());
+    m.ingest();
+    REQUIRE(T(m, 100).open_zones().size() == 2);
+    Builder e;
+    e.begin_events(100);
+    e.end_events();
+    m.feed(s, 0, e.out.data(), e.out.size());
+    m.ingest();
+    CHECK(T(m, 100).open_zones().empty());
+    CHECK(m.stream(0).malformed_count() == 0);
+}
+
+// Draining held-back Events respects the ingest budget and resumes on the next ingest() call, in order.
+TEST_CASE("model: draining deferred events is budgeted and resumes") {
+    Builder b;
+    b.hello(9, 0.5, "slewed-domain");
+    b.clock(0, 1000000000ull, kReal);
+    b.clock(2000000000ull, 2000000000ull, kReal + 1000000000ull);
+    b.str(1, "z");
+    b.loc(1, 1);
+    b.track(100, P::TrackKind::Thread, "main", 1);
+    for (uint64_t i = 0; i < 500; ++i) b.zone_msg(100, 0, 1, 0, 3000000000ull + i * 1000, 3000000000ull + i * 1000 + 500);
+    TraceModel m;
+    SourceId s = m.add_manual_source("live");
+    m.feed(s, 0, b.out.data(), b.out.size());
+    m.ingest();
+    CHECK(m.total_zones() == 0);
+    Builder c;
+    c.clock(4000000000ull, 3000000000ull, kReal + 2000000000ull);  // covers everything (slope 0.5 ns/tick)
+    m.feed(s, 0, c.out.data(), c.out.size());
+    IngestStats st = m.ingest(IngestBudget{0.0, ~0ull});  // budget already used up: nothing may be drained
+    CHECK(st.pending);
+    CHECK(m.total_zones() < 500);
+    m.ingest();
+    REQUIRE(m.total_zones() == 500);
+    const auto z = lane_zones(T(m, 100).lanes()[0]);
+    for (size_t i = 1; i < z.size(); ++i) CHECK(z[i].begin > z[i - 1].begin);
+    CHECK(z.front().begin == 2000000000ll + 500000000ll);  // tick 3e9: 2e9 ns + (3e9 - 2e9) * 0.5
+}

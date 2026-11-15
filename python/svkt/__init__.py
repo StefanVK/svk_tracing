@@ -1,0 +1,177 @@
+"""SVKT pure-Python producer client.
+
+Records zones, instants, counters, messages, frames and program-flow arrows
+into shared multi-tier in-memory history, streams them live to an SVKT viewer
+over TCP (docs/PROTOCOL.md) and saves snapshots as ``.svkt`` or Chrome Trace
+Event JSON. Standard library only, Python >= 3.8.
+
+Quick start::
+
+    import svkt
+    svkt.init(process_name="my_service")
+
+    with svkt.zone("load", path=p) as z:
+        data = load(p)
+        z.arg("bytes", len(data))
+
+    @svkt.traced
+    async def handle(req): ...
+
+Everything is a cheap no-op before :func:`init` and after :func:`shutdown`.
+"""
+
+import atexit
+import os
+import threading
+import time
+
+from . import _core
+from . import _proto as P
+from ._core import (  # noqa: F401 - public re-exports
+    CRITICAL, DETAIL, IMPORTANT, NORMAL, Config, __version__, flow_begin, flow_end,
+    flow_step, frame, instant, message, new_flow_id, now_ticks, plot, set_min_level,
+    set_thread_name, traced, zone,
+)
+from ._wsgi import wsgi_middleware  # noqa: F401
+from ._logging import LoggingHandler  # noqa: F401
+
+__all__ = [
+    "init", "shutdown", "is_active", "port", "stats", "zone", "traced", "instant", "plot",
+    "message", "frame", "flow_begin", "flow_step", "flow_end", "new_flow_id", "save",
+    "export_chrome_json", "wsgi_middleware", "set_thread_name", "set_min_level", "now_ticks",
+    "LoggingHandler", "Config", "DETAIL", "NORMAL", "IMPORTANT", "CRITICAL", "__version__",
+]
+
+_init_lock = threading.Lock()
+_atexit_registered = False
+
+
+def init(process_name=None, port=P.DEFAULT_PORT, **options):
+    """Starts recording (and, unless disabled, the streaming server).
+
+    Options (keyword arguments, see :class:`svkt.Config`):
+
+    * ``bind_address`` ("0.0.0.0"), ``port`` (47474; 0 = ephemeral), ``port_range`` (16)
+    * ``enable_server`` (True), ``enable_discovery`` (True: multicast + registry file)
+    * ``tiers``: list of ``(capacity_in_records, min_level)``; shared by all threads.
+      Default ``[(100000, DETAIL), (50000, NORMAL), (25000, IMPORTANT)]``.
+    * ``min_level`` (DETAIL): runtime recording filter.
+    * ``stream_interval_ms`` (10), ``max_live_records`` (200000)
+    * ``allow_remote_save`` (True, loopback peers only),
+      ``allow_remote_save_from_network`` (False), ``save_directory`` (<temp>/svkt),
+      ``save_max_files`` (50), ``save_max_bytes`` (2 GiB)
+
+    Returns True if started, False if already active. Raises ValueError /
+    TypeError on invalid options.
+    """
+    global _atexit_registered
+    with _init_lock:
+        if _core._tracer is not None:
+            return False
+        cfg = Config(process_name=process_name, port=port, **options)
+        tr = _core.Tracer(cfg)
+        listener, bound_port = None, 0
+        if cfg.enable_server:
+            from ._server import bind_listener
+            listener, bound_port = bind_listener(cfg)
+        announcer = None
+        if cfg.enable_server and cfg.enable_discovery and listener is not None:
+            from ._discovery import Announcer
+            announcer = Announcer(tr)
+        from ._server import Server
+        srv = Server(tr, listener, bound_port, announcer)
+        tr.server = srv
+        _core._set_tracer(tr)
+        srv.start()
+        if cfg.install_atexit and not _atexit_registered:
+            atexit.register(_atexit_shutdown)
+            _atexit_registered = True
+        return True
+
+
+def _atexit_shutdown():
+    try:
+        shutdown()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def shutdown(timeout=5.0):
+    """Stops recording and the server thread (a connected consumer receives the
+    remaining live data and Goodbye); removes the registry file."""
+    with _init_lock:
+        tr = _core._tracer
+        if tr is None:
+            return
+        _core._set_tracer(None)
+        tr.active = False
+        if tr.server is not None:
+            tr.server.stop(timeout)
+
+
+def is_active():
+    return _core._tracer is not None
+
+
+def port():
+    """The TCP port the server listens on (0 if not listening / not active)."""
+    tr = _core._tracer
+    if tr is None or tr.server is None:
+        return 0
+    return tr.server.port
+
+
+def stats():
+    """Counters (events written/demoted/discarded/streamed/dropped, tier fill, ...)."""
+    tr = _core._tracer
+    if tr is None:
+        return {}
+    return tr.stats()
+
+
+def _require():
+    tr = _core._tracer
+    if tr is None:
+        raise RuntimeError("svkt is not initialised (call svkt.init() first)")
+    return tr
+
+
+def save(path=None):
+    """Saves all retained data (all tiers, open zones, clock log) as a native
+    ``.svkt`` file. Without ``path`` a name ``<process>_<pid>_<UTC time>.svkt``
+    in the save directory is used. Runs on the calling thread. Returns the path."""
+    from ._save import default_save_directory, save_file_name, save_to_path
+    tr = _require()
+    if path is not None:
+        return save_to_path(tr, path, P.SAVE_NATIVE)
+    # Default name: created exclusively, never overwriting an earlier save
+    # (a numeric tag is added when two saves fall into the same second).
+    d = tr.cfg.save_directory or default_save_directory()
+    when = time.time()
+    for i in range(1000):
+        name = save_file_name(tr.process_name, tr.pid, str(i) if i else "", P.SAVE_NATIVE, when)
+        try:
+            return save_to_path(tr, os.path.join(d, name), P.SAVE_NATIVE, exclusive=True)
+        except FileExistsError:
+            continue
+    raise FileExistsError("no free save file name in %s" % d)
+
+
+def export_chrome_json(path):
+    """Exports all retained data as Chrome Trace Event JSON (Perfetto UI,
+    chrome://tracing). Returns the path."""
+    from ._save import save_to_path
+    tr = _require()
+    return save_to_path(tr, path, P.SAVE_CHROME_JSON)
+
+
+def _after_fork_in_child():
+    # The child has no server thread and possibly a lock held by a thread that
+    # does not exist there: tracing is off in the child until init() is called.
+    global _init_lock
+    _init_lock = threading.Lock()
+    _core._set_tracer(None)
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork_in_child)

@@ -1,0 +1,786 @@
+// End-to-end tests of the public API: record -> save() -> decode, export, threads, fibers,
+// cross-context zones, open zones, levels, stats.
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <doctest/doctest.h>
+
+#include "core.hpp"
+#include "json_check.hpp"
+#include "snapshot.hpp"
+#include "test_common.hpp"
+
+#include <algorithm>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <set>
+#include <sstream>
+#include <thread>
+#include <vector>
+
+using namespace svkt_test;
+namespace proto = svkt::proto;
+
+namespace {
+
+void ensure_init() {
+    static bool done = [] {
+        svkt::Config c = test_config();
+        c.process_name = "svkt_api_test";
+        c.tiers = {{16ull << 20, svkt::Level::Detail}, {4ull << 20, svkt::Level::Normal}, {2ull << 20, svkt::Level::Important}};
+        c.max_threads = 64;
+        c.max_fibers = 256;
+        return svkt::init(c);
+    }();
+    REQUIRE(done);
+    REQUIRE(svkt::is_active());
+}
+
+std::vector<const Zone*> zones_named(const File& f, const std::string& name) {
+    std::vector<const Zone*> v;
+    for (const auto& z : f.zones)
+        if (f.name_of(z) == name) v.push_back(&z);
+    return v;
+}
+
+void check_clean(const File& f) {
+    for (const auto& e : f.errors) FAIL_CHECK(e);
+    CHECK(f.errors.empty());
+    CHECK(f.has_hello);
+    CHECK(f.history_begin);
+    CHECK(f.history_end);
+    CHECK(f.undefined_refs == 0);
+}
+
+enum class Mode : int8_t { A = -3 };
+
+void named_function_for_test() { SVKT_FUNCTION(); }
+
+}  // namespace
+
+TEST_CASE("hello, clocks and basic zones round trip") {
+    ensure_init();
+    {
+        SVKT_ZONE("rt_outer");
+        {
+            SVKT_ZONE_L("rt_inner_detail", svkt::Level::Detail);
+            SVKT_ZONE_C("rt_colored", svkt::Level::Critical, 0x123456);
+        }
+        named_function_for_test();
+    }
+    File f = save_and_load("basic.svkt");
+    check_clean(f);
+    CHECK(f.hello.version == 1);
+    CHECK(f.hello.process == "svkt_api_test");
+    CHECK(f.hello.instance == svkt::instance_id());
+    CHECK((f.hello.caps & proto::caps::PingPong) != 0);
+    CHECK(f.hello.lib.rfind("svkt-cpp", 0) == 0);
+    CHECK(f.hello.ns_per_tick > 0);
+    CHECK(f.history_reason == 1);
+    REQUIRE(f.clocks.size() >= 2);
+    for (size_t i = 1; i < f.clocks.size(); ++i) {
+        CHECK(f.clocks[i].ticks >= f.clocks[i - 1].ticks);
+        CHECK(f.clocks[i].mono >= f.clocks[i - 1].mono);
+    }
+    auto outer = zones_named(f, "rt_outer");
+    auto inner = zones_named(f, "rt_inner_detail");
+    auto colored = zones_named(f, "rt_colored");
+    std::vector<const Zone*> fn;
+    for (const auto& z : f.zones) {
+        const std::string n = f.name_of(z);
+        if (n.size() >= 23 && n.compare(n.size() - 23, 23, "named_function_for_test") == 0) fn.push_back(&z);
+    }
+    REQUIRE(outer.size() == 1);
+    REQUIRE(inner.size() == 1);
+    REQUIRE(colored.size() == 1);
+    REQUIRE(fn.size() == 1);
+    CHECK(outer[0]->depth == 0);
+    CHECK(inner[0]->depth == 1);
+    CHECK(colored[0]->depth == 2);
+    CHECK(fn[0]->depth == 1);
+    CHECK(outer[0]->level == 1);
+    CHECK(inner[0]->level == 0);
+    CHECK(colored[0]->level == 3);
+    CHECK(f.locs.at(colored[0]->loc).color == 0x123456);
+    CHECK(f.locs.at(colored[0]->loc).level == 3);
+    CHECK(f.str(f.locs.at(colored[0]->loc).file).find("test_api.cpp") != std::string::npos);
+    CHECK(f.locs.at(colored[0]->loc).line > 0);
+    CHECK(outer[0]->t0 <= inner[0]->t0);
+    CHECK(inner[0]->t1 <= outer[0]->t1);
+    CHECK(inner[0]->track == outer[0]->track);
+    CHECK(f.tracks.at(outer[0]->track).kind == 0);
+}
+
+TEST_CASE("ZoneEx args, runtime names and zone-bound flows") {
+    ensure_init();
+    const uint64_t fid = svkt::new_flow_id();
+    std::string dyn = "dynamic_name_";
+    dyn += "42";
+    {
+        SVKT_ZONE_NAMED(z, "zx_named");
+        z.arg("i", -5).arg("u", uint64_t{1} << 60).arg("d", 2.5).arg("b", false);
+        z.arg("cs", "c-string").arg("str", std::string("std::string")).arg("sv", std::string_view("view"));
+        z.arg("enum", Mode::A).arg("small_u", 7u);
+        z.flow_begin(fid);
+    }
+    {
+        SVKT_ZONE_DYN(dyn);
+        dyn.assign("OVERWRITTEN");  // the name was copied at begin
+    }
+    {
+        SVKT_ZONE_ARGS("zx_args", "k1", 1, "k2", "two");
+    }
+    {
+        SVKT_ZONE_NAMED_DYN(z2, std::string_view("zx_named_dyn"));
+        z2.flow_step(fid).flow_end(fid).name("zx_renamed");
+    }
+    File f = save_and_load("zoneex.svkt");
+    check_clean(f);
+    auto zn = zones_named(f, "zx_named");
+    REQUIRE(zn.size() == 1);
+    const Zone& z = *zn[0];
+    CHECK((z.flags & proto::flags::HasArgs) != 0);
+    CHECK((z.flags & proto::flags::HasFlows) != 0);
+    CHECK((z.flags & proto::flags::Truncated) == 0);
+    REQUIRE(z.flows.size() == 1);
+    CHECK(z.flows[0].phase == 1);
+    CHECK(z.flows[0].id == fid);
+    REQUIRE(f.arg(z.args, "i"));
+    CHECK(f.arg(z.args, "i")->type == 1);
+    CHECK(static_cast<int64_t>(f.arg(z.args, "i")->u) == -5);
+    CHECK(f.arg(z.args, "u")->type == 2);
+    CHECK(f.arg(z.args, "u")->u == (uint64_t{1} << 60));
+    CHECK(f.arg(z.args, "d")->f == 2.5);
+    CHECK(f.arg(z.args, "b")->type == 4);
+    CHECK(f.arg(z.args, "b")->u == 0);
+    CHECK(f.arg(z.args, "cs")->s == "c-string");
+    CHECK(f.arg(z.args, "str")->s == "std::string");
+    CHECK(f.arg(z.args, "sv")->s == "view");
+    CHECK(static_cast<int64_t>(f.arg(z.args, "enum")->u) == -3);
+    CHECK(f.arg(z.args, "small_u")->u == 7);
+
+    CHECK(zones_named(f, "dynamic_name_42").size() == 1);
+    CHECK(zones_named(f, "OVERWRITTEN").empty());
+    auto za = zones_named(f, "zx_args");
+    REQUIRE(za.size() == 1);
+    CHECK(f.arg(za[0]->args, "k1")->u == 1);
+    CHECK(f.arg(za[0]->args, "k2")->s == "two");
+    auto zr = zones_named(f, "zx_renamed");
+    REQUIRE(zr.size() == 1);  // last name wins
+    REQUIRE(zr[0]->flows.size() == 2);
+    CHECK(zr[0]->flows[0].phase == 2);
+    CHECK(zr[0]->flows[1].phase == 3);
+    CHECK(zr[0]->flows[1].id == fid);
+}
+
+TEST_CASE("truncation of names and args through the full pipeline") {
+    ensure_init();
+    std::string longval;
+    for (int i = 0; i < 150; ++i) longval += "\xC3\xA9";  // é, 2 bytes each
+    {
+        SVKT_ZONE_NAMED(z, "trunc_zone");
+        z.arg("long", longval);
+    }
+    File f = save_and_load("trunc.svkt");
+    check_clean(f);
+    auto zs = zones_named(f, "trunc_zone");
+    REQUIRE(zs.size() == 1);
+    CHECK((zs[0]->flags & proto::flags::Truncated) != 0);
+    const Arg* a = f.arg(zs[0]->args, "long");
+    REQUIRE(a);
+    CHECK(a->s.size() % 2 == 0);
+    CHECK(a->s.size() < longval.size());
+    CHECK(longval.compare(0, a->s.size(), a->s) == 0);
+}
+
+TEST_CASE("instants, counters, messages, frames and standalone flows") {
+    ensure_init();
+    const uint64_t fid = svkt::new_flow_id();
+    std::string longmsg(3000, 'x');
+    {
+        SVKT_ZONE("ev_parent");
+        SVKT_INSTANT("ev_instant");
+        SVKT_INSTANT_L("ev_instant_crit", svkt::Level::Critical);
+        SVKT_INSTANT_ARGS("ev_instant_args", "n", 3, "s", "abc");
+        SVKT_PLOT("ev_plot", 1.5);
+        SVKT_PLOT_DYN(std::string("ev_plot_dyn"), 42);
+        SVKT_MESSAGE(svkt::Level::Important, "ev hello message");
+        SVKT_MESSAGEF(svkt::Level::Normal, "ev formatted %d %s", 17, "ok");
+        SVKT_MESSAGEF(svkt::Level::Normal, "%s", longmsg.c_str());
+        SVKT_FRAME("ev_camera0");
+        SVKT_FLOW_BEGIN(fid);
+        SVKT_FLOW_END(fid);
+    }
+    SVKT_FLOW_STEP(fid);  // no zone open: depth = innermost marker
+    File f = save_and_load("events.svkt");
+    check_clean(f);
+    auto parent = zones_named(f, "ev_parent");
+    REQUIRE(parent.size() == 1);
+    int found = 0;
+    for (const auto& i : f.instants) {
+        std::string n = f.name_of(i);
+        if (n == "ev_instant") {
+            ++found;
+            CHECK(i.level == 1);
+        }
+        if (n == "ev_instant_crit") {
+            ++found;
+            CHECK(i.level == 3);
+        }
+        if (n == "ev_instant_args") {
+            ++found;
+            CHECK(f.arg(i.args, "n")->u == 3);
+            CHECK(f.arg(i.args, "s")->s == "abc");
+        }
+        if (n.rfind("ev_", 0) == 0) {
+            CHECK(i.t >= parent[0]->t0);
+            CHECK(i.t <= parent[0]->t1);
+        }
+    }
+    CHECK(found == 3);
+    int counters = 0;
+    for (const auto& c : f.counters) {
+        if (f.name_of(c) == "ev_plot") {
+            ++counters;
+            CHECK(c.value == 1.5);
+        }
+        if (f.name_of(c) == "ev_plot_dyn") {
+            ++counters;
+            CHECK(c.value == 42);
+        }
+    }
+    CHECK(counters == 2);
+    int msgs = 0;
+    for (const auto& m : f.messages) {
+        if (m.text == "ev hello message") {
+            ++msgs;
+            CHECK(m.level == 2);
+        }
+        if (m.text == "ev formatted 17 ok") {
+            ++msgs;
+            CHECK(m.level == 1);
+        }
+        if (m.text.size() == 1024 && m.text[0] == 'x') {
+            ++msgs;
+            CHECK((m.flags & proto::flags::Truncated) != 0);
+        }
+    }
+    CHECK(msgs == 3);
+    int frames = 0;
+    for (const auto& fr : f.frames)
+        if (f.name_of(fr) == "ev_camera0") {
+            ++frames;
+            CHECK(fr.level == 2);
+        }
+    CHECK(frames == 1);
+    std::vector<const FlowRec*> fl;
+    for (const auto& x : f.flows)
+        if (x.id == fid) fl.push_back(&x);
+    REQUIRE(fl.size() == 3);
+    CHECK(fl[0]->phase == 1);
+    CHECK(fl[0]->depth == parent[0]->depth);  // bound to the innermost open zone
+    CHECK(fl[1]->phase == 3);
+    CHECK(fl[2]->phase == 2);
+    CHECK(fl[2]->depth == proto::kFlowDepthInnermost);
+}
+
+TEST_CASE("levels: runtime min_level filter") {
+    ensure_init();
+    svkt::set_min_level(svkt::Level::Important);
+    CHECK(svkt::min_level() == svkt::Level::Important);
+    {
+        SVKT_ZONE("lvl_normal_filtered");
+        SVKT_ZONE_L("lvl_important_kept", svkt::Level::Important);
+    }
+    svkt::set_min_level(svkt::Level::Detail);
+    {
+        SVKT_ZONE_L("lvl_detail_kept", svkt::Level::Detail);
+    }
+    File f = save_and_load("levels.svkt");
+    check_clean(f);
+    CHECK(zones_named(f, "lvl_normal_filtered").empty());
+    REQUIRE(zones_named(f, "lvl_important_kept").size() == 1);
+    CHECK(zones_named(f, "lvl_important_kept")[0]->depth == 0);
+    CHECK(zones_named(f, "lvl_detail_kept").size() == 1);
+}
+
+TEST_CASE("thread exit: records survive and names resolve") {
+    ensure_init();
+    uint64_t os_tid = 0;
+    std::thread t([&] {
+        svkt::set_thread_name("exiting-worker");
+        os_tid = svkt::detail::current_slot()->os_tid;
+        for (int i = 0; i < 100; ++i) {
+            SVKT_ZONE("exit_zone");
+        }
+    });
+    t.join();
+    File f = save_and_load("exit.svkt");
+    check_clean(f);
+    auto zs = zones_named(f, "exit_zone");
+    REQUIRE(zs.size() == 100);
+    const uint64_t track = zs[0]->track;
+    for (auto* z : zs) CHECK(z->track == track);
+    CHECK(f.track_name(track) == "exiting-worker");
+    CHECK(f.tracks.at(track).os_tid == os_tid);
+    CHECK(f.track_end.count(track) == 1);
+    CHECK(f.track_end.at(track) >= zs.back()->t1);
+}
+
+TEST_CASE("many short-lived threads (slot reuse, graveyard names)") {
+    ensure_init();
+    constexpr int kThreads = 200;  // > max_threads (64): slots are reused
+    for (int batch = 0; batch < kThreads / 20; ++batch) {
+        std::vector<std::thread> ts;
+        for (int i = 0; i < 20; ++i) {
+            int id = batch * 20 + i;
+            ts.emplace_back([id] {
+                char name[32];
+                std::snprintf(name, sizeof name, "short-%d", id);
+                svkt::set_thread_name(name);
+                for (int k = 0; k < 10; ++k) {
+                    SVKT_ZONE_NAMED(z, "short_zone");
+                    z.arg("id", id);
+                }
+            });
+        }
+        for (auto& t : ts) t.join();
+    }
+    File f = save_and_load("short.svkt");
+    check_clean(f);
+    auto zs = zones_named(f, "short_zone");
+    CHECK(zs.size() == static_cast<size_t>(kThreads * 10));
+    std::map<int64_t, std::set<uint64_t>> tracks_per_id;
+    for (auto* z : zs) tracks_per_id[static_cast<int64_t>(f.arg(z->args, "id")->u)].insert(z->track);
+    CHECK(tracks_per_id.size() == static_cast<size_t>(kThreads));
+    std::set<uint64_t> all_tracks;
+    int named_ok = 0;
+    for (auto& kv : tracks_per_id) {
+        CHECK(kv.second.size() == 1);  // one track per thread
+        all_tracks.insert(*kv.second.begin());
+        if (f.track_name(*kv.second.begin()) == "short-" + std::to_string(kv.first)) ++named_ok;
+    }
+    CHECK(all_tracks.size() == static_cast<size_t>(kThreads));  // track ids never reused
+    CHECK(named_ok == kThreads);  // graveyard keeps names of reused slots
+}
+
+namespace {
+constinit svkt::SourceLoc g_loc_cross{"cross_zone", "test", "test_api.cpp", 1, 0, svkt::Level::Normal};
+constinit svkt::SourceLoc g_loc_fiber_outer{"fiber_outer", "test", "test_api.cpp", 2, 0, svkt::Level::Normal};
+}  // namespace
+
+TEST_CASE("CROSS_CONTEXT: thread-context zone ending on another thread") {
+    ensure_init();
+    svkt::Zone* z = nullptr;
+    uint64_t track_a = 0;
+    std::thread a([&] {
+        svkt::set_thread_name("cross-A");
+        z = new svkt::Zone(g_loc_cross);
+        track_a = svkt::detail::current_track();
+    });
+    a.join();
+    std::thread b([&] {
+        svkt::set_thread_name("cross-B");
+        SVKT_ZONE("cross_b_zone");
+        delete z;  // ends on B
+    });
+    b.join();
+    {
+        // main-thread depth is untouched by unrelated cross zones
+        SVKT_ZONE("cross_main_after");
+    }
+    File f = save_and_load("cross.svkt");
+    check_clean(f);
+    auto cz = zones_named(f, "cross_zone");
+    REQUIRE(cz.size() == 1);
+    CHECK(cz[0]->track == track_a);
+    CHECK((cz[0]->flags & proto::flags::CrossContext) != 0);
+    auto bz = zones_named(f, "cross_b_zone");
+    REQUIRE(bz.size() == 1);
+    CHECK(bz[0]->track != track_a);
+    CHECK(bz[0]->depth == 0);
+    CHECK((bz[0]->flags & proto::flags::CrossContext) == 0);
+}
+
+TEST_CASE("fibers: zones across threads keep the fiber track and depth") {
+    ensure_init();
+    auto* fiber = new svkt::Fiber("conn 17");
+    REQUIRE(fiber->track_id() != 0);
+    const uint64_t main_track = svkt::detail::current_track();
+    svkt::ZoneEx* outer = nullptr;
+    std::thread a([&] {
+        outer = new svkt::ZoneEx(g_loc_fiber_outer, *fiber);
+        outer->arg("started_on", "A");
+        SVKT_FIBER_ZONE(*fiber, "fiber_step_a");
+    });
+    a.join();
+    std::thread b([&] {
+        {
+            SVKT_FIBER_ZONE_NAMED(inner, *fiber, "fiber_step_b");
+            inner.arg("x", 1);
+        }
+        delete outer;  // ends on B
+    });
+    b.join();
+    const uint64_t ftrack = fiber->track_id();
+    File f = save_and_load("fibers.svkt");
+    check_clean(f);
+    REQUIRE(f.tracks.count(ftrack));
+    CHECK(f.tracks.at(ftrack).kind == 1);
+    CHECK(f.tracks.at(ftrack).name == "conn 17");
+    CHECK(f.tracks.at(ftrack).parent == main_track);
+    auto o = zones_named(f, "fiber_outer");
+    auto sa = zones_named(f, "fiber_step_a");
+    auto sb = zones_named(f, "fiber_step_b");
+    REQUIRE(o.size() == 1);
+    REQUIRE(sa.size() == 1);
+    REQUIRE(sb.size() == 1);
+    CHECK(o[0]->track == ftrack);
+    CHECK(sa[0]->track == ftrack);
+    CHECK(sb[0]->track == ftrack);
+    CHECK(o[0]->depth == 0);
+    CHECK(sa[0]->depth == 1);
+    CHECK(sb[0]->depth == 1);
+    CHECK((o[0]->flags & proto::flags::CrossContext) == 0);
+    CHECK(f.arg(o[0]->args, "started_on")->s == "A");
+    delete fiber;
+    File f2 = save_and_load("fibers2.svkt");
+    check_clean(f2);
+    CHECK(f2.track_end.count(ftrack) == 1);
+}
+
+TEST_CASE("fiber_enter/leave: ordinary zones record on the fiber, slices on the thread") {
+    ensure_init();
+    svkt::Fiber fiber("entered fiber");
+    {
+        SVKT_ZONE("enter_thread_outer");
+        REQUIRE(svkt::detail::fiber_enter(fiber));
+        CHECK(svkt::detail::current_track() == fiber.track_id());
+        // a second thread cannot enter it concurrently
+        bool other = true;
+        std::thread t([&] { other = svkt::detail::fiber_enter(fiber); });
+        t.join();
+        CHECK_FALSE(other);
+        {
+            SVKT_ZONE("enter_in_fiber");
+            SVKT_INSTANT("enter_instant_in_fiber");
+        }
+        svkt::detail::fiber_leave();
+        // re-enter from another thread after leaving: the zone continues there
+        bool entered2 = false;
+        std::thread t2([&] {
+            entered2 = svkt::detail::fiber_enter(fiber);
+            if (!entered2) return;
+            {
+                SVKT_ZONE("enter_in_fiber_t2");
+            }
+            svkt::detail::fiber_leave();
+        });
+        t2.join();
+        CHECK(entered2);
+        SVKT_ZONE("enter_thread_after");
+    }
+    File f = save_and_load("enter.svkt");
+    check_clean(f);
+    auto in = zones_named(f, "enter_in_fiber");
+    auto in2 = zones_named(f, "enter_in_fiber_t2");
+    auto outer = zones_named(f, "enter_thread_outer");
+    auto after = zones_named(f, "enter_thread_after");
+    REQUIRE(in.size() == 1);
+    REQUIRE(in2.size() == 1);
+    REQUIRE(outer.size() == 1);
+    REQUIRE(after.size() == 1);
+    CHECK(in[0]->track == fiber.track_id());
+    CHECK(in[0]->depth == 0);
+    CHECK(in2[0]->track == fiber.track_id());
+    CHECK(in2[0]->depth == 0);
+    CHECK(after[0]->depth == 1);  // thread depth restored after leave
+    std::vector<const Slice*> slices;
+    for (const auto& s : f.slices)
+        if (s.fiber == fiber.track_id()) slices.push_back(&s);
+    REQUIRE(slices.size() == 2);
+    if (slices[0]->track != outer[0]->track) std::swap(slices[0], slices[1]);
+    CHECK(slices[0]->track == outer[0]->track);
+    CHECK(slices[0]->depth == 1);
+    CHECK(slices[0]->t0 <= in[0]->t0);
+    CHECK(slices[0]->t1 >= in[0]->t1);
+    CHECK(slices[1]->track != outer[0]->track);
+    bool inst = false;
+    for (const auto& i : f.instants)
+        if (f.name_of(i) == "enter_instant_in_fiber") inst = i.track == fiber.track_id();
+    CHECK(inst);
+}
+
+TEST_CASE("open zones are visible in snapshots") {
+    ensure_init();
+    Latch entered, release;
+    uint64_t track = 0;
+    std::thread t([&] {
+        svkt::set_thread_name("open-zone-thread");
+        SVKT_ZONE("open_l0");
+        SVKT_ZONE("open_l1");
+        SVKT_ZONE_NAMED(z, "open_l2");
+        z.arg("x", 1);
+        track = svkt::detail::current_track();
+        entered.open();
+        release.wait();
+    });
+    entered.wait();
+    File f = save_and_load("open.svkt");
+    std::string json_path = temp_path("open.json");
+    REQUIRE(svkt::export_chrome_json(json_path.c_str()));
+    release.open();
+    t.join();
+    check_clean(f);
+    std::vector<const OpenZone*> oz;
+    for (const auto& o : f.open_zones)
+        if (o.track == track) oz.push_back(&o);
+    REQUIRE(oz.size() == 3);
+    CHECK(f.loc_name(oz[0]->loc) == "open_l0");
+    CHECK(f.loc_name(oz[1]->loc) == "open_l1");
+    CHECK(f.loc_name(oz[2]->loc) == "open_l2");
+    for (int i = 0; i < 3; ++i) CHECK(oz[static_cast<size_t>(i)]->depth == i);
+    CHECK(zones_named(f, "open_l0").empty());
+    std::ifstream in(json_path, std::ios::binary);
+    std::stringstream ss;
+    ss << in.rdbuf();
+    json::Value v;
+    std::string err;
+    REQUIRE_MESSAGE(json::parse(ss.str(), v, err), err);
+    int b_events = 0;
+    for (const auto& e : v.get("traceEvents")->arr)
+        if (e.s("ph") == "B" && e.s("name").rfind("open_l", 0) == 0) ++b_events;
+    CHECK(b_events == 3);
+}
+
+TEST_CASE("Chrome JSON export is valid and contains the expected events") {
+    ensure_init();
+    const uint64_t fid = svkt::new_flow_id();
+    std::thread t([&] {
+        svkt::set_thread_name("json \"worker\"\n");
+        SVKT_ZONE_NAMED(z, "json_consumer");
+        z.flow_end(fid).arg("quote", "a\"b\\c\x01").arg("big", uint64_t{1} << 60).arg("neg", -(int64_t{1} << 55));
+    });
+    {
+        SVKT_ZONE_NAMED(z, "json_producer");
+        z.flow_begin(fid).arg("pi", 3.14159);
+        SVKT_PLOT("json_counter", 7);
+        SVKT_MESSAGE(svkt::Level::Normal, "json message \xE2\x82\xAC");
+        SVKT_FRAME("json_frame");
+    }
+    t.join();
+    std::string p = temp_path("export.json");
+    REQUIRE(svkt::export_chrome_json(p.c_str()));
+    std::ifstream in(p, std::ios::binary);
+    std::stringstream ss;
+    ss << in.rdbuf();
+    const std::string text = ss.str();
+    json::Value v;
+    std::string err;
+    REQUIRE_MESSAGE(json::parse(text, v, err), err);
+    REQUIRE(v.type == json::Value::Object);
+    const json::Value* evs = v.get("traceEvents");
+    REQUIRE(evs);
+    REQUIRE(evs->type == json::Value::Array);
+    std::map<std::string, int> count;
+    std::string flow_s_id, flow_f_id;
+    char hexid[32];
+    std::snprintf(hexid, sizeof hexid, "0x%016llx", static_cast<unsigned long long>(fid));
+    bool producer_args = false, consumer_args = false, worker_named = false, origin = false;
+    for (const auto& e : evs->arr) {
+        const std::string ph = e.s("ph");
+        const std::string name = e.s("name");
+        REQUIRE(e.get("pid"));
+        if (ph != "M") {
+            const json::Value* ts = e.get("ts");
+            REQUIRE(ts);
+            CHECK(ts->num >= 0);
+            auto dot = ts->str.find('.');
+            REQUIRE(dot != std::string::npos);
+            CHECK(ts->str.size() - dot - 1 == 3);
+        }
+        count[ph + ":" + name]++;
+        if (ph == "X" && name == "json_producer") {
+            producer_args = e.get("args")->get("pi")->num == 3.14159;
+            CHECK(e.get("dur"));
+        }
+        if (ph == "X" && name == "json_consumer") {
+            const json::Value* a = e.get("args");
+            consumer_args = a->s("quote") == "a\"b\\c\x01" && a->s("big") == "1152921504606846976" &&
+                            a->s("neg") == "-36028797018963968";
+        }
+        if (ph == "s" && e.s("cat") == "svkt.flow" && e.s("id") == hexid) flow_s_id = e.s("id");
+        if (ph == "f" && e.s("cat") == "svkt.flow" && e.s("id") == hexid) {
+            flow_f_id = e.s("id");
+            CHECK(e.s("bp") == "e");
+        }
+        if (ph == "M" && name == "thread_name" && e.get("args")->s("name") == "json \"worker\"\n") worker_named = true;
+        if (ph == "M" && name == "process_labels" && e.get("args")->get("svkt_origin_realtime_ns")) origin = true;
+    }
+    CHECK(producer_args);
+    CHECK(consumer_args);
+    CHECK(worker_named);
+    CHECK(origin);
+    CHECK(flow_s_id == hexid);
+    CHECK(flow_f_id == hexid);
+    CHECK(count["C:json_counter"] == 1);
+    CHECK(count["i:json_frame"] == 1);
+    CHECK(count["M:process_name"] == 1);
+}
+
+TEST_CASE("multi-threaded stress with concurrent snapshots and saves") {
+    ensure_init();
+    constexpr int kThreads = 6;
+    std::atomic<bool> stop{false};
+    std::atomic<int> ready{0};
+    std::vector<uint64_t> tracks(kThreads, 0);
+    std::vector<std::thread> ts;
+    for (int t = 0; t < kThreads; ++t) {
+        ts.emplace_back([&, t] {
+            char name[32];
+            std::snprintf(name, sizeof name, "stress-%d", t);
+            svkt::set_thread_name(name);
+            tracks[static_cast<size_t>(t)] = svkt::detail::current_slot()->ctx.track.load();
+            ready.fetch_add(1);
+            int64_t i = 0;
+            while (!stop.load(std::memory_order_relaxed)) {
+                SVKT_ZONE("stress_outer");
+                for (int k = 0; k < 4; ++k) {
+                    SVKT_ZONE_NAMED(z, "stress_inner");
+                    z.arg("a", i).arg("b", i * 7 + 3);
+                    ++i;
+                    if ((i & 1023) == 0) {
+                        SVKT_ZONE_L("stress_detail", svkt::Level::Detail);
+                    }
+                }
+                SVKT_PLOT("stress_plot", static_cast<double>(i));
+            }
+        });
+    }
+    while (ready.load() < kThreads) std::this_thread::yield();
+
+    int snapshots = 0, saves = 0;
+    uint64_t total_records = 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
+    while (std::chrono::steady_clock::now() < deadline) {
+        svkt::detail::Snapshot s;
+        REQUIRE(svkt::detail::take_snapshot(s));
+        ++snapshots;
+        total_records += s.records;
+        // per source thread: no duplicate seqs; args never torn; per-chunk seq increasing
+        std::map<uint64_t, std::set<uint64_t>> seqs;
+        bool torn = false, dup = false, order = false;
+        for (const auto& c : s.chunks) {
+            std::map<uint64_t, uint64_t> last;
+            const uint8_t* p = c.bytes.data();
+            svkt::detail::rec::View v;
+            for (size_t off = 0; off < c.bytes.size();) {
+                REQUIRE(svkt::detail::rec::decode(p + off, c.bytes.size() - off, c.owner_track, v));
+                off += v.size;
+                if (std::find(tracks.begin(), tracks.end(), v.src) == tracks.end()) continue;
+                if (!seqs[v.src].insert(v.seq).second) dup = true;
+                // tier-0 chunks hold one thread's records in seq order (demotion chunks may
+                // interleave out of order when recyclers race or skip pinned chunks)
+                if (c.tier == 0) {
+                    auto it = last.find(v.src);
+                    if (it != last.end() && v.seq <= it->second) order = true;
+                    last[v.src] = v.seq;
+                }
+                if (v.kind == static_cast<uint8_t>(proto::Rec::Zone) && v.payload_len) {
+                    svkt::detail::rec::PayloadReader pr(v.payload, v.payload_len);
+                    svkt::detail::rec::Item it2;
+                    int64_t a = -1, b = -1;
+                    while (pr.next(it2)) {
+                        if (it2.str == "a") a = static_cast<int64_t>(it2.u);
+                        if (it2.str == "b") b = static_cast<int64_t>(it2.u);
+                    }
+                    if (pr.malformed() || b != a * 7 + 3) torn = true;
+                }
+            }
+        }
+        CHECK_FALSE(dup);
+        CHECK_FALSE(torn);
+        CHECK_FALSE(order);
+        if (snapshots % 3 == 0) {
+            File f = save_and_load("stress.svkt");
+            ++saves;
+            CHECK(f.errors.empty());
+            CHECK(f.undefined_refs == 0);
+            CHECK(f.max_events_message <= proto::kEventsSplitSize + 65536 + 16);
+            // zone nesting: no overlaps at the same depth on a track (CROSS-free workload)
+            std::map<std::pair<uint64_t, uint16_t>, std::vector<std::pair<uint64_t, uint64_t>>> lanes;
+            for (const auto& z : f.zones)
+                if (std::find(tracks.begin(), tracks.end(), z.track) != tracks.end())
+                    lanes[{z.track, z.depth}].push_back({z.t0, z.t1});
+            bool overlap = false;
+            for (auto& kv : lanes) {
+                auto& v = kv.second;
+                std::sort(v.begin(), v.end());
+                for (size_t i = 1; i < v.size(); ++i)
+                    if (v[i].first < v[i - 1].second) overlap = true;
+            }
+            CHECK_FALSE(overlap);
+            for (const auto& z : f.zones)
+                if (f.name_of(z) == "stress_inner") {
+                    const Arg* a = f.arg(z.args, "a");
+                    const Arg* b = f.arg(z.args, "b");
+                    REQUIRE(a);
+                    REQUIRE(b);
+                    CHECK(static_cast<int64_t>(b->u) == static_cast<int64_t>(a->u) * 7 + 3);
+                    break;
+                }
+        }
+    }
+    stop.store(true);
+    for (auto& t : ts) t.join();
+    MESSAGE("snapshots: " << snapshots << ", saves: " << saves << ", records/snapshot avg: "
+                          << (snapshots ? total_records / static_cast<uint64_t>(snapshots) : 0));
+    svkt::Stats st = svkt::stats();
+    CHECK(st.events_written > 0);
+    CHECK(st.events_demoted > 0);  // the pool is small enough that demotion happened
+    CHECK(snapshots >= 2);
+    MESSAGE("written " << st.events_written << " demoted " << st.events_demoted << " discarded "
+                       << st.events_discarded << " dropped_no_chunk " << st.events_dropped_no_chunk);
+}
+
+TEST_CASE("stats") {
+    ensure_init();
+    svkt::register_thread("stats-main");
+    svkt::Stats st = svkt::stats();
+    CHECK(st.chunks_total > 0);
+    CHECK(st.chunks_free <= st.chunks_total);
+    CHECK(st.threads >= 1);
+    CHECK(st.events_written > 0);
+    CHECK(st.events_dropped_reentrant == 0);
+    CHECK_FALSE(st.client_connected);
+    CHECK(st.port == 0);
+    CHECK(svkt::ns_per_tick() > 0);
+    uint64_t a = svkt::now_ticks();
+    uint64_t b = svkt::now_ticks();
+    CHECK(b >= a);
+    std::set<uint64_t> ids;
+    for (int i = 0; i < 1000; ++i) ids.insert(svkt::new_flow_id());
+    CHECK(ids.size() == 1000);
+}
+
+TEST_CASE("shutdown and re-init keep data; events while inactive are ignored") {
+    ensure_init();
+    {
+        SVKT_ZONE("before_shutdown");
+    }
+    svkt::shutdown();
+    CHECK_FALSE(svkt::is_active());
+    {
+        SVKT_ZONE("while_inactive");
+    }
+    File f = save_and_load("after_shutdown.svkt");
+    check_clean(f);
+    CHECK(zones_named(f, "before_shutdown").size() == 1);
+    CHECK(zones_named(f, "while_inactive").empty());
+    REQUIRE(svkt::init(test_config()));
+    CHECK(svkt::is_active());
+    {
+        SVKT_ZONE("after_reinit");
+    }
+    File g = save_and_load("after_reinit.svkt");
+    CHECK(zones_named(g, "after_reinit").size() == 1);
+}

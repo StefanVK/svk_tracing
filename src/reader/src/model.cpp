@@ -1,0 +1,944 @@
+#include "model_internal.hpp"
+
+#include <svkt/reader/platform.hpp>
+
+#include <algorithm>
+#include <cinttypes>
+#include <cmath>
+#include <cstdio>
+#include <queue>
+
+namespace svkt::reader {
+
+uint64_t fnv1a(const void* p, size_t n, uint64_t h) {
+    const auto* b = static_cast<const uint8_t*>(p);
+    for (size_t i = 0; i < n; ++i) {
+        h ^= b[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// StringTable
+// ---------------------------------------------------------------------------------------------------------------
+StringTable::StringTable() {
+    texts_.emplace_back();  // id 0 = ""
+    canon_.push_back(0);
+    placeholder_.push_back(0);
+    map_.emplace(std::string_view(texts_.front()), 0u);
+}
+
+uint32_t StringTable::intern(std::string_view s) {
+    auto it = map_.find(s);
+    if (it != map_.end()) return it->second;
+    uint32_t id = static_cast<uint32_t>(texts_.size());
+    texts_.emplace_back(s);
+    canon_.push_back(id);
+    placeholder_.push_back(0);
+    map_.emplace(std::string_view(texts_.back()), id);
+    bytes_ += s.size() + sizeof(std::string) + 48;
+    return id;
+}
+
+uint32_t StringTable::add_placeholder(std::string_view s) {
+    uint32_t id = static_cast<uint32_t>(texts_.size());
+    texts_.emplace_back(s);
+    canon_.push_back(id);
+    placeholder_.push_back(1);
+    bytes_ += s.size() + sizeof(std::string) + 8;
+    return id;
+}
+
+void StringTable::redefine(uint32_t id, std::string_view s) {
+    if (id >= texts_.size() || !placeholder_[id]) return;  // only placeholders may change (never mapped ones)
+    texts_[id].assign(s.data(), s.size());
+    placeholder_[id] = 0;
+    auto it = map_.find(std::string_view(texts_[id]));
+    if (it != map_.end()) {
+        canon_[id] = it->second;
+    } else {
+        map_.emplace(std::string_view(texts_[id]), id);
+        canon_[id] = id;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Misc helpers
+// ---------------------------------------------------------------------------------------------------------------
+std::string Stream::display_name() const {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), " (%u)", info.pid);
+    std::string n = info.process_name.empty() ? std::string("<unknown process>") : info.process_name;
+    return n + buf;
+}
+
+std::string format_arg_value(const Arg& a) {
+    char buf[64];
+    switch (a.type) {
+        case proto::ArgType::I64: std::snprintf(buf, sizeof(buf), "%" PRId64, a.i); return buf;
+        case proto::ArgType::U64: std::snprintf(buf, sizeof(buf), "%" PRIu64, a.u); return buf;
+        case proto::ArgType::F64: std::snprintf(buf, sizeof(buf), "%.17g", a.f); return buf;
+        case proto::ArgType::Bool: return a.b ? "true" : "false";
+        case proto::ArgType::StrInline:
+        case proto::ArgType::StrId: return std::string(a.s);
+    }
+    return {};
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// TraceModel basics
+// ---------------------------------------------------------------------------------------------------------------
+TraceModel::TraceModel(ModelOptions opt) : opt_(opt) {
+    if (opt_.dedupe_tolerance_ns < 0) opt_.dedupe_tolerance_ns = 0;
+    if (opt_.max_depth == 0) opt_.max_depth = 1;
+    if (opt_.max_depth > 4096) opt_.max_depth = 4096;
+    if (opt_.max_overflow_lanes == 0) opt_.max_overflow_lanes = 1;
+    LocInfo none;
+    none.defined = true;
+    locs_.push_back(none);  // loc index 0 = "no location"
+}
+
+TraceModel::~TraceModel() {
+    for (auto& s : sources_)
+        if (s->conn) s->conn->stop(true);
+}
+
+void TraceModel::clear() {
+    for (auto& s : sources_)
+        if (s->conn) s->conn->stop(true);
+    sources_.clear();
+    sources_info_.clear();
+    streams_.clear();
+    stream_by_instance_.clear();
+    tracks_.clear();
+    flows_.clear();
+    flow_map_.clear();
+    dirty_tracks_.clear();
+    strings_ = StringTable();
+    locs_.resize(1);
+    loc_by_key_.clear();
+    log_.clear();
+}
+
+void TraceModel::log(std::string line) {
+    if (log_.size() > 2000) log_.erase(log_.begin(), log_.begin() + 1000);
+    log_.push_back(std::move(line));
+}
+
+std::vector<std::string> TraceModel::take_log() { return std::exchange(log_, {}); }
+
+uint32_t TraceModel::new_stream() {
+    auto s = std::make_unique<Stream>();
+    s->index = static_cast<uint32_t>(streams_.size());
+    s->pages_.resize(1);  // page 0 reserved: payload ref 0 = none
+    streams_.push_back(std::move(s));
+    return streams_.back()->index;
+}
+
+uint32_t TraceModel::get_track(uint32_t stream, uint64_t track_id) {
+    Stream& s = stream_mut(stream);
+    auto it = s.track_by_id_.find(track_id);
+    if (it != s.track_by_id_.end()) return it->second;
+    auto t = std::make_unique<Track>();
+    t->index = static_cast<uint32_t>(tracks_.size());
+    t->stream = stream;
+    t->id = track_id;
+    char buf[40];
+    std::snprintf(buf, sizeof(buf), "track 0x%" PRIx64, track_id);
+    t->name = buf;
+    s.track_by_id_.emplace(track_id, t->index);
+    s.tracks_.push_back(t->index);
+    tracks_.push_back(std::move(t));
+    return tracks_.back()->index;
+}
+
+const Track* TraceModel::find_track(uint32_t stream, uint64_t track_id) const {
+    if (stream >= streams_.size()) return nullptr;
+    const Stream& s = *streams_[stream];
+    auto it = s.track_by_id_.find(track_id);
+    return it == s.track_by_id_.end() ? nullptr : tracks_[it->second].get();
+}
+
+uint32_t TraceModel::intern_loc(const LocInfo& li) {
+    char key[32];
+    uint32_t parts[5] = {strings_.canonical(li.name), strings_.canonical(li.function), strings_.canonical(li.file),
+                         li.line, li.color};
+    std::memcpy(key, parts, sizeof(parts));
+    key[20] = static_cast<char>(li.level);
+    std::string k(key, 21);
+    auto it = loc_by_key_.find(k);
+    if (it != loc_by_key_.end()) return it->second;
+    uint32_t idx = static_cast<uint32_t>(locs_.size());
+    locs_.push_back(li);
+    loc_by_key_.emplace(std::move(k), idx);
+    return idx;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Payload arena (per stream, refcounted pages so evicted data frees its payload memory)
+// ---------------------------------------------------------------------------------------------------------------
+uint32_t TraceModel::alloc_payload(Stream& s, const uint8_t* data, size_t n) {
+    if (n + 4 > kPageSize) return 0;
+    auto open_new_page = [&]() -> bool {
+        uint32_t idx;
+        if (!s.free_pages_.empty()) {
+            idx = s.free_pages_.back();
+            s.free_pages_.pop_back();
+        } else {
+            if (s.pages_.size() > kMaxPages) return false;
+            idx = static_cast<uint32_t>(s.pages_.size());
+            s.pages_.emplace_back();
+        }
+        Stream::Page& p = s.pages_[idx];
+        p.data.reset(new uint8_t[kPageSize]);
+        p.used = 0;
+        p.refs = 0;
+        s.arena_bytes_ += kPageSize;
+        // The previous current page may already be unreferenced (everything on it was evicted/dropped).
+        if (s.cur_page_ != 0) {
+            Stream::Page& old = s.pages_[s.cur_page_];
+            if (old.refs == 0 && old.data) {
+                old.data.reset();
+                s.arena_bytes_ -= kPageSize;
+                s.free_pages_.push_back(s.cur_page_);
+            }
+        }
+        s.cur_page_ = idx;
+        return true;
+    };
+    if (s.cur_page_ == 0 || s.pages_[s.cur_page_].used + n + 4 > kPageSize) {
+        if (!open_new_page()) return 0;
+    }
+    Stream::Page& p = s.pages_[s.cur_page_];
+    uint32_t off = p.used;
+    uint32_t len = static_cast<uint32_t>(n);
+    std::memcpy(p.data.get() + off, &len, 4);
+    if (n) std::memcpy(p.data.get() + off + 4, data, n);
+    p.used += static_cast<uint32_t>(n + 4);
+    ++p.refs;
+    return (s.cur_page_ << kPageBits) | off;
+}
+
+void TraceModel::release_payload(Stream& s, uint32_t ref) {
+    if (ref == 0) return;
+    uint32_t page = ref >> kPageBits;
+    if (page == 0 || page >= s.pages_.size()) return;
+    Stream::Page& p = s.pages_[page];
+    if (!p.data || p.refs == 0) return;
+    if (--p.refs == 0 && page != s.cur_page_) {
+        p.data.reset();
+        s.arena_bytes_ -= kPageSize;
+        s.free_pages_.push_back(page);
+    }
+}
+
+const uint8_t* TraceModel::payload_ptr(const Stream& s, uint32_t ref, size_t* len) const {
+    if (ref == 0) return nullptr;
+    uint32_t page = ref >> kPageBits, off = ref & (kPageSize - 1);
+    if (page == 0 || page >= s.pages_.size()) return nullptr;
+    const Stream::Page& p = s.pages_[page];
+    if (!p.data || off + 4 > p.used) return nullptr;
+    uint32_t n = 0;
+    std::memcpy(&n, p.data.get() + off, 4);
+    if (off + 4 + n > p.used) return nullptr;
+    *len = n;
+    return p.data.get() + off + 4;
+}
+
+Payload TraceModel::payload(uint32_t stream, uint32_t ref) const {
+    Payload out;
+    if (stream >= streams_.size()) return out;
+    size_t n = 0;
+    const uint8_t* p = payload_ptr(*streams_[stream], ref, &n);
+    if (!p) return out;
+    proto::Reader r(p, n);
+    uint8_t nf = r.u8();
+    for (unsigned i = 0; i < nf && r.ok(); ++i) {
+        uint8_t ph = r.u8();
+        uint64_t id = r.u64();
+        if (r.ok()) out.flows.emplace_back(ph, id);
+    }
+    uint8_t na = r.u8();
+    for (unsigned i = 0; i < na && r.ok(); ++i) {
+        Arg a;
+        a.key = strings_.text(r.u32());
+        a.type = static_cast<proto::ArgType>(r.u8());
+        switch (a.type) {
+            case proto::ArgType::I64: a.i = r.i64(); break;
+            case proto::ArgType::U64: a.u = r.u64(); break;
+            case proto::ArgType::F64: a.f = r.f64(); break;
+            case proto::ArgType::Bool: a.b = r.u8() != 0; break;
+            case proto::ArgType::StrInline: a.s = r.str(); break;
+            case proto::ArgType::StrId: a.s = strings_.text(r.u32()); break;
+            default: return out;
+        }
+        if (r.ok()) out.args.push_back(a);
+    }
+    return out;
+}
+
+std::string_view TraceModel::message_text(uint32_t stream, const LogMessage& m) const {
+    if (stream >= streams_.size()) return {};
+    size_t n = 0;
+    const uint8_t* p = payload_ptr(*streams_[stream], m.payload, &n);
+    if (!p) return {};
+    return std::string_view(reinterpret_cast<const char*>(p), n);
+}
+
+std::string_view TraceModel::zone_name(const Zone& z) const {
+    if (z.flags & zflags::FiberSlice) {
+        if (z.name) return strings_.text(z.name);
+        return z.loc < tracks_.size() ? std::string_view(tracks_[z.loc]->name) : std::string_view("fiber");
+    }
+    if (z.name) return strings_.text(z.name);
+    return strings_.text(loc(z.loc).name);
+}
+
+uint32_t TraceModel::zone_name_id(const Zone& z) const {
+    if (z.name) return strings_.canonical(z.name);
+    if (z.flags & zflags::FiberSlice) return 0;
+    return strings_.canonical(loc(z.loc).name);
+}
+
+uint32_t TraceModel::zone_color(const Zone& z) const {
+    if (!(z.flags & zflags::FiberSlice) && z.loc < locs_.size() && locs_[z.loc].color) return locs_[z.loc].color & 0xFFFFFF;
+    std::string_view n = zone_name(z);
+    uint64_t h = fnv1a(n.data(), n.size());
+    // Map the hash to a pleasant, reasonably saturated colour (HSV with fixed s/v).
+    double hue = double(h % 360);
+    double s = 0.55 + double((h >> 16) % 20) / 100.0, v = 0.80 + double((h >> 24) % 15) / 100.0;
+    double c = v * s, hp = hue / 60.0;
+    double x = c * (1 - std::abs(std::fmod(hp, 2.0) - 1));
+    double r = 0, g = 0, b = 0;
+    if (hp < 1) r = c, g = x;
+    else if (hp < 2) r = x, g = c;
+    else if (hp < 3) g = c, b = x;
+    else if (hp < 4) g = x, b = c;
+    else if (hp < 5) r = x, b = c;
+    else r = c, b = x;
+    double m = v - c;
+    auto to8 = [](double f) { return static_cast<uint32_t>(std::clamp(f, 0.0, 1.0) * 255.0 + 0.5); };
+    return (to8(r + m) << 16) | (to8(g + m) << 8) | to8(b + m);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Sources
+// ---------------------------------------------------------------------------------------------------------------
+SourceId TraceModel::add_connection(std::shared_ptr<Connection> c) {
+    auto s = std::make_unique<Source>();
+    s->id = static_cast<SourceId>(sources_.size());
+    s->kind = SourceKind::Live;
+    s->conn = std::move(c);
+    SourceInfo info;
+    info.id = s->id;
+    info.kind = SourceKind::Live;
+    info.name = s->conn->endpoint();
+    info.connection = s->conn;
+    sources_.push_back(std::move(s));
+    sources_info_.push_back(std::move(info));
+    return sources_.back()->id;
+}
+
+SourceId TraceModel::add_file(const std::string& path, std::string* error) {
+    auto fr = std::make_unique<FileReader>();
+    if (!fr->open(path)) {
+        if (error) *error = fr->error();
+        return kNone;
+    }
+    auto s = std::make_unique<Source>();
+    s->id = static_cast<SourceId>(sources_.size());
+    s->kind = SourceKind::File;
+    SourceInfo info;
+    info.id = s->id;
+    info.kind = SourceKind::File;
+    info.name = path;
+    info.total_bytes = fr->file_size();
+    s->file = std::move(fr);
+    sources_.push_back(std::move(s));
+    sources_info_.push_back(std::move(info));
+    return sources_.back()->id;
+}
+
+SourceId TraceModel::add_file_image(std::vector<uint8_t> bytes, const std::string& name, std::string* error) {
+    auto fr = std::make_unique<FileReader>();
+    if (!fr->open_memory(bytes)) {
+        if (error) *error = fr->error();
+        return kNone;
+    }
+    auto s = std::make_unique<Source>();
+    s->id = static_cast<SourceId>(sources_.size());
+    s->kind = SourceKind::File;
+    SourceInfo info;
+    info.id = s->id;
+    info.kind = SourceKind::File;
+    info.name = name;
+    info.total_bytes = fr->file_size();
+    s->file = std::move(fr);
+    sources_.push_back(std::move(s));
+    sources_info_.push_back(std::move(info));
+    return sources_.back()->id;
+}
+
+bool TraceModel::load_file(const std::string& path, std::string* error) {
+    SourceId id = add_file(path, error);
+    if (id == kNone) return false;
+    while (!sources_[id]->done) ingest(IngestBudget{1e9, ~0ull});
+    ingest(IngestBudget{1e9, ~0ull});  // final merge / alignment pass
+    const SourceInfo& si = sources_info_[id];
+    if (!si.error.empty() && error) *error = si.error;
+    return true;
+}
+
+SourceId TraceModel::add_manual_source(const std::string& name) {
+    auto s = std::make_unique<Source>();
+    s->id = static_cast<SourceId>(sources_.size());
+    s->kind = SourceKind::Manual;
+    SourceInfo info;
+    info.id = s->id;
+    info.kind = SourceKind::Manual;
+    info.name = name;
+    sources_.push_back(std::move(s));
+    sources_info_.push_back(std::move(info));
+    return sources_.back()->id;
+}
+
+void TraceModel::feed(SourceId src, uint32_t stream_id, const uint8_t* data, size_t n) {
+    if (src >= sources_.size() || sources_[src]->kind != SourceKind::Manual || n == 0) return;
+    sources_[src]->manual.emplace_back(stream_id, std::vector<uint8_t>(data, data + n));
+}
+
+void TraceModel::end_manual_source(SourceId src) {
+    if (src < sources_.size() && sources_[src]->kind == SourceKind::Manual) sources_[src]->manual_ended = true;
+}
+
+void TraceModel::close_source(SourceId src) {
+    if (src >= sources_.size()) return;
+    Source& s = *sources_[src];
+    if (s.conn) s.conn->stop(true);  // remaining queued batches are still ingested
+    if (s.file) {
+        s.file->close();
+        if (!s.done) finish_source(s);
+    }
+    if (s.kind == SourceKind::Manual) s.manual_ended = true;
+}
+
+void TraceModel::finish_source(Source& src) {
+    if (src.done) return;
+    IngestStats drain_stats;
+    for (auto& [sid, sess] : src.sessions) {
+        sess->st = &drain_stats;
+        sess->drain_deferred(true);  // nothing more will cover them: map by extrapolation
+        sess->st = nullptr;
+        if (sess->in_history) sess->end_history();
+        if (sess->stream != kNone) stream_mut(sess->stream).live = false;
+    }
+    src.done = true;
+    SourceInfo& si = sources_info_[src.id];
+    si.done = true;
+    if (src.file) {
+        if (src.file->truncated()) si.error = "file truncated (partial last record ignored)";
+        else if (!src.file->error().empty()) si.error = src.file->error();
+    }
+    if (src.conn) {
+        ConnectionStatus st = src.conn->status();
+        if (st.state == ConnState::Failed) si.error = st.error;
+    }
+    // The staged data is merged by the next ingest() call(s), within their time budget.
+}
+
+// Processes framed messages from `src` until the budget is exhausted. Returns false if the budget ran out.
+bool TraceModel::ingest_source(Source& src, const IngestBudget& b, IngestStats& st, uint64_t t_start) {
+    const uint64_t max_ns = b.max_ms >= 1e9 ? ~0ull : static_cast<uint64_t>(b.max_ms * 1e6);
+    auto over_budget = [&]() { return st.bytes >= b.max_bytes || monotonic_ns() - t_start >= max_ns; };
+    // The clock is read every 256 messages, or sooner once 64 KiB were processed since the last check: Events
+    // messages can be up to 256 KiB each, so a message-count-only check could overrun the time budget by tens of ms.
+    uint64_t bytes_at_check = st.bytes;
+    uint32_t n = 0;
+    auto check_budget = [&]() {
+        if ((++n & 255) != 0 && st.bytes - bytes_at_check < (64u << 10)) return false;
+        bytes_at_check = st.bytes;
+        return over_budget();
+    };
+    SourceInfo& si = sources_info_[src.id];
+    // First continue deferred Events (model_internal.hpp) that a ClockSync made ingestible but the budget cut
+    // short; on live sources also those that waited longer than Session::kMaxDeferNs (a producer that samples its
+    // clock rarely: mapped by extrapolation so live views never lag more than that).
+    {
+        const uint64_t now = monotonic_ns();
+        const uint64_t force_before =
+            src.kind != SourceKind::File && now > Session::kMaxDeferNs ? now - Session::kMaxDeferNs : 0;
+        for (auto& [sid, sess] : src.sessions) {
+            if (sess->deferred.empty()) continue;
+            sess->st = &st;
+            if (!sess->drain_deferred(false, force_before, ingest_deadline_ns_)) return false;
+        }
+    }
+    if (src.kind == SourceKind::File) {
+        FileMessage fm;
+        for (;;) {
+            if (check_budget()) return false;
+            if (!src.file || !src.file->next(fm)) {
+                finish_source(src);
+                return true;
+            }
+            process_message(src, fm.stream_id, fm.type, fm.payload.data(), fm.payload.size(), st);
+            st.bytes += fm.raw.size() + 4;
+            si.bytes = src.file->bytes_read();
+        }
+    }
+    for (;;) {
+        if (src.batch_pos >= src.batch.size()) {
+            src.batch.clear();
+            src.batch_pos = 0;
+            if (src.kind == SourceKind::Live) {
+                Batch bt;
+                if (!src.conn->pop(bt)) {
+                    if (src.conn->finished()) finish_source(src);
+                    return true;
+                }
+                src.batch = std::move(bt.data);
+                src.batch_stream = 0;
+            } else {
+                if (src.manual.empty()) {
+                    if (src.manual_ended) finish_source(src);
+                    return true;
+                }
+                src.batch = std::move(src.manual.front().second);
+                src.batch_stream = src.manual.front().first;
+                src.manual.pop_front();
+            }
+        }
+        // Batches hold complete framed messages; parse defensively anyway.
+        while (src.batch.size() - src.batch_pos >= 5) {
+            if (check_budget()) return false;
+            uint32_t size = 0;
+            std::memcpy(&size, src.batch.data() + src.batch_pos, 4);
+            if (size == 0 || size > proto::kMaxMessageSize || src.batch.size() - src.batch_pos - 4 < size) {
+                si.error = "corrupt batch";
+                src.batch_pos = src.batch.size();
+                break;
+            }
+            const uint8_t* p = src.batch.data() + src.batch_pos + 4;
+            process_message(src, src.batch_stream, p[0], p + 1, size - 1, st);
+            src.batch_pos += size_t(size) + 4;
+            st.bytes += size_t(size) + 4;
+            si.bytes += size_t(size) + 4;
+        }
+        if (src.batch.size() - src.batch_pos < 5) src.batch_pos = src.batch.size();
+    }
+}
+
+IngestStats TraceModel::ingest(const IngestBudget& budget) {
+    IngestStats st;
+    const uint64_t t0 = monotonic_ns();
+    ingest_deadline_ns_ = budget.max_ms >= 1e9 ? ~0ull : t0 + static_cast<uint64_t>(budget.max_ms * 1e6);
+    bool exhausted = false;
+    const size_t n = sources_.size();
+    for (size_t k = 0; k < n; ++k) {
+        Source& s = *sources_[(rr_next_ + k) % n];
+        if (s.done) continue;
+        if (!ingest_source(s, budget, st, t0)) {
+            exhausted = true;
+            rr_next_ = (rr_next_ + k + 1) % n;  // continue with the next source next time
+            break;
+        }
+    }
+    const uint64_t max_ns = budget.max_ms >= 1e9 ? ~0ull : static_cast<uint64_t>(budget.max_ms * 1e6);
+    const bool merged = flush_all(max_ns == ~0ull ? ~0ull : t0 + max_ns);
+    update_alignments();
+    for (auto& sp : sources_) {
+        if (sp->conn)
+            for (auto& l : sp->conn->take_log()) log(std::move(l));
+        // Keep the live flag in sync with the connection state.
+        if (sp->conn && !sp->done) {
+            for (auto& [sid, sess] : sp->sessions)
+                if (sess->stream != kNone) stream_mut(sess->stream).live = true;
+        }
+    }
+    enforce_budget();
+    st.ms = double(monotonic_ns() - t0) / 1e6;
+    st.pending = exhausted || !merged;
+    if (!exhausted) {
+        for (auto& sp : sources_) {
+            if (sp->done) continue;
+            if (sp->kind == SourceKind::File || !sp->manual.empty() || sp->batch_pos < sp->batch.size()) st.pending = true;
+            if (sp->conn && sp->conn->status().queue_bytes > 0) st.pending = true;
+        }
+    }
+    return st;
+}
+
+void TraceModel::ingest_all() {
+    for (;;) {
+        IngestStats st = ingest(IngestBudget{1e9, ~0ull});
+        bool waiting = false;
+        for (auto& sp : sources_)
+            if (!sp->done && sp->kind == SourceKind::File) waiting = true;
+        if (!st.pending && !waiting) break;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Timeline
+// ---------------------------------------------------------------------------------------------------------------
+int64_t TraceModel::timeline_first() const {
+    int64_t v = kTimeMax;
+    for (const auto& s : streams_)
+        if (s->first_ <= s->last_) v = std::min(v, s->to_timeline(s->first_));
+    return v;
+}
+
+int64_t TraceModel::timeline_last() const {
+    int64_t v = kTimeMin;
+    for (const auto& s : streams_)
+        if (s->first_ <= s->last_) v = std::max(v, s->to_timeline(s->last_));
+    return v;
+}
+
+bool TraceModel::any_live() const {
+    for (const auto& s : streams_)
+        if (s->live) return true;
+    return false;
+}
+
+int64_t TraceModel::timeline_now() const {
+    if (any_live()) return static_cast<int64_t>(monotonic_ns());
+    return timeline_last();
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Alignment (PROTOCOL 2.3)
+// ---------------------------------------------------------------------------------------------------------------
+void TraceModel::set_user_offset(uint32_t stream, int64_t offset_ns) {
+    if (stream < streams_.size()) streams_[stream]->user_offset_ns = offset_ns;
+}
+
+void TraceModel::set_manual_alignment(uint32_t stream, int64_t offset_ns) {
+    if (stream >= streams_.size()) return;
+    Alignment a;
+    a.method = proto::AlignMethod::Manual;
+    a.offset_ns = offset_ns;
+    a.approximate = false;
+    a.final = true;
+    streams_[stream]->alignment = a;
+    log(streams_[stream]->display_name() + ": manual alignment " + std::to_string(offset_ns) + " ns");
+}
+
+void TraceModel::reset_alignment(uint32_t stream) {
+    if (stream >= streams_.size()) return;
+    streams_[stream]->alignment = Alignment{};
+    update_alignments();
+}
+
+bool TraceModel::apply_alignment_refinement(uint32_t stream) {
+    if (stream >= streams_.size()) return false;
+    for (auto& sp : sources_) {
+        if (!sp->conn) continue;
+        for (auto& [sid, sess] : sp->sessions) {
+            if (sess->stream != stream) continue;
+            if (!sp->conn->apply_offset_refinement()) return false;
+            Stream& s = *streams_[stream];
+            if (s.alignment.method == proto::AlignMethod::Ping) {
+                ConnectionStatus cs = sp->conn->status();
+                int64_t old = s.alignment.offset_ns;
+                s.alignment.offset_ns = cs.offset_ns;
+                s.alignment.rtt_ns = cs.rtt_ns;
+                log(s.display_name() + ": alignment refined from " + std::to_string(old) + " to " +
+                    std::to_string(cs.offset_ns) + " ns");
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+void TraceModel::update_alignments() {
+    if (streams_.empty()) return;
+    const int64_t local_rt = local_realtime_offset_ns();
+    const std::string& local_domain = local_clock_domain_id();
+    for (auto& sp : streams_) {
+        Stream& s = *sp;
+        if (s.alignment.final) continue;
+        Connection* conn = nullptr;
+        bool source_active = false;
+        for (auto& src : sources_) {
+            for (auto& [sid, sess] : src->sessions) {
+                if (sess->stream != s.index) continue;
+                if (!src->done) source_active = true;
+                if (src->conn && !src->done) conn = src->conn.get();
+            }
+        }
+        Alignment a;
+        const bool have_clock = !s.clock.empty();
+        const int64_t rt = s.clock.realtime_offset_ns();
+        if (have_clock && same_clock_domain(s.info.clock_domain_id, rt, local_domain, local_rt)) {
+            a.method = proto::AlignMethod::SameDomain;
+            a.offset_ns = 0;
+            a.approximate = false;
+            a.final = true;
+        } else {
+            bool done = false;
+            if (conn) {
+                ConnectionStatus cs = conn->status();
+                if (cs.offset_valid) {
+                    a.method = proto::AlignMethod::Ping;
+                    a.offset_ns = cs.offset_ns;
+                    a.rtt_ns = cs.rtt_ns;
+                    a.approximate = !cs.offset_frozen;
+                    a.final = cs.offset_frozen;
+                    done = true;
+                }
+            }
+            if (!done && have_clock) {
+                // Same domain as another, already placed stream (e.g. several processes of one foreign host).
+                for (auto& op : streams_) {
+                    const Stream& o = *op;
+                    if (o.index == s.index || o.clock.empty()) continue;
+                    if (!(o.index < s.index || o.alignment.final)) continue;
+                    if (o.alignment.method == proto::AlignMethod::Manual) continue;
+                    if (!same_clock_domain(o.info.clock_domain_id, o.clock.realtime_offset_ns(), s.info.clock_domain_id, rt))
+                        continue;
+                    a = o.alignment;
+                    a.method = o.alignment.method == proto::AlignMethod::Realtime ? proto::AlignMethod::SameDomain
+                                                                                    : o.alignment.method;
+                    a.from_file = false;
+                    a.final = o.alignment.final && !source_active;
+                    if (!conn && !source_active) a.final = true;
+                    done = true;
+                    break;
+                }
+            }
+            if (!done) {
+                a.method = proto::AlignMethod::Realtime;
+                a.offset_ns = have_clock ? realtime_alignment_offset(rt, local_rt) : 0;
+                a.approximate = true;
+                // Files: settle once fully read. Live: keep waiting for a Ping estimate.
+                a.final = have_clock && !conn && !source_active;
+            }
+        }
+        bool changed = a.method != s.alignment.method || a.offset_ns != s.alignment.offset_ns;
+        s.alignment = a;
+        if (changed || (a.final && !s.alignment_logged_)) {
+            if (a.final) s.alignment_logged_ = true;
+            char buf[200];
+            std::snprintf(buf, sizeof(buf), "%s: alignment %s offset %lld ns%s%s", s.display_name().c_str(),
+                          align_method_name(a.method), static_cast<long long>(a.offset_ns),
+                          a.approximate ? " (approximate)" : "", a.final ? "" : " (provisional)");
+            log(buf);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Memory accounting and eviction
+// ---------------------------------------------------------------------------------------------------------------
+size_t TraceModel::memory_usage() const {
+    size_t b = strings_.memory_bytes() + locs_.capacity() * sizeof(LocInfo) + loc_by_key_.size() * 64;
+    b += flows_.capacity() * sizeof(FlowPointData) + flow_map_.size() * 48;
+    for (const auto& tp : tracks_) {
+        const Track& t = *tp;
+        b += sizeof(Track) + t.name.capacity();
+        for (const auto& l : t.lanes_) b += sizeof(ZoneLane) + l.memory_bytes();
+        for (const auto& l : t.overflow_) b += sizeof(ZoneLane) + l.memory_bytes();
+        b += t.instants_.memory_bytes() + t.flow_index_.memory_bytes();
+        b += (t.open_.capacity() + t.overflow_pending_.capacity()) * sizeof(Zone);
+        b += t.tiers_.capacity() * sizeof(TierRange) + t.dropped_.capacity() * sizeof(DroppedRange);
+    }
+    for (const auto& sp : streams_) {
+        const Stream& s = *sp;
+        b += sizeof(Stream) + s.arena_bytes_ + s.pages_.capacity() * sizeof(Stream::Page);
+        b += s.messages_.memory_bytes();
+        for (const auto& f : s.frames_) b += f.marks.memory_bytes();
+        for (const auto& c : s.counters_) {
+            b += c.samples_.memory_bytes() + c.block_mm_.capacity() * sizeof(CounterSeries::MinMax);
+            for (const auto& g : c.group_mm_) b += g.capacity() * sizeof(CounterSeries::MinMax);
+        }
+        b += s.track_by_id_.size() * 32;
+    }
+    return b;
+}
+
+void TraceModel::set_memory_budget(uint64_t bytes, uint8_t level_threshold) {
+    opt_.memory_budget_bytes = bytes;
+    opt_.evict_level_threshold = level_threshold;
+}
+
+void TraceModel::enforce_budget() {
+    if (opt_.memory_budget_bytes == 0 || !any_live()) return;
+    size_t usage = memory_usage();
+    if (usage <= opt_.memory_budget_bytes) return;
+    // Hysteresis: evict down to 90% so we do not evict on every frame.
+    evict_to(static_cast<size_t>(opt_.memory_budget_bytes / 10 * 9));
+}
+
+size_t TraceModel::evict_to(size_t target) {
+    size_t usage = memory_usage();
+    if (usage <= target) return 0;
+    const size_t start = usage;
+    // Candidates: the oldest block of every lane / series that has more than one block (the newest block is
+    // being appended to). Priority: blocks below the level threshold first (mirrors producer tiers), then
+    // oldest end time on the timeline.
+    enum Kind : uint8_t { LaneK, OverflowK, InstantK, MessageK, FrameK, CounterK };
+    struct Cand {
+        int cls;
+        int64_t end;  // timeline
+        Kind kind;
+        uint32_t owner;  // track or stream index
+        uint32_t idx;    // lane / frame set / counter index
+        bool operator>(const Cand& o) const { return cls != o.cls ? cls > o.cls : end > o.end; }
+    };
+    std::priority_queue<Cand, std::vector<Cand>, std::greater<Cand>> pq;
+    auto push_lane = [&](const Track& t, uint32_t li, bool overflow) {
+        const ZoneLane& l = overflow ? t.overflow_[li] : t.lanes_[li];
+        if (l.blocks().size() < 2) return;
+        const auto& b = l.blocks().front();
+        int cls = b.max_level >= opt_.evict_level_threshold ? 1 : 0;
+        pq.push(Cand{cls, streams_[t.stream]->to_timeline(b.max_end), overflow ? OverflowK : LaneK, t.index, li});
+    };
+    auto push_series_cand = [&](Kind k, uint32_t owner, uint32_t idx, int64_t end_local, uint32_t stream) {
+        pq.push(Cand{1, streams_[stream]->to_timeline(end_local), k, owner, idx});
+    };
+    auto push_track_series = [&](const Track& t) {
+        if (t.instants_.blocks().size() >= 2)
+            pq.push(Cand{0, streams_[t.stream]->to_timeline(t.instants_.blocks().front().back().t), InstantK, t.index, 0});
+    };
+    auto push_stream_series = [&](const Stream& s) {
+        if (s.messages_.blocks().size() >= 2) push_series_cand(MessageK, s.index, 0, s.messages_.blocks().front().back().t, s.index);
+        for (uint32_t i = 0; i < s.frames_.size(); ++i)
+            if (s.frames_[i].marks.blocks().size() >= 2)
+                push_series_cand(FrameK, s.index, i, s.frames_[i].marks.blocks().front().back().t, s.index);
+        for (uint32_t i = 0; i < s.counters_.size(); ++i)
+            if (s.counters_[i].samples_.blocks().size() >= 2)
+                push_series_cand(CounterK, s.index, i, s.counters_[i].samples_.blocks().front().back().t, s.index);
+    };
+    for (const auto& tp : tracks_) {
+        for (uint32_t i = 0; i < tp->lanes_.size(); ++i) push_lane(*tp, i, false);
+        for (uint32_t i = 0; i < tp->overflow_.size(); ++i) push_lane(*tp, i, true);
+        push_track_series(*tp);
+    }
+    for (const auto& sp : streams_) push_stream_series(*sp);
+
+    bool evicted_any = false;
+    std::vector<Zone> zones;
+    std::vector<Instant> insts;
+    std::vector<LogMessage> msgs;
+    while (usage > target && !pq.empty()) {
+        Cand c = pq.top();
+        pq.pop();
+        size_t before = 0, after = 0;
+        if (c.kind == LaneK || c.kind == OverflowK) {
+            Track& t = *tracks_[c.owner];
+            Stream& s = *streams_[t.stream];
+            ZoneLane& l = c.kind == LaneK ? t.lanes_[c.idx] : t.overflow_[c.idx];
+            if (l.blocks().size() < 2) continue;
+            before = l.memory_bytes();
+            zones.clear();
+            int64_t end = l.blocks().front().max_end;
+            l.pop_front_block(&zones);
+            for (const Zone& z : zones) release_payload(s, z.payload);
+            t.zone_count_ -= std::min<uint64_t>(t.zone_count_, zones.size());
+            s.zones_ -= std::min<uint64_t>(s.zones_, zones.size());
+            t.evicted_before_ = std::max(t.evicted_before_, end);
+            after = l.memory_bytes();
+            push_lane(t, c.idx, c.kind == OverflowK);
+        } else if (c.kind == InstantK) {
+            Track& t = *tracks_[c.owner];
+            Stream& s = *streams_[t.stream];
+            before = t.instants_.memory_bytes();
+            insts.clear();
+            int64_t end = t.instants_.blocks().front().back().t;
+            t.instants_.pop_front_block(&insts);
+            for (const Instant& i : insts) release_payload(s, i.payload);
+            t.evicted_before_ = std::max(t.evicted_before_, end);
+            after = t.instants_.memory_bytes();
+            push_track_series(t);
+        } else if (c.kind == MessageK) {
+            Stream& s = *streams_[c.owner];
+            before = s.messages_.memory_bytes();
+            msgs.clear();
+            s.messages_.pop_front_block(&msgs);
+            for (const LogMessage& m : msgs) release_payload(s, m.payload);
+            after = s.messages_.memory_bytes();
+            if (s.messages_.blocks().size() >= 2) push_series_cand(MessageK, s.index, 0, s.messages_.blocks().front().back().t, s.index);
+        } else if (c.kind == FrameK) {
+            Stream& s = *streams_[c.owner];
+            auto& fs = s.frames_[c.idx].marks;
+            before = fs.memory_bytes();
+            fs.pop_front_block();
+            after = fs.memory_bytes();
+            if (fs.blocks().size() >= 2) push_series_cand(FrameK, s.index, c.idx, fs.blocks().front().back().t, s.index);
+        } else {
+            Stream& s = *streams_[c.owner];
+            CounterSeries& cs = s.counters_[c.idx];
+            before = cs.samples_.memory_bytes();
+            cs.samples_.pop_front_block();
+            if (!cs.block_mm_.empty()) cs.block_mm_.erase(cs.block_mm_.begin());
+            if (!cs.group_mm_.empty()) cs.group_mm_.erase(cs.group_mm_.begin());
+            cs.samples_.clear_dirty();
+            after = cs.samples_.memory_bytes();
+            if (cs.samples_.blocks().size() >= 2)
+                push_series_cand(CounterK, s.index, c.idx, cs.samples_.blocks().front().back().t, s.index);
+        }
+        evicted_any = true;
+        usage -= std::min(usage, before > after ? before - after : 0);
+        // Payload pages freed are not tracked per block; re-measure occasionally.
+        if (usage <= target) usage = memory_usage();
+    }
+    if (evicted_any) {
+        compact_flows();
+        char buf[160];
+        size_t now = memory_usage();
+        std::snprintf(buf, sizeof(buf), "memory budget: evicted %zu KiB (now %zu MiB)",
+                      (start > now ? start - now : 0) / 1024, now >> 20);
+        log(buf);
+        cached_memory_ = now;
+        return start > now ? start - now : 0;
+    }
+    return 0;
+}
+
+// Drops flow points older than their track's eviction horizon and rebuilds the id map / track indices.
+void TraceModel::compact_flows() {
+    bool any = false;
+    for (const FlowPointData& f : flows_)
+        if (f.t < tracks_[f.track]->evicted_before_) {
+            any = true;
+            break;
+        }
+    if (!any) return;
+    std::vector<FlowPointData> kept;
+    kept.reserve(flows_.size());
+    for (const FlowPointData& f : flows_)
+        if (f.t >= tracks_[f.track]->evicted_before_) kept.push_back(f);
+    evicted_flow_points_ += flows_.size() - kept.size();
+    flows_.clear();
+    flow_map_.clear();
+    for (auto& tp : tracks_) tp->flow_index_.clear();
+    for (FlowPointData& f : kept) {
+        f.next = kNone;
+        uint32_t idx = static_cast<uint32_t>(flows_.size());
+        flows_.push_back(f);
+        FlowChain& c = flow_map_[f.flow_id];
+        if (c.head == kNone) c.head = idx;
+        else flows_[c.tail].next = idx;
+        c.tail = idx;
+        ++c.count;
+        tracks_[f.track]->flow_index_.push(FlowIndexEntry{f.t, idx});
+    }
+    for (auto& tp : tracks_) tp->flow_index_.flush(0);
+}
+
+uint64_t TraceModel::total_zones() const {
+    uint64_t n = 0;
+    for (const auto& t : tracks_) n += t->zone_count_;
+    return n;
+}
+
+uint64_t TraceModel::total_events() const {
+    uint64_t n = 0;
+    for (const auto& s : streams_) n += s->events_;
+    return n;
+}
+
+}  // namespace svkt::reader

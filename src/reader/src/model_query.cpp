@@ -1,0 +1,245 @@
+// TraceModel queries: zone references, flow binding, range statistics.
+#include "model_internal.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <unordered_set>
+
+namespace svkt::reader {
+
+const ZoneLane* TraceModel::lane(uint32_t track, int32_t lane) const {
+    if (track >= tracks_.size()) return nullptr;
+    const Track& t = *tracks_[track];
+    if (lane >= 0) return static_cast<size_t>(lane) < t.lanes_.size() ? &t.lanes_[static_cast<size_t>(lane)] : nullptr;
+    if (lane == ZoneRef::kOpenLane) return nullptr;
+    size_t oi = static_cast<size_t>(-1 - lane);
+    return oi < t.overflow_.size() ? &t.overflow_[oi] : nullptr;
+}
+
+const Zone* TraceModel::resolve(const ZoneRef& r) const {
+    if (r.track >= tracks_.size()) return nullptr;
+    if (r.lane == ZoneRef::kOpenLane) {
+        for (const Zone& z : tracks_[r.track]->open_)
+            if (z.begin == r.begin) return &z;
+        return nullptr;
+    }
+    const ZoneLane* l = lane(r.track, r.lane);
+    return l ? l->find_begin(r.begin) : nullptr;
+}
+
+ZoneRef TraceModel::zone_at(uint32_t track, int64_t t, uint16_t depth) const {
+    ZoneRef out;
+    if (track >= tracks_.size()) return out;
+    const Track& tr = *tracks_[track];
+    if (depth != proto::kFlowDepthInnermost) {
+        if (depth < tr.lanes_.size()) {
+            if (const Zone* z = tr.lanes_[depth].find_containing(t)) return ZoneRef{track, int32_t(depth), z->begin};
+        }
+        for (const Zone& o : tr.open_)
+            if (o.depth == depth && o.begin <= t) return ZoneRef{track, ZoneRef::kOpenLane, o.begin};
+        return out;
+    }
+    // Innermost: the deepest lane with a containing zone; open zones compete by depth.
+    int best_depth = -1;
+    for (size_t d = tr.lanes_.size(); d-- > 0;) {
+        if (const Zone* z = tr.lanes_[d].find_containing(t)) {
+            out = ZoneRef{track, int32_t(d), z->begin};
+            best_depth = int(d);
+            break;
+        }
+    }
+    for (const Zone& o : tr.open_) {
+        if (o.begin <= t && int(o.depth) > best_depth) {
+            best_depth = o.depth;
+            out = ZoneRef{track, ZoneRef::kOpenLane, o.begin};
+        }
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Flows (PROTOCOL 5.4): binding is resolved lazily at query time and never cached.
+// ---------------------------------------------------------------------------------------------------------------
+const Zone* TraceModel::find_zone_for_flow(const FlowPointData& fp, ZoneRef* ref) const {
+    if (fp.track >= tracks_.size()) return nullptr;
+    const Track& t = *tracks_[fp.track];
+    if (fp.bound == 2) return nullptr;  // bound to an instant
+    if (fp.bound == 1) {
+        // The zone that carried the flows block: look it up by (depth, begin, name, loc).
+        if (fp.depth < t.lanes_.size()) {
+            if (const Zone* z = t.lanes_[fp.depth].find_begin(fp.zone_begin, fp.zone_name, fp.zone_loc)) {
+                if (ref) *ref = ZoneRef{fp.track, int32_t(fp.depth), z->begin};
+                return z;
+            }
+        }
+        for (size_t i = 0; i < t.overflow_.size(); ++i) {
+            if (const Zone* z = t.overflow_[i].find_begin(fp.zone_begin, fp.zone_name, fp.zone_loc)) {
+                if (ref) *ref = ZoneRef{fp.track, -1 - int32_t(i), z->begin};
+                return z;
+            }
+        }
+        return nullptr;
+    }
+    ZoneRef r = zone_at(fp.track, fp.t, fp.depth);
+    if (!r.valid()) return nullptr;
+    if (ref) *ref = r;
+    return resolve(r);
+}
+
+ResolvedFlowPoint TraceModel::resolve_flow_point(uint32_t point) const {
+    ResolvedFlowPoint out;
+    if (point >= flows_.size()) return out;
+    const FlowPointData& fp = flows_[point];
+    const Track& t = *tracks_[fp.track];
+    const Stream& s = *streams_[t.stream];
+    out.point = point;
+    out.flow_id = fp.flow_id;
+    out.phase = fp.phase;
+    out.track = fp.track;
+    out.stream = t.stream;
+    out.t_local = fp.t;
+    out.t_timeline = s.to_timeline(fp.t);
+    out.depth = fp.depth;
+    ZoneRef ref;
+    if (const Zone* z = find_zone_for_flow(fp, &ref)) {
+        out.bound = true;
+        out.zone = ref;
+        out.depth = z->depth;
+        out.zone_begin_timeline = s.to_timeline(z->begin);
+        out.zone_end_timeline = z->end == kTimeMax ? kTimeMax : s.to_timeline(z->end);
+    }
+    return out;
+}
+
+std::vector<ResolvedFlowPoint> TraceModel::flow_chain(uint64_t flow_id) const {
+    std::vector<ResolvedFlowPoint> out;
+    auto it = flow_map_.find(flow_id);
+    if (it == flow_map_.end()) return out;
+    for (uint32_t i = it->second.head; i != kNone && out.size() < 100000; i = flows_[i].next)
+        out.push_back(resolve_flow_point(i));
+    // Ordered by phase first (begin, steps, end), then time among equal phases: cross-host clock error must not
+    // reverse arrows.
+    std::stable_sort(out.begin(), out.end(), [](const ResolvedFlowPoint& a, const ResolvedFlowPoint& b) {
+        if (a.phase != b.phase) return a.phase < b.phase;
+        return a.t_timeline < b.t_timeline;
+    });
+    return out;
+}
+
+std::vector<uint64_t> TraceModel::zone_flows(const ZoneRef& r) const {
+    std::vector<uint64_t> ids;
+    const Zone* z = resolve(r);
+    if (!z) return ids;
+    const Track& t = *tracks_[r.track];
+    if (z->payload) {
+        Payload p = payload(t.stream, z->payload);
+        for (auto& [ph, id] : p.flows) ids.push_back(id);
+    }
+    // Standalone flow points on this track inside the zone that bind to exactly this zone.
+    int64_t end = z->end;
+    t.flow_index_.for_range(z->begin, end, [&](const FlowIndexEntry& e) {
+        const FlowPointData& fp = flows_[e.point];
+        if (fp.bound != 0) return;
+        ZoneRef br;
+        if (find_zone_for_flow(fp, &br) && br == r) ids.push_back(fp.flow_id);
+    });
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    return ids;
+}
+
+std::vector<uint64_t> TraceModel::flows_in_range(int64_t t0, int64_t t1, const std::vector<uint32_t>& tracks) const {
+    std::vector<uint64_t> ids;
+    auto visit = [&](const Track& t) {
+        const Stream& s = *streams_[t.stream];
+        t.flow_index_.for_range(s.to_local(t0), s.to_local(t1),
+                                [&](const FlowIndexEntry& e) { ids.push_back(flows_[e.point].flow_id); });
+    };
+    if (tracks.empty()) {
+        for (const auto& tp : tracks_) visit(*tp);
+    } else {
+        for (uint32_t ti : tracks)
+            if (ti < tracks_.size()) visit(*tracks_[ti]);
+    }
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    return ids;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Range statistics keyed by name text
+// ---------------------------------------------------------------------------------------------------------------
+std::vector<NameStats> TraceModel::range_statistics(int64_t t0, int64_t t1, const StatsOptions& opt) const {
+    struct Acc {
+        uint64_t count = 0;
+        int64_t total = 0, mn = kTimeMax, mx = 0;
+    };
+    std::unordered_map<uint32_t, Acc> by_id;         // canonical string id -> stats
+    std::unordered_map<std::string, Acc> by_text;    // fiber slices (named after tracks)
+    auto add = [](Acc& a, int64_t d) {
+        ++a.count;
+        a.total = sat_add(a.total, d);
+        a.mn = std::min(a.mn, d);
+        a.mx = std::max(a.mx, d);
+    };
+    auto visit_track = [&](const Track& t) {
+        const Stream& s = *streams_[t.stream];
+        const int64_t l0 = s.to_local(t0), l1 = s.to_local(t1);
+        auto visit_lane = [&](const ZoneLane& lane) {
+            lane.for_each_visible(l0, l1, [&](const Zone& z) {
+                const bool fiber = (z.flags & zflags::FiberSlice) != 0;
+                if (fiber && !opt.include_fiber_slices) return;
+                if (opt.contained_only && (z.begin < l0 || z.end > l1)) return;
+                int64_t d = opt.clip ? std::min(z.end, l1) - std::max(z.begin, l0) : z.duration();
+                if (d < 0) d = 0;
+                if (fiber && !z.name) add(by_text[std::string(zone_name(z))], d);
+                else add(by_id[zone_name_id(z)], d);
+            });
+        };
+        for (const ZoneLane& l : t.lanes_) visit_lane(l);
+        for (const ZoneLane& l : t.overflow_) visit_lane(l);
+    };
+    if (opt.tracks.empty()) {
+        for (const auto& tp : tracks_) visit_track(*tp);
+    } else {
+        for (uint32_t ti : opt.tracks)
+            if (ti < tracks_.size()) visit_track(*tracks_[ti]);
+    }
+    std::string filter = opt.filter;
+    std::transform(filter.begin(), filter.end(), filter.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+    auto passes = [&](std::string_view name) {
+        if (filter.empty()) return true;
+        std::string n(name);
+        std::transform(n.begin(), n.end(), n.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+        return n.find(filter) != std::string::npos;
+    };
+    // Merge by text (canonical ids already merge equal texts; placeholders resolved later keep distinct ids but
+    // equal text, so a final merge by text is needed to honour "keyed by text").
+    std::unordered_map<std::string, Acc> merged;
+    auto merge_into = [](Acc& dst, const Acc& a) {
+        dst.count += a.count;
+        dst.total = sat_add(dst.total, a.total);
+        dst.mn = std::min(dst.mn, a.mn);
+        dst.mx = std::max(dst.mx, a.mx);
+    };
+    for (auto& [id, a] : by_id) merge_into(merged[std::string(strings_.text(id))], a);
+    for (auto& [name, a] : by_text) merge_into(merged[name], a);
+    std::vector<NameStats> out;
+    out.reserve(merged.size());
+    for (auto& [name, a] : merged) {
+        if (!passes(name)) continue;
+        NameStats ns;
+        ns.name = name;
+        ns.count = a.count;
+        ns.total_ns = a.total;
+        ns.min_ns = a.mn;
+        ns.max_ns = a.mx;
+        out.push_back(std::move(ns));
+    }
+    std::sort(out.begin(), out.end(), [](const NameStats& a, const NameStats& b) {
+        return a.total_ns != b.total_ns ? a.total_ns > b.total_ns : a.name < b.name;
+    });
+    return out;
+}
+
+}  // namespace svkt::reader

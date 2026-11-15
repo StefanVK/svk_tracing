@@ -1,0 +1,247 @@
+// SVKT viewer: incremental, time-budgeted queries over the TraceModel.
+//
+// The model is single-threaded (UI thread) and may hold tens of millions of zones, so anything that scans zones
+// (range statistics, find, the filtered message list) runs as a resumable job: advance() does at most `budget_ms`
+// of work per frame and resumes next frame. Positions inside lanes are not stable across ingest(), so jobs resume
+// by time (begin of the next unprocessed zone) plus a count of already processed zones with that same begin.
+#pragma once
+
+#include <svkt/reader/model.hpp>
+
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace svkt::viewer {
+
+// Deadline helper: checks the clock only every 512 calls.
+class WorkBudget {
+public:
+    explicit WorkBudget(double ms);
+    bool expired();
+
+private:
+    uint64_t deadline_ns_;
+    uint32_t n_ = 0;
+    bool expired_ = false;
+};
+
+// Resumable iteration over all zone rows (depth lanes then overflow rows) of a list of tracks within a local-time
+// range. Calls visit(track_index, lane_id, zone) for zones intersecting [l0, l1] of the track's stream.
+class ZoneScan {
+public:
+    struct Range {
+        int64_t t0 = reader::kTimeMin, t1 = reader::kTimeMax;  // timeline range
+    };
+    void reset(const reader::TraceModel& m, const std::vector<uint32_t>& tracks, Range r);
+    // Returns true when the scan is complete.
+    template <class F>
+    bool run(const reader::TraceModel& m, WorkBudget& budget, F&& visit);
+    double progress() const;
+    bool done() const { return ti_ >= tracks_.size(); }
+    uint64_t visited() const { return visited_; }
+
+private:
+    std::vector<uint32_t> tracks_;
+    Range range_;
+    size_t ti_ = 0;
+    size_t li_ = 0;            // lane index: [0, lanes) depth lanes, then overflow rows
+    bool lane_started_ = false;
+    int64_t resume_begin_ = 0;
+    uint64_t resume_skip_ = 0;  // zones with begin == resume_begin_ already visited
+    uint64_t visited_ = 0;
+};
+
+// ---------------------------------------------------------------------------------------------------------------
+// Range statistics (per name text)
+// ---------------------------------------------------------------------------------------------------------------
+struct StatsRow {
+    std::string name;
+    uint64_t count = 0;
+    int64_t total_ns = 0, min_ns = 0, max_ns = 0;
+    double mean_ns() const { return count ? double(total_ns) / double(count) : 0.0; }
+};
+
+class StatsJob {
+public:
+    struct Params {
+        int64_t t0 = 0, t1 = 0;          // timeline range
+        std::vector<uint32_t> tracks;    // empty = all tracks
+        bool include_fiber_slices = false;
+        bool clip = false;               // clip durations to the range
+        bool operator==(const Params&) const = default;
+    };
+    void start(const reader::TraceModel& m, const Params& p);
+    // Advances; returns true when finished (results() then holds this run's results).
+    bool advance(const reader::TraceModel& m, double budget_ms);
+    bool running() const { return running_; }
+    bool has_results() const { return has_results_; }
+    double progress() const { return running_ ? scan_.progress() : 1.0; }
+    const Params& params() const { return params_; }          // of the running / last started job
+    const Params& result_params() const { return result_params_; }
+    const std::vector<StatsRow>& results() const { return results_; }
+    uint64_t zones_in_results() const { return result_zones_; }
+    uint64_t data_version() const { return data_version_; }   // model zone count when started
+    double last_duration_ms() const { return last_ms_; }
+
+private:
+    struct Acc {
+        uint64_t count = 0;
+        int64_t total = 0, mn = reader::kTimeMax, mx = 0;
+    };
+    Params params_, result_params_;
+    ZoneScan scan_;
+    std::unordered_map<uint32_t, Acc> by_id_;
+    std::unordered_map<std::string, Acc> by_text_;
+    std::vector<StatsRow> results_;
+    uint64_t result_zones_ = 0, zones_ = 0;
+    uint64_t data_version_ = 0;
+    uint64_t started_ns_ = 0;
+    double last_ms_ = 0;
+    bool running_ = false, has_results_ = false;
+};
+
+// ---------------------------------------------------------------------------------------------------------------
+// Find zones by name
+// ---------------------------------------------------------------------------------------------------------------
+struct FindHit {
+    reader::ZoneRef ref;
+    int64_t begin_tl = 0, end_tl = 0;  // timeline times when found (alignment may change later)
+    int64_t duration = 0;
+    uint32_t name = 0;                 // canonical string id (0 for fiber slices: see track)
+    uint16_t depth = 0;
+};
+
+class FindJob {
+public:
+    static constexpr size_t kMaxHits = 50000;
+    void start(const reader::TraceModel& m, const std::string& query, bool exact, bool include_fiber_slices);
+    bool advance(const reader::TraceModel& m, double budget_ms);
+    void clear();
+    bool running() const { return running_; }
+    bool has_results() const { return has_results_; }
+    double progress() const { return running_ ? scan_.progress() : 1.0; }
+    const std::string& query() const { return query_; }
+    const std::vector<FindHit>& hits() const { return hits_; }  // sorted by begin once finished
+    uint64_t total_matches() const { return total_; }
+    int64_t total_ns() const { return total_ns_; }
+    int64_t min_ns() const { return min_ns_; }
+    int64_t max_ns() const { return max_ns_; }
+    bool truncated() const { return total_ > hits_.size(); }
+
+private:
+    bool name_matches(const reader::TraceModel& m, uint32_t id);
+    std::string query_, needle_;
+    bool exact_ = false, fibers_ = false;
+    ZoneScan scan_;
+    std::vector<int8_t> match_;  // per string id: -1 unknown, 0 no, 1 yes
+    std::vector<FindHit> hits_;
+    uint64_t total_ = 0;
+    int64_t total_ns_ = 0, min_ns_ = 0, max_ns_ = 0;
+    bool running_ = false, has_results_ = false;
+};
+
+// ---------------------------------------------------------------------------------------------------------------
+// Message log index (all streams merged by timeline time, filtered)
+// ---------------------------------------------------------------------------------------------------------------
+struct MessageRow {
+    int64_t t_tl = 0;
+    uint32_t stream = 0;
+    uint64_t index = 0;  // index into Stream::messages()
+};
+
+class MessageIndex {
+public:
+    void set_filter(const std::string& text, uint8_t min_level);
+    // Rebuilds (incrementally, within the budget) when the filter or the data changed. Rebuilds triggered only by new
+    // data are throttled to `min_interval_ms`.
+    void update(const reader::TraceModel& m, double budget_ms, double min_interval_ms = 250);
+    const std::vector<MessageRow>& rows() const { return rows_; }
+    bool building() const { return building_; }
+    uint64_t total_messages() const { return seen_total_; }
+    // Row closest to a timeline time (for "jump to time" from the timeline); returns rows().size() if empty.
+    size_t row_near(int64_t t_tl) const;
+
+private:
+    uint64_t signature(const reader::TraceModel& m) const;
+    std::string filter_;
+    uint8_t min_level_ = 0;
+    bool dirty_ = true;
+    bool building_ = false;
+    uint64_t built_sig_ = ~0ull;
+    uint64_t pending_sig_ = 0;
+    uint64_t last_build_ns_ = 0;
+    uint64_t seen_total_ = 0;
+    // build state
+    size_t bs_ = 0;      // stream being scanned
+    uint64_t bi_ = 0;    // message index within it
+    std::vector<std::vector<MessageRow>> per_stream_;
+    std::vector<MessageRow> rows_;
+};
+
+// ---------------------------------------------------------------------------------------------------------------
+// ZoneScan::run
+// ---------------------------------------------------------------------------------------------------------------
+template <class F>
+bool ZoneScan::run(const reader::TraceModel& m, WorkBudget& budget, F&& visit) {
+    using namespace reader;
+    while (ti_ < tracks_.size()) {
+        const uint32_t ti = tracks_[ti_];
+        if (ti >= m.tracks().size()) {
+            ++ti_;
+            continue;
+        }
+        const Track& t = m.track(ti);
+        const Stream& s = m.stream(t.stream);
+        const int64_t l0 = range_.t0 == kTimeMin ? kTimeMin : s.to_local(range_.t0);
+        const int64_t l1 = range_.t1 == kTimeMax ? kTimeMax : s.to_local(range_.t1);
+        const size_t nl = t.lanes().size(), no = t.overflow_lanes().size();
+        while (li_ < nl + no) {
+            const ZoneLane& lane = li_ < nl ? t.lanes()[li_] : t.overflow_lanes()[li_ - nl];
+            const int32_t lane_id = li_ < nl ? int32_t(li_) : -1 - int32_t(li_ - nl);
+            ZoneLane::Pos p;
+            uint64_t skip = 0;
+            if (!lane_started_) {
+                p = lane.first_visible(l0);
+                lane_started_ = true;
+            } else {
+                p = lane.lower_bound_begin(resume_begin_);
+                skip = resume_skip_;
+            }
+            int64_t run_begin = kTimeMin;
+            uint64_t run_count = 0;
+            for (; lane.valid(p); lane.next(p)) {
+                const Zone& z = lane.at(p);
+                if (z.begin > l1) break;
+                if (skip > 0 && z.begin == resume_begin_) {
+                    --skip;
+                    ++run_count;
+                    run_begin = z.begin;
+                    continue;
+                }
+                skip = 0;
+                if (budget.expired()) {
+                    resume_begin_ = z.begin;
+                    resume_skip_ = z.begin == run_begin ? run_count : 0;
+                    return false;
+                }
+                if (z.begin != run_begin) {
+                    run_begin = z.begin;
+                    run_count = 0;
+                }
+                ++run_count;
+                ++visited_;
+                if (z.end >= l0) visit(ti, lane_id, z);
+            }
+            ++li_;
+            lane_started_ = false;
+        }
+        ++ti_;
+        li_ = 0;
+        lane_started_ = false;
+    }
+    return true;
+}
+
+}  // namespace svkt::viewer

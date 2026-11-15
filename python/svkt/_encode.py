@@ -1,0 +1,424 @@
+"""Converts recorded tuples into SVKT wire messages (PROTOCOL 4/5).
+
+One Encoder per connection or per saved file: string ids, source-location
+definitions and track definitions are scoped to it. Definitions are always
+written to the output before the Events message that references them: events
+are buffered per track and flushed after the definitions they needed.
+"""
+
+import struct
+
+from . import _proto as P
+from . import _core as C
+
+_ZONE = struct.Struct("<BHHIIQQ")      # level depth flags loc name t_begin t_end
+_INSTANT = struct.Struct("<BHIIQ")     # level flags loc name t
+_COUNTER = struct.Struct("<BHIIQd")    # level flags loc name t value
+_MESSAGE = struct.Struct("<BHIIQ")     # level flags loc color t (+ str)
+_FRAME = struct.Struct("<BHIIQ")       # level flags loc name t
+_FLOW = struct.Struct("<BBHHQIQ")      # phase level flags depth flow_id name t
+_SLICE = struct.Struct("<QHQQ")        # fiber depth t_begin t_end
+_OPEN = struct.Struct("<BHIIQ")        # level depth loc name t_begin
+_ARG_HDR = struct.Struct("<IBH")       # key type value_size
+_FLOW_ENT = struct.Struct("<BQ")
+_HELLO = struct.Struct("<HIQIQd")
+_CLOCK = struct.Struct("<QQQ")
+_LOCDEF = struct.Struct("<IIIIIIB")
+_TRACKDEF = struct.Struct("<QBQQQ")
+_COVERAGE = struct.Struct("<QBBQQQ")
+_DROPPED = struct.Struct("<QQQQ")
+_TRACKEND = struct.Struct("<QQ")
+_PONG = struct.Struct("<QQQQQ")
+_RESPONSE = struct.Struct("<IB")
+_ERROR = struct.Struct("<I")
+
+I64_MIN = -(1 << 63)
+I64_LIM = 1 << 63
+U64_LIM = 1 << 64
+
+MAX_INTERN_ENTRIES = 65536
+MAX_INTERN_BYTES = 8 << 20
+
+
+def hello_payload(tr):
+    caps = P.CAP_SET_STREAM_LEVEL | P.CAP_OPEN_ZONES | P.CAP_PING_PONG
+    if tr.cfg.allow_remote_save:
+        caps |= P.CAP_SAVE_REQUEST
+    out = _HELLO.pack(P.VERSION, P.MINOR_REVISION, caps, tr.pid & 0xFFFFFFFF,
+                      tr.instance_id, 1.0)
+    for s in (tr.process_name, tr.host_name, tr.clock_domain_id, C.CLIENT_LIBRARY):
+        out += P.pack_str(s, 0xFFFF)[0]
+    return out
+
+
+def announcement(tr, port, busy):
+    """PROTOCOL 7.1 announcement bytes (also the registry file content)."""
+    out = P.ANNOUNCE_MAGIC + struct.pack("<HHIQB", P.VERSION, port, tr.pid & 0xFFFFFFFF,
+                                         tr.instance_id, 1 if busy else 0)
+    for s in (tr.process_name, tr.host_name, tr.clock_domain_id):
+        out += P.pack_str(s, 0xFFFF)[0]
+    return out
+
+
+def pong(token, consumer_ns, sample):
+    return P.frame(P.MSG_PONG, _PONG.pack(token, consumer_ns, sample[0], sample[1], sample[2]))
+
+
+def response(request_id, status, msg):
+    return P.frame(P.MSG_RESPONSE, _RESPONSE.pack(request_id & 0xFFFFFFFF, status)
+                   + P.pack_str(msg)[0])
+
+
+def error(code, msg):
+    return P.frame(P.MSG_ERROR, _ERROR.pack(code) + P.pack_str(msg)[0])
+
+
+def _rec_end(rec):
+    """Latest time covered by a record."""
+    k = rec[0]
+    if k == P.REC_ZONE or k == P.REC_FIBER_SLICE:
+        return rec[5]
+    return rec[4]
+
+
+class Encoder:
+    def __init__(self, tracer, min_level=0):
+        self.tr = tracer
+        self.out = bytearray()
+        self.min_level = min_level
+        self._strings = {}            # text -> (id, truncated)
+        self._string_bytes = 0
+        self._next_str = 1
+        self._locs_sent = set()
+        self._tracks_sent = set()
+        self._pending = {}            # track -> bytearray of encoded records
+        self.records = 0
+
+    # ------------------------------------------------------------------ output
+    def take(self):
+        """Flushes pending events and returns the accumulated bytes."""
+        self.flush()
+        b = bytes(self.out)
+        self.out = bytearray()
+        return b
+
+    def _msg(self, msg_type, payload):
+        self.out += P.S_MSG_HDR.pack(len(payload) + 1, msg_type)
+        self.out += payload
+
+    def flush(self):
+        if not self._pending:
+            return
+        for track, buf in self._pending.items():
+            if buf:
+                self.out += P.S_MSG_HDR.pack(len(buf) + 9, P.MSG_EVENTS)
+                self.out += P.S_U64.pack(track)
+                self.out += buf
+        self._pending = {}
+
+    def _events_buf(self, track):
+        buf = self._pending.get(track)
+        if buf is None:
+            self.track_def(track)
+            buf = self._pending[track] = bytearray()
+        elif len(buf) >= P.EVENTS_SPLIT_SIZE:
+            self.out += P.S_MSG_HDR.pack(len(buf) + 9, P.MSG_EVENTS)
+            self.out += P.S_U64.pack(track)
+            self.out += buf
+            buf = self._pending[track] = bytearray()
+        return buf
+
+    # ------------------------------------------------------------------ definitions
+    def sid(self, text):
+        """Interned string id (StringDef emitted on first use). Returns (id, truncated)."""
+        e = self._strings.get(text)
+        if e is not None:
+            return e
+        if len(self._strings) >= MAX_INTERN_ENTRIES or self._string_bytes >= MAX_INTERN_BYTES:
+            # Bounded intern table: forget everything; ids are never reused, so
+            # ids already referenced stay valid at the consumer.
+            self._strings.clear()
+            self._string_bytes = 0
+        i = self._next_str
+        self._next_str = (i + 1) & 0xFFFFFFFF or 1
+        b, trunc = P.pack_str(text)
+        self._msg(P.MSG_STRING_DEF, P.S_U32.pack(i) + b)
+        e = (i, trunc)
+        self._strings[text] = e
+        self._string_bytes += len(b) + 64
+        return e
+
+    def loc_def(self, lid):
+        if lid == 0 or lid in self._locs_sent:
+            return
+        locs = self.tr.locs
+        if lid > len(locs):
+            return
+        name, function, file, line, color, level = locs[lid - 1]
+        self._msg(P.MSG_SOURCE_LOC_DEF, _LOCDEF.pack(
+            lid, self.sid(name)[0], self.sid(function)[0] if function else 0,
+            self.sid(file)[0] if file else 0, line, color, level))
+        self._locs_sent.add(lid)
+
+    def track_def(self, track, force=False):
+        if not force and track in self._tracks_sent:
+            return
+        self._tracks_sent.add(track)
+        info = self.tr.track_info(track)
+        if info is None:
+            kind, os_tid, parent, t_create, name = P.TRACK_CUSTOM, 0, 0, 0, "track %d" % track
+        else:
+            kind, os_tid, parent, t_create, name = info[0], info[1], info[2], info[3], info[4]
+            if kind == P.TRACK_FIBER and not name:
+                name = "fiber %d" % track
+        self._msg(P.MSG_TRACK_DEF, _TRACKDEF.pack(track, kind, os_tid & P.U64_MASK, parent,
+                                                  t_create) + P.pack_str(name)[0])
+
+    # ------------------------------------------------------------------ messages
+    def hello(self):
+        self._msg(P.MSG_HELLO, hello_payload(self.tr))
+
+    def clock_sync(self, s):
+        self._msg(P.MSG_CLOCK_SYNC, _CLOCK.pack(s[0], s[1], s[2]))
+
+    def history_begin(self, reason):
+        self._msg(P.MSG_HISTORY_BEGIN, bytes((reason,)))
+
+    def history_end(self):
+        self.flush()
+        self._msg(P.MSG_HISTORY_END, b"")
+
+    def goodbye(self):
+        self.flush()
+        self._msg(P.MSG_GOODBYE, b"")
+
+    def track_end(self, track, t):
+        self.flush()
+        self.track_def(track)
+        self._msg(P.MSG_TRACK_END, _TRACKEND.pack(track, t))
+
+    def dropped(self, drops):
+        """drops: {src_track: [count, t_from, t_to]}"""
+        if not drops:
+            return
+        self.flush()
+        for src, (count, t0, t1) in drops.items():
+            self.track_def(src)
+            self._msg(P.MSG_DROPPED, _DROPPED.pack(src, count, t0, t1))
+
+    def tier_coverage(self, history, discards):
+        """TierCoverage per (source thread, tier) for the retained history.
+
+        history: [(tier, [records])]; discards: {(src, tier): count}."""
+        levels = self.tr.tier_levels
+        ranges = {}
+        for k, recs in history:
+            for r in recs:
+                key = (r[3], k)
+                e = _rec_end(r)
+                cur = ranges.get(key)
+                if cur is None:
+                    ranges[key] = [r[4], e]
+                else:
+                    if r[4] < cur[0]:
+                        cur[0] = r[4]
+                    if e > cur[1]:
+                        cur[1] = e
+        keys = set(ranges) | set(discards)
+        for src, k in sorted(keys, key=lambda x: (x[1], x[0])):
+            if k >= len(levels):
+                continue
+            t0, t1 = ranges.get((src, k), (0, 0))
+            self.track_def(src)
+            self._msg(P.MSG_TIER_COVERAGE, _COVERAGE.pack(src, k, levels[k], t0, t1,
+                                                          discards.get((src, k), 0)))
+
+    def open_zones(self, snapshot, allow_empty=True):
+        """snapshot: [(track, [(level, depth, loc, name, t_begin), ...])]. Each
+        track's set is emitted as one complete Events message. A set that is
+        empty (no entries, or all below the stream level) is sent as an Events
+        message without records, which PROTOCOL 5.1 defines as "no open zones"."""
+        self.flush()
+        for track, entries in snapshot:
+            buf = bytearray()
+            for level, depth, lid, name, t0 in entries:
+                if level < self.min_level:
+                    continue
+                self.loc_def(lid)
+                nid = self.sid(name)[0] if name is not None else 0
+                body = _OPEN.pack(level, depth, lid, nid, t0)
+                buf += P.S_REC_HDR.pack(P.REC_OPEN_ZONE, len(body))
+                buf += body
+            if buf or allow_empty:
+                self.track_def(track)
+                self.out += P.S_MSG_HDR.pack(len(buf) + 9, P.MSG_EVENTS)
+                self.out += P.S_U64.pack(track)
+                self.out += buf
+
+    # ------------------------------------------------------------------ records
+    def records_(self, recs):
+        """Encodes a sequence of records (skipping those below min_level)."""
+        enc = self.encode
+        for r in recs:
+            enc(r)
+
+    def encode(self, r):
+        kind = r[0]
+        if kind >= C.K_TRACK_END:
+            if kind == C.K_TRACK_END:
+                self.track_end(r[2], r[4])
+            elif kind == C.K_TRACK_DEF:
+                self.track_def(r[2], force=True)
+            return
+        if r[1] < self.min_level:
+            return
+        if kind == P.REC_ZONE:
+            self._zone(r)
+        elif kind == P.REC_FIBER_SLICE:
+            self.track_def(r[6])
+            body = _SLICE.pack(r[6], r[7] & 0xFFFF, r[4], r[5])
+            buf = self._events_buf(r[2])
+            buf += P.S_REC_HDR.pack(P.REC_FIBER_SLICE, len(body))
+            buf += body
+        elif kind == P.REC_INSTANT:
+            self._instant(r)
+        elif kind == P.REC_COUNTER:
+            nid, trunc = self.sid(r[5])
+            body = _COUNTER.pack(r[1], P.FLAG_TRUNCATED if trunc else 0, 0, nid, r[4], r[6])
+            buf = self._events_buf(r[2])
+            buf += P.S_REC_HDR.pack(P.REC_COUNTER, len(body))
+            buf += body
+        elif kind == P.REC_MESSAGE:
+            lid = r[6]
+            self.loc_def(lid)
+            text, trunc = P.pack_str(r[8])
+            flags = r[5] | (P.FLAG_TRUNCATED if trunc else 0)
+            body = _MESSAGE.pack(r[1], flags, lid, r[7], r[4]) + text
+            buf = self._events_buf(r[2])
+            buf += P.S_REC_HDR.pack(P.REC_MESSAGE, len(body))
+            buf += body
+        elif kind == P.REC_FRAME:
+            nid, trunc = self.sid(r[5])
+            body = _FRAME.pack(r[1], P.FLAG_TRUNCATED if trunc else 0, 0, nid, r[4])
+            buf = self._events_buf(r[2])
+            buf += P.S_REC_HDR.pack(P.REC_FRAME, len(body))
+            buf += body
+        elif kind == P.REC_FLOW:
+            nid, trunc = self.sid(r[8]) if r[8] is not None else (0, False)
+            body = _FLOW.pack(r[5], r[1], P.FLAG_TRUNCATED if trunc else 0, r[7] & 0xFFFF,
+                              r[6], nid, r[4])
+            buf = self._events_buf(r[2])
+            buf += P.S_REC_HDR.pack(P.REC_FLOW, len(body))
+            buf += body
+        else:
+            return
+        self.records += 1
+
+    def _name_id(self, lid, name):
+        self.loc_def(lid)
+        if name is None:
+            return 0, False
+        return self.sid(name)
+
+    def _zone(self, r):
+        # (kind, level, track, src, t0, t1, depth, flags, loc, name, flows, args)
+        nid, trunc = self._name_id(r[8], r[9])
+        flags = r[7] & ~(P.FLAG_HAS_ARGS | P.FLAG_HAS_FLOWS)
+        if trunc:
+            flags |= P.FLAG_TRUNCATED
+        tail, tflags = self._tail(r[10], r[11], P.MAX_RECORD_BODY - _ZONE.size)
+        flags |= tflags
+        body = _ZONE.pack(r[1], r[6] & 0xFFFF, flags, r[8], nid, r[4], r[5]) + tail
+        buf = self._events_buf(r[2])
+        buf += P.S_REC_HDR.pack(P.REC_ZONE, len(body))
+        buf += body
+
+    def _instant(self, r):
+        # (kind, level, track, src, t, flags, loc, name, flows, args)
+        nid, trunc = self._name_id(r[6], r[7])
+        flags = r[5] & ~(P.FLAG_HAS_ARGS | P.FLAG_HAS_FLOWS)
+        if trunc:
+            flags |= P.FLAG_TRUNCATED
+        tail, tflags = self._tail(r[8], r[9], P.MAX_RECORD_BODY - _INSTANT.size)
+        flags |= tflags
+        body = _INSTANT.pack(r[1], flags, r[6], nid, r[4]) + tail
+        buf = self._events_buf(r[2])
+        buf += P.S_REC_HDR.pack(P.REC_INSTANT, len(body))
+        buf += body
+
+    def _tail(self, flows, args, budget):
+        """Flows block + args block within ``budget`` bytes. Returns (bytes, flags)."""
+        out = b""
+        flags = 0
+        if flows:
+            n = min(len(flows), 255, (budget - 1) // _FLOW_ENT.size)
+            if n < len(flows):
+                flags |= P.FLAG_TRUNCATED
+            if n > 0:
+                out = bytes((n,)) + b"".join(_FLOW_ENT.pack(ph, fid) for ph, fid in flows[:n])
+                flags |= P.FLAG_HAS_FLOWS
+                budget -= len(out)
+        if args and budget >= 3:
+            block, trunc, count = self._args_block(args, budget)
+            if trunc:
+                flags |= P.FLAG_TRUNCATED
+            if count:
+                out += block
+                flags |= P.FLAG_HAS_ARGS
+        elif args:
+            flags |= P.FLAG_TRUNCATED
+        return out, flags
+
+    def _args_block(self, args, budget):
+        parts = []
+        size = 3            # u16 block_size + u8 count
+        trunc = False
+        n = 0
+        for k, v in args:
+            if n == 255:
+                trunc = True
+                break
+            kid, kt = self.sid(k)
+            trunc |= kt
+            c = v.__class__
+            if c is bool:
+                t, val = P.ARG_BOOL, (b"\x01" if v else b"\x00")
+            elif c is int:
+                if I64_MIN <= v < I64_LIM:
+                    t, val = P.ARG_I64, P.S_I64.pack(v)
+                elif I64_LIM <= v < U64_LIM:
+                    t, val = P.ARG_U64, P.S_U64.pack(v)
+                else:
+                    t, val = P.ARG_STR_INLINE, str(v).encode("ascii")[:P.MAX_TEXT_BYTES]
+            elif c is float:
+                t, val = P.ARG_F64, P.S_F64.pack(v)
+            else:
+                val, vt = P.encode_text(v)
+                trunc |= vt
+                t = P.ARG_STR_INLINE
+            entry_size = _ARG_HDR.size + len(val)
+            if size + entry_size > budget:
+                trunc = True
+                break
+            parts.append(_ARG_HDR.pack(kid, t, len(val)))
+            parts.append(val)
+            size += entry_size
+            n += 1
+        return struct.pack("<HB", size - 2, n) + b"".join(parts), trunc, n
+
+    # ------------------------------------------------------------------ snapshot
+    def history(self, history, discards, open_snapshot, reason):
+        """HistoryBegin · TierCoverage · records (oldest tier first) · TrackEnd for
+        ended tracks · OpenZone sets · HistoryEnd."""
+        self.history_begin(reason)
+        self.tier_coverage(history, discards)
+        for _k, recs in history:
+            self.records_(recs)
+        self.flush()
+        # TrackEnd for referenced tracks that have already ended.
+        for track in sorted(self._tracks_sent):
+            info = self.tr.track_info(track)
+            if info is not None and info[5]:
+                self._msg(P.MSG_TRACK_END, _TRACKEND.pack(track, info[5]))
+        self.open_zones(open_snapshot, allow_empty=False)
+        self.history_end()

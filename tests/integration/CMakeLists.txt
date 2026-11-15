@@ -1,0 +1,48 @@
+# Cross-component integration tests (DESIGN: tests/integration). Each scenario of run_integration.py is one ctest
+# test. They need Python 3 (driver, JSON validation, the Python producer) plus the CLI, the C++ examples and the
+# reader-based checker; the viewer scenario additionally needs svkt_viewer (and xvfb-run on headless Linux).
+# Everything binds 127.0.0.1 with ephemeral ports; discovery is disabled.
+
+add_executable(svkt_integration_check check.cpp)
+target_link_libraries(svkt_integration_check PRIVATE svkt::reader)
+if(WIN32)
+  target_compile_definitions(svkt_integration_check PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
+endif()
+svkt_set_warnings(svkt_integration_check)
+
+find_package(Python3 3.8 COMPONENTS Interpreter)
+if(NOT Python3_Interpreter_FOUND)
+  message(WARNING "SVKT integration tests need Python 3.8+; not registered")
+  return()
+endif()
+foreach(t svkt_cli svkt_example_cv_pipeline svkt_example_multi_process svkt_example_coroutines)
+  if(NOT TARGET ${t})
+    message(WARNING "SVKT integration tests need target ${t} (tools + examples); not registered")
+    return()
+  endif()
+endforeach()
+
+set(_work ${CMAKE_CURRENT_BINARY_DIR}/work)
+set(_fixture ${_work}/mp_capture_fixture.svkt)
+set(_args
+  --work ${_work}
+  --svkt $<TARGET_FILE:svkt_cli>
+  --check $<TARGET_FILE:svkt_integration_check>
+  --cv $<TARGET_FILE:svkt_example_cv_pipeline>
+  --mp $<TARGET_FILE:svkt_example_multi_process>
+  --coro $<TARGET_FILE:svkt_example_coroutines>
+  --python-src ${PROJECT_SOURCE_DIR}/python
+  --fixture ${_fixture})
+if(TARGET svkt_viewer)
+  list(APPEND _args --viewer $<TARGET_FILE:svkt_viewer>)
+endif()
+
+foreach(s cpp_capture mixed_capture saves multi_process viewer)
+  add_test(NAME integration_${s}
+           COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/run_integration.py ${s} ${_args})
+  set_tests_properties(integration_${s} PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77 LABELS integration
+                       ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1;PYTHONUNBUFFERED=1")
+endforeach()
+# The viewer opens the capture written by the multi_process scenario.
+set_tests_properties(integration_multi_process PROPERTIES FIXTURES_SETUP svkt_mp_capture)
+set_tests_properties(integration_viewer PROPERTIES FIXTURES_REQUIRED svkt_mp_capture)

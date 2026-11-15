@@ -1,0 +1,372 @@
+"""Live streaming over TCP, decoded by the reference consumer in svkt_decoder."""
+
+import socket
+import struct
+import threading
+import time
+import unittest
+
+import svkt
+from svkt import _proto as P
+from helpers import TracerTestCase
+from svkt_decoder import Consumer
+
+
+def history_done(m):
+    return m.history_end_index is not None
+
+
+class StreamTests(TracerTestCase):
+    def connect(self, **kw):
+        c = Consumer(svkt.port(), **kw)
+        self.addCleanup(c.close)
+        return c
+
+    def test_handshake_hello_clock_history_order(self):
+        with svkt.zone("before_connect", level=svkt.IMPORTANT, k=1):
+            pass
+        c = self.connect()
+        self.assertTrue(c.wait_for(history_done))
+        self.assertEqual(c.header, (b"SVKT", 1, 0))
+        types = [m["type"] for m in c.model.messages]
+        self.assertEqual(types[0], "Hello")
+        self.assertEqual(types[1], "ClockSync")
+        hb = types.index("HistoryBegin")
+        self.assertTrue(all(t == "ClockSync" for t in types[1:hb]))
+        self.assertEqual(c.model.history_begin, 0)
+        h = c.model.hello
+        tr = svkt._core.current_tracer()
+        self.assertEqual(h["protocol_version"], 1)
+        self.assertEqual(h["ns_per_tick"], 1.0)
+        self.assertEqual(h["pid"], tr.pid)
+        self.assertEqual(h["instance_id"], tr.instance_id)
+        self.assertNotEqual(h["instance_id"], 0)
+        self.assertEqual(h["process_name"], "svkt_test")
+        self.assertTrue(h["client_library"].startswith("svkt-python "))
+        self.assertEqual(h["clock_domain_id"], tr.clock_domain_id)
+        caps = h["capabilities"]
+        for bit in (P.CAP_PING_PONG, P.CAP_OPEN_ZONES, P.CAP_SET_STREAM_LEVEL, P.CAP_SAVE_REQUEST):
+            self.assertTrue(caps & bit)
+        # clock samples are sorted and ticks == monotonic_ns (ns_per_tick 1)
+        ticks = [s[0] for s in c.model.clock]
+        self.assertEqual(ticks, sorted(ticks))
+        for t, mono, real in c.model.clock:
+            self.assertEqual(t, mono)
+            self.assertGreater(real, 1_500_000_000 * 10**9)
+        z = c.model.zones("before_connect")
+        self.assertEqual(len(z), 1)
+        self.assertEqual(z[0]["args_d"], {"k": 1})
+        self.assertEqual(c.model.track_name(z[0]["track"]), threading.current_thread().name)
+        self.assertEqual(c.model.tracks[z[0]["track"]]["os_thread_id"], threading.get_native_id())
+        self.assertEqual(c.model.undefined, [])
+        # history reports coverage of the current thread's tier 0
+        self.assertTrue(any(cv["source_track"] == z[0]["track"] and cv["tier"] == 0
+                            for cv in c.model.coverage))
+
+    def test_live_events_and_clock_sync(self):
+        c = self.connect()
+        self.assertTrue(c.wait_for(history_done))
+        n_clock = len(c.model.clock)
+        fid = svkt.new_flow_id()
+        with svkt.zone("live", n=3) as z:
+            z.flow_begin(fid)
+            svkt.instant("inst", level=svkt.IMPORTANT, a="b")
+            svkt.plot("queue", 7)
+            svkt.message("hello world")
+            svkt.frame("camera0")
+            svkt.flow_step(fid, name="hop")
+
+        def other():
+            svkt.set_thread_name("worker-x")
+            with svkt.zone("consume") as z2:
+                z2.flow_end(fid)
+        th = threading.Thread(target=other)
+        th.start()
+        th.join()
+        self.assertTrue(c.wait_for(lambda m: m.zones("consume") and len(m.clock) > n_clock + 1,
+                                   timeout=5, ping_every=0.5))
+        m = c.model
+        live = m.zones("live")[0]
+        self.assertGreaterEqual(m.records.index(live), m.history_end_index)
+        self.assertEqual(live["args_d"], {"n": 3})
+        self.assertEqual(live["flows"], [(P.FLOW_BEGIN, fid)])
+        inst = m.of_kind("Instant")[0]
+        self.assertEqual((inst["name"], inst["level"], inst["args_d"]), ("inst", 2, {"a": "b"}))
+        cnt = m.of_kind("Counter")[0]
+        self.assertEqual((cnt["name"], cnt["value"]), ("queue", 7.0))
+        self.assertEqual(m.of_kind("Message")[0]["text"], "hello world")
+        self.assertEqual(m.of_kind("Frame")[0]["name"], "camera0")
+        fl = m.of_kind("Flow")[0]
+        self.assertEqual((fl["phase"], fl["flow_id"], fl["depth"], fl["name"]),
+                         (P.FLOW_STEP, fid, live["depth"], "hop"))
+        self.assertTrue(live["t_begin"] <= fl["t"] <= live["t_end"])
+        consume = m.zones("consume")[0]
+        self.assertEqual(consume["flows"], [(P.FLOW_END, fid)])
+        self.assertNotEqual(consume["track"], live["track"])
+        self.assertEqual(m.track_name(consume["track"]), "worker-x")
+        # the worker thread exited -> TrackEnd
+        self.assertTrue(c.wait_for(lambda mm: consume["track"] in mm.track_ends, timeout=3,
+                                   ping_every=0.5))
+        self.assertEqual(m.undefined, [])
+
+    def test_history_and_live_partition_exactly(self):
+        stop = threading.Event()
+        count = [0]
+
+        def producer():
+            i = 0
+            while not stop.is_set():
+                with svkt.zone("p", i=i):
+                    pass
+                i += 1
+                if i % 50 == 0:
+                    time.sleep(0.0005)
+            count[0] = i
+        th = threading.Thread(target=producer)
+        th.start()
+        time.sleep(0.05)
+        c = self.connect()
+        self.assertTrue(c.wait_for(history_done))
+        time.sleep(0.1)
+        stop.set()
+        th.join()
+        n = count[0]
+        self.assertTrue(c.wait_for(lambda m: len(m.zones("p")) >= n, timeout=10, ping_every=0.5))
+        seq = sorted(z["args_d"]["i"] for z in c.model.zones("p"))
+        self.assertEqual(seq, list(range(n)), "every record exactly once")
+        self.assertEqual(c.model.dropped, [])
+
+    def test_ping_pong(self):
+        c = self.connect()
+        self.assertTrue(c.wait_for(history_done))
+        before = time.perf_counter_ns()
+        c.ping(token=0xDEADBEEF, consumer_ns=12345)
+        self.assertTrue(c.wait_for(lambda m: m.pongs))
+        after = time.perf_counter_ns()
+        p = c.model.pongs[0]
+        self.assertEqual((p["token"], p["consumer_ns"]), (0xDEADBEEF, 12345))
+        self.assertTrue(before <= p["monotonic_ns"] <= after)
+        self.assertEqual(p["ticks"], p["monotonic_ns"])
+
+    def test_open_zones(self):
+        entered = threading.Event()
+        release = threading.Event()
+
+        def hold():
+            with svkt.zone("outer_loop", level=svkt.IMPORTANT):
+                with svkt.zone("stuck"):
+                    entered.set()
+                    release.wait(10)
+        th = threading.Thread(target=hold)
+        th.start()
+        self.assertTrue(entered.wait(5))
+        c = self.connect()
+        self.assertTrue(c.wait_for(history_done))
+        # open zones are part of the history...
+        sets = c.model.open_sets
+        self.assertEqual(len(sets), 1)
+        track, opens = next(iter(sets.items()))
+        self.assertEqual([(o["name"], o["depth"]) for o in opens], [("outer_loop", 0), ("stuck", 1)])
+        release.set()
+        th.join()
+        self.assertTrue(c.wait_for(lambda m: m.zones("outer_loop"), ping_every=0.5))
+        zs = {z["name"]: z for z in c.model.zones()}
+        # ...and superseded by Zone records with the same (track, depth, t_begin)
+        for o in opens:
+            z = zs[o["name"]]
+            self.assertEqual((z["track"], z["depth"], z["t_begin"]), (track, o["depth"], o["t_begin"]))
+
+    def test_open_zones_live_update(self):
+        c = self.connect()
+        self.assertTrue(c.wait_for(history_done))
+        entered = threading.Event()
+        release = threading.Event()
+
+        def hold():
+            with svkt.zone("long_running"):
+                entered.set()
+                release.wait(10)
+        th = threading.Thread(target=hold)
+        th.start()
+        self.assertTrue(entered.wait(5))
+        try:
+            self.assertTrue(c.wait_for(
+                lambda m: any(o["name"] == "long_running" for s in m.open_sets.values() for o in s),
+                timeout=3, ping_every=0.5))
+        finally:
+            release.set()
+            th.join()
+        # Once the zone ended the producer sends an empty set for the track (PROTOCOL 5.1), so a consumer
+        # stops showing it as running even without relying on the Zone record.
+        self.assertTrue(c.wait_for(
+            lambda m: not any(o["name"] == "long_running" for s in m.open_sets.values() for o in s),
+            timeout=3, ping_every=0.5))
+
+    def test_set_stream_level(self):
+        c = self.connect()
+        self.assertTrue(c.wait_for(history_done))
+        c.set_stream_level(svkt.IMPORTANT)
+        time.sleep(0.1)   # let the producer process it
+        with svkt.zone("filtered", level=svkt.NORMAL):
+            pass
+        with svkt.zone("passes", level=svkt.CRITICAL):
+            pass
+        self.assertTrue(c.wait_for(lambda m: m.zones("passes")))
+        self.assertEqual(c.model.zones("filtered"), [])
+        # never changes what is recorded
+        m = self.roundtrip()
+        self.assertEqual(len(m.zones("filtered")), 1)
+
+    def test_busy_second_consumer(self):
+        c1 = self.connect()
+        self.assertTrue(c1.wait_for(history_done))
+        c1.ping()
+        c2 = self.connect()
+        self.assertTrue(c2.wait_for(lambda m: m.errors))
+        self.assertEqual(c2.header, (b"SVKT", 1, 0))
+        self.assertEqual(c2.model.errors[0]["code"], P.ERR_BUSY)
+        self.assertTrue(c2.wait_closed())
+        # first consumer still served
+        with svkt.zone("still_live"):
+            pass
+        self.assertTrue(c1.wait_for(lambda m: m.zones("still_live")))
+
+    def test_silent_consumer_replaced(self):
+        self.restart(consumer_stale_s=0.3)
+        c1 = self.connect()
+        self.assertTrue(c1.wait_for(history_done))
+        time.sleep(0.6)  # c1 stays silent
+        c2 = self.connect()
+        self.assertTrue(c2.wait_for(history_done))
+        self.assertEqual(c2.model.errors, [])
+        self.assertTrue(c1.wait_closed())
+
+    def test_heartbeat_timeout(self):
+        self.restart(heartbeat_timeout_s=0.8)
+        silent = self.connect()
+        self.assertTrue(silent.wait_for(history_done))
+        t0 = time.monotonic()
+        self.assertTrue(silent.wait_closed(timeout=5))
+        self.assertGreater(time.monotonic() - t0, 0.5)
+        # a pinging consumer is kept
+        alive = self.connect()
+        self.assertTrue(alive.wait_for(history_done))
+        alive.wait_for(lambda m: False, timeout=2.0, ping_every=0.2)
+        self.assertFalse(alive.closed)
+        with svkt.zone("after_heartbeats"):
+            pass
+        self.assertTrue(alive.wait_for(lambda m: m.zones("after_heartbeats"), ping_every=0.2))
+
+    def test_version_mismatch(self):
+        c = self.connect(version=2)
+        self.assertTrue(c.wait_for(lambda m: m.errors))
+        self.assertEqual(c.model.errors[0]["code"], P.ERR_VERSION_MISMATCH)
+        self.assertTrue(c.wait_closed())
+
+    def test_malformed_input(self):
+        c = self.connect()
+        self.assertTrue(c.wait_for(history_done))
+        c.sock.sendall(struct.pack("<I", 0) + b"\x81")   # size 0 is invalid
+        self.assertTrue(c.wait_for(lambda m: m.errors))
+        self.assertEqual(c.model.errors[0]["code"], P.ERR_PROTOCOL)
+        self.assertTrue(c.wait_closed())
+        # garbage header
+        raw = socket.create_connection(("127.0.0.1", svkt.port()), timeout=5)
+        self.addCleanup(raw.close)
+        raw.sendall(b"GET / HTTP/1.1\r\n\r\n")
+        raw.settimeout(5)
+        data = b""
+        while True:
+            chunk = raw.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        self.assertTrue(data.startswith(b"SVKT"))
+        # unknown message types are skipped; short known message -> protocol error
+        c2 = self.connect()
+        self.assertTrue(c2.wait_for(history_done))
+        c2.send(0x99, b"whatever")
+        c2.ping(token=5)
+        self.assertTrue(c2.wait_for(lambda m: m.pongs))
+        c2.send(P.MSG_PING, b"\x01\x02")
+        self.assertTrue(c2.wait_for(lambda m: m.errors))
+        self.assertTrue(c2.wait_closed())
+        # the server survives and accepts a new consumer
+        c3 = self.connect()
+        self.assertTrue(c3.wait_for(history_done))
+
+    def test_random_garbage_does_not_kill_server(self):
+        import random
+        rnd = random.Random(1234)
+        for _ in range(20):
+            s = socket.create_connection(("127.0.0.1", svkt.port()), timeout=5)
+            payload = b"SVKT\x01\x00\x01\x00" + bytes(rnd.getrandbits(8) for _ in range(rnd.randint(0, 300)))
+            try:
+                s.sendall(payload)
+            except OSError:
+                pass
+            s.close()
+        c = self.connect()
+        self.assertTrue(c.wait_for(history_done, timeout=10))
+
+    def test_bye_frees_the_slot(self):
+        c1 = self.connect()
+        self.assertTrue(c1.wait_for(history_done))
+        c1.bye()
+        self.assertTrue(c1.wait_closed())
+        c2 = self.connect()
+        self.assertTrue(c2.wait_for(history_done))
+        self.assertEqual(c2.model.errors, [])
+
+    def test_goodbye_on_shutdown(self):
+        c = self.connect()
+        self.assertTrue(c.wait_for(history_done))
+        with svkt.zone("last_words"):
+            pass
+        svkt.shutdown()
+        self.assertTrue(c.wait_for(lambda m: m.goodbye))
+        self.assertEqual(len(c.model.zones("last_words")), 1)
+
+    def test_slow_consumer_gets_dropped_report(self):
+        self.restart(max_live_records=20, stream_interval_ms=50)
+        c = self.connect()
+        self.assertTrue(c.wait_for(history_done))
+        total = 5000
+        for i in range(total):
+            with svkt.zone("burst", i=i):
+                pass
+        self.assertTrue(c.wait_for(
+            lambda m: len(m.zones("burst")) + sum(d["count"] for d in m.dropped) >= total,
+            timeout=10, ping_every=0.5))
+        got = len(c.model.zones("burst"))
+        lost = sum(d["count"] for d in c.model.dropped)
+        self.assertGreater(lost, 0)
+        self.assertEqual(got + lost, total)
+        d = c.model.dropped[0]
+        self.assertIn(d["source_track"], c.model.tracks)
+        self.assertTrue(0 < d["t_from"] <= d["t_to"])
+        self.assertEqual(svkt.stats()["events_dropped_stream"], lost)
+
+    def test_port_probing(self):
+        blocker = socket.socket()
+        self.addCleanup(blocker.close)
+        blocker.bind(("127.0.0.1", 0))
+        blocker.listen(1)
+        base = blocker.getsockname()[1]
+        self.restart(port=base, port_range=4)
+        p = svkt.port()
+        self.assertNotEqual(p, base)
+        self.assertTrue(base < p < base + 4)
+        c = self.connect()
+        self.assertTrue(c.wait_for(history_done))
+
+    def test_server_disabled(self):
+        self.restart(enable_server=False)
+        self.assertEqual(svkt.port(), 0)
+        with svkt.zone("offline"):
+            pass
+        self.assertEqual(len(self.roundtrip().zones("offline")), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

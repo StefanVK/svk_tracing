@@ -1,0 +1,196 @@
+// Streamer: the per-connection producer side of a live stream (DESIGN 1.7), independent of
+// sockets. It writes complete, framed PROTOCOL messages into out(); the server drains that buffer
+// into the socket and calls pump() again when it runs low (backpressure).
+//
+// History (on connect)
+// --------------------
+// start() reads the global chunk completion counter, then takes a snapshot (snapshot.hpp:
+// complete and duplicate-free under concurrent recording/demotion) and emits Hello, the clock
+// log, HistoryBegin{0} and TierCoverage. pump() then encodes the snapshot's records
+// incrementally (bounded output per call), followed by the OpenZone sets (minus zones whose
+// Zone record was sent), TrackEnd for ended tracks and HistoryEnd. Per source thread the
+// highest seq of the snapshot becomes the live cursor.
+//
+// Live streaming
+// --------------
+// Each live pass (one per stream interval):
+//   1. lists the threads' current (writing) chunks,
+//   2. walks tier-0 chunks closed since the last pass (FIFO = completion order) and copies the
+//      bytes not yet streamed (per-chunk offsets keyed by (index, generation)),
+//   3. if tier 0 is caught up, copies the new bytes of the writing chunks listed in step 1.
+// Listing the writing chunks *before* tier 0 guarantees per-source seq order: a chunk that is
+// closed between the two listings is found in tier 0 and processed before its successor.
+// Per source thread a record is emitted iff seq > cursor; a jump (seq > cursor + 1) means
+// records were lost from tier 0 before they could be streamed (slow consumer) -> a gap.
+//
+// Recovery (DESIGN 1.7 "recovered from the tiers they were demoted into")
+// -----------------------------------------------------------------------
+// A gap's records were in tier-0 chunks closed after the source's checkpoint `ck` (the tier-0
+// cursor before the pass that last advanced the source's cursor), so their demoted copies are in
+// a tier >= 1 demotion chunk or in a tier >= 1 FIFO chunk closed after ck. One pass after a gap
+// was found (so in-flight demotions have finished; also postponed while a chunk is mid-demotion),
+// those chunks are scanned in data-flow order (D1, F1, D2, F2, ...) and every record inside a
+// gap is emitted (out of order; consumers sort). What is not found is truly lost: Dropped{source,
+// count, t_from, t_to} with the end times of the records bracketing the gap.
+#pragma once
+
+#include "core.hpp"
+#include "encoder.hpp"
+#include "snapshot.hpp"
+
+#include <cstdint>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace svkt::detail {
+
+struct StreamCounters {
+    uint64_t records_sent = 0;       // records encoded (after the stream level filter)
+    uint64_t records_lost = 0;       // reported in Dropped messages
+    uint64_t records_recovered = 0;  // emitted from lower tiers after their tier-0 chunk was recycled
+    uint64_t dropped_messages = 0;
+    uint64_t recovery_scans = 0;
+    uint64_t gaps = 0;
+    uint64_t live_passes = 0;
+    uint64_t history_records = 0;
+};
+
+class Streamer {
+public:
+    explicit Streamer(Global& g);
+
+    // Begins a new connection's stream (new id space): snapshot + Hello, clock log, HistoryBegin,
+    // TierCoverage. `caps` = Hello capabilities.
+    void start(uint64_t caps);
+    // Releases per-connection memory (connection closed).
+    void stop();
+    bool active() const { return active_; }
+    bool in_history() const { return history_; }
+
+    // Appends output until out().size() >= high_water or there is nothing more to send right now.
+    // In history mode it continues the history; otherwise it runs one live pass (+ recovery).
+    void pump(size_t high_water);
+
+    // Periodic messages (live; the server decides the cadence).
+    void clock_sync();          // ClockSync with a fresh bracketed sample
+    void open_zones();          // OpenZone sets of tracks whose open-zone stack changed (~10 Hz)
+    void track_maintenance();   // TrackDef re-send on rename, TrackEnd for ended tracks (~1 Hz)
+
+    // Control replies (written immediately into out()).
+    void pong(uint64_t token, uint64_t consumer_ns);
+    void response(uint32_t request_id, uint8_t status, std::string_view message);
+    void goodbye();
+    void set_min_level(uint8_t level);
+    uint8_t min_level() { return enc_.options().min_level; }
+
+    std::vector<uint8_t>& out() { return enc_.out(); }
+    WireEncoder& encoder() { return enc_; }
+    const StreamCounters& counters() const { return c_; }
+
+private:
+    struct LRef {
+        uint32_t idx;
+        uint32_t gen;
+        uint64_t owner;      // source thread of single-source chunks (0 for demotion chunks)
+        uint64_t close_seq;  // 0 for writing / open demotion chunks
+    };
+    struct ChunkPos {
+        uint32_t gen = 0xFFFFFFFFu;
+        uint32_t off = 0;
+    };
+    struct Gap {
+        uint64_t lo, hi;  // seq range [lo, hi]; hi = ~0 for an open gap (upper end unknown)
+        uint64_t t_from, t_to;
+        uint64_t ck;      // tier >= 1 chunks closed after this completion seq may hold the records
+        uint64_t pass;    // pass in which the gap was found
+        uint64_t found = 0;
+        uint64_t max_found = 0;
+        uint64_t t_max_found = 0;
+    };
+    struct Src {
+        uint64_t cursor = 0;   // highest seq streamed (or passed by the level filter)
+        uint64_t last_t = 0;   // end time of the record at cursor
+        uint64_t ck = 0;
+        bool baseline = false; // cursor is meaningful (gaps can be detected)
+        std::vector<Gap> gaps;
+    };
+
+    void history_step(size_t high_water);
+    void finish_history();
+    void live_pass(size_t high_water);
+    bool process_tier0(size_t high_water, uint64_t ck);
+    void process_chunk(const LRef& r, uint64_t ck);
+    void on_record(const rec::View& v, uint64_t ck);
+    bool emit(const rec::View& v);
+    Src& source(uint64_t src);
+    void add_gap(Src& s, uint64_t lo, uint64_t hi, uint64_t t_from, uint64_t t_to);
+    void suspect(uint64_t owner);
+    // (src, seq) pairs emitted during one recovery scan
+    struct SeenKey {
+        uint64_t src, seq;
+        bool operator==(const SeenKey& o) const { return src == o.src && seq == o.seq; }
+    };
+    struct SeenKeyHash {
+        size_t operator()(const SeenKey& k) const noexcept {
+            uint64_t h = (k.src * 0x9E3779B97F4A7C15ull) ^ (k.seq + 0x632BE59BD9B4E019ull);
+            h ^= h >> 31;
+            return static_cast<size_t>(h * 0xBF58476D1CE4E5B9ull);
+        }
+    };
+    void recover();
+    void scan_for_gaps(const LRef& r, std::unordered_set<uint64_t>& seen_chunks,
+                       std::unordered_set<SeenKey, SeenKeyHash>& seen);
+    bool demotion_in_flight();
+
+    // listings (pool lock, no allocation under it: vectors are reserved beforehand)
+    void list_writing(std::vector<LRef>& out);
+    void list_tier0_new(std::vector<LRef>& out, size_t max);
+    void list_fifo_after(uint32_t tier, uint64_t after, std::vector<LRef>& out);
+    bool demo_ref(uint32_t tier, LRef& out);
+
+    Global& g_;
+    WireEncoder enc_;
+    StreamCounters c_;
+    bool active_ = false;
+    bool history_ = false;
+
+    // history
+    Snapshot snap_;
+    size_t hist_chunk_ = 0, hist_off_ = 0;
+    struct OpenKey {
+        uint64_t track, t_begin;
+        uint16_t depth;
+        bool operator==(const OpenKey& o) const { return track == o.track && t_begin == o.t_begin && depth == o.depth; }
+    };
+    struct OpenKeyHash {
+        size_t operator()(const OpenKey& k) const noexcept {
+            uint64_t h = k.track * 0x9E3779B97F4A7C15ull ^ (k.t_begin + 0x632BE59BD9B4E019ull) ^ (uint64_t(k.depth) << 48);
+            h ^= h >> 29;
+            return static_cast<size_t>(h * 0xBF58476D1CE4E5B9ull);
+        }
+    };
+    std::unordered_set<OpenKey, OpenKeyHash> hist_open_;
+    uint64_t hist_start_ticks_ = 0;
+    uint64_t hist_ck_ = 0;
+
+    // live
+    uint64_t pass_ = 0;
+    uint64_t t0_cursor_ = 0;                 // completion seq of the newest tier-0 chunk handled
+    LRef t0_anchor_{kNone, 0, 0, 0};         // that chunk (continue the FIFO walk after it)
+    std::vector<ChunkPos> pos_;              // per chunk index: streamed offset of generation gen
+    std::unordered_map<uint64_t, Src> srcs_;
+    uint64_t cache_src_ = 0;
+    Src* cache_src_ptr_ = nullptr;  // srcs_[cache_src_]; reset whenever srcs_ entries are erased
+    uint64_t gap_count_ = 0;                 // gaps pending recovery (all sources)
+    uint32_t recovery_postponed_ = 0;
+    std::vector<uint8_t> buf_;
+    std::vector<LRef> wl_, fl_, rl_;
+
+    // open zones: last set sent per track
+    std::unordered_map<uint64_t, std::vector<OpenZoneInfo>> open_sent_;
+    std::vector<OpenZoneInfo> oz_;
+};
+
+}  // namespace svkt::detail

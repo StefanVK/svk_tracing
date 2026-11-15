@@ -1,0 +1,364 @@
+// Unit tests for the viewer's non-GUI logic: formatting, interval packing, PNG encoding, the synthetic generator
+// (through the real TraceModel), and the incremental jobs (statistics / find / messages) against the model's own
+// reference implementations.
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <doctest/doctest.h>
+
+#include "format.hpp"
+#include "jobs.hpp"
+#include "png.hpp"
+#include "synth.hpp"
+
+#include <svkt/reader/model.hpp>
+#include <svkt/reader/platform.hpp>
+
+#include <algorithm>
+#include <cstring>
+#include <map>
+#include <set>
+
+using namespace svkt::viewer;
+using namespace svkt::reader;
+
+TEST_CASE("format_duration picks sensible units") {
+    CHECK(format_duration(0) == "0 ns");
+    CHECK(format_duration(999) == "999 ns");
+    CHECK(format_duration(1000) == "1.00 \xC2\xB5s");
+    CHECK(format_duration(12345) == "12.3 \xC2\xB5s");
+    CHECK(format_duration(999999) == "1.00 ms");
+    CHECK(format_duration(2500000) == "2.50 ms");
+    CHECK(format_duration(1500000000) == "1.50 s");
+    CHECK(format_duration(-2500000) == "-2.50 ms");
+    CHECK(format_duration(125ll * 1000000000ll) == "2 min 05 s");
+    CHECK(format_duration(7322ll * 1000000000ll) == "2 h 02 min");
+    CHECK(format_duration_precise(1234567) == "1.235 ms");
+}
+
+TEST_CASE("format_axis_time resolves the step") {
+    CHECK(format_axis_time(0, 1000000000) == "0 s");
+    CHECK(format_axis_time(1500000000, 500000000) == "1.5 s");
+    CHECK(format_axis_time(12345678901ll, 1) == "12.345 678 901 s");
+    CHECK(format_axis_time(12345678901ll, 1000) == "12.345678 s");
+    CHECK(format_axis_time(206500000, 500000) == "0.2065 s");
+    CHECK(format_axis_time(-2000000, 1000000) == "-0.002 s");
+    CHECK(format_timestamp(1234567890) == "1.234567 s");
+}
+
+TEST_CASE("nice steps and values") {
+    CHECK(nice_time_step(1.0, 80) == 100);
+    CHECK(nice_time_step(1.0, 101) == 200);
+    CHECK(nice_time_step(1000.0, 80) == 100000);
+    CHECK(nice_time_step(0.001, 80) == 1);
+    CHECK(nice_time_step(3e6, 100) == 500000000);
+    CHECK(nice_value_step(10, 5) == doctest::Approx(2));
+    CHECK(nice_value_step(0.7, 7) == doctest::Approx(0.1));
+    CHECK(format_count(999) == "999");
+    CHECK(format_count(1500) == "1.5k");
+    CHECK(format_count(2500000) == "2.50M");
+    CHECK(format_bytes(1536) == "1.5 KiB");
+    CHECK(format_value(1234.6) == "1235");
+    CHECK(format_value(0) == "0");
+    CHECK(format_wallclock_utc(0) == "1970-01-01 00:00:00.000 UTC");
+    CHECK(format_wallclock_utc(1700000000123000000ll) == "2023-11-14 22:13:20.123 UTC");
+}
+
+TEST_CASE("parse_duration and icontains") {
+    int64_t v = 0;
+    CHECK(parse_duration("12.5ms", v));
+    CHECK(v == 12500000);
+    CHECK(parse_duration(" -3 us ", v));
+    CHECK(v == -3000);
+    CHECK(parse_duration("100", v, 1e6));
+    CHECK(v == 100000000);
+    CHECK(parse_duration("2 s", v));
+    CHECK(v == 2000000000);
+    CHECK_FALSE(parse_duration("abc", v));
+    CHECK_FALSE(parse_duration("5 parsecs", v));
+    CHECK(icontains("Process_Request", "request"));
+    CHECK(icontains("anything", ""));
+    CHECK_FALSE(icontains("abc", "abcd"));
+    CHECK(to_lower_ascii("MiXeD") == "mixed");
+}
+
+TEST_CASE("pack_intervals is optimal and bounded") {
+    // Brute-force check against the maximum overlap on random interval sets.
+    uint64_t rng = 99;
+    auto rnd = [&](uint32_t n) {
+        rng = svkt::proto::splitmix64(rng);
+        return uint32_t(rng % n);
+    };
+    for (int iter = 0; iter < 200; ++iter) {
+        std::vector<Interval> iv;
+        const uint32_t n = 1 + rnd(60);
+        for (uint32_t i = 0; i < n; ++i) {
+            const int64_t b = rnd(1000);
+            iv.push_back(Interval{b, b + 1 + rnd(200)});
+        }
+        // Maximum overlap (touching endpoints share a row: [a,b] and [b,c] do not overlap).
+        uint32_t max_overlap = 0;
+        for (int64_t t = 0; t < 1300; ++t) {
+            uint32_t c = 0;
+            for (const auto& x : iv) c += (x.begin <= t && t < x.end) ? 1 : 0;
+            max_overlap = std::max(max_overlap, c);
+        }
+        uint32_t rows = 0;
+        bool over = false;
+        const auto row = pack_intervals(iv, 1000, &rows, &over);
+        CHECK(rows == max_overlap);
+        CHECK_FALSE(over);
+        for (size_t i = 0; i < iv.size(); ++i)
+            for (size_t j = i + 1; j < iv.size(); ++j)
+                if (row[i] == row[j]) CHECK((iv[i].end <= iv[j].begin || iv[j].end <= iv[i].begin));
+        // Bounded: never more rows than allowed, overlap reported.
+        const auto row2 = pack_intervals(iv, 2, &rows, &over);
+        CHECK(rows <= 2);
+        for (uint32_t r : row2) CHECK(r < 2);
+        CHECK(over == (max_overlap > 2));
+    }
+}
+
+TEST_CASE("PNG encoder produces a valid stored-deflate PNG") {
+    const int w = 37, h = 19;
+    std::vector<uint8_t> px(size_t(w) * h * 3);
+    for (size_t i = 0; i < px.size(); ++i) px[i] = uint8_t(i * 7 + 3);
+    const auto png = encode_png(w, h, 3, px.data(), false);
+    REQUIRE(png.size() > 8 + 25 + 12);
+    CHECK(std::memcmp(png.data(), "\x89PNG\r\n\x1a\n", 8) == 0);
+    // Walk the chunks and verify the CRCs.
+    size_t pos = 8;
+    std::vector<uint8_t> idat;
+    int chunks = 0;
+    auto be32 = [&](size_t p) { return (uint32_t(png[p]) << 24) | (uint32_t(png[p + 1]) << 16) | (uint32_t(png[p + 2]) << 8) | png[p + 3]; };
+    while (pos + 12 <= png.size()) {
+        const uint32_t len = be32(pos);
+        const std::string type(reinterpret_cast<const char*>(&png[pos + 4]), 4);
+        CHECK(crc32(&png[pos + 4], len + 4) == be32(pos + 8 + len));
+        if (type == "IHDR") {
+            CHECK(be32(pos + 8) == uint32_t(w));
+            CHECK(be32(pos + 12) == uint32_t(h));
+        }
+        if (type == "IDAT") idat.insert(idat.end(), png.begin() + long(pos + 8), png.begin() + long(pos + 8 + len));
+        pos += 12 + len;
+        ++chunks;
+    }
+    CHECK(pos == png.size());
+    CHECK(chunks == 3);
+    // Inflate the stored blocks and compare with filter-0 scanlines.
+    REQUIRE(idat.size() > 6);
+    CHECK((idat[0] * 256 + idat[1]) % 31 == 0);
+    std::vector<uint8_t> raw;
+    size_t p = 2;
+    for (;;) {
+        const uint8_t hdr = idat[p];
+        const uint16_t n = uint16_t(idat[p + 1] | (idat[p + 2] << 8));
+        const uint16_t nn = uint16_t(idat[p + 3] | (idat[p + 4] << 8));
+        CHECK(uint16_t(~n) == nn);
+        raw.insert(raw.end(), idat.begin() + long(p + 5), idat.begin() + long(p + 5 + n));
+        p += 5 + n;
+        if (hdr & 1) break;
+    }
+    const uint32_t adler = (uint32_t(idat[p]) << 24) | (uint32_t(idat[p + 1]) << 16) | (uint32_t(idat[p + 2]) << 8) | idat[p + 3];
+    CHECK(adler == adler32(raw.data(), raw.size()));
+    REQUIRE(raw.size() == size_t(h) * (size_t(w) * 3 + 1));
+    for (int y = 0; y < h; ++y) {
+        CHECK(raw[size_t(y) * (w * 3 + 1)] == 0);
+        CHECK(std::memcmp(&raw[size_t(y) * (w * 3 + 1) + 1], &px[size_t(y) * w * 3], size_t(w) * 3) == 0);
+    }
+    CHECK(crc32(reinterpret_cast<const uint8_t*>("123456789"), 9) == 0xCBF43926u);
+    CHECK(adler32(reinterpret_cast<const uint8_t*>("Wikipedia"), 9) == 0x11E60398u);
+}
+
+namespace {
+
+struct Loaded {
+    TraceModel m;
+    uint64_t zones = 0, slices = 0, events = 0;
+};
+
+void load_synth(Loaded& L, const SynthOptions& so) {
+    const SourceId src = L.m.add_manual_source("test");
+    SynthGenerator gen(so, [&](uint32_t sid, std::vector<uint8_t>&& b) { L.m.feed(src, sid, b.data(), b.size()); });
+    while (gen.step(50000)) L.m.ingest(IngestBudget{2.0, ~0ull});  // interleave like the viewer does
+    gen.finish();
+    L.m.end_manual_source(src);
+    L.m.ingest_all();
+    L.zones = gen.zones();
+    L.slices = gen.fiber_slices();
+    L.events = gen.events();
+}
+
+}  // namespace
+
+TEST_CASE("synthetic generator feeds a consistent multi-process trace") {
+    for (bool history : {false, true}) {
+        CAPTURE(history);
+        Loaded L;
+        SynthOptions so;
+        so.zones = 150000;
+        so.streams = 3;
+        so.threads = 6;
+        so.fibers = 4;
+        so.history = history;
+        so.batch_bytes = 64 * 1024;
+        load_synth(L, so);
+        CHECK(L.zones >= so.zones);
+        REQUIRE(L.m.streams().size() == 3);
+        CHECK(L.m.total_zones() == L.zones + L.slices);
+        CHECK(L.m.total_events() == L.events);
+        uint64_t dups = 0, malformed = 0, overflow = 0;
+        bool have_open = false, have_dropped = false, have_tiers = false, have_fiber = false, have_counters = true;
+        for (const auto& s : L.m.streams()) {
+            dups += s->duplicates_dropped();
+            malformed += s->malformed_count();
+            overflow += s->overflow_count();
+            CHECK(s->frame_sets().size() == 1);
+            have_counters = have_counters && s->counters().size() == 2;
+            CHECK(s->messages().size() > 0);
+            CHECK(s->synchronized());
+        }
+        CHECK(dups == 0);
+        CHECK(malformed == 0);
+        CHECK(overflow > 0);  // CROSS_CONTEXT zones
+        CHECK(have_counters);
+        for (const auto& t : L.m.tracks()) {
+            if (!t->open_zones().empty()) have_open = true;
+            if (!t->dropped().empty()) have_dropped = true;
+            if (!t->tier_coverage().empty()) have_tiers = true;
+            if (t->is_fiber() && t->zone_count() > 0) have_fiber = true;
+        }
+        CHECK(have_open);
+        CHECK(have_dropped);
+        CHECK(have_tiers);
+        CHECK(have_fiber);
+        // Flows: chains exist, and at least one crosses processes.
+        CHECK(!L.m.flow_points().empty());
+        bool cross = false;
+        std::set<uint64_t> ids;
+        for (size_t i = 0; i < L.m.flow_points().size() && ids.size() < 3000; i += 7) ids.insert(L.m.flow_points()[i].flow_id);
+        for (uint64_t id : ids) {
+            const auto chain = L.m.flow_chain(id);
+            std::set<uint32_t> streams;
+            for (const auto& p : chain) streams.insert(p.stream);
+            if (streams.size() > 1) cross = true;
+        }
+        CHECK(cross);
+    }
+}
+
+TEST_CASE("realtime synthetic data follows the consumer clock") {
+    TraceModel m;
+    const SourceId src = m.add_manual_source("rt");
+    SynthOptions so;
+    so.realtime = true;
+    so.streams = 2;
+    so.threads = 3;
+    so.gap_scale = 4;
+    SynthGenerator gen(so, [&](uint32_t sid, std::vector<uint8_t>&& b) { m.feed(src, sid, b.data(), b.size()); });
+    const int64_t t0 = int64_t(monotonic_ns());
+    gen.step_until(300000000);  // pretend 300 ms have passed
+    m.ingest_all();
+    REQUIRE(m.streams().size() == 2);
+    CHECK(m.total_zones() > 100);
+    // Same clock domain as this process: placed 1:1 on the consumer timeline, never in the future of t0 + 300 ms.
+    CHECK(m.timeline_last() <= t0 + 300000000 + 50000000);
+    CHECK(m.timeline_first() >= t0 - 1000000);
+    const uint64_t before = m.total_zones();
+    gen.step_until(600000000);
+    m.ingest_all();
+    CHECK(m.total_zones() > before);
+}
+
+namespace {
+
+std::map<std::string, std::pair<uint64_t, int64_t>> as_map(const std::vector<NameStats>& v) {
+    std::map<std::string, std::pair<uint64_t, int64_t>> out;
+    for (const auto& r : v) out[r.name] = {r.count, r.total_ns};
+    return out;
+}
+std::map<std::string, std::pair<uint64_t, int64_t>> as_map(const std::vector<StatsRow>& v) {
+    std::map<std::string, std::pair<uint64_t, int64_t>> out;
+    for (const auto& r : v) out[r.name == "<unnamed>" ? std::string() : r.name] = {r.count, r.total_ns};
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("incremental statistics match the model's range_statistics") {
+    Loaded L;
+    SynthOptions so;
+    so.zones = 120000;
+    load_synth(L, so);
+    const int64_t f = L.m.timeline_first(), l = L.m.timeline_last();
+    struct R {
+        int64_t a, b;
+    };
+    const R ranges[] = {{f, l}, {f + (l - f) / 3, f + (l - f) / 3 + (l - f) / 50}, {kTimeMin, kTimeMax}};
+    for (const R& r : ranges) {
+        for (bool clip : {false, true}) {
+            StatsJob job;
+            StatsJob::Params p;
+            p.t0 = r.a;
+            p.t1 = r.b;
+            p.clip = clip;
+            job.start(L.m, p);
+            int steps = 0;
+            // A tiny budget forces many resumptions (exercises the resume-by-time logic).
+            while (!job.advance(L.m, 0.0)) ++steps;
+            if (r.b - r.a > (l - f) / 2) CHECK(steps > 10);
+            StatsOptions so2;
+            so2.clip = clip;
+            const auto ref = as_map(L.m.range_statistics(r.a == kTimeMin ? kTimeMin : r.a, r.b == kTimeMax ? kTimeMax : r.b, so2));
+            const auto got = as_map(job.results());
+            CHECK(got == ref);
+        }
+    }
+}
+
+TEST_CASE("find job and message index") {
+    Loaded L;
+    SynthOptions so;
+    so.zones = 80000;
+    load_synth(L, so);
+    // Exact name: count equals the per-name statistics.
+    FindJob fj;
+    fj.start(L.m, "infer", true, false);
+    while (!fj.advance(L.m, 0.0)) {
+    }
+    const auto stats = L.m.range_statistics(kTimeMin, kTimeMax);
+    uint64_t expect = 0;
+    for (const auto& r : stats)
+        if (r.name == "infer") expect = r.count;
+    CHECK(expect > 0);
+    CHECK(fj.total_matches() == expect);
+    CHECK(std::is_sorted(fj.hits().begin(), fj.hits().end(), [](const FindHit& a, const FindHit& b) { return a.begin_tl < b.begin_tl; }));
+    for (size_t i = 0; i < fj.hits().size(); i += 97) {
+        const Zone* z = L.m.resolve(fj.hits()[i].ref);
+        REQUIRE(z != nullptr);
+        CHECK(L.m.zone_name(*z) == "infer");
+    }
+    // Substring, case-insensitive: "TILE_" matches the runtime names.
+    fj.start(L.m, "TILE_", false, false);
+    while (!fj.advance(L.m, 0.5)) {
+    }
+    CHECK(fj.total_matches() > 0);
+
+    MessageIndex mi;
+    uint64_t total = 0;
+    for (const auto& s : L.m.streams()) total += s->messages().size();
+    for (int i = 0; i < 1000 && (mi.rows().empty() || mi.building()); ++i) mi.update(L.m, 0.0, 0);
+    CHECK(mi.rows().size() == total);
+    CHECK(std::is_sorted(mi.rows().begin(), mi.rows().end(), [](const MessageRow& a, const MessageRow& b) { return a.t_tl < b.t_tl; }));
+    mi.set_filter("00 FRAMES", 0);
+    for (int i = 0; i < 1000; ++i) {
+        mi.update(L.m, 0.0, 0);
+        if (!mi.building()) break;
+    }
+    CHECK(mi.rows().size() > 0);
+    CHECK(mi.rows().size() <= total);
+    mi.set_filter("", 2);  // Important+ only
+    for (int i = 0; i < 1000; ++i) {
+        mi.update(L.m, 0.0, 0);
+        if (!mi.building()) break;
+    }
+    for (const auto& r : mi.rows()) CHECK(L.m.stream(r.stream).messages()[r.index].level >= 2);
+}

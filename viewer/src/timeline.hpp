@@ -1,0 +1,248 @@
+// SVKT viewer: the timeline (DESIGN 4 "Timeline", "Rendering", "Flows").
+//
+// One shared time axis (the model's timeline = consumer monotonic ns). Process groups (streams) are stacked
+// vertically and contain, in order: frame-set rows, thread tracks (one row per nesting depth, overflow rows, open
+// zones), a fiber group (fibers packed into a bounded number of rows by interval colouring of their lifetimes) and
+// counter plots.
+//
+// Rendering cost is bounded by pixels, not events: only rows inside the scrolled viewport are queried, each row uses
+// ZoneLane::for_each_lod (binary search to the visible range, sub-pixel zones merged into runs), instants/frames/
+// messages are clustered and counters use the min/max pyramid. Text is drawn only when it fits.
+//
+// All state here is UI-thread only.
+#pragma once
+
+#include "format.hpp"
+
+#include <imgui.h>
+#include <svkt/reader/model.hpp>
+
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace svkt::viewer {
+
+struct TimelineSettings {
+    float lod_px = 2.0f;           // zones narrower than this many pixels are merged into runs
+    bool show_fiber_slices = true;  // FiberSlice zones on OS-thread tracks
+    bool show_empty_tracks = false;
+    bool all_flows_in_view = false;
+    uint32_t max_fiber_rows = 12;   // bound for the packed fiber rows of one process
+    uint32_t max_flows_in_view = 400;
+    uint32_t max_depth_shown = 0;   // 0 = all depths; otherwise deeper rows of a track are hidden ("+N" on its label)
+};
+
+// What the mouse is over (filled while drawing, used for tooltips and clicks).
+struct Hover {
+    enum class Kind : uint8_t { None, Zone, Merged, Instant, Instants, Counter, Frame, Message, Messages, Shading,
+                                ProcessHeader, TrackLabel };
+    Kind kind = Kind::None;
+    reader::ZoneRef ref;            // Zone
+    reader::Zone zone;              // copy of the hovered zone (Zone) or the first zone of a run (Merged)
+    uint32_t stream = reader::kNone;
+    uint32_t track = reader::kNone;
+    uint32_t index = 0;             // frame set / counter index
+    uint64_t count = 0;             // Merged / clusters
+    int64_t t0 = 0, t1 = 0;         // timeline extent of the hovered item
+    double v_min = 0, v_max = 0, v_last = 0;  // Counter
+    reader::Instant instant;        // Instant
+    reader::LogMessage message;     // Message
+    std::string text;               // Shading description
+    bool open = false;              // Zone is an open zone
+};
+
+struct DrawStats {
+    uint32_t rows_drawn = 0;
+    uint32_t items = 0;       // zone rects (individual + merged runs)
+    uint32_t merged = 0;
+    uint32_t labels = 0;      // zone names drawn
+    uint32_t flows = 0;       // flow arrows
+    double ms = 0;            // CPU time spent in Timeline::draw
+};
+
+class Timeline {
+public:
+    explicit Timeline(reader::TraceModel& model);
+
+    // Draws the toolbar-less timeline (ruler, overview, tracks) into the current window's remaining region.
+    void draw(const ImVec2& size);
+
+    // ---- view control ----
+    void fit_all(bool animate = true);
+    void zoom_to(int64_t t0, int64_t t1, bool animate = true);
+    void zoom_to_zone(const reader::ZoneRef& ref, bool animate = true);
+    void center_on(int64_t t, bool animate = true);
+    void set_view(int64_t start, double ns_per_px);  // immediate, no animation (selftest)
+    void zoom_at(double factor, float x_px);          // factor < 1 zooms in, around x (pixels from area left)
+    void pan_px(double dx);
+    int64_t view_begin() const { return start_; }
+    int64_t view_end() const;
+    double ns_per_px() const { return npp_; }
+    float area_width() const { return area_w_; }
+    bool user_navigated() const { return user_navigated_; }
+    void set_auto_fit(bool v) { auto_fit_ = v; }
+
+    bool follow_live = false;
+    TimelineSettings settings;
+
+    // ---- selection ----
+    const reader::ZoneRef& selected() const { return selected_; }
+    void select(const reader::ZoneRef& ref, bool reveal);
+    void clear_selection() { selected_ = {}; }
+    bool has_range() const { return range_valid_; }
+    int64_t range_begin() const { return range_t0_; }
+    int64_t range_end() const { return range_t1_; }
+    void set_range(int64_t t0, int64_t t1);
+    void clear_range() { range_valid_ = false; }
+    // Briefly highlighted time (message jump).
+    void flash_time(int64_t t);
+
+    // Origin for time labels (first data on the timeline).
+    int64_t origin() const { return origin_; }
+    const Hover& hover() const { return hover_; }
+    // Screen position of the centre of a zone as drawn in the last frame (false if its row was not laid out).
+    bool screen_pos_of(const reader::ZoneRef& ref, ImVec2& out) const;
+    // Flow ids of a zone (TraceModel::zone_flows), cached per zone until the data changes: for a long outer zone
+    // the lookup scans every flow point inside it, which must not happen every frame.
+    const std::vector<uint64_t>& flows_of(const reader::ZoneRef& ref);
+    const DrawStats& stats() const { return stats_; }
+    bool animating() const { return animating_; }
+    // True if the user clicked a zone this frame (the App switches to the selection panel).
+    bool selection_changed() const { return selection_changed_; }
+    // Requests raised from context menus, consumed by the App ("find all zones named X").
+    std::string take_find_request() { return std::exchange(find_request_, std::string()); }
+
+    // ---- process groups ----
+    const std::vector<uint32_t>& stream_order() const { return order_; }
+    void move_stream(uint32_t stream, int delta);
+    bool stream_visible(uint32_t s) const { return s < groups_.size() ? groups_[s].visible : true; }
+    void set_stream_visible(uint32_t s, bool v);
+    uint32_t stream_color(uint32_t s) const;
+    // Track label (thread / fiber name with fallback).
+    std::string track_label(uint32_t track) const;
+
+private:
+    struct GroupState {
+        bool visible = true;
+        bool collapsed = false;
+        bool fibers_collapsed = false;
+        bool counters_collapsed = false;
+        // Fiber packing cache.
+        uint64_t pack_sig = ~0ull;
+        uint64_t pack_ns = 0;
+        std::vector<std::vector<uint32_t>> fiber_rows;   // per row: fiber track indices sorted by begin
+        std::vector<std::vector<int64_t>> row_prefix_end;  // per row: running max of lifetime ends
+        std::vector<uint32_t> row_lanes;                  // lanes per fiber row
+        std::unordered_map<uint32_t, std::pair<int64_t, int64_t>> fiber_life;  // track -> lifetime (local ns)
+        bool overcommitted = false;
+    };
+    struct TrackGeom {
+        uint32_t frame = 0;  // frame stamp when valid
+        float header_y = 0;  // content y (relative to content top) of the track header row center
+        float lanes_y = 0;   // top of lane 0
+        uint32_t lanes = 0;  // rows available for depths
+        bool collapsed = false;
+    };
+    enum class RowType : uint8_t { ProcHeader, FrameSet, TrackHeader, Lane, FiberHeader, FiberRow, CounterHeader,
+                                   Counter, Gap };
+    struct Row {
+        RowType type;
+        float y, h;
+        uint32_t stream;
+        uint32_t track;  // track index (TrackHeader / Lane), fiber row index (FiberRow), set/counter index
+        int32_t lane;    // Lane: depth lane (>=0) or overflow (-1 - i)
+    };
+
+    void ensure_groups();
+    void update_origin();
+    void build_layout();
+    void pack_fibers(uint32_t stream, GroupState& g);
+    void handle_input(const ImVec2& area_min, const ImVec2& area_max, bool hovered);
+    void step_animation();
+
+    // drawing
+    void draw_ruler(ImDrawList* dl, const ImVec2& p0, float w, float h);
+    void draw_overview(ImDrawList* dl, const ImVec2& p0, float w, float h);
+    void draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, float w);
+    void draw_row_content(ImDrawList* dl, const Row& r, float y);
+    void draw_proc_header(ImDrawList* dl, const Row& r, float y);
+    void draw_frame_set(ImDrawList* dl, const Row& r, float y);
+    void draw_track_header(ImDrawList* dl, const Row& r, float y);
+    void draw_lane(ImDrawList* dl, const reader::ZoneLane& lane, uint32_t track, int32_t lane_id, float y);
+    void draw_open_zones(ImDrawList* dl, uint32_t track, int depth, float y);
+    void draw_fiber_row(ImDrawList* dl, const Row& r, float y);
+    void draw_counter(ImDrawList* dl, const Row& r, float y);
+    void draw_track_shading(ImDrawList* dl, uint32_t track, float y0, float y1);
+    void draw_flows(ImDrawList* dl, float content_top);
+    void draw_flow_chain(ImDrawList* dl, uint64_t id, float content_top, bool highlight);
+    void draw_zone_box(ImDrawList* dl, const reader::Zone& z, uint32_t track, int32_t lane_id, float xa, float xb,
+                       float y, bool open_zone);
+    void draw_tooltip();
+
+    float x_of(int64_t t_tl) const;           // timeline -> screen x (clamped to a sane range)
+    int64_t t_of(float x) const;              // screen x -> timeline
+    bool row_y_for(uint32_t track, int depth, float content_top, float& y) const;
+    int64_t stream_now(const reader::Stream& s) const;  // where open zones end (timeline)
+
+    reader::TraceModel& m_;
+    std::vector<GroupState> groups_;
+    std::vector<uint32_t> order_;
+    std::vector<uint8_t> track_collapsed_;
+    std::vector<TrackGeom> geom_;
+    std::vector<Row> rows_;
+    float content_h_ = 0;
+    uint32_t frame_ = 0;
+
+    // view
+    int64_t start_ = 0;
+    double npp_ = 1e6;
+    float area_x0_ = 0, area_w_ = 1;
+    bool have_view_ = false;
+    bool auto_fit_ = true;
+    bool user_navigated_ = false;
+    bool animating_ = false;
+    int64_t anim_t0_ = 0, anim_t1_ = 0;
+    int64_t origin_ = reader::kTimeMax;
+
+    // interaction
+    int drag_button_ = -1;
+    bool dragging_ = false;
+    ImVec2 drag_start_{};
+    int64_t drag_start_view_ = 0;
+    float drag_start_scroll_ = 0;
+    int64_t sel_anchor_ = 0;
+    uint32_t offset_drag_stream_ = reader::kNone;
+    int64_t offset_drag_start_ = 0;
+    bool overview_drag_ = false;
+
+    reader::ZoneRef selected_;
+    bool selection_changed_ = false;
+    reader::ZoneRef ctx_ref_;     // zone of the open context menu
+    bool open_ctx_ = false;
+    std::string find_request_;
+    bool range_valid_ = false;
+    int64_t range_t0_ = 0, range_t1_ = 0;
+    int64_t flash_t_ = 0;
+    uint64_t flash_until_ns_ = 0;
+
+    Hover hover_;
+    DrawStats stats_;
+    float mouse_x_ = -1, mouse_y_ = -1;
+    float label_w_ = 230.0f;
+    float lane_h_ = 20, header_h_ = 18, proc_h_ = 24, frame_h_ = 16, counter_h_ = 46;
+    float content_top_screen_ = 0;
+    float view_y0_ = 0, view_y1_ = 0;  // visible content y range
+    uint32_t reveal_track_ = reader::kNone;
+    struct FlowCacheEntry {
+        reader::ZoneRef ref;
+        uint64_t version = ~0ull;
+        std::vector<uint64_t> ids;
+    };
+    FlowCacheEntry flow_cache_[4];
+    uint32_t flow_cache_next_ = 0;
+};
+
+}  // namespace svkt::viewer

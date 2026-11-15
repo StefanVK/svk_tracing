@@ -1,0 +1,513 @@
+// App: bottom panel - selection details, statistics, messages, find, log.
+#include "app.hpp"
+
+#include "format.hpp"
+#include "timeline_util.hpp"
+
+#include <imgui.h>
+
+#include <algorithm>
+#include <cinttypes>
+#include <cmath>
+#include <cstdio>
+
+namespace svkt::viewer {
+
+using namespace svkt::reader;
+
+void App::draw_bottom_panel() {
+    if (!ImGui::BeginTabBar("##bottom_tabs")) return;
+    struct T {
+        Tab tab;
+        const char* label;
+    };
+    static const T tabs[] = {{Tab::Selection, "Selection"}, {Tab::Statistics, "Statistics"}, {Tab::Messages, "Messages"},
+                             {Tab::Find, "Find"}, {Tab::Log, "Log"}};
+    stats_visible_ = false;
+    msgs_visible_ = false;
+    for (const T& t : tabs) {
+        ImGuiTabItemFlags flags = 0;
+        if (tab_pending_ && pending_tab_ == t.tab) flags |= ImGuiTabItemFlags_SetSelected;
+        if (ImGui::BeginTabItem(t.label, nullptr, flags)) {
+            current_tab_ = t.tab;
+            switch (t.tab) {
+                case Tab::Selection: draw_selection_panel(); break;
+                case Tab::Statistics:
+                    stats_visible_ = true;
+                    draw_stats_panel();
+                    break;
+                case Tab::Messages:
+                    msgs_visible_ = true;
+                    draw_messages_panel();
+                    break;
+                case Tab::Find: draw_find_panel(); break;
+                case Tab::Log: draw_log_panel(); break;
+            }
+            ImGui::EndTabItem();
+        }
+    }
+    tab_pending_ = false;
+    ImGui::EndTabBar();
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Selection
+// ---------------------------------------------------------------------------------------------------------------
+void App::draw_selection_panel() {
+    Timeline& tl = timeline_;
+    const ZoneRef ref = tl.selected();
+    const Zone* z = ref.valid() ? model_.resolve(ref) : nullptr;
+    if (!z) {
+        ImGui::TextDisabled("Click a zone in the timeline to select it.");
+        if (ref.valid()) ImGui::TextDisabled("(the selected zone is no longer available: evicted or replaced)");
+        return;
+    }
+    const Zone zc = *z;  // copy: positions may change when the panel triggers navigation
+    const Track& t = model_.track(ref.track);
+    const Stream& s = model_.stream(t.stream);
+    const std::string_view name = model_.zone_name(zc);
+    const bool open = ref.lane == ZoneRef::kOpenLane;
+    const bool fiber = (zc.flags & zflags::FiberSlice) != 0;
+    const int64_t b = s.to_timeline(zc.begin);
+    const int64_t e = open ? model_.timeline_now() : s.to_timeline(zc.end);
+    const float fs = ImGui::GetFontSize();
+
+    ImGui::BeginChild("##sel_left", ImVec2(std::max(fs * 26, ImGui::GetContentRegionAvail().x * 0.45f), 0));
+    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(col32(mix_rgb(model_.zone_color(zc), 0xffffff, 0.3f))), "%.*s",
+                       int(name.size()), name.data());
+    if (ImGui::BeginTable("##props", 2, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg)) {
+        auto row = [](const char* k, const std::string& v) {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::TextDisabled("%s", k);
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(v.c_str());
+        };
+        row("duration", open ? "open (running " + format_duration_precise(e - b) + ")" : format_duration_precise(zc.duration()));
+        row("begin", format_axis_time(b - tl.origin(), 1));
+        if (!open) row("end", format_axis_time(e - tl.origin(), 1));
+        row("process", s.display_name());
+        row("track", tl.track_label(ref.track) + (t.is_fiber() ? " (fiber)" : ""));
+        row("depth", std::to_string(zc.depth) + (ref.lane < 0 && !open ? " (overflow row)" : ""));
+        if (fiber) {
+            row("fiber", tl.track_label(zc.loc));
+        } else {
+            row("level", level_name(zc.level));
+            const LocInfo& li = model_.loc(zc.loc);
+            if (zc.loc && li.defined) {
+                row("function", std::string(model_.str(li.function)));
+                row("location", std::string(model_.str(li.file)) + ":" + std::to_string(li.line));
+            }
+        }
+        std::string flags;
+        if (zc.flags & zflags::CrossContext) flags += "CROSS_CONTEXT ";
+        if (zc.flags & zflags::Truncated) flags += "TRUNCATED ";
+        if (open) flags += "OPEN ";
+        if (!flags.empty()) row("flags", flags);
+        // Self time: duration minus the direct children at depth + 1 (bounded work).
+        if (!open && !fiber && ref.lane >= 0 && size_t(ref.lane) + 1 < t.lanes().size()) {
+            const ZoneLane& child = t.lanes()[size_t(ref.lane) + 1];
+            int64_t sum = 0;
+            uint64_t n = 0;
+            bool capped = false;
+            child.for_each_visible(zc.begin, zc.end, [&](const Zone& c) {
+                if (n >= 200000) {
+                    capped = true;
+                    return;
+                }
+                if (c.begin >= zc.begin && c.end <= zc.end) {
+                    sum += c.duration();
+                    ++n;
+                }
+            });
+            row("children", format_count(n) + (capped ? "+" : ""));
+            row("self time", (capped ? "<= " : "") + format_duration_precise(std::max<int64_t>(0, zc.duration() - sum)));
+        }
+        ImGui::EndTable();
+    }
+    if (ImGui::Button("Zoom to")) tl.zoom_to_zone(ref, true);
+    ImGui::SameLine();
+    if (ImGui::Button("Set range")) tl.set_range(b, e);
+    ImGui::SameLine();
+    if (ImGui::Button("Find all with this name")) find(std::string(name));
+    if (fiber) {
+        ImGui::SameLine();
+        if (ImGui::Button("Go to fiber")) {
+            const Track& ft = model_.track(zc.loc);
+            const ZoneRef fr = ft.lanes().empty() ? ZoneRef{} : model_.zone_at(zc.loc, zc.begin + zc.duration() / 2, 0);
+            if (fr.valid()) tl.select(fr, true);
+        }
+    }
+    ImGui::EndChild();
+    ImGui::SameLine();
+    ImGui::BeginChild("##sel_right", ImVec2(0, 0));
+    // Args.
+    Payload p;
+    if (zc.payload) p = model_.payload(t.stream, zc.payload);
+    if (!p.args.empty()) {
+        ImGui::TextDisabled("Arguments");
+        if (ImGui::BeginTable("##args", 2, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV)) {
+            for (const Arg& a : p.args) {
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                ImGui::TextColored(ImVec4(0.6f, 0.8f, 1, 1), "%.*s", int(a.key.size()), a.key.data());
+                ImGui::TableNextColumn();
+                const std::string v = format_arg_value(a);
+                ImGui::TextUnformatted(v.c_str());
+            }
+            ImGui::EndTable();
+        }
+    }
+    // Flows: every point of every chain, with navigation.
+    const std::vector<uint64_t> flows = tl.flows_of(ref);
+    if (!flows.empty()) {
+        ImGui::TextDisabled("Flows");
+        for (size_t fi = 0; fi < flows.size() && fi < 32; ++fi) {
+            ImGui::PushID(static_cast<int>(fi));
+            const auto chain = model_.flow_chain(flows[fi]);
+            const uint32_t fc = hash_color(flows[fi], 0.55, 1.0);
+            if (ImGui::TreeNodeEx("##flow", ImGuiTreeNodeFlags_DefaultOpen, "flow 0x%016" PRIx64 " (%zu points)", flows[fi], chain.size())) {
+                if (ImGui::BeginTable("##pts", 4, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg)) {
+                    for (size_t k = 0; k < chain.size() && k < 200; ++k) {
+                        const ResolvedFlowPoint& rp = chain[k];
+                        ImGui::PushID(static_cast<int>(k));
+                        ImGui::TableNextRow();
+                        ImGui::TableNextColumn();
+                        static const char* ph[] = {"?", "begin", "step", "end"};
+                        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(col32(fc)), "%s", ph[rp.phase <= 3 ? rp.phase : 0]);
+                        ImGui::TableNextColumn();
+                        ImGui::Text("%s / %s", model_.stream(rp.stream).info.process_name.c_str(), tl.track_label(rp.track).c_str());
+                        ImGui::TableNextColumn();
+                        ImGui::TextDisabled("%s", format_axis_time(rp.t_timeline - tl.origin(), 1000).c_str());
+                        ImGui::TableNextColumn();
+                        if (rp.bound) {
+                            const Zone* bz = model_.resolve(rp.zone);
+                            const std::string_view bn = bz ? model_.zone_name(*bz) : std::string_view("?");
+                            const bool self = rp.zone == ref;
+                            if (ImGui::SmallButton(self ? "(this zone)" : "go")) {
+                                if (!self) tl.select(rp.zone, true);
+                            }
+                            ImGui::SameLine();
+                            ImGui::Text("%.*s", int(bn.size()), bn.data());
+                        } else {
+                            if (ImGui::SmallButton("go")) tl.center_on(rp.t_timeline, true);
+                            ImGui::SameLine();
+                            ImGui::TextDisabled("zone not retained");
+                        }
+                        ImGui::PopID();
+                    }
+                    ImGui::EndTable();
+                }
+                ImGui::TreePop();
+            }
+            ImGui::PopID();
+        }
+    }
+    if (p.args.empty() && flows.empty()) ImGui::TextDisabled("no arguments or flows");
+    ImGui::EndChild();
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Statistics
+// ---------------------------------------------------------------------------------------------------------------
+void App::draw_stats_panel() {
+    const float fs = ImGui::GetFontSize();
+    ImGui::SetNextItemWidth(fs * 9);
+    ImGui::Combo("range", &stats_range_mode_, "visible range\0selected range\0whole trace\0");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(fs * 12);
+    std::string scope_label = stats_scope_ < 0 || size_t(stats_scope_) >= model_.streams().size()
+                                  ? std::string("all processes")
+                                  : model_.stream(uint32_t(stats_scope_)).display_name();
+    if (ImGui::BeginCombo("scope", scope_label.c_str())) {
+        if (ImGui::Selectable("all processes", stats_scope_ < 0)) stats_scope_ = -1;
+        for (uint32_t i = 0; i < model_.streams().size(); ++i)
+            if (ImGui::Selectable(model_.stream(i).display_name().c_str(), stats_scope_ == int(i))) stats_scope_ = int(i);
+        ImGui::EndCombo();
+    }
+    ImGui::SameLine();
+    ImGui::Checkbox("fiber slices", &stats_fibers_);
+    ImGui::SameLine();
+    ImGui::Checkbox("clip to range", &stats_clip_);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(fs * 10);
+    ImGui::InputTextWithHint("##filter", "filter names", stats_filter_, sizeof(stats_filter_));
+    if (stats_range_mode_ == 1 && !timeline_.has_range()) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("(no range selected: right-drag in the timeline; using the visible range)");
+    }
+    if (stats_.running()) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "computing... %.0f%%", stats_.progress() * 100);
+        ImGui::ProgressBar(float(stats_.progress()), ImVec2(fs * 12, 0), buf);
+        ImGui::SameLine();
+    }
+    if (!stats_.has_results()) {
+        ImGui::TextDisabled("no results yet");
+        return;
+    }
+    const auto& res = stats_.results();
+    const auto& rp = stats_.result_params();
+    const bool whole = rp.t0 == kTimeMin;
+    const int64_t span = whole ? 0 : rp.t1 - rp.t0;
+    ImGui::TextDisabled("%s zones, %zu names over %s  (%.1f ms)", format_count(stats_.zones_in_results()).c_str(), res.size(),
+                        whole ? "the whole trace" : format_duration(span).c_str(), stats_.last_duration_ms());
+    // Sorting.
+    const std::string filter = to_lower_ascii(stats_filter_);
+    if (ImGui::BeginTable("##stats", 7,
+                          ImGuiTableFlags_Sortable | ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable |
+                              ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingStretchProp)) {
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch, 3.0f);
+        ImGui::TableSetupColumn("Count", ImGuiTableColumnFlags_PreferSortDescending);
+        ImGui::TableSetupColumn("Total", ImGuiTableColumnFlags_DefaultSort | ImGuiTableColumnFlags_PreferSortDescending);
+        ImGui::TableSetupColumn("Mean", ImGuiTableColumnFlags_PreferSortDescending);
+        ImGui::TableSetupColumn("Min", ImGuiTableColumnFlags_PreferSortDescending);
+        ImGui::TableSetupColumn("Max", ImGuiTableColumnFlags_PreferSortDescending);
+        ImGui::TableSetupColumn(whole ? "% of total" : "% of range", ImGuiTableColumnFlags_PreferSortDescending);
+        ImGui::TableHeadersRow();
+        ImGuiTableSortSpecs* specs = ImGui::TableGetSortSpecs();
+        if (specs && specs->SpecsDirty) {
+            stats_sort_dirty_ = true;
+            specs->SpecsDirty = false;
+        }
+        if (stats_sort_dirty_ || stats_order_.size() != res.size()) {
+            stats_order_.resize(res.size());
+            for (uint32_t i = 0; i < res.size(); ++i) stats_order_[i] = i;
+            if (specs && specs->SpecsCount > 0) {
+                const ImGuiTableColumnSortSpecs& sp = specs->Specs[0];
+                const bool asc = sp.SortDirection == ImGuiSortDirection_Ascending;
+                auto key = [&](const StatsRow& r) -> double {
+                    switch (sp.ColumnIndex) {
+                        case 1: return double(r.count);
+                        case 3: return r.mean_ns();
+                        case 4: return double(r.min_ns);
+                        case 5: return double(r.max_ns);
+                        default: return double(r.total_ns);
+                    }
+                };
+                std::stable_sort(stats_order_.begin(), stats_order_.end(), [&](uint32_t a, uint32_t b) {
+                    if (sp.ColumnIndex == 0) return asc ? res[a].name < res[b].name : res[a].name > res[b].name;
+                    const double ka = key(res[a]), kb = key(res[b]);
+                    return asc ? ka < kb : ka > kb;
+                });
+            }
+            stats_sort_dirty_ = false;
+        }
+        int64_t grand_total = 0;
+        if (whole)
+            for (const auto& r : res) grand_total = sat_add(grand_total, r.total_ns);
+        std::vector<uint32_t> shown;
+        shown.reserve(stats_order_.size());
+        for (uint32_t i : stats_order_)
+            if (filter.empty() || icontains(res[i].name, filter)) shown.push_back(i);
+        ImGuiListClipper clip;
+        clip.Begin(static_cast<int>(shown.size()));
+        while (clip.Step()) {
+            for (int k = clip.DisplayStart; k < clip.DisplayEnd; ++k) {
+                const StatsRow& r = res[shown[size_t(k)]];
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                ImGui::PushID(k);
+                if (ImGui::Selectable(r.name.c_str(), false, ImGuiSelectableFlags_SpanAllColumns)) find(r.name);
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("click: find all '%s'", r.name.c_str());
+                ImGui::PopID();
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(format_count(r.count).c_str());
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(format_duration(r.total_ns).c_str());
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(format_duration(int64_t(std::llround(r.mean_ns()))).c_str());
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(format_duration(r.min_ns).c_str());
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(format_duration(r.max_ns).c_str());
+                ImGui::TableNextColumn();
+                const double denom = whole ? double(grand_total) : double(span);
+                ImGui::Text("%.1f", denom > 0 ? 100.0 * double(r.total_ns) / denom : 0.0);
+            }
+        }
+        ImGui::EndTable();
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Messages
+// ---------------------------------------------------------------------------------------------------------------
+void App::draw_messages_panel() {
+    const float fs = ImGui::GetFontSize();
+    ImGui::SetNextItemWidth(fs * 14);
+    ImGui::InputTextWithHint("##mfilter", "filter text", msg_filter_, sizeof(msg_filter_));
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(fs * 8);
+    ImGui::Combo("min level", &msg_level_, "Detail\0Normal\0Important\0Critical\0");
+    ImGui::SameLine();
+    ImGui::Checkbox("auto-scroll", &msg_autoscroll_);
+    ImGui::SameLine();
+    ImGui::TextDisabled("%s of %s messages%s", format_count(msgs_.rows().size()).c_str(), format_count(msgs_.total_messages()).c_str(),
+                        msgs_.building() ? " (updating)" : "");
+    const auto& rows = msgs_.rows();
+    if (ImGui::BeginTable("##msgs", 4,
+                          ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable | ImGuiTableFlags_BordersInnerV)) {
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableSetupColumn("Time", ImGuiTableColumnFlags_WidthFixed, fs * 8);
+        ImGui::TableSetupColumn("Process / thread", ImGuiTableColumnFlags_WidthFixed, fs * 13);
+        ImGui::TableSetupColumn("Level", ImGuiTableColumnFlags_WidthFixed, fs * 5);
+        ImGui::TableSetupColumn("Message", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableHeadersRow();
+        ImGuiListClipper clip;
+        clip.Begin(static_cast<int>(rows.size()));
+        while (clip.Step()) {
+            for (int i = clip.DisplayStart; i < clip.DisplayEnd; ++i) {
+                const MessageRow& r = rows[size_t(i)];
+                if (r.stream >= model_.streams().size()) continue;
+                const Stream& s = model_.stream(r.stream);
+                if (r.index >= s.messages().size()) continue;
+                const LogMessage& m = s.messages()[r.index];
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                ImGui::PushID(i);
+                if (ImGui::Selectable(format_timestamp(r.t_tl - timeline_.origin()).c_str(), false, ImGuiSelectableFlags_SpanAllColumns)) {
+                    timeline_.center_on(r.t_tl, true);
+                    timeline_.flash_time(r.t_tl);
+                }
+                ImGui::PopID();
+                ImGui::TableNextColumn();
+                ImGui::TextDisabled("%s / %s", s.info.process_name.c_str(), timeline_.track_label(m.track).c_str());
+                ImGui::TableNextColumn();
+                ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(col32(level_color(m.level))), "%s", level_name(m.level));
+                ImGui::TableNextColumn();
+                const std::string_view text = model_.message_text(r.stream, m);
+                if (m.color) ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(col32(mix_rgb(m.color, 0xffffff, 0.3f))));
+                ImGui::TextUnformatted(text.data(), text.data() + text.size());
+                if (m.color) ImGui::PopStyleColor();
+            }
+        }
+        if (msg_autoscroll_ && timeline_.follow_live && ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - fs * 3)
+            ImGui::SetScrollHereY(1.0f);
+        ImGui::EndTable();
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Find
+// ---------------------------------------------------------------------------------------------------------------
+void App::draw_find_panel() {
+    const float fs = ImGui::GetFontSize();
+    if (focus_find_) {
+        ImGui::SetKeyboardFocusHere();
+        focus_find_ = false;
+    }
+    ImGui::SetNextItemWidth(fs * 16);
+    const bool enter = ImGui::InputTextWithHint("##find", "zone name (substring)", find_query_, sizeof(find_query_),
+                                                ImGuiInputTextFlags_EnterReturnsTrue);
+    ImGui::SameLine();
+    if (ImGui::Button("Find") || enter) find_.start(model_, find_query_, find_exact_, find_fibers_);
+    ImGui::SameLine();
+    ImGui::Checkbox("exact", &find_exact_);
+    ImGui::SameLine();
+    ImGui::Checkbox("fiber slices", &find_fibers_);
+    const auto& hits = find_.hits();
+    // Prev / next relative to the selection (or the view centre).
+    auto navigate = [&](int dir) {
+        if (hits.empty()) return;
+        int64_t ref_t = timeline_.view_begin() + (timeline_.view_end() - timeline_.view_begin()) / 2;
+        if (const Zone* z = timeline_.selected().valid() ? model_.resolve(timeline_.selected()) : nullptr)
+            ref_t = model_.stream(model_.track(timeline_.selected().track).stream).to_timeline(z->begin);
+        auto it = std::upper_bound(hits.begin(), hits.end(), ref_t, [](int64_t t, const FindHit& h) { return t < h.begin_tl; });
+        size_t idx;
+        if (dir > 0) idx = it == hits.end() ? 0 : size_t(it - hits.begin());
+        else {
+            size_t k = size_t(it - hits.begin());
+            while (k > 0 && hits[k - 1].begin_tl >= ref_t) --k;
+            idx = k == 0 ? hits.size() - 1 : k - 1;
+        }
+        timeline_.select(hits[idx].ref, true);
+        timeline_.zoom_to_zone(hits[idx].ref, true);
+    };
+    ImGui::SameLine();
+    ImGui::BeginDisabled(hits.empty() || find_.running());
+    if (ImGui::ArrowButton("##prev", ImGuiDir_Left)) navigate(-1);
+    ImGui::SameLine();
+    if (ImGui::ArrowButton("##next", ImGuiDir_Right)) navigate(+1);
+    ImGui::EndDisabled();
+    if (find_.running()) {
+        ImGui::SameLine();
+        ImGui::ProgressBar(float(find_.progress()), ImVec2(fs * 10, 0), "searching...");
+        return;
+    }
+    if (!find_.has_results() || find_.query().empty()) {
+        ImGui::TextDisabled("Search zone names across all processes (case-insensitive). Results are sorted by time.");
+        return;
+    }
+    ImGui::TextDisabled("'%s': %s matches, total %s, mean %s, min %s, max %s%s", find_.query().c_str(),
+                        format_count(find_.total_matches()).c_str(), format_duration(find_.total_ns()).c_str(),
+                        format_duration(find_.total_matches() ? find_.total_ns() / int64_t(find_.total_matches()) : 0).c_str(),
+                        format_duration(find_.min_ns()).c_str(), format_duration(find_.max_ns()).c_str(),
+                        find_.truncated() ? "  (list truncated)" : "");
+    if (ImGui::BeginTable("##hits", 5, ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable | ImGuiTableFlags_BordersInnerV)) {
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableSetupColumn("#", ImGuiTableColumnFlags_WidthFixed, fs * 4);
+        ImGui::TableSetupColumn("Begin", ImGuiTableColumnFlags_WidthFixed, fs * 8);
+        ImGui::TableSetupColumn("Duration", ImGuiTableColumnFlags_WidthFixed, fs * 6);
+        ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("Process / track", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableHeadersRow();
+        ImGuiListClipper clip;
+        clip.Begin(static_cast<int>(hits.size()));
+        while (clip.Step()) {
+            for (int i = clip.DisplayStart; i < clip.DisplayEnd; ++i) {
+                const FindHit& h = hits[size_t(i)];
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                ImGui::PushID(i);
+                const bool sel = timeline_.selected() == h.ref;
+                char idx[32];
+                std::snprintf(idx, sizeof(idx), "%d", i + 1);
+                if (ImGui::Selectable(idx, sel, ImGuiSelectableFlags_SpanAllColumns)) {
+                    timeline_.select(h.ref, true);
+                    timeline_.zoom_to_zone(h.ref, true);
+                }
+                ImGui::PopID();
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(format_timestamp(h.begin_tl - timeline_.origin()).c_str());
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(format_duration(h.duration).c_str());
+                ImGui::TableNextColumn();
+                if (h.ref.track < model_.tracks().size()) {
+                    const Zone* z = model_.resolve(h.ref);
+                    const std::string_view n = z ? model_.zone_name(*z) : model_.str(h.name);
+                    ImGui::TextUnformatted(n.data(), n.data() + n.size());
+                    ImGui::TableNextColumn();
+                    const Track& t = model_.track(h.ref.track);
+                    ImGui::TextDisabled("%s / %s", model_.stream(t.stream).info.process_name.c_str(), timeline_.track_label(h.ref.track).c_str());
+                } else {
+                    ImGui::TableNextColumn();
+                }
+            }
+        }
+        ImGui::EndTable();
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Log
+// ---------------------------------------------------------------------------------------------------------------
+void App::draw_log_panel() {
+    if (ImGui::SmallButton("Clear")) log_.clear();
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Copy")) {
+        std::string all;
+        for (const auto& l : log_) all += l + "\n";
+        ImGui::SetClipboardText(all.c_str());
+    }
+    ImGui::BeginChild("##logscroll", ImVec2(0, 0), ImGuiChildFlags_None, ImGuiWindowFlags_HorizontalScrollbar);
+    ImGuiListClipper clip;
+    clip.Begin(static_cast<int>(log_.size()));
+    while (clip.Step())
+        for (int i = clip.DisplayStart; i < clip.DisplayEnd; ++i) ImGui::TextUnformatted(log_[size_t(i)].c_str());
+    if (ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - ImGui::GetFontSize() * 2) ImGui::SetScrollHereY(1.0f);
+    ImGui::EndChild();
+}
+
+}  // namespace svkt::viewer

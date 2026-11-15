@@ -1,0 +1,473 @@
+// SVKT reader: chunked, time-sorted storage used by the TraceModel, plus the LOD iteration helpers.
+//
+//  * ZoneLane       - one row of non-overlapping zones (one nesting depth of one track, or one overflow row),
+//                     stored in blocks of up to 16K zones, each block with min_begin / max_end / max_level.
+//  * BlockSeries<T> - generic time-sorted chunked series (instants, messages, frames, counter samples, flow index).
+//
+// All times are stream-local monotonic ns (see clock.hpp). Query functions are const and cheap
+// (binary search over blocks, then within the block). Mutating functions are used by TraceModel only.
+#pragma once
+
+#include <algorithm>
+#include <cstdint>
+#include <limits>
+#include <vector>
+
+namespace svkt::reader {
+
+inline constexpr int64_t kTimeMin = std::numeric_limits<int64_t>::min();
+inline constexpr int64_t kTimeMax = std::numeric_limits<int64_t>::max();
+
+// Saturating arithmetic for times derived from untrusted input.
+inline int64_t sat_add(int64_t a, int64_t b) {
+    if (b > 0 && a > kTimeMax - b) return kTimeMax;
+    if (b < 0 && a < kTimeMin - b) return kTimeMin;
+    return a + b;
+}
+inline int64_t sat_sub(int64_t a, int64_t b) {
+    if (b < 0 && a > kTimeMax + b) return kTimeMax;
+    if (b > 0 && a < kTimeMin + b) return kTimeMin;
+    return a - b;
+}
+
+// Model-level zone flags (Zone::flags). The first four mirror the wire flags.
+namespace zflags {
+inline constexpr uint8_t HasArgs = 0x01;
+inline constexpr uint8_t Truncated = 0x02;
+inline constexpr uint8_t HasFlows = 0x04;
+inline constexpr uint8_t CrossContext = 0x08;
+inline constexpr uint8_t FiberSlice = 0x10;  // OS-thread lane entry: this thread ran fiber `loc` (track index)
+inline constexpr uint8_t Open = 0x20;        // provisional open zone (Track::open_zones); end = kTimeMax
+}  // namespace zflags
+
+// Compact zone (32 bytes).
+struct Zone {
+    int64_t begin = 0;     // stream-local ns
+    int64_t end = 0;       // stream-local ns (kTimeMax for open zones)
+    uint32_t name = 0;     // global string id; 0 = use the source location's name
+    uint32_t loc = 0;      // global source-location index; for FiberSlice: the fiber's global track index
+    uint32_t payload = 0;  // per-stream payload reference (args / flows); 0 = none
+    uint8_t level = 0;     // 0 Detail .. 3 Critical
+    uint8_t flags = 0;     // zflags
+    uint16_t depth = 0;    // depth as recorded by the producer
+    int64_t duration() const { return end >= begin ? end - begin : 0; }
+    bool operator==(const Zone&) const = default;
+};
+static_assert(sizeof(Zone) == 32, "Zone must stay compact");
+
+// One item produced by ZoneLane::for_each_lod.
+struct LodItem {
+    const Zone* zone = nullptr;   // the zone when count == 1 (drawn individually); the first zone of a run otherwise
+    int64_t begin = 0, end = 0;   // extent (local ns); for a run: first begin .. max end of the merged zones
+    uint64_t count = 0;           // zones represented (1 = a single zone)
+    bool merged() const { return count > 1; }
+};
+
+class ZoneLane {
+public:
+    static constexpr uint32_t kBlockZones = 16384;
+    static constexpr uint32_t kGroupZones = 64;
+    // Summary of 64 consecutive zones, used by for_each_lod to absorb dense runs of tiny zones in one step.
+    struct Group {
+        int64_t first_begin = kTimeMax, last_begin = kTimeMin, last_end = kTimeMin;
+        int64_t max_gap = kTimeMin;  // largest gap between consecutive zones inside the group
+        int64_t max_dur = 0;
+    };
+    struct Block {
+        std::vector<Zone> z;
+        std::vector<Group> groups;  // one per kGroupZones zones
+        int64_t min_begin = kTimeMax;
+        int64_t max_end = kTimeMin;
+        int64_t max_gap = kTimeMin;  // largest gap between consecutive zones inside the block
+        int64_t max_dur = 0;
+        uint8_t max_level = 0;
+    };
+    struct Pos {
+        uint32_t block = 0, idx = 0;
+        bool operator==(const Pos&) const = default;
+    };
+
+    // ---- queries -----------------------------------------------------------------------------------------
+    size_t size() const { return size_; }
+    bool empty() const { return size_ == 0; }
+    const std::vector<Block>& blocks() const { return blocks_; }
+    // Only the catch-all overflow row may contain overlapping zones.
+    bool may_overlap() const { return may_overlap_; }
+    int64_t max_duration() const { return max_dur_; }
+    int64_t first_begin() const { return empty() ? kTimeMax : blocks_.front().min_begin; }
+    int64_t last_end() const;
+
+    Pos begin_pos() const { return Pos{0, 0}; }
+    Pos end_pos() const { return Pos{static_cast<uint32_t>(blocks_.size()), 0}; }
+    bool valid(Pos p) const { return p.block < blocks_.size() && p.idx < blocks_[p.block].z.size(); }
+    const Zone& at(Pos p) const { return blocks_[p.block].z[p.idx]; }
+    void next(Pos& p) const {
+        if (++p.idx >= blocks_[p.block].z.size()) {
+            ++p.block;
+            p.idx = 0;
+        }
+    }
+    void prev(Pos& p) const {
+        if (p.idx > 0) {
+            --p.idx;
+        } else if (p.block > 0) {
+            --p.block;
+            p.idx = static_cast<uint32_t>(blocks_[p.block].z.size() - 1);
+        }
+    }
+    uint64_t index_of(Pos p) const {
+        return p.block >= blocks_.size() ? size_ : block_start_[p.block] + p.idx;
+    }
+
+    // First zone (in begin order) that may intersect [t0, ...): for non-overlapping rows the first zone with
+    // end >= t0; for the overlapping catch-all row the first zone with begin >= t0 - max_duration.
+    Pos first_visible(int64_t t0) const;
+    // First zone at or after `from` with begin >= t.
+    Pos lower_bound_begin(int64_t t, Pos from = Pos{0, 0}) const;
+
+    // Calls f(const Zone&) for every zone intersecting [t0, t1] (end >= t0 && begin <= t1), in begin order.
+    template <class F>
+    void for_each_visible(int64_t t0, int64_t t1, F&& f) const {
+        for (Pos p = first_visible(t0); valid(p); next(p)) {
+            const Zone& z = at(p);
+            if (z.begin > t1) break;
+            if (z.end >= t0) f(z);
+        }
+    }
+
+    // LOD iteration over [t0, t1]: zones at least min_ns long are reported individually; consecutive zones
+    // shorter than min_ns whose gaps are < min_ns are merged into one run. Uses binary-search jumps, so the cost
+    // is O(output items * log n) = O(pixels * log n), independent of how many zones are merged.
+    template <class F>
+    void for_each_lod(int64_t t0, int64_t t1, int64_t min_ns, F&& f) const;
+
+    // Latest-beginning zone with begin <= t <= end (nullptr if none).
+    const Zone* find_containing(int64_t t) const;
+    // A zone with exactly this begin (and, if name/loc != ~0u, matching name/loc). nullptr if none.
+    const Zone* find_begin(int64_t begin, uint32_t name = ~0u, uint32_t loc = ~0u) const;
+    size_t memory_bytes() const;
+
+    // ---- mutation (TraceModel internal) -----------------------------------------------------------------
+    enum class AddResult { Appended, Duplicate, Conflict, Late };
+    // Append fast path: requires z.begin >= last begin (otherwise returns Late and does nothing).
+    AddResult append(const Zone& z, int64_t dup_tol);
+    // Merges a batch of zones (any order). Zones overlapping an existing neighbour go to `conflicts`; duplicates
+    // (same name/loc/flags, begin and end within dup_tol of an overlapping zone) go to `dups`.
+    void merge(std::vector<Zone>& batch, int64_t dup_tol, std::vector<Zone>& conflicts, std::vector<Zone>& dups);
+    // Inserts a single zone at its sorted position if it neither overlaps nor duplicates a neighbour.
+    AddResult try_insert(const Zone& z, int64_t dup_tol);
+    // True if the row holds a duplicate of z (same name/loc, begin and end within tol).
+    bool contains_dup(const Zone& z, int64_t tol) const;
+    // Inserts unconditionally (catch-all overflow row) - marks the row as may_overlap if needed.
+    void force_insert(const Zone& z);
+    // Removes the oldest block (eviction). Returns its zones through `out` (for payload release).
+    bool pop_front_block(std::vector<Zone>* out = nullptr);
+    void clear();
+
+    // Pending (unsorted) zones: history staging + live late arrivals. Merged by TraceModel.
+    std::vector<Zone> pending;
+
+private:
+    void recompute_block(Block& b);
+    void rebuild_index();
+    void append_unchecked(const Zone& z);
+    static bool dup_of(const Zone& a, const Zone& b, int64_t tol);
+
+    std::vector<Block> blocks_;
+    std::vector<uint64_t> block_start_;  // global index of each block's first zone
+    size_t size_ = 0;
+    int64_t max_dur_ = 0;
+    bool may_overlap_ = false;
+};
+
+// Generic time-sorted chunked series. T must have `int64_t t` and operator==.
+template <class T, uint32_t kBlock = 4096>
+class BlockSeries {
+public:
+    static constexpr uint32_t kBlockItems = kBlock;
+    struct Pos {
+        uint32_t block = 0, idx = 0;
+    };
+
+    size_t size() const { return size_; }
+    bool empty() const { return size_ == 0; }
+    const std::vector<std::vector<T>>& blocks() const { return blocks_; }
+    bool valid(Pos p) const { return p.block < blocks_.size() && p.idx < blocks_[p.block].size(); }
+    const T& at(Pos p) const { return blocks_[p.block][p.idx]; }
+    void next(Pos& p) const {
+        if (++p.idx >= blocks_[p.block].size()) {
+            ++p.block;
+            p.idx = 0;
+        }
+    }
+    uint64_t index_of(Pos p) const { return p.block >= blocks_.size() ? size_ : block_start_[p.block] + p.idx; }
+    Pos pos_of(uint64_t i) const {
+        if (i >= size_) return Pos{static_cast<uint32_t>(blocks_.size()), 0};
+        auto it = std::upper_bound(block_start_.begin(), block_start_.end(), i);
+        uint32_t b = static_cast<uint32_t>(it - block_start_.begin() - 1);
+        return Pos{b, static_cast<uint32_t>(i - block_start_[b])};
+    }
+    const T& operator[](uint64_t i) const { return at(pos_of(i)); }
+    const T& front() const { return blocks_.front().front(); }
+    const T& back() const { return blocks_.back().back(); }
+
+    // First item with t >= time.
+    Pos lower_bound(int64_t time) const {
+        auto bit = std::lower_bound(blocks_.begin(), blocks_.end(), time,
+                                    [](const std::vector<T>& b, int64_t tt) { return b.back().t < tt; });
+        if (bit == blocks_.end()) return Pos{static_cast<uint32_t>(blocks_.size()), 0};
+        auto it = std::lower_bound(bit->begin(), bit->end(), time, [](const T& x, int64_t tt) { return x.t < tt; });
+        return Pos{static_cast<uint32_t>(bit - blocks_.begin()), static_cast<uint32_t>(it - bit->begin())};
+    }
+    uint64_t lower_bound_index(int64_t time) const { return index_of(lower_bound(time)); }
+
+    // f(const T&) for items with t in [t0, t1].
+    template <class F>
+    void for_range(int64_t t0, int64_t t1, F&& f) const {
+        for (Pos p = lower_bound(t0); valid(p); next(p)) {
+            const T& x = at(p);
+            if (x.t > t1) break;
+            f(x);
+        }
+    }
+
+    // Clustered iteration: items closer than min_ns to the cluster start are merged.
+    // f(const T& first, int64_t t_first, int64_t t_last, uint64_t count). O(clusters * log n).
+    template <class F>
+    void for_each_cluster(int64_t t0, int64_t t1, int64_t min_ns, F&& f) const {
+        if (min_ns < 1) min_ns = 1;
+        uint64_t i = lower_bound_index(t0);
+        while (i < size_) {
+            const T& first = (*this)[i];
+            if (first.t > t1) break;
+            int64_t limit = sat_add(first.t, min_ns);
+            uint64_t j = lower_bound_index(limit);
+            if (j <= i) j = i + 1;
+            f(first, first.t, (*this)[j - 1].t, j - i);
+            i = j;
+        }
+    }
+
+    size_t memory_bytes() const {
+        size_t b = blocks_.capacity() * sizeof(std::vector<T>) + pending.capacity() * sizeof(T);
+        for (const auto& v : blocks_) b += v.capacity() * sizeof(T);
+        return b;
+    }
+
+    // ---- mutation (TraceModel internal) ----
+    // Appends in order, or defers to `pending` (merged by flush()). An exact duplicate of the last item is dropped
+    // (returns false). Near-duplicates are only detected for re-sent (out-of-order) data in flush().
+    bool push(const T& x) {
+        if (!blocks_.empty()) {
+            const T& b = blocks_.back().back();
+            if (x.t < b.t || !pending.empty()) {
+                pending.push_back(x);
+                return true;
+            }
+            if (x == b) return false;
+        }
+        append_unchecked(x);
+        return true;
+    }
+    // Merges pending items. A pending item is a duplicate if it equals an item that was already stored, with
+    // |dt| <= tol (re-sent history after a reconnect may map to slightly different ns), or exactly equals the
+    // previously merged item. Pending items are never tolerance-matched against each other, so distinct events of
+    // a tight loop survive. Duplicates are returned via dups if given.
+    void flush(int64_t tol, std::vector<T>* dups = nullptr) {
+        if (pending.empty()) return;
+        std::stable_sort(pending.begin(), pending.end(), [](const T& a, const T& b) { return a.t < b.t; });
+        // Extract the tail of stored items that overlaps the pending time range (+ tolerance).
+        const int64_t from = sat_sub(pending.front().t, tol);
+        size_t first_block = blocks_.size();
+        while (first_block > 0 && blocks_[first_block - 1].back().t >= from) --first_block;
+        std::vector<T> old;
+        for (size_t b = first_block; b < blocks_.size(); ++b) old.insert(old.end(), blocks_[b].begin(), blocks_[b].end());
+        size_ -= old.size();
+        blocks_.resize(first_block);
+        block_start_.resize(first_block);
+        auto dup_of_old = [&](const T& x, size_t i) {
+            // old[i] is the first stored item with t > x.t (not yet emitted); scan both directions within tol.
+            for (size_t k = i; k-- > 0;) {
+                if (old[k].t < sat_sub(x.t, tol)) break;
+                if (equal_tol(old[k], x, tol)) return true;
+            }
+            for (size_t k = i; k < old.size() && old[k].t <= sat_add(x.t, tol); ++k)
+                if (equal_tol(old[k], x, tol)) return true;
+            return false;
+        };
+        size_t i = 0, j = 0;
+        bool have_last = false;
+        T last{};
+        while (i < old.size() || j < pending.size()) {
+            if (j >= pending.size() || (i < old.size() && old[i].t <= pending[j].t)) {
+                last = old[i++];
+                have_last = true;
+                append_unchecked(last);
+                continue;
+            }
+            const T& x = pending[j++];
+            if ((have_last && x == last) || dup_of_old(x, i)) {
+                if (dups) dups->push_back(x);
+                continue;
+            }
+            last = x;
+            have_last = true;
+            append_unchecked(x);
+        }
+        pending.clear();
+        pending.shrink_to_fit();
+        dirty_from_ = std::min(dirty_from_, first_block);
+    }
+    bool pop_front_block(std::vector<T>* out = nullptr) {
+        if (blocks_.empty()) return false;
+        if (out) out->insert(out->end(), blocks_.front().begin(), blocks_.front().end());
+        size_ -= blocks_.front().size();
+        blocks_.erase(blocks_.begin());
+        block_start_.erase(block_start_.begin());
+        uint64_t acc = 0;
+        for (size_t b = 0; b < blocks_.size(); ++b) {
+            block_start_[b] = acc;
+            acc += blocks_[b].size();
+        }
+        dirty_from_ = 0;
+        ++evict_generation_;
+        return true;
+    }
+    void clear() {
+        blocks_.clear();
+        block_start_.clear();
+        pending.clear();
+        size_ = 0;
+        dirty_from_ = 0;
+    }
+    // Lowest block index modified since the last clear_dirty() (used to maintain derived summaries).
+    size_t dirty_from() const { return dirty_from_; }
+    void clear_dirty() { dirty_from_ = blocks_.size(); }
+    uint64_t evict_generation() const { return evict_generation_; }
+
+    std::vector<T> pending;
+
+private:
+    static bool equal_tol(const T& a, const T& b, int64_t tol) {
+        if (tol == 0) return a == b;
+        T c = b;
+        c.t = a.t;
+        int64_t d = sat_sub(a.t, b.t);
+        return (d <= tol && d >= -tol) && a == c;
+    }
+    void append_unchecked(const T& x) {
+        if (blocks_.empty() || blocks_.back().size() >= kBlock) {
+            block_start_.push_back(size_);
+            blocks_.emplace_back();
+            blocks_.back().reserve(16);
+            dirty_from_ = std::min(dirty_from_, blocks_.size() - 1);
+        }
+        auto& b = blocks_.back();
+        if (b.size() == b.capacity()) b.reserve(std::min<size_t>(kBlock, b.capacity() * 2));
+        b.push_back(x);
+        ++size_;
+        dirty_from_ = std::min(dirty_from_, blocks_.size() - 1);
+    }
+    std::vector<std::vector<T>> blocks_;
+    std::vector<uint64_t> block_start_;
+    size_t size_ = 0;
+    size_t dirty_from_ = 0;
+    uint64_t evict_generation_ = 0;
+};
+
+// ---------------------------------------------------------------------------------------------------------------
+// ZoneLane::for_each_lod implementation
+// ---------------------------------------------------------------------------------------------------------------
+template <class F>
+void ZoneLane::for_each_lod(int64_t t0, int64_t t1, int64_t min_ns, F&& f) const {
+    if (min_ns < 1) min_ns = 1;
+    Pos p = first_visible(t0);
+    if (may_overlap_) {
+        // Catch-all overflow row (rare, small): linear merge without jumps.
+        LodItem run;
+        for (; valid(p); next(p)) {
+            const Zone& z = at(p);
+            if (z.begin > t1) break;
+            if (z.end < t0) continue;
+            if (sat_sub(z.end, z.begin) >= min_ns) {
+                if (run.count) f(static_cast<const LodItem&>(run)), run = LodItem{};
+                f(LodItem{&z, z.begin, z.end, 1});
+                continue;
+            }
+            if (run.count && z.begin < sat_add(run.end, min_ns)) {
+                run.end = std::max(run.end, z.end);
+                ++run.count;
+            } else {
+                if (run.count) f(static_cast<const LodItem&>(run));
+                run = LodItem{&z, z.begin, z.end, 1};
+            }
+        }
+        if (run.count) f(static_cast<const LodItem&>(run));
+        return;
+    }
+    while (valid(p)) {
+        const Zone& z = at(p);
+        if (z.begin > t1) break;
+        if (sat_sub(z.end, z.begin) >= min_ns) {
+            f(LodItem{&z, z.begin, z.end, 1});
+            next(p);
+            continue;
+        }
+        // Start a run of sub-threshold zones. In a non-overlapping row, among the zones that begin inside
+        // [run_end, run_end + min_ns) only the last one can be long, so each step is one (galloping) search.
+        // Dense stretches are absorbed a whole block / 64-zone group at a time using the precomputed summaries
+        // (same rule: each zone starts < 1 px after the run end, is shorter than 1 px and starts <= t1).
+        LodItem run{&z, z.begin, z.end, 1};
+        Pos cur = p;
+        next(cur);
+        while (valid(cur)) {
+            const Block& B = blocks_[cur.block];
+            if (cur.idx == 0 && B.min_begin < sat_add(run.end, min_ns) && B.max_gap < min_ns && B.max_dur < min_ns &&
+                B.z.back().begin <= t1) {
+                run.count += B.z.size();
+                run.end = std::max(run.end, B.max_end);
+                cur = Pos{cur.block + 1, 0};
+                continue;
+            }
+            if (cur.idx % kGroupZones == 0) {
+                const Group& G = B.groups[cur.idx / kGroupZones];
+                if (G.first_begin < sat_add(run.end, min_ns) && G.max_gap < min_ns && G.max_dur < min_ns &&
+                    G.last_begin <= t1) {
+                    const uint32_t gsz = std::min<uint32_t>(kGroupZones, static_cast<uint32_t>(B.z.size()) - cur.idx);
+                    run.count += gsz;
+                    run.end = std::max(run.end, G.last_end);
+                    cur.idx += gsz;
+                    if (cur.idx >= B.z.size()) cur = Pos{cur.block + 1, 0};
+                    continue;
+                }
+            }
+            // Merge zones starting within a pixel of the run end, but never past the right edge of the range.
+            int64_t wend = std::min(sat_add(run.end, min_ns), sat_add(t1, 1));
+            Pos j = lower_bound_begin(wend, cur);
+            if (j == cur) break;  // the next zone starts more than a pixel after the run
+            Pos last = j;
+            prev(last);
+            const Zone& lz = at(last);
+            if (sat_sub(lz.end, lz.begin) >= min_ns) {
+                // Merge everything before the long zone, then stop the run there.
+                if (!(last == cur)) {
+                    Pos before = last;
+                    prev(before);
+                    run.count += index_of(last) - index_of(cur);
+                    run.end = std::max(run.end, at(before).end);
+                }
+                cur = last;
+                break;
+            }
+            run.count += index_of(j) - index_of(cur);
+            run.end = std::max(run.end, lz.end);
+            cur = j;
+            if (run.end > t1) break;
+        }
+        if (run.count == 1) run.zone = &z;
+        f(static_cast<const LodItem&>(run));
+        p = cur;
+    }
+}
+
+}  // namespace svkt::reader

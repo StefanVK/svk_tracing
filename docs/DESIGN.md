@@ -36,7 +36,8 @@ tools/cli/                  `svkt` CLI: discover / capture / convert / info / ge
 viewer/                     Dear ImGui + GLFW + OpenGL3 viewer (svkt_viewer)
 python/svkt/                pure-Python producer client (+ python/tests, python/examples)
 examples/                   C++ example apps (CV pipeline sim, coroutines, multi-process)
-tests/{client,reader,integration}/  doctest-based tests registered with ctest
+tests/{client,reader}/      doctest-based unit/system tests registered with ctest
+tests/integration/          end-to-end scenarios (run_integration.py + svkt_integration_check)
 bench/                      overhead micro-benchmarks
 docker/                     Linux build/test container + CI script
 ```
@@ -162,9 +163,15 @@ Memory model (similar to Perfetto's shared-memory buffer / LTTng sub-buffers):
   slot and a free chunk (short global lock, no allocation). Thread exit is detected
   with `pthread_key_create` destructor (Linux) / `FlsAlloc` callback (Windows),
   registered on first use: the current chunk is closed (pushed onto the tier-0
-  FIFO, keeping its data), the table slot is marked exited (kept until its records
-  are gone so names resolve; then reusable with a new track id), state = `dead`:
+  FIFO, keeping its data), the table slot is marked exited, state = `dead`:
   later instrumentation on that thread (e.g. in thread_local destructors) is a no-op.
+  Slot reuse (as implemented): never-used slots are taken first; exited slots are
+  reused in FIFO order afterwards, and on reuse the old slot's metadata (track id,
+  name, tid) moves to a graveyard ring of `4 × max_threads` (min 256) entries so
+  records still in the tiers keep resolving their names. Thread track id =
+  `(generation << 20) | slot` (never reused); fiber track ids have bit 62 set.
+  Note: `FlsAlloc` callbacks also fire when a Win32 fiber (`DeleteFiber`) is deleted,
+  so applications using Win32 fibers may see the thread marked dead early.
 * Global state is allocated once and **never destroyed** (no static destructor
   races with detached threads at exit). `shutdown()` / an `atexit` handler stop the
   server thread.
@@ -182,18 +189,28 @@ Memory model (similar to Perfetto's shared-memory buffer / LTTng sub-buffers):
 * **Chunk switch (short global lock)**: when the record doesn't fit, the thread
   takes the global mutex, closes its chunk (append to tier-0 FIFO) and pops a free
   chunk from the reserve — O(1), no allocation, no syscalls, held for well under a
-  microsecond. If the reserve is empty (burst faster than the server thread refills)
+  microsecond. If the reserve is empty (burst faster than the service thread refills)
   the thread recycles the oldest unpinned tier-0 chunk itself (demotion, 1.5) —
-  bounded work (one chunk, µs), never ms. If nothing can be recycled (pathological)
-  the event is dropped and counted.
+  bounded work (one chunk, µs), never ms. Application threads only ever *try* the
+  per-tier demotion mutexes; if one is busy they drop the oldest chunk of the
+  highest non-empty tier instead of waiting (counted in `events_discarded`). Only if
+  nothing at all can be recycled is the event dropped (`events_dropped_no_chunk`).
+* **The global pool lock is a `PoolMutex`**, not `std::mutex`: unfair SRW locks /
+  futexes let the bulk users (service thread, snapshots) starve application threads
+  for milliseconds. Application threads spin briefly (≈512 pauses), then block, and
+  announce themselves as waiters; bulk users take a `BulkLock` that yields while an
+  application thread waits.
 * **Reentrancy**: a per-thread `in_write` flag (with signal fence) guards record
   appends; a re-entrant call (signal handler, APC) drops its event
   (`events_dropped_reentrant`).
-* **Record** (variable length, 8-byte aligned): `u16 size` · `u8 kind` · `u8 level`
-  · `u16 flags` · `u16 depth` · `u32 seq` (per-thread record sequence number,
-  preserved through demotion) · `u32 loc_id` · track (omitted when it is the owning
-  thread's own track, flagged) · timestamps / counter value / flow id · payload.
-  A static zone is ~32–40 bytes.
+* **Record** (variable length, 8-byte aligned; `src/client/record.hpp`): 16-byte
+  header `u16 size` · `u8 kind` · `u8 seq_hi` · `u16 flags` (wire flags in bits 0–7,
+  level in bits 8–9, `0x4000` HAS_SRC, `0x8000` HAS_TRACK) · `u16 depth` ·
+  `u32 seq_lo` · `u32 loc_id`, then optional source slot / track (demoted records
+  always carry both) · timestamps / counter value / flow id · payload. `seq` is a
+  **40-bit** per-thread record sequence number (a 32-bit one would wrap after ~7 min
+  at 10 M records/s), preserved through demotion; snapshots and the streamer
+  deduplicate by (source, seq). A static zone is about 32 bytes.
 * **Payload** (runtime name, args, flows, message text) is encoded in a compact TLV
   form close to the wire encoding (strings inline, no pointers). The per-record
   payload limit is the in-object buffer size of `ZoneEx` (see 1.4); messages up to
@@ -242,6 +259,13 @@ are kept for `TierCoverage`). The last tier simply drops its oldest chunk.
 * The recycler takes the oldest **unpinned** closed chunk (readers pin chunks while
   copying); work per chunk is bounded (scan ≤ chunk_size bytes, copy qualifying
   records) and the global mutex is not held while scanning/copying.
+* O(1) shortcuts (implemented): chunk headers record the levels present, the record
+  count and the end-time range. A chunk whose records **all** qualify for the next
+  tier **moves whole** into that tier's FIFO (same generation, bytes and owner; the
+  next tier's demotion chunk is closed first to keep order) — consumers must expect
+  a tier-0 chunk to reappear in tier 1 unchanged. A chunk with **no** qualifying
+  record is discarded without taking the next tier's mutex. Tiers still hold only
+  qualifying levels.
 
 Result: tier 0 = most recent, full detail, shared by all threads; tier 1 = older
 Normal+; tier 2 = oldest Important+. Per thread, the tiers are (nearly)
@@ -254,11 +278,16 @@ before t".
   else the monotonic clock in ns. Monotonic clock: QPC (exact integer ns formula)
   on Windows, `clock_gettime(CLOCK_MONOTONIC)` on Linux (PROTOCOL §2.1).
 * `ns_per_tick` calibrated at init (≈ 20–50 ms, bracketed reads).
-* **Clock log** (PROTOCOL §2.2): the init sample + one sample per second for the
-  last 60 s + one per minute in a 1024-entry ring; maintained by the server thread
-  whether or not a consumer is connected; small mutex. Every connect and every
-  saved file includes the full log.
-* `clock_domain_id`: Linux boot_id; Windows MachineGuid + boot time.
+* **Clock log** (PROTOCOL §2.2): the init sample + one sample per 100 ms for the
+  last 60 s + one per 10 s for the last hour + one per minute in a 1024-entry ring
+  (≤ ~2000 samples, 48 KB); sampled by the service thread whether or not a consumer
+  is connected; small mutex. Every connect and every saved file includes the full
+  log. The dense recent samples matter: consumers interpolate between samples, and
+  the TSC→CLOCK_MONOTONIC rate is not constant (NTP slewing; on WSL2 it was measured
+  changing by ~5 % in steps, which with 1 s spacing put cross-process events up to
+  ~0.5 ms out of order in saved files and ~3 ms in live views).
+* `clock_domain_id`: Linux boot_id; Windows `MachineGuid-<boot seconds>` (consumers
+  tolerate a ±1 s difference of the suffix, PROTOCOL §2.3).
 
 ### 1.7 Streaming server
 
@@ -285,12 +314,31 @@ exports so they never stall streaming.
   names/keys (bounded intern table, e.g. 64k entries / 8 MiB, cleared when full),
   SourceLocDef for loc ids, TrackDef for new threads/fibers (from the registry /
   fiber table — not from trace memory). Splits `Events` at ~256 KiB.
-* Every 1 s: ClockSync; ≈10 Hz: OpenZone sets for tracks whose open stack changed.
+* Every 100 ms: ClockSync with a fresh bracketed sample (PROTOCOL only requires 1/s;
+  10/s keeps consumers' hold-back of the newest records short and their
+  extrapolation error small). ≈10 Hz: OpenZone sets for tracks whose open stack
+  changed — including an **empty set** (an `Events` message without records) when a
+  track has no open zone left, so a lost or filtered Zone record cannot leave a
+  stale running zone in the viewer. 1 Hz: track maintenance (TrackDef re-sent on
+  rename, TrackEnd + forget for ended threads/fibers).
+* History on connect is a full `take_snapshot()` (a copy of all retained data, up to
+  the pool size, freed progressively while it is sent); the live cursor per source
+  thread starts after the highest snapshot `seq`. Live passes walk the writing
+  chunks and the tier-0 chunks closed since the last pass; gaps are recovered from
+  D1/F1/D2/… (records demoted meanwhile) and only true losses become `Dropped`
+  (t_from/t_to = end times of the records bracketing the gap).
 * Handles Ping (Pong), SaveRequest (forward to save worker; producer-generated
   name, exclusive create, quota, rate limit), SetStreamLevel (connection-scoped
   streaming filter), Bye.
 * Application threads never block on the network; a slow consumer only causes
-  chunks to be recycled before they are streamed → `Dropped`.
+  chunks to be recycled before they are streamed → `Dropped`. A consumer that keeps
+  pinging but stops reading (full queue) is kept connected; the connection is closed
+  only when sends make no progress for 5 s **and** the peer has been silent for 5 s,
+  or on the 10 s heartbeat timeout.
+* Implementation: `src/client/server.cpp` (listener, connection, save worker
+  "svkt-save"), `streamer.cpp` (socket-independent history/live/recovery algorithm,
+  documented in `streamer.hpp`), `discovery.cpp`, `net.cpp` (Winsock / BSD sockets,
+  IPv4 only).
 
 ### 1.8 Fibers / coroutines (include/svkt/coro.hpp)
 
@@ -335,6 +383,12 @@ exports so they never stall streaming.
   the id in the fiber; the next resume records the matching flow end on the fiber.
 * Example: a small thread-pool scheduler + task type hopping threads, plus an
   example using explicit fibers with a foreign-style task type.
+* As implemented, `TracedPromise` also records one **lifetime zone** per coroutine
+  (depth 0 on its fiber track, named after the fiber), so zones inside the
+  coroutine sit at depth ≥ 1 and waker-flow ends always have a zone to bind to.
+  Because of the leave protocol, a `note_wake()` made by an executor *inside*
+  `await_suspend` binds its flow begin to the thread's current zone. The pending
+  waker flow id lives in `Context::wake_flow`.
 
 ### 1.9 Counters, statistics, flow ids
 
@@ -372,11 +426,24 @@ Used by the viewer and CLI; no GUI dependency.
     Reconnecting to the same `instance_id` merges into the existing stream.
   * Stored times are **stream-local monotonic ns (int64)**; the per-stream offset
     is applied at query/render time.
+  * Ticks are mapped when a record is ingested. `Events` holding ticks newer than
+    the stream's newest ClockSync are **held back** (in arrival order) until a
+    covering sample arrives and are then interpolated, instead of being extrapolated
+    with a slope that may have changed (PROTOCOL §2.2). Forced out with
+    extrapolation at HistoryEnd / Goodbye / end of source / `flush_pending()`, after
+    250 ms on a live source, or beyond 64 MiB per stream. Identity clocks (Python:
+    ticks are monotonic ns) never wait. Effect measured on WSL2 (multi-process
+    example, ~2400 cross-process flow chains per run, together with the 10 Hz
+    ClockSync): before, chains ran backwards in time by up to 3 ms; after, the
+    largest backward step over 30 runs was 0.37 ms (in most runs none). The
+    residue is interpolation between samples while WSL2 steps the rate by ~5 %;
+    on Windows and native Linux it is in the microseconds.
   * per track: zone lanes per depth stored in **chunked** storage (blocks of e.g.
     16K zones, each block with min_begin / max_end), sorted by begin. Between
     HistoryBegin and HistoryEnd append unsorted and sort/merge once at HistoryEnd;
     live: append fast path, small per-lane "late" buffer merged once per frame.
-    Exact duplicates (depth, begin, end, loc, name) are dropped; a zone that
+    Duplicates (same depth/name, overlapping, begin and end within 1 µs — exact
+    equality cannot survive re-mapping across reconnects) are dropped; a zone that
     overlaps a neighbour at the same depth goes to an **overflow lane** (enforces the
     non-overlap invariant instead of trusting producers). CROSS_CONTEXT zones go to
     the overflow lane.
@@ -400,7 +467,12 @@ Used by the viewer and CLI; no GUI dependency.
     within block; iteration that merges zones narrower than a ns-per-pixel threshold
     into collapsed runs by jumping with binary search (O(pixels · log n)).
 * `ChromeJsonExporter` — model → Trace Event JSON per PROTOCOL §9; streaming
-  writer (no DOM).
+  writer (no DOM). `save_svkt()` writes all streams + StreamAlignment/TimeOffset.
+* Bounded UI work: `ingest(IngestBudget)` checks its time budget every 256 messages
+  or 64 KiB, and the HistoryEnd merge is time-sliced per track
+  (`IngestStats::pending` stays true until it is done).
+* Headers: `src/reader/include/svkt/reader/*.hpp`; `reader.hpp` includes everything
+  and ends with a usage guide (ingest loop, LOD drawing, hover, flows, alignment).
 
 ## 3. CLI (`svkt`)
 
@@ -411,6 +483,12 @@ svkt convert in.svkt -o out.json                   Chrome Trace Event JSON
 svkt info in.svkt                                  streams, tracks, counts, time span, alignment
 svkt gen -o big.svkt --zones 10000000 [--streams 3] [--threads 8]   synthetic data (viewer perf)
 ```
+
+`info --tracks` lists every track, `info --bench` runs an LOD sweep (1920 px, all
+lanes) and range-statistics timing. `capture` writes one stream per producer plus a
+`StreamAlignment` record each and stops when every producer has said Goodbye (or
+after `--seconds`, or Ctrl+C). The executable is the CMake target `svkt_cli`
+(output name `svkt`, because `svkt` is the instrumentation library's target).
 
 ## 4. Viewer (`svkt_viewer`)
 
@@ -441,6 +519,13 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
 * `--selftest` (headless-friendly): generate synthetic data in memory, render N
   frames while sweeping zoom/pan, print frame-time percentiles, exit non-zero on
   failure. `--open file.svkt`, `--connect host:port` command-line options.
+  `--screenshot out.png` renders offscreen (FBO) after loading and writes a PNG
+  (`--focus NAME` selects and hovers a zone, `--flows`, `--view A:B`, `--tab`).
+  `--demo` streams realtime synthetic data. Automated modes never enable discovery.
+* Layout of the code: `svkt_viewer_lib` (all UI logic, no GL/GLFW, unit-tested
+  headless with injected input), `svkt_viewer` (GLFW/GL3 shell). Interactive mode
+  joins the discovery multicast group on 0.0.0.0:47473 (Windows Firewall may ask
+  once; `--no-multicast` avoids it).
 
 ## 5. Python client (`python/svkt`)
 
@@ -465,6 +550,16 @@ to the current task's own fiber with depth 0 (child tasks don't inherit). Each
 asyncio task gets its own fiber track; threads get thread tracks. Exceptions inside
 zones are recorded as an arg (`"exception": "ValueError: ..."`).
 
+As implemented: all threads share **one** set of tier deques (capacities in records,
+default `[(100000, DETAIL), (50000, NORMAL), (25000, IMPORTANT)]`; a full tier
+demotes its oldest record to the next tier if its level qualifies, else counts it as
+discarded). Application threads only append to a lock-free intake deque (the small
+per-thread-ish buffer); the server thread moves the intake into the shared tiers under
+one lock every stream interval (an appending thread does it itself past 8192 pending
+records). Snapshots, live streaming and stats drain the intake inside the same
+critical section, so history and live data split the record stream exactly. Ticks are
+`perf_counter_ns` (identity clock), so consumers never need to hold Python records back.
+
 ## 6. Performance targets
 
 * Static zone: ≤ ~25 ns enter+exit (TSC), no lock, no allocation, no syscalls.
@@ -474,3 +569,14 @@ zones are recorded as an arg (`"exception": "ValueError: ..."`).
 * Sustain ≥ 1 M zones/s per thread; localhost streaming keeps up with ≥ 1 M events/s.
 * Memory: shared budget, no per-thread rings; an idle thread costs ≤ 1 chunk.
 * Viewer: interactive (≥ 60 fps target) with ≥ 10 M zones across ≥ 3 processes.
+
+Measured (details and conditions in README "Performance"; 12-thread desktop, TSC 3.6 GHz):
+
+| target | Windows (MSVC) | Linux (g++, WSL2) |
+|---|---|---|
+| static zone ≤ ~25 ns | 31 ns (missed: two `rdtsc` ≈ 19 ns) | 21 ns |
+| runtime name + 2 args ≤ ~60 ns | 57 ns | 40 ns |
+| chunk switch < 1 µs typical; worst case tens of µs | max 8–69 µs observed | max 31–36 µs (WSL2 outliers up to 0.6 ms at 8 writers) |
+| ≥ 1 M zones/s per thread | 31 M/s (1 thread) | 48 M/s |
+| localhost streaming ≥ 1 M events/s | 7.6–10 M/s | ≈ 10 M/s |
+| viewer ≥ 60 fps with ≥ 10 M zones / 3 processes | sweep p95 5.1 ms | p95 6.9 ms (software GL) |

@@ -1,0 +1,330 @@
+// Headless UI tests: the complete App (timeline, panels, jobs) runs inside a Dear ImGui context without any
+// renderer, driven like the real main loop, with injected mouse input.
+#include <doctest/doctest.h>
+
+#include "app.hpp"
+#include "format.hpp"
+
+#include <imgui.h>
+#include <svkt/reader/export.hpp>
+#include <svkt/reader/platform.hpp>
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+
+using namespace svkt::viewer;
+using namespace svkt::reader;
+
+namespace {
+
+struct Headless {
+    Headless() {
+        ImGui::CreateContext();
+        ImGuiIO& io = ImGui::GetIO();
+        io.IniFilename = nullptr;
+        io.DisplaySize = ImVec2(1600, 900);
+        io.DeltaTime = 1.0f / 60.0f;
+        setup_fonts_and_style(1.0f);
+        unsigned char* px = nullptr;
+        int w = 0, h = 0;
+        io.Fonts->GetTexDataAsRGBA32(&px, &w, &h);  // builds the atlas (no renderer needed)
+    }
+    ~Headless() { ImGui::DestroyContext(); }
+    Headless(const Headless&) = delete;
+    Headless& operator=(const Headless&) = delete;
+};
+
+void frame(App& app, const ImVec2* mouse = nullptr, int click = -1, bool release = false) {
+    ImGuiIO& io = ImGui::GetIO();
+    io.DeltaTime = 1.0f / 60.0f;
+    if (mouse) io.AddMousePosEvent(mouse->x, mouse->y);
+    if (click >= 0) io.AddMouseButtonEvent(click, !release);
+    ImGui::NewFrame();
+    app.frame();
+    ImGui::Render();
+}
+
+void load(App& app) {
+    for (int i = 0; i < 20000; ++i) {
+        frame(app);
+        bool done = !app.last_ingest().pending;
+        for (const auto& si : app.model().sources())
+            if (!si.done) done = false;
+        if (done) return;
+    }
+    FAIL("loading did not finish");
+}
+
+}  // namespace
+
+TEST_CASE("headless UI: load, sweep, hover, select, panels") {
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    SynthOptions so;
+    so.zones = 200000;
+    so.streams = 3;
+    so.threads = 5;
+    so.fibers = 5;
+    app.add_synthetic(so);
+    load(app);
+    TraceModel& m = app.model();
+    REQUIRE(m.streams().size() == 3);
+    CHECK(m.total_zones() > 200000);
+    Timeline& tl = app.timeline();
+    CHECK(tl.view_begin() < tl.view_end());
+    // Auto-fit shows everything.
+    CHECK(tl.view_begin() <= m.timeline_first());
+    CHECK(tl.view_end() >= m.timeline_last());
+    frame(app);
+    CHECK(tl.stats().rows_drawn > 5);
+    CHECK(tl.stats().items > 50);
+
+    // Sweep zoom levels; hover the middle of the timeline area.
+    tl.set_auto_fit(false);
+    const int64_t f = m.timeline_first(), l = m.timeline_last();
+    uint64_t zone_hovers = 0;
+    for (int i = 0; i < 120; ++i) {
+        const double w = double(l - f) * std::pow(1e-5, double(i % 40) / 39.0);
+        const double c = double(f) + double(l - f) * (0.1 + 0.8 * double(i) / 119.0);
+        tl.set_view(int64_t(c - w / 2), w / tl.area_width());
+        const ImVec2 mouse(900, 140 + float((i * 13) % 300));
+        frame(app, &mouse);
+        if (tl.hover().kind == Hover::Kind::Zone) ++zone_hovers;
+        CHECK(tl.stats().ms < 1000.0);
+    }
+    CHECK(zone_hovers > 0);
+
+    // Zoom keeps the time under the cursor fixed.
+    {
+        const float x = 400;
+        const int64_t before = tl.view_begin() + int64_t(double(x) * tl.ns_per_px());
+        tl.zoom_at(0.5, x);
+        const int64_t after = tl.view_begin() + int64_t(double(x) * tl.ns_per_px());
+        CHECK(std::llabs(after - before) <= int64_t(tl.ns_per_px()) + 1);
+    }
+
+    // Click on a hovered zone selects it (mouse down + up without movement).
+    bool selected = false;
+    for (int i = 0; i < 200 && !selected; ++i) {
+        const double w = double(l - f) * 1e-4;
+        const double c = double(f) + double(l - f) * (0.05 + 0.9 * double(i) / 199.0);
+        tl.set_view(int64_t(c - w / 2), w / tl.area_width());
+        const ImVec2 mouse(800, 150 + float((i * 7) % 250));
+        frame(app, &mouse);
+        if (tl.hover().kind != Hover::Kind::Zone) continue;
+        const ZoneRef want = tl.hover().ref;
+        frame(app, &mouse, 0, false);
+        frame(app, &mouse, 0, true);
+        frame(app, &mouse);
+        CHECK(tl.selected() == want);
+        selected = tl.selected().valid();
+    }
+    CHECK(selected);
+    // Flows of the selection are drawn without crashing; "all flows in view" too.
+    tl.settings.all_flows_in_view = true;
+    tl.fit_all(false);
+    frame(app);
+    tl.set_view(f + (l - f) / 2, 2000.0);
+    frame(app);
+    CHECK(tl.stats().flows > 0);
+
+    // Panels: statistics over the visible range, find, messages.
+    tl.fit_all(false);
+    app.show_tab(App::Tab::Statistics);
+    for (int i = 0; i < 400 && !app.stats_job().has_results(); ++i) frame(app);
+    CHECK(app.stats_job().has_results());
+    CHECK(!app.stats_job().results().empty());
+    app.find("decode");
+    for (int i = 0; i < 400 && app.find_job().running(); ++i) frame(app);
+    CHECK(app.find_job().total_matches() > 0);
+    app.show_tab(App::Tab::Messages);
+    for (int i = 0; i < 100; ++i) frame(app);
+    CHECK(app.message_index().rows().size() > 0);
+    app.show_tab(App::Tab::Selection);
+    frame(app);
+
+    // Range selection by right-drag.
+    {
+        tl.fit_all(false);
+        frame(app);
+        const ImVec2 a(700, 300), b(1100, 300);
+        frame(app, &a, 1, false);
+        for (int i = 1; i <= 5; ++i) {
+            const ImVec2 p(a.x + (b.x - a.x) * float(i) / 5.0f, a.y);
+            frame(app, &p);
+        }
+        frame(app, &b, 1, true);
+        frame(app, &b);
+        CHECK(tl.has_range());
+        CHECK(tl.range_end() > tl.range_begin());
+    }
+
+    // Per-process offset is applied at render time only.
+    const int64_t before = m.stream(0).to_timeline(m.stream(0).first_ns());
+    m.set_user_offset(0, 5000000);
+    frame(app);
+    CHECK(m.stream(0).to_timeline(m.stream(0).first_ns()) == before + 5000000);
+    m.set_user_offset(0, 0);
+
+    // Collapse a process group and hide one: layout still renders.
+    tl.set_stream_visible(1, false);
+    frame(app);
+    tl.set_stream_visible(1, true);
+    tl.move_stream(2, -2);
+    CHECK(tl.stream_order().front() == 2);
+    frame(app);
+}
+
+TEST_CASE("headless UI: open a saved session file and a realtime demo source") {
+    Headless h;
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / ("svkt_viewer_test_" + std::to_string(current_pid()));
+    std::filesystem::create_directories(dir);
+    const std::string path = (dir / "session.svkt").string();
+    {
+        // Build a session with the generator, save it with the reader's save_svkt.
+        TraceModel m;
+        const SourceId src = m.add_manual_source("x");
+        SynthOptions so;
+        so.zones = 30000;
+        SynthGenerator gen(so, [&](uint32_t sid, std::vector<uint8_t>&& b) { m.feed(src, sid, b.data(), b.size()); });
+        while (gen.step(10000)) {
+        }
+        gen.finish();
+        m.end_manual_source(src);
+        m.ingest_all();
+        std::string err;
+        REQUIRE(save_svkt(m, path, &err));
+    }
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    CHECK(app.open_file(path));
+    CHECK_FALSE(app.open_file((dir / "does_not_exist.svkt").string()));
+    load(app);
+    CHECK(app.model().streams().size() == 3);
+    CHECK(app.model().total_zones() > 30000);
+    frame(app);
+    CHECK(app.timeline().stats().items > 0);
+
+    // Realtime demo source with follow-live.
+    SynthOptions rt;
+    rt.realtime = true;
+    rt.streams = 1;
+    rt.threads = 2;
+    rt.gap_scale = 4;
+    app.add_synthetic(rt);
+    CHECK(app.timeline().follow_live);
+    for (int i = 0; i < 30; ++i) frame(app);
+    CHECK(app.model().streams().size() == 4);
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+namespace {
+void key(App& app, ImGuiKey k, bool ctrl = false) {
+    ImGuiIO& io = ImGui::GetIO();
+    if (ctrl) io.AddKeyEvent(ImGuiMod_Ctrl, true);
+    io.AddKeyEvent(k, true);
+    frame(app);
+    io.AddKeyEvent(k, false);
+    if (ctrl) io.AddKeyEvent(ImGuiMod_Ctrl, false);
+    frame(app);
+}
+}  // namespace
+
+TEST_CASE("headless UI: shortcuts, dialogs, menus and context menus") {
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    SynthOptions so;
+    so.zones = 40000;
+    app.add_synthetic(so);
+    load(app);
+    Timeline& tl = app.timeline();
+    TraceModel& m = app.model();
+
+    // Keyboard: zoom in with W (held), fit with F, follow live with L, all flows with G.
+    const double npp0 = tl.ns_per_px();
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddKeyEvent(ImGuiKey_W, true);
+    for (int i = 0; i < 10; ++i) frame(app);
+    io.AddKeyEvent(ImGuiKey_W, false);
+    frame(app);
+    CHECK(tl.ns_per_px() < npp0);
+    key(app, ImGuiKey_F);
+    for (int i = 0; i < 120 && tl.animating(); ++i) frame(app);
+    CHECK(tl.view_begin() <= m.timeline_first());
+    const bool follow = tl.follow_live;
+    key(app, ImGuiKey_L);
+    CHECK(tl.follow_live != follow);
+    key(app, ImGuiKey_L);
+    const bool flows = tl.settings.all_flows_in_view;
+    key(app, ImGuiKey_G);
+    CHECK(tl.settings.all_flows_in_view != flows);
+
+    // Ctrl+O opens the file dialog (listing the working directory); Escape closes it.
+    key(app, ImGuiKey_O, true);
+    for (int i = 0; i < 3; ++i) frame(app);
+    CHECK(app.dialog_open());
+    key(app, ImGuiKey_Escape);
+    frame(app);
+    CHECK_FALSE(app.dialog_open());
+    // Ctrl+S opens the save dialog.
+    key(app, ImGuiKey_S, true);
+    frame(app);
+    CHECK(app.dialog_open());
+    key(app, ImGuiKey_Escape);
+    frame(app);
+    CHECK_FALSE(app.dialog_open());
+
+    // Settings / help windows render.
+    app.show_settings(true);
+    app.show_help(true);
+    for (int i = 0; i < 3; ++i) frame(app);
+    app.show_settings(false);
+    app.show_help(false);
+    frame(app);
+
+    // Right-click on a zone opens its context menu; right-click on a process label opens the process menu.
+    tl.set_auto_fit(false);
+    bool opened = false;
+    const int64_t f = m.timeline_first(), l = m.timeline_last();
+    for (int i = 0; i < 100 && !opened; ++i) {
+        const double w = double(l - f) * 1e-3;
+        const double c = double(f) + double(l - f) * (0.1 + 0.8 * double(i) / 99.0);
+        tl.set_view(int64_t(c - w / 2), w / tl.area_width());
+        const ImVec2 mouse(900, 160 + float((i * 11) % 200));
+        frame(app, &mouse);
+        if (tl.hover().kind != Hover::Kind::Zone) continue;
+        frame(app, &mouse, 1, false);
+        frame(app, &mouse, 1, true);
+        frame(app, &mouse);
+        opened = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
+        key(app, ImGuiKey_Escape);
+    }
+    CHECK(opened);
+    // Process label: left part of the first process header row.
+    const ImVec2 label(500, 105);
+    frame(app, &label);
+    frame(app, &label, 1, false);
+    frame(app, &label, 1, true);
+    for (int i = 0; i < 3; ++i) frame(app, &label);
+    CHECK(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel));
+    key(app, ImGuiKey_Escape);
+    CHECK_FALSE(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel));
+    // Clicking the process label collapses the group; clicking again expands it.
+    const uint32_t rows_before = tl.stats().rows_drawn;
+    frame(app, &label, 0, false);
+    frame(app, &label, 0, true);
+    frame(app, &label);
+    frame(app, &label);
+    CHECK(tl.stats().rows_drawn != rows_before);
+    frame(app, &label, 0, false);
+    frame(app, &label, 0, true);
+    frame(app, &label);
+}

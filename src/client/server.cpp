@@ -1,0 +1,892 @@
+// Streaming server (DESIGN 1.7): see server.hpp for the thread/connection model and
+// streamer.hpp for history, live passes and recovery.
+#include "server.hpp"
+
+#include "core.hpp"
+#include "discovery.hpp"
+#include "fsutil.hpp"
+#include "net.hpp"
+#include "platform.hpp"
+#include "save.hpp"
+#include "server_hook.hpp"
+#include "streamer.hpp"
+
+#include <svkt/protocol.hpp>
+
+#include <algorithm>
+#include <atomic>
+#include <cinttypes>
+#include <condition_variable>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <deque>
+#include <filesystem>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <thread>
+#include <vector>
+
+namespace svkt::detail {
+
+namespace fs = std::filesystem;
+
+namespace {
+
+std::mutex g_hooks_mu;
+ServerTestHooks g_hooks;
+
+constexpr size_t kLowWater = 512u * 1024u;     // generate more output when less than this is pending
+constexpr size_t kHighWater = 4u << 20;        // ... up to about this much per pump
+constexpr size_t kMaxInbound = 64u * 1024u;    // consumer -> producer messages are tiny
+constexpr size_t kMaxReadPerIteration = 1u << 20;
+constexpr int kSendBuffer = 4 << 20;
+constexpr size_t kMaxLingering = 16;
+constexpr uint64_t kLingerNs = 2000000000ull;
+// ClockSync cadence on a connection (PROTOCOL 2.2 asks for >= 1/s). Consumers map ticks newer than the latest
+// sample by extrapolating the last segment, so the mapping jumps by (slope change x interval) when the next sample
+// arrives. CLOCK_MONOTONIC is slewed by NTP (<= 500 ppm; WSL2 was measured slewing ~0.1 %/s against the TSC), which
+// made 1 s intervals jump by up to ~1.3 ms and reorder causally related events across processes. At 10 Hz the
+// jumps stay in the 10 us range; the cost is 32 bytes per sample.
+constexpr uint64_t kClockSyncIntervalNs = 100000000ull;
+
+constexpr uint64_t ms_to_ns(uint64_t v) { return v * 1000000ull; }
+uint64_t mono() { return clk::monotonic_ns(); }
+
+std::vector<uint8_t> error_reply(proto::ErrorCode code, std::string_view msg) {
+    std::vector<uint8_t> out;
+    proto::write_stream_header(out, proto::Role::Producer);
+    proto::Writer w(out);
+    size_t tok = w.begin_message(proto::Msg::Error);
+    w.u32(static_cast<uint32_t>(code));
+    w.str(msg, proto::kMaxTextBytes);
+    w.end_message(tok);
+    return out;
+}
+
+struct Conn {
+    net::Socket s;
+    net::Addr4 peer;
+    uint64_t id = 0;
+    bool streaming = false;  // handshake completed, Streamer active
+    uint64_t t_last_rx = 0;
+    uint64_t t_last_progress = 0;
+    size_t sent = 0;  // bytes of the Streamer's out() already sent
+    std::vector<uint8_t> in;
+};
+
+struct Lingering {
+    net::Socket s;
+    std::vector<uint8_t> out;
+    size_t sent = 0;
+    uint64_t deadline = 0;
+    bool shut = false;
+};
+
+struct SaveJob {
+    uint64_t conn_id = 0;
+    uint32_t request_id = 0;
+    uint8_t format = 0;
+    std::string tag;
+};
+struct SaveDone {
+    uint64_t conn_id = 0;
+    uint32_t request_id = 0;
+    proto::ResponseStatus status = proto::ResponseStatus::Failed;
+    std::string message;
+};
+
+class Server {
+public:
+    bool start(Global& g);
+    void stop();
+    ServerStatus status() const {
+        ServerStatus s;
+        s.running = running_.load(std::memory_order_acquire);
+        s.client_connected = connected_.load(std::memory_order_relaxed);
+        s.port = port_pub_.load(std::memory_order_relaxed);
+        s.events_streamed = streamed_.load(std::memory_order_relaxed);
+        s.events_dropped_stream = lost_.load(std::memory_order_relaxed);
+        return s;
+    }
+    ServerDetails details() {
+        std::lock_guard<std::mutex> lk(details_mu_);
+        ServerDetails d = details_;
+        d.running = running_.load();
+        d.port = port_pub_.load();
+        return d;
+    }
+
+private:
+    void run();
+    void save_main();
+    SaveDone execute_save(const SaveJob& job);
+
+    void accept_all(uint64_t now);
+    void service_conn(uint64_t now, std::vector<uint8_t>& rbuf);
+    void handshake(uint64_t now);
+    void parse_messages(uint64_t now);
+    void handle_message(uint8_t type, proto::Reader& r, uint64_t now);
+    void handle_save(uint32_t request_id, uint8_t format, std::string_view tag, uint64_t now);
+    void flush_conn(uint64_t now);
+    void close_conn();
+    void reject_conn(proto::ErrorCode code, std::string_view msg);
+    void linger(net::Socket&& s, std::vector<uint8_t> out, uint64_t now);
+    void service_lingering(uint64_t now, std::vector<uint8_t>& rbuf);
+    void deliver_save_results();
+    void publish();
+    void goodbye_and_close();
+
+    Global* g_ = nullptr;
+    std::unique_ptr<Streamer> streamer_;
+    net::Socket listen_;
+    uint16_t port_ = 0;
+    uint64_t caps_ = 0;
+    std::optional<Conn> conn_;
+    std::deque<Lingering> lingering_;
+    uint64_t next_conn_id_ = 1;
+    Discovery disc_;
+    ServerTestHooks hooks_;
+
+    // periodic schedule of the current connection
+    uint64_t next_pass_ = 0, next_clock_ = 0, next_open_ = 0, next_tracks_ = 0;
+    uint64_t interval_ns_ = 2000000;
+
+    std::thread thread_, saver_;
+    std::atomic<bool> stop_{false};
+    std::atomic<bool> thread_running_{false}, saver_running_{false};
+
+    // save worker
+    std::mutex save_mu_;
+    std::condition_variable save_cv_;
+    std::optional<SaveJob> job_;
+    std::vector<SaveDone> done_;
+    bool save_busy_ = false;
+    bool save_stop_ = false;
+    uint64_t last_save_start_ = 0;  // server thread only
+
+    // status (read by stats() from any thread)
+    std::atomic<bool> running_{false}, connected_{false};
+    std::atomic<uint16_t> port_pub_{0};
+    std::atomic<uint64_t> streamed_{0}, lost_{0};
+    std::mutex details_mu_;
+    ServerDetails details_;
+};
+
+// ---------------------------------------------------------------------------------------
+// Lifecycle
+// ---------------------------------------------------------------------------------------
+bool Server::start(Global& g) {
+    if (running_.load()) return true;
+    if (thread_running_.load() || saver_running_.load()) return false;  // a previous instance is still exiting
+    g_ = &g;
+    hooks_ = server_test_hooks();
+    std::string err;
+    uint16_t port = 0;
+    net::Socket l;
+    if (!net::listen_tcp(g.cfg.bind_address, g.cfg.port, g.cfg.port_range, l, &port, &err)) {
+        std::fprintf(stderr, "svkt: streaming server not started: %s\n", err.c_str());
+        return false;
+    }
+    if (thread_.joinable()) thread_.join();
+    if (saver_.joinable()) saver_.join();
+    listen_ = std::move(l);
+    port_ = port;
+    if (!streamer_) streamer_ = std::make_unique<Streamer>(g);
+    caps_ = proto::caps::OpenZones | proto::caps::PingPong | proto::caps::SetStreamLevel;
+    if (g.cfg.allow_remote_save || g.cfg.allow_remote_save_from_network) caps_ |= proto::caps::SaveRequest;
+    interval_ns_ = ms_to_ns(std::clamp<uint32_t>(g.cfg.stream_interval_ms, 1u, 100u));
+    if (g.cfg.enable_discovery) {
+        AnnounceInfo a;
+        a.tcp_port = port_;
+        a.pid = os::process_id();
+        a.instance_id = g.instance_id;
+        a.busy = false;
+        a.process_name = g.process_name;
+        a.host_name = g.host_name;
+        a.clock_domain = g.clock_domain;
+        try {
+            disc_.start(a, true);
+        } catch (...) {
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(details_mu_);
+        details_.registry_path = disc_.running() ? disc_.registry_path() : std::string();
+    }
+    stop_.store(false);
+    {
+        std::lock_guard<std::mutex> lk(save_mu_);
+        save_stop_ = false;
+        save_busy_ = false;
+        job_.reset();
+        done_.clear();
+    }
+    try {
+        thread_running_.store(true);
+        thread_ = std::thread(&Server::run, this);
+        saver_running_.store(true);
+        saver_ = std::thread(&Server::save_main, this);
+    } catch (...) {
+        stop_.store(true);
+        if (thread_.joinable()) thread_.join();
+        thread_running_.store(false);
+        saver_running_.store(false);
+        disc_.stop();
+        listen_.close();
+        return false;
+    }
+    port_pub_.store(port_);
+    running_.store(true, std::memory_order_release);
+    return true;
+}
+
+// Bounded join: shutdown()/atexit must never hang on a stuck thread.
+void bounded_join(std::thread& t, std::atomic<bool>& running, uint64_t timeout_ns) {
+    if (!t.joinable()) return;
+    const uint64_t deadline = mono() + timeout_ns;
+    while (running.load(std::memory_order_acquire) && mono() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if (!running.load(std::memory_order_acquire)) t.join();
+    else t.detach();  // the Server object is never destroyed, so the thread stays safe
+}
+
+void Server::stop() {
+    if (!running_.load()) return;
+    stop_.store(true);
+    {
+        std::lock_guard<std::mutex> lk(save_mu_);
+        save_stop_ = true;
+    }
+    save_cv_.notify_all();
+    const bool exiting = g_process_exiting.load(std::memory_order_acquire);
+    bounded_join(thread_, thread_running_, exiting ? 1000000000ull : 3000000000ull);
+    bounded_join(saver_, saver_running_, exiting ? 200000000ull : 3000000000ull);
+    running_.store(false, std::memory_order_release);
+    connected_.store(false);
+    port_pub_.store(0);
+}
+
+// ---------------------------------------------------------------------------------------
+// Server thread
+// ---------------------------------------------------------------------------------------
+void Server::run() {
+    os::set_current_thread_name("svkt-server");
+    std::vector<uint8_t> rbuf(64u * 1024u);
+    while (!stop_.load(std::memory_order_acquire)) {
+        hooks_ = server_test_hooks();
+        net::PollItem items[32];
+        size_t n = 0;
+        items[n].fd = listen_.get();
+        items[n].want_read = true;
+        ++n;
+        bool pump_now = false;
+        if (conn_) {
+            items[n].fd = conn_->s.get();
+            items[n].want_read = true;
+            items[n].want_write = conn_->streaming && streamer_->out().size() > conn_->sent;
+            // history: keep generating as soon as the socket drains
+            pump_now = conn_->streaming && streamer_->in_history() &&
+                       streamer_->out().size() - conn_->sent < kLowWater;
+            ++n;
+        }
+        for (auto& l : lingering_) {
+            if (n >= 32) break;
+            items[n].fd = l.s.get();
+            items[n].want_read = true;
+            items[n].want_write = l.sent < l.out.size();
+            ++n;
+        }
+        // stream interval while a consumer is connected; otherwise only accept/discovery work
+        int timeout_ms = pump_now ? 0 : (conn_ ? static_cast<int>(interval_ns_ / 1000000ull) : 50);
+        if (net::poll_items(items, n, timeout_ms) < 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
+        const uint64_t now = mono();
+        accept_all(now);
+        if (conn_) service_conn(now, rbuf);
+        service_lingering(now, rbuf);
+        deliver_save_results();
+        if (disc_.running()) {
+            disc_.set_busy(conn_.has_value() && conn_->streaming);
+            disc_.tick(now);
+        }
+        publish();
+    }
+    goodbye_and_close();
+    for (auto& l : lingering_) l.s.close();
+    lingering_.clear();
+    disc_.stop();
+    listen_.close();
+    publish();
+    connected_.store(false);
+    thread_running_.store(false, std::memory_order_release);
+}
+
+void Server::publish() {
+    const StreamCounters& c = streamer_->counters();
+    streamed_.store(c.records_sent, std::memory_order_relaxed);
+    lost_.store(c.records_lost, std::memory_order_relaxed);
+    connected_.store(conn_.has_value() && conn_->streaming, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lk(details_mu_);
+    details_.records_sent = c.records_sent;
+    details_.records_lost = c.records_lost;
+    details_.records_recovered = c.records_recovered;
+    details_.recovery_scans = c.recovery_scans;
+}
+
+void Server::goodbye_and_close() {
+    if (!conn_) return;
+    if (conn_->streaming) {
+        // Best effort: Goodbye after what is pending, bounded wait (shutdown must not hang).
+        streamer_->goodbye();
+        const uint64_t deadline = mono() + (g_process_exiting.load() ? ms_to_ns(100) : ms_to_ns(500));
+        while (conn_ && conn_->sent < streamer_->out().size() && mono() < deadline) {
+            net::PollItem it;
+            it.fd = conn_->s.get();
+            it.want_write = true;
+            net::poll_items(&it, 1, 10);
+            const long r = net::send_some(conn_->s.get(), streamer_->out().data() + conn_->sent,
+                                          streamer_->out().size() - conn_->sent);
+            if (r < 0) break;
+            conn_->sent += static_cast<size_t>(r);
+        }
+        if (conn_) net::shutdown_send(conn_->s.get());
+    }
+    close_conn();
+}
+
+void Server::accept_all(uint64_t now) {
+    for (int i = 0; i < 16; ++i) {
+        net::Socket s;
+        net::Addr4 peer;
+        if (!net::accept_conn(listen_, s, &peer)) return;
+        net::tune_stream(s.get(), kSendBuffer);
+        {
+            std::lock_guard<std::mutex> lk(details_mu_);
+            ++details_.connections_accepted;
+        }
+        if (conn_) {
+            if (now - conn_->t_last_rx <= ms_to_ns(hooks_.replace_silence_ms)) {
+                // PROTOCOL 3: one consumer at a time
+                {
+                    std::lock_guard<std::mutex> lk(details_mu_);
+                    ++details_.connections_rejected_busy;
+                }
+                linger(std::move(s), error_reply(proto::ErrorCode::Busy, "another consumer is connected"), now);
+                continue;
+            }
+            // the current consumer has been silent too long: the new connection replaces it
+            {
+                std::lock_guard<std::mutex> lk(details_mu_);
+                ++details_.connections_replaced;
+            }
+            close_conn();
+        }
+        conn_.emplace();
+        conn_->s = std::move(s);
+        conn_->peer = peer;
+        conn_->id = next_conn_id_++;
+        conn_->t_last_rx = now;
+        conn_->t_last_progress = now;
+    }
+}
+
+void Server::close_conn() {
+    if (!conn_) return;
+    if (conn_->streaming) streamer_->stop();
+    conn_.reset();
+    connected_.store(false, std::memory_order_relaxed);
+}
+
+void Server::reject_conn(proto::ErrorCode code, std::string_view msg) {
+    if (!conn_) return;
+    std::vector<uint8_t> out;
+    if (conn_->streaming) {
+        // Our stream header went out already: the unsent rest of the stream (complete messages,
+        // possibly the tail of a partially sent one), then the Error.
+        const std::vector<uint8_t>& pending = streamer_->out();
+        out.assign(pending.begin() + static_cast<ptrdiff_t>(conn_->sent), pending.end());
+        proto::Writer w(out);
+        size_t tok = w.begin_message(proto::Msg::Error);
+        w.u32(static_cast<uint32_t>(code));
+        w.str(msg, proto::kMaxTextBytes);
+        w.end_message(tok);
+    } else {
+        out = error_reply(code, msg);  // stream header + Error
+    }
+    net::Socket s = std::move(conn_->s);
+    const uint64_t now = mono();
+    close_conn();
+    linger(std::move(s), std::move(out), now);
+}
+
+void Server::linger(net::Socket&& s, std::vector<uint8_t> out, uint64_t now) {
+    if (lingering_.size() >= kMaxLingering) lingering_.pop_front();  // closes the oldest
+    Lingering l;
+    l.s = std::move(s);
+    l.out = std::move(out);
+    l.deadline = now + kLingerNs;
+    lingering_.push_back(std::move(l));
+}
+
+void Server::service_lingering(uint64_t now, std::vector<uint8_t>& rbuf) {
+    for (auto it = lingering_.begin(); it != lingering_.end();) {
+        Lingering& l = *it;
+        bool done = now >= l.deadline;
+        while (!done && l.sent < l.out.size()) {
+            const long r = net::send_some(l.s.get(), l.out.data() + l.sent, l.out.size() - l.sent);
+            if (r < 0) done = true;
+            if (r <= 0) break;
+            l.sent += static_cast<size_t>(r);
+        }
+        if (!done && l.sent == l.out.size() && !l.shut) {
+            net::shutdown_send(l.s.get());  // FIN after the reply; wait for the peer to close
+            l.shut = true;
+        }
+        if (!done) {
+            // discard whatever the peer sends; its close (or the deadline) ends the linger
+            for (int i = 0; i < 8; ++i) {
+                const long r = net::recv_some(l.s.get(), rbuf.data(), rbuf.size());
+                if (r < 0) done = true;
+                if (r <= 0) break;
+            }
+        }
+        if (done) it = lingering_.erase(it);
+        else ++it;
+    }
+}
+
+void Server::service_conn(uint64_t now, std::vector<uint8_t>& rbuf) {
+    // ---- receive ----
+    size_t read_total = 0;
+    while (read_total < kMaxReadPerIteration) {
+        const long r = net::recv_some(conn_->s.get(), rbuf.data(), rbuf.size());
+        if (r == 0) break;
+        if (r < 0) {
+            close_conn();  // peer closed or connection error
+            return;
+        }
+        conn_->in.insert(conn_->in.end(), rbuf.data(), rbuf.data() + r);
+        conn_->t_last_rx = now;
+        read_total += static_cast<size_t>(r);
+    }
+    if (!conn_->streaming && conn_->in.size() >= proto::kStreamHeaderSize) handshake(now);
+    if (!conn_) return;
+    if (conn_->streaming) parse_messages(now);
+    if (!conn_) return;
+
+    // ---- liveness ----
+    if (now - conn_->t_last_rx > ms_to_ns(hooks_.heartbeat_timeout_ms)) {
+        {
+            std::lock_guard<std::mutex> lk(details_mu_);
+            ++details_.heartbeat_timeouts;
+        }
+        close_conn();
+        return;
+    }
+    if (!conn_->streaming) return;
+
+    // ---- produce ----
+    Streamer& st = *streamer_;
+    std::vector<uint8_t>& out = st.out();
+    if (now >= next_clock_) {
+        st.clock_sync();
+        next_clock_ = now + kClockSyncIntervalNs;
+    }
+    if (!st.in_history()) {
+        if (now >= next_open_) {
+            st.open_zones();  // before the pass: zones that closed meanwhile follow as Zone records
+            next_open_ = now + 100000000ull;
+        }
+        if (now >= next_tracks_) {
+            st.track_maintenance();
+            next_tracks_ = now + 1000000000ull;
+        }
+    }
+    if (out.size() - conn_->sent < kLowWater && (st.in_history() || now >= next_pass_)) {
+        if (conn_->sent > 0) {
+            out.erase(out.begin(), out.begin() + static_cast<ptrdiff_t>(conn_->sent));
+            conn_->sent = 0;
+        }
+        const bool was_history = st.in_history();
+        st.pump(kHighWater);
+        if (!was_history) next_pass_ = now + interval_ns_;
+    }
+    flush_conn(now);
+}
+
+void Server::flush_conn(uint64_t now) {
+    std::vector<uint8_t>& out = streamer_->out();
+    while (conn_->sent < out.size()) {
+        const long r = net::send_some(conn_->s.get(), out.data() + conn_->sent, out.size() - conn_->sent);
+        if (r == 0) break;
+        if (r < 0) {
+            close_conn();
+            return;
+        }
+        conn_->sent += static_cast<size_t>(r);
+        conn_->t_last_progress = now;
+    }
+    if (conn_->sent == out.size()) {
+        out.clear();
+        conn_->sent = 0;
+        conn_->t_last_progress = now;
+    } else if (now - conn_->t_last_progress > ms_to_ns(hooks_.send_deadline_ms) &&
+               now - conn_->t_last_rx > ms_to_ns(hooks_.send_deadline_ms)) {
+        // No bytes accepted for the deadline AND nothing heard from the consumer either: the peer is gone without
+        // RST. (A consumer that still pings but stopped reading - backpressure from a full queue, a stalled UI - is
+        // kept: the streamer stops producing meanwhile, chunks lap and the loss is reported as Dropped. The
+        // heartbeat timeout covers a consumer that stops both.) Sends are non-blocking, so nothing ever waits.
+        {
+            std::lock_guard<std::mutex> lk(details_mu_);
+            ++details_.send_timeouts;
+        }
+        close_conn();
+    }
+}
+
+void Server::handshake(uint64_t now) {
+    const uint8_t* h = conn_->in.data();
+    if (std::memcmp(h, proto::kStreamMagic, 4) != 0) {
+        close_conn();  // not an SVKT consumer
+        return;
+    }
+    uint16_t version, role;
+    std::memcpy(&version, h + 4, 2);
+    std::memcpy(&role, h + 6, 2);
+    conn_->in.erase(conn_->in.begin(), conn_->in.begin() + static_cast<ptrdiff_t>(proto::kStreamHeaderSize));
+    if (version != proto::kVersion) {
+        reject_conn(proto::ErrorCode::VersionMismatch, "unsupported protocol version");
+        return;
+    }
+    if (role != static_cast<uint16_t>(proto::Role::Consumer)) {
+        reject_conn(proto::ErrorCode::Protocol, "expected the consumer role");
+        return;
+    }
+    conn_->streaming = true;
+    streamer_->start(caps_);  // snapshot + Hello, clock log, HistoryBegin, TierCoverage
+    std::vector<uint8_t> hdr;
+    proto::write_stream_header(hdr, proto::Role::Producer);
+    std::vector<uint8_t>& out = streamer_->out();
+    out.insert(out.begin(), hdr.begin(), hdr.end());
+    conn_->sent = 0;
+    conn_->t_last_progress = now;
+    next_pass_ = 0;
+    next_clock_ = now + kClockSyncIntervalNs;
+    next_open_ = 0;
+    next_tracks_ = now + 1000000000ull;
+    connected_.store(true, std::memory_order_relaxed);
+}
+
+void Server::parse_messages(uint64_t now) {
+    std::vector<uint8_t>& in = conn_->in;
+    size_t off = 0;
+    while (in.size() - off >= 4) {
+        uint32_t size;
+        std::memcpy(&size, in.data() + off, 4);
+        if (size == 0 || size > kMaxInbound) {
+            // framing violated: the stream cannot be resynchronised
+            reject_conn(proto::ErrorCode::Protocol, "invalid message size");
+            return;
+        }
+        if (in.size() - off - 4 < size) break;
+        const uint8_t type = in[off + 4];
+        proto::Reader r(in.data() + off + 5, size - 1);
+        off += 4 + size;
+        handle_message(type, r, now);
+        if (!conn_) return;
+    }
+    in.erase(in.begin(), in.begin() + static_cast<ptrdiff_t>(off));
+}
+
+void Server::handle_message(uint8_t type, proto::Reader& r, uint64_t now) {
+    switch (static_cast<proto::Msg>(type)) {
+        case proto::Msg::Ping: {
+            const uint64_t token = r.u64();
+            const uint64_t cns = r.u64();
+            if (r.ok()) streamer_->pong(token, cns);
+            break;
+        }
+        case proto::Msg::SaveRequest: {
+            const uint32_t id = r.u32();
+            const uint8_t fmt = r.u8();
+            const std::string_view tag = r.str();
+            if (r.ok()) handle_save(id, fmt, tag, now);
+            break;
+        }
+        case proto::Msg::SetStreamLevel: {
+            const uint8_t level = r.u8();
+            if (r.ok()) streamer_->set_min_level(level);
+            break;
+        }
+        case proto::Msg::Bye: close_conn(); break;
+        default: break;  // unknown types are skipped (PROTOCOL 3.2)
+    }
+}
+
+void Server::handle_save(uint32_t request_id, uint8_t format, std::string_view tag, uint64_t now) {
+    auto refuse = [&](const char* msg) {
+        streamer_->response(request_id, static_cast<uint8_t>(proto::ResponseStatus::Refused), msg);
+        std::lock_guard<std::mutex> lk(details_mu_);
+        ++details_.saves_refused;
+    };
+    const Config& cfg = g_->cfg;
+    const bool loopback = !hooks_.force_remote_peer && net::is_loopback(conn_->peer.ip);
+    if (loopback && !cfg.allow_remote_save) return refuse("remote save requests are disabled");
+    if (!loopback && !cfg.allow_remote_save_from_network)
+        return refuse("save requests from non-loopback peers are not allowed");
+    if (format > static_cast<uint8_t>(proto::SaveFormat::ChromeJson)) return refuse("unknown save format");
+    {
+        std::lock_guard<std::mutex> lk(save_mu_);
+        if (save_busy_) return refuse("another save is in progress");
+        if (last_save_start_ != 0 && now - last_save_start_ < ms_to_ns(hooks_.save_min_interval_ms)) {
+            char msg[96];
+            std::snprintf(msg, sizeof msg, "rate limited: at most one save every %u ms", hooks_.save_min_interval_ms);
+            streamer_->response(request_id, static_cast<uint8_t>(proto::ResponseStatus::Refused), msg);
+            std::lock_guard<std::mutex> lk2(details_mu_);
+            ++details_.saves_refused;
+            return;
+        }
+        save_busy_ = true;
+        last_save_start_ = now;
+        SaveJob j;
+        j.conn_id = conn_->id;
+        j.request_id = request_id;
+        j.format = format;
+        j.tag = std::string(tag);
+        job_ = std::move(j);
+    }
+    save_cv_.notify_one();
+}
+
+void Server::deliver_save_results() {
+    std::vector<SaveDone> done;
+    {
+        std::lock_guard<std::mutex> lk(save_mu_);
+        if (done_.empty()) return;
+        done.swap(done_);
+    }
+    for (const SaveDone& d : done) {
+        {
+            std::lock_guard<std::mutex> lk(details_mu_);
+            if (d.status == proto::ResponseStatus::Ok) ++details_.saves_ok;
+            else if (d.status == proto::ResponseStatus::Refused) ++details_.saves_refused;
+            else ++details_.saves_failed;
+        }
+        // The response belongs to the connection that asked (a new consumer has new request ids).
+        if (conn_ && conn_->streaming && conn_->id == d.conn_id)
+            streamer_->response(d.request_id, static_cast<uint8_t>(d.status), d.message);
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Save worker
+// ---------------------------------------------------------------------------------------
+void Server::save_main() {
+    os::set_current_thread_name("svkt-save");
+    for (;;) {
+        SaveJob job;
+        {
+            std::unique_lock<std::mutex> lk(save_mu_);
+            save_cv_.wait(lk, [&] { return job_.has_value() || save_stop_; });
+            if (save_stop_) break;
+            job = std::move(*job_);
+            job_.reset();
+        }
+        SaveDone d;
+        try {
+            d = execute_save(job);
+        } catch (...) {
+            d.status = proto::ResponseStatus::Failed;
+            d.message = "save failed (exception)";
+        }
+        d.conn_id = job.conn_id;
+        d.request_id = job.request_id;
+        std::lock_guard<std::mutex> lk(save_mu_);
+        done_.push_back(std::move(d));
+        save_busy_ = false;
+    }
+    saver_running_.store(false, std::memory_order_release);
+}
+
+SaveDone Server::execute_save(const SaveJob& job) {
+    SaveDone d;
+    const Config& cfg = g_->cfg;
+    const std::string dir_s = cfg.save_directory.empty() ? default_save_directory() : cfg.save_directory;
+    const fs::path dir = fsu::from_utf8(dir_s);
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    if (!fs::is_directory(dir, ec)) {
+        d.status = proto::ResponseStatus::Failed;
+        d.message = "cannot create save directory " + dir_s;
+        return d;
+    }
+    const SaveDirUsage use = save_directory_usage(dir_s);
+    if (use.files >= cfg.save_max_files || use.bytes >= cfg.save_max_bytes) {
+        char msg[160];
+        std::snprintf(msg, sizeof msg, "save quota exceeded (%u files, %" PRIu64 " bytes; limits %u files, %" PRIu64 " bytes)",
+                      use.files, use.bytes, cfg.save_max_files, cfg.save_max_bytes);
+        d.status = proto::ResponseStatus::Refused;
+        d.message = msg;
+        return d;
+    }
+    const std::string name =
+        make_save_file_name(g_->process_name, os::process_id(), clk::realtime_ns(), job.tag, job.format);
+    fs::path path = dir / fsu::from_utf8(name);
+    fs::path abs = fs::absolute(path, ec);
+    if (!ec) path = abs;
+    const std::string p = fsu::to_utf8(path);
+    bool created = false;
+    const bool ok = job.format == static_cast<uint8_t>(proto::SaveFormat::ChromeJson)
+                        ? save_chrome_json(p.c_str(), true, &created)
+                        : save_native(p.c_str(), true, &created);
+    if (!ok) {
+        if (created) fs::remove(path, ec);  // never leave a partial file behind
+        d.status = proto::ResponseStatus::Failed;
+        d.message = created ? "writing " + p + " failed" : "cannot create " + p + " (exists or not writable)";
+        return d;
+    }
+    d.status = proto::ResponseStatus::Ok;
+    d.message = p;
+    return d;
+}
+
+Server* g_server = nullptr;  // never destroyed (its threads may outlive a timed-out stop)
+std::mutex g_server_mu;
+
+}  // namespace
+
+// ---------------------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------------------
+void server_set_test_hooks(const ServerTestHooks& h) {
+    std::lock_guard<std::mutex> lk(g_hooks_mu);
+    g_hooks = h;
+}
+
+ServerTestHooks server_test_hooks() {
+    std::lock_guard<std::mutex> lk(g_hooks_mu);
+    return g_hooks;
+}
+
+std::string sanitize_save_tag(std::string_view tag) {
+    std::string out;
+    for (char ch : tag) {
+        if (out.size() >= 48) break;
+        const bool ok = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' ||
+                        ch == '-';
+        out.push_back(ok ? ch : '_');
+    }
+    return out;
+}
+
+std::string sanitize_process_name(std::string_view name) {
+    std::string out;
+    for (char ch : name) {
+        if (out.size() >= 64) break;
+        const bool ok = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' ||
+                        ch == '-' || ch == '.';
+        out.push_back(ok ? ch : '_');
+    }
+    // no leading dots (hidden files, "." / "..")
+    for (char& ch : out) {
+        if (ch != '.') break;
+        ch = '_';
+    }
+    if (out.empty()) out = "process";
+    return out;
+}
+
+std::string make_save_file_name(std::string_view process, uint32_t pid, uint64_t realtime_ns, std::string_view tag,
+                                uint8_t format) {
+    const std::time_t t = static_cast<std::time_t>(realtime_ns / 1000000000ull);
+    std::tm tmv{};
+#if defined(_WIN32)
+    gmtime_s(&tmv, &t);
+#else
+    gmtime_r(&t, &tmv);
+#endif
+    char ts[32];
+    std::snprintf(ts, sizeof ts, "%04d%02d%02d-%02d%02d%02d", tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
+                  tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+    std::string name = sanitize_process_name(process);
+    char mid[48];
+    std::snprintf(mid, sizeof mid, "_%u_", pid);
+    name += mid;
+    name += ts;
+    const std::string t2 = sanitize_save_tag(tag);
+    if (!t2.empty()) {
+        name += '_';
+        name += t2;
+    }
+    name += format == static_cast<uint8_t>(proto::SaveFormat::ChromeJson) ? ".json" : ".svkt";
+    return name;
+}
+
+std::string default_save_directory() {
+#if defined(_WIN32)
+    std::error_code ec;
+    fs::path p = fs::temp_directory_path(ec);
+    if (ec) p = fs::path("C:\\Windows\\Temp");
+#else
+    std::error_code ec;
+    fs::path p = fs::temp_directory_path(ec);
+    if (ec) p = fs::path("/tmp");
+#endif
+    return fsu::to_utf8(p / "svkt");
+}
+
+SaveDirUsage save_directory_usage(const std::string& dir) {
+    SaveDirUsage u;
+    std::error_code ec;
+    fs::directory_iterator it(fsu::from_utf8(dir), ec), end;
+    for (; !ec && it != end; it.increment(ec)) {
+        std::error_code ec2;
+        if (!it->is_regular_file(ec2)) continue;
+        const fs::path ext = it->path().extension();
+        if (ext != ".svkt" && ext != ".json") continue;
+        const uint64_t sz = it->file_size(ec2);
+        ++u.files;
+        if (!ec2) u.bytes += sz;
+    }
+    return u;
+}
+
+ServerDetails server_details() {
+    std::lock_guard<std::mutex> lk(g_server_mu);
+    return g_server ? g_server->details() : ServerDetails{};
+}
+
+// ---------------------------------------------------------------------------------------
+// server_hook.hpp
+// ---------------------------------------------------------------------------------------
+bool server_start(Global& g) {
+    std::lock_guard<std::mutex> lk(g_server_mu);
+    try {
+        if (!g_server) g_server = new Server;
+        return g_server->start(g);
+    } catch (...) {
+        return false;
+    }
+}
+
+void server_stop() noexcept {
+    Server* s;
+    {
+        std::lock_guard<std::mutex> lk(g_server_mu);
+        s = g_server;
+    }
+    if (s) s->stop();
+}
+
+ServerStatus server_status() noexcept {
+    Server* s;
+    {
+        std::lock_guard<std::mutex> lk(g_server_mu);
+        s = g_server;
+    }
+    return s ? s->status() : ServerStatus{};
+}
+
+}  // namespace svkt::detail

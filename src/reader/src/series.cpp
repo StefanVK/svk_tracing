@@ -1,0 +1,350 @@
+#include <svkt/reader/series.hpp>
+
+namespace svkt::reader {
+
+namespace {
+// Zones are ordered by (begin, end).
+inline bool zone_less(const Zone& a, const Zone& b) { return a.begin != b.begin ? a.begin < b.begin : a.end < b.end; }
+// Strict interval overlap; zero-length zones only overlap zones that strictly contain them.
+inline bool overlaps(const Zone& a, const Zone& b) { return a.begin < b.end && b.begin < a.end; }
+inline int64_t absdiff(int64_t a, int64_t b) {
+    int64_t d = sat_sub(a, b);
+    return d < 0 ? (d == kTimeMin ? kTimeMax : -d) : d;
+}
+}  // namespace
+
+// Duplicate: same name/location and either identical times, or overlapping (which two distinct zones at one depth
+// can never legitimately do) with begin and end within tol. The tolerance absorbs tiny clock-mapping differences
+// between the live copy of a zone and its re-sent history copy after a reconnect; requiring overlap keeps distinct
+// back-to-back zones of a tight loop (same name, closer than tol) from being merged.
+bool ZoneLane::dup_of(const Zone& a, const Zone& b, int64_t tol) {
+    if (a.name != b.name || a.loc != b.loc || ((a.flags ^ b.flags) & zflags::FiberSlice) != 0) return false;
+    if (a.begin == b.begin && a.end == b.end) return true;
+    return overlaps(a, b) && absdiff(a.begin, b.begin) <= tol && absdiff(a.end, b.end) <= tol;
+}
+
+int64_t ZoneLane::last_end() const {
+    if (empty()) return kTimeMin;
+    // max_end of the last block is the max end of the row for non-overlapping rows; scan all for the catch-all.
+    if (!may_overlap_) return blocks_.back().max_end;
+    int64_t m = kTimeMin;
+    for (const Block& b : blocks_) m = std::max(m, b.max_end);
+    return m;
+}
+
+// Folds zone z (at index idx of block b) into the block / group summaries. Zones must be visited in order.
+static void summarize(ZoneLane::Block& b, size_t idx, const Zone& z) {
+    const int64_t dur = z.duration();
+    b.min_begin = std::min(b.min_begin, z.begin);
+    b.max_end = std::max(b.max_end, z.end);
+    b.max_level = std::max(b.max_level, z.level);
+    b.max_dur = std::max(b.max_dur, dur);
+    if (idx % ZoneLane::kGroupZones == 0) b.groups.emplace_back();
+    ZoneLane::Group& g = b.groups.back();
+    if (idx > 0) {
+        // Gap to the previous zone (negative for the overlapping catch-all row, which never uses the summaries).
+        const int64_t gap = sat_sub(z.begin, b.z[idx - 1].end);
+        b.max_gap = std::max(b.max_gap, gap);
+        if (idx % ZoneLane::kGroupZones != 0) g.max_gap = std::max(g.max_gap, gap);
+    }
+    if (g.first_begin == kTimeMax) g.first_begin = z.begin;
+    g.last_begin = z.begin;
+    g.last_end = std::max(g.last_end, z.end);
+    g.max_dur = std::max(g.max_dur, dur);
+}
+
+void ZoneLane::recompute_block(Block& b) {
+    b.min_begin = kTimeMax;
+    b.max_end = kTimeMin;
+    b.max_gap = kTimeMin;
+    b.max_dur = 0;
+    b.max_level = 0;
+    b.groups.clear();
+    for (size_t i = 0; i < b.z.size(); ++i) summarize(b, i, b.z[i]);
+    max_dur_ = std::max(max_dur_, b.max_dur);
+}
+
+void ZoneLane::rebuild_index() {
+    block_start_.resize(blocks_.size());
+    uint64_t acc = 0;
+    for (size_t i = 0; i < blocks_.size(); ++i) {
+        block_start_[i] = acc;
+        acc += blocks_[i].z.size();
+    }
+    size_ = acc;
+}
+
+void ZoneLane::append_unchecked(const Zone& z) {
+    if (blocks_.empty() || blocks_.back().z.size() >= kBlockZones) {
+        block_start_.push_back(size_);
+        blocks_.emplace_back();
+        blocks_.back().z.reserve(64);
+    }
+    Block& b = blocks_.back();
+    if (b.z.size() == b.z.capacity()) b.z.reserve(std::min<size_t>(kBlockZones, b.z.capacity() * 2));
+    b.z.push_back(z);
+    summarize(b, b.z.size() - 1, z);
+    max_dur_ = std::max(max_dur_, z.duration());
+    ++size_;
+}
+
+ZoneLane::Pos ZoneLane::lower_bound_begin(int64_t t, Pos from) const {
+    if (from.block >= blocks_.size()) return end_pos();
+    // Galloping search from `from`: LOD iteration mostly jumps a short distance ahead, so probing 1, 2, 4, ...
+    // entries touches far fewer cache lines than a binary search over the whole block.
+    {
+        const auto& v = blocks_[from.block].z;
+        const size_t n = v.size();
+        size_t i = from.idx;
+        if (i < n && v.back().begin >= t) {
+            if (v[i].begin >= t) return from;
+            size_t bound = 1;
+            while (i + bound < n && v[i + bound].begin < t) bound *= 2;
+            auto first = v.begin() + static_cast<std::ptrdiff_t>(i + bound / 2 + 1);
+            auto last = v.begin() + static_cast<std::ptrdiff_t>(std::min(i + bound, n - 1) + 1);
+            auto it = std::lower_bound(first, last, t, [](const Zone& z, int64_t tt) { return z.begin < tt; });
+            return Pos{from.block, static_cast<uint32_t>(it - v.begin())};
+        }
+        if (i < n) {
+            // Not in this block: continue with the next blocks.
+            from = Pos{from.block + 1, 0};
+            if (from.block >= blocks_.size()) return end_pos();
+        }
+    }
+    // Blocks are sorted by begin: find the first block (>= from.block) whose last zone begins at or after t.
+    auto bit = std::lower_bound(blocks_.begin() + from.block, blocks_.end(), t,
+                                [](const Block& b, int64_t tt) { return b.z.back().begin < tt; });
+    if (bit == blocks_.end()) return end_pos();
+    uint32_t bi = static_cast<uint32_t>(bit - blocks_.begin());
+    auto start = bit->z.begin() + (bi == from.block ? from.idx : 0);
+    auto it = std::lower_bound(start, bit->z.end(), t, [](const Zone& z, int64_t tt) { return z.begin < tt; });
+    Pos p{bi, static_cast<uint32_t>(it - bit->z.begin())};
+    if (p.idx >= bit->z.size()) {
+        ++p.block;
+        p.idx = 0;
+    }
+    return p;
+}
+
+ZoneLane::Pos ZoneLane::first_visible(int64_t t0) const {
+    if (empty()) return end_pos();
+    if (may_overlap_) return lower_bound_begin(sat_sub(t0, max_dur_));
+    // Non-overlapping row: ends are sorted too, and a block's max_end is its last zone's end.
+    auto bit = std::lower_bound(blocks_.begin(), blocks_.end(), t0,
+                                [](const Block& b, int64_t tt) { return b.max_end < tt; });
+    if (bit == blocks_.end()) return end_pos();
+    auto it = std::lower_bound(bit->z.begin(), bit->z.end(), t0, [](const Zone& z, int64_t tt) { return z.end < tt; });
+    Pos p{static_cast<uint32_t>(bit - blocks_.begin()), static_cast<uint32_t>(it - bit->z.begin())};
+    if (p.idx >= bit->z.size()) {
+        ++p.block;
+        p.idx = 0;
+    }
+    return p;
+}
+
+const Zone* ZoneLane::find_containing(int64_t t) const {
+    const Zone* best = nullptr;
+    if (may_overlap_) {
+        for (Pos p = lower_bound_begin(sat_sub(t, max_dur_)); valid(p); next(p)) {
+            const Zone& z = at(p);
+            if (z.begin > t) break;
+            if (z.end >= t) best = &z;
+        }
+        return best;
+    }
+    for (Pos p = first_visible(t); valid(p); next(p)) {
+        const Zone& z = at(p);
+        if (z.begin > t) break;
+        if (z.end >= t) best = &z;  // touching zones: prefer the later one
+    }
+    return best;
+}
+
+const Zone* ZoneLane::find_begin(int64_t begin, uint32_t name, uint32_t loc) const {
+    for (Pos p = lower_bound_begin(begin); valid(p); next(p)) {
+        const Zone& z = at(p);
+        if (z.begin != begin) break;
+        if ((name == ~0u || z.name == name) && (loc == ~0u || z.loc == loc)) return &z;
+    }
+    return nullptr;
+}
+
+size_t ZoneLane::memory_bytes() const {
+    size_t b = blocks_.capacity() * sizeof(Block) + block_start_.capacity() * sizeof(uint64_t) +
+               pending.capacity() * sizeof(Zone);
+    for (const Block& bl : blocks_) b += bl.z.capacity() * sizeof(Zone) + bl.groups.capacity() * sizeof(Group);
+    return b;
+}
+
+ZoneLane::AddResult ZoneLane::append(const Zone& z, int64_t tol) {
+    if (blocks_.empty()) {
+        append_unchecked(z);
+        return AddResult::Appended;
+    }
+    const Zone& last = blocks_.back().z.back();
+    if (zone_less(z, last)) return AddResult::Late;
+    if (dup_of(last, z, tol)) return AddResult::Duplicate;
+    if (overlaps(last, z)) return AddResult::Conflict;
+    append_unchecked(z);
+    return AddResult::Appended;
+}
+
+void ZoneLane::merge(std::vector<Zone>& batch, int64_t tol, std::vector<Zone>& conflicts, std::vector<Zone>& dups) {
+    if (batch.empty()) return;
+    if (!std::is_sorted(batch.begin(), batch.end(), zone_less)) std::sort(batch.begin(), batch.end(), zone_less);
+
+    // Extract the existing tail that the batch can interact with (overlap or duplicate within tolerance).
+    // Earlier blocks end before batch.front().begin - tol and are left untouched.
+    const int64_t from = sat_sub(batch.front().begin, tol);
+    size_t fb = blocks_.size();
+    if (!may_overlap_) {
+        while (fb > 0 && blocks_[fb - 1].max_end >= from) --fb;
+    } else {
+        fb = 0;
+    }
+    std::vector<Zone> old;
+    if (fb < blocks_.size()) {
+        size_t n = 0;
+        for (size_t b = fb; b < blocks_.size(); ++b) n += blocks_[b].z.size();
+        old.reserve(n);
+        for (size_t b = fb; b < blocks_.size(); ++b) old.insert(old.end(), blocks_[b].z.begin(), blocks_[b].z.end());
+        blocks_.resize(fb);
+        rebuild_index();
+    }
+
+    // Accepted zones are appended to the blocks as we go, so "previous" checks look at the real row tail.
+    auto last_zone = [&]() -> const Zone* { return blocks_.empty() ? nullptr : &blocks_.back().z.back(); };
+    auto is_dup_of_emitted = [&](const Zone& n) {
+        // Walk back over emitted zones that begin within tol (few).
+        int checked = 0;
+        for (size_t b = blocks_.size(); b-- > 0 && checked < 16;) {
+            const auto& v = blocks_[b].z;
+            for (size_t k = v.size(); k-- > 0 && checked < 16; ++checked) {
+                if (v[k].end < sat_sub(n.begin, tol) && v[k].begin < sat_sub(n.begin, tol)) return false;
+                if (dup_of(v[k], n, tol)) return true;
+            }
+        }
+        return false;
+    };
+    size_t i = 0, j = 0;
+    while (i < old.size() || j < batch.size()) {
+        if (j >= batch.size() || (i < old.size() && !zone_less(batch[j], old[i]))) {
+            append_unchecked(old[i++]);
+            continue;
+        }
+        const Zone& n = batch[j++];
+        bool dup = is_dup_of_emitted(n);
+        for (size_t k = i; !dup && k < old.size() && old[k].begin <= sat_add(n.begin, tol); ++k)
+            if (dup_of(old[k], n, tol)) dup = true;
+        if (dup) {
+            dups.push_back(n);
+            continue;
+        }
+        const Zone* prev = last_zone();
+        bool conflict = (prev && overlaps(*prev, n)) || (i < old.size() && overlaps(old[i], n));
+        if (conflict) {
+            conflicts.push_back(n);
+            continue;
+        }
+        append_unchecked(n);
+    }
+    batch.clear();
+}
+
+ZoneLane::AddResult ZoneLane::try_insert(const Zone& z, int64_t tol) {
+    if (empty()) {
+        append_unchecked(z);
+        return AddResult::Appended;
+    }
+    // Duplicate check over zones beginning within tol.
+    for (Pos p = lower_bound_begin(sat_sub(z.begin, tol)); valid(p); next(p)) {
+        const Zone& o = at(p);
+        if (o.begin > sat_add(z.begin, tol)) break;
+        if (dup_of(o, z, tol)) return AddResult::Duplicate;
+    }
+    // Insertion position by (begin, end).
+    Pos p = lower_bound_begin(z.begin);
+    while (valid(p) && at(p).begin == z.begin && at(p).end < z.end) next(p);
+    if (valid(p) && overlaps(at(p), z)) return AddResult::Conflict;
+    if (!may_overlap_) {
+        Pos q = p;
+        if (!(q == begin_pos())) {
+            prev(q);
+            if (valid(q) && overlaps(at(q), z)) return AddResult::Conflict;
+        }
+    } else {
+        // Overlapping row: any earlier zone may still extend over z.
+        for (Pos q = lower_bound_begin(sat_sub(z.begin, max_dur_)); valid(q) && !(q == p); next(q))
+            if (overlaps(at(q), z)) return AddResult::Conflict;
+    }
+    if (!valid(p)) {
+        append_unchecked(z);
+        return AddResult::Appended;
+    }
+    Block& b = blocks_[p.block];
+    b.z.insert(b.z.begin() + p.idx, z);
+    if (b.z.size() > 2 * kBlockZones) {
+        Block tail;
+        tail.z.assign(b.z.begin() + kBlockZones, b.z.end());
+        b.z.resize(kBlockZones);
+        recompute_block(tail);
+        blocks_.insert(blocks_.begin() + p.block + 1, std::move(tail));
+    }
+    recompute_block(blocks_[p.block]);
+    rebuild_index();
+    return AddResult::Appended;
+}
+
+bool ZoneLane::contains_dup(const Zone& z, int64_t tol) const {
+    for (Pos p = lower_bound_begin(sat_sub(z.begin, tol)); valid(p); next(p)) {
+        const Zone& o = at(p);
+        if (o.begin > sat_add(z.begin, tol)) break;
+        if (dup_of(o, z, tol)) return true;
+    }
+    return false;
+}
+
+void ZoneLane::force_insert(const Zone& z) {
+    if (try_insert(z, -1) == AddResult::Appended) return;
+    may_overlap_ = true;
+    if (empty()) {
+        append_unchecked(z);
+        return;
+    }
+    Pos p = lower_bound_begin(z.begin);
+    while (valid(p) && at(p).begin == z.begin && at(p).end < z.end) next(p);
+    if (!valid(p)) {
+        append_unchecked(z);
+        return;
+    }
+    Block& b = blocks_[p.block];
+    b.z.insert(b.z.begin() + p.idx, z);
+    if (b.z.size() > 2 * kBlockZones) {
+        Block tail;
+        tail.z.assign(b.z.begin() + kBlockZones, b.z.end());
+        b.z.resize(kBlockZones);
+        recompute_block(tail);
+        blocks_.insert(blocks_.begin() + p.block + 1, std::move(tail));
+    }
+    recompute_block(blocks_[p.block]);
+    rebuild_index();
+}
+
+bool ZoneLane::pop_front_block(std::vector<Zone>* out) {
+    if (blocks_.empty()) return false;
+    if (out) out->insert(out->end(), blocks_.front().z.begin(), blocks_.front().z.end());
+    blocks_.erase(blocks_.begin());
+    rebuild_index();
+    return true;
+}
+
+void ZoneLane::clear() {
+    blocks_.clear();
+    block_start_.clear();
+    pending.clear();
+    size_ = 0;
+    max_dur_ = 0;
+    may_overlap_ = false;
+}
+
+}  // namespace svkt::reader

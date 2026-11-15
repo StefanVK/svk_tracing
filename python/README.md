@@ -1,0 +1,162 @@
+# svkt (Python producer client)
+
+Pure-Python (>= 3.8, standard library only) producer for the SVKT tracing
+framework. It records zones, instants, counters, messages, frames and
+program-flow arrows into a shared multi-tier in-memory history, streams them
+live to the SVKT viewer over TCP, and saves snapshots as native `.svkt` files
+or Chrome Trace Event JSON (Perfetto UI / chrome://tracing). Wire format:
+`docs/PROTOCOL.md`; component design: `docs/DESIGN.md` section 5.
+
+```python
+import svkt
+
+svkt.init(process_name="inspection")            # TCP 47474 (+15 probing), discovery on
+
+with svkt.zone("load_image", path=p) as z:      # kwargs become args
+    img = load(p)
+    z.arg("bytes", len(img))
+
+@svkt.traced                                     # sync and async functions
+def detect(img): ...
+
+@svkt.traced("infer", level=svkt.IMPORTANT)
+async def infer(img): ...
+
+svkt.instant("trigger", level=svkt.IMPORTANT, line=3)
+svkt.plot("queue_depth", q.qsize())
+svkt.message("camera reconnected", level=svkt.CRITICAL)
+svkt.frame("camera0")
+
+fid = svkt.new_flow_id()                         # program flow across threads/processes
+with svkt.zone("enqueue") as z:
+    z.flow_begin(fid)
+    queue.put((img, fid))
+# ... elsewhere:
+with svkt.zone("process") as z:
+    z.flow_end(fid)
+
+svkt.save()                                      # <temp>/svkt/<process>_<pid>_<UTC>.svkt
+svkt.export_chrome_json("trace.json")
+```
+
+Everything is a cheap no-op before `init()` and after `shutdown()`.
+
+## API
+
+| Function | Notes |
+|---|---|
+| `init(process_name=None, port=47474, **options)` | Starts recording + the `svkt-server` thread. Options: `bind_address` ("0.0.0.0"), `port_range` (16), `port=0` (ephemeral), `enable_server`, `enable_discovery`, `tiers`, `min_level`, `stream_interval_ms`, `max_live_records`, `allow_remote_save`, `allow_remote_save_from_network`, `save_directory`, `save_max_files`, `save_max_bytes`. Returns False if already active. |
+| `shutdown()` | Sends remaining live data + Goodbye, stops the server, removes the registry file. Also registered with `atexit`. |
+| `zone(name, level=NORMAL, color=0, **args)` | Context manager (`with` / `async with`). Methods: `arg(k, v)`, `set_name(n)`, `flow_begin/step/end(fid)` (all chainable). Exceptions escaping the block are recorded as arg `exception` (`"ValueError: msg"`) and re-raised. |
+| `traced` / `traced("name", level=..., color=...)` | Decorator for sync and `async def` functions (generator functions are returned unchanged). |
+| `instant`, `plot`, `message`, `frame` | Point events, counters, log text (`LoggingHandler` forwards `logging`), frame boundaries. |
+| `flow_begin(fid=None, name=None)`, `flow_step`, `flow_end` | Standalone flow points bound to the innermost open zone of the current context. `flow_begin()` without an id creates one and returns it. |
+| `new_flow_id()` | PROTOCOL 5.4 normative formula (`splitmix64(instance_id) + counter * 0x9E3779B97F4A7C15`). |
+| `save(path=None)`, `export_chrome_json(path)` | Snapshots of all tiers + open zones + clock log; run on the calling thread. |
+| `wsgi_middleware(app)` | One zone per request (method, path, query, status, remote_addr). Flask: `app.wsgi_app = svkt.wsgi_middleware(app.wsgi_app)`. Header `X-SVKT-Flow: <id>` ends that flow in the request zone. |
+| `set_thread_name`, `set_min_level`, `stats()`, `port()`, `is_active()` | |
+
+Levels: `DETAIL` (0), `NORMAL` (1, default), `IMPORTANT` (2), `CRITICAL` (3).
+
+Args: `bool`, `int` (i64, u64; larger integers become strings), `float`, `str`;
+anything else is stored as `str(value)`. Names, strings and messages are
+truncated to 4096 UTF-8 bytes on a code-point boundary and flagged `TRUNCATED`;
+record bodies never exceed 65535 bytes (excess args are dropped, flagged).
+
+## How it works
+
+* **Shared tiers.** All threads write into one set of tiers (deques) with a
+  record budget each; default `[(100000, DETAIL), (50000, NORMAL), (25000, IMPORTANT)]`.
+  When tier *k* is full its oldest record is demoted to tier *k+1* if its level
+  qualifies, otherwise discarded (counted per thread for `TierCoverage`).
+  Application threads only do an atomic `deque.append` into an intake queue;
+  the server thread moves records into the tiers (background demotion) every
+  `stream_interval_ms`. Snapshots / streaming drain the intake first under the
+  tiers lock, so they never miss a record.
+* **Contexts and depth.** Threads get thread tracks. Each asyncio task gets its
+  own fiber track, created lazily on the task's first event and identified via
+  a `contextvars` variable holding `(weakref(task), fiber, tracer)`; a child
+  task sees its parent's value, notices the task mismatch and starts its own
+  fiber at depth 0 (parent recorded as `parent_track`). `@traced` coroutines
+  additionally record `FiberSlice`s (which OS thread ran the task, when).
+  Zone ends restore depth by assignment, so non-LIFO ends self-heal; a zone
+  ended on another thread is flagged `CROSS_CONTEXT`.
+* **Timestamps.** `time.perf_counter_ns()` (QPC on Windows, `CLOCK_MONOTONIC`
+  on Linux), `ns_per_tick = 1`. Clock samples are retained independent of any
+  consumer (init + 1/s for 60 s + 1/min ring of 1024) and sent on connect and
+  in every saved file. `clock_domain_id`: Linux boot_id, Windows
+  `MachineGuid-<boot time s>`.
+* **Server.** One consumer at a time (second one gets `Error{Busy}` unless the
+  first was silent > 5 s), heartbeat timeout 10 s, a connection whose sends
+  make no progress for 5 s *and* that sent nothing for 5 s is closed (a consumer
+  that still pings but stopped reading is kept and gets `Dropped` reports),
+  TCP keepalive, Windows `SO_EXCLUSIVEADDRUSE`. When a track's open zones are
+  all gone an empty OpenZone set is sent (PROTOCOL 5.1). On connect: Hello, clock log,
+  history (oldest tier first, TierCoverage, open zones), then live data.
+  Slow consumers get `Dropped` reports instead of stalling the application.
+  `SaveRequest`: loopback peers only by default, producer-chosen exclusive file
+  name `<process>_<pid>_<UTC yyyymmdd-hhmmss>[_<tag>].svkt/.json` in
+  `<temp>/svkt`, 1 in flight, >= 5 s apart, quota (50 files / 2 GiB).
+* **Discovery.** Multicast announcement every second (239.255.47.73:47473) and
+  a registry file `<temp>/svkt-registry/<instance_id>.ann` (deleted on exit).
+
+## Interop: viewing Python and C++ processes together
+
+Python and C++ producers speak the same protocol, so the viewer treats them
+alike:
+
+1. Start the processes normally. Each producer listens on the first free port
+   of 47474..47489 and announces itself (multicast + local registry), so the
+   viewer's Sources panel lists all of them; connect to each (or use
+   `svkt capture 127.0.0.1:47474 127.0.0.1:47475 -o session.svkt`).
+2. All processes on one machine report the same `clock_domain_id` and use the
+   system monotonic clock (Python: `perf_counter_ns`, which is QPC /
+   `CLOCK_MONOTONIC`; C++: TSC calibrated against the same clock), so the
+   viewer puts them on one timeline without offset estimation. Processes on
+   other machines are aligned with Ping/Pong.
+3. Connect work across processes with flow ids: create one with
+   `svkt.new_flow_id()` (Python) / `svkt::new_flow_id()` (C++), call
+   `flow_begin(fid)` in the sending zone, transmit the id inside your own IPC
+   message (e.g. the `X-SVKT-Flow` HTTP header understood by
+   `svkt.wsgi_middleware`, a field in a ZeroMQ/gRPC message, ...), and call
+   `flow_end(fid)` in the receiving zone. The viewer draws the arrow across
+   process groups. Ids from the normative formula do not collide between
+   processes (instance ids are random).
+4. A saved viewer session stores every process as its own stream in one `.svkt`
+   file; each process can also save its own snapshot (`svkt.save()` or the
+   viewer's "save on producer").
+
+## Overhead and memory
+
+Retained records are Python tuples: ~210 bytes per static-name zone, ~440
+bytes with two args. The default tiers (175k records) therefore use roughly
+35-80 MB when full; size `tiers` to your budget.
+
+Measured by `tests/test_overhead.py` (static-name zone enter+exit, CPython,
+desktop x86-64): about 2.7-3 µs per zone, ~5 µs with two kwargs args,
+~0.5-0.7 µs per zone while tracing is not initialised. Use `level=svkt.DETAIL`
+plus `set_min_level()` for very hot code, or `@svkt.traced` on coarser
+functions.
+
+## Examples and tests
+
+```
+python examples/wsgi_server.py [--selftest]
+python examples/asyncio_example.py --seconds 10
+cd python && python -m unittest discover -s tests -v
+```
+
+The tests contain an independent pure-Python reference consumer/decoder
+(`tests/svkt_decoder.py`) that connects over TCP (127.0.0.1, ephemeral ports;
+discovery disabled except in the discovery test, which uses a temp registry and
+loopback unicast), decodes and validates every message, and reads `.svkt` files.
+
+## Limitations
+
+* The GIL: the server thread's encoding work (~4 µs per record, e.g. ~0.4 s
+  for a 100k-record history sent on connect) competes with application
+  threads for the interpreter. Application threads never block on the network.
+* Forked children have tracing disabled until they call `init()` again.
+* `FiberSlice` records are only produced by `@traced` coroutines (asyncio has
+  no portable hook for task resumption); zones inside any task still land on
+  that task's fiber track.

@@ -1,0 +1,1239 @@
+// Timeline drawing: ruler, overview, rows (process headers, frames, tracks, lanes, fibers, counters), shading,
+// flows and tooltips. Everything iterates only what is visible; see the LOD notes in timeline.hpp.
+#include "timeline.hpp"
+
+#include "timeline_util.hpp"
+
+#include <imgui_internal.h>
+#include <svkt/reader/platform.hpp>
+
+#include <algorithm>
+#include <cinttypes>
+#include <cmath>
+#include <cstdio>
+#include <unordered_set>
+
+namespace svkt::viewer {
+
+using namespace svkt::reader;
+
+namespace {
+
+constexpr ImU32 kTextCol = IM_COL32(230, 230, 230, 255);
+constexpr ImU32 kDimText = IM_COL32(150, 150, 160, 255);
+constexpr ImU32 kSelCol = IM_COL32(255, 214, 0, 255);
+
+bool in_rect(const ImVec2& p, float x0, float y0, float x1, float y1) {
+    return p.x >= x0 && p.x < x1 && p.y >= y0 && p.y < y1;
+}
+
+void draw_arrow_icon(ImDrawList* dl, float x, float y, float sz, bool open, ImU32 col) {
+    if (open) dl->AddTriangleFilled(ImVec2(x, y - sz * 0.3f), ImVec2(x + sz, y - sz * 0.3f), ImVec2(x + sz * 0.5f, y + sz * 0.45f), col);
+    else dl->AddTriangleFilled(ImVec2(x + sz * 0.15f, y - sz * 0.5f), ImVec2(x + sz * 0.15f, y + sz * 0.5f), ImVec2(x + sz * 0.85f, y), col);
+}
+
+void dashed_hline(ImDrawList* dl, float x0, float x1, float y, ImU32 col, float dash = 5, float gap = 4) {
+    for (float x = x0; x < x1; x += dash + gap) dl->AddLine(ImVec2(x, y), ImVec2(std::min(x + dash, x1), y), col);
+}
+
+void text_at(ImDrawList* dl, float x, float y, ImU32 col, std::string_view s) {
+    dl->AddText(ImVec2(x, y), col, s.data(), s.data() + s.size());
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------------------------------------------
+// Frame orchestration
+// ---------------------------------------------------------------------------------------------------------------
+void Timeline::draw(const ImVec2& size) {
+    const uint64_t t_begin = monotonic_ns();
+    ++frame_;
+    if (frame_ == 0) frame_ = 1;
+    selection_changed_ = false;
+    hover_ = Hover{};
+    stats_ = DrawStats{};
+    ensure_groups();
+    update_origin();
+
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const float fs = ImGui::GetFontSize();
+    lane_h_ = std::round(fs + 6);
+    header_h_ = std::round(fs + 5);
+    proc_h_ = std::round(fs * 1.75f + 8);
+    frame_h_ = std::round(fs + 3);
+    counter_h_ = std::round(fs * 3.2f);
+    label_w_ = std::clamp(label_w_, fs * 8, std::max(fs * 8, size.x * 0.5f));
+
+    const ImVec2 p0 = ImGui::GetCursorScreenPos();
+    const float scrollbar = style.ScrollbarSize;
+    area_x0_ = p0.x + label_w_;
+    area_w_ = std::max(50.0f, size.x - label_w_ - scrollbar);
+
+    const bool have_data = m_.timeline_first() <= m_.timeline_last();
+    step_animation();
+    if (have_data) {
+        if (!have_view_ || (auto_fit_ && !user_navigated_ && !animating_ && !follow_live)) fit_all(false);
+        if (follow_live && !animating_) {
+            const int64_t now = m_.any_live() ? m_.timeline_now() : m_.timeline_last();
+            int64_t span = view_end() - start_;
+            if (!user_navigated_) {
+                // Until the user zooms: show all data, growing up to a 10 s window that then scrolls.
+                const int64_t extent = sat_sub(now, m_.timeline_first());
+                span = std::clamp<int64_t>(extent + extent / 20, 1000000, 10000000000ll);
+                npp_ = double(span) / std::max(1.0f, area_w_);
+            }
+            start_ = sat_sub(sat_add(now, span / 50), span);
+        }
+    }
+
+    ImDrawList* wdl = ImGui::GetWindowDrawList();
+    const float ruler_h = std::round(fs * 2.45f);  // tick labels on top, cursor / range readouts below
+    const float ov_h = std::round(fs * 0.75f);
+    // Top-left corner: span and cursor readout.
+    {
+        wdl->AddRectFilled(p0, ImVec2(area_x0_, p0.y + ruler_h + ov_h), IM_COL32(28, 30, 36, 255));
+        std::string span = "view " + format_duration(view_end() - start_);
+        text_at(wdl, p0.x + 6, p0.y + (ruler_h - fs) * 0.5f, kDimText, span);
+        if (range_valid_) {
+            std::string r = "range " + format_duration(range_t1_ - range_t0_);
+            text_at(wdl, p0.x + 6, p0.y + ruler_h - 2, IM_COL32(120, 180, 255, 255), r);
+        }
+    }
+    draw_ruler(wdl, ImVec2(area_x0_, p0.y), area_w_, ruler_h);
+    draw_overview(wdl, ImVec2(area_x0_, p0.y + ruler_h), area_w_, ov_h);
+
+    // ---- tracks (scrolling child) ----
+    ImGui::SetCursorScreenPos(ImVec2(p0.x, p0.y + ruler_h + ov_h));
+    const float child_h = std::max(10.0f, size.y - ruler_h - ov_h);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 0));
+    ImGui::BeginChild("##tracks", ImVec2(size.x, child_h), ImGuiChildFlags_None,
+                      ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_AlwaysVerticalScrollbar |
+                          ImGuiWindowFlags_NoNavInputs);
+    build_layout();
+    const ImVec2 wpos = ImGui::GetWindowPos();
+    float scroll = ImGui::GetScrollY();
+    // Reveal a track (selection from a panel) by scrolling it into view.
+    if (reveal_track_ != kNone) {
+        if (reveal_track_ < geom_.size() && geom_[reveal_track_].frame == frame_) {
+            const float y = geom_[reveal_track_].header_y;
+            if (y < scroll + lane_h_ || y > scroll + child_h - lane_h_ * 2) {
+                scroll = std::max(0.0f, y - child_h * 0.3f);
+                ImGui::SetScrollY(scroll);
+            }
+        }
+        reveal_track_ = kNone;
+    }
+    content_top_screen_ = wpos.y - scroll;
+    view_y0_ = scroll;
+    view_y1_ = scroll + child_h;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float clip_y0 = wpos.y, clip_y1 = wpos.y + child_h;
+    const float area_x1 = area_x0_ + area_w_;
+    // Hit tests of timeline content only count while the mouse is really over the (unobstructed) timeline area;
+    // zones extending left of the view would otherwise be "hovered" through the label column.
+    const bool child_hovered = ImGui::IsWindowHovered();
+    mouse_x_ = ImGui::GetIO().MousePos.x;
+    mouse_y_ = ImGui::GetIO().MousePos.y;
+    if (!child_hovered || mouse_x_ < area_x0_ || mouse_x_ >= area_x1 || mouse_y_ < clip_y0 || mouse_y_ >= clip_y1)
+        mouse_x_ = mouse_y_ = -1e9f;
+
+    // Visible rows: binary search the first row ending below the top of the viewport.
+    auto first = std::lower_bound(rows_.begin(), rows_.end(), view_y0_,
+                                  [](const Row& r, float y) { return r.y + r.h < y; });
+    std::vector<uint32_t> shade_tracks;
+    for (auto it = first; it != rows_.end() && it->y < view_y1_; ++it) {
+        const Row& r = *it;
+        const float y = content_top_screen_ + r.y;
+        ++stats_.rows_drawn;
+        // Timeline area.
+        dl->PushClipRect(ImVec2(area_x0_, clip_y0), ImVec2(area_x1, clip_y1), true);
+        draw_row_content(dl, r, y);
+        dl->PopClipRect();
+        // Label column.
+        dl->PushClipRect(ImVec2(wpos.x, clip_y0), ImVec2(area_x0_, clip_y1), true);
+        draw_row_label(dl, r, wpos.x, y, label_w_);
+        dl->PopClipRect();
+        if ((r.type == RowType::TrackHeader || r.type == RowType::Lane) &&
+            (shade_tracks.empty() || shade_tracks.back() != r.track))
+            shade_tracks.push_back(r.track);
+    }
+    // Shading of dropped / reduced-detail / evicted ranges over each visible track block.
+    dl->PushClipRect(ImVec2(area_x0_, clip_y0), ImVec2(area_x1, clip_y1), true);
+    for (uint32_t ti : shade_tracks) {
+        const TrackGeom& g = geom_[ti];
+        const float y0 = content_top_screen_ + g.header_y - header_h_ * 0.5f;
+        const size_t over = settings.max_depth_shown > 0 ? 0 : m_.track(ti).overflow_lanes().size();
+        const float y1 = content_top_screen_ + g.lanes_y + lane_h_ * float(g.collapsed ? 0 : g.lanes) +
+                         lane_h_ * float(g.collapsed ? 0 : over);
+        draw_track_shading(dl, ti, y0, y1);
+    }
+    // Range selection and flash marker.
+    if (range_valid_) {
+        const float xa = x_of(range_t0_), xb = x_of(range_t1_);
+        dl->AddRectFilled(ImVec2(xa, clip_y0), ImVec2(std::max(xb, xa + 1), clip_y1), IM_COL32(80, 150, 255, 36));
+        dl->AddLine(ImVec2(xa, clip_y0), ImVec2(xa, clip_y1), IM_COL32(110, 170, 255, 200));
+        dl->AddLine(ImVec2(xb, clip_y0), ImVec2(xb, clip_y1), IM_COL32(110, 170, 255, 200));
+    }
+    if (flash_until_ns_ > monotonic_ns()) {
+        const float x = x_of(flash_t_);
+        dl->AddLine(ImVec2(x, clip_y0), ImVec2(x, clip_y1), IM_COL32(255, 120, 60, 230), 2.0f);
+    }
+    draw_flows(dl, content_top_screen_);
+    // Cursor line.
+    if (mouse_x_ >= area_x0_ && mouse_x_ < area_x1)
+        dl->AddLine(ImVec2(mouse_x_, clip_y0), ImVec2(mouse_x_, clip_y1), IM_COL32(255, 255, 255, 60));
+    dl->PopClipRect();
+
+    if (rows_.empty()) {
+        const char* msg = m_.streams().empty() ? "No data. Open a .svkt file (File > Open, or drop it here) or connect to a producer."
+                                               : "Loading...";
+        text_at(dl, area_x0_ + 20, wpos.y + 20, kDimText, msg);
+    }
+
+    handle_input(ImVec2(area_x0_, clip_y0), ImVec2(area_x1, clip_y1), child_hovered);
+
+    ImGui::SetCursorPos(ImVec2(0, content_h_));
+    ImGui::Dummy(ImVec2(1, 1));
+    ImGui::EndChild();
+    ImGui::PopStyleVar(2);
+
+    // Zone context menu.
+    if (open_ctx_) {
+        ImGui::OpenPopup("##zone_ctx");
+        open_ctx_ = false;
+    }
+    if (ImGui::BeginPopup("##zone_ctx")) {
+        const Zone* z = m_.resolve(ctx_ref_);
+        if (!z) {
+            ImGui::TextDisabled("zone no longer available");
+        } else {
+            std::string name(m_.zone_name(*z));
+            ImGui::TextUnformatted(name.c_str());
+            ImGui::Separator();
+            if (ImGui::MenuItem("Select")) select(ctx_ref_, false);
+            if (ImGui::MenuItem("Zoom to zone")) zoom_to_zone(ctx_ref_, true);
+            if (ImGui::MenuItem("Set range to zone")) {
+                const Stream& s = m_.stream(m_.track(ctx_ref_.track).stream);
+                set_range(s.to_timeline(z->begin), z->end == kTimeMax ? stream_now(s) : s.to_timeline(z->end));
+            }
+            if (ImGui::MenuItem("Find all with this name")) find_request_ = name;
+            if (ImGui::MenuItem("Copy name")) ImGui::SetClipboardText(name.c_str());
+        }
+        ImGui::EndPopup();
+    }
+    if (!ImGui::IsPopupOpen("##zone_ctx")) draw_tooltip();
+    stats_.ms = double(monotonic_ns() - t_begin) / 1e6;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Ruler and overview
+// ---------------------------------------------------------------------------------------------------------------
+void Timeline::draw_ruler(ImDrawList* dl, const ImVec2& p0, float w, float h) {
+    const float x1 = p0.x + w;
+    dl->AddRectFilled(p0, ImVec2(x1, p0.y + h), IM_COL32(28, 30, 36, 255));
+    dl->AddLine(ImVec2(p0.x, p0.y + h - 1), ImVec2(x1, p0.y + h - 1), IM_COL32(70, 72, 80, 255));
+    if (origin_ == kTimeMax) return;
+    const float fs = ImGui::GetFontSize();
+    // Pick a step whose labels fit.
+    int64_t step = nice_time_step(npp_, 80);
+    for (int i = 0; i < 4; ++i) {
+        const std::string sample = format_axis_time(sat_sub(view_end(), origin_), step);
+        const float lw = ImGui::CalcTextSize(sample.c_str()).x + fs * 1.5f;
+        if (double(step) / npp_ >= lw) break;
+        step = nice_time_step(npp_, lw);
+    }
+    int64_t mantissa = step;
+    while (mantissa >= 10) mantissa /= 10;
+    const int64_t minor = mantissa == 2 ? step / 4 : step / 5;
+    dl->PushClipRect(p0, ImVec2(x1, p0.y + h), true);
+    const int64_t rel0 = sat_sub(start_, origin_);
+    // First tick at or before the left edge (floor division that works for negative values).
+    auto floor_div = [](int64_t a, int64_t b) { return a / b - ((a % b != 0) && ((a < 0) != (b < 0))); };
+    if (minor > 0 && double(minor) / npp_ >= 5) {
+        int64_t k = floor_div(rel0, minor);
+        for (int i = 0; i < 2000; ++i, ++k) {
+            const int64_t rel = k * minor;
+            const float x = x_of(sat_add(origin_, rel));
+            if (x > x1) break;
+            dl->AddLine(ImVec2(x, p0.y + h - 5), ImVec2(x, p0.y + h - 1), IM_COL32(110, 110, 120, 255));
+        }
+    }
+    int64_t k = floor_div(rel0, step);
+    for (int i = 0; i < 500; ++i, ++k) {
+        const int64_t rel = k * step;
+        const float x = x_of(sat_add(origin_, rel));
+        if (x > x1 + 200) break;
+        dl->AddLine(ImVec2(x, p0.y + h * 0.35f), ImVec2(x, p0.y + h - 1), IM_COL32(170, 170, 180, 255));
+        if (x < p0.x) continue;  // label of a tick left of the area would only be partially visible
+        const std::string label = format_axis_time(rel, step);
+        text_at(dl, x + 4, p0.y + 2, kTextCol, label);
+    }
+    if (range_valid_) {
+        const float xa = x_of(range_t0_), xb = x_of(range_t1_);
+        dl->AddRectFilled(ImVec2(xa, p0.y), ImVec2(std::max(xb, xa + 1), p0.y + h), IM_COL32(80, 150, 255, 70));
+        const std::string d = format_duration_precise(range_t1_ - range_t0_);
+        const float tw = ImGui::CalcTextSize(d.c_str()).x;
+        const float tx = std::clamp((xa + xb - tw) * 0.5f, p0.x + 2, x1 - tw - 2);
+        dl->AddRectFilled(ImVec2(tx - 3, p0.y + h - fs - 3), ImVec2(tx + tw + 3, p0.y + h - 1), IM_COL32(40, 70, 130, 230), 3);
+        text_at(dl, tx, p0.y + h - fs - 2, IM_COL32(255, 255, 255, 255), d);
+    }
+    // Cursor time readout.
+    const ImVec2 mp = ImGui::GetIO().MousePos;
+    if (mp.x >= p0.x && mp.x < x1 && mp.y >= p0.y && ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows)) {
+        const std::string t = format_axis_time(sat_sub(t_of(mp.x), origin_), std::max<int64_t>(1, int64_t(npp_)));
+        const float tw = ImGui::CalcTextSize(t.c_str()).x;
+        const float tx = std::clamp(mp.x - tw * 0.5f, p0.x, x1 - tw);
+        dl->AddRectFilled(ImVec2(tx - 3, p0.y + h - fs - 3), ImVec2(tx + tw + 3, p0.y + h - 1), IM_COL32(60, 60, 70, 240), 3);
+        text_at(dl, tx, p0.y + h - fs - 2, IM_COL32(255, 255, 255, 255), t);
+        if (mp.y < p0.y + h) {
+            const int64_t local = static_cast<int64_t>(monotonic_ns());
+            const int64_t wall = sat_add(t_of(mp.x), sat_sub(static_cast<int64_t>(realtime_ns()), local));
+            ImGui::SetTooltip("t = %s\nwall clock (approx.) %s\norigin = first event on the timeline", t.c_str(),
+                              format_wallclock_utc(wall).c_str());
+        }
+    }
+    dl->PopClipRect();
+}
+
+void Timeline::draw_overview(ImDrawList* dl, const ImVec2& p0, float w, float h) {
+    const float x1 = p0.x + w;
+    dl->AddRectFilled(p0, ImVec2(x1, p0.y + h), IM_COL32(20, 21, 26, 255));
+    int64_t f = m_.timeline_first(), l = m_.timeline_last();
+    if (f > l) return;
+    if (m_.any_live()) l = std::max(l, m_.timeline_now());
+    f = std::min(f, start_);
+    l = std::max(l, view_end());
+    const double span = std::max(1.0, double(sat_sub(l, f)));
+    auto ox = [&](int64_t t) { return p0.x + float(double(sat_sub(t, f)) / span * double(w)); };
+    // Per-process extents.
+    const size_t n = std::max<size_t>(1, m_.streams().size());
+    const float lh = std::max(1.0f, (h - 2) / float(n));
+    for (size_t i = 0; i < m_.streams().size(); ++i) {
+        const Stream& s = m_.stream(static_cast<uint32_t>(i));
+        if (s.first_ns() > s.last_ns()) continue;
+        const float y = p0.y + 1 + lh * float(i);
+        dl->AddRectFilled(ImVec2(ox(s.to_timeline(s.first_ns())), y), ImVec2(ox(s.to_timeline(s.last_ns())) + 1, y + std::max(1.0f, lh - 1)),
+                          col32(stream_color(static_cast<uint32_t>(i)), 150));
+    }
+    const float va = ox(start_), vb = ox(view_end());
+    dl->AddRectFilled(ImVec2(va, p0.y), ImVec2(std::max(vb, va + 2), p0.y + h), IM_COL32(255, 255, 255, 40));
+    dl->AddRect(ImVec2(va, p0.y), ImVec2(std::max(vb, va + 2), p0.y + h), IM_COL32(255, 255, 255, 160));
+    // Click / drag to move the view.
+    ImGui::SetCursorScreenPos(p0);
+    ImGui::InvisibleButton("##overview", ImVec2(w, h));
+    if (ImGui::IsItemActive()) {
+        const int64_t t = sat_add(f, static_cast<int64_t>((ImGui::GetIO().MousePos.x - p0.x) / w * span));
+        const int64_t half = (view_end() - start_) / 2;
+        start_ = sat_sub(t, half);
+        user_navigated_ = true;
+        follow_live = false;
+        animating_ = false;
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Overview: click or drag to move the view");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Row labels (left column)
+// ---------------------------------------------------------------------------------------------------------------
+void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, float w) {
+    const float fs = ImGui::GetFontSize();
+    const Stream& s = m_.stream(r.stream);
+    GroupState& g = groups_[r.stream];
+    // Left click on a label toggles its collapse state; returns true on that click.
+    auto button = [&](const char* kind, uint32_t id, float h) {
+        ImGui::SetCursorScreenPos(ImVec2(x0, y));
+        ImGui::PushID(kind);
+        ImGui::PushID(static_cast<int>(id));
+        const bool clicked = ImGui::InvisibleButton("##lbl", ImVec2(w, std::max(1.0f, h)));
+        ImGui::PopID();
+        ImGui::PopID();
+        return clicked;
+    };
+    const float ty = r.type == RowType::ProcHeader ? y + 3 : y + (r.h - fs) * 0.5f;
+    switch (r.type) {
+        case RowType::ProcHeader: {
+            const uint32_t pc = stream_color(r.stream);
+            dl->AddRectFilled(ImVec2(x0, y), ImVec2(x0 + w, y + r.h), col32(scale_rgb(pc, 0.35f), 255));
+            dl->AddRectFilled(ImVec2(x0, y), ImVec2(x0 + 4, y + r.h), col32(pc));
+            draw_arrow_icon(dl, x0 + 8, ty + fs * 0.5f, fs * 0.6f, !g.collapsed, kTextCol);
+            {
+                // Second line: host and size.
+                std::string sub = s.info.host_name.empty() ? std::string() : s.info.host_name + "  ";
+                sub += format_count(s.zone_count()) + " zones";
+                text_at(dl, x0 + 10 + fs * 0.8f, ty + fs + 1, kDimText, sub);
+            }
+            char pid[32];
+            std::snprintf(pid, sizeof(pid), "  %u", s.info.pid);
+            std::string name = s.info.process_name.empty() ? std::string("<unknown process>") : s.info.process_name;
+            text_at(dl, x0 + 10 + fs * 0.8f, ty, IM_COL32(255, 255, 255, 255), name);
+            const float nw = ImGui::CalcTextSize(name.c_str()).x;
+            text_at(dl, x0 + 10 + fs * 0.8f + nw, ty, kDimText, pid);
+            if (button("proc", r.stream, r.h)) g.collapsed = !g.collapsed;
+            const bool hovered = ImGui::IsItemHovered();
+            ImGui::PushID(static_cast<int>(r.stream));
+            if (hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Right)) ImGui::OpenPopup("##proc_ctx");
+            if (hovered && !ImGui::IsPopupOpen("##proc_ctx")) {
+                hover_ = Hover{};
+                hover_.kind = Hover::Kind::ProcessHeader;
+                hover_.stream = r.stream;
+            }
+            if (ImGui::BeginPopup("##proc_ctx")) {
+                ImGui::TextUnformatted(s.display_name().c_str());
+                ImGui::Separator();
+                if (ImGui::MenuItem(g.collapsed ? "Expand" : "Collapse")) g.collapsed = !g.collapsed;
+                if (ImGui::MenuItem("Collapse all threads"))
+                    for (uint32_t ti : s.tracks()) track_collapsed_[ti] = 1;
+                if (ImGui::MenuItem("Expand all threads"))
+                    for (uint32_t ti : s.tracks()) track_collapsed_[ti] = 0;
+                if (ImGui::MenuItem("Move up")) move_stream(r.stream, -1);
+                if (ImGui::MenuItem("Move down")) move_stream(r.stream, +1);
+                if (ImGui::MenuItem("Hide")) g.visible = false;
+                ImGui::Separator();
+                double off_us = double(s.user_offset_ns) / 1e3;
+                ImGui::SetNextItemWidth(fs * 10);
+                if (ImGui::DragScalar("time offset (us)", ImGuiDataType_Double, &off_us, float(std::max(0.001, npp_ / 1e3))))
+                    m_.set_user_offset(r.stream, static_cast<int64_t>(std::llround(off_us * 1e3)));
+                if (ImGui::MenuItem("Reset time offset")) m_.set_user_offset(r.stream, 0);
+                ImGui::TextDisabled("Tip: Ctrl+drag the process header bar to shift it in time");
+                ImGui::EndPopup();
+            }
+            ImGui::PopID();
+            break;
+        }
+        case RowType::FrameSet: {
+            const FrameSet& fsx = s.frame_sets()[r.track];
+            std::string label = "frames: ";
+            label += m_.str(fsx.name);
+            text_at(dl, x0 + fs * 1.4f, ty, IM_COL32(200, 180, 120, 255), label);
+            break;
+        }
+        case RowType::TrackHeader: {
+            const Track& t = m_.track(r.track);
+            const bool open = !track_collapsed_[r.track];
+            draw_arrow_icon(dl, x0 + fs * 0.7f, y + r.h * 0.5f, fs * 0.55f, open, kDimText);
+            const std::string name = track_label(r.track);
+            text_at(dl, x0 + fs * 1.5f, ty, kTextCol, name);
+            std::string cnt = format_count(t.zone_count());
+            if (open && settings.max_depth_shown > 0 && t.lanes().size() > settings.max_depth_shown)
+                cnt = "+" + std::to_string(t.lanes().size() - settings.max_depth_shown + t.overflow_lanes().size()) + " rows  " + cnt;
+            const float cw = ImGui::CalcTextSize(cnt.c_str()).x;
+            const float nw = ImGui::CalcTextSize(name.c_str()).x;
+            if (fs * 1.5f + nw + cw + 12 < w) text_at(dl, x0 + w - cw - 6, ty, kDimText, cnt);
+            if (button("trk", r.track, r.h)) track_collapsed_[r.track] = open ? 1 : 0;
+            if (ImGui::IsItemHovered()) {
+                ImGui::BeginTooltip();
+                ImGui::Text("%s", name.c_str());
+                ImGui::TextDisabled("%s track 0x%" PRIx64 ", OS thread %" PRIu64, t.kind == proto::TrackKind::Thread ? "thread" : "custom",
+                                    t.id, t.os_thread_id);
+                ImGui::Text("%s zones, max depth %zu, %zu overflow rows", format_count(t.zone_count()).c_str(),
+                            t.lanes().size(), t.overflow_lanes().size());
+                if (!t.instants().empty()) ImGui::Text("%s instants", format_count(t.instants().size()).c_str());
+                if (!t.open_zones().empty()) ImGui::Text("%zu open zones", t.open_zones().size());
+                if (t.t_end != kTimeMax) ImGui::TextDisabled("thread ended at %s", format_axis_time(sat_sub(s.to_timeline(t.t_end), origin_), 1000).c_str());
+                uint64_t dropped = 0;
+                for (const auto& d : t.dropped()) dropped += d.count;
+                if (dropped) ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), "%s records dropped by the producer", format_count(dropped).c_str());
+                ImGui::TextDisabled("click to collapse / expand");
+                ImGui::EndTooltip();
+            }
+            break;
+        }
+        case RowType::Lane: {
+            if (r.lane < 0) {
+                const size_t rows = m_.track(r.track).overflow_lanes().size();
+                if (r.lane == -1) {
+                    char buf[48];
+                    std::snprintf(buf, sizeof(buf), rows > 1 ? "overflow (%zu rows)" : "overflow", rows);
+                    text_at(dl, x0 + fs * 1.5f, ty, IM_COL32(200, 120, 120, 255), buf);
+                }
+                const ImVec2 mp = ImGui::GetIO().MousePos;
+                if (ImGui::IsWindowHovered() && mp.x >= x0 && mp.x < x0 + w && mp.y >= y && mp.y < y + r.h)
+                    ImGui::SetTooltip("Overflow row: zones that overlapped a neighbour at their depth,\nCROSS_CONTEXT zones and zones deeper than the model limit.");
+            }
+            break;
+        }
+        case RowType::FiberHeader: {
+            draw_arrow_icon(dl, x0 + fs * 0.7f, y + r.h * 0.5f, fs * 0.55f, !g.fibers_collapsed, kDimText);
+            char buf[96];
+            std::snprintf(buf, sizeof(buf), "fibers (%zu in %zu rows)%s", g.fiber_life.size(), g.fiber_rows.size(),
+                          g.overcommitted ? " !" : "");
+            text_at(dl, x0 + fs * 1.5f, ty, IM_COL32(160, 200, 255, 255), buf);
+            if (button("fib", r.stream, r.h)) g.fibers_collapsed = !g.fibers_collapsed;
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Fiber / coroutine tracks, packed into at most %u rows by lifetime.%s", settings.max_fiber_rows,
+                                  g.overcommitted ? "\nMore fibers overlap than rows are available: some rows overlap." : "");
+            break;
+        }
+        case RowType::FiberRow: {
+            // Name of the fiber at the view centre (or the first visible one).
+            const auto& row = g.fiber_rows[r.track];
+            const int64_t c = sat_sub(sat_add(start_, (view_end() - start_) / 2), s.display_offset());
+            std::string label;
+            size_t visible = 0;
+            for (uint32_t ti : row) {
+                auto it = g.fiber_life.find(ti);
+                if (it == g.fiber_life.end()) continue;
+                const int64_t b = s.to_timeline(it->second.first), e = s.to_timeline(it->second.second);
+                if (e < start_ || b > view_end()) continue;
+                ++visible;
+                if (label.empty() || (it->second.first <= c && c <= it->second.second)) label = track_label(ti);
+            }
+            if (visible > 1) label += "  +" + std::to_string(visible - 1);
+            text_at(dl, x0 + fs * 1.5f, y + (lane_h_ - fs) * 0.5f, IM_COL32(170, 200, 240, 255), label);
+            break;
+        }
+        case RowType::CounterHeader: {
+            draw_arrow_icon(dl, x0 + fs * 0.7f, y + r.h * 0.5f, fs * 0.55f, !g.counters_collapsed, kDimText);
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "counters (%zu)", s.counters().size());
+            text_at(dl, x0 + fs * 1.5f, ty, IM_COL32(170, 230, 170, 255), buf);
+            if (button("ctr", r.stream, r.h)) g.counters_collapsed = !g.counters_collapsed;
+            break;
+        }
+        case RowType::Counter: {
+            const CounterSeries& c = s.counters()[r.track];
+            text_at(dl, x0 + fs * 1.5f, y + 3, kTextCol, m_.str(c.name));
+            char buf[96];
+            std::snprintf(buf, sizeof(buf), "%s .. %s", format_value(c.min_value()).c_str(), format_value(c.max_value()).c_str());
+            text_at(dl, x0 + fs * 1.5f, y + 3 + fs, kDimText, buf);
+            break;
+        }
+        case RowType::Gap: break;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Row contents (timeline area)
+// ---------------------------------------------------------------------------------------------------------------
+void Timeline::draw_row_content(ImDrawList* dl, const Row& r, float y) {
+    switch (r.type) {
+        case RowType::ProcHeader: draw_proc_header(dl, r, y); break;
+        case RowType::FrameSet: draw_frame_set(dl, r, y); break;
+        case RowType::TrackHeader: draw_track_header(dl, r, y); break;
+        case RowType::Lane: {
+            const Track& t = m_.track(r.track);
+            if (r.lane >= 0) {
+                if (static_cast<size_t>(r.lane) < t.lanes().size()) draw_lane(dl, t.lanes()[size_t(r.lane)], r.track, r.lane, y);
+                draw_open_zones(dl, r.track, r.lane, y);
+            } else {
+                const size_t oi = size_t(-1 - r.lane);
+                dl->AddRectFilled(ImVec2(area_x0_, y), ImVec2(area_x0_ + area_w_, y + r.h), IM_COL32(255, 80, 80, 10));
+                if (oi < t.overflow_lanes().size()) draw_lane(dl, t.overflow_lanes()[oi], r.track, r.lane, y);
+            }
+            break;
+        }
+        case RowType::FiberHeader:
+            dl->AddRectFilled(ImVec2(area_x0_, y), ImVec2(area_x0_ + area_w_, y + r.h), IM_COL32(60, 90, 140, 25));
+            break;
+        case RowType::FiberRow: draw_fiber_row(dl, r, y); break;
+        case RowType::CounterHeader:
+            dl->AddRectFilled(ImVec2(area_x0_, y), ImVec2(area_x0_ + area_w_, y + r.h), IM_COL32(60, 140, 60, 18));
+            break;
+        case RowType::Counter: draw_counter(dl, r, y); break;
+        case RowType::Gap: break;
+    }
+}
+
+void Timeline::draw_proc_header(ImDrawList* dl, const Row& r, float y) {
+    const Stream& s = m_.stream(r.stream);
+    const uint32_t pc = stream_color(r.stream);
+    const float x1 = area_x0_ + area_w_;
+    const float fs = ImGui::GetFontSize();
+    dl->AddRectFilled(ImVec2(area_x0_, y), ImVec2(x1, y + r.h), col32(scale_rgb(pc, 0.22f), 255));
+    // Data extent of this process.
+    if (s.first_ns() <= s.last_ns()) {
+        const float xa = x_of(s.to_timeline(s.first_ns())), xb = x_of(stream_now(s));
+        dl->AddRectFilled(ImVec2(xa, y + r.h - 4), ImVec2(std::max(xb, xa + 1), y + r.h - 1), col32(pc, 200));
+    }
+    // Header text: host, alignment, counts.
+    std::string info = s.info.host_name.empty() ? std::string() : s.info.host_name + "  |  ";
+    info += align_method_name(s.alignment.method);
+    if (s.alignment.approximate) info += " (approx.)";
+    if (s.user_offset_ns) info += "  offset " + format_duration_precise(s.user_offset_ns);
+    info += "  |  " + format_count(s.zone_count()) + " zones";
+    if (s.dropped_count()) info += "  |  " + format_count(s.dropped_count()) + " dropped";
+    if (s.live) info += "  |  LIVE";
+    text_at(dl, area_x0_ + 8, y + 3, IM_COL32(210, 210, 220, 255), info);
+    const float band0 = y + fs + 4, band1 = y + r.h - 4;  // message markers live between the text and the extent bar
+    // Message markers (clustered).
+    const int64_t off = s.display_offset();
+    const int64_t l0 = sat_sub(start_, off), l1 = sat_sub(view_end(), off);
+    const ImVec2 mp(mouse_x_, mouse_y_);
+    s.messages().for_each_cluster(l0, l1, std::max<int64_t>(1, static_cast<int64_t>(npp_ * 6)),
+                                  [&](const LogMessage& m0, int64_t tf, int64_t tl, uint64_t count) {
+        const float xa = x_of(sat_add(tf, off)), xb = x_of(sat_add(tl, off));
+        const float xm = (xa + xb) * 0.5f;
+        const uint32_t c = m0.color ? m0.color : level_color(m0.level);
+        const float sz = std::min(count > 1 ? 5.0f : 4.0f, (band1 - band0) * 0.7f);
+        dl->AddTriangleFilled(ImVec2(xm - sz, band0), ImVec2(xm + sz, band0), ImVec2(xm, band1), col32(c));
+        if (in_rect(mp, xm - sz - 1, band0 - 1, xm + sz + 1, band1 + 3)) {
+            hover_ = Hover{};
+            hover_.kind = count > 1 ? Hover::Kind::Messages : Hover::Kind::Message;
+            hover_.stream = r.stream;
+            hover_.message = m0;
+            hover_.count = count;
+            hover_.t0 = sat_add(tf, off);
+            hover_.t1 = sat_add(tl, off);
+        }
+    });
+    if (hover_.kind != Hover::Kind::Message && hover_.kind != Hover::Kind::Messages &&
+        in_rect(mp, area_x0_, y, x1, y + r.h)) {
+        hover_ = Hover{};
+        hover_.kind = Hover::Kind::ProcessHeader;
+        hover_.stream = r.stream;
+    }
+}
+
+void Timeline::draw_frame_set(ImDrawList* dl, const Row& r, float y) {
+    const Stream& s = m_.stream(r.stream);
+    const FrameSet& fset = s.frame_sets()[r.track];
+    const int64_t off = s.display_offset();
+    const int64_t l0 = sat_sub(start_, off), l1 = sat_sub(view_end(), off);
+    struct C {
+        int64_t t0, t1;
+        uint64_t count;
+    };
+    std::vector<C> cl;
+    fset.marks.for_each_cluster(sat_sub(l0, 1), l1, std::max<int64_t>(1, static_cast<int64_t>(npp_ * 3)),
+                                [&](const FrameMark&, int64_t tf, int64_t tl, uint64_t count) {
+        if (cl.size() < 8192) cl.push_back(C{tf, tl, count});
+    });
+    // Include the frame that starts before the view (so the first visible band is complete).
+    {
+        uint64_t i = fset.marks.lower_bound_index(l0);
+        if (i > 0 && (cl.empty() || cl.front().t0 >= l0)) {
+            const FrameMark& prev = fset.marks[i - 1];
+            cl.insert(cl.begin(), C{prev.t, prev.t, 1});
+        }
+    }
+    const float fs = ImGui::GetFontSize();
+    const ImVec2 mp(mouse_x_, mouse_y_);
+    for (size_t i = 0; i < cl.size(); ++i) {
+        const float xa = x_of(sat_add(cl[i].t0, off));
+        if (cl[i].count == 1 && i + 1 < cl.size()) {
+            const float xb = x_of(sat_add(cl[i + 1].t0, off));
+            const uint64_t idx = fset.marks.lower_bound_index(cl[i].t0);
+            const ImU32 band = (idx & 1) ? IM_COL32(200, 170, 90, 50) : IM_COL32(200, 170, 90, 22);
+            dl->AddRectFilled(ImVec2(xa, y + 1), ImVec2(xb, y + r.h - 1), band);
+            const int64_t dur = cl[i + 1].t0 - cl[i].t0;
+            if (xb - xa > fs * 3) {
+                const std::string d = format_duration(dur);
+                const float tw = ImGui::CalcTextSize(d.c_str()).x;
+                if (tw + 6 < xb - xa) text_at(dl, std::max(xa, area_x0_) + 3 + std::max(0.0f, (std::min(xb, area_x0_ + area_w_) - std::max(xa, area_x0_) - tw - 6) * 0.5f),
+                                              y + (r.h - fs) * 0.5f, IM_COL32(230, 210, 160, 255), d);
+            }
+            if (in_rect(mp, xa, y, xb, y + r.h)) {
+                hover_ = Hover{};
+                hover_.kind = Hover::Kind::Frame;
+                hover_.stream = r.stream;
+                hover_.index = r.track;
+                hover_.count = idx;
+                hover_.t0 = sat_add(cl[i].t0, off);
+                hover_.t1 = sat_add(cl[i + 1].t0, off);
+            }
+        } else if (cl[i].count > 1) {
+            const float xb = x_of(sat_add(cl[i].t1, off));
+            dl->AddRectFilled(ImVec2(xa, y + 2), ImVec2(std::max(xb, xa + 1), y + r.h - 2), IM_COL32(200, 170, 90, 90));
+        }
+        dl->AddLine(ImVec2(xa, y), ImVec2(xa, y + r.h), IM_COL32(220, 190, 110, 200));
+    }
+}
+
+void Timeline::draw_track_header(ImDrawList* dl, const Row& r, float y) {
+    const Track& t = m_.track(r.track);
+    const Stream& s = m_.stream(t.stream);
+    dl->AddRectFilled(ImVec2(area_x0_, y), ImVec2(area_x0_ + area_w_, y + r.h), IM_COL32(255, 255, 255, 8));
+    dl->AddLine(ImVec2(area_x0_, y), ImVec2(area_x0_ + area_w_, y), IM_COL32(255, 255, 255, 18));
+    if (track_collapsed_[r.track] && t.zone_count() > 0 && !t.lanes().empty()) {
+        // Collapsed: a compressed view of depth 0.
+        const float hh = r.h * 0.35f;
+        const int64_t off = s.display_offset();
+        const int64_t l0 = sat_sub(start_, off), l1 = sat_sub(view_end(), off);
+        t.lanes()[0].for_each_lod(l0, l1, std::max<int64_t>(1, static_cast<int64_t>(npp_ * 2)), [&](const LodItem& it) {
+            const float xa = x_of(sat_add(it.begin, off)), xb = std::max(x_of(sat_add(it.end, off)), xa + 1);
+            dl->AddRectFilled(ImVec2(xa, y + r.h - hh - 1), ImVec2(xb, y + r.h - 1), col32(m_.zone_color(*it.zone), 140));
+        });
+    }
+    // Instants (clustered).
+    const int64_t off = s.display_offset();
+    const int64_t l0 = sat_sub(start_, off), l1 = sat_sub(view_end(), off);
+    const ImVec2 mp(mouse_x_, mouse_y_);
+    const float cy = y + r.h * 0.5f;
+    t.instants().for_each_cluster(l0, l1, std::max<int64_t>(1, static_cast<int64_t>(npp_ * 10)),
+                                  [&](const Instant& i0, int64_t tf, int64_t tl, uint64_t count) {
+        const float xa = x_of(sat_add(tf, off)), xb = x_of(sat_add(tl, off));
+        const float xm = count > 1 ? (xa + xb) * 0.5f : xa;
+        const float sz = count > 1 ? r.h * 0.3f : r.h * 0.24f;
+        const uint32_t c = hash_color(std::hash<std::string_view>()(instant_name(m_, i0)), 0.5, 1.0);
+        dl->AddQuadFilled(ImVec2(xm, cy - sz), ImVec2(xm + sz, cy), ImVec2(xm, cy + sz), ImVec2(xm - sz, cy), col32(c, count > 1 ? 255 : 230));
+        if (count > 1) dl->AddQuad(ImVec2(xm, cy - sz), ImVec2(xm + sz, cy), ImVec2(xm, cy + sz), ImVec2(xm - sz, cy), IM_COL32(255, 255, 255, 160));
+        ++stats_.items;
+        if (in_rect(mp, xm - sz - 1, y, xm + sz + 1, y + r.h)) {
+            hover_ = Hover{};
+            hover_.kind = count > 1 ? Hover::Kind::Instants : Hover::Kind::Instant;
+            hover_.stream = t.stream;
+            hover_.track = r.track;
+            hover_.instant = i0;
+            hover_.count = count;
+            hover_.t0 = sat_add(tf, off);
+            hover_.t1 = sat_add(tl, off);
+        }
+    });
+}
+
+void Timeline::draw_zone_box(ImDrawList* dl, const Zone& z, uint32_t track, int32_t lane_id, float xa, float xb, float y,
+                             bool open_zone) {
+    const float fs = ImGui::GetFontSize();
+    const bool fiber = (z.flags & zflags::FiberSlice) != 0;
+    const uint32_t rgb = m_.zone_color(z);
+    const float y0 = y + 1, y1 = y + lane_h_ - 1;
+    const float ax1 = area_x0_ + area_w_;
+    if (xb - xa < 1) xb = xa + 1;
+    if (open_zone) {
+        // Open zones: gradient fading towards "now" plus a dashed outline.
+        const ImU32 a = col32(rgb, 230), b = col32(rgb, 70);
+        dl->AddRectFilledMultiColor(ImVec2(xa, y0), ImVec2(xb, y1), a, b, b, a);
+        const float dx0 = std::max(xa, area_x0_ - 10), dx1 = std::min(xb, ax1 + 10);
+        dashed_hline(dl, dx0, dx1, y0, col32(scale_rgb(rgb, 1.2f)));
+        dashed_hline(dl, dx0, dx1, y1 - 1, col32(scale_rgb(rgb, 1.2f)));
+        dl->AddLine(ImVec2(xa, y0), ImVec2(xa, y1), col32(scale_rgb(rgb, 1.2f)));
+    } else if (fiber) {
+        dl->AddRectFilled(ImVec2(xa, y0), ImVec2(xb, y1), col32(rgb, 70));
+        if (xb - xa > 2) dl->AddRect(ImVec2(xa, y0), ImVec2(xb, y1), col32(rgb, 230));
+    } else {
+        dl->AddRectFilled(ImVec2(xa, y0), ImVec2(xb, y1), col32(rgb));
+        if (xb - xa > 4) {
+            const ImU32 border = (z.flags & zflags::CrossContext) ? IM_COL32(255, 60, 60, 255) : col32(scale_rgb(rgb, 0.62f));
+            dl->AddRect(ImVec2(xa, y0), ImVec2(xb, y1), border);
+        }
+    }
+    // Label: only when there is room (ellipsis when at least a few characters fit).
+    const float vx0 = std::max(xa, area_x0_) + 4, vx1 = std::min(xb, ax1) - 3;
+    if (vx1 - vx0 > fs * 1.6f) {
+        std::string_view name = m_.zone_name(z);
+        std::string tmp;
+        if (fiber) {
+            tmp = "fiber: ";
+            tmp.append(name.data(), name.size());
+            name = tmp;
+        }
+        const ImVec2 tsz = ImGui::CalcTextSize(name.data(), name.data() + name.size());
+        const ImU32 tc = (fiber || open_zone || luminance(rgb) < 0.55f) ? IM_COL32(255, 255, 255, 255) : IM_COL32(15, 15, 20, 255);
+        const float ty = y0 + (y1 - y0 - fs) * 0.5f;
+        if (tsz.x <= vx1 - vx0) {
+            dl->AddText(ImVec2(vx0, ty), tc, name.data(), name.data() + name.size());
+            // Duration after the name if it also fits.
+            const int64_t dur = open_zone ? -1 : z.duration();
+            std::string d = open_zone ? std::string("(open)") : format_duration(dur);
+            const float dw = ImGui::CalcTextSize(d.c_str()).x;
+            if (tsz.x + dw + fs * 0.6f <= vx1 - vx0)
+                dl->AddText(ImVec2(vx0 + tsz.x + fs * 0.5f, ty), (tc & 0x00FFFFFF) | 0xA0000000, d.c_str());
+        } else {
+            ImGui::RenderTextEllipsis(dl, ImVec2(vx0, ty), ImVec2(vx1, y1), vx1, vx1, name.data(), name.data() + name.size(), &tsz);
+        }
+        ++stats_.labels;
+    }
+    // Selection / hover.
+    const bool sel = selected_.track == track && selected_.lane == lane_id && selected_.begin == z.begin;
+    if (sel) dl->AddRect(ImVec2(xa - 1, y0 - 1), ImVec2(xb + 1, y1 + 1), kSelCol, 0, 0, 2.0f);
+    if (in_rect(ImVec2(mouse_x_, mouse_y_), xa, y0, std::max(xb, xa + 2), y1 + 1)) {
+        hover_ = Hover{};
+        hover_.kind = Hover::Kind::Zone;
+        hover_.ref = m_.make_ref(track, lane_id, z);
+        hover_.zone = z;
+        hover_.track = track;
+        hover_.stream = m_.track(track).stream;
+        hover_.open = open_zone;
+        if (!sel) dl->AddRect(ImVec2(xa, y0), ImVec2(xb, y1), IM_COL32(255, 255, 255, 200));
+    }
+}
+
+void Timeline::draw_lane(ImDrawList* dl, const ZoneLane& lane, uint32_t track, int32_t lane_id, float y) {
+    const Track& t = m_.track(track);
+    const Stream& s = m_.stream(t.stream);
+    const int64_t off = s.display_offset();
+    const int64_t l0 = sat_sub(start_, off), l1 = sat_sub(view_end(), off);
+    const int64_t min_ns = std::max<int64_t>(1, static_cast<int64_t>(std::llround(npp_ * double(settings.lod_px))));
+    const ImVec2 mp(mouse_x_, mouse_y_);
+    const float y0 = y + 1, y1 = y + lane_h_ - 1;
+    lane.for_each_lod(l0, l1, min_ns, [&](const LodItem& it) {
+        const float xa = x_of(sat_add(it.begin, off));
+        float xb = x_of(sat_add(it.end, off));
+        if (xb - xa < 1) xb = xa + 1;
+        ++stats_.items;
+        if (it.count == 1) {
+            if ((it.zone->flags & zflags::FiberSlice) && !settings.show_fiber_slices) return;
+            draw_zone_box(dl, *it.zone, track, lane_id, xa, xb, y, false);
+            return;
+        }
+        // A run of sub-pixel zones merged into one block: neutral colour (tinted by the first zone) and a dotted
+        // centre line, so it is never mistaken for one long zone; the zone count is shown when it fits.
+        ++stats_.merged;
+        const uint32_t rgb = mix_rgb(m_.zone_color(*it.zone), 0x3c414c, 0.78f);
+        dl->AddRectFilled(ImVec2(xa, y0 + 1), ImVec2(xb, y1 - 1), col32(rgb));
+        dl->AddLine(ImVec2(xa, y0 + 1), ImVec2(xb, y0 + 1), col32(mix_rgb(rgb, 0xffffff, 0.25f)));
+        if (xb - xa > 6) {
+            const float cy = (y0 + y1) * 0.5f;
+            const float sx = std::max(xa + 2, area_x0_ - 4.0f), ex = std::min(xb - 2, area_x0_ + area_w_ + 4.0f);
+            for (float x = sx; x < ex; x += 4) dl->AddRectFilled(ImVec2(x, cy), ImVec2(x + 1.5f, cy + 1.5f), IM_COL32(150, 155, 170, 110));
+        }
+        const float vis = std::min(xb, area_x0_ + area_w_) - std::max(xa, area_x0_);
+        if (vis > ImGui::GetFontSize() * 4) {
+            const std::string n = format_count(it.count) + " zones";
+            const float tw = ImGui::CalcTextSize(n.c_str()).x;
+            if (tw + 10 < vis) {
+                const float tx = std::max(xa, area_x0_) + (vis - tw) * 0.5f;
+                dl->AddRectFilled(ImVec2(tx - 3, y0 + 2), ImVec2(tx + tw + 3, y1 - 2), col32(rgb));
+                dl->AddText(ImVec2(tx, y0 + (y1 - y0 - ImGui::GetFontSize()) * 0.5f), IM_COL32(170, 175, 190, 255), n.c_str());
+            }
+        }
+        if (in_rect(mp, xa, y0, std::max(xb, xa + 2), y1 + 1)) {
+            hover_ = Hover{};
+            hover_.kind = Hover::Kind::Merged;
+            hover_.zone = *it.zone;
+            hover_.track = track;
+            hover_.stream = t.stream;
+            hover_.count = it.count;
+            hover_.t0 = sat_add(it.begin, off);
+            hover_.t1 = sat_add(it.end, off);
+            dl->AddRect(ImVec2(xa, y0 + 1), ImVec2(xb, y1 - 1), IM_COL32(255, 255, 255, 160));
+        }
+    });
+}
+
+void Timeline::draw_open_zones(ImDrawList* dl, uint32_t track, int depth, float y) {
+    const Track& t = m_.track(track);
+    if (t.open_zones().empty()) return;
+    const Stream& s = m_.stream(t.stream);
+    const int64_t now = stream_now(s);
+    for (const Zone& z : t.open_zones()) {
+        if (z.depth != depth) continue;
+        const int64_t b = s.to_timeline(z.begin);
+        if (b > view_end() || now < start_) continue;
+        const float xa = x_of(b);
+        const float xb = std::max(x_of(now), xa + 4);
+        ++stats_.items;
+        draw_zone_box(dl, z, track, ZoneRef::kOpenLane, xa, xb, y, true);
+    }
+}
+
+void Timeline::draw_fiber_row(ImDrawList* dl, const Row& r, float y) {
+    GroupState& g = groups_[r.stream];
+    const Stream& s = m_.stream(r.stream);
+    const auto& row = g.fiber_rows[r.track];
+    const auto& pend = g.row_prefix_end[r.track];
+    const int64_t off = s.display_offset();
+    const int64_t l0 = sat_sub(start_, off), l1 = sat_sub(view_end(), off);
+    const float fs = ImGui::GetFontSize();
+    // First fiber whose (running max) lifetime end reaches the view.
+    size_t i = static_cast<size_t>(std::lower_bound(pend.begin(), pend.end(), l0) - pend.begin());
+    const ImVec2 mp(mouse_x_, mouse_y_);
+    for (; i < row.size(); ++i) {
+        const uint32_t ti = row[i];
+        auto it = g.fiber_life.find(ti);
+        if (it == g.fiber_life.end()) continue;
+        const int64_t b = it->second.first, e = it->second.second;
+        if (b > l1) break;
+        if (e < l0) continue;
+        const Track& t = m_.track(ti);
+        const uint32_t fc = hash_color(t.id, 0.35, 0.8);
+        const float xa = x_of(sat_add(b, off)), xb = std::max(x_of(sat_add(e, off)), xa + 1);
+        dl->AddRectFilled(ImVec2(xa, y), ImVec2(xb, y + r.h), col32(fc, 22));
+        dl->AddLine(ImVec2(xa, y), ImVec2(xa, y + r.h), col32(fc, 120));
+        // Name tag at the start of the lifetime if there is room before the first zone.
+        const std::string name = track_label(ti);
+        if (xb - xa > ImGui::CalcTextSize(name.c_str()).x + fs * 6 && t.lanes().empty())
+            text_at(dl, std::max(xa, area_x0_) + 3, y + (lane_h_ - fs) * 0.5f, col32(fc, 200), name);
+        float ly = y;
+        for (size_t d = 0; d < t.lanes().size(); ++d, ly += lane_h_) {
+            draw_lane(dl, t.lanes()[d], ti, int32_t(d), ly);
+            draw_open_zones(dl, ti, int(d), ly);
+        }
+        for (size_t o = 0; o < t.overflow_lanes().size(); ++o, ly += lane_h_)
+            draw_lane(dl, t.overflow_lanes()[o], ti, -1 - int32_t(o), ly);
+        if (hover_.kind == Hover::Kind::None && in_rect(mp, xa, y, xb, y + r.h)) {
+            hover_.kind = Hover::Kind::TrackLabel;
+            hover_.track = ti;
+            hover_.stream = r.stream;
+            hover_.t0 = sat_add(b, off);
+            hover_.t1 = sat_add(e, off);
+        }
+    }
+}
+
+void Timeline::draw_counter(ImDrawList* dl, const Row& r, float y) {
+    const Stream& s = m_.stream(r.stream);
+    const CounterSeries& c = s.counters()[r.track];
+    const int64_t off = s.display_offset();
+    const int64_t l0 = sat_sub(start_, off), l1 = sat_sub(view_end(), off);
+    struct B {
+        int64_t t0, t1;
+        double mn, mx, first, last;
+        uint64_t n;
+    };
+    std::vector<B> bs;
+    bs.reserve(static_cast<size_t>(area_w_ / 2) + 4);
+    c.for_each_lod(l0, l1, std::max<int64_t>(1, static_cast<int64_t>(npp_ * 2)),
+                   [&](int64_t tf, int64_t tt, double mn, double mx, double first, double last, uint64_t n) {
+        bs.push_back(B{tf, tt, mn, mx, first, last, n});
+    });
+    const float fs = ImGui::GetFontSize();
+    const float x1 = area_x0_ + area_w_;
+    dl->AddLine(ImVec2(area_x0_, y + r.h - 1), ImVec2(x1, y + r.h - 1), IM_COL32(255, 255, 255, 14));
+    if (bs.empty()) return;
+    double vmin = bs[0].mn, vmax = bs[0].mx;
+    for (const B& b : bs) {
+        vmin = std::min(vmin, b.mn);
+        vmax = std::max(vmax, b.mx);
+    }
+    if (!(vmax > vmin)) {
+        const double pad = std::max(1e-9, std::fabs(vmax) * 0.1 + (vmax == 0 ? 1 : 0));
+        vmin -= pad;
+        vmax += pad;
+    }
+    const float py0 = y + 4, py1 = y + r.h - 4;
+    auto vy = [&](double v) { return py1 - float((v - vmin) / (vmax - vmin)) * (py1 - py0); };
+    const uint32_t rgb = hash_color(std::hash<std::string_view>()(m_.str(c.name)) ^ 0x1234, 0.55, 0.95);
+    const ImU32 line = col32(rgb), fill = col32(rgb, 45);
+    const int64_t end_t = stream_now(s);
+    const ImVec2 mp(mouse_x_, mouse_y_);
+    for (size_t i = 0; i < bs.size(); ++i) {
+        const B& b = bs[i];
+        const float xa = x_of(sat_add(b.t0, off));
+        const float xb = std::max(x_of(sat_add(b.t1, off)), xa + 1);
+        const float xn = i + 1 < bs.size() ? x_of(sat_add(bs[i + 1].t0, off)) : std::max(xb, x_of(end_t));
+        // Area under the step line, min/max bar for the bucket, step to the next bucket.
+        dl->AddRectFilled(ImVec2(xb, vy(b.last)), ImVec2(std::max(xn, xb), py1), fill);
+        if (b.n > 1 || b.mx != b.mn) dl->AddRectFilled(ImVec2(xa, vy(b.mx)), ImVec2(xb, vy(b.mn) + 1), line);
+        dl->AddLine(ImVec2(xa, vy(b.first)), ImVec2(xa, vy(b.first)), line);
+        dl->AddLine(ImVec2(xb, vy(b.last)), ImVec2(xn, vy(b.last)), line, 1.5f);
+        if (i + 1 < bs.size()) dl->AddLine(ImVec2(xn, vy(b.last)), ImVec2(xn, vy(bs[i + 1].first)), line, 1.5f);
+        if (mp.y >= y && mp.y < y + r.h && mp.x >= xa && mp.x < std::max(xn, xa + 1)) {
+            hover_ = Hover{};
+            hover_.kind = Hover::Kind::Counter;
+            hover_.stream = r.stream;
+            hover_.index = r.track;
+            hover_.v_min = b.mn;
+            hover_.v_max = b.mx;
+            hover_.v_last = b.last;
+            hover_.count = b.n;
+            hover_.t0 = sat_add(b.t0, off);
+            hover_.t1 = sat_add(b.t1, off);
+            dl->AddCircleFilled(ImVec2(mp.x, vy(b.last)), 3.5f, IM_COL32(255, 255, 255, 230));
+        }
+        ++stats_.items;
+    }
+    text_at(dl, area_x0_ + 4, py0 - 2, kDimText, format_value(vmax));
+    text_at(dl, area_x0_ + 4, py1 - fs + 2, kDimText, format_value(vmin));
+}
+
+void Timeline::draw_track_shading(ImDrawList* dl, uint32_t ti, float y0, float y1) {
+    const Track& t = m_.track(ti);
+    if (t.tier_coverage().empty() && t.dropped().empty() && t.evicted_before() == kTimeMin) return;
+    const Stream& s = m_.stream(t.stream);
+    const float fs = ImGui::GetFontSize();
+    const float ax1 = area_x0_ + area_w_;
+    const ImVec2 mp(mouse_x_, mouse_y_);
+    const bool mouse_on_header = mp.y >= y0 && mp.y < y0 + header_h_;
+    auto xr = [&](int64_t a, int64_t b, float& xa, float& xb) {
+        xa = a == kTimeMin ? area_x0_ - 5 : x_of(s.to_timeline(a));
+        xb = b == kTimeMax ? ax1 + 5 : x_of(s.to_timeline(b));
+        return xb >= area_x0_ && xa <= ax1;
+    };
+    for (const TierRange& tr : t.tier_coverage()) {
+        if (tr.min_level == 0) continue;
+        float xa, xb;
+        if (!xr(tr.t_first, tr.t_last, xa, xb)) continue;
+        dl->AddRectFilled(ImVec2(xa, y0), ImVec2(xb, y1), IM_COL32(255, 190, 0, 16));
+        // Sparse diagonal hatching.
+        for (float x = std::max(xa, area_x0_) - std::fmod(std::max(xa, area_x0_), 14.0f); x < std::min(xb, ax1); x += 14.0f)
+            dl->AddLine(ImVec2(x, y0 + header_h_), ImVec2(x + 6, y0 + header_h_ - 6), IM_COL32(255, 190, 0, 70));
+        char label[96];
+        std::snprintf(label, sizeof(label), "%s+ only", level_name(tr.min_level));
+        const float tw = ImGui::CalcTextSize(label).x;
+        if (std::min(xb, ax1) - std::max(xa, area_x0_) > tw + 16) {
+            const float tx = std::min(xb, ax1) - tw - 8, ty = y0 + (header_h_ - fs) * 0.5f;
+            dl->AddRectFilled(ImVec2(tx - 4, y0 + 1), ImVec2(tx + tw + 4, y0 + header_h_ - 1), IM_COL32(60, 45, 10, 230), 3);
+            text_at(dl, tx, ty, IM_COL32(255, 200, 80, 255), label);
+        }
+        if (mouse_on_header && mp.x >= xa && mp.x < xb && hover_.kind == Hover::Kind::None) {
+            hover_.kind = Hover::Kind::Shading;
+            char buf[256];
+            std::snprintf(buf, sizeof(buf),
+                          "Reduced detail (tier %u): only %s+ events were retained here.\n%s records did not qualify for any tier.",
+                          unsigned(tr.tier), level_name(tr.min_level), format_count(tr.discarded).c_str());
+            hover_.text = buf;
+        }
+    }
+    for (const DroppedRange& d : t.dropped()) {
+        float xa, xb;
+        if (d.t_from == kTimeMin && d.t_to == kTimeMax) continue;  // unknown range: reported in the track tooltip
+        if (!xr(d.t_from, d.t_to, xa, xb)) continue;
+        xb = std::max(xb, xa + 2);
+        dl->AddRectFilled(ImVec2(xa, y0), ImVec2(xb, y1), IM_COL32(255, 40, 40, 50));
+        dl->AddLine(ImVec2(xa, y0), ImVec2(xa, y1), IM_COL32(255, 70, 70, 200));
+        dl->AddLine(ImVec2(xb, y0), ImVec2(xb, y1), IM_COL32(255, 70, 70, 200));
+        const std::string label = "dropped " + format_count(d.count);
+        const float tw = ImGui::CalcTextSize(label.c_str()).x;
+        if (xb - xa > tw + 10) {
+            const float tx = std::max(xa, area_x0_) + 5;
+            dl->AddRectFilled(ImVec2(tx - 3, y0 + 1), ImVec2(tx + tw + 3, y0 + header_h_ - 1), IM_COL32(70, 15, 15, 230), 3);
+            text_at(dl, tx, y0 + (header_h_ - fs) * 0.5f, IM_COL32(255, 130, 130, 255), label);
+        }
+        if (mp.y >= y0 && mp.y < y1 && mp.x >= xa && mp.x < xb && (hover_.kind == Hover::Kind::None || mouse_on_header)) {
+            hover_ = Hover{};
+            hover_.kind = Hover::Kind::Shading;
+            hover_.text = "The producer dropped " + format_count(d.count) +
+                          " records of this thread here (consumer too slow or buffer recycled before streaming).";
+        }
+    }
+    if (t.evicted_before() != kTimeMin) {
+        float xa, xb;
+        if (xr(kTimeMin, t.evicted_before(), xa, xb)) {
+            dl->AddRectFilled(ImVec2(xa, y0), ImVec2(xb, y1), IM_COL32(128, 128, 128, 40));
+            if (mouse_on_header && mp.x < xb && hover_.kind == Hover::Kind::None) {
+                hover_.kind = Hover::Kind::Shading;
+                hover_.text = "Older data of this track was evicted by the viewer's memory budget.";
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Flows
+// ---------------------------------------------------------------------------------------------------------------
+bool Timeline::row_y_for(uint32_t track, int depth, float content_top, float& y) const {
+    if (track >= geom_.size()) return false;
+    const TrackGeom& g = geom_[track];
+    if (g.frame != frame_) return false;
+    if (g.collapsed || depth < 0 || depth >= int(g.lanes) || depth == proto::kFlowDepthInnermost) y = content_top + g.header_y;
+    else y = content_top + g.lanes_y + lane_h_ * float(depth) + lane_h_ * 0.5f;
+    return true;
+}
+
+void Timeline::draw_flow_chain(ImDrawList* dl, uint64_t id, float content_top, bool highlight) {
+    std::vector<ResolvedFlowPoint> chain = m_.flow_chain(id);
+    if (chain.empty()) return;
+    const uint32_t rgb = hash_color(id, 0.55, 1.0);
+    const ImU32 col = col32(rgb, highlight ? 255 : 150);
+    const float th = highlight ? 2.2f : 1.2f;
+    struct P {
+        float x, y;
+        bool ok, bound;
+    };
+    std::vector<P> pts;
+    pts.reserve(std::min<size_t>(chain.size(), 1000));
+    for (size_t i = 0; i < chain.size() && i < 1000; ++i) {
+        const ResolvedFlowPoint& p = chain[i];
+        P q{};
+        q.ok = row_y_for(p.track, p.bound ? int(p.depth) : int(proto::kFlowDepthInnermost), content_top, q.y);
+        q.x = x_of(p.t_timeline);
+        q.bound = p.bound;
+        pts.push_back(q);
+        if (highlight && q.ok && p.bound) {
+            const float xa = x_of(p.zone_begin_timeline);
+            const float xb = p.zone_end_timeline == kTimeMax ? x_of(m_.timeline_now()) : x_of(p.zone_end_timeline);
+            const float hy = lane_h_ * 0.5f;
+            dl->AddRect(ImVec2(xa - 1, q.y - hy), ImVec2(std::max(xb, xa + 2) + 1, q.y + hy), col, 0, 0, 1.5f);
+        }
+    }
+    for (size_t i = 0; i + 1 < pts.size(); ++i) {
+        const P& a = pts[i];
+        const P& b = pts[i + 1];
+        if (!a.ok || !b.ok) continue;
+        const float d = std::clamp(std::fabs(b.x - a.x) * 0.4f, 15.0f, 120.0f);
+        dl->AddBezierCubic(ImVec2(a.x, a.y), ImVec2(a.x + d, a.y), ImVec2(b.x - d, b.y), ImVec2(b.x, b.y), col, th);
+        // Arrow head pointing into the target.
+        const float s = highlight ? 7.0f : 5.0f;
+        dl->AddTriangleFilled(ImVec2(b.x, b.y), ImVec2(b.x - s, b.y - s * 0.6f), ImVec2(b.x - s, b.y + s * 0.6f), col);
+        ++stats_.flows;
+    }
+    for (const P& p : pts) {
+        if (!p.ok) continue;
+        if (p.bound) dl->AddCircleFilled(ImVec2(p.x, p.y), highlight ? 3.0f : 2.0f, col);
+        else dl->AddCircle(ImVec2(p.x, p.y), 4.0f, col, 0, 1.5f);  // "zone not retained"
+    }
+}
+
+void Timeline::draw_flows(ImDrawList* dl, float content_top) {
+    std::vector<uint64_t> hl;
+    if (hover_.kind == Hover::Kind::Zone) hl = flows_of(hover_.ref);
+    if (hl.empty() && selected_.valid()) hl = flows_of(selected_);
+    if (settings.all_flows_in_view) {
+        std::unordered_set<uint64_t> ids;
+        for (uint32_t ti = 0; ti < m_.tracks().size() && ids.size() < settings.max_flows_in_view; ++ti) {
+            if (ti >= geom_.size() || geom_[ti].frame != frame_) continue;
+            const Track& t = m_.track(ti);
+            if (t.flow_points().empty()) continue;
+            const Stream& s = m_.stream(t.stream);
+            const int64_t off = s.display_offset();
+            const int64_t l0 = sat_sub(start_, off), l1 = sat_sub(view_end(), off);
+            auto p = t.flow_points().lower_bound(l0);
+            for (; t.flow_points().valid(p) && ids.size() < settings.max_flows_in_view; t.flow_points().next(p)) {
+                const FlowIndexEntry& e = t.flow_points().at(p);
+                if (e.t > l1) break;
+                if (e.point < m_.flow_points().size()) ids.insert(m_.flow_points()[e.point].flow_id);
+            }
+        }
+        for (uint64_t id : ids)
+            if (std::find(hl.begin(), hl.end(), id) == hl.end()) draw_flow_chain(dl, id, content_top, false);
+    }
+    for (size_t i = 0; i < hl.size() && i < 64; ++i) draw_flow_chain(dl, hl[i], content_top, true);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Tooltips
+// ---------------------------------------------------------------------------------------------------------------
+void Timeline::draw_tooltip() {
+    const Hover& h = hover_;
+    if (h.kind == Hover::Kind::None || h.kind == Hover::Kind::TrackLabel) {
+        if (h.kind == Hover::Kind::TrackLabel && h.track < m_.tracks().size()) {
+            const Track& t = m_.track(h.track);
+            ImGui::BeginTooltip();
+            ImGui::Text("%s", track_label(h.track).c_str());
+            ImGui::TextDisabled("fiber track 0x%" PRIx64 ", lifetime %s", t.id, format_duration(h.t1 - h.t0).c_str());
+            ImGui::Text("%s zones", format_count(t.zone_count()).c_str());
+            ImGui::EndTooltip();
+        }
+        return;
+    }
+    if (h.kind == Hover::Kind::ProcessHeader) {
+        if (h.stream >= m_.streams().size()) return;
+        const Stream& s = m_.stream(h.stream);
+        ImGui::BeginTooltip();
+        ImGui::Text("%s", s.display_name().c_str());
+        ImGui::TextDisabled("host %s, %s", s.info.host_name.c_str(), s.info.client_library.c_str());
+        ImGui::Text("clock domain: %s", s.info.clock_domain_id.empty() ? "(unknown)" : s.info.clock_domain_id.c_str());
+        ImGui::Text("alignment: %s, offset %s%s%s", align_method_name(s.alignment.method),
+                    format_duration_precise(s.alignment.offset_ns).c_str(), s.alignment.approximate ? " (approximate)" : "",
+                    s.alignment.method == proto::AlignMethod::Ping ? (", rtt " + format_duration(int64_t(s.alignment.rtt_ns))).c_str() : "");
+        if (s.user_offset_ns) ImGui::Text("user offset: %s", format_duration_precise(s.user_offset_ns).c_str());
+        ImGui::Text("%s zones, %s events", format_count(s.zone_count()).c_str(), format_count(s.event_count()).c_str());
+        if (!s.synchronized()) ImGui::TextColored(ImVec4(1, 0.7f, 0.3f, 1), "clock unsynchronised (single ClockSync sample)");
+        ImGui::TextDisabled("Ctrl+drag here to shift this process in time; right-click the name for options");
+        ImGui::EndTooltip();
+        return;
+    }
+    ImGui::BeginTooltip();
+    switch (h.kind) {
+        case Hover::Kind::Zone: {
+            const Zone& z = h.zone;
+            const Track& t = m_.track(h.track);
+            const Stream& s = m_.stream(t.stream);
+            const std::string_view name = m_.zone_name(z);
+            const uint32_t rgb = m_.zone_color(z);
+            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(col32(mix_rgb(rgb, 0xffffff, 0.35f))), "%.*s", int(name.size()), name.data());
+            if (h.open) {
+                const int64_t now = stream_now(s);
+                ImGui::Text("OPEN - running for %s (until %s)", format_duration(now - s.to_timeline(z.begin)).c_str(),
+                            s.live ? "now" : "end of data");
+            } else {
+                ImGui::Text("%s", format_duration_precise(z.duration()).c_str());
+            }
+            ImGui::TextDisabled("begin %s", format_axis_time(sat_sub(s.to_timeline(z.begin), origin_), 1).c_str());
+            ImGui::Separator();
+            ImGui::Text("%s / %s", s.display_name().c_str(), track_label(h.track).c_str());
+            if (z.flags & zflags::FiberSlice) {
+                ImGui::Text("thread ran fiber '%s' at depth %u", track_label(z.loc).c_str(), unsigned(z.depth));
+            } else {
+                ImGui::Text("depth %u, level %s", unsigned(z.depth), level_name(z.level));
+                const LocInfo& li = m_.loc(z.loc);
+                if (z.loc && li.defined) {
+                    const std::string_view fn = m_.str(li.function), file = m_.str(li.file);
+                    if (!fn.empty()) ImGui::TextDisabled("%.*s", int(fn.size()), fn.data());
+                    if (!file.empty()) ImGui::TextDisabled("%.*s:%u", int(file.size()), file.data(), li.line);
+                }
+            }
+            if (z.flags & zflags::CrossContext) ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), "CROSS_CONTEXT: ended in another execution context");
+            if (z.payload) {
+                const Payload p = m_.payload(t.stream, z.payload);
+                if (!p.args.empty()) {
+                    ImGui::Separator();
+                    if (ImGui::BeginTable("##args", 2, ImGuiTableFlags_SizingFixedFit)) {
+                        for (const Arg& a : p.args) {
+                            ImGui::TableNextRow();
+                            ImGui::TableNextColumn();
+                            ImGui::TextColored(ImVec4(0.6f, 0.8f, 1, 1), "%.*s", int(a.key.size()), a.key.data());
+                            ImGui::TableNextColumn();
+                            const std::string v = format_arg_value(a);
+                            ImGui::TextUnformatted(v.c_str());
+                        }
+                        ImGui::EndTable();
+                    }
+                }
+                if (p.truncated || (z.flags & zflags::Truncated)) ImGui::TextDisabled("(truncated by the producer)");
+            }
+            const std::vector<uint64_t> fl = flows_of(h.ref);
+            if (!fl.empty()) {
+                ImGui::Separator();
+                ImGui::Text("%zu flow%s (arrows)", fl.size(), fl.size() == 1 ? "" : "s");
+                for (size_t i = 0; i < fl.size() && i < 6; ++i) ImGui::TextDisabled("  0x%016" PRIx64, fl[i]);
+                if (fl.size() > 6) ImGui::TextDisabled("  ...");
+            }
+            ImGui::TextDisabled("click: select, double-click: zoom, right-click: menu");
+            break;
+        }
+        case Hover::Kind::Merged: {
+            ImGui::Text("%s zones merged", format_count(h.count).c_str());
+            ImGui::Text("span %s", format_duration(h.t1 - h.t0).c_str());
+            const std::string_view n = m_.zone_name(h.zone);
+            ImGui::TextDisabled("first: %.*s", int(n.size()), n.data());
+            ImGui::TextDisabled("click or zoom in to see them individually");
+            break;
+        }
+        case Hover::Kind::Instant: {
+            const Instant& i = h.instant;
+            const std::string_view n = instant_name(m_, i);
+            ImGui::Text("%.*s", int(n.size()), n.data());
+            ImGui::TextDisabled("instant at %s, level %s", format_axis_time(sat_sub(h.t0, origin_), 1).c_str(), level_name(i.level));
+            if (i.payload) {
+                const Payload p = m_.payload(h.stream, i.payload);
+                for (const Arg& a : p.args) {
+                    const std::string v = format_arg_value(a);
+                    ImGui::Text("%.*s = %s", int(a.key.size()), a.key.data(), v.c_str());
+                }
+            }
+            break;
+        }
+        case Hover::Kind::Instants:
+            ImGui::Text("%s instants within %s", format_count(h.count).c_str(), format_duration(h.t1 - h.t0).c_str());
+            ImGui::TextDisabled("click to zoom in");
+            break;
+        case Hover::Kind::Counter: {
+            const CounterSeries& c = m_.stream(h.stream).counters()[h.index];
+            ImGui::Text("%.*s = %s", int(m_.str(c.name).size()), m_.str(c.name).data(), format_value(h.v_last).c_str());
+            if (h.count > 1) ImGui::TextDisabled("%s samples here: min %s, max %s", format_count(h.count).c_str(),
+                                                 format_value(h.v_min).c_str(), format_value(h.v_max).c_str());
+            ImGui::TextDisabled("at %s", format_axis_time(sat_sub(h.t1, origin_), 1000).c_str());
+            break;
+        }
+        case Hover::Kind::Frame: {
+            const FrameSet& f = m_.stream(h.stream).frame_sets()[h.index];
+            ImGui::Text("%.*s frame #%" PRIu64, int(m_.str(f.name).size()), m_.str(f.name).data(), h.count);
+            ImGui::Text("%s", format_duration_precise(h.t1 - h.t0).c_str());
+            ImGui::TextDisabled("double-click to zoom to this frame");
+            break;
+        }
+        case Hover::Kind::Message: {
+            const std::string_view text = m_.message_text(h.stream, h.message);
+            ImGui::PushTextWrapPos(ImGui::GetFontSize() * 40);
+            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(col32(h.message.color ? h.message.color : level_color(h.message.level))),
+                               "[%s]", level_name(h.message.level));
+            ImGui::SameLine();
+            ImGui::TextUnformatted(text.data(), text.data() + text.size());
+            ImGui::PopTextWrapPos();
+            ImGui::TextDisabled("%s, %s", track_label(h.message.track).c_str(), format_axis_time(sat_sub(h.t0, origin_), 1000).c_str());
+            break;
+        }
+        case Hover::Kind::Messages:
+            ImGui::Text("%s messages", format_count(h.count).c_str());
+            ImGui::TextDisabled("click to zoom in; see the Messages panel");
+            break;
+        case Hover::Kind::Shading: ImGui::TextUnformatted(h.text.c_str()); break;
+        default: break;
+    }
+    ImGui::EndTooltip();
+}
+
+}  // namespace svkt::viewer

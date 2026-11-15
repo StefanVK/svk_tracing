@@ -1,0 +1,432 @@
+// svkt - command line tool (DESIGN section 3).
+//
+//   svkt discover [--seconds N] [--no-multicast] [--registry-dir DIR]
+//   svkt capture HOST[:PORT]... -o out.svkt [--seconds N] [--queue-mb M]
+//   svkt convert in.svkt -o out.json|out.svkt
+//   svkt info in.svkt [--tracks] [--bench] [--budget-mb M]
+//   svkt gen -o big.svkt [--zones N] [--streams S] [--threads T] [--fibers F] [--seed X] [--same-domain]
+#include "gen.hpp"
+
+#include <svkt/reader/connection.hpp>
+#include <svkt/reader/discovery.hpp>
+#include <svkt/reader/export.hpp>
+#include <svkt/reader/file.hpp>
+#include <svkt/reader/model.hpp>
+#include <svkt/reader/platform.hpp>
+
+#include <atomic>
+#include <chrono>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace svkt::reader;
+namespace P = svkt::proto;
+
+namespace {
+
+volatile std::sig_atomic_t g_interrupted = 0;
+extern "C" void on_sigint(int) { g_interrupted = 1; }
+
+int usage() {
+    std::fprintf(stderr,
+                 "usage:\n"
+                 "  svkt discover [--seconds N] [--no-multicast] [--registry-dir DIR]\n"
+                 "  svkt capture HOST[:PORT]... -o out.svkt [--seconds N] [--queue-mb M]\n"
+                 "  svkt convert in.svkt -o out.json|out.svkt\n"
+                 "  svkt info in.svkt [--tracks] [--bench] [--budget-mb M]\n"
+                 "  svkt gen -o big.svkt [--zones N] [--streams S] [--threads T] [--fibers F] [--seed X]\n"
+                 "                       [--same-domain] [--quiet]\n");
+    return 2;
+}
+
+bool parse_u64(const char* s, uint64_t& out) {
+    if (!s || !*s) return false;
+    char* end = nullptr;
+    double d = std::strtod(s, &end);  // accepts 1e7
+    if (!end || *end || d < 0 || d > 1.8e19) return false;
+    out = static_cast<uint64_t>(d);
+    return true;
+}
+
+std::string fmt_ns(int64_t ns) {
+    char buf[64];
+    double a = double(ns < 0 ? -ns : ns);
+    const char* sign = ns < 0 ? "-" : "";
+    if (a >= 1e9) std::snprintf(buf, sizeof(buf), "%s%.3f s", sign, a / 1e9);
+    else if (a >= 1e6) std::snprintf(buf, sizeof(buf), "%s%.3f ms", sign, a / 1e6);
+    else if (a >= 1e3) std::snprintf(buf, sizeof(buf), "%s%.3f us", sign, a / 1e3);
+    else std::snprintf(buf, sizeof(buf), "%s%.0f ns", sign, a);
+    return buf;
+}
+
+double now_s() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+int cmd_discover(int argc, char** argv) {
+    DiscoveryOptions o;
+    uint64_t seconds = 2;
+    for (int i = 0; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--seconds" && i + 1 < argc && parse_u64(argv[i + 1], seconds)) ++i;
+        else if (a == "--no-multicast") o.multicast = false;
+        else if (a == "--registry-dir" && i + 1 < argc) o.registry_dir = argv[++i];
+        else return usage();
+    }
+    Discovery d(o);
+    if (!d.start()) std::fprintf(stderr, "warning: multicast listener unavailable: %s\n", d.multicast_error().c_str());
+    std::signal(SIGINT, on_sigint);
+    double end = now_s() + double(seconds);
+    while (now_s() < end && !g_interrupted) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    d.stop();
+    auto list = d.producers();
+    if (list.empty()) {
+        std::printf("no producers found\n");
+        return 0;
+    }
+    std::printf("%-24s %-8s %-22s %-5s %-16s %-10s %s\n", "process", "pid", "endpoint", "busy", "instance", "via", "host");
+    for (const ProducerInfo& p : list) {
+        char iid[24];
+        std::snprintf(iid, sizeof(iid), "%016llx", static_cast<unsigned long long>(p.ann.instance_id));
+        std::string via = std::string(p.via_multicast ? "mcast" : "") + (p.via_multicast && p.via_registry ? "+" : "") +
+                          (p.via_registry ? "registry" : "");
+        std::printf("%-24s %-8u %-22s %-5s %-16s %-10s %s\n", p.ann.process_name.c_str(), p.ann.pid,
+                    p.endpoint().c_str(), p.ann.busy ? "yes" : "no", iid, via.c_str(), p.ann.host_name.c_str());
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+int cmd_capture(int argc, char** argv) {
+    std::vector<std::string> endpoints;
+    std::string out;
+    uint64_t seconds = 0, queue_mb = 256;
+    for (int i = 0; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "-o" && i + 1 < argc) out = argv[++i];
+        else if (a == "--seconds" && i + 1 < argc && parse_u64(argv[i + 1], seconds)) ++i;
+        else if (a == "--queue-mb" && i + 1 < argc && parse_u64(argv[i + 1], queue_mb)) ++i;
+        else if (!a.empty() && a[0] == '-') return usage();
+        else endpoints.push_back(a);
+    }
+    if (endpoints.empty() || out.empty()) return usage();
+    FileWriter fw;
+    if (!fw.open(out)) {
+        std::fprintf(stderr, "error: %s\n", fw.error().c_str());
+        return 1;
+    }
+    std::vector<std::shared_ptr<Connection>> conns;
+    for (const std::string& ep : endpoints) {
+        ConnectionOptions co;
+        if (!parse_host_port(ep, co.host, co.port)) {
+            std::fprintf(stderr, "error: bad endpoint '%s'\n", ep.c_str());
+            return 2;
+        }
+        co.max_queue_bytes = static_cast<size_t>(std::max<uint64_t>(queue_mb, 4)) << 20;
+        auto c = std::make_shared<Connection>(co);
+        c->start();
+        conns.push_back(std::move(c));
+    }
+    std::signal(SIGINT, on_sigint);
+    std::fprintf(stderr, "capturing from %zu producer(s) to %s%s\n", conns.size(), out.c_str(),
+                 seconds ? "" : " (Ctrl+C to stop)");
+    const double t_end = seconds ? now_s() + double(seconds) : 1e300;
+    double next_status = now_s() + 1.0;
+    std::vector<uint64_t> bytes(conns.size(), 0);
+    auto drain = [&](bool wait) {
+        bool any = false;
+        for (size_t i = 0; i < conns.size(); ++i) {
+            Batch b;
+            while (conns[i]->pop(b)) {
+                fw.write_framed_sequence(static_cast<uint32_t>(i), b.data);
+                bytes[i] += b.data.size();
+                any = true;
+            }
+        }
+        if (!any && wait) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    };
+    while (!g_interrupted && now_s() < t_end) {
+        drain(true);
+        bool all_done = true;
+        for (auto& c : conns)
+            if (!c->finished()) all_done = false;
+        if (all_done) break;
+        if (now_s() >= next_status) {
+            next_status += 1.0;
+            for (size_t i = 0; i < conns.size(); ++i) {
+                ConnectionStatus st = conns[i]->status();
+                std::fprintf(stderr, "  %-22s %-10s %8.1f MiB  queue %5.1f MiB\n", conns[i]->endpoint().c_str(),
+                             conn_state_name(st.state), double(bytes[i]) / 1048576.0, double(st.queue_bytes) / 1048576.0);
+            }
+        }
+        if (!fw.ok()) break;
+    }
+    // Snapshot alignment info before disconnecting, then stop (Bye) and drain what is left.
+    std::vector<ConnectionStatus> status;
+    for (auto& c : conns) status.push_back(c->status());
+    for (auto& c : conns) c->stop(true);
+    drain(false);
+    int rc = 0;
+    for (size_t i = 0; i < conns.size(); ++i) {
+        const ConnectionStatus& st = status[i];
+        if (st.have_hello) {
+            // StreamAlignment maps each stream onto this consumer's monotonic clock (the file's reference).
+            Alignment a = compute_live_alignment(st);
+            std::vector<uint8_t> m;
+            P::Writer w(m);
+            w.u8(static_cast<uint8_t>(a.method));
+            w.i64(a.offset_ns);
+            w.u64(a.rtt_ns);
+            fw.write_message(static_cast<uint32_t>(i), P::Msg::StreamAlignment, m);
+            std::fprintf(stderr, "stream %zu: %s (pid %u) %.1f MiB, alignment %s offset %s%s\n", i,
+                         st.hello.process_name.c_str(), st.hello.pid, double(bytes[i]) / 1048576.0,
+                         align_method_name(a.method), fmt_ns(a.offset_ns).c_str(), a.approximate ? " (approx)" : "");
+        } else {
+            std::fprintf(stderr, "stream %zu: %s: no data (%s)\n", i, conns[i]->endpoint().c_str(),
+                         st.error.empty() ? conn_state_name(st.state) : st.error.c_str());
+            rc = 1;
+        }
+    }
+    if (!fw.close()) {
+        std::fprintf(stderr, "error: %s\n", fw.error().c_str());
+        return 1;
+    }
+    std::fprintf(stderr, "wrote %s (%.1f MiB)\n", out.c_str(), double(fw.bytes_written()) / 1048576.0);
+    return rc;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+bool load_model(TraceModel& m, const std::string& path, double* seconds, bool progress) {
+    std::string err;
+    SourceId id = m.add_file(path, &err);
+    if (id == kNone) {
+        std::fprintf(stderr, "error: %s\n", err.c_str());
+        return false;
+    }
+    double t0 = now_s();
+    double next = t0 + 2.0;
+    while (!m.sources()[id].done) {
+        m.ingest(IngestBudget{200.0, ~0ull});
+        if (progress && now_s() > next) {
+            next += 2.0;
+            const SourceInfo& si = m.sources()[id];
+            std::fprintf(stderr, "  loading %.0f%%\n", si.total_bytes ? 100.0 * double(si.bytes) / double(si.total_bytes) : 0.0);
+        }
+    }
+    m.ingest_all();
+    if (seconds) *seconds = now_s() - t0;
+    const SourceInfo& si = m.sources()[id];
+    if (!si.error.empty()) std::fprintf(stderr, "warning: %s\n", si.error.c_str());
+    return true;
+}
+
+int cmd_convert(int argc, char** argv) {
+    std::string in, out;
+    for (int i = 0; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "-o" && i + 1 < argc) out = argv[++i];
+        else if (!a.empty() && a[0] == '-') return usage();
+        else if (in.empty()) in = a;
+        else return usage();
+    }
+    if (in.empty() || out.empty()) return usage();
+    TraceModel m;
+    if (!load_model(m, in, nullptr, true)) return 1;
+    std::string err;
+    bool native = out.size() >= 5 && out.compare(out.size() - 5, 5, ".svkt") == 0;
+    if (native) {
+        if (!save_svkt(m, out, &err)) {
+            std::fprintf(stderr, "error: %s\n", err.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "wrote %s (%zu streams)\n", out.c_str(), m.streams().size());
+        return 0;
+    }
+    ChromeJsonExporter ex(m);
+    if (!ex.write(out, {}, &err)) {
+        std::fprintf(stderr, "error: %s\n", err.c_str());
+        return 1;
+    }
+    std::fprintf(stderr, "wrote %s (%llu trace events)\n", out.c_str(), static_cast<unsigned long long>(ex.events_written()));
+    return 0;
+}
+
+// LOD sweep benchmark: simulates rendering a 1920 px wide timeline at several zoom levels.
+void lod_bench(const TraceModel& m) {
+    const int64_t first = m.timeline_first(), last = m.timeline_last();
+    if (first > last) return;
+    const double width_px = 1920.0;
+    const int64_t span = last - first;
+    std::printf("\nLOD sweep (1920 px, all lanes of all tracks, merged runs < 1 px):\n");
+    for (int64_t div : {1ll, 10ll, 100ll, 1000ll, 10000ll, 100000ll}) {
+        const int64_t win = std::max<int64_t>(span / div, 1000);
+        const int frames = 20;
+        uint64_t items = 0, zones = 0;
+        double t0 = now_s();
+        for (int f = 0; f < frames; ++f) {
+            int64_t a = first + (span - win) * f / std::max(frames - 1, 1);
+            if (div == 1) a = first;
+            const int64_t b = a + win;
+            const int64_t ns_per_px = std::max<int64_t>(1, static_cast<int64_t>(double(win) / width_px));
+            for (const auto& tp : m.tracks()) {
+                const Stream& s = m.stream(tp->stream);
+                const int64_t la = s.to_local(a), lb = s.to_local(b);
+                auto visit = [&](const ZoneLane& lane) {
+                    lane.for_each_lod(la, lb, ns_per_px, [&](const LodItem& it) {
+                        ++items;
+                        zones += it.count;
+                    });
+                };
+                for (const ZoneLane& l : tp->lanes()) visit(l);
+                for (const ZoneLane& l : tp->overflow_lanes()) visit(l);
+            }
+        }
+        double ms = (now_s() - t0) * 1000.0 / frames;
+        std::printf("  window %-12s %8.3f ms/frame  %9.0f items/frame  %12.0f zones covered/frame\n",
+                    fmt_ns(win).c_str(), ms, double(items) / frames, double(zones) / frames);
+    }
+    double t0 = now_s();
+    auto stats = m.range_statistics(first, last);
+    std::printf("range statistics over the full range: %.1f ms (%zu names)\n", (now_s() - t0) * 1000.0, stats.size());
+    t0 = now_s();
+    stats = m.range_statistics(first + span / 2, first + span / 2 + span / 100);
+    std::printf("range statistics over 1%% of the range: %.2f ms (%zu names)\n", (now_s() - t0) * 1000.0, stats.size());
+}
+
+int cmd_info(int argc, char** argv) {
+    std::string in;
+    bool tracks = false, bench = false;
+    uint64_t budget_mb = 0;
+    for (int i = 0; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--tracks") tracks = true;
+        else if (a == "--bench") bench = true;
+        else if (a == "--budget-mb" && i + 1 < argc && parse_u64(argv[i + 1], budget_mb)) ++i;
+        else if (!a.empty() && a[0] == '-') return usage();
+        else if (in.empty()) in = a;
+        else return usage();
+    }
+    if (in.empty()) return usage();
+    ModelOptions mo;
+    mo.memory_budget_bytes = budget_mb << 20;
+    TraceModel m(mo);
+    double secs = 0;
+    if (!load_model(m, in, &secs, true)) return 1;
+    const SourceInfo& si = m.sources()[0];
+    uint64_t events = m.total_events(), zones = m.total_zones();
+    size_t mem = m.memory_usage();
+    std::printf("file: %s (%.1f MiB)\n", in.c_str(), double(si.total_bytes) / 1048576.0);
+    std::printf("loaded in %.3f s: %llu events (%.2f M events/s, %.1f MiB/s), %llu zones\n", secs,
+                static_cast<unsigned long long>(events), secs > 0 ? double(events) / secs / 1e6 : 0.0,
+                secs > 0 ? double(si.total_bytes) / secs / 1048576.0 : 0.0, static_cast<unsigned long long>(zones));
+    std::printf("model memory: %.1f MiB (%.1f bytes/zone, %.1f bytes/event)\n", double(mem) / 1048576.0,
+                zones ? double(mem) / double(zones) : 0.0, events ? double(mem) / double(events) : 0.0);
+    int64_t tf = m.timeline_first(), tl = m.timeline_last();
+    if (tf <= tl) std::printf("timeline span: %s\n", fmt_ns(tl - tf).c_str());
+    for (const auto& sp : m.streams()) {
+        const Stream& s = *sp;
+        std::printf("\nstream %u: %s\n", s.index, s.display_name().c_str());
+        std::printf("  instance 0x%016llx, host '%s', library '%s', protocol %u.%u\n",
+                    static_cast<unsigned long long>(s.info.instance_id), s.info.host_name.c_str(),
+                    s.info.client_library.c_str(), s.info.protocol_version, s.info.minor_revision);
+        std::printf("  clock domain '%s', ns/tick %.6g, %zu clock samples%s\n", s.info.clock_domain_id.c_str(),
+                    s.info.ns_per_tick, s.clock.samples().size(), s.synchronized() ? "" : " (unsynchronised)");
+        std::printf("  alignment: %s, offset %s%s%s, user offset %s\n", align_method_name(s.alignment.method),
+                    fmt_ns(s.alignment.offset_ns).c_str(), s.alignment.approximate ? " (approximate)" : "",
+                    s.alignment.from_file ? " (from file)" : "", fmt_ns(s.user_offset_ns).c_str());
+        if (s.first_ns() <= s.last_ns())
+            std::printf("  time span: %s (local %lld .. %lld ns)\n", fmt_ns(s.last_ns() - s.first_ns()).c_str(),
+                        static_cast<long long>(s.first_ns()), static_cast<long long>(s.last_ns()));
+        uint64_t open = 0, inst = 0, fibers = 0;
+        for (uint32_t ti : s.tracks()) {
+            open += m.track(ti).open_zones().size();
+            inst += m.track(ti).instants().size();
+            fibers += m.track(ti).is_fiber() ? 1 : 0;
+        }
+        uint64_t frames = 0, samples = 0;
+        for (const auto& f : s.frame_sets()) frames += f.marks.size();
+        for (const auto& c : s.counters()) samples += c.samples().size();
+        std::printf("  tracks %zu (%llu fibers), zones %llu, overflow %llu, open %llu, instants %llu, messages %zu\n",
+                    s.tracks().size(), static_cast<unsigned long long>(fibers), static_cast<unsigned long long>(s.zone_count()),
+                    static_cast<unsigned long long>(s.overflow_count()), static_cast<unsigned long long>(open),
+                    static_cast<unsigned long long>(inst), s.messages().size());
+        std::printf("  frame sets %zu (%llu marks), counters %zu (%llu samples), dropped %llu, duplicates %llu, "
+                    "malformed %llu\n",
+                    s.frame_sets().size(), static_cast<unsigned long long>(frames), s.counters().size(),
+                    static_cast<unsigned long long>(samples), static_cast<unsigned long long>(s.dropped_count()),
+                    static_cast<unsigned long long>(s.duplicates_dropped()), static_cast<unsigned long long>(s.malformed_count()));
+        if (tracks) {
+            for (uint32_t ti : s.tracks()) {
+                const Track& t = m.track(ti);
+                const char* kind = t.kind == P::TrackKind::Thread ? "thread" : t.kind == P::TrackKind::Fiber ? "fiber" : "custom";
+                std::printf("    %-6s 0x%-12llx %-20s zones %-9llu depth %-3zu overflow rows %-2zu open %zu%s\n", kind,
+                            static_cast<unsigned long long>(t.id), t.name.c_str(),
+                            static_cast<unsigned long long>(t.zone_count()), t.depth_count(), t.overflow_lanes().size(),
+                            t.open_zones().size(), t.t_end != kTimeMax ? " (ended)" : "");
+            }
+        }
+    }
+    std::printf("\nflow points: %zu\n", m.flow_points().size());
+    if (bench) lod_bench(m);
+    return 0;
+}
+
+int cmd_gen(int argc, char** argv) {
+    svkt::cli::GenOptions o;
+    for (int i = 0; i < argc; ++i) {
+        std::string a = argv[i];
+        uint64_t v = 0;
+        auto num = [&](uint64_t& dst) {
+            if (i + 1 < argc && parse_u64(argv[i + 1], v)) {
+                dst = v;
+                ++i;
+                return true;
+            }
+            return false;
+        };
+        uint64_t tmp = 0;
+        if (a == "-o" && i + 1 < argc) o.output = argv[++i];
+        else if (a == "--zones") { if (!num(o.zones)) return usage(); }
+        else if (a == "--streams") { if (!num(tmp) || tmp == 0 || tmp > 64) return usage(); o.streams = uint32_t(tmp); }
+        else if (a == "--threads") { if (!num(tmp) || tmp == 0 || tmp > 1024) return usage(); o.threads = uint32_t(tmp); }
+        else if (a == "--fibers") { if (!num(tmp) || tmp > 4096) return usage(); o.fibers = uint32_t(tmp); }
+        else if (a == "--seed") { if (!num(o.seed)) return usage(); }
+        else if (a == "--same-domain") o.foreign_domain = false;
+        else if (a == "--quiet") o.quiet = true;
+        else return usage();
+    }
+    if (o.output.empty()) return usage();
+    svkt::cli::GenResult r = svkt::cli::generate(o);
+    if (!r.error.empty()) {
+        std::fprintf(stderr, "error: %s\n", r.error.c_str());
+        return 1;
+    }
+    std::fprintf(stderr, "wrote %s: %llu zones, %llu events, %.1f MiB in %.2f s (%.1f M zones/s)\n", o.output.c_str(),
+                 static_cast<unsigned long long>(r.zones), static_cast<unsigned long long>(r.events),
+                 double(r.bytes) / 1048576.0, r.seconds, r.seconds > 0 ? double(r.zones) / r.seconds / 1e6 : 0.0);
+    return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 2) return usage();
+    std::string cmd = argv[1];
+    if (cmd == "discover") return cmd_discover(argc - 2, argv + 2);
+    if (cmd == "capture") return cmd_capture(argc - 2, argv + 2);
+    if (cmd == "convert") return cmd_convert(argc - 2, argv + 2);
+    if (cmd == "info") return cmd_info(argc - 2, argv + 2);
+    if (cmd == "gen") return cmd_gen(argc - 2, argv + 2);
+    if (cmd == "-h" || cmd == "--help" || cmd == "help") {
+        usage();
+        return 0;
+    }
+    return usage();
+}

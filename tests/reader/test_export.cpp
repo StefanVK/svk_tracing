@@ -1,0 +1,321 @@
+// Multi-stream file round trip (save_svkt -> reload) and Chrome JSON export validity.
+#include "builder.hpp"
+
+#include <doctest/doctest.h>
+#include <svkt/reader/export.hpp>
+#include <svkt/reader/file.hpp>
+#include <svkt/reader/model.hpp>
+
+#include <cstdio>
+#include <fstream>
+#include <map>
+#include <sstream>
+
+using namespace svkt::reader;
+using svkt::test::Builder;
+using svkt::test::TestArg;
+namespace P = svkt::proto;
+
+namespace {
+
+constexpr uint64_t kReal = 1700000000000000000ull;
+
+std::vector<uint8_t> two_stream_file() {
+    std::vector<uint8_t> f;
+    P::write_file_header(f);
+    for (uint32_t sidx = 0; sidx < 2; ++sidx) {
+        Builder b;
+        b.hello(100 + sidx, 0.5, sidx == 0 ? "dom-A" : "dom-B", 10 + sidx, sidx == 0 ? "alpha" : "beta");
+        b.clock(2000, 1000, kReal + 1000);
+        b.clock(2000000002000ull, 1000000001000ull, kReal + 1000000001000ull);
+        b.history_begin(1);
+        b.str(1, "work");
+        b.str(2, "sub");
+        b.str(3, "k");
+        b.str(4, "queue");
+        b.str(5, "cam \"0\"\n\x01");
+        b.str(6, "fl");
+        b.loc(1, 1, 0, 0, 1, 0x00ff00, 2);
+        b.loc(2, 2, 0, 0, 2, 0, 0);
+        b.track(1, P::TrackKind::Thread, "main", 111);
+        b.track(2, P::TrackKind::Fiber, "fib", 0, 1);
+        b.begin_events(1);
+        const uint64_t fid = P::make_flow_id(100, 1);
+        for (int i = 0; i < 20; ++i) {
+            uint64_t t = 10000 + uint64_t(i) * 10000;
+            b.zone(0, 1, 2, 0, t + 1000, t + 2000);
+            b.zone(2, 0, 1, 0, t, t + 8000, sidx == 0 && i == 3 ? svkt::test::Flows{{1, fid}} : svkt::test::Flows{},
+                   {TestArg::I(3, i), TestArg::S(3, "s\"q")});
+        }
+        if (sidx == 1) b.flow(3, fid, 31500);  // end of the cross-process flow, binds to the depth-1 zone
+        b.fiber_slice(2, 1, 13000, 14000);
+        b.instant(1, 0, 2, 15000, {}, {TestArg::F(3, 0.25)});
+        b.counter(4, 16000, 1.5);
+        b.counter(4, 17000, 2.5);
+        b.message(18000, "log line \xff bad utf8");
+        b.frame(5, 19000);
+        b.end_events();
+        b.begin_events(2);
+        b.zone(1, 0, 2, 0, 13100, 13900);
+        b.end_events();
+        b.begin_events(1);
+        b.open_zone(2, 0, 1, 0, 500000);
+        b.end_events();
+        b.dropped(1, 9, 3000, 4000);
+        b.tier(1, 0, 0, 2000, 500000, 0);
+        b.history_end();
+        b.time_offset(sidx == 1 ? 1234 : 0);
+        b.append_to_file(f, sidx);
+    }
+    return f;
+}
+
+// Minimal strict JSON parser: validates syntax and collects "ph" values of traceEvents.
+struct Json {
+    const std::string& s;
+    size_t i = 0;
+    bool ok = true;
+    std::map<std::string, int> ph_counts;
+    explicit Json(const std::string& str) : s(str) {}
+    void ws() {
+        while (i < s.size() && (s[i] == ' ' || s[i] == '\n' || s[i] == '\r' || s[i] == '\t')) ++i;
+    }
+    bool lit(const char* l) {
+        size_t n = std::strlen(l);
+        if (s.compare(i, n, l) == 0) {
+            i += n;
+            return true;
+        }
+        return false;
+    }
+    bool string(std::string* out) {
+        if (i >= s.size() || s[i] != '"') return false;
+        ++i;
+        while (i < s.size() && s[i] != '"') {
+            unsigned char c = static_cast<unsigned char>(s[i]);
+            if (c < 0x20) return false;
+            if (c == '\\') {
+                ++i;
+                if (i >= s.size()) return false;
+                char e = s[i];
+                if (e == 'u') {
+                    for (int k = 1; k <= 4; ++k)
+                        if (i + size_t(k) >= s.size() || !std::isxdigit(static_cast<unsigned char>(s[i + size_t(k)]))) return false;
+                    i += 4;
+                } else if (!std::strchr("\"\\/bfnrt", e)) {
+                    return false;
+                }
+                if (out) out->push_back('?');
+            } else if (out) {
+                out->push_back(char(c));
+            }
+            ++i;
+        }
+        if (i >= s.size()) return false;
+        ++i;
+        return true;
+    }
+    bool number() {
+        size_t st = i;
+        if (i < s.size() && s[i] == '-') ++i;
+        while (i < s.size() && (std::isdigit(static_cast<unsigned char>(s[i])) || s[i] == '.' || s[i] == 'e' ||
+                                s[i] == 'E' || s[i] == '+' || s[i] == '-'))
+            ++i;
+        return i > st;
+    }
+    bool value(int depth, bool in_events) {
+        ws();
+        if (i >= s.size() || depth > 64) return false;
+        char c = s[i];
+        if (c == '{') {
+            ++i;
+            ws();
+            if (i < s.size() && s[i] == '}') {
+                ++i;
+                return true;
+            }
+            for (;;) {
+                ws();
+                std::string key;
+                if (!string(&key)) return false;
+                ws();
+                if (i >= s.size() || s[i] != ':') return false;
+                ++i;
+                ws();
+                if (in_events && key == "ph") {
+                    std::string ph;
+                    if (!string(&ph)) return false;
+                    ph_counts[ph]++;
+                } else if (!value(depth + 1, key == "traceEvents")) {
+                    return false;
+                }
+                ws();
+                if (i < s.size() && s[i] == ',') {
+                    ++i;
+                    continue;
+                }
+                if (i < s.size() && s[i] == '}') {
+                    ++i;
+                    return true;
+                }
+                return false;
+            }
+        }
+        if (c == '[') {
+            ++i;
+            ws();
+            if (i < s.size() && s[i] == ']') {
+                ++i;
+                return true;
+            }
+            for (;;) {
+                if (!value(depth + 1, in_events)) return false;
+                ws();
+                if (i < s.size() && s[i] == ',') {
+                    ++i;
+                    continue;
+                }
+                if (i < s.size() && s[i] == ']') {
+                    ++i;
+                    return true;
+                }
+                return false;
+            }
+        }
+        if (c == '"') return string(nullptr);
+        if (lit("true") || lit("false") || lit("null")) return true;
+        return number();
+    }
+    bool parse() {
+        bool r = value(0, false);
+        ws();
+        return r && i == s.size();
+    }
+};
+
+std::string read_all(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    std::stringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+struct Summary {
+    size_t streams, tracks, zones, open, instants, messages, counters, frames, flows, dropped;
+    std::vector<std::string> names;
+    bool operator==(const Summary&) const = default;
+};
+Summary summarize(const TraceModel& m) {
+    Summary s{};
+    s.streams = m.streams().size();
+    s.tracks = m.tracks().size();
+    for (const auto& t : m.tracks()) {
+        s.zones += t->zone_count();
+        s.open += t->open_zones().size();
+        s.instants += t->instants().size();
+        s.dropped += t->dropped().size();
+    }
+    for (const auto& st : m.streams()) {
+        s.messages += st->messages().size();
+        for (const auto& c : st->counters()) s.counters += c.samples().size();
+        for (const auto& f : st->frame_sets()) s.frames += f.marks.size();
+    }
+    s.flows = m.flow_points().size();
+    for (const auto& st : m.range_statistics(kTimeMin, kTimeMax)) s.names.push_back(st.name + ":" + std::to_string(st.count));
+    return s;
+}
+
+}  // namespace
+
+TEST_CASE("file: multi-stream load, save_svkt and reload preserve the model") {
+    TraceModel a;
+    REQUIRE(a.add_file_image(two_stream_file(), "two") != kNone);
+    a.ingest_all();
+    REQUIRE(a.streams().size() == 2);
+    CHECK(a.stream(0).info.process_name == "alpha");
+    CHECK(a.stream(1).user_offset_ns == 1234);
+    // Cross-stream flow: begin in stream 0, end bound in stream 1.
+    auto chain = a.flow_chain(P::make_flow_id(100, 1));
+    REQUIRE(chain.size() == 2);
+    CHECK(chain[0].stream == 0);
+    CHECK(chain[1].stream == 1);
+    CHECK(chain[1].bound);
+    CHECK(chain[1].zone.lane == 1);
+    const std::string path = "test_reader_model_roundtrip.svkt";
+    std::string err;
+    REQUIRE(save_svkt(a, path, &err));
+    TraceModel b;
+    REQUIRE(b.load_file(path, &err));
+    CHECK(err.empty());
+    Summary sa = summarize(a), sb = summarize(b);
+    CHECK(sa == sb);
+    CHECK(sa.zones == 2 * (40 + 1 + 1));  // 40 zones + 1 fiber slice per stream + 1 fiber zone
+    // Times, alignment, args and names survive.
+    for (uint32_t si = 0; si < 2; ++si) {
+        const Stream& x = a.stream(si);
+        const Stream& y = b.stream(si);
+        CHECK(x.first_ns() == y.first_ns());
+        CHECK(x.last_ns() == y.last_ns());
+        CHECK(x.alignment.offset_ns == y.alignment.offset_ns);
+        CHECK(y.alignment.from_file);
+        CHECK(x.user_offset_ns == y.user_offset_ns);
+        CHECK(x.clock.realtime_offset_ns() == y.clock.realtime_offset_ns());
+    }
+    const Track* t = b.find_track(0, 1);
+    REQUIRE(t);
+    const Zone& z = t->lanes()[0].blocks()[0].z[3];
+    Payload p = b.payload(0, z.payload);
+    REQUIRE(p.args.size() == 2);
+    CHECK(p.args[0].key == "k");
+    CHECK(p.args[0].i == 3);
+    CHECK(p.args[1].s == "s\"q");
+    REQUIRE(p.flows.size() == 1);
+    CHECK(b.zone_color(z) == 0x00ff00);
+    auto chain2 = b.flow_chain(P::make_flow_id(100, 1));
+    REQUIRE(chain2.size() == 2);
+    CHECK(chain2[1].bound);
+    std::remove(path.c_str());
+}
+
+TEST_CASE("chrome export: valid JSON with all event kinds") {
+    TraceModel m;
+    m.add_file_image(two_stream_file(), "two");
+    m.ingest_all();
+    const std::string path = "test_reader_export.json";
+    ChromeJsonExporter ex(m);
+    std::string err;
+    REQUIRE(ex.write(path, {}, &err));
+    std::string json = read_all(path);
+    Json j(json);
+    REQUIRE(j.parse());
+    CHECK(j.ph_counts["X"] == 2 * (40 + 1 + 1));  // zones + fiber slices + fiber zone
+    CHECK(j.ph_counts["B"] == 2);
+    CHECK(j.ph_counts["i"] == 2 * 3);  // instant + message + frame per stream
+    CHECK(j.ph_counts["C"] == 4);
+    CHECK(j.ph_counts["s"] == 1);
+    CHECK(j.ph_counts["f"] == 1);
+    CHECK(j.ph_counts["M"] >= 2 * 3 + 4 * 2);
+    CHECK(json.find("\"id\":\"0x") != std::string::npos);
+    CHECK(json.find("\"bp\":\"e\"") != std::string::npos);
+    CHECK(json.find("svkt_origin_realtime_ns") != std::string::npos);
+    CHECK(json.find("fiber: fib") != std::string::npos);
+    CHECK(json.find("\"ts\":-") == std::string::npos);  // relative to the earliest event
+    CHECK(json.find("\\ufffd") == std::string::npos);    // invalid UTF-8 is replaced by the raw U+FFFD bytes
+    CHECK(json.find("\xEF\xBF\xBD") != std::string::npos);
+    // Range-limited export.
+    ChromeExportOptions o;
+    o.streams = {0};
+    o.flows = false;
+    REQUIRE(ex.write(path, o, &err));
+    std::string json2 = read_all(path);
+    Json j2(json2);
+    REQUIRE(j2.parse());
+    CHECK(j2.ph_counts["X"] == 42);
+    std::remove(path.c_str());
+}
+
+TEST_CASE("json escaping") {
+    std::string out;
+    json_escape_append(out, std::string("a\"b\\c\n\t\x01\x7f") + "\xC3\xA9" + "\xC0\xAF" + "\xED\xA0\x80");
+    CHECK(out == "a\\\"b\\\\c\\n\\t\\u0001\\u007f\xC3\xA9\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD");
+}

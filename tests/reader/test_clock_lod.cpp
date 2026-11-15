@@ -1,0 +1,279 @@
+// Clock mapping, ping estimation and LOD helper correctness (vs brute force).
+#include "builder.hpp"
+
+#include <doctest/doctest.h>
+#include <svkt/reader/clock.hpp>
+#include <svkt/reader/model.hpp>
+#include <svkt/reader/series.hpp>
+
+#include <random>
+
+using namespace svkt::reader;
+using svkt::test::Builder;
+namespace P = svkt::proto;
+
+TEST_CASE("clock: piecewise-linear mapping, extrapolation, single sample, no sample") {
+    ClockMap c;
+    c.set_ns_per_tick(0.5);
+    CHECK(c.to_ns(1000) == 500);  // no samples: ticks * ns_per_tick
+    c.add({1000, 10000, 0});
+    CHECK_FALSE(c.synchronized());
+    CHECK(c.to_ns(1000) == 10000);
+    CHECK(c.to_ns(3000) == 11000);  // single sample: anchored, Hello.ns_per_tick
+    CHECK(c.to_ns(0) == 9500);
+    c.add({3000, 12000, 0});   // slope 1.0 on [1000, 3000)
+    c.add({5000, 16000, 0});   // slope 2.0 on [3000, 5000)
+    CHECK(c.synchronized());
+    CHECK(c.to_ns(1000) == 10000);
+    CHECK(c.to_ns(2000) == 11000);
+    CHECK(c.to_ns(3000) == 12000);
+    CHECK(c.to_ns(4000) == 14000);
+    CHECK(c.to_ns(5000) == 16000);
+    CHECK(c.to_ns(6000) == 18000);  // extrapolated from the last segment
+    CHECK(c.to_ns(0) == 9000);      // extrapolated from the first segment
+    // Cache must not break random access order.
+    CHECK(c.to_ns(2500) == 11500);
+    CHECK(c.to_ns(4500) == 15000);
+    CHECK(c.to_ns(1500) == 10500);
+    // Inverse mapping.
+    CHECK(c.to_ticks(14000) == 4000);
+    // Duplicates and non-monotonic samples are rejected.
+    CHECK_FALSE(c.add({3000, 12000, 0}));
+    CHECK_FALSE(c.add({4000, 11000, 0}));
+    CHECK(c.samples().size() == 3);
+    // Samples inserted out of order end up sorted.
+    ClockMap d;
+    d.add({5000, 16000, 7});
+    d.add({1000, 10000, 3});
+    d.add({3000, 12000, 5});
+    CHECK(d.to_ns(4000) == 14000);
+    CHECK(d.realtime_offset_ns() == 7 - 16000);
+    // Nonsense ns_per_tick is ignored.
+    ClockMap e;
+    e.set_ns_per_tick(-3);
+    CHECK(e.ns_per_tick() == 1.0);
+}
+
+TEST_CASE("clock: TSC-like large tick values keep precision") {
+    ClockMap c;
+    const uint64_t base = 9'000'000'000'000'000ull;
+    c.add({base, 1'000'000'000'000ull, 0});
+    c.add({base + 3'000'000'000ull, 1'000'000'000'000ull + 1'000'000'000ull, 0});  // 3 GHz
+    CHECK(c.to_ns(base + 3) == 1'000'000'000'001ll);
+    CHECK(c.to_ns(base + 1'500'000'000ull) == 1'000'000'000'000ll + 500'000'000ll);
+}
+
+TEST_CASE("ping estimator: min RTT, freeze after history, explicit refinement") {
+    PingEstimator p;
+    CHECK_FALSE(p.has_estimate());
+    p.add(1000, 1000 + 400000, 5000000000ull + 1000 + 200000);  // rtt 400us, symmetric -> offset 5e9
+    CHECK(p.has_estimate());
+    CHECK(p.best().offset_ns == 5000000000ll);
+    p.add(2000000, 2000000 + 100000, 5000000000ull + 2000000 + 90000);  // rtt 100us, asymmetric by 40us
+    CHECK(p.best().rtt_ns == 100000);
+    CHECK(p.best().offset_ns == 5000000000ll + 40000);
+    CHECK_FALSE(p.frozen());
+    p.history_done();
+    for (int i = 0; i < 4; ++i) p.add(3000000 + i * 1000000, 3000000 + i * 1000000 + 200000, 5000000000ull + 3000000 + i * 1000000 + 100000);
+    CHECK(p.frozen());
+    CHECK(p.current().rtt_ns == 100000);
+    // A much better sample later is only offered.
+    p.add(9000000, 9000000 + 10000, 5000000000ull + 9000000 + 5000 + 30000);
+    CHECK(p.current().rtt_ns == 100000);
+    CHECK(p.refinement_available());
+    auto v = p.apply_refinement();
+    CHECK(v.rtt_ns == 10000);
+    CHECK(p.current().offset_ns == 5000000000ll + 30000);
+    CHECK_FALSE(p.refinement_available());
+}
+
+TEST_CASE("alignment helpers") {
+    CHECK(same_clock_domain("a", 100, "a", 100 + 49'000'000));
+    CHECK_FALSE(same_clock_domain("a", 100, "a", 100 + 51'000'000));
+    CHECK_FALSE(same_clock_domain("a", 0, "b", 0));
+    CHECK_FALSE(same_clock_domain("", 0, "", 0));
+    // Windows "<MachineGuid>-<boot seconds>": a +-1 s rounding flip is tolerated, the 50 ms realtime check decides.
+    CHECK(same_clock_domain("guid-1700000000", 100, "guid-1700000001", 100 + 1'000'000));
+    CHECK(same_clock_domain("guid-1700000001", 100, "guid-1700000000", 100));
+    CHECK_FALSE(same_clock_domain("guid-1700000000", 100, "guid-1700000002", 100));
+    CHECK_FALSE(same_clock_domain("guid-1700000000", 100, "guid-1700000001", 100 + 51'000'000));
+    CHECK_FALSE(same_clock_domain("guidA-1700000000", 100, "guidB-1700000000", 100));
+    CHECK_FALSE(same_clock_domain("guid-17000000x0", 100, "guid-1700000001", 100));
+    CHECK(realtime_alignment_offset(1000, 300) == -700);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// LOD helper vs brute force
+// ---------------------------------------------------------------------------------------------------------------
+namespace {
+
+ZoneLane make_lane(std::mt19937_64& rng, size_t n) {
+    ZoneLane lane;
+    std::vector<Zone> zs, conflicts, dups;
+    int64_t t = 0;
+    for (size_t i = 0; i < n; ++i) {
+        int64_t gap = int64_t(rng() % 4 == 0 ? rng() % 100000 : rng() % 50);
+        int64_t dur = int64_t(rng() % 10 == 0 ? rng() % 1000000 : rng() % 200);
+        Zone z;
+        z.begin = t + gap;
+        z.end = z.begin + dur;
+        z.name = uint32_t(i);  // distinct, no duplicates
+        z.loc = 1;
+        zs.push_back(z);
+        t = z.end;
+    }
+    lane.merge(zs, 0, conflicts, dups);
+    REQUIRE(conflicts.empty());
+    REQUIRE(dups.empty());
+    return lane;
+}
+
+void check_lod(const ZoneLane& lane, const std::vector<Zone>& all, int64_t t0, int64_t t1, int64_t min_ns) {
+    std::vector<const Zone*> vis;
+    for (const Zone& z : all)
+        if (z.end >= t0 && z.begin <= t1) vis.push_back(&z);
+    std::vector<LodItem> items;
+    lane.for_each_lod(t0, t1, min_ns, [&](const LodItem& it) { items.push_back(it); });
+    size_t k = 0;
+    for (const LodItem& it : items) {
+        REQUIRE(it.count >= 1);
+        REQUIRE(k + it.count <= vis.size());
+        CHECK(it.begin == vis[k]->begin);
+        REQUIRE(it.zone != nullptr);
+        CHECK(*it.zone == *vis[k]);
+        int64_t end = vis[k]->end;
+        if (it.count > 1) {
+            for (uint64_t c = 0; c < it.count; ++c) {
+                const Zone* z = vis[k + c];
+                CHECK(z->duration() < min_ns);  // only sub-threshold zones are merged
+                if (c > 0) CHECK(z->begin < end + min_ns);  // gaps inside a run are < 1 px
+                end = std::max(end, z->end);
+            }
+        }
+        CHECK(it.end == end);
+        k += it.count;
+    }
+    CHECK(k == vis.size());  // every visible zone is represented exactly once
+    // Output size is bounded by the pixel count (plus wide zones, each at least one pixel).
+    const double pixels = (double(t1) - double(t0)) / double(min_ns) + 1;
+    size_t singles_wide = 0;
+    for (const LodItem& it : items)
+        if (it.count == 1 && it.end - it.begin >= min_ns) ++singles_wide;
+    CHECK(double(items.size()) <= 2 * pixels + 2 + double(singles_wide));
+}
+
+}  // namespace
+
+TEST_CASE("lod: merged runs and visible ranges match brute force") {
+    std::mt19937_64 rng(99);
+    ZoneLane lane = make_lane(rng, 200000);  // > 12 blocks
+    std::vector<Zone> all;
+    for (const auto& b : lane.blocks()) all.insert(all.end(), b.z.begin(), b.z.end());
+    REQUIRE(lane.blocks().size() > 10);
+    const int64_t lo = all.front().begin, hi = all.back().end;
+    for (int iter = 0; iter < 40; ++iter) {
+        int64_t span = hi - lo;
+        int64_t w = std::max<int64_t>(1, span >> (rng() % 20));
+        int64_t a = lo - 1000 + int64_t(rng() % uint64_t(span + 2000));
+        int64_t b = a + w;
+        int64_t px = std::max<int64_t>(1, w / int64_t(100 + rng() % 2000));
+        check_lod(lane, all, a, b, px);
+    }
+    check_lod(lane, all, lo, hi, (hi - lo) / 1920);
+    check_lod(lane, all, kTimeMin, kTimeMax, int64_t(1) << 40);
+    // visible-range helper
+    for (int iter = 0; iter < 50; ++iter) {
+        int64_t a = lo + int64_t(rng() % uint64_t(hi - lo)), b = a + int64_t(rng() % 1000000);
+        size_t brute = 0, fast = 0;
+        for (const Zone& z : all)
+            if (z.end >= a && z.begin <= b) ++brute;
+        lane.for_each_visible(a, b, [&](const Zone&) { ++fast; });
+        CHECK(fast == brute);
+        // find_containing vs brute force
+        const Zone* c = lane.find_containing(a);
+        const Zone* bc = nullptr;
+        for (const Zone& z : all)
+            if (z.begin <= a && z.end >= a) bc = &z;
+        CHECK((c == nullptr) == (bc == nullptr));
+        if (c && bc) CHECK(*c == *bc);
+    }
+}
+
+TEST_CASE("lod: full-width sweep cost is bounded by pixels, not zones") {
+    // 1M tiny zones; a 2000 px view of everything must produce few items.
+    ZoneLane lane;
+    std::vector<Zone> zs, c, d;
+    for (int i = 0; i < 1000000; ++i) {
+        Zone z;
+        z.begin = int64_t(i) * 100;
+        z.end = z.begin + 50;
+        z.loc = 1;
+        z.name = uint32_t(i);
+        zs.push_back(z);
+    }
+    lane.merge(zs, 0, c, d);
+    REQUIRE(lane.size() == 1000000);
+    uint64_t items = 0, covered = 0;
+    lane.for_each_lod(0, 100000000, 100000000 / 2000, [&](const LodItem& it) {
+        ++items;
+        covered += it.count;
+    });
+    CHECK(items <= 4);  // one dense run
+    CHECK(covered == 1000000);
+}
+
+TEST_CASE("instants: clustered iteration") {
+    BlockSeries<Instant> s;
+    for (int i = 0; i < 10000; ++i) {
+        Instant e;
+        e.t = int64_t(i) * 10;
+        e.name = uint32_t(i);
+        s.push(e);
+    }
+    s.flush(0);
+    uint64_t total = 0, clusters = 0;
+    s.for_each_cluster(0, 100000, 1000, [&](const Instant& first, int64_t tf, int64_t tl, uint64_t n) {
+        CHECK(first.t == tf);
+        CHECK(tl - tf < 1000);
+        total += n;
+        ++clusters;
+    });
+    CHECK(total == 10000);
+    CHECK(clusters == 100);
+}
+
+TEST_CASE("series: out-of-order flush, near-duplicate handling and eviction") {
+    BlockSeries<Instant> s;
+    for (int i = 0; i < 9000; ++i) {
+        Instant e;
+        e.t = int64_t(i) * 100;
+        e.name = 1;
+        CHECK(s.push(e));  // same name every 100 ns: tight loop, all distinct
+    }
+    CHECK(s.size() == 9000);
+    // Re-sent copies (with 30 ns mapping drift) of stored items are duplicates; new interleaved ones are not.
+    for (int i = 100; i < 200; ++i) {
+        Instant e;
+        e.t = int64_t(i) * 100 + 30;
+        e.name = 1;
+        s.push(e);
+        e.t = int64_t(i) * 100 + 50;
+        e.name = 2;
+        s.push(e);
+    }
+    std::vector<Instant> dups;
+    s.flush(40, &dups);
+    CHECK(dups.size() == 100);
+    CHECK(s.size() == 9100);
+    int64_t prev = kTimeMin;
+    for (const auto& b : s.blocks())
+        for (const auto& e : b) {
+            CHECK(e.t >= prev);
+            prev = e.t;
+        }
+    CHECK(s[5].t == 500);
+    size_t before = s.size();
+    CHECK(s.pop_front_block());
+    CHECK(s.size() == before - BlockSeries<Instant>::kBlockItems);
+    CHECK(s.lower_bound_index(0) == 0);
+}

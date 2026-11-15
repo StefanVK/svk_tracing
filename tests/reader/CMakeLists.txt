@@ -1,0 +1,30 @@
+# Reader library tests (doctest) + CLI smoke test.
+add_executable(svkt_reader_tests
+  test_main.cpp
+  test_decoder.cpp
+  test_clock_lod.cpp
+  test_model.cpp
+  test_export.cpp
+  test_connection.cpp
+  test_discovery.cpp
+)
+target_link_libraries(svkt_reader_tests PRIVATE svkt::reader doctest::doctest)
+# builder.hpp lives here; net.hpp (internal socket helpers) is used by the mock producer.
+target_include_directories(svkt_reader_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src/reader/src)
+if(WIN32)
+  target_link_libraries(svkt_reader_tests PRIVATE ws2_32)
+  target_compile_definitions(svkt_reader_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+endif()
+svkt_set_warnings(svkt_reader_tests)
+add_test(NAME reader_tests COMMAND svkt_reader_tests WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+set_tests_properties(reader_tests PROPERTIES TIMEOUT 300)
+
+if(TARGET svkt_cli)
+  # End-to-end CLI tests (capture against the in-test mock producer) need the svkt binary.
+  target_compile_definitions(svkt_reader_tests PRIVATE SVKT_CLI_PATH="$<TARGET_FILE:svkt_cli>")
+  add_dependencies(svkt_reader_tests svkt_cli)
+  add_test(NAME reader_cli_smoke
+    COMMAND ${CMAKE_COMMAND} -DSVKT=$<TARGET_FILE:svkt_cli> -DWORK=${CMAKE_CURRENT_BINARY_DIR}/cli_smoke
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/cli_smoke.cmake)
+  set_tests_properties(reader_cli_smoke PROPERTIES TIMEOUT 300)
+endif()

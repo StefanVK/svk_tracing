@@ -1,18 +1,46 @@
 #!/usr/bin/env bash
-# Linux CI script: configure, build, run C++ tests, Python tests, viewer smoke test.
+# Linux CI script: configure + build everything (library, reader, CLI, viewer, examples, bench, tests), then run
+#   1. ctest: client, reader, viewer and example smoke tests plus the cross-component integration tests
+#      (tests/integration: C++ and Python producers -> svkt capture -> info/convert/JSON, SaveRequest,
+#      multi-process flows, viewer --open --screenshot under xvfb-run),
+#   2. the pure-Python client test suite,
+#   3. the viewer self-test (synthetic data, zoom/pan sweep) under Xvfb with software GL,
+#   4. a short svkt_bench run (informational; prints overhead numbers, never fails the build on timing).
+#
+# Usage (from the repo root):   docker/ci.sh            or inside the container: docker run --rm svkt-linux
+# Environment: BUILD (build dir, default build/linux-ci), JOBS (parallel build jobs, default nproc),
+#              CTEST_ARGS (extra ctest arguments), SKIP_BENCH=1 to skip the benchmark.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 BUILD=${BUILD:-build/linux-ci}
+JOBS=${JOBS:-$(nproc)}
+section() { printf '\n==== %s ====\n' "$*"; }
+
+section "configure"
 cmake -S . -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build "$BUILD" -j"$(nproc)"
-ctest --test-dir "$BUILD" --output-on-failure -j"$(nproc)"
 
-if [ -d python/tests ]; then
-  (cd python && python3 -m unittest discover -s tests -v)
+section "build"
+cmake --build "$BUILD" -j"$JOBS" 2>&1 | tee "$BUILD/build.log"
+if grep -E "warning:" "$BUILD/build.log" | grep -v "/_deps/" ; then
+  echo "error: compiler warnings in SVKT sources (see above)"; exit 1
 fi
 
-if [ -x "$BUILD/bin/svkt_viewer" ]; then
-  xvfb-run -a -s "-screen 0 1600x900x24" "$BUILD/bin/svkt_viewer" --selftest
+section "ctest"
+# Serial on purpose: the streaming-server tests use short heartbeat/send deadlines and the integration tests
+# start several producer processes; running them side by side on a small container makes them timing-flaky.
+# Without a DISPLAY the viewer tests use xvfb-run themselves.
+env -u DISPLAY ctest --test-dir "$BUILD" --output-on-failure --timeout 600 ${CTEST_ARGS:-}
+
+section "python client tests"
+(cd python && PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v)
+
+section "viewer selftest (Xvfb, software GL)"
+xvfb-run -a -s "-screen 0 1600x900x24" "$BUILD/bin/svkt_viewer" --selftest --zones 2000000
+
+if [ "${SKIP_BENCH:-0}" != "1" ]; then
+  section "svkt_bench (informational)"
+  timeout 600 "$BUILD/bin/svkt_bench" --quick || echo "warning: svkt_bench exited with $?"
 fi
+echo
 echo "CI OK"

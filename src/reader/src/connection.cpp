@@ -1,0 +1,576 @@
+#include <svkt/reader/connection.hpp>
+#include <svkt/reader/decoder.hpp>
+#include <svkt/reader/platform.hpp>
+
+#include "net.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+
+namespace svkt::reader {
+
+namespace {
+constexpr size_t kMergeBatchBelow = 1u << 20;  // append to the last queued batch while it is smaller than this
+constexpr size_t kMaxMergedBatch = 4u << 20;
+constexpr int kPollSliceMs = 20;
+
+net::socket_t sock_of(uint64_t v) { return static_cast<net::socket_t>(v); }
+uint64_t sock_val(net::socket_t s) { return static_cast<uint64_t>(s); }
+}  // namespace
+
+bool parse_host_port(const std::string& s, std::string& host, uint16_t& port, uint16_t default_port) {
+    if (s.empty()) return false;
+    size_t colon = s.rfind(':');
+    if (colon == std::string::npos) {
+        host = s;
+        port = default_port;
+        return true;
+    }
+    host = s.substr(0, colon);
+    std::string p = s.substr(colon + 1);
+    if (host.empty() || p.empty() || p.size() > 5) return false;
+    unsigned v = 0;
+    for (char c : p) {
+        if (c < '0' || c > '9') return false;
+        v = v * 10 + unsigned(c - '0');
+    }
+    if (v == 0 || v > 65535) return false;
+    port = static_cast<uint16_t>(v);
+    return true;
+}
+
+const char* conn_state_name(ConnState s) {
+    switch (s) {
+        case ConnState::Idle: return "idle";
+        case ConnState::Connecting: return "connecting";
+        case ConnState::Handshake: return "handshake";
+        case ConnState::Streaming: return "streaming";
+        case ConnState::Closed: return "closed";
+        case ConnState::Failed: return "failed";
+    }
+    return "?";
+}
+
+Connection::Connection(ConnectionOptions opt) : opt_(std::move(opt)) {
+    if (opt_.max_queue_bytes < (1u << 20)) opt_.max_queue_bytes = 1u << 20;
+    if (opt_.recv_chunk < 4096) opt_.recv_chunk = 4096;
+    if (opt_.ping_interval_ms <= 0 || opt_.ping_interval_ms > 2000) opt_.ping_interval_ms = 1000;
+    status_.queue_capacity = opt_.max_queue_bytes;
+    socket_ = sock_val(net::kInvalid);
+}
+
+Connection::~Connection() { stop(true); }
+
+bool Connection::start() {
+    bool expected = false;
+    if (!started_.compare_exchange_strong(expected, true)) return false;
+    {
+        std::lock_guard lk(mu_);
+        status_.state = ConnState::Connecting;
+    }
+    thread_ = std::thread([this] { run(); });
+    return true;
+}
+
+void Connection::stop(bool send_bye) {
+    send_bye_.store(send_bye);
+    stop_.store(true);
+    cv_.notify_all();
+    if (thread_.joinable()) thread_.join();
+}
+
+bool Connection::pop(Batch& out) {
+    std::lock_guard lk(mu_);
+    if (queue_.empty()) return false;
+    out = std::move(queue_.front());
+    queue_.pop_front();
+    queue_bytes_ -= out.data.size();
+    status_.queue_bytes = queue_bytes_;
+    cv_.notify_all();  // the network thread may be waiting for space
+    return true;
+}
+
+bool Connection::pop_wait(Batch& out, int timeout_ms) {
+    std::unique_lock lk(mu_);
+    cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms),
+                 [&] { return !queue_.empty() || thread_done_.load(); });
+    if (queue_.empty()) return false;
+    out = std::move(queue_.front());
+    queue_.pop_front();
+    queue_bytes_ -= out.data.size();
+    status_.queue_bytes = queue_bytes_;
+    cv_.notify_all();
+    return true;
+}
+
+bool Connection::finished() const {
+    std::lock_guard lk(mu_);
+    return thread_done_.load() && queue_.empty();
+}
+
+ConnectionStatus Connection::status() const {
+    std::lock_guard lk(mu_);
+    ConnectionStatus s = status_;
+    s.queue_bytes = queue_bytes_;
+    PingEstimator::Sample cur = ping_.current();
+    s.pongs = ping_.count();
+    s.offset_valid = ping_.has_estimate();
+    s.offset_frozen = ping_.frozen();
+    s.offset_ns = cur.offset_ns;
+    s.rtt_ns = s.offset_valid ? cur.rtt_ns : 0;
+    s.refinement_available = ping_.refinement_available();
+    return s;
+}
+
+std::vector<ResponseInfo> Connection::take_responses() {
+    std::lock_guard lk(mu_);
+    return std::exchange(responses_, {});
+}
+
+std::vector<std::string> Connection::take_log() {
+    std::lock_guard lk(mu_);
+    return std::exchange(log_, {});
+}
+
+void Connection::log(std::string line) {
+    // caller holds mu_ or is single-threaded at that point; keep the log bounded
+    if (log_.size() > 1000) log_.erase(log_.begin(), log_.begin() + 500);
+    log_.push_back(std::move(line));
+}
+
+bool Connection::apply_offset_refinement() {
+    std::lock_guard lk(mu_);
+    if (!ping_.refinement_available()) return false;
+    PingEstimator::Sample old = ping_.current();
+    PingEstimator::Sample now = ping_.apply_refinement();
+    char buf[200];
+    std::snprintf(buf, sizeof(buf), "%s: ping offset refined %lld ns -> %lld ns (rtt %llu -> %llu ns)",
+                  endpoint().c_str(), static_cast<long long>(old.offset_ns), static_cast<long long>(now.offset_ns),
+                  static_cast<unsigned long long>(old.rtt_ns), static_cast<unsigned long long>(now.rtt_ns));
+    log(buf);
+    return true;
+}
+
+void Connection::queue_outgoing(std::vector<uint8_t> msg) {
+    std::lock_guard lk(mu_);
+    outgoing_.push_back(std::move(msg));
+}
+
+bool Connection::save_request(proto::SaveFormat format, const std::string& tag, uint32_t* request_id) {
+    std::vector<uint8_t> m;
+    uint32_t id = 0;
+    {
+        std::lock_guard lk(mu_);
+        if (status_.state != ConnState::Streaming || !status_.have_hello ||
+            !(status_.hello.capabilities & proto::caps::SaveRequest))
+            return false;
+        id = next_request_id_++;
+    }
+    proto::Writer w(m);
+    size_t tok = w.begin_message(proto::Msg::SaveRequest);
+    w.u32(id);
+    w.u8(static_cast<uint8_t>(format));
+    w.str(tag, 48);
+    w.end_message(tok);
+    queue_outgoing(std::move(m));
+    if (request_id) *request_id = id;
+    return true;
+}
+
+bool Connection::set_stream_level(uint8_t level) {
+    {
+        std::lock_guard lk(mu_);
+        if (status_.state != ConnState::Streaming || !status_.have_hello ||
+            !(status_.hello.capabilities & proto::caps::SetStreamLevel))
+            return false;
+    }
+    std::vector<uint8_t> m;
+    proto::Writer w(m);
+    size_t tok = w.begin_message(proto::Msg::SetStreamLevel);
+    w.u8(level);
+    w.end_message(tok);
+    queue_outgoing(std::move(m));
+    return true;
+}
+
+void Connection::set_failed(const std::string& err) {
+    std::lock_guard lk(mu_);
+    status_.state = ConnState::Failed;
+    // Keep an error the producer reported (e.g. Busy) - a reset that follows it is only a consequence.
+    if (status_.error.empty()) status_.error = err;
+    else status_.error += " (" + err + ")";
+    log(endpoint() + ": " + err);
+}
+
+void Connection::push_batch(std::vector<uint8_t>&& data) {
+    std::lock_guard lk(mu_);
+    size_t n = data.size();
+    // Merge small consecutive batches to keep the per-batch overhead low for the consumer.
+    if (!queue_.empty() && queue_.back().data.size() < kMergeBatchBelow &&
+        queue_.back().data.size() + n <= kMaxMergedBatch) {
+        auto& b = queue_.back().data;
+        b.insert(b.end(), data.begin(), data.end());
+    } else {
+        queue_.push_back(Batch{std::move(data)});
+    }
+    queue_bytes_ += n;
+    status_.queue_bytes = queue_bytes_;
+    ++status_.batches_queued;
+    cv_.notify_all();
+}
+
+void Connection::send_ping() {
+    std::vector<uint8_t> m;
+    proto::Writer w(m);
+    size_t tok = w.begin_message(proto::Msg::Ping);
+    w.u64(next_token_++);
+    w.u64(monotonic_ns());
+    w.end_message(tok);
+    net::send_all(sock_of(socket_), m.data(), m.size(), opt_.send_timeout_ms);
+}
+
+bool Connection::do_connect() {
+    if (!net_init()) {
+        set_failed("socket initialisation failed");
+        return false;
+    }
+    in_addr addr{};
+    if (!net::resolve_ipv4(opt_.host, addr)) {
+        set_failed("cannot resolve host '" + opt_.host + "'");
+        return false;
+    }
+    net::socket_t s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == net::kInvalid) {
+        set_failed("socket(): " + net::error_string(net::last_error()));
+        return false;
+    }
+    net::set_nonblocking(s, true);
+    sockaddr_in sa{};
+    sa.sin_family = AF_INET;
+    sa.sin_addr = addr;
+    sa.sin_port = htons(opt_.port);
+    int r = ::connect(s, reinterpret_cast<const sockaddr*>(&sa), sizeof(sa));
+    if (r != 0) {
+        int e = net::last_error();
+        if (!net::would_block(e)) {
+            net::close_socket(s);
+            set_failed("connect: " + net::error_string(e));
+            return false;
+        }
+        // Wait for completion in slices so stop() stays responsive.
+        uint64_t deadline = monotonic_ns() + uint64_t(opt_.connect_timeout_ms) * 1000000ull;
+        for (;;) {
+            if (stop_.load()) {
+                net::close_socket(s);
+                return false;
+            }
+            net::pollfd_t pf{};
+            pf.fd = s;
+            pf.events = POLLOUT;
+            int pr = net::poll_fds(&pf, 1, kPollSliceMs);
+            if (pr > 0) break;
+            if (pr < 0 && !net::interrupted(net::last_error())) {
+                net::close_socket(s);
+                set_failed("connect poll: " + net::error_string(net::last_error()));
+                return false;
+            }
+            if (monotonic_ns() > deadline) {
+                net::close_socket(s);
+                set_failed("connect timeout");
+                return false;
+            }
+        }
+        int err = 0;
+        socklen_t len = sizeof(err);
+        getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&err), &len);
+        if (err != 0) {
+            net::close_socket(s);
+            set_failed("connect: " + net::error_string(err));
+            return false;
+        }
+    }
+    net::set_nodelay(s);
+    net::set_keepalive(s);
+    socket_ = sock_val(s);
+    return true;
+}
+
+void Connection::handle_message(uint8_t type, const uint8_t* p, size_t n) {
+    switch (static_cast<proto::Msg>(type)) {
+        case proto::Msg::Hello:
+        case proto::Msg::ClockSync:
+        case proto::Msg::HistoryEnd:
+        case proto::Msg::Pong:
+        case proto::Msg::Response:
+        case proto::Msg::Error:
+        case proto::Msg::Goodbye: break;
+        default: return;  // everything else only goes to the queue
+    }
+    struct H : DecodeHandler {
+        Connection& c;
+        explicit H(Connection& cc) : c(cc) {}
+        void on_hello(const HelloMsg& m) override {
+            HelloInfo h;
+            h.protocol_version = m.protocol_version;
+            h.minor_revision = m.minor_revision;
+            h.capabilities = m.capabilities;
+            h.pid = m.pid;
+            h.instance_id = m.instance_id;
+            h.ns_per_tick = m.ns_per_tick;
+            h.process_name = std::string(m.process_name);
+            h.host_name = std::string(m.host_name);
+            h.clock_domain_id = std::string(m.clock_domain_id);
+            h.client_library = std::string(m.client_library);
+            c.status_.hello = std::move(h);
+            c.status_.have_hello = true;
+        }
+        void on_clock_sync(const ClockSyncMsg& m) override {
+            c.status_.last_clock = ClockSample{m.ticks, m.monotonic_ns, m.realtime_ns};
+            c.status_.have_clock = true;
+        }
+        void on_history_end() override {
+            c.status_.history_done = true;
+            c.ping_.history_done();
+        }
+        void on_pong(const PongMsg& m) override {
+            uint64_t now = monotonic_ns();
+            bool was_frozen = c.ping_.frozen();
+            c.ping_.add(m.consumer_ns, now, m.monotonic_ns);
+            c.status_.last_rtt_ns = now >= m.consumer_ns ? now - m.consumer_ns : 0;
+            c.status_.last_clock = ClockSample{m.ticks, m.monotonic_ns, m.realtime_ns};
+            c.status_.have_clock = true;
+            if (!was_frozen && c.ping_.frozen()) {
+                char buf[160];
+                auto v = c.ping_.current();
+                std::snprintf(buf, sizeof(buf), "%s: ping offset frozen at %lld ns (rtt %llu ns, %zu samples)",
+                              c.endpoint().c_str(), static_cast<long long>(v.offset_ns),
+                              static_cast<unsigned long long>(v.rtt_ns), c.ping_.count());
+                c.log(buf);
+            }
+        }
+        void on_response(const ResponseMsg& m) override {
+            ResponseInfo r;
+            r.request_id = m.request_id;
+            r.status = static_cast<proto::ResponseStatus>(m.status);
+            r.message = std::string(m.message);
+            c.responses_.push_back(std::move(r));
+        }
+        void on_error(const ErrorMsg& m) override {
+            std::string what = m.code == uint32_t(proto::ErrorCode::Busy)              ? "producer busy"
+                               : m.code == uint32_t(proto::ErrorCode::VersionMismatch) ? "version mismatch"
+                                                                                       : "producer error";
+            c.status_.error = what + (m.message.empty() ? "" : ": " + std::string(m.message));
+            c.log(c.endpoint() + ": " + c.status_.error);
+        }
+        void on_goodbye() override {
+            c.status_.goodbye = true;
+            c.log(c.endpoint() + ": producer said goodbye");
+        }
+    } h(*this);
+    std::lock_guard lk(mu_);
+    decode_message(type, p, n, h);
+}
+
+void Connection::run() {
+    if (!do_connect()) {
+        thread_done_.store(true);
+        cv_.notify_all();
+        return;
+    }
+    net::socket_t s = sock_of(socket_);
+    {
+        std::lock_guard lk(mu_);
+        status_.state = ConnState::Handshake;
+        status_.connected_at_ns = monotonic_ns();
+        log("connected to " + endpoint());
+    }
+    std::vector<uint8_t> hdr;
+    proto::write_stream_header(hdr, proto::Role::Consumer);
+    if (!net::send_all(s, hdr.data(), hdr.size(), opt_.send_timeout_ms)) {
+        set_failed("sending stream header failed");
+        net::close_socket(s);
+        thread_done_.store(true);
+        cv_.notify_all();
+        return;
+    }
+
+    MessageFramer framer(true);
+    std::vector<uint8_t> rbuf(opt_.recv_chunk);
+    int initial_left = std::max(opt_.initial_ping_count, 4);
+    uint64_t next_ping = monotonic_ns();
+    bool streaming = false;
+    bool closed_by_peer = false;
+    bool waiting_for_space = false;
+
+    while (!stop_.load()) {
+        uint64_t now = monotonic_ns();
+        if (streaming && now >= next_ping) {
+            send_ping();
+            if (initial_left > 0) --initial_left;
+            next_ping = now + uint64_t(initial_left > 0 ? opt_.initial_ping_spacing_ms : opt_.ping_interval_ms) * 1000000ull;
+        }
+        // Flush queued requests.
+        std::vector<std::vector<uint8_t>> out;
+        {
+            std::lock_guard lk(mu_);
+            out.swap(outgoing_);
+        }
+        for (auto& m : out) {
+            if (!net::send_all(s, m.data(), m.size(), opt_.send_timeout_ms)) {
+                set_failed("send failed: " + net::error_string(net::last_error()));
+                stop_.store(true);
+                break;
+            }
+        }
+        if (stop_.load()) break;
+
+        // Backpressure: while the queue is full do not read the socket (the producer then laps and reports
+        // Dropped). Wait in short slices so pings and stop requests are still serviced.
+        {
+            std::unique_lock lk(mu_);
+            if (queue_bytes_ >= opt_.max_queue_bytes) {
+                if (!waiting_for_space) {
+                    ++status_.backpressure_events;
+                    waiting_for_space = true;
+                }
+                cv_.wait_for(lk, std::chrono::milliseconds(kPollSliceMs),
+                             [&] { return stop_.load() || queue_bytes_ < opt_.max_queue_bytes; });
+                continue;
+            }
+            waiting_for_space = false;
+        }
+
+        int timeout = kPollSliceMs;
+        if (streaming) {
+            uint64_t now2 = monotonic_ns();
+            int64_t until_ping = next_ping > now2 ? int64_t((next_ping - now2) / 1000000ull) : 0;
+            timeout = static_cast<int>(std::min<int64_t>(timeout, until_ping));
+        }
+        net::pollfd_t pf{};
+        pf.fd = s;
+        pf.events = POLLIN;
+        int pr = net::poll_fds(&pf, 1, timeout);
+        if (pr < 0) {
+            if (net::interrupted(net::last_error())) continue;
+            set_failed("poll: " + net::error_string(net::last_error()));
+            break;
+        }
+        if (pr == 0) continue;
+#ifdef _WIN32
+        int got = ::recv(s, reinterpret_cast<char*>(rbuf.data()), static_cast<int>(rbuf.size()), 0);
+#else
+        ssize_t got = ::recv(s, rbuf.data(), rbuf.size(), 0);
+#endif
+        if (got == 0) {
+            closed_by_peer = true;
+            break;
+        }
+        if (got < 0) {
+            int e = net::last_error();
+            if (net::would_block(e) || net::interrupted(e)) continue;
+            set_failed("recv: " + net::error_string(e));
+            break;
+        }
+        framer.feed(rbuf.data(), static_cast<size_t>(got));
+        std::vector<uint8_t> batch;
+        FramedMessage m;
+        uint64_t msgs = 0;
+        while (framer.next(m)) {
+            handle_message(m.type, m.payload.data(), m.payload.size());
+            batch.insert(batch.end(), m.raw.begin(), m.raw.end());
+            ++msgs;
+        }
+        if (framer.header_done() && !streaming && framer.state() == MessageFramer::State::Ok) {
+            if (framer.peer_role() != static_cast<uint16_t>(proto::Role::Producer)) {
+                set_failed("peer is not an SVKT producer");
+                break;
+            }
+            streaming = true;
+            std::lock_guard lk(mu_);
+            status_.state = ConnState::Streaming;
+        }
+        {
+            std::lock_guard lk(mu_);
+            status_.bytes_received += static_cast<uint64_t>(got);
+            status_.messages_received += msgs;
+        }
+        if (!batch.empty()) push_batch(std::move(batch));
+        if (framer.state() == MessageFramer::State::VersionMismatch) {
+            std::vector<uint8_t> em;
+            proto::Writer w(em);
+            size_t tok = w.begin_message(proto::Msg::Error);
+            w.u32(static_cast<uint32_t>(proto::ErrorCode::VersionMismatch));
+            w.str("consumer supports protocol version 1 only");
+            w.end_message(tok);
+            net::send_all(s, em.data(), em.size(), 1000);
+            set_failed("protocol version mismatch (producer version " + std::to_string(framer.peer_version()) + ")");
+            break;
+        }
+        if (framer.state() == MessageFramer::State::BadHeader) {
+            set_failed("bad stream header (not an SVKT producer)");
+            break;
+        }
+        if (framer.state() == MessageFramer::State::BadFrame) {
+            set_failed("corrupt message frame from producer");
+            break;
+        }
+    }
+
+    if (stop_.load() && send_bye_.load() && streaming) {
+        std::vector<uint8_t> m;
+        proto::Writer w(m);
+        size_t tok = w.begin_message(proto::Msg::Bye);
+        w.end_message(tok);
+        net::send_all(s, m.data(), m.size(), 500);
+    }
+    net::close_socket(s);
+    socket_ = sock_val(net::kInvalid);
+    {
+        std::lock_guard lk(mu_);
+        if (status_.state != ConnState::Failed) {
+            status_.state = ConnState::Closed;
+            if (closed_by_peer && !status_.goodbye && status_.error.empty()) status_.error = "connection closed by producer";
+        }
+        log(endpoint() + ": connection " + conn_state_name(status_.state));
+    }
+    thread_done_.store(true);
+    cv_.notify_all();
+}
+
+Alignment compute_live_alignment(const ConnectionStatus& st) {
+    Alignment a;
+    if (st.have_hello && st.have_clock) {
+        int64_t prod_rt = static_cast<int64_t>(st.last_clock.realtime_ns) - static_cast<int64_t>(st.last_clock.monotonic_ns);
+        int64_t local_rt = local_realtime_offset_ns();
+        if (same_clock_domain(st.hello.clock_domain_id, prod_rt, local_clock_domain_id(), local_rt)) {
+            a.method = proto::AlignMethod::SameDomain;
+            a.offset_ns = 0;
+            a.approximate = false;
+            a.final = true;
+            return a;
+        }
+        if (st.offset_valid) {
+            a.method = proto::AlignMethod::Ping;
+            a.offset_ns = st.offset_ns;
+            a.rtt_ns = st.rtt_ns;
+            a.approximate = !st.offset_frozen;
+            a.final = st.offset_frozen;
+            return a;
+        }
+        a.method = proto::AlignMethod::Realtime;
+        a.offset_ns = realtime_alignment_offset(prod_rt, local_rt);
+        a.approximate = true;
+        return a;
+    }
+    if (st.offset_valid) {
+        a.method = proto::AlignMethod::Ping;
+        a.offset_ns = st.offset_ns;
+        a.rtt_ns = st.rtt_ns;
+        a.approximate = !st.offset_frozen;
+        a.final = st.offset_frozen;
+    }
+    return a;
+}
+
+}  // namespace svkt::reader

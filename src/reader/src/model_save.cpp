@@ -1,0 +1,390 @@
+// save_svkt: re-encode a TraceModel as a multi-stream .svkt file.
+#include "model_internal.hpp"
+
+#include <svkt/reader/export.hpp>
+
+#include <algorithm>
+
+namespace svkt::reader {
+
+namespace {
+
+uint64_t to_ticks(int64_t ns) { return ns <= 0 ? 0 : static_cast<uint64_t>(ns); }
+
+// Accumulates Events messages for one track at a time and writes them to the file.
+class EventsOut {
+public:
+    EventsOut(FileWriter& fw, uint32_t sid) : fw_(fw), sid_(sid) {}
+    ~EventsOut() { flush(); }
+    proto::Writer& begin(uint64_t track) {
+        if (open_ && (track != track_ || buf_.size() >= proto::kEventsSplitSize)) flush();
+        if (!open_) {
+            buf_.clear();
+            proto::Writer w(buf_);
+            w.u64(track);
+            track_ = track;
+            open_ = true;
+        }
+        return w_;
+    }
+    void flush() {
+        if (!open_) return;
+        if (buf_.size() > 8) fw_.write_message(sid_, proto::Msg::Events, buf_);
+        open_ = false;
+        buf_.clear();
+    }
+    std::vector<uint8_t>& buf() { return buf_; }
+
+private:
+    FileWriter& fw_;
+    uint32_t sid_;
+    std::vector<uint8_t> buf_;
+    proto::Writer w_{buf_};
+    uint64_t track_ = 0;
+    bool open_ = false;
+};
+
+}  // namespace
+
+bool save_svkt(const TraceModel& m, const std::string& path, std::string* error, const SaveOptions& opt) {
+    FileWriter fw;
+    if (!fw.open(path)) {
+        if (error) *error = fw.error();
+        return false;
+    }
+    std::vector<uint32_t> streams = opt.streams;
+    if (streams.empty())
+        for (uint32_t i = 0; i < m.streams().size(); ++i) streams.push_back(i);
+
+    std::vector<uint8_t> msg;
+    auto emit = [&](uint32_t sid, proto::Msg type) {
+        fw.write_message(sid, type, msg);
+        msg.clear();
+    };
+    uint32_t out_sid = 0;
+    for (uint32_t si : streams) {
+        if (si >= m.streams().size()) continue;
+        const Stream& s = m.stream(si);
+        const uint32_t sid = out_sid++;
+        proto::Writer w(msg);
+
+        // Hello (ticks are local ns now).
+        w.u16(proto::kVersion);
+        w.u32(s.info.minor_revision);
+        w.u64(s.info.capabilities);
+        w.u32(s.info.pid);
+        w.u64(s.info.instance_id);
+        w.f64(1.0);
+        w.str(s.info.process_name);
+        w.str(s.info.host_name);
+        w.str(s.info.clock_domain_id);
+        w.str(s.info.client_library);
+        emit(sid, proto::Msg::Hello);
+
+        // Identity clock samples keep the realtime offset (needed for realtime / same-domain alignment).
+        const int64_t rt = s.clock.realtime_offset_ns();
+        int64_t a = std::max<int64_t>(0, s.first_ns() <= s.last_ns() ? s.first_ns() : 0);
+        int64_t b = std::max<int64_t>(a + 1, s.last_ns());
+        for (int64_t x : {a, b}) {
+            w.u64(to_ticks(x));
+            w.u64(to_ticks(x));
+            w.u64(static_cast<uint64_t>(x + rt));
+            emit(sid, proto::Msg::ClockSync);
+        }
+        w.u8(1);
+        emit(sid, proto::Msg::HistoryBegin);
+
+        // Mark used strings and locations.
+        std::vector<uint8_t> used_str(m.strings().size(), 0), used_loc(m.locs().size(), 0);
+        auto mark_str = [&](uint32_t id) {
+            if (id < used_str.size()) used_str[id] = 1;
+        };
+        for (uint32_t ti : s.tracks()) {
+            const Track& t = m.track(ti);
+            auto mark_zone = [&](const Zone& z) {
+                mark_str(z.name);
+                if (!(z.flags & zflags::FiberSlice) && z.loc < used_loc.size()) used_loc[z.loc] = 1;
+            };
+            for (const ZoneLane& l : t.lanes())
+                for (const auto& blk : l.blocks())
+                    for (const Zone& z : blk.z) mark_zone(z);
+            for (const ZoneLane& l : t.overflow_lanes())
+                for (const auto& blk : l.blocks())
+                    for (const Zone& z : blk.z) mark_zone(z);
+            for (const Zone& z : t.open_zones()) mark_zone(z);
+            for (const auto& blk : t.instants().blocks())
+                for (const Instant& i : blk) {
+                    mark_str(i.name);
+                    if (i.loc < used_loc.size()) used_loc[i.loc] = 1;
+                }
+        }
+        for (const auto& blk : s.messages().blocks())
+            for (const LogMessage& lm : blk)
+                if (lm.loc < used_loc.size()) used_loc[lm.loc] = 1;
+        for (const FrameSet& f : s.frame_sets()) mark_str(f.name);
+        for (const CounterSeries& c : s.counters()) mark_str(c.name);
+        for (const FlowPointData& f : m.flow_points())
+            if (m.track(f.track).stream == si) mark_str(f.name);
+        for (size_t li = 1; li < used_loc.size(); ++li) {
+            if (!used_loc[li]) continue;
+            const LocInfo& L = m.locs()[li];
+            mark_str(L.name);
+            mark_str(L.function);
+            mark_str(L.file);
+        }
+        // Arg keys and StrId values are re-defined by text on first use with ids above the model's string table
+        // (the payload API resolves them to text). The views point into the model's stable string storage.
+        std::unordered_map<std::string_view, uint32_t> extra_ids;
+        uint32_t next_extra = static_cast<uint32_t>(m.strings().size());
+        auto id_for_text = [&](std::string_view text) -> uint32_t {
+            auto it = extra_ids.find(text);
+            if (it != extra_ids.end()) return it->second;
+            uint32_t id = next_extra++;
+            extra_ids.emplace(text, id);
+            w.u32(id);
+            w.str(text);
+            emit(sid, proto::Msg::StringDef);
+            return id;
+        };
+
+        for (uint32_t id = 1; id < used_str.size(); ++id) {
+            if (!used_str[id]) continue;
+            w.u32(id);
+            w.str(m.str(id));
+            emit(sid, proto::Msg::StringDef);
+        }
+        for (uint32_t li = 1; li < used_loc.size(); ++li) {
+            if (!used_loc[li]) continue;
+            const LocInfo& L = m.locs()[li];
+            w.u32(li);
+            w.u32(L.name);
+            w.u32(L.function);
+            w.u32(L.file);
+            w.u32(L.line);
+            w.u32(L.color);
+            w.u8(L.level);
+            emit(sid, proto::Msg::SourceLocDef);
+        }
+        for (uint32_t ti : s.tracks()) {
+            const Track& t = m.track(ti);
+            w.u64(t.id);
+            w.u8(static_cast<uint8_t>(t.kind));
+            w.u64(t.os_thread_id);
+            w.u64(t.parent_track);
+            w.u64(t.t_create == kTimeMin ? 0 : to_ticks(t.t_create));
+            w.str(t.name);
+            emit(sid, proto::Msg::TrackDef);
+            for (const TierRange& tr : t.tier_coverage()) {
+                w.u64(t.id);
+                w.u8(tr.tier);
+                w.u8(tr.min_level);
+                w.u64(to_ticks(tr.t_first));
+                w.u64(to_ticks(tr.t_last));
+                w.u64(tr.discarded);
+                emit(sid, proto::Msg::TierCoverage);
+            }
+        }
+
+        // Encodes the flows / args blocks of a payload into `blocks` and adds the wire flags.
+        EventsOut ev(fw, sid);
+        std::vector<uint8_t> blocks;
+        auto encode_payload = [&](uint32_t ref, uint16_t& flags) {
+            blocks.clear();
+            if (!ref) return;
+            Payload p = m.payload(si, ref);
+            proto::Writer bw(blocks);
+            if (!p.flows.empty()) {
+                flags |= proto::flags::HasFlows;
+                bw.u8(static_cast<uint8_t>(std::min<size_t>(p.flows.size(), 255)));
+                for (size_t i = 0; i < p.flows.size() && i < 255; ++i) {
+                    bw.u8(p.flows[i].first);
+                    bw.u64(p.flows[i].second);
+                }
+            }
+            if (!p.args.empty()) {
+                flags |= proto::flags::HasArgs;
+                std::vector<uint8_t> ab;
+                proto::Writer aw(ab);
+                aw.u8(static_cast<uint8_t>(std::min<size_t>(p.args.size(), 255)));
+                for (size_t i = 0; i < p.args.size() && i < 255; ++i) {
+                    const Arg& a = p.args[i];
+                    uint32_t key = id_for_text(a.key);
+                    aw.u32(key);
+                    aw.u8(static_cast<uint8_t>(a.type));
+                    switch (a.type) {
+                        case proto::ArgType::I64: aw.u16(8); aw.i64(a.i); break;
+                        case proto::ArgType::U64: aw.u16(8); aw.u64(a.u); break;
+                        case proto::ArgType::F64: aw.u16(8); aw.f64(a.f); break;
+                        case proto::ArgType::Bool: aw.u16(1); aw.u8(a.b ? 1 : 0); break;
+                        case proto::ArgType::StrInline: {
+                            size_t n = proto::Writer::utf8_truncate_len(a.s, proto::kMaxTextBytes);
+                            aw.u16(static_cast<uint16_t>(n));
+                            aw.bytes(a.s.data(), n);
+                            break;
+                        }
+                        case proto::ArgType::StrId: aw.u16(4); aw.u32(id_for_text(a.s)); break;
+                    }
+                }
+                if (ab.size() > 0xFFFF) ab.resize(1), ab[0] = 0;  // cannot happen for wire-sized input
+                bw.u16(static_cast<uint16_t>(ab.size()));
+                bw.bytes(ab.data(), ab.size());
+            }
+        };
+        auto write_zone = [&](const Track& t, const Zone& z) {
+            if (z.flags & zflags::FiberSlice) {
+                proto::Writer& rw = ev.begin(t.id);
+                size_t tok = rw.begin_record(proto::Rec::FiberSlice);
+                rw.u64(z.loc < m.tracks().size() ? m.track(z.loc).id : 0);
+                rw.u16(z.depth);
+                rw.u64(to_ticks(z.begin));
+                rw.u64(to_ticks(z.end));
+                rw.end_record(tok);
+                return;
+            }
+            uint16_t flags = static_cast<uint16_t>(z.flags & (zflags::Truncated | zflags::CrossContext));
+            encode_payload(z.payload, flags);  // may emit StringDefs: must happen before begin()
+            proto::Writer& rw = ev.begin(t.id);
+            size_t tok = rw.begin_record(proto::Rec::Zone);
+            rw.u8(z.level);
+            rw.u16(z.depth);
+            rw.u16(flags);
+            rw.u32(z.loc);
+            rw.u32(z.name);
+            rw.u64(to_ticks(z.begin));
+            rw.u64(to_ticks(z.end));
+            rw.bytes(blocks.data(), blocks.size());
+            rw.end_record(tok);
+        };
+        // StringDefs emitted by id_for_text while an Events message is buffered are written before that Events
+        // message, i.e. definitions precede their first use.
+        for (uint32_t ti : s.tracks()) {
+            const Track& t = m.track(ti);
+            for (const ZoneLane& l : t.lanes())
+                for (const auto& blk : l.blocks())
+                    for (const Zone& z : blk.z) write_zone(t, z);
+            for (const ZoneLane& l : t.overflow_lanes())
+                for (const auto& blk : l.blocks())
+                    for (const Zone& z : blk.z) write_zone(t, z);
+            for (const auto& blk : t.instants().blocks()) {
+                for (const Instant& i : blk) {
+                    uint16_t flags = i.flags & zflags::Truncated;
+                    encode_payload(i.payload, flags);
+                    proto::Writer& rw = ev.begin(t.id);
+                    size_t tok = rw.begin_record(proto::Rec::Instant);
+                    rw.u8(i.level);
+                    rw.u16(flags);
+                    rw.u32(i.loc);
+                    rw.u32(i.name);
+                    rw.u64(to_ticks(i.t));
+                    rw.bytes(blocks.data(), blocks.size());
+                    rw.end_record(tok);
+                }
+            }
+            for (const auto& blk : t.flow_points().blocks()) {
+                for (const FlowIndexEntry& e : blk) {
+                    const FlowPointData& f = m.flow_points()[e.point];
+                    if (f.bound != 0) continue;  // zone/instant-bound points are inside their record's flows block
+                    proto::Writer& rw = ev.begin(t.id);
+                    size_t tok = rw.begin_record(proto::Rec::Flow);
+                    rw.u8(f.phase);
+                    rw.u8(0);
+                    rw.u16(0);
+                    rw.u16(f.depth);
+                    rw.u64(f.flow_id);
+                    rw.u32(f.name);
+                    rw.u64(to_ticks(f.t));
+                    rw.end_record(tok);
+                }
+            }
+            if (!t.open_zones().empty()) {
+                ev.flush();  // an OpenZone set must start a fresh Events message
+                proto::Writer& rw2 = ev.begin(t.id);
+                for (const Zone& z : t.open_zones()) {
+                    size_t tok = rw2.begin_record(proto::Rec::OpenZone);
+                    rw2.u8(z.level);
+                    rw2.u16(z.depth);
+                    rw2.u32(z.loc);
+                    rw2.u32(z.name);
+                    rw2.u64(to_ticks(z.begin));
+                    rw2.end_record(tok);
+                }
+                ev.flush();
+            }
+        }
+        for (const auto& blk : s.messages().blocks()) {
+            for (const LogMessage& lm : blk) {
+                proto::Writer& rw = ev.begin(m.track(lm.track).id);
+                size_t tok = rw.begin_record(proto::Rec::Message);
+                rw.u8(lm.level);
+                rw.u16(lm.flags & zflags::Truncated);
+                rw.u32(lm.loc);
+                rw.u32(lm.color);
+                rw.u64(to_ticks(lm.t));
+                rw.str(m.message_text(si, lm), proto::kMaxTextBytes);
+                rw.end_record(tok);
+            }
+        }
+        for (const FrameSet& fset : s.frame_sets()) {
+            for (const auto& blk : fset.marks.blocks()) {
+                for (const FrameMark& fm : blk) {
+                    proto::Writer& rw = ev.begin(m.track(fm.track).id);
+                    size_t tok = rw.begin_record(proto::Rec::Frame);
+                    rw.u8(fm.level);
+                    rw.u16(0);
+                    rw.u32(0);
+                    rw.u32(fset.name);
+                    rw.u64(to_ticks(fm.t));
+                    rw.end_record(tok);
+                }
+            }
+        }
+        for (const CounterSeries& c : s.counters()) {
+            uint64_t tid = m.track(c.track).id;
+            for (const auto& blk : c.samples().blocks()) {
+                for (const CounterSample& cs : blk) {
+                    proto::Writer& rw = ev.begin(tid);
+                    size_t tok = rw.begin_record(proto::Rec::Counter);
+                    rw.u8(0);
+                    rw.u16(0);
+                    rw.u32(0);
+                    rw.u32(c.name);
+                    rw.u64(to_ticks(cs.t));
+                    rw.f64(cs.v);
+                    rw.end_record(tok);
+                }
+            }
+        }
+        ev.flush();
+        for (uint32_t ti : s.tracks()) {
+            const Track& t = m.track(ti);
+            for (const DroppedRange& d : t.dropped()) {
+                w.u64(t.id);
+                w.u64(d.count);
+                w.u64(d.t_from == kTimeMin ? 0 : to_ticks(d.t_from));
+                w.u64(d.t_to == kTimeMax ? 0 : to_ticks(d.t_to));
+                emit(sid, proto::Msg::Dropped);
+            }
+            if (t.t_end != kTimeMax) {
+                w.u64(t.id);
+                w.u64(to_ticks(t.t_end));
+                emit(sid, proto::Msg::TrackEnd);
+            }
+        }
+        emit(sid, proto::Msg::HistoryEnd);
+        w.u8(static_cast<uint8_t>(s.alignment.method));
+        w.i64(s.alignment.offset_ns);
+        w.u64(s.alignment.rtt_ns);
+        emit(sid, proto::Msg::StreamAlignment);
+        if (s.user_offset_ns != 0) {
+            w.i64(s.user_offset_ns);
+            emit(sid, proto::Msg::TimeOffset);
+        }
+    }
+    if (!fw.close()) {
+        if (error) *error = fw.error();
+        return false;
+    }
+    return true;
+}
+
+}  // namespace svkt::reader

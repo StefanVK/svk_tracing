@@ -1,0 +1,119 @@
+/* C API scenario (compiled as C). Called by test_c_api_main.cpp, which decodes the saved file. */
+#include <svkt/svkt_c.h>
+
+#include <string.h>
+
+int svkt_c_scenario_init(void) {
+    svkt_config cfg;
+    svkt_config_init(&cfg);
+    if (cfg.struct_size != sizeof(svkt_config)) return 0;
+    if (cfg.tier_count < 1 || cfg.port != 47474) return 0;
+    cfg.process_name = "svkt_c_test";
+    cfg.enable_server = 0;
+    cfg.enable_discovery = 0;
+    cfg.port = 0;
+    cfg.bind_address = "127.0.0.1";
+    cfg.tier_count = 2;
+    cfg.tiers[0].bytes = 8u << 20;
+    cfg.tiers[0].min_level = SVKT_LEVEL_DETAIL;
+    cfg.tiers[1].bytes = 2u << 20;
+    cfg.tiers[1].min_level = SVKT_LEVEL_IMPORTANT;
+    cfg.max_threads = 16;
+    cfg.max_fibers = 64;
+    return svkt_init(&cfg);
+}
+
+/* Records a known set of events; returns 1 on success. *out_fiber_track and *out_flow receive the
+ * fiber track and the flow id used. */
+int svkt_c_scenario(const char* save_path, const char* json_path, uint64_t* out_fiber_track, uint64_t* out_flow) {
+    static uint32_t loc_zone, loc_inner, loc_instant, loc_plot, loc_msg, loc_frame, loc_flow, loc_fzone, loc_dyn;
+    svkt_zone_ctx z, inner, fz, dz;
+    svkt_args a;
+    svkt_fiber* fiber;
+    svkt_stats st;
+    uint64_t flow;
+
+    if (!svkt_is_active()) return 0;
+    svkt_set_thread_name("c main");
+    loc_zone = svkt_loc_register("c_zone", "svkt_c_scenario", __FILE__, __LINE__, 0x112233, SVKT_LEVEL_NORMAL);
+    loc_inner = svkt_loc_register("c_inner", "svkt_c_scenario", __FILE__, __LINE__, 0, SVKT_LEVEL_DETAIL);
+    loc_instant = svkt_loc_register("c_instant", "svkt_c_scenario", __FILE__, __LINE__, 0, SVKT_LEVEL_IMPORTANT);
+    loc_plot = svkt_loc_register("c_plot", "svkt_c_scenario", __FILE__, __LINE__, 0, SVKT_LEVEL_NORMAL);
+    loc_msg = svkt_loc_register("", "svkt_c_scenario", __FILE__, __LINE__, 0xFF0000, SVKT_LEVEL_CRITICAL);
+    loc_frame = svkt_loc_register("c_camera", "svkt_c_scenario", __FILE__, __LINE__, 0, SVKT_LEVEL_IMPORTANT);
+    loc_flow = svkt_loc_register("", "svkt_c_scenario", __FILE__, __LINE__, 0, SVKT_LEVEL_NORMAL);
+    loc_fzone = svkt_loc_register("c_fiber_zone", "svkt_c_scenario", __FILE__, __LINE__, 0, SVKT_LEVEL_NORMAL);
+    loc_dyn = svkt_loc_register("", "svkt_c_scenario", __FILE__, __LINE__, 0, SVKT_LEVEL_NORMAL);
+    if (!loc_zone || !loc_inner || loc_zone == loc_inner) return 0;
+
+    flow = svkt_new_flow_id();
+    if (!flow) return 0;
+    *out_flow = flow;
+
+    svkt_zone_begin(&z, loc_zone);
+    if (!svkt_zone_active(&z)) return 0;
+    svkt_zone_arg_i64(&z, "i64", -5);
+    svkt_zone_arg_u64(&z, "u64", 18446744073709551615ull);
+    svkt_zone_arg_f64(&z, "f64", 2.5);
+    svkt_zone_arg_bool(&z, "flag", 1);
+    svkt_zone_arg_str(&z, "str", "hello world", 5); /* "hello" */
+    svkt_zone_arg_str(&z, "nts", "full", SVKT_NTS);
+    svkt_zone_flow(&z, SVKT_FLOW_PHASE_BEGIN, flow);
+    {
+        svkt_zone_begin(&inner, loc_inner);
+        svkt_zone_end(&inner);
+        svkt_zone_end(&inner); /* second end is a no-op */
+    }
+    svkt_args_init(&a);
+    svkt_args_i64(&a, "count", 3);
+    svkt_args_flow(&a, SVKT_FLOW_PHASE_STEP, flow);
+    svkt_instant(loc_instant, &a);
+    svkt_instant(loc_instant, NULL);
+    svkt_plot(loc_plot, 1.25);
+    svkt_plot_named(loc_plot, "c_plot_named", SVKT_NTS, 7.0);
+    svkt_message(loc_msg, "c message text", SVKT_NTS);
+    svkt_frame(loc_frame);
+    svkt_flow(loc_flow, SVKT_FLOW_PHASE_END, flow);
+    svkt_zone_end(&z);
+
+    svkt_zone_begin(&dz, loc_dyn);
+    svkt_zone_name(&dz, "c_dynamic_name", SVKT_NTS);
+    svkt_zone_end(&dz);
+
+    /* invalid loc ids are ignored */
+    svkt_zone_begin(&dz, 0);
+    if (svkt_zone_active(&dz)) return 0;
+    svkt_zone_end(&dz);
+    svkt_instant(0xFFFFFFF0u, NULL);
+
+    /* level filter */
+    svkt_set_min_level(SVKT_LEVEL_IMPORTANT);
+    if (svkt_min_level() != SVKT_LEVEL_IMPORTANT) return 0;
+    svkt_zone_begin(&dz, loc_zone);
+    if (svkt_zone_active(&dz)) return 0; /* Normal < Important */
+    svkt_zone_end(&dz);
+    svkt_set_min_level(SVKT_LEVEL_DETAIL);
+
+    /* fibers */
+    fiber = svkt_fiber_create("c fiber", 0);
+    if (!fiber || !svkt_fiber_track(fiber)) return 0;
+    *out_fiber_track = svkt_fiber_track(fiber);
+    svkt_fiber_zone_begin(&fz, fiber, loc_fzone);
+    svkt_zone_end(&fz);
+    if (!svkt_fiber_enter(fiber)) return 0;
+    svkt_zone_begin(&inner, loc_inner); /* recorded on the fiber while entered */
+    svkt_zone_end(&inner);
+    svkt_fiber_leave();
+    svkt_fiber_set_name(fiber, "c fiber renamed");
+    svkt_fiber_destroy(fiber);
+
+    if (svkt_now_ticks() == 0 || svkt_ns_per_tick() <= 0 || svkt_instance_id() == 0) return 0;
+    memset(&st, 0, sizeof st);
+    svkt_get_stats(&st);
+    if (st.events_written < 10 || st.chunks_total == 0 || st.port != 0) return 0;
+
+    if (!svkt_save(save_path)) return 0;
+    if (!svkt_export_chrome_json(json_path)) return 0;
+    if (svkt_save(NULL)) return 0;
+    return 1;
+}

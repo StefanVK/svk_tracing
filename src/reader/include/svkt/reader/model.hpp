@@ -1,0 +1,580 @@
+// SVKT reader: TraceModel - the in-memory trace database used by the viewer and the CLI (DESIGN section 2).
+//
+// THREAD-SAFETY CONTRACT
+//   The model is NOT internally synchronised. It is mutated and queried on one thread (the UI thread). Live data
+//   arrives from Connection network threads, which only push into their own bounded queues; the model pulls from
+//   those queues inside ingest(budget). Call ingest() once per UI frame with a time budget, then query.
+//
+// DATA LAYOUT
+//   TraceModel
+//     streams()  : one Stream per producer process instance (keyed by Hello.instance_id; reconnects and several
+//                  files of the same instance merge into the same Stream). Each has its own ClockMap, Alignment,
+//                  user offset, messages, frame sets, counters.
+//     tracks()   : all tracks of all streams (global index). Track = OS thread / fiber / custom track with
+//                  per-depth ZoneLanes, overflow lanes, open zones, instants, TierCoverage and Dropped ranges.
+//     strings    : one global interned string table (ids are model-global; text lookups via str()).
+//     locs       : global source-location table (interned by content, so reconnects map to the same index).
+//     flows      : flat flow-point array + id -> chain index; binding to zones is resolved lazily at query time.
+//
+// TIMES
+//   Everything stored is in stream-local monotonic ns (int64). Use Stream::to_timeline / to_local to convert;
+//   the per-stream offset (alignment + user offset) is applied at query time only (see clock.hpp).
+//   Query functions that take "timeline" times say so explicitly; ZoneLane / BlockSeries take local times.
+#pragma once
+
+#include <svkt/protocol.hpp>
+#include <svkt/reader/clock.hpp>
+#include <svkt/reader/series.hpp>
+
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace svkt::reader {
+
+class Connection;
+class FileReader;
+
+inline constexpr uint32_t kNone = ~0u;
+
+// ---------------------------------------------------------------------------------------------------------------
+// Strings and source locations
+// ---------------------------------------------------------------------------------------------------------------
+class StringTable {
+public:
+    StringTable();
+    // Not copyable: map_ holds views into texts_. Moving keeps the deque's storage (and thus the views) intact.
+    StringTable(const StringTable&) = delete;
+    StringTable& operator=(const StringTable&) = delete;
+    StringTable(StringTable&&) = default;
+    StringTable& operator=(StringTable&&) = default;
+    uint32_t intern(std::string_view s);              // returns existing id for equal text
+    uint32_t add_placeholder(std::string_view s);     // always a new id (text may be replaced later)
+    void redefine(uint32_t id, std::string_view s);   // replace a placeholder's text
+    std::string_view text(uint32_t id) const { return id < texts_.size() ? std::string_view(texts_[id]) : std::string_view(); }
+    // Canonical id for the text of `id` (equal texts -> equal canonical ids). Use it to aggregate by name text.
+    uint32_t canonical(uint32_t id) const { return id < canon_.size() ? canon_[id] : id; }
+    size_t size() const { return texts_.size(); }
+    size_t memory_bytes() const { return bytes_; }
+
+private:
+    // std::deque never relocates its elements, so the string_view keys of map_ (which point into the strings,
+    // including SSO buffers) stay valid. A mapped string is never modified.
+    std::deque<std::string> texts_;
+    std::vector<uint32_t> canon_;
+    std::vector<uint8_t> placeholder_;
+    std::unordered_map<std::string_view, uint32_t> map_;
+    size_t bytes_ = 0;
+};
+
+struct LocInfo {
+    uint32_t name = 0, function = 0, file = 0;  // global string ids
+    uint32_t line = 0;
+    uint32_t color = 0;  // 0xRRGGBB, 0 = automatic
+    uint8_t level = 0;
+    bool defined = false;  // false: placeholder for an id whose SourceLocDef has not arrived (yet)
+};
+
+// ---------------------------------------------------------------------------------------------------------------
+// Per-track data
+// ---------------------------------------------------------------------------------------------------------------
+struct Instant {
+    int64_t t = 0;
+    uint32_t name = 0, loc = 0, payload = 0;
+    uint32_t hash = 0;  // payload content hash (duplicate detection across reconnects)
+    uint8_t level = 0, flags = 0;
+    bool operator==(const Instant& o) const {
+        return t == o.t && name == o.name && loc == o.loc && hash == o.hash && level == o.level;
+    }
+};
+struct TierRange {
+    int64_t t_first = 0, t_last = 0;  // local ns
+    uint8_t tier = 0, min_level = 0;
+    uint64_t discarded = 0;
+};
+struct DroppedRange {
+    int64_t t_from = kTimeMin, t_to = kTimeMax;  // local ns; kTimeMin/kTimeMax when unknown
+    uint64_t count = 0;
+};
+// A flow point index entry in a track's time index (see TraceModel::flow_point).
+struct FlowIndexEntry {
+    int64_t t = 0;
+    uint32_t point = 0;
+    bool operator==(const FlowIndexEntry&) const = default;
+};
+
+class Track {
+public:
+    uint32_t index = 0;        // global track index
+    uint32_t stream = 0;       // stream index
+    uint64_t id = 0;           // producer track id
+    proto::TrackKind kind = proto::TrackKind::Thread;
+    uint64_t os_thread_id = 0;
+    uint64_t parent_track = 0;   // producer track id (0 = none)
+    int64_t t_create = kTimeMin;  // local ns, kTimeMin = unknown
+    int64_t t_end = kTimeMax;     // TrackEnd (local ns), kTimeMax = still alive / unknown
+    std::string name;
+    bool defined = false;         // TrackDef received
+
+    // Zones: lanes()[d] holds the zones recorded at depth d (non-overlapping). FiberSlices live here too.
+    const std::vector<ZoneLane>& lanes() const { return lanes_; }
+    // Zones that overlapped a neighbour at their depth, CROSS_CONTEXT zones and zones deeper than the model's
+    // max depth. Packed first-fit into rows; only the last row may overlap (ZoneLane::may_overlap()).
+    const std::vector<ZoneLane>& overflow_lanes() const { return overflow_; }
+    // Provisional open zones (flag zflags::Open, end = kTimeMax), sorted by depth. Draw to "now"/end of data.
+    const std::vector<Zone>& open_zones() const { return open_; }
+    const BlockSeries<Instant>& instants() const { return instants_; }
+    const BlockSeries<FlowIndexEntry>& flow_points() const { return flow_index_; }
+    const std::vector<TierRange>& tier_coverage() const { return tiers_; }
+    const std::vector<DroppedRange>& dropped() const { return dropped_; }
+    // Data evicted by the memory budget before this local time (kTimeMin = nothing evicted).
+    int64_t evicted_before() const { return evicted_before_; }
+
+    uint64_t zone_count() const { return zone_count_; }
+    // Extent of the data recorded on this track (local ns); first > last when empty.
+    int64_t first_ns() const { return first_; }
+    int64_t last_ns() const { return last_; }
+    size_t depth_count() const { return lanes_.size(); }
+    bool is_fiber() const { return kind == proto::TrackKind::Fiber; }
+
+private:
+    friend class TraceModel;
+    std::vector<ZoneLane> lanes_;
+    std::vector<ZoneLane> overflow_;
+    std::vector<Zone> open_;
+    std::vector<uint64_t> open_raw_;  // raw tick begin of each open zone (exact supersede matching)
+    BlockSeries<Instant> instants_;
+    BlockSeries<FlowIndexEntry> flow_index_;
+    std::vector<TierRange> tiers_;
+    std::vector<DroppedRange> dropped_;
+    std::vector<Zone> overflow_pending_;
+    int64_t evicted_before_ = kTimeMin;
+    uint64_t zone_count_ = 0;
+    int64_t first_ = kTimeMax, last_ = kTimeMin;
+    bool dirty_ = false;  // has pending data to merge
+};
+
+// ---------------------------------------------------------------------------------------------------------------
+// Per-stream data
+// ---------------------------------------------------------------------------------------------------------------
+struct LogMessage {
+    int64_t t = 0;
+    uint32_t track = 0;    // global track index
+    uint32_t payload = 0;  // text in the stream payload arena (TraceModel::message_text)
+    uint32_t color = 0;
+    uint8_t level = 0, flags = 0;
+    uint32_t loc = 0;
+    uint32_t hash = 0;  // text hash (duplicate detection)
+    bool operator==(const LogMessage& o) const {
+        return t == o.t && track == o.track && color == o.color && level == o.level && loc == o.loc && hash == o.hash;
+    }
+};
+struct FrameMark {
+    int64_t t = 0;
+    uint32_t track = 0;
+    uint8_t level = 0;
+    bool operator==(const FrameMark&) const = default;
+};
+struct FrameSet {
+    uint32_t name = 0;  // global string id
+    BlockSeries<FrameMark> marks;
+};
+struct CounterSample {
+    int64_t t = 0;
+    double v = 0;
+    bool operator==(const CounterSample&) const = default;
+};
+// Counter series with a min/max summary pyramid: level 1 = groups of 64 samples, level 2 = blocks of 4096.
+class CounterSeries {
+public:
+    static constexpr uint32_t kGroup = 64;
+    uint32_t name = 0;   // global string id
+    uint32_t track = 0;  // global index of the track that first reported it
+    const BlockSeries<CounterSample>& samples() const { return samples_; }
+    double min_value() const { return min_; }
+    double max_value() const { return max_; }
+    // LOD iteration over [t0, t1] (local ns) in buckets of bucket_ns: f(int64_t t_from, int64_t t_to, double min,
+    // double max, double first, double last, uint64_t count) for each non-empty bucket. The sample before t0 is
+    // included in the first bucket so lines can start at the left edge. O(buckets * (log n + 64)).
+    template <class F>
+    void for_each_lod(int64_t t0, int64_t t1, int64_t bucket_ns, F&& f) const;
+
+private:
+    friend class TraceModel;
+    struct MinMax {
+        double mn, mx;
+    };
+    void update_summary();
+    void range_minmax(uint64_t i, uint64_t j, double& mn, double& mx) const;  // over [i, j)
+    BlockSeries<CounterSample, 4096> samples_;
+    std::vector<MinMax> block_mm_;               // level 2
+    std::vector<std::vector<MinMax>> group_mm_;  // level 1 per block
+    double min_ = 0, max_ = 0;
+    bool have_minmax_ = false;
+};
+
+struct StreamInfo {
+    uint16_t protocol_version = 0;
+    uint32_t minor_revision = 0;
+    uint64_t capabilities = 0;
+    uint32_t pid = 0;
+    uint64_t instance_id = 0;
+    double ns_per_tick = 1.0;
+    std::string process_name, host_name, clock_domain_id, client_library;
+};
+
+class Stream {
+public:
+    uint32_t index = 0;
+    StreamInfo info;
+    bool have_hello = false;
+    ClockMap clock;
+    Alignment alignment;
+    int64_t user_offset_ns = 0;
+    std::vector<std::string> sources;  // descriptions of where data came from (file paths, endpoints)
+    bool live = false;                 // currently fed by a connected live source
+    bool history_complete = false;     // a HistoryEnd was seen
+
+    int64_t to_timeline(int64_t local) const { return sat_add(sat_sub(local, alignment.offset_ns), user_offset_ns); }
+    int64_t to_local(int64_t timeline) const { return sat_add(sat_sub(timeline, user_offset_ns), alignment.offset_ns); }
+    // Total offset added to local times: timeline = local + display_offset().
+    int64_t display_offset() const { return sat_sub(user_offset_ns, alignment.offset_ns); }
+
+    const std::vector<uint32_t>& tracks() const { return tracks_; }  // global track indices in creation order
+    const BlockSeries<LogMessage>& messages() const { return messages_; }
+    const std::vector<FrameSet>& frame_sets() const { return frames_; }
+    const std::vector<CounterSeries>& counters() const { return counters_; }
+    // Extent of all data (local ns); first > last when empty.
+    int64_t first_ns() const { return first_; }
+    int64_t last_ns() const { return last_; }
+    uint64_t zone_count() const { return zones_; }
+    uint64_t event_count() const { return events_; }
+    uint64_t dropped_count() const { return dropped_total_; }
+    uint64_t duplicates_dropped() const { return dups_; }
+    uint64_t overflow_count() const { return overflow_zones_; }
+    uint64_t malformed_count() const { return malformed_; }
+    bool synchronized() const { return clock.synchronized(); }
+    std::string display_name() const;
+
+private:
+    friend class TraceModel;
+    std::vector<uint32_t> tracks_;
+    std::unordered_map<uint64_t, uint32_t> track_by_id_;
+    BlockSeries<LogMessage> messages_;
+    std::vector<FrameSet> frames_;
+    std::unordered_map<uint32_t, uint32_t> frame_by_name_;    // canonical name id -> frames_ index
+    std::vector<CounterSeries> counters_;
+    std::unordered_map<uint32_t, uint32_t> counter_by_name_;  // canonical name id -> counters_ index
+    struct Page {
+        std::unique_ptr<uint8_t[]> data;
+        uint32_t used = 0;
+        uint32_t refs = 0;
+    };
+    std::vector<Page> pages_;  // payload arena (args, flows, message text); page 0 is unused (ref 0 = none)
+    std::vector<uint32_t> free_pages_;
+    uint32_t cur_page_ = 0;
+    size_t arena_bytes_ = 0;
+    int64_t first_ = kTimeMax, last_ = kTimeMin;
+    uint64_t zones_ = 0, events_ = 0, dropped_total_ = 0, dups_ = 0, overflow_zones_ = 0, malformed_ = 0;
+    int in_history_ = 0;  // sessions currently inside HistoryBegin..HistoryEnd (merging is deferred meanwhile)
+    bool dirty_ = false;
+    bool alignment_logged_ = false;
+};
+
+// ---------------------------------------------------------------------------------------------------------------
+// Payload (args / flows) access
+// ---------------------------------------------------------------------------------------------------------------
+struct Arg {
+    std::string_view key;
+    proto::ArgType type = proto::ArgType::I64;
+    int64_t i = 0;
+    uint64_t u = 0;
+    double f = 0;
+    bool b = false;
+    std::string_view s;  // StrInline / StrId text
+};
+std::string format_arg_value(const Arg& a);
+
+struct Payload {
+    std::vector<std::pair<uint8_t, uint64_t>> flows;  // (phase, flow_id)
+    std::vector<Arg> args;
+    bool truncated = false;
+};
+
+// ---------------------------------------------------------------------------------------------------------------
+// Zone references (stable across ingest; positions are not)
+// ---------------------------------------------------------------------------------------------------------------
+struct ZoneRef {
+    static constexpr int32_t kOpenLane = -1000000;
+    uint32_t track = kNone;
+    int32_t lane = 0;      // >= 0: depth lane; < 0: overflow lane (-1 - i); kOpenLane: open zone
+    int64_t begin = 0;     // local ns
+    bool valid() const { return track != kNone; }
+    bool operator==(const ZoneRef&) const = default;
+};
+
+// ---------------------------------------------------------------------------------------------------------------
+// Flows
+// ---------------------------------------------------------------------------------------------------------------
+struct FlowPointData {
+    uint64_t flow_id = 0;
+    int64_t t = 0;              // local ns: the zone's begin for zone-bound points, else the point's time
+    uint32_t track = 0;         // global track index
+    uint32_t next = kNone;      // next point with the same flow id (append order)
+    uint32_t name = 0;          // flow name (global string), 0 = none
+    uint16_t depth = proto::kFlowDepthInnermost;
+    uint8_t phase = 0;          // proto::FlowPhase
+    uint8_t bound = 0;          // 0 standalone (bind lazily), 1 bound to a zone, 2 bound to an instant
+    int64_t zone_begin = 0;     // bound == 1: begin of the zone it belongs to; bound == 2: instant time
+    int64_t zone_end = 0;
+    uint32_t zone_name = 0, zone_loc = 0;
+};
+struct ResolvedFlowPoint {
+    uint32_t point = kNone;     // index into flow points
+    uint64_t flow_id = 0;
+    uint8_t phase = 0;
+    uint32_t track = 0;
+    uint32_t stream = 0;
+    int64_t t_local = 0;
+    int64_t t_timeline = 0;     // where to draw the point
+    bool bound = false;         // a zone was found
+    ZoneRef zone;               // valid when bound
+    int64_t zone_begin_timeline = 0, zone_end_timeline = 0;
+    uint16_t depth = 0;         // depth of the bound zone (or the requested depth)
+};
+
+// ---------------------------------------------------------------------------------------------------------------
+// Statistics
+// ---------------------------------------------------------------------------------------------------------------
+struct NameStats {
+    std::string name;
+    uint64_t count = 0;
+    int64_t total_ns = 0, min_ns = kTimeMax, max_ns = 0;
+    double mean_ns() const { return count ? double(total_ns) / double(count) : 0.0; }
+};
+struct StatsOptions {
+    std::vector<uint32_t> tracks;  // global track indices; empty = all tracks
+    bool clip = false;             // clip durations to the range (otherwise full durations of intersecting zones)
+    bool contained_only = false;   // only zones fully inside the range
+    bool include_fiber_slices = false;
+    std::string filter;            // case-insensitive substring filter on the name (empty = all)
+};
+
+// ---------------------------------------------------------------------------------------------------------------
+// Sources and ingestion
+// ---------------------------------------------------------------------------------------------------------------
+using SourceId = uint32_t;
+enum class SourceKind : uint8_t { File, Live, Manual };
+struct SourceInfo {
+    SourceId id = 0;
+    SourceKind kind = SourceKind::File;
+    std::string name;            // path or endpoint
+    bool done = false;           // fully read / disconnected and drained
+    std::string error;
+    uint64_t bytes = 0;          // bytes ingested
+    uint64_t total_bytes = 0;    // file size (0 if unknown)
+    std::vector<uint32_t> streams;
+    std::shared_ptr<Connection> connection;  // live sources
+};
+struct IngestBudget {
+    double max_ms = 8.0;               // stop after about this much time (checked between messages)
+    uint64_t max_bytes = ~0ull;        // and/or after this many bytes
+};
+struct IngestStats {
+    uint64_t bytes = 0, messages = 0, events = 0;
+    double ms = 0;
+    bool pending = false;  // more data is waiting
+};
+
+struct ModelOptions {
+    int64_t dedupe_tolerance_ns = 1000;  // duplicates: same name/loc, begin and end within this tolerance
+    uint32_t max_depth = 1024;           // deeper zones go to the overflow rows
+    uint32_t max_overflow_lanes = 32;
+    uint64_t memory_budget_bytes = 0;    // 0 = unlimited. Enforced while live sources are attached.
+    uint8_t evict_level_threshold = proto::kLevelImportant;  // evict blocks below this level first
+};
+
+class TraceModel {
+public:
+    explicit TraceModel(ModelOptions opt = {});
+    ~TraceModel();
+    TraceModel(const TraceModel&) = delete;
+    TraceModel& operator=(const TraceModel&) = delete;
+
+    // ---- sources ----
+    SourceId add_connection(std::shared_ptr<Connection> c);
+    // Opens a file; its contents are ingested incrementally by ingest(). Returns kNone on error.
+    SourceId add_file(const std::string& path, std::string* error = nullptr);
+    // Blocking: opens and ingests a whole file.
+    bool load_file(const std::string& path, std::string* error = nullptr);
+    // In-memory .svkt image (tests).
+    SourceId add_file_image(std::vector<uint8_t> bytes, const std::string& name, std::string* error = nullptr);
+    // A source fed explicitly with framed wire messages (tests/tools).
+    SourceId add_manual_source(const std::string& name);
+    void feed(SourceId src, uint32_t stream_id, const uint8_t* framed_messages, size_t n);
+    void end_manual_source(SourceId src);
+    // Stops a live connection (data is kept) or closes a file.
+    void close_source(SourceId src);
+    const std::vector<SourceInfo>& sources() const { return sources_info_; }
+
+    // Pulls queued data from all sources within the budget, merges late data, updates alignment, enforces the
+    // memory budget. Call once per frame on the model thread.
+    IngestStats ingest(const IngestBudget& budget = {});
+    // Ingest until every file source is done and no live data is queued (tests/CLI).
+    void ingest_all();
+    // Merges all staged / late data now (ingest() merges incrementally within its time budget and reports
+    // IngestStats::pending while merging remains). Use before saving or exporting a model that is being ingested.
+    void flush_pending();
+
+    // ---- data ----
+    const std::vector<std::unique_ptr<Stream>>& streams() const { return streams_; }
+    const Stream& stream(uint32_t i) const { return *streams_[i]; }
+    const std::vector<std::unique_ptr<Track>>& tracks() const { return tracks_; }
+    const Track& track(uint32_t i) const { return *tracks_[i]; }
+    const Track* find_track(uint32_t stream, uint64_t track_id) const;
+    const StringTable& strings() const { return strings_; }
+    std::string_view str(uint32_t id) const { return strings_.text(id); }
+    const std::vector<LocInfo>& locs() const { return locs_; }
+    const LocInfo& loc(uint32_t i) const { return i < locs_.size() ? locs_[i] : locs_[0]; }
+
+    // Name of a zone (runtime name, source-location name or, for fiber slices, the fiber's track name).
+    std::string_view zone_name(const Zone& z) const;
+    uint32_t zone_name_id(const Zone& z) const;  // canonical string id of zone_name (0 for fiber slices w/o name)
+    // 0xRRGGBB: the source location's color, else a stable hash of the name.
+    uint32_t zone_color(const Zone& z) const;
+    Payload payload(uint32_t stream, uint32_t ref) const;
+    std::string_view message_text(uint32_t stream, const LogMessage& m) const;
+
+    // ---- timeline ----
+    // Union of all streams' data on the timeline; first > last when the model is empty.
+    int64_t timeline_first() const;
+    int64_t timeline_last() const;
+    // "Now" on the timeline for live data (consumer monotonic clock), or timeline_last() if nothing is live.
+    int64_t timeline_now() const;
+    bool any_live() const;
+
+    // ---- alignment ----
+    void set_user_offset(uint32_t stream, int64_t offset_ns);
+    // Sets a manual alignment (method Manual, final).
+    void set_manual_alignment(uint32_t stream, int64_t offset_ns);
+    // Applies a pending Ping refinement of a live stream (explicit, logged step). Returns true if applied.
+    bool apply_alignment_refinement(uint32_t stream);
+    // Re-runs automatic alignment for a stream (clears a manual alignment).
+    void reset_alignment(uint32_t stream);
+
+    // ---- zone references ----
+    ZoneRef make_ref(uint32_t track, int32_t lane, const Zone& z) const { return ZoneRef{track, lane, z.begin}; }
+    const Zone* resolve(const ZoneRef& r) const;
+    const ZoneLane* lane(uint32_t track, int32_t lane) const;
+    // Innermost zone containing local time t on a track (searching depth lanes, then open zones).
+    ZoneRef zone_at(uint32_t track, int64_t t_local, uint16_t depth = proto::kFlowDepthInnermost) const;
+
+    // ---- flows ----
+    const std::vector<FlowPointData>& flow_points() const { return flows_; }
+    // All points of a flow, bound lazily, sorted by phase then timeline time (PROTOCOL 5.4).
+    std::vector<ResolvedFlowPoint> flow_chain(uint64_t flow_id) const;
+    // Flow ids attached to a zone (its own flows block + standalone points that bind to it).
+    std::vector<uint64_t> zone_flows(const ZoneRef& r) const;
+    // Flow ids with at least one point on the given tracks within [t0, t1] (timeline). Empty tracks = all.
+    std::vector<uint64_t> flows_in_range(int64_t t0, int64_t t1, const std::vector<uint32_t>& tracks = {}) const;
+    ResolvedFlowPoint resolve_flow_point(uint32_t point) const;
+
+    // ---- statistics ----
+    // Per-name statistics over zones intersecting [t0, t1] (timeline), keyed by name text, sorted by total desc.
+    std::vector<NameStats> range_statistics(int64_t t0, int64_t t1, const StatsOptions& opt = {}) const;
+
+    // ---- memory ----
+    size_t memory_usage() const;  // approximate bytes held by the model
+    void set_memory_budget(uint64_t bytes, uint8_t level_threshold = proto::kLevelImportant);
+    // Evicts until memory_usage() <= target (normally done by ingest()). Returns bytes freed (approx).
+    size_t evict_to(size_t target_bytes);
+
+    // ---- misc ----
+    uint64_t total_zones() const;
+    uint64_t total_events() const;
+    std::vector<std::string> take_log();  // alignment / connection log lines
+    const ModelOptions& options() const { return opt_; }
+    void clear();
+
+private:
+    struct Session;
+    struct Source;
+
+    Stream& stream_mut(uint32_t i) { return *streams_[i]; }
+    Track& track_mut(uint32_t i) { return *tracks_[i]; }
+    uint32_t new_stream();
+    uint32_t get_track(uint32_t stream, uint64_t track_id);
+    uint32_t intern_loc(const LocInfo& li);
+    uint32_t alloc_payload(Stream& s, const uint8_t* data, size_t n);
+    void release_payload(Stream& s, uint32_t ref);
+    const uint8_t* payload_ptr(const Stream& s, uint32_t ref, size_t* len) const;
+    void add_zone(Track& t, Zone z, bool history);
+    void insert_overflow(Track& t, const Zone& z);
+    void flush_track(Track& t);
+    // Merges dirty tracks until deadline_ns (monotonic; ~0 = no limit; at least one track per call).
+    // Returns true when nothing mergeable is left.
+    bool flush_all(uint64_t deadline_ns = ~0ull);
+    uint64_t ingest_deadline_ns_ = ~0ull;  // end of the current ingest() budget (consumer monotonic), ~0 = none
+    void add_flow_point(FlowPointData fp);
+    void update_alignments();
+    void log(std::string line);
+    bool ingest_source(Source& src, const IngestBudget& b, IngestStats& st, uint64_t t_start);
+    void process_message(Source& src, uint32_t stream_id, uint8_t type, const uint8_t* p, size_t n, IngestStats& st);
+    void finish_source(Source& src);
+    void enforce_budget();
+    void compact_flows();
+    const Zone* find_zone_for_flow(const FlowPointData& fp, ZoneRef* ref) const;
+
+    ModelOptions opt_;
+    StringTable strings_;
+    std::vector<LocInfo> locs_;
+    std::unordered_map<std::string, uint32_t> loc_by_key_;
+    std::vector<std::unique_ptr<Stream>> streams_;
+    std::unordered_map<uint64_t, uint32_t> stream_by_instance_;
+    std::vector<std::unique_ptr<Track>> tracks_;
+    std::vector<std::unique_ptr<Source>> sources_;
+    std::vector<SourceInfo> sources_info_;
+    std::vector<FlowPointData> flows_;
+    struct FlowChain {
+        uint32_t head = kNone, tail = kNone, count = 0;
+    };
+    std::unordered_map<uint64_t, FlowChain> flow_map_;
+    std::vector<uint32_t> dirty_tracks_;
+    std::vector<std::string> log_;
+    uint64_t evicted_flow_points_ = 0;
+    size_t cached_memory_ = 0;
+    size_t rr_next_ = 0;  // round-robin start so one busy source cannot starve the others
+};
+
+// ---------------------------------------------------------------------------------------------------------------
+// CounterSeries::for_each_lod
+// ---------------------------------------------------------------------------------------------------------------
+template <class F>
+void CounterSeries::for_each_lod(int64_t t0, int64_t t1, int64_t bucket_ns, F&& f) const {
+    const auto& s = samples_;
+    if (s.empty()) return;
+    if (bucket_ns < 1) bucket_ns = 1;
+    if (t0 < s.front().t) t0 = s.front().t;  // also keeps the bucket arithmetic below free of overflow
+    uint64_t i = s.lower_bound_index(t0);
+    if (i > 0) --i;  // include the sample before the range
+    const uint64_t n = s.size();
+    while (i < n) {
+        const CounterSample& first = s[i];
+        if (first.t > t1) break;
+        // Bucket boundaries aligned to t0 so buckets are stable while panning by whole buckets.
+        int64_t bstart = first.t < t0 ? t0 - bucket_ns : t0 + ((first.t - t0) / bucket_ns) * bucket_ns;
+        int64_t bend = sat_add(bstart, bucket_ns);
+        uint64_t j = s.lower_bound_index(bend);
+        if (j <= i) j = i + 1;
+        double mn, mx;
+        range_minmax(i, j, mn, mx);
+        f(first.t, s[j - 1].t, mn, mx, first.v, s[j - 1].v, j - i);
+        i = j;
+    }
+}
+
+}  // namespace svkt::reader

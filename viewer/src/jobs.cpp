@@ -1,0 +1,288 @@
+#include "jobs.hpp"
+
+#include "format.hpp"
+
+#include <svkt/reader/platform.hpp>
+
+#include <algorithm>
+
+namespace svkt::viewer {
+
+using namespace svkt::reader;
+
+WorkBudget::WorkBudget(double ms) {
+    const double ns = ms <= 0 ? 0.0 : ms * 1e6;
+    deadline_ns_ = monotonic_ns() + static_cast<uint64_t>(std::min(ns, 1e15));
+}
+
+bool WorkBudget::expired() {
+    if (expired_) return true;
+    if ((++n_ & 511) == 0 && monotonic_ns() >= deadline_ns_) expired_ = true;
+    return expired_;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// ZoneScan
+// ---------------------------------------------------------------------------------------------------------------
+void ZoneScan::reset(const TraceModel& m, const std::vector<uint32_t>& tracks, Range r) {
+    tracks_ = tracks;
+    if (tracks_.empty()) {
+        tracks_.resize(m.tracks().size());
+        for (uint32_t i = 0; i < tracks_.size(); ++i) tracks_[i] = i;
+    }
+    range_ = r;
+    ti_ = 0;
+    li_ = 0;
+    lane_started_ = false;
+    resume_begin_ = 0;
+    resume_skip_ = 0;
+    visited_ = 0;
+}
+
+double ZoneScan::progress() const {
+    if (tracks_.empty()) return 1.0;
+    return std::min(1.0, double(ti_) / double(tracks_.size()));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// StatsJob
+// ---------------------------------------------------------------------------------------------------------------
+void StatsJob::start(const TraceModel& m, const Params& p) {
+    params_ = p;
+    scan_.reset(m, p.tracks, ZoneScan::Range{p.t0, p.t1});
+    by_id_.clear();
+    by_text_.clear();
+    zones_ = 0;
+    data_version_ = m.total_zones();
+    started_ns_ = monotonic_ns();
+    running_ = true;
+}
+
+bool StatsJob::advance(const TraceModel& m, double budget_ms) {
+    if (!running_) return false;
+    WorkBudget budget(budget_ms);
+    const bool fibers = params_.include_fiber_slices;
+    const bool clip = params_.clip;
+    auto add = [](Acc& a, int64_t d) {
+        ++a.count;
+        a.total = sat_add(a.total, d);
+        a.mn = std::min(a.mn, d);
+        a.mx = std::max(a.mx, d);
+    };
+    const bool finished = scan_.run(m, budget, [&](uint32_t ti, int32_t, const Zone& z) {
+        const bool fiber = (z.flags & zflags::FiberSlice) != 0;
+        if (fiber && !fibers) return;
+        int64_t d = z.duration();
+        if (clip) {
+            const Stream& s = m.stream(m.track(ti).stream);
+            const int64_t l0 = s.to_local(params_.t0), l1 = s.to_local(params_.t1);
+            d = std::min(z.end, l1) - std::max(z.begin, l0);
+            if (d < 0) d = 0;
+        }
+        ++zones_;
+        if (fiber && !z.name) add(by_text_[std::string(m.zone_name(z))], d);
+        else add(by_id_[m.zone_name_id(z)], d);
+    });
+    if (!finished) return false;
+    // Merge by text (placeholder ids resolved later keep distinct ids with equal text).
+    std::unordered_map<std::string, Acc> merged;
+    auto merge_into = [](Acc& dst, const Acc& a) {
+        dst.count += a.count;
+        dst.total = sat_add(dst.total, a.total);
+        dst.mn = std::min(dst.mn, a.mn);
+        dst.mx = std::max(dst.mx, a.mx);
+    };
+    for (auto& [id, a] : by_id_) merge_into(merged[std::string(m.str(id))], a);
+    for (auto& [name, a] : by_text_) merge_into(merged[name], a);
+    results_.clear();
+    results_.reserve(merged.size());
+    for (auto& [name, a] : merged) {
+        StatsRow r;
+        r.name = name.empty() ? std::string("<unnamed>") : name;
+        r.count = a.count;
+        r.total_ns = a.total;
+        r.min_ns = a.count ? a.mn : 0;
+        r.max_ns = a.mx;
+        results_.push_back(std::move(r));
+    }
+    std::sort(results_.begin(), results_.end(), [](const StatsRow& a, const StatsRow& b) {
+        return a.total_ns != b.total_ns ? a.total_ns > b.total_ns : a.name < b.name;
+    });
+    by_id_.clear();
+    by_text_.clear();
+    result_params_ = params_;
+    result_zones_ = zones_;
+    last_ms_ = double(monotonic_ns() - started_ns_) / 1e6;
+    running_ = false;
+    has_results_ = true;
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// FindJob
+// ---------------------------------------------------------------------------------------------------------------
+void FindJob::clear() {
+    running_ = false;
+    has_results_ = false;
+    hits_.clear();
+    total_ = 0;
+    query_.clear();
+}
+
+void FindJob::start(const TraceModel& m, const std::string& query, bool exact, bool include_fiber_slices) {
+    query_ = query;
+    needle_ = to_lower_ascii(query);
+    exact_ = exact;
+    fibers_ = include_fiber_slices;
+    match_.assign(m.strings().size(), int8_t(-1));
+    hits_.clear();
+    total_ = 0;
+    total_ns_ = 0;
+    min_ns_ = kTimeMax;
+    max_ns_ = 0;
+    scan_.reset(m, {}, ZoneScan::Range{});
+    running_ = !query.empty();
+    has_results_ = query.empty();
+}
+
+bool FindJob::name_matches(const TraceModel& m, uint32_t id) {
+    if (id >= match_.size()) match_.resize(std::max<size_t>(id + 1, m.strings().size()), int8_t(-1));
+    int8_t& c = match_[id];
+    if (c < 0) {
+        std::string_view text = m.str(id);
+        c = exact_ ? int8_t(to_lower_ascii(text) == needle_) : int8_t(icontains(text, needle_));
+    }
+    return c != 0;
+}
+
+bool FindJob::advance(const TraceModel& m, double budget_ms) {
+    if (!running_) return false;
+    WorkBudget budget(budget_ms);
+    const bool finished = scan_.run(m, budget, [&](uint32_t ti, int32_t lane, const Zone& z) {
+        const bool fiber = (z.flags & zflags::FiberSlice) != 0;
+        uint32_t nid = 0;
+        if (fiber) {
+            if (!fibers_) return;
+            if (z.name) {
+                nid = m.strings().canonical(z.name);
+                if (!name_matches(m, nid)) return;
+            } else {
+                std::string_view n = m.zone_name(z);
+                if (exact_ ? to_lower_ascii(n) != needle_ : !icontains(n, needle_)) return;
+            }
+        } else {
+            nid = m.zone_name_id(z);
+            if (!name_matches(m, nid)) return;
+        }
+        ++total_;
+        const int64_t d = z.duration();
+        total_ns_ = sat_add(total_ns_, d);
+        min_ns_ = std::min(min_ns_, d);
+        max_ns_ = std::max(max_ns_, d);
+        if (hits_.size() < kMaxHits) {
+            const Track& t = m.track(ti);
+            const Stream& s = m.stream(t.stream);
+            FindHit h;
+            h.ref = ZoneRef{ti, lane, z.begin};
+            h.begin_tl = s.to_timeline(z.begin);
+            h.end_tl = s.to_timeline(z.end);
+            h.duration = d;
+            h.name = nid;
+            h.depth = z.depth;
+            hits_.push_back(h);
+        }
+    });
+    if (!finished) return false;
+    std::sort(hits_.begin(), hits_.end(), [](const FindHit& a, const FindHit& b) {
+        return a.begin_tl != b.begin_tl ? a.begin_tl < b.begin_tl : a.ref.track < b.ref.track;
+    });
+    if (total_ == 0) min_ns_ = 0;
+    running_ = false;
+    has_results_ = true;
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// MessageIndex
+// ---------------------------------------------------------------------------------------------------------------
+void MessageIndex::set_filter(const std::string& text, uint8_t min_level) {
+    std::string f = to_lower_ascii(text);
+    if (f == filter_ && min_level == min_level_) return;
+    filter_ = std::move(f);
+    min_level_ = min_level;
+    dirty_ = true;
+}
+
+uint64_t MessageIndex::signature(const TraceModel& m) const {
+    // Changes whenever messages are added or evicted, or alignment/offsets move them on the timeline.
+    uint64_t sig = 1469598103934665603ull;
+    auto mix = [&](uint64_t v) {
+        sig ^= v;
+        sig *= 1099511628211ull;
+    };
+    for (const auto& sp : m.streams()) {
+        mix(sp->messages().size());
+        mix(sp->messages().evict_generation());
+        mix(static_cast<uint64_t>(sp->display_offset()));
+    }
+    return sig;
+}
+
+void MessageIndex::update(const TraceModel& m, double budget_ms, double min_interval_ms) {
+    const uint64_t now = monotonic_ns();
+    if (!building_) {
+        const uint64_t sig = signature(m);
+        if (sig == built_sig_ && !dirty_) return;
+        // New data alone: throttle full rebuilds.
+        if (!dirty_ && double(now - last_build_ns_) < min_interval_ms * 1e6) return;
+        building_ = true;
+        dirty_ = false;
+        pending_sig_ = sig;
+        bs_ = 0;
+        bi_ = 0;
+        per_stream_.assign(m.streams().size(), {});
+    }
+    WorkBudget budget(budget_ms);
+    // A stream added mid-build is picked up by the next rebuild (the signature changes).
+    while (bs_ < per_stream_.size() && bs_ < m.streams().size()) {
+        const Stream& s = m.stream(static_cast<uint32_t>(bs_));
+        const auto& msgs = s.messages();
+        auto& out = per_stream_[bs_];
+        if (bi_ < msgs.size()) {
+            auto p = msgs.pos_of(bi_);
+            for (; msgs.valid(p); msgs.next(p), ++bi_) {
+                if (budget.expired()) return;
+                const LogMessage& lm = msgs.at(p);
+                if (lm.level < min_level_) continue;
+                if (!filter_.empty() && !icontains(m.message_text(s.index, lm), filter_)) continue;
+                out.push_back(MessageRow{s.to_timeline(lm.t), s.index, bi_});
+            }
+        }
+        ++bs_;
+        bi_ = 0;
+    }
+    // Merge the per-stream lists (each already sorted by time) into one list ordered by timeline time.
+    size_t total = 0;
+    for (auto& v : per_stream_) total += v.size();
+    rows_.clear();
+    rows_.reserve(total);
+    for (auto& v : per_stream_) rows_.insert(rows_.end(), v.begin(), v.end());
+    std::stable_sort(rows_.begin(), rows_.end(),
+                     [](const MessageRow& a, const MessageRow& b) { return a.t_tl < b.t_tl; });
+    per_stream_.clear();
+    built_sig_ = pending_sig_;
+    seen_total_ = 0;
+    for (const auto& sp : m.streams()) seen_total_ += sp->messages().size();
+    last_build_ns_ = monotonic_ns();
+    building_ = false;
+}
+
+size_t MessageIndex::row_near(int64_t t_tl) const {
+    if (rows_.empty()) return 0;
+    auto it = std::lower_bound(rows_.begin(), rows_.end(), t_tl,
+                               [](const MessageRow& r, int64_t t) { return r.t_tl < t; });
+    if (it == rows_.end()) return rows_.size() - 1;
+    return static_cast<size_t>(it - rows_.begin());
+}
+
+}  // namespace svkt::viewer

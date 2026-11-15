@@ -1,0 +1,801 @@
+// Streaming server tests (DESIGN 1.7, PROTOCOL 3/4/6/7): an in-process producer on
+// 127.0.0.1:<ephemeral> and test consumers (svkt_test_consumer.hpp) that decode every message.
+// Timeouts are shortened through server_set_test_hooks(); discovery uses a temporary registry
+// directory and loopback-only multicast.
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <doctest/doctest.h>
+
+#include "core.hpp"
+#include "discovery.hpp"
+#include "fsutil.hpp"
+#include "json_check.hpp"
+#include "platform.hpp"
+#include "server.hpp"
+#include "svkt_test_consumer.hpp"
+#include "test_common.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <filesystem>
+#include <map>
+#include <set>
+#include <thread>
+#include <vector>
+
+using namespace svkt_test;
+namespace fs = std::filesystem;
+namespace sd = svkt::detail;
+
+namespace {
+
+struct Env {
+    std::string dir, save_dir, reg_dir;
+    uint16_t port = 0;
+    bool ok = false;
+};
+
+sd::ServerTestHooks test_hooks() {
+    sd::ServerTestHooks h;
+    h.heartbeat_timeout_ms = 1500;
+    h.replace_silence_ms = 700;
+    h.send_deadline_ms = 4000;
+    h.save_min_interval_ms = 1000;
+    return h;
+}
+
+Env& env() {
+    static Env e = [] {
+        Env r;
+        r.dir = temp_path("server");
+        r.save_dir = (fs::path(r.dir) / "saves").string();
+        r.reg_dir = (fs::path(r.dir) / "registry").string();
+        fs::create_directories(r.dir);
+        sd::set_discovery_overrides(r.reg_dir, true);
+        sd::server_set_test_hooks(test_hooks());
+        svkt::Config c = test_config();
+        c.process_name = "svkt_server_test";
+        c.enable_server = true;
+        c.enable_discovery = true;
+        c.bind_address = "127.0.0.1";
+        c.port = 0;
+        c.tiers = {{4ull << 20, svkt::Level::Detail}, {2ull << 20, svkt::Level::Normal}, {1ull << 20, svkt::Level::Important}};
+        c.max_threads = 64;
+        c.max_fibers = 256;
+        c.save_directory = r.save_dir;
+        c.save_max_files = 3;
+        r.ok = svkt::init(c);
+        r.port = svkt::stats().port;
+        return r;
+    }();
+    return e;
+}
+
+using Clock = std::chrono::steady_clock;
+
+uint64_t track_by_name(const File& f, const std::string& name) {
+    for (const auto& kv : f.tracks)
+        if (kv.second.name == name) return kv.first;
+    return 0;
+}
+
+size_t count_zones(const File& f, const std::string& name) {
+    size_t n = 0;
+    for (const auto& z : f.zones)
+        if (f.name_of(z) == name) ++n;
+    return n;
+}
+size_t count_instants(const File& f, const std::string& name) {
+    size_t n = 0;
+    for (const auto& z : f.instants)
+        if (f.name_of(z) == name) ++n;
+    return n;
+}
+
+bool connect_history(Consumer& c) {
+    if (!c.connect(env().port)) return false;
+    return c.pump_until([](const File& f) { return f.history_end; }, 20000);
+}
+
+void wait_disconnected() {
+    for (int i = 0; i < 300 && svkt::stats().client_connected; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+}
+
+void check_clean(const File& f) {
+    for (const auto& e : f.errors) FAIL_CHECK(e);
+    CHECK(f.undefined_refs == 0);
+}
+
+std::vector<uint8_t> read_all(const std::string& p) { return read_file(p); }
+
+}  // namespace
+
+TEST_CASE("save request helpers: tag sanitising and file names") {
+    CHECK(sd::sanitize_save_tag("ok-tag_1") == "ok-tag_1");
+    CHECK(sd::sanitize_save_tag("a b/../c\\d:e") == "a_b____c_d_e");
+    CHECK(sd::sanitize_save_tag(std::string(100, 'x')).size() == 48);
+    CHECK(sd::sanitize_save_tag("") == "");
+    CHECK(sd::sanitize_process_name("..") == "__");
+    CHECK(sd::sanitize_process_name("") == "process");
+    CHECK(sd::sanitize_process_name("my app.exe") == "my_app.exe");
+    // 2024-02-03 04:05:06 UTC
+    const uint64_t t = 1706933106ull * 1000000000ull;
+    CHECK(sd::make_save_file_name("cam", 42, t, "", 0) == "cam_42_20240203-040506.svkt");
+    CHECK(sd::make_save_file_name("cam", 42, t, "x/y", 1) == "cam_42_20240203-040506_x_y.json");
+}
+
+TEST_CASE("handshake, Hello, clock log, history, live events, definitions, open zones, ping") {
+    Env& e = env();
+    REQUIRE(e.ok);
+    REQUIRE(e.port != 0);
+    CHECK(svkt::stats().port == e.port);
+
+    {
+        SVKT_ZONE_NAMED(z, "hist_zone");
+        z.arg("k", 7);
+    }
+    SVKT_INSTANT("hist_instant");
+    SVKT_MESSAGE(svkt::Level::Important, "hist message");
+
+    Latch release, release2;
+    std::atomic<bool> in_zone{false}, in_zone2{false};
+    std::thread hung([&] {
+        svkt::set_thread_name("hung thread");
+        SVKT_ZONE("hung_zone");
+        in_zone = true;
+        release.wait();
+    });
+    while (!in_zone) std::this_thread::yield();
+
+    Consumer c;
+    REQUIRE(connect_history(c));
+    const File& f = c.f;
+    CHECK(c.header_ok);
+    CHECK(c.header_version == proto::kVersion);
+    CHECK(c.header_role == static_cast<uint16_t>(proto::Role::Producer));
+    REQUIRE(!f.msg_types.empty());
+    CHECK(f.msg_types[0] == static_cast<uint8_t>(proto::Msg::Hello));
+    // Hello, all retained ClockSync, HistoryBegin
+    size_t hb = 0;
+    while (hb < f.msg_types.size() && f.msg_types[hb] != static_cast<uint8_t>(proto::Msg::HistoryBegin)) ++hb;
+    REQUIRE(hb < f.msg_types.size());
+    CHECK(hb >= 2);
+    for (size_t i = 1; i < hb; ++i) CHECK(f.msg_types[i] == static_cast<uint8_t>(proto::Msg::ClockSync));
+    CHECK(f.history_reason == 0);
+    CHECK(f.hello.instance == svkt::instance_id());
+    CHECK(f.hello.process == "svkt_server_test");
+    CHECK(f.hello.pid == sd::os::process_id());
+    CHECK((f.hello.caps & proto::caps::PingPong) != 0);
+    CHECK((f.hello.caps & proto::caps::SaveRequest) != 0);
+    CHECK((f.hello.caps & proto::caps::SetStreamLevel) != 0);
+    CHECK((f.hello.caps & proto::caps::OpenZones) != 0);
+    CHECK(svkt::stats().client_connected);
+
+    // history content
+    REQUIRE(count_zones(f, "hist_zone") == 1);
+    for (const auto& z : f.zones)
+        if (f.name_of(z) == "hist_zone") {
+            const Arg* a = f.arg(z.args, "k");
+            REQUIRE(a);
+            CHECK(a->u == 7);
+        }
+    CHECK(count_instants(f, "hist_instant") == 1);
+    bool msg = false;
+    for (const auto& m : f.messages) msg = msg || m.text == "hist message";
+    CHECK(msg);
+    const uint64_t hung_track = track_by_name(f, "hung thread");
+    CHECK(hung_track != 0);
+    bool hung_open = false;
+    for (const auto& oz : f.open_zones) hung_open = hung_open || (oz.track == hung_track && f.loc_name(oz.loc) == "hung_zone");
+    CHECK(hung_open);
+    check_clean(f);
+
+    // live events with args
+    {
+        SVKT_ZONE_NAMED(z, "live_zone");
+        z.arg("frame", 42).arg("label", "abc");
+    }
+    REQUIRE(c.pump_until([](const File& x) { return count_zones(x, "live_zone") > 0; }, 5000));
+    for (const auto& z : f.zones)
+        if (f.name_of(z) == "live_zone") {
+            const Arg* a = f.arg(z.args, "frame");
+            const Arg* b = f.arg(z.args, "label");
+            REQUIRE(a);
+            REQUIRE(b);
+            CHECK(a->u == 42);
+            CHECK(b->s == "abc");
+        }
+
+    // live open zone (~10 Hz OpenZone sets)
+    std::thread hung2([&] {
+        svkt::set_thread_name("hung thread 2");
+        SVKT_ZONE("live_open_zone");
+        in_zone2 = true;
+        release2.wait();
+    });
+    while (!in_zone2) std::this_thread::yield();
+    CHECK(c.pump_until(
+        [](const File& x) {
+            for (const auto& oz : x.open_zones)
+                if (x.loc_name(oz.loc) == "live_open_zone") return true;
+            return false;
+        },
+        5000));
+
+    // A zone that was reported open and then ended on a still-running thread: the producer replaces the track's
+    // open set by an empty one (an Events message without records, PROTOCOL 5.1).
+    {
+        Latch opened, close_zone, exit_thread;
+        std::atomic<bool> closed{false};
+        std::thread t([&] {
+            svkt::set_thread_name("transient open");
+            {
+                SVKT_ZONE("transient_open_zone");
+                opened.open();
+                close_zone.wait();
+            }
+            closed = true;
+            exit_thread.wait();
+        });
+        opened.wait();
+        REQUIRE(c.pump_until(
+            [](const File& x) {
+                for (const auto& oz : x.open_zones)
+                    if (x.loc_name(oz.loc) == "transient_open_zone") return true;
+                return false;
+            },
+            5000));
+        const uint64_t tt = track_by_name(f, "transient open");
+        CHECK(tt != 0);
+        close_zone.open();
+        while (!closed) std::this_thread::yield();
+        CHECK(c.pump_until(
+            [tt](const File& x) {
+                return std::find(x.empty_open_sets.begin(), x.empty_open_sets.end(), tt) != x.empty_open_sets.end();
+            },
+            5000));
+        exit_thread.open();
+        t.join();
+    }
+
+    // Ping / Pong
+    c.ping(0xABCDEF);
+    CHECK(c.pump_until(
+        [](const File& x) {
+            for (const auto& p : x.pongs)
+                if (p.token == 0xABCDEF) return true;
+            return false;
+        },
+        3000));
+    for (const auto& p : f.pongs)
+        if (p.token == 0xABCDEF) {
+            CHECK(p.mono > 0);
+            CHECK(p.real > 0);
+            CHECK(p.ticks > 0);
+        }
+
+    // ClockSync while streaming: PROTOCOL requires >= 1/s; the producer sends 10/s so consumers' extrapolation
+    // beyond the newest sample stays short (slewed CLOCK_MONOTONIC). Generous bound against scheduling noise.
+    const size_t clocks0 = f.clocks.size();
+    c.pump_for(1300);
+    CHECK(f.clocks.size() >= clocks0 + 5);
+
+    // thread rename -> TrackDef re-sent
+    Latch renamed, rename_exit;
+    std::atomic<bool> first_done{false};
+    std::thread renamer([&] {
+        svkt::register_thread("before rename");
+        SVKT_INSTANT("rename_marker");
+        first_done = true;
+        renamed.wait();
+        svkt::set_thread_name("after rename");
+        rename_exit.wait();
+    });
+    while (!first_done) std::this_thread::yield();
+    REQUIRE(c.pump_until([](const File& x) { return count_instants(x, "rename_marker") > 0; }, 5000));
+    const uint64_t rtrack = track_by_name(f, "before rename");
+    CHECK(rtrack != 0);
+    renamed.open();
+    CHECK(c.pump_until([&](const File& x) { return x.track_name(rtrack) == "after rename"; }, 5000));
+
+    // TrackEnd once a thread exited
+    release.open();
+    release2.open();
+    hung.join();
+    hung2.join();
+    rename_exit.open();
+    renamer.join();
+    CHECK(c.pump_until([&](const File& x) { return x.track_end.count(hung_track) > 0; }, 5000));
+    // the hung zones ended: their Zone records arrive
+    CHECK(c.pump_until([](const File& x) { return count_zones(x, "live_open_zone") > 0; }, 5000));
+    check_clean(f);
+
+    // Bye: the producer closes the connection
+    c.bye();
+    c.pump_until([](const File&) { return false; }, 1000);
+    CHECK(c.closed());
+    wait_disconnected();
+    CHECK_FALSE(svkt::stats().client_connected);
+    CHECK(svkt::stats().events_streamed > 0);
+}
+
+TEST_CASE("busy connection is rejected; a silent consumer is replaced") {
+    REQUIRE(env().ok);
+    Consumer a;
+    REQUIRE(connect_history(a));
+
+    Consumer b;
+    b.auto_ping = false;
+    REQUIRE(b.connect(env().port));
+    b.pump_until([](const File& x) { return !x.error_msgs.empty(); }, 5000);
+    CHECK(b.header_ok);
+    REQUIRE(b.f.error_msgs.size() == 1);
+    CHECK(b.f.error_msgs[0].code == static_cast<uint32_t>(proto::ErrorCode::Busy));
+    CHECK_FALSE(b.f.has_hello);
+    b.pump_until([](const File&) { return false; }, 3000);
+    CHECK(b.closed());
+
+    // a stays silent longer than the replace threshold (but below the heartbeat timeout)
+    a.auto_ping = false;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+    Consumer c;
+    REQUIRE(connect_history(c));
+    CHECK(c.f.has_hello);
+    a.pump_until([](const File&) { return false; }, 2000);
+    CHECK(a.closed());
+    CHECK(sd::server_details().connections_replaced >= 1);
+    CHECK(sd::server_details().connections_rejected_busy >= 1);
+    c.bye();
+    c.pump_for(300);
+    wait_disconnected();
+}
+
+TEST_CASE("heartbeat timeout and protocol errors close the connection") {
+    REQUIRE(env().ok);
+    const uint64_t before = sd::server_details().heartbeat_timeouts;
+    {
+        Consumer a;
+        a.auto_ping = false;
+        REQUIRE(a.connect(env().port));
+        const auto t0 = Clock::now();
+        a.pump_until([](const File&) { return false; }, 6000);
+        CHECK(a.closed());
+        CHECK(a.f.history_end);
+        const auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
+        CHECK(dt >= 1300);
+        CHECK(dt < 5000);
+    }
+    {
+        // connected but never sends the stream header
+        Consumer a;
+        a.auto_ping = false;
+        REQUIRE(a.connect(env().port, false));
+        a.pump_until([](const File&) { return false; }, 6000);
+        CHECK(a.closed());
+        CHECK_FALSE(a.header_seen);
+    }
+    CHECK(sd::server_details().heartbeat_timeouts >= before + 2);
+    wait_disconnected();
+    {
+        Consumer a;
+        a.auto_ping = false;
+        REQUIRE(a.connect(env().port, true, 2));  // unsupported version
+        a.pump_until([](const File& x) { return !x.error_msgs.empty(); }, 5000);
+        REQUIRE(a.f.error_msgs.size() == 1);
+        CHECK(a.f.error_msgs[0].code == static_cast<uint32_t>(proto::ErrorCode::VersionMismatch));
+        CHECK_FALSE(a.f.has_hello);
+    }
+    wait_disconnected();
+    {
+        // garbage framing after the handshake
+        Consumer a;
+        REQUIRE(connect_history(a));
+        std::vector<uint8_t> junk = {0xFF, 0xFF, 0xFF, 0x7F, 0x81};
+        a.send(junk);
+        a.auto_ping = false;
+        a.pump_until([](const File&) { return false; }, 3000);
+        CHECK(a.closed());
+        REQUIRE(a.f.error_msgs.size() == 1);
+        CHECK(a.f.error_msgs[0].code == static_cast<uint32_t>(proto::ErrorCode::Protocol));
+    }
+    wait_disconnected();
+    {
+        // random, validly framed messages (truncated / oversized payloads of known and unknown
+        // types; no SaveRequest or Bye) must neither crash nor stall the producer
+        Consumer a;
+        REQUIRE(connect_history(a));
+        uint64_t x = 0x9E3779B97F4A7C15ull;
+        auto rnd = [&] {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            return x;
+        };
+        const uint8_t types[] = {0x01, 0x06, 0x0E, 0x81, 0x83, 0x85, 0xFF, 0x00};
+        std::vector<uint8_t> junk;
+        for (int i = 0; i < 300; ++i) {
+            proto::Writer w(junk);
+            size_t t = w.begin_message(static_cast<proto::Msg>(types[rnd() % sizeof types]));
+            const size_t n = rnd() % 40;
+            for (size_t k = 0; k < n; ++k) w.u8(static_cast<uint8_t>(rnd()));
+            w.end_message(t);
+        }
+        a.send(junk);
+        a.ping(555);
+        CHECK(a.pump_until(
+            [](const File& f) {
+                for (const auto& p : f.pongs)
+                    if (p.token == 555) return true;
+                return false;
+            },
+            3000));
+        CHECK_FALSE(a.closed());
+        a.set_stream_level(0);
+        a.bye();
+        a.pump_for(200);
+    }
+    wait_disconnected();
+    {
+        // unknown message types are skipped
+        Consumer a;
+        REQUIRE(connect_history(a));
+        std::vector<uint8_t> unk;
+        proto::Writer w(unk);
+        size_t t = w.begin_message(static_cast<proto::Msg>(0xEE));
+        w.u64(1);
+        w.end_message(t);
+        a.send(unk);
+        a.ping(777);
+        CHECK(a.pump_until(
+            [](const File& x) {
+                for (const auto& p : x.pongs)
+                    if (p.token == 777) return true;
+                return false;
+            },
+            3000));
+        CHECK_FALSE(a.closed());
+        a.bye();
+        a.pump_for(200);
+    }
+    wait_disconnected();
+}
+
+TEST_CASE("SetStreamLevel filters this connection only") {
+    REQUIRE(env().ok);
+    Consumer a;
+    REQUIRE(connect_history(a));
+    a.set_stream_level(2);
+    a.ping(4242);  // processed in order: once the Pong arrives, the level is in effect
+    REQUIRE(a.pump_until(
+        [](const File& x) {
+            for (const auto& p : x.pongs)
+                if (p.token == 4242) return true;
+            return false;
+        },
+        3000));
+    a.pump_for(50);
+    SVKT_INSTANT_L("lvl_detail", svkt::Level::Detail);
+    SVKT_INSTANT_L("lvl_normal", svkt::Level::Normal);
+    SVKT_INSTANT_L("lvl_important", svkt::Level::Important);
+    SVKT_INSTANT_L("lvl_critical", svkt::Level::Critical);
+    REQUIRE(a.pump_until([](const File& x) { return count_instants(x, "lvl_critical") > 0; }, 5000));
+    a.pump_for(200);
+    CHECK(count_instants(a.f, "lvl_important") == 1);
+    CHECK(count_instants(a.f, "lvl_detail") == 0);
+    CHECK(count_instants(a.f, "lvl_normal") == 0);
+    a.bye();
+    a.pump_for(200);
+    wait_disconnected();
+
+    // a new connection starts unfiltered (the Detail instant is part of its history)
+    Consumer b;
+    REQUIRE(connect_history(b));
+    CHECK(count_instants(b.f, "lvl_detail") == 1);
+    CHECK(count_instants(b.f, "lvl_normal") == 1);
+    b.bye();
+    b.pump_for(200);
+    wait_disconnected();
+}
+
+TEST_CASE("SaveRequest: producer-chosen names, exclusive files, rate limit, quota, refusal from the network") {
+    Env& e = env();
+    REQUIRE(e.ok);
+    std::error_code ec;
+    fs::remove_all(e.save_dir, ec);
+    Consumer a;
+    REQUIRE(connect_history(a));
+    auto response = [&](uint32_t id) -> const ResponseMsg* {
+        a.pump_until(
+            [&](const File& x) {
+                for (const auto& r : x.responses)
+                    if (r.request_id == id) return true;
+                return false;
+            },
+            20000);
+        for (const auto& r : a.f.responses)
+            if (r.request_id == id) return &r;
+        return nullptr;
+    };
+
+    SVKT_INSTANT("save_marker");
+    a.save_request(1, 0, "my tag/../x");
+    a.save_request(2, 1, "second");  // in flight / rate limited
+    const ResponseMsg* r1 = response(1);
+    REQUIRE(r1);
+    CHECK(r1->status == static_cast<uint8_t>(proto::ResponseStatus::Ok));
+    const ResponseMsg* r2 = response(2);
+    REQUIRE(r2);
+    CHECK(r2->status == static_cast<uint8_t>(proto::ResponseStatus::Refused));
+    const fs::path p1 = sd::fsu::from_utf8(r1->message);
+    CHECK(fs::exists(p1));
+    CHECK(fs::equivalent(p1.parent_path(), fs::path(e.save_dir), ec));
+    const std::string name = sd::fsu::to_utf8(p1.filename());
+    const std::string prefix = "svkt_server_test_" + std::to_string(sd::os::process_id()) + "_";
+    CHECK(name.rfind(prefix, 0) == 0);
+    CHECK(name.size() == prefix.size() + 15 + std::string("_my_tag____x.svkt").size());
+    CHECK(name.substr(name.size() - 17) == "_my_tag____x.svkt");
+    const std::string ts = name.substr(prefix.size(), 15);
+    for (size_t i = 0; i < ts.size(); ++i) {
+        if (i == 8) CHECK(ts[i] == '-');
+        else CHECK((ts[i] >= '0' && ts[i] <= '9'));
+    }
+    File saved = load(sd::fsu::to_utf8(p1));
+    check_clean(saved);
+    CHECK(saved.has_hello);
+    CHECK(saved.history_reason == 1);
+    CHECK(count_instants(saved, "save_marker") == 1);
+
+    // Chrome JSON
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    a.save_request(3, 1, "json");
+    const ResponseMsg* r3 = response(3);
+    REQUIRE(r3);
+    REQUIRE(r3->status == static_cast<uint8_t>(proto::ResponseStatus::Ok));
+    CHECK(r3->message.size() > 5);
+    CHECK(r3->message.substr(r3->message.size() - 10) == "_json.json");
+    {
+        std::vector<uint8_t> bytes = read_all(r3->message);
+        std::string text(bytes.begin(), bytes.end());
+        json::Value v;
+        std::string err;
+        CHECK_MESSAGE(json::parse(text, v, err), err);
+    }
+
+    // quota: save_max_files = 3
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    a.save_request(4, 0, "third");
+    const ResponseMsg* r4 = response(4);
+    REQUIRE(r4);
+    CHECK(r4->status == static_cast<uint8_t>(proto::ResponseStatus::Ok));
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    a.save_request(5, 0, "fourth");
+    const ResponseMsg* r5 = response(5);
+    REQUIRE(r5);
+    CHECK(r5->status == static_cast<uint8_t>(proto::ResponseStatus::Refused));
+    CHECK(r5->message.find("quota") != std::string::npos);
+    CHECK(sd::save_directory_usage(e.save_dir).files == 3);
+
+    // unknown format
+    a.save_request(6, 9, "");
+    const ResponseMsg* r6 = response(6);
+    REQUIRE(r6);
+    CHECK(r6->status == static_cast<uint8_t>(proto::ResponseStatus::Refused));
+
+    // non-loopback peers are refused by default (simulated)
+    fs::remove_all(e.save_dir, ec);
+    sd::ServerTestHooks h = test_hooks();
+    h.force_remote_peer = true;
+    sd::server_set_test_hooks(h);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    a.save_request(7, 0, "remote");
+    const ResponseMsg* r7 = response(7);
+    REQUIRE(r7);
+    CHECK(r7->status == static_cast<uint8_t>(proto::ResponseStatus::Refused));
+    CHECK(r7->message.find("non-loopback") != std::string::npos);
+    sd::server_set_test_hooks(test_hooks());
+    CHECK(sd::save_directory_usage(e.save_dir).files == 0);
+    a.bye();
+    a.pump_for(200);
+    wait_disconnected();
+}
+
+TEST_CASE("slow consumer: Dropped with exact accounting, demoted records recovered") {
+    REQUIRE(env().ok);
+    Consumer a;
+    REQUIRE(connect_history(a));
+
+    constexpr int kWriters = 3;
+    constexpr uint64_t kPerWriter = 400000;
+    Latch go, exit_latch;
+    std::atomic<int> done{0};
+    std::vector<std::thread> ws;
+    for (int w = 0; w < kWriters; ++w) {
+        ws.emplace_back([&, w] {
+            char name[32];
+            std::snprintf(name, sizeof name, "slow writer %d", w);
+            svkt::set_thread_name(name);
+            go.wait();
+            for (uint64_t i = 0; i < kPerWriter; ++i) {
+                if (i % 16 == 0) {
+                    SVKT_INSTANT_ARGS("slow_important", "i", i);  // Normal level: survives into tier 1
+                } else {
+                    SVKT_ZONE_L("slow_detail", svkt::Level::Detail);
+                }
+            }
+            SVKT_INSTANT_L("slow_end", svkt::Level::Critical);
+            done.fetch_add(1);
+            exit_latch.wait();
+        });
+    }
+    // Stall: stop reading (keep pinging so the heartbeat holds) while the writers overrun the
+    // 7 MiB pool many times.
+    go.open();
+    const auto t0 = Clock::now();
+    while (done.load() < kWriters || Clock::now() - t0 < std::chrono::milliseconds(1500)) {
+        a.ping(1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    // Resume: catch up until every writer's end marker arrived and recovery has settled.
+    REQUIRE(a.pump_until([](const File& x) { return count_instants(x, "slow_end") == kWriters; }, 30000));
+    a.pump_for(1500);
+    check_clean(a.f);
+
+    const File& f = a.f;
+    uint64_t total_dropped = 0;
+    for (int w = 0; w < kWriters; ++w) {
+        char name[32];
+        std::snprintf(name, sizeof name, "slow writer %d", w);
+        const uint64_t tr = track_by_name(f, name);
+        REQUIRE(tr != 0);
+        uint64_t received = 0;
+        std::set<uint64_t> idx;
+        bool dup = false;
+        for (const auto& z : f.zones) received += z.track == tr;
+        for (const auto& in : f.instants) {
+            if (in.track != tr) continue;
+            ++received;
+            if (f.name_of(in) == "slow_important") {
+                const Arg* ia = f.arg(in.args, "i");
+                REQUIRE(ia);
+                dup = dup || !idx.insert(ia->u).second;
+            }
+        }
+        uint64_t dropped = 0;
+        for (const auto& d : f.dropped)
+            if (d.src == tr) {
+                dropped += d.count;
+                CHECK(d.t_from <= d.t_to);
+            }
+        INFO("writer " << w << " received " << received << " dropped " << dropped);
+        CHECK_FALSE(dup);
+        // every record of the thread is accounted for exactly once: streamed or reported lost
+        CHECK(received + dropped == kPerWriter + 1);
+        total_dropped += dropped;
+    }
+    CHECK(total_dropped > 0);
+    CHECK(f.dropped.size() > 0);
+    const sd::ServerDetails d = sd::server_details();
+    INFO("recovered " << d.records_recovered << " lost " << d.records_lost << " scans " << d.recovery_scans);
+    CHECK(d.records_recovered > 0);
+    CHECK(svkt::stats().events_dropped_stream >= total_dropped);
+
+    exit_latch.open();
+    for (auto& t : ws) t.join();
+    a.bye();
+    a.pump_for(200);
+    wait_disconnected();
+}
+
+TEST_CASE("discovery: registry file announces port, pid, instance and busy state") {
+    Env& e = env();
+    REQUIRE(e.ok);
+    wait_disconnected();
+    const std::string path = sd::registry_file_path(svkt::instance_id());
+    CHECK(fs::path(path).parent_path() == fs::path(e.reg_dir));
+    auto parse = [&](uint8_t& busy, uint16_t& port, uint32_t& pid, uint64_t& inst, std::string& proc) {
+        std::vector<uint8_t> b = read_all(path);
+        if (b.size() < 8 || std::memcmp(b.data(), proto::kAnnounceMagic, 8) != 0) return false;
+        proto::Reader r(b.data() + 8, b.size() - 8);
+        const uint16_t ver = r.u16();
+        port = r.u16();
+        pid = r.u32();
+        inst = r.u64();
+        busy = r.u8();
+        proc = std::string(r.str());
+        r.str();
+        r.str();
+        return r.ok() && ver == proto::kVersion;
+    };
+    uint8_t busy = 9;
+    uint16_t port = 0;
+    uint32_t pid = 0;
+    uint64_t inst = 0;
+    std::string proc;
+    for (int i = 0; i < 200; ++i) {
+        if (parse(busy, port, pid, inst, proc) && busy == 0) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    REQUIRE(parse(busy, port, pid, inst, proc));
+    CHECK(busy == 0);
+    CHECK(port == e.port);
+    CHECK(pid == sd::os::process_id());
+    CHECK(inst == svkt::instance_id());
+    CHECK(proc == "svkt_server_test");
+
+    Consumer a;
+    REQUIRE(connect_history(a));
+    bool got_busy = false;
+    for (int i = 0; i < 100 && !got_busy; ++i) {
+        a.pump_for(20);
+        got_busy = parse(busy, port, pid, inst, proc) && busy == 1;
+    }
+    CHECK(got_busy);
+
+    // Multicast (loopback only in tests). Receiving loopback multicast depends on the host's
+    // network configuration (e.g. Linux "lo" has no MULTICAST flag), so a missing datagram is
+    // reported but does not fail the test; a received one must be a correct announcement.
+    {
+        uint32_t group = 0;
+        sd::net::parse_ipv4(proto::kDiscoveryGroup, group);
+        sd::net::Socket rx;
+        if (!sd::net::open_multicast_receiver(group, proto::kDiscoveryPort, 0x7F000001u, rx)) {
+            MESSAGE("multicast receiver could not be opened on loopback; announcement not verified");
+        } else {
+            bool received = false;
+            std::vector<uint8_t> dg(2048);
+            const auto t_end = Clock::now() + std::chrono::milliseconds(3500);
+            while (!received && Clock::now() < t_end) {
+                a.pump_for(20);
+                const long n = sd::net::recv_timeout(rx.get(), dg.data(), dg.size(), 50);
+                if (n < 8 || std::memcmp(dg.data(), proto::kAnnounceMagic, 8) != 0) continue;
+                proto::Reader r(dg.data() + 8, static_cast<size_t>(n) - 8);
+                r.u16();
+                const uint16_t mport = r.u16();
+                r.u32();
+                const uint64_t minst = r.u64();
+                const uint8_t mbusy = r.u8();
+                if (minst != svkt::instance_id()) continue;  // another producer on this host
+                received = true;
+                CHECK(mport == e.port);
+                CHECK(mbusy == 1);
+            }
+            if (!received) MESSAGE("no loopback multicast announcement received within 3.5 s (host configuration)");
+        }
+    }
+    a.bye();
+    a.pump_for(200);
+    wait_disconnected();
+}
+
+TEST_CASE("shutdown sends Goodbye and removes the registry file") {
+    REQUIRE(env().ok);
+    const std::string path = sd::registry_file_path(svkt::instance_id());
+    CHECK(fs::exists(path));
+    Consumer a;
+    REQUIRE(connect_history(a));
+    svkt::shutdown();
+    a.pump_until([](const File& x) { return x.goodbye; }, 3000);
+    CHECK(a.f.goodbye);
+    a.pump_for(300);
+    CHECK(a.closed());
+    CHECK_FALSE(fs::exists(path));
+    CHECK(svkt::stats().port == 0);
+    CHECK_FALSE(svkt::stats().client_connected);
+
+    // init() after shutdown() restarts the server (and discovery) with the original config
+    REQUIRE(svkt::init(svkt::Config{}));
+    const uint16_t port2 = svkt::stats().port;
+    REQUIRE(port2 != 0);
+    CHECK(fs::exists(path));
+    SVKT_INSTANT("after_restart");
+    Consumer b;
+    REQUIRE(b.connect(port2));
+    REQUIRE(b.pump_until([](const File& x) { return x.history_end; }, 20000));
+    CHECK(count_instants(b.f, "after_restart") == 1);
+    check_clean(b.f);
+    b.bye();
+    b.pump_for(200);
+    svkt::shutdown();
+    CHECK_FALSE(fs::exists(path));
+}

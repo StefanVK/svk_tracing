@@ -1,0 +1,119 @@
+"""Chrome Trace Event JSON export (PROTOCOL 9)."""
+
+import asyncio
+import json
+import os
+import re
+import threading
+import unittest
+
+import svkt
+from helpers import TracerTestCase
+
+
+@svkt.traced
+async def fiber_work():
+    with svkt.zone("in_fiber"):
+        await asyncio.sleep(0)
+
+
+class ChromeTests(TracerTestCase):
+    def export(self):
+        path = os.path.join(self.tmp, "out.json")
+        self.assertEqual(svkt.export_chrome_json(path), path)
+        with open(path, encoding="utf-8") as f:
+            raw = f.read()
+        return raw, json.loads(raw)
+
+    def test_mapping(self):
+        fid = svkt.new_flow_id()
+        with svkt.zone("outer", big=(1 << 60), small=5, nan=float("nan"), text="€") as z:
+            z.flow_begin(fid)
+            svkt.instant("tick")
+            svkt.plot("q", 2.5)
+            svkt.message("log line")
+            svkt.frame("cam")
+            svkt.flow_step(fid, name="mid")
+
+        def worker():
+            with svkt.zone("worker") as w:
+                w.flow_end(fid)
+        th = threading.Thread(target=worker, name="wthread")
+        th.start()
+        th.join()
+        asyncio.run(fiber_work())
+        entered = threading.Event()
+        release = threading.Event()
+
+        def hold():
+            with svkt.zone("still_open"):
+                entered.set()
+                release.wait(10)
+        h = threading.Thread(target=hold)
+        h.start()
+        self.assertTrue(entered.wait(5))
+        try:
+            raw, doc = self.export()
+        finally:
+            release.set()
+            h.join()
+        evs = doc["traceEvents"]
+        meta = [e for e in evs if e["ph"] == "M"]
+        names = {(e["name"], e["tid"]): e["args"] for e in meta}
+        self.assertEqual(names[("process_name", 0)]["name"], "svkt_test")
+        self.assertEqual(names[("process_name", 0)]["pid"], os.getpid())
+        self.assertIn("svkt_origin_realtime_ns", names[("process_labels", 0)])
+        self.assertTrue(all(e["pid"] == 1 for e in evs))
+        thread_names = {e["tid"]: e["args"]["name"] for e in meta if e["name"] == "thread_name"}
+        self.assertEqual(sorted(thread_names), list(range(1, len(thread_names) + 1)))
+        self.assertIn("wthread", thread_names.values())
+        fiber_tids = [t for t, n in thread_names.items() if n.startswith("fiber: ")]
+        self.assertEqual(len(fiber_tids), 1)
+
+        by_name = {}
+        for e in evs:
+            if e["ph"] != "M":
+                by_name.setdefault(e["name"], []).append(e)
+        outer = by_name["outer"][0]
+        self.assertEqual(outer["ph"], "X")
+        self.assertEqual(outer["args"]["big"], str(1 << 60))
+        self.assertEqual(outer["args"]["small"], 5)
+        self.assertEqual(outer["args"]["nan"], "NaN")  # spelled like the C++ exporters
+        self.assertEqual(outer["args"]["text"], "€")
+        self.assertEqual(by_name["tick"][0]["ph"], "i")
+        self.assertEqual(by_name["tick"][0]["s"], "t")
+        self.assertEqual(by_name["q"][0]["ph"], "C")
+        self.assertEqual(by_name["q"][0]["args"], {"q": 2.5})
+        msg = [e for e in evs if e.get("cat") == "message"][0]
+        self.assertEqual((msg["ph"], msg["s"], msg["args"]["text"]), ("i", "t", "log line"))
+        frame = [e for e in evs if e.get("cat") == "frame"][0]
+        self.assertEqual((frame["ph"], frame["s"], frame["name"]), ("i", "p", "cam"))
+        flows = [e for e in evs if e.get("cat") == "svkt.flow"]
+        self.assertEqual(sorted(e["ph"] for e in flows), ["f", "s", "t"])
+        for e in flows:
+            self.assertEqual(e["id"], "0x%016x" % fid)
+            self.assertEqual(e["name"], "flow")
+            if e["ph"] != "s":
+                self.assertEqual(e["bp"], "e")
+        s = [e for e in flows if e["ph"] == "s"][0]
+        self.assertEqual(s["ts"], outer["ts"])
+        t = [e for e in flows if e["ph"] == "t"][0]
+        self.assertEqual(t["args"]["name"], "mid")
+        self.assertEqual(by_name["in_fiber"][0]["tid"], fiber_tids[0])
+        fs = [e for e in evs if e.get("cat") == "fiber"]
+        self.assertTrue(fs)
+        self.assertTrue(all(e["ph"] == "X" and e["tid"] != fiber_tids[0] for e in fs))
+        self.assertEqual(by_name["still_open"][0]["ph"], "B")
+        self.assertFalse([e for e in evs if e["ph"] == "E"])
+        # ts / dur relative to the earliest event, 3 decimals
+        self.assertEqual(min(e["ts"] for e in evs if "ts" in e), 0.0)
+        for m in re.finditer(r'"(ts|dur)":([^,}]+)', raw):
+            self.assertRegex(m.group(2), r"^\d+\.\d{3}$")
+
+    def test_empty_export(self):
+        _raw, doc = self.export()
+        self.assertTrue(all(e["ph"] == "M" for e in doc["traceEvents"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

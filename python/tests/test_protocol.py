@@ -1,0 +1,161 @@
+"""Protocol primitives, flow ids, size bounds and arg encoding."""
+
+import re
+import sys
+import threading
+import unittest
+
+import svkt
+from svkt import _proto as P
+from svkt._clock import clock_domain_id
+from helpers import TracerTestCase
+
+
+class PrimitiveTests(unittest.TestCase):
+    def test_splitmix64_reference_vector(self):
+        # First output of the reference SplitMix64 generator seeded with 0.
+        self.assertEqual(P.splitmix64(0), 0xE220A8397B1DCDAF)
+        self.assertEqual(P.splitmix64(P.U64_MASK) >> 64, 0)
+
+    def test_flow_id_formula(self):
+        inst = 0x0123456789ABCDEF
+        for c in (1, 2, 1 << 40, (7 << 40) | 5):
+            expect = (P.splitmix64(inst) + c * 0x9E3779B97F4A7C15) % (1 << 64)
+            self.assertEqual(P.make_flow_id(inst, c), expect)
+
+    def test_utf8_truncation_never_splits_code_points(self):
+        text = "aé€\U0001F600" * 50
+        data = text.encode("utf-8")
+        for limit in range(0, 60):
+            cut, trunc = P.utf8_truncate(data, limit)
+            self.assertLessEqual(len(cut), limit)
+            cut.decode("utf-8")  # must not raise
+            self.assertEqual(trunc, len(data) > limit)
+            # maximal: adding the next char would exceed the limit
+            if trunc:
+                rest = data[len(cut):].decode("utf-8")
+                self.assertGreater(len(cut) + len(rest[0].encode("utf-8")), limit)
+
+    def test_encode_text_replaces_lone_surrogates(self):
+        b, trunc = P.encode_text("x\ud800y")
+        self.assertFalse(trunc)
+        b.decode("utf-8")
+
+    def test_clock_domain_id(self):
+        cid = clock_domain_id()
+        if sys.platform.startswith("linux"):
+            with open("/proc/sys/kernel/random/boot_id") as f:
+                self.assertEqual(cid, f.read().strip())
+        elif sys.platform == "win32":
+            self.assertRegex(cid, r"^[0-9A-Fa-f-]{36}-\d+$")
+
+
+class FlowIdTests(TracerTestCase):
+    def test_new_flow_id_matches_normative_formula(self):
+        tr = svkt._core.current_tracer()
+        first = svkt.new_flow_id()
+        self.assertEqual(first, P.make_flow_id(tr.instance_id, 1))
+        self.assertEqual(svkt.new_flow_id(), P.make_flow_id(tr.instance_id, 2))
+
+    def test_new_flow_id_unique_across_threads(self):
+        ids = []
+        lock = threading.Lock()
+
+        def work():
+            local = [svkt.new_flow_id() for _ in range(2000)]
+            with lock:
+                ids.extend(local)
+        ths = [threading.Thread(target=work) for _ in range(4)]
+        for t in ths:
+            t.start()
+        for t in ths:
+            t.join()
+        self.assertEqual(len(ids), 8000)
+        self.assertEqual(len(set(ids)), 8000)
+        self.assertNotIn(0, ids)
+
+
+class BoundsTests(TracerTestCase):
+    def test_long_names_and_messages_truncated_utf8_safe(self):
+        long_name = "€" * 5000          # 15000 bytes
+        with svkt.zone(long_name):
+            pass
+        svkt.message("\U0001F600" * 3000)    # 12000 bytes
+        svkt.instant("x" * 10000)
+        m = self.roundtrip()
+        z = m.zones()[0]
+        self.assertTrue(z["flags"] & P.FLAG_TRUNCATED)
+        self.assertLessEqual(len(z["name"].encode("utf-8")), 4096)
+        self.assertTrue(z["name"] and set(z["name"]) == {"€"})
+        msg = m.of_kind("Message")[0]
+        self.assertTrue(msg["flags"] & P.FLAG_TRUNCATED)
+        self.assertLessEqual(len(msg["text"].encode("utf-8")), 4096)
+        self.assertGreater(len(msg["text"].encode("utf-8")), 4090)
+        inst = m.of_kind("Instant")[0]
+        self.assertTrue(inst["flags"] & P.FLAG_TRUNCATED)
+        self.assertEqual(len(inst["name"]), 4096)
+
+    def test_record_body_never_exceeds_limit(self):
+        with svkt.zone("big") as z:
+            for i in range(100):
+                z.arg("k%d" % i, "v" * 4000)
+            for i in range(300):
+                z.flow_step(i + 1)
+        with svkt.zone("many") as z:
+            for i in range(400):
+                z.arg("a%d" % i, i)
+        m = self.roundtrip()
+        big = m.zones("big")[0]
+        self.assertTrue(big["flags"] & P.FLAG_TRUNCATED)
+        self.assertEqual(len(big["flows"]), 255)
+        self.assertGreater(len(big["args"]), 5)
+        self.assertLess(len(big["args"]), 100)
+        many = m.zones("many")[0]
+        self.assertEqual(len(many["args"]), 255)
+        self.assertTrue(many["flags"] & P.FLAG_TRUNCATED)
+        self.assertEqual(many["args_d"]["a254"], 254)
+
+    def test_arg_types(self):
+        class Obj:
+            def __str__(self):
+                return "obj!"
+        with svkt.zone("types", i=-5, u=(1 << 64) - 1, huge=1 << 70, f=2.5, b=True,
+                       s="text", o=Obj()) as z:
+            z.arg("none", None)
+        m = self.roundtrip()
+        z = m.zones("types")[0]
+        types = {m.strings[k]: t for k, t, _v in z["args"]}
+        a = z["args_d"]
+        self.assertEqual((a["i"], types["i"]), (-5, P.ARG_I64))
+        self.assertEqual((a["u"], types["u"]), ((1 << 64) - 1, P.ARG_U64))
+        self.assertEqual((a["huge"], types["huge"]), (str(1 << 70), P.ARG_STR_INLINE))
+        self.assertEqual((a["f"], types["f"]), (2.5, P.ARG_F64))
+        self.assertEqual((a["b"], types["b"]), (True, P.ARG_BOOL))
+        self.assertEqual(a["s"], "text")
+        self.assertEqual(a["o"], "obj!")
+        self.assertEqual(a["none"], "None")
+
+    def test_source_locations(self):
+        with svkt.zone("located"):
+            pass
+        line = sys._getframe().f_lineno - 2
+        m = self.roundtrip()
+        z = m.zones("located")[0]
+        self.assertEqual(z["name_id"], 0, "static name should come from the source location")
+        loc = m.locs[z["loc"]]
+        self.assertEqual(loc["line"], line)
+        self.assertTrue(re.search(r"test_protocol\.py$", m.strings[loc["file_str"]]))
+        self.assertEqual(m.strings[loc["function_str"]], "test_source_locations")
+
+    def test_dynamic_names_at_one_site(self):
+        for i in range(3):
+            with svkt.zone("item %d" % i):
+                pass
+        m = self.roundtrip()
+        names = [z["name"] for z in m.zones()]
+        self.assertEqual(names, ["item 0", "item 1", "item 2"])
+        self.assertEqual(len({z["loc"] for z in m.zones()}), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,181 @@
+// SVKT viewer application: owns the TraceModel, the sources (files, live connections, discovery, synthetic data),
+// the timeline and the panels (DESIGN 4). Platform independent: the GLFW/OpenGL shell (main.cpp) creates the ImGui
+// context and calls App::frame() once per frame between ImGui::NewFrame() and ImGui::Render(). The headless unit
+// tests drive it the same way without any GL.
+//
+// Threading: everything here runs on the UI thread. Live connections and discovery have their own network
+// threads, which only touch their internal (synchronised) queues; the model pulls from them inside frame() with a
+// per-frame time budget (time-sliced ingestion), so frame time stays bounded regardless of the event rate.
+#pragma once
+
+#include "file_dialog.hpp"
+#include "jobs.hpp"
+#include "synth.hpp"
+#include "timeline.hpp"
+
+#include <svkt/reader/connection.hpp>
+#include <svkt/reader/discovery.hpp>
+#include <svkt/reader/model.hpp>
+
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace svkt::viewer {
+
+struct AppOptions {
+    bool discovery = true;            // registry scanning (+ multicast listener if `multicast`)
+    bool multicast = true;
+    double ingest_budget_ms = 6.0;    // time-sliced ingestion per frame
+    uint64_t memory_budget_bytes = 0; // model memory budget (0 = unlimited), enforced while live
+};
+
+// Loads the embedded UI font at the given scale into the current ImGui context's atlas and applies the style.
+// Returns false if the font could not be added (the default font is used then).
+bool setup_fonts_and_style(float scale);
+
+class App {
+public:
+    enum class Tab : int { Selection, Statistics, Messages, Find, Log };
+
+    explicit App(const AppOptions& opt = {});
+    ~App();
+    App(const App&) = delete;
+    App& operator=(const App&) = delete;
+
+    // ---- sources ----
+    bool open_file(const std::string& path);
+    bool connect(const std::string& endpoint);  // "host[:port]"
+    // Synthetic data: batch mode is generated incrementally over frames; realtime mode streams forever.
+    void add_synthetic(const SynthOptions& o);
+
+    // ---- per frame ----
+    void frame();
+    // Ingestion only, no UI (e.g. while the window is minimised).
+    void background_tick();
+    bool needs_redraw() const;
+    bool quit_requested() const { return quit_; }
+
+    // ---- access for drivers (selftest, screenshot, tests) ----
+    reader::TraceModel& model() { return model_; }
+    Timeline& timeline() { return timeline_; }
+    void show_tab(Tab t) {
+        pending_tab_ = t;
+        tab_pending_ = true;
+    }
+    void show_bottom_panel(bool v) { show_bottom_ = v; }
+    void show_sources_panel(bool v) { show_sources_ = v; }
+    void find(const std::string& query);
+    const StatsJob& stats_job() const { return stats_; }
+    const FindJob& find_job() const { return find_; }
+    const MessageIndex& message_index() const { return msgs_; }
+    void log(std::string line);
+    const reader::IngestStats& last_ingest() const { return last_ingest_; }
+    double max_ingest_ms() const { return max_ingest_ms_; }
+    // Ingestion is paused (e.g. while the selftest measures a pure render sweep).
+    void set_ingest_paused(bool p) { ingest_paused_ = p; }
+    void set_ingest_budget_ms(double ms) { opt_.ingest_budget_ms = ms; }
+    bool dialog_open() const { return dialog_.is_open(); }
+    // True for sources that never finish (live connections, realtime synthetic data).
+    bool is_endless_source(reader::SourceId id) const;
+    void show_settings(bool v) { show_settings_ = v; }
+    void show_help(bool v) { show_help_ = v; }
+
+private:
+    struct SessionUi {
+        reader::SourceId source = reader::kNone;
+        std::shared_ptr<reader::Connection> conn;
+        std::string endpoint;
+        uint64_t last_events = 0, last_bytes = 0, last_ns = 0;
+        double events_per_s = 0, bytes_per_s = 0;
+        char tag[64] = "";
+        int format = 0;
+        int level = 0;
+        std::vector<std::string> responses;
+    };
+    struct SynthUi {
+        reader::SourceId source = reader::kNone;
+        std::unique_ptr<SynthGenerator> gen;
+        uint64_t start_ns = 0;
+        uint64_t zones_per_frame = 20000;
+        bool finished = false;
+    };
+
+    void pump_sources();
+    void update_jobs();
+    void handle_shortcuts();
+    void draw_menu_bar();
+    void draw_toolbar();
+    void draw_status_bar();
+    void draw_sources_panel();
+    void draw_bottom_panel();
+    void draw_selection_panel();
+    void draw_stats_panel();
+    void draw_messages_panel();
+    void draw_find_panel();
+    void draw_log_panel();
+    void draw_dialogs();
+    void do_pending_save();
+    void start_save(bool chrome);
+    uint64_t stream_events(const reader::SourceInfo& si) const;
+
+    AppOptions opt_;
+    reader::TraceModel model_;
+    Timeline timeline_;
+    std::unique_ptr<reader::Discovery> discovery_;
+    std::vector<SessionUi> sessions_;
+    std::vector<SynthUi> synths_;
+    reader::IngestStats last_ingest_;
+    double max_ingest_ms_ = 0;
+    bool ingest_paused_ = false;
+    double ingest_rate_bps_ = 0;     // bytes/s ingested (smoothed)
+    uint64_t rate_last_ns_ = 0, rate_bytes_ = 0;
+    size_t memory_usage_ = 0;
+    uint64_t memory_ns_ = 0;
+
+    // jobs
+    StatsJob stats_;
+    FindJob find_;
+    MessageIndex msgs_;
+    StatsJob::Params stats_desired_;
+    uint64_t stats_desired_ns_ = 0, stats_started_ns_ = 0;
+    uint32_t stats_stable_frames_ = 0;  // frames the requested parameters stayed unchanged (debounce)
+    int stats_range_mode_ = 0;       // 0 visible, 1 selection, 2 whole trace
+    int stats_scope_ = -1;           // -1 all processes, else stream index
+    bool stats_fibers_ = false, stats_clip_ = true;  // clipped: "time spent inside the range"
+    char stats_filter_[128] = "";
+    std::vector<uint32_t> stats_order_;  // sorted indices into stats_.results()
+    bool stats_sort_dirty_ = true;
+    bool stats_visible_ = false;
+    char find_query_[256] = "";
+    bool find_exact_ = false, find_fibers_ = false;
+    bool focus_find_ = false;
+    char msg_filter_[256] = "";
+    int msg_level_ = 0;
+    bool msg_autoscroll_ = true;
+    bool msgs_visible_ = false;
+
+    // UI state
+    bool show_sources_ = true, show_bottom_ = true;
+    float sources_w_ = 0, bottom_h_ = 0;
+    Tab current_tab_ = Tab::Selection;
+    Tab pending_tab_ = Tab::Selection;
+    bool tab_pending_ = false;
+    bool quit_ = false;
+    bool show_help_ = false;
+    bool show_settings_ = false;
+    bool show_metrics_ = false;
+    char connect_buf_[128] = "127.0.0.1:47474";
+    FileDialog dialog_;
+    enum class DialogPurpose { None, Open, SaveSession, ExportChrome } dialog_purpose_ = DialogPurpose::None;
+    std::string pending_save_path_;
+    bool pending_save_chrome_ = false;
+    int pending_save_frames_ = 0;
+    std::deque<std::string> log_;
+    uint64_t start_ns_ = 0;
+    float memory_budget_mb_ = 0;
+};
+
+}  // namespace svkt::viewer

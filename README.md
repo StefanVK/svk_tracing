@@ -1,0 +1,317 @@
+# SVKT — low-overhead tracing for latency-sensitive applications
+
+SVKT is an instrumentation-based tracing framework in the spirit of Tracy and Perfetto,
+built for applications that must never stall while being observed (industrial computer
+vision, robotics, trading-style pipelines). It records always-on into a fixed shared
+memory pool, keeps a detailed short-term and a coarser long-term history, streams live to
+a GUI from several processes at once, and saves whatever is retained on demand.
+
+* **Never stalls the application.** Recording is a lock-free append into a pre-faulted
+  chunk; no heap allocation, no syscalls, no I/O on the hot path. A static zone costs
+  21 ns (Linux, g++) / 31 ns (Windows, MSVC); 0 of 20 M events took longer than 1 ms
+  even with the pool full and a concurrent 88 MiB save running.
+* **Ring-buffer recording with tiers.** One shared pool (default 88 MiB) split into
+  tiers: tier 0 keeps everything, older data is *demoted* to tiers that keep only
+  `Normal+` / `Important+` events. Per-thread state is a slot in a fixed table plus
+  one current chunk; busy threads simply use more of the shared pool.
+* **Live streaming, several processes, one timeline.** Each process runs a small TCP
+  server; the viewer (or `svkt capture`) connects to any number of them. Processes on
+  one host share the monotonic clock exactly; other hosts are aligned by Ping/Pong.
+* **Chrome-style data model.** Runtime names, typed key/value args, instants, counters,
+  log messages, frame marks, **flow arrows across threads and processes**, fiber tracks
+  for **C++20 coroutines** and asyncio tasks.
+* **Viewer for tens of millions of events.** Dear ImGui + OpenGL; 10 M zones across 3
+  processes load in ~1.3 s and render at hundreds of fps (level of detail work is
+  bounded by pixels, not events).
+* **Interop.** C++ library, C API, pure-Python client (stdlib only), one documented wire
+  protocol, `.svkt` files, Chrome Trace Event JSON for Perfetto / `chrome://tracing`.
+* Windows and Linux.
+
+Documentation: [docs/DESIGN.md](docs/DESIGN.md) (components) ·
+[docs/PROTOCOL.md](docs/PROTOCOL.md) (normative wire/file format) ·
+[python/README.md](python/README.md) (Python client).
+
+---
+
+## Quick start
+
+### Build
+
+Requirements: CMake ≥ 3.21, a C++20 compiler (MSVC 2022, g++ ≥ 11, clang ≥ 15), Python ≥ 3.8
+for the integration tests. Third-party code (doctest, Dear ImGui, GLFW) is fetched by CMake
+at pinned versions.
+
+```bash
+# Windows (Visual Studio 2022)
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+cmake --build build --config Release -j 8
+ctest --test-dir build -C Release --output-on-failure
+
+# Linux
+sudo apt install build-essential cmake ninja-build python3 \
+     libgl1-mesa-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev \
+     xvfb xauth                       # xvfb/xauth only for headless viewer tests
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+Binaries land in `build/bin` (`build/bin/Release` with Visual Studio): `svkt_viewer`, `svkt`
+(CLI), `svkt_example_*`, `svkt_bench`. Options: `SVKT_BUILD_{VIEWER,TOOLS,TESTS,EXAMPLES,BENCH}`.
+Link your application against the static library target `svkt::svkt`
+(`add_subdirectory(svk_tracing)` + `target_link_libraries(app PRIVATE svkt::svkt)`).
+
+A Linux container that builds everything and runs all tests (C++, integration, Python,
+viewer self-test under Xvfb): `docker build -t svkt-linux -f docker/Dockerfile .` then
+`docker run --rm svkt-linux` (script: [docker/ci.sh](docker/ci.sh)).
+
+### Instrument a C++ application
+
+From [examples/quickstart.cpp](examples/quickstart.cpp) (built and smoke-tested):
+
+```cpp
+#include <svkt/svkt.hpp>
+
+int main() {
+    svkt::Config cfg;
+    cfg.process_name = "inspection";
+    cfg.tiers = {                                   // one shared pool: 32 + 16 + 8 MiB
+        {32ull << 20, svkt::Level::Detail},         // tier 0: most recent data, every level
+        {16ull << 20, svkt::Level::Normal},         // tier 1: older data, Normal and above
+        {8ull << 20, svkt::Level::Important}};      // tier 2: oldest data, Important and above
+    // cfg.bind_address = "127.0.0.1";              // default 0.0.0.0:47474 (+15 probing)
+    svkt::init(cfg);
+    ...
+}
+
+void camera() {
+    svkt::set_thread_name("camera");
+    for (uint32_t frame = 0;; ++frame) {
+        SVKT_FRAME("camera0");                               // frame boundary on a frame set
+        SVKT_ZONE_NAMED(z, "acquire");                       // zone bound to a variable
+        const uint64_t fid = svkt::new_flow_id();
+        z.arg("frame", frame).arg("exposure_us", 800.0).flow_begin(fid);   // args + arrow start
+        {
+            SVKT_ZONE_L("sensor readout", svkt::Level::Detail);  // kept only in tier 0
+            readout();
+        }
+        queue.push({frame, fid});                            // the flow id travels with the work
+        SVKT_PLOT("queue depth", double(queue.size()));      // counter track
+    }
+}
+
+void worker(int index) {
+    for (Task t; queue.pop(t);) {
+        SVKT_ZONE_NAMED(z, "process frame");
+        z.flow_end(t.flow).arg("frame", t.frame).arg("worker", index);  // arrow end: any thread / process
+        { SVKT_ZONE("detect"); detect(t); }                  // static zone: 21-31 ns
+        { SVKT_ZONE_DYN(model_name); classify(t); }          // runtime-named zone
+        if (t.frame % 50 == 0) SVKT_MESSAGEF(svkt::Level::Important, "frame %u: checkpoint", t.frame);
+        SVKT_INSTANT_ARGS("defect found", "frame", t.frame, "score", 0.93);
+    }
+}
+
+// Work that suspends and resumes on different threads gets its own fiber track:
+svkt::Fiber conn("connection 1");
+SVKT_FIBER_ZONE(conn, "request step");                       // recorded on conn's track
+
+svkt::save("run.svkt");                                      // everything retained, any time
+svkt::export_chrome_json("run.json");                        // Perfetto / chrome://tracing
+```
+
+* **Levels** (`Detail < Normal < Important < Critical`) drive tier retention, the runtime
+  filter `svkt::set_min_level()`, the per-connection stream filter, and compile-time
+  stripping (`-DSVKT_MIN_COMPILE_LEVEL=2` removes Detail and Normal macros entirely;
+  `-DSVKT_ENABLED=0` removes everything).
+* **Coroutines**: derive your promise from `svkt::coro::TracedPromise<P>` and every
+  coroutine gets its own fiber track automatically, including arrows from the thread that
+  woke it (`svkt::coro::note_wake`); see [include/svkt/coro.hpp](include/svkt/coro.hpp) and
+  [examples/coroutines.cpp](examples/coroutines.cpp).
+* **Across processes**: pass the flow id in your own IPC message; `flow_begin` in one
+  process and `flow_step`/`flow_end` in another become one arrow chain
+  ([examples/multi_process.cpp](examples/multi_process.cpp)).
+* **C API** for bindings: [include/svkt/svkt_c.h](include/svkt/svkt_c.h).
+
+### Python
+
+```python
+import sys; sys.path.insert(0, "python")        # or: pip install ./python
+import svkt
+svkt.init(process_name="inspection")            # TCP 47474.., discovery on
+
+with svkt.zone("load_image", path=p) as z:      # kwargs become args
+    z.arg("bytes", len(img))
+    z.flow_end(fid)
+
+@svkt.traced                                     # sync and async; each asyncio task = fiber track
+async def infer(img): ...
+
+svkt.plot("queue_depth", q.qsize()); svkt.message("camera reconnected", level=svkt.CRITICAL)
+app.wsgi_app = svkt.wsgi_middleware(app.wsgi_app)   # Flask/Django request zones
+svkt.save("run.svkt"); svkt.export_chrome_json("run.json")
+```
+
+Python and C++ processes appear side by side on the same timeline (same clock domain on
+one host). Details: [python/README.md](python/README.md).
+
+### View it live
+
+```bash
+svkt_viewer                      # lists running producers (multicast + local registry); click Connect
+svkt_viewer --connect 127.0.0.1:47474 --connect 127.0.0.1:47475
+svkt_viewer --open run.svkt other.svkt
+svkt_viewer --demo               # realtime synthetic data, no producer needed
+```
+
+Timeline basics: wheel = zoom around the cursor, drag = pan, right-drag / Shift+drag =
+select a range (statistics), double-click = zoom to a zone, Ctrl+drag on a process header =
+shift its time offset, *Follow live*, *All flows in view*. The Sources panel shows each
+connection's rate, queue, drops and clock alignment and can ask a producer to save a
+snapshot on its side ("save on producer").
+
+### Capture, inspect, convert (CLI)
+
+```bash
+svkt discover                                         # list producers
+svkt capture 127.0.0.1:47474 127.0.0.1:47475 -o session.svkt [--seconds 30]   # Ctrl+C stops
+svkt info session.svkt [--tracks] [--bench]           # streams, tracks, counts, alignment
+svkt convert session.svkt -o session.json             # Chrome Trace Event JSON
+svkt convert a.svkt -o merged.svkt                    # re-save (several inputs -> use the viewer)
+svkt gen -o big.svkt --zones 10000000 --streams 3     # synthetic data for viewer testing
+```
+
+Chrome JSON (from the CLI, `svkt::export_chrome_json`, `svkt.export_chrome_json`, or the
+viewer's *File → Export Chrome JSON*) opens in [ui.perfetto.dev](https://ui.perfetto.dev)
+and `chrome://tracing`; flows become `s`/`t`/`f` arrows, fibers separate threads, open
+zones `B` events (mapping: PROTOCOL §9).
+
+---
+
+## Architecture
+
+```
+ application threads ──► shared chunk pool (tier 0 → demotion → tier 1 → tier 2)
+        │ lock-free append into the thread's current chunk         ▲  service thread:
+        ▼                                                          │  demotion, clock log
+   svkt-server thread ── TCP (one consumer) ──► svkt_viewer / svkt capture
+        │  history snapshot + live chunk tailing,                  (svkt_reader library:
+        │  Dropped/recovery, ClockSync 10/s, OpenZone sets           decoder, connection,
+        └─ svkt-save thread: save()/SaveRequest → .svkt / JSON       model, LOD, export)
+```
+
+* **Library** (`src/client`, target `svkt::svkt`): shared chunk pool with per-tier FIFOs,
+  16-byte record headers with 40-bit per-thread sequence numbers (deduplication and gap
+  detection through demotion), a fair-to-application-threads pool lock, background
+  demotion, clock log (TSC with piecewise-linear mapping to the OS monotonic clock),
+  streaming server with loss recovery from lower tiers, discovery, save worker.
+* **Reader** (`src/reader`, target `svkt::reader`): incremental decoder, multi-stream
+  `.svkt` files, TCP connection with bounded backpressure queue, discovery, the trace model
+  (chunked per-depth lanes with block summaries, LOD iteration, flows, statistics, memory
+  budget), Chrome JSON exporter.
+* **Viewer** (`viewer/`), **CLI** (`tools/cli`), **Python client** (`python/`), examples,
+  benchmarks and tests.
+
+DESIGN.md describes each component, PROTOCOL.md the wire and file format every client and
+consumer implements.
+
+## Tests
+
+`ctest` runs 20 suites (≈ 75 s): library unit/API/tier/no-allocation/server/coroutine/C-API
+tests, reader tests (incl. fuzzing and brute-force LOD checks), viewer unit tests and a GL
+self-test, example smoke tests, and the end-to-end integration scenarios in
+[tests/integration](tests/integration):
+
+| scenario | what it checks |
+|---|---|
+| `cpp_capture` | C++ example → `svkt capture` → `svkt info` / `convert` → JSON validated |
+| `mixed_capture` | Python + C++ producers in one capture: both streams, same clock domain, overlapping |
+| `saves` | `svkt::save()`, Python `save()`/JSON, SaveRequest (native + JSON) via the reader's `Connection` |
+| `multi_process` | 4 processes captured together: every cross-process flow chain complete and causally ordered |
+| `viewer` | `svkt_viewer --open <capture> --screenshot` (Xvfb on headless Linux) |
+
+The Python client has its own suite: `cd python && python -m unittest discover -s tests`.
+
+## Performance
+
+Measured on one machine (12 hardware threads, invariant TSC 3.6 GHz), Release builds;
+Windows 11 with MSVC 19.38, Linux = WSL2 Ubuntu 22.04 with g++ 11.4 (`svkt_bench`,
+`svkt info --bench`, `svkt_viewer --selftest`).
+
+**Instrumentation cost** (single thread, per operation, incl. two timestamp reads per zone):
+
+| | Windows | Linux |
+|---|---:|---:|
+| `now_ticks()` (rdtsc) | 9.5 ns | 9.3 ns |
+| static zone `SVKT_ZONE` | 31.4 ns | 21.3 ns |
+| named zone + 2 args | 52.6 ns | 41.2 ns |
+| runtime-named zone + 2 args | 56.6 ns | 39.9 ns |
+| instant / plot | 18.3 / 22.3 ns | 11.5 / 12.1 ns |
+| zone filtered out by level | 2.4 ns | 2.2 ns |
+| throughput, 1 / 2 / 4 / 8 threads (M zones/s) | 31 / 54 / 99 / 170 | 48 / 90 / 167 / 246 |
+
+**Latency under load** (4 writer threads × 5 M static zones, pool full so demotion runs
+continuously; per-event p50 / p99 / p99.9 / p99.99 / max):
+
+| | Windows | Linux |
+|---|---|---|
+| with background demotion | 49 / 69 / 219 / 559 ns / 169 µs | 29 / 49 / 228 / 1209 ns / 216 µs |
+| + concurrent 88 MiB `save()` loop | 49 / 79 / 249 / 949 ns / 181 µs | 29 / 89 / 228 / 555 ns / 439 µs |
+| events slower than 1 ms | 0 | 0 |
+
+The rare >100 µs outliers (4–33 of 20 M) coincide with OS preemption; the measured worst
+chunk switch (the only place an application thread can wait) was 8–69 µs in these runs.
+Live streaming keeps up with about 7.6–10 M events/s (≈ 190–290 MB/s) over loopback; above
+that, losses are reported as `Dropped` and the application is unaffected. Python: ≈ 3 µs per
+zone (pure Python).
+
+**Viewer and reader** (`svkt gen --zones 10000000 --streams 3`: 3 processes × 8 threads +
+fibers, 10.2 M events, 317 MiB):
+
+| | Windows | Linux (Xvfb, llvmpipe software GL) |
+|---|---|---|
+| generate the file | 1.9 s | 1.6 s |
+| load into the model (`svkt info`) | 1.09 s, 9.4 M events/s, 357 MiB (37 B/zone) | 1.18 s, 8.6 M events/s, 356 MiB |
+| LOD query, all 468 rows, 1920 px: full range / 1/10 / 1/100 / 1/1000 | 13.5 / 7.5 / 1.7 / 0.29 ms | 13.5 / 7.3 / 1.4 / 0.27 ms |
+| open in the viewer (time-sliced ingest) | 1.33 s, frames p50 8.3 / p95 15.2 / max 22 ms | 1.80 s, p50 10.7 / p95 16.4 / max 50 ms |
+| `--selftest --zones 1e7`: 600-frame zoom/pan sweep | p50 1.2 ms, p95 5.1 ms (≈ 540 fps) | p50 3.7 ms, p95 6.9 ms (≈ 240 fps) |
+| range statistics over 10 M zones / over 1 % | 160 / 2.0 ms | 119 / 2.2 ms |
+
+Against the design targets: static zones meet ≤ 25 ns with g++ and miss it with MSVC
+(31 ns, of which ~19 ns are the two `rdtsc`); zones with runtime name + 2 args meet ≤ 60 ns
+on both; the viewer stays well above 60 fps with 10 M zones in 3 processes.
+
+## Platform notes
+
+* **Windows firewall**: a producer binds `0.0.0.0:47474` by default and the viewer joins the
+  discovery multicast group on `0.0.0.0:47473`, so Windows Defender Firewall asks once per
+  executable. Use `Config::bind_address = "127.0.0.1"` (Python: `bind_address=`) for local
+  only tracing and `svkt_viewer --no-multicast` (the local registry file still finds local
+  producers). Tests and automated modes only bind 127.0.0.1.
+* **Linux viewer packages**: OpenGL + X11 development packages (see Build). GLFW is built
+  for X11 only (works under XWayland). Headless: `xvfb-run -a svkt_viewer --selftest`.
+* **Discovery** is IPv4 only. The local registry lives in `%TEMP%\svkt-registry` (Windows)
+  and literally `/tmp/svkt-registry` (Linux, regardless of `TMPDIR`).
+* **WSL2**: its CLOCK_MONOTONIC changes rate against the TSC in steps of up to ~5 % and its
+  wall clock is stepped by the host. SVKT compensates (10 Hz clock samples, consumers
+  interpolate instead of extrapolating), which leaves a cross-process placement error of
+  typically < 0.1 ms, at worst ~0.4 ms measured (bound ~1 ms), instead of up to 3 ms. For exact cross-process placement
+  there, set `Config::use_tsc = false` (timestamps then come straight from
+  CLOCK_MONOTONIC, ~10–20 ns more per zone). Snapshot files may show "realtime" alignment
+  after the WSL wall clock was stepped; they stay exactly aligned among themselves.
+* Win32 fibers (`ConvertThreadToFiber`/`DeleteFiber`) trigger the thread-exit callback early;
+  use SVKT fibers instead.
+
+## Limitations and roadmap
+
+* One consumer per producer at a time (a second gets *Busy*); the viewer and
+  `svkt capture` cannot attach to the same process simultaneously.
+* History on connect copies all retained data (up to the pool size) on the producer's
+  server thread before sending it; saves also copy it to the heap first.
+* `svkt info` / `convert` load the whole file into memory (~37 bytes per zone).
+* The viewer's file dialog is a built-in ImGui browser; saving a big session blocks the UI
+  for a few seconds; process groups are reordered from a context menu (no drag and drop);
+  HiDPI scaling is untested on real HiDPI monitors.
+* Python: FiberSlices only for `@svkt.traced` coroutines; tier budgets are in records, not bytes.
+* Static zones on MSVC cost ~31 ns (target 25 ns).
+* Roadmap: multiple simultaneous consumers, IPv6 discovery, incremental (streamed) history
+  on connect, a native file dialog, more client languages on top of the C API.
