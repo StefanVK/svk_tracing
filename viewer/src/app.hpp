@@ -167,12 +167,15 @@ private:
         uint64_t built_ns = 0;
         std::vector<std::vector<reader::ResolvedFlowPoint>> chains;
     } sel_chains_;
-    struct RelList {  // the highlighted related zones in time order (draw_related_list)
-        int dir = -1;
-        uint64_t serial = 0, sig = 0, built_ns = 0;  // RelatedState::serial, stream offsets signature, build time
-        size_t n = 0;
-        std::vector<int64_t> begin_tl;
-        std::vector<uint32_t> order;
+    struct RelList {  // the highlighted related zones merged in time order (draw_related_list)
+        struct Row {
+            int64_t begin_tl;
+            reader::ZoneRef ref;
+            uint8_t dir;  // RelatedDirection it is listed under
+        };
+        uint64_t serial = ~0ull, sig = 0, built_ns = 0;  // mask + RelatedState serials, stream offsets, build time
+        size_t n = ~size_t(0);                           // total zones of the searches at build time
+        std::vector<Row> rows;
     } rel_list_;
 
     // UI state

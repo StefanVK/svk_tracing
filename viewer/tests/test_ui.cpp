@@ -577,3 +577,60 @@ TEST_CASE("headless UI: drawn flow chains pick up zones that arrive later; overf
     CHECK(ah[1].pos.y == doctest::Approx(lane0.y));
     CHECK(draw_data_finite());
 }
+
+TEST_CASE("headless UI: related-zone highlights stay on across selections, several directions at once") {
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    TraceModel& m = app.model();
+    const uint64_t F = P::make_flow_id(1, 31), G = P::make_flow_id(1, 32);
+    Builder b = r3_stream();
+    b.begin_events(1);
+    b.zone(1, 0, 1, 0, 100, 500, {{1, F}});    // A -> B
+    b.zone(1, 0, 1, 0, 1000, 2000, {{3, F}});  // B
+    b.zone(1, 0, 1, 0, 3000, 4000, {{1, G}});  // C -> D
+    b.zone(1, 0, 1, 0, 5000, 6000, {{3, G}});  // D
+    b.end_events();
+    const SourceId src = m.add_manual_source("related");
+    m.feed(src, 0, b.out.data(), b.out.size());
+    m.end_manual_source(src);
+    load(app);
+    REQUIRE(m.tracks().size() == 1);
+    Timeline& tl = app.timeline();
+    auto settle = [&] {
+        for (int i = 0; i < 5; ++i) frame(app);
+    };
+    const ZoneRef A{0, 0, 100}, B{0, 0, 1000}, C{0, 0, 3000}, D{0, 0, 5000};
+    REQUIRE(m.resolve(A));
+    tl.set_related_mask(1u << int(RelatedDirection::Preceding) | 1u << int(RelatedDirection::Following));
+    tl.select(B, false);
+    settle();
+    const auto& prec = tl.related(RelatedDirection::Preceding);
+    const auto& fol = tl.related(RelatedDirection::Following);
+    REQUIRE(prec.active);
+    REQUIRE(fol.active);
+    CHECK(prec.cur.zones().size() == 1);  // A
+    CHECK(prec.cur.zones()[0].ref == A);
+    CHECK(fol.cur.zones().empty());
+
+    // A new selection keeps the highlighted directions and re-runs them for it (also with the panel hidden).
+    app.show_bottom_panel(false);
+    tl.select(C, false);
+    settle();
+    CHECK(tl.related_mask() == 3u);
+    REQUIRE(fol.active);
+    CHECK(fol.cur.start() == C);
+    REQUIRE(fol.cur.zones().size() == 1);
+    CHECK(fol.cur.zones()[0].ref == D);
+    CHECK_FALSE(tl.related(RelatedDirection::Connected).active);  // not highlighted: not searched
+
+    // Turning a direction off stops it from starting for the next selection.
+    tl.set_related_mask(1u << int(RelatedDirection::Following));
+    tl.select(A, false);
+    settle();
+    CHECK_FALSE(prec.active);
+    REQUIRE(fol.active);
+    CHECK(fol.cur.zones().size() == 1);  // B
+    CHECK(draw_data_finite());
+}

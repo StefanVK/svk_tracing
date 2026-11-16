@@ -1284,29 +1284,34 @@ void Timeline::draw_flow_chain(ImDrawList* dl, uint64_t id, float content_top, b
 }
 
 void Timeline::draw_related(ImDrawList* dl, float content_top) {
-    if (related_hl_ < 0 || related_hl_ > 2 || !related_[related_hl_].active) return;
-    const RelatedSearch& s = related_[related_hl_].cur;
-    // Outlines (with a light fill) of every related zone in view, bounded per frame.
-    constexpr ImU32 kRelCol = IM_COL32(80, 220, 255, 235), kRelFill = IM_COL32(80, 220, 255, 45);
+    // Outlines (with a light fill, one color per direction) of every related zone in view, bounded per frame; then
+    // the flow chains that connect them. Connected is drawn first, so preceding / following stay visible on top.
     const float hy = lane_h_ * 0.5f;
     const float xmin = area_x0_ - 2, xmax = area_x0_ + area_w_ + 2;
-    size_t drawn = 0;
-    for (const RelatedZone& rz : s.zones()) {
-        if (drawn >= 20000) break;
-        if (rz.ref.track >= m_.tracks().size()) continue;
-        const int64_t off = m_.stream(m_.track(rz.ref.track).stream).display_offset();
-        const float xa = x_of(sat_add(rz.ref.begin, off));
-        const float xb = rz.end == kTimeMax ? x_of(m_.timeline_now()) : x_of(sat_add(rz.end, off));
-        if (xb < xmin || xa > xmax) continue;
-        float y = 0;
-        if (!row_y_for(rz.ref.track, int(rz.depth), rz.ref.lane, content_top, y)) continue;
-        const ImVec2 a(xa - 1, y - hy), b(std::max(xb, xa + 2) + 1, y + hy);
-        dl->AddRectFilled(a, b, kRelFill);
-        dl->AddRect(a, b, kRelCol, 0, 0, 2.0f);
-        ++drawn;
+    size_t drawn = 0, chains = 0;
+    for (int k : {2, 0, 1}) {
+        if (!(related_mask_ & (1u << k)) || !related_[k].active) continue;
+        const RelatedSearch& s = related_[k].cur;
+        if (!(s.start() == selected_)) continue;
+        const uint32_t rgb = related_rgb(RelatedDirection(k));
+        const ImU32 col = col32(rgb, 235), fill = col32(rgb, 45);
+        for (const RelatedZone& rz : s.zones()) {
+            if (drawn >= 20000) break;
+            if (rz.ref.track >= m_.tracks().size()) continue;
+            const int64_t off = m_.stream(m_.track(rz.ref.track).stream).display_offset();
+            const float xa = x_of(sat_add(rz.ref.begin, off));
+            const float xb = rz.end == kTimeMax ? x_of(m_.timeline_now()) : x_of(sat_add(rz.end, off));
+            if (xb < xmin || xa > xmax) continue;
+            float y = 0;
+            if (!row_y_for(rz.ref.track, int(rz.depth), rz.ref.lane, content_top, y)) continue;
+            const ImVec2 a(xa - 1, y - hy), b(std::max(xb, xa + 2) + 1, y + hy);
+            dl->AddRectFilled(a, b, fill);
+            dl->AddRect(a, b, col, 0, 0, 2.0f);
+            ++drawn;
+        }
+        for (size_t i = 0; i < s.flows().size() && chains < 128; ++i, ++chains)
+            draw_flow_chain(dl, s.flows()[i], content_top, true);
     }
-    // The flow chains that connect them.
-    for (size_t i = 0; i < s.flows().size() && i < 128; ++i) draw_flow_chain(dl, s.flows()[i], content_top, true);
 }
 
 void Timeline::draw_flows(ImDrawList* dl, float content_top) {

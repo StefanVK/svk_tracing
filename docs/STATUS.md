@@ -271,3 +271,8 @@ Please confirm or change them.
   zone open at resumption (usually the lifetime zone), so "following" a long-lived coroutine
   includes all its zones; with `FiberScope` alone the wake-up end is unbound and the chain
   stops; a join links only the callback that triggered it.
+* Follow-up (user request after trying it): the highlights are sticky and combinable.
+  Each of preceding / following / connected toggles independently (own outline color),
+  stays on for the next selection (no scrolling down to re-enable it) and the list merges
+  the highlighted directions with a direction tag; `--related both`. Headless UI test
+  "related-zone highlights stay on across selections".

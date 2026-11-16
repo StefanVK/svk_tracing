@@ -11,6 +11,7 @@
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
+#include <tuple>
 
 namespace svkt::viewer {
 
@@ -245,101 +246,121 @@ void App::draw_selection_panel() {
 void App::draw_related_list(const ZoneRef& ref) {
     Timeline& tl = timeline_;
     static const char* const kLabel[] = {"preceding", "following", "all connected"};
+    static const char* const kTag[] = {"prec", "fol", "conn"};
     static const char* const kHelp[] = {"Ancestors, zones with a flow arrow into it, and so on transitively.",
                                         "Descendants, zones its flow arrows lead to, and so on transitively.",
                                         "Everything reachable through nesting and flow arrows in either direction."};
-    // The counts shown here are what starts the searches (Connected only on click).
+    // The counts shown here are what starts the searches (Connected only when highlighted).
     tl.request_related(RelatedDirection::Preceding);
     tl.request_related(RelatedDirection::Following);
     ImGui::Separator();
     ImGui::TextDisabled("Related");
+    const unsigned mask = tl.related_mask();
     for (int k = 0; k < 3; ++k) {
         ImGui::SameLine();
         const Timeline::RelatedState& rs = tl.related(RelatedDirection(k));
         std::string label = kLabel[k];
-        if (rs.active)
+        if (rs.active && rs.cur.start() == ref)
             label = format_count(rs.cur.zones().size()) + (rs.cur.truncated() ? "+ " : " ") + label +
                     (rs.cur.done() ? "" : "...");
         label += "##rel" + std::to_string(k);
-        const bool on = tl.related_highlight() == k;
-        if (on) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.15f, 0.5f, 0.65f, 1.0f));
-        if (ImGui::SmallButton(label.c_str())) {
-            if (on) {
-                tl.set_related_highlight(-1);
-            } else {
-                tl.request_related(RelatedDirection(k));
-                tl.set_related_highlight(k);
-            }
+        const bool on = (mask & (1u << k)) != 0;
+        if (on) {
+            const uint32_t c = mix_rgb(Timeline::related_rgb(RelatedDirection(k)), 0x000000, 0.45f);
+            ImGui::PushStyleColor(ImGuiCol_Button, ImGui::ColorConvertU32ToFloat4(col32(c)));
         }
+        if (ImGui::SmallButton(label.c_str())) tl.set_related_mask(mask ^ (1u << k));
         if (on) ImGui::PopStyleColor();
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s Click to highlight.", kHelp[k]);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("%s\nClick to toggle the highlight; it stays on for the next selections.", kHelp[k]);
     }
-    const int hl = tl.related_highlight();
-    if (hl < 0 || hl > 2) return;
-    const Timeline::RelatedState& st = tl.related(RelatedDirection(hl));
-    const RelatedSearch& rs = st.cur;
-    if (!(rs.start() == ref)) {  // the selection changed this frame; the search follows next frame
+    if (!mask) return;
+    // The highlighted directions merged into one list in time order (a zone found in several directions is listed
+    // once, under the first of preceding / following / connected). Rebuilt for a new result or new stream offsets,
+    // and while a search grows at most every 250 ms.
+    RelList& rl = rel_list_;
+    uint64_t serial = mask, total = 0;
+    bool all_done = true, any_truncated = false, stale = false;
+    for (int k = 0; k < 3; ++k) {
+        if (!(mask & (1u << k))) continue;
+        const Timeline::RelatedState& st = tl.related(RelatedDirection(k));
+        if (!st.active || !(st.cur.start() == ref)) {
+            stale = true;  // the selection changed this frame; the searches follow next frame
+            continue;
+        }
+        serial = (serial ^ st.serial) * 1099511628211ull;
+        total += st.cur.zones().size();
+        all_done = all_done && st.cur.done();
+        any_truncated = any_truncated || st.cur.truncated();
+    }
+    if (stale) {
         ImGui::TextDisabled("searching...");
         return;
     }
-    const std::vector<RelatedZone>& zs = rs.zones();
-    // Time order: rebuilt for a new result or new stream offsets, and while a search grows at most every 250 ms.
-    RelList& rl = rel_list_;
     uint64_t sig = 1469598103934665603ull;
-    for (const auto& sp : model_.streams()) sig = (sig ^ static_cast<uint64_t>(sp->display_offset())) * 1099511628211ull;
+    for (const auto& sp : model_.streams())
+        sig = (sig ^ static_cast<uint64_t>(sp->display_offset())) * 1099511628211ull;
     const uint64_t now = monotonic_ns();
-    if (rl.dir != hl || rl.serial != st.serial || rl.sig != sig ||
-        (rl.n != zs.size() && (rs.done() || now - rl.built_ns >= 250000000ull))) {
-        rl.dir = hl;
-        rl.serial = st.serial;
+    if (rl.serial != serial || rl.sig != sig || (rl.n != total && (all_done || now - rl.built_ns >= 250000000ull))) {
+        rl.serial = serial;
         rl.sig = sig;
         rl.built_ns = now;
-        rl.n = zs.size();
-        rl.begin_tl.resize(zs.size());
-        rl.order.resize(zs.size());
-        for (uint32_t i = 0; i < zs.size(); ++i) {
-            const RelatedZone& z = zs[i];
-            rl.begin_tl[i] = z.ref.track < model_.tracks().size()
-                                 ? model_.stream(model_.track(z.ref.track).stream).to_timeline(z.ref.begin)
-                                 : 0;
-            rl.order[i] = i;
+        rl.n = total;
+        rl.rows.clear();
+        rl.rows.reserve(total);
+        for (int k = 0; k < 3; ++k) {
+            if (!(mask & (1u << k))) continue;
+            for (const RelatedZone& z : tl.related(RelatedDirection(k)).cur.zones()) {
+                const ZoneRef& r = z.ref;
+                const int64_t t = r.track < model_.tracks().size()
+                                      ? model_.stream(model_.track(r.track).stream).to_timeline(r.begin)
+                                      : 0;
+                rl.rows.push_back(RelList::Row{t, r, uint8_t(k)});
+            }
         }
-        std::sort(rl.order.begin(), rl.order.end(), [&](uint32_t a, uint32_t b) {
-            return rl.begin_tl[a] != rl.begin_tl[b] ? rl.begin_tl[a] < rl.begin_tl[b] : a < b;
+        auto key = [](const RelList::Row& x) { return std::tuple(x.begin_tl, x.ref.track, x.ref.lane, x.ref.begin); };
+        std::sort(rl.rows.begin(), rl.rows.end(), [&](const RelList::Row& x, const RelList::Row& y) {
+            return key(x) != key(y) ? key(x) < key(y) : x.dir < y.dir;
         });
+        rl.rows.erase(std::unique(rl.rows.begin(), rl.rows.end(),
+                                  [&](const RelList::Row& x, const RelList::Row& y) { return key(x) == key(y); }),
+                      rl.rows.end());
     }
-    if (zs.empty()) {
-        ImGui::TextDisabled(rs.done() ? "none" : "searching...");
+    if (rl.rows.empty()) {
+        ImGui::TextDisabled(all_done ? "none" : "searching...");
         return;
     }
-    if (rs.truncated())
-        ImGui::TextDisabled("(stopped at %s zones or a very long flow chain)", format_count(zs.size()).c_str());
+    if (any_truncated) ImGui::TextDisabled("(a search stopped at its zone limit or a very long flow chain)");
     constexpr size_t kMaxRows = 500;
-    if (ImGui::BeginTable("##related", 4, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg)) {
-        for (size_t k = 0; k < rl.order.size() && k < kMaxRows; ++k) {
-            if (rl.order[k] >= zs.size()) continue;
-            const RelatedZone& rz = zs[rl.order[k]];
-            const Zone* z = model_.resolve(rz.ref);
+    const bool several = (mask & (mask - 1)) != 0;
+    if (ImGui::BeginTable("##related", several ? 5 : 4, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg)) {
+        for (size_t k = 0; k < rl.rows.size() && k < kMaxRows; ++k) {
+            const RelList::Row& row = rl.rows[k];
+            const Zone* z = model_.resolve(row.ref);
             if (!z) continue;
             ImGui::PushID(static_cast<int>(k));
             ImGui::TableNextRow();
+            if (several) {
+                ImGui::TableNextColumn();
+                const uint32_t c = Timeline::related_rgb(RelatedDirection(row.dir));
+                ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(col32(c)), "%s", kTag[row.dir]);
+            }
             ImGui::TableNextColumn();
-            ImGui::TextDisabled("%s", format_axis_time(sat_sub(rl.begin_tl[rl.order[k]], tl.origin()), 1000).c_str());
+            ImGui::TextDisabled("%s", format_axis_time(sat_sub(row.begin_tl, tl.origin()), 1000).c_str());
             ImGui::TableNextColumn();
-            const std::string_view n = model_.zone_name(*z);
-            const std::string nm(n);
+            const std::string nm(model_.zone_name(*z));
             if (ImGui::Selectable(nm.c_str(), false, ImGuiSelectableFlags_None, ImVec2(0, 0)))
-                tl.center_on(rl.begin_tl[rl.order[k]], true);
+                tl.center_on(row.begin_tl, true);
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("Click: show it (keeps this list). Select: inspect it.");
             ImGui::TableNextColumn();
-            ImGui::TextDisabled("%s", tl.track_label(rz.ref.track).c_str());
+            ImGui::TextDisabled("%s", tl.track_label(row.ref.track).c_str());
             ImGui::TableNextColumn();
-            if (ImGui::SmallButton("select")) tl.select(rz.ref, true);
+            if (ImGui::SmallButton("select")) tl.select(row.ref, true);
             ImGui::PopID();
         }
         ImGui::EndTable();
     }
-    if (zs.size() > kMaxRows) ImGui::TextDisabled("... %s more", format_count(zs.size() - kMaxRows).c_str());
+    if (rl.rows.size() > kMaxRows) ImGui::TextDisabled("... %s more", format_count(rl.rows.size() - kMaxRows).c_str());
 }
 
 // ---------------------------------------------------------------------------------------------------------------

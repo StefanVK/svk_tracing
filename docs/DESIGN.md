@@ -935,9 +935,12 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
 * **Flows**: arrows for the hovered/selected zone's flows (also across processes);
   toggle "all flows in view".
 * **Related zones** (like Chrome's preceding / following events): the Selection panel
-  shows how many zones precede, follow or are connected to the selected zone, and a
-  click highlights them (outlines plus every flow chain involved) and lists them in
-  time order. `reader::RelatedSearch` (`related.hpp`) computes the transitive closure
+  shows how many zones precede, follow or are connected to the selected zone. Each
+  of the three buttons toggles a highlight (outlines in its own color: preceding cyan,
+  following orange, connected violet, plus every flow chain involved); any combination
+  can be on, and it stays on for later selections, which re-run the highlighted
+  searches (also while the panel is hidden). The highlighted zones are listed merged
+  in time order, tagged with their direction when several are on. `reader::RelatedSearch` (`related.hpp`) computes the transitive closure
   over two kinds of edges: nesting on a track (ancestors precede, descendants follow)
   and flow arrows (in `flow_chain` order the previous bound point's zone precedes, the
   next one follows; points whose zone is not retained are skipped, so the chain stays
@@ -959,7 +962,7 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   containment get no shortcut. A queued open zone that closed meanwhile is found
   again in its depth lane. Limits: 100000 zones, 10000 points per chain (reported as
   truncated). Viewer: the Selection panel requests Preceding and Following (counts),
-  Connected on click; searches run for at most 2 ms per frame, restart on eviction
+  Connected only while highlighted; searches run for at most 2 ms per frame, restart on eviction
   (`flow_generation`), and on live data a finished search is re-run in the background
   at most every max(1 s, 50 x its cost) and swapped in when done.
   Semantics to know: a waker flow of a `TracedPromise` coroutine ends in the innermost
@@ -978,8 +981,8 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   failure. `--open file.svkt`, `--connect host:port` command-line options.
   `--screenshot out.png` renders offscreen (FBO) after loading and writes a PNG
   (`--focus NAME` selects and hovers a zone, `--flows`, `--view A:B`, `--tab`,
-  `--related prec|fol|all` highlights the focused zone's related zones and fits the view
-  to them).
+  `--related prec|fol|both|all` highlights the focused zone's related zones and fits
+  the view to them).
   `--demo` streams realtime synthetic data. Automated modes never enable discovery.
 * Layout of the code: `svkt_viewer_lib` (all UI logic, no GL/GLFW, unit-tested
   headless with injected input), `svkt_viewer` (GLFW/GL3 shell). Interactive mode

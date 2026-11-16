@@ -199,8 +199,15 @@ bool Timeline::screen_pos_of(const ZoneRef& ref, ImVec2& out) const {
 void Timeline::sync_related() {
     if (selected_ == related_ref_) return;
     related_ref_ = selected_;
-    related_hl_ = -1;
     for (RelatedState& s : related_) s.active = s.refreshing = false;
+}
+
+uint32_t Timeline::related_rgb(RelatedDirection d) {
+    switch (d) {
+        case RelatedDirection::Preceding: return 0x50dcff;
+        case RelatedDirection::Following: return 0xffa03c;
+        default: return 0xbe8cff;
+    }
 }
 
 void Timeline::request_related(RelatedDirection d) {
@@ -223,6 +230,8 @@ bool Timeline::related_busy() const {
 
 void Timeline::update_related(double budget_ms) {
     sync_related();
+    for (int k = 0; k < 3; ++k)
+        if (related_mask_ & (1u << k)) request_related(RelatedDirection(k));
     const uint64_t now = monotonic_ns();
     const uint64_t deadline = now + uint64_t(budget_ms * 1e6);
     for (int k = 0; k < 3; ++k) {
