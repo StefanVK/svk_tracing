@@ -44,6 +44,7 @@ struct FiberGen {
     TrackGen t;
     int64_t retire_at = 0;
     bool alive = false;
+    uint32_t kind = 0;  // 0: "conn N"; 1, 2: coroutine named by a (cut-off) function signature
 };
 
 struct CrossFlow {
@@ -95,7 +96,7 @@ struct SynthGenerator::Impl {
     bool suppress_flush = false;  // realtime: keep a tree's records together until it is released
     uint32_t key_image = 0, key_score = 0, key_camera = 0, key_hit = 0, key_model = 0, val_model = 0;
     uint32_t name_queue = 0, name_mem = 0, name_camera = 0, name_miss = 0, name_handoff = 0;
-    enum : size_t { kCoro = 19, kAwait = 20, kParse = 21, kLong = 22, kWaitIo = 23 };
+    enum : size_t { kCoro = 19, kAwait = 20, kParse = 21, kLong = 22, kWaitIo = 23, kCoroThumb = 24, kCoroRest = 25 };
 
     Impl(const SynthOptions& o, Sink s) : opt(o), sink(std::move(s)), rng(o.seed) {
         opt.streams = std::max<uint32_t>(1, opt.streams);
@@ -116,10 +117,14 @@ struct SynthGenerator::Impl {
     }
 
     void setup_strings() {
-        const char* names[] = {"frame",     "process_request", "decode",    "preprocess", "infer",      "postprocess",
-                               "publish",   "resize",          "normalize", "layer_conv", "layer_relu", "nms",
-                               "serialize", "kernel_a",        "kernel_b",  "memcpy",     "alloc",      "lock_wait",
-                               "hash",      "coro_step",       "await_io",  "parse",      "long_task",  "wait_io"};
+        const char* names[] = {"frame", "process_request", "decode", "preprocess", "infer", "postprocess", "publish",
+                               "resize", "normalize", "layer_conv", "layer_relu", "nms", "serialize", "kernel_a",
+                               "kernel_b", "memcpy", "alloc", "lock_wait", "hash", "coro_step", "await_io", "parse",
+                               "long_task", "wait_io",
+                               // Coroutine lifetime zones named by __PRETTY_FUNCTION__ (the fiber name is cut off
+                               // at 47 bytes like the C++ producer does; the viewer groups by the full name).
+                               "async::Task<bool> Net::ThumbnailCache::load(int)",
+                               "async::Task<std::string> Net::RestClient::call(std::string_view)"};
         const char* files[] = {"src/pipeline.cpp", "src/inference.cpp", "src/io.cpp"};
         uint32_t file_ids[3];
         for (int i = 0; i < 3; ++i) file_ids[i] = add_str(files[i]);
@@ -385,7 +390,10 @@ struct SynthGenerator::Impl {
         f.retire_at = t_create + rng.logu(20e6, 400e6);
         f.alive = true;
         const uint64_t parent = s.threads[std::min<size_t>(1, s.threads.size() - 1)].id;
-        track_def(s, f.t.id, P::TrackKind::Fiber, 0, parent, t_create, "conn " + std::to_string(s.fiber_serial));
+        f.kind = s.fiber_serial % 3;
+        std::string name = "conn " + std::to_string(s.fiber_serial);
+        if (f.kind != 0) name = strings[locs[f.kind == 1 ? kCoroThumb : kCoroRest].name - 1].substr(0, 47);
+        track_def(s, f.t.id, P::TrackKind::Fiber, 0, parent, t_create, name);
         ++s.fiber_serial;
     }
 
@@ -419,7 +427,7 @@ struct SynthGenerator::Impl {
             const int64_t ie = ib + rng.logu(1000, 50000);
             zone_rec(s, ft, locs[kAwait + rng.below(2)], 1, ib, ie, 0, {}, 0);
             const int64_t ze = ie + rng.logu(200, 3000);
-            zone_rec(s, ft, locs[kCoro], 0, zb, ze, 0, {}, 0);
+            zone_rec(s, ft, locs[f->kind == 0 ? kCoro : f->kind == 1 ? kCoroThumb : kCoroRest], 0, zb, ze, 0, {}, 0);
             cur = ze + rng.logu(100, 1000);
         }
         const int64_t e = cur + rng.logu(100, 1000);

@@ -618,9 +618,13 @@ void App::draw_dialogs() {
             if (ImGui::SliderFloat("ingest budget (ms/frame)", &budget, 1.0f, 30.0f, "%.1f"))
                 opt_.ingest_budget_ms = budget;
             ImGui::SliderFloat("merge zones below (px)", &tl.settings.lod_px, 1.0f, 6.0f, "%.1f");
-            int rows = int(tl.settings.max_fiber_rows);
-            if (ImGui::SliderInt("max fiber rows per process", &rows, 1, 64))
-                tl.settings.max_fiber_rows = uint32_t(rows);
+            int fib_open = int(tl.settings.fiber_group_auto_open);
+            if (ImGui::SliderInt("expand fiber groups up to N alive", &fib_open, 0, 64))
+                tl.settings.fiber_group_auto_open = uint32_t(fib_open);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip(
+                    "Fiber groups with at most this many fibers alive at once start expanded.\n"
+                    "Clicking a group's header expands or collapses it regardless.");
             int depth = int(tl.settings.max_depth_shown);
             if (ImGui::SliderInt("max depth shown (0 = all)", &depth, 0, 64))
                 tl.settings.max_depth_shown = uint32_t(depth);

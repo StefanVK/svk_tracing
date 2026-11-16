@@ -37,6 +37,19 @@ void draw_arrow_icon(ImDrawList* dl, float x, float y, float sz, bool open, ImU3
                               ImVec2(x + sz * 0.85f, y), col);
 }
 
+// A qualified name that fits max_w: leading scopes are dropped first ("..GatewayClient::fetchJson"), the end of a
+// function name being the part that tells fibers apart.
+std::string elide_scopes(std::string_view name, float max_w) {
+    std::string out(name);
+    for (int k = 0; k < 16 && ImGui::CalcTextSize(out.c_str()).x > max_w; ++k) {
+        const size_t sep = name.find("::");
+        if (sep == std::string_view::npos || sep + 2 >= name.size()) break;
+        name.remove_prefix(sep + 2);
+        out = ".." + std::string(name);
+    }
+    return out;
+}
+
 void dashed_hline(ImDrawList* dl, float x0, float x1, float y, ImU32 col, float dash = 5, float gap = 4) {
     for (float x = x0; x < x1; x += dash + gap) dl->AddLine(ImVec2(x, y), ImVec2(std::min(x + dash, x1), y), col);
 }
@@ -130,6 +143,7 @@ void Timeline::draw(const ImVec2& size) {
     float scroll = ImGui::GetScrollY();
     // Reveal a track (selection from a panel) by scrolling it into view.
     if (reveal_track_ != kNone) {
+        for (int k = 0; k < 2 && expand_fiber_group_of(reveal_track_); ++k) build_layout();
         TrackGeom rg;
         if (geom_of(reveal_track_, rg)) {
             const float y = rg.header_y;
@@ -516,22 +530,55 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
         case RowType::FiberHeader: {
             draw_arrow_icon(dl, x0 + fs * 0.7f, y + r.h * 0.5f, fs * 0.55f, !g.fibers_collapsed, kDimText);
             char buf[96];
-            std::snprintf(buf, sizeof(buf), "fibers (%zu in %zu rows)%s", g.fiber_life.size(), g.fiber_rows.size(),
-                          g.overcommitted ? " !" : "");
+            std::snprintf(buf, sizeof(buf), "fibers (%zu in %zu groups)", g.fiber_life.size(), g.fiber_groups.size());
             text_at(dl, x0 + fs * 1.5f, ty, IM_COL32(160, 200, 255, 255), buf);
             if (button("fib", r.stream, r.h)) g.fibers_collapsed = !g.fibers_collapsed;
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip(
-                    "Fiber / coroutine tracks, packed into at most %u rows by lifetime.%s", settings.max_fiber_rows,
-                    g.overcommitted ? "\nMore fibers overlap than rows are available: some rows overlap." : "");
+                    "Fiber / coroutine tracks, grouped by coroutine function (the fiber name without return type and\n"
+                    "parameters, numeric ids replaced by #). A group's strip shows how many of its fibers are alive;\n"
+                    "expanded, it has a row per fiber alive at the same time (fibers that follow each other share a "
+                    "row).\nGroups with at most %u fibers alive at once start expanded (View > Settings).",
+                    settings.fiber_group_auto_open);
+            break;
+        }
+        case RowType::FiberGroup: {
+            if (r.track >= g.fiber_groups.size()) break;
+            const GroupState::FiberGroup& fg = g.fiber_groups[r.track];
+            const float ind = fs * 0.9f;
+            draw_arrow_icon(dl, x0 + ind + fs * 0.6f, y + r.h * 0.5f, fs * 0.5f, fg.layout_open, kDimText);
+            char cnt[32];
+            std::snprintf(cnt, sizeof(cnt), "x%u", fg.fibers);
+            const float cw = ImGui::CalcTextSize(cnt).x;
+            const float lx = x0 + ind + fs * 1.4f;
+            const float avail = x0 + w - lx - cw - 10;
+            text_at(dl, lx, ty, IM_COL32(170, 200, 240, 255),
+                    elide_scopes(fg.key.size() <= 256 ? std::string_view(fg.key) : fit_text(fg.key, avail), avail));
+            text_at(dl, x0 + w - cw - 6, ty, kDimText, cnt);
+            ImGui::PushID(static_cast<int>(r.stream));
+            const bool clicked = button("fgr", r.track, r.h);
+            ImGui::PopID();
+            if (clicked) {
+                g.fiber_group_open[fg.key] = !fg.layout_open;
+                layout_dirty_ = true;
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::BeginTooltip();
+                ImGui::TextUnformatted(fg.key.c_str());
+                ImGui::Text("%u fibers, at most %u alive at once", fg.fibers, fg.peak);
+                ImGui::TextDisabled("%u rows when expanded; click to %s", fg.rows,
+                                    fg.layout_open ? "collapse" : "expand");
+                ImGui::EndTooltip();
+            }
             break;
         }
         case RowType::FiberRow: {
-            // Name of the fiber at the view centre (or the first visible one).
+            // Name of the fiber at the view centre (or the first visible one); omitted when it is just the group's
+            // name (fibers named after their coroutine function).
             const auto& row = g.fiber_rows[r.track];
             const auto& pend = g.row_prefix_end[r.track];
             const int64_t c = sat_sub(mid_point(start_, view_end()), s.display_offset());
-            std::string label;
+            uint32_t shown = kNone, group = kNone;
             size_t visible = 0;
             const int64_t lv0 = sat_sub(start_, s.display_offset());
             for (size_t i = size_t(std::lower_bound(pend.begin(), pend.end(), lv0) - pend.begin()); i < row.size();
@@ -543,10 +590,24 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
                 if (b > view_end()) break;  // rows are sorted by begin
                 if (e < start_) continue;
                 ++visible;
-                if (label.empty() || (it->second.first <= c && c <= it->second.second)) label = track_label(ti);
+                if (shown == kNone || (it->second.first <= c && c <= it->second.second)) {
+                    shown = ti;
+                    group = it->second.group;
+                }
             }
-            if (visible > 1) label += "  +" + std::to_string(visible - 1);
-            text_at(dl, x0 + fs * 1.5f, y + (lane_h_ - fs) * 0.5f, IM_COL32(170, 200, 240, 255), label);
+            std::string label = shown == kNone ? std::string() : fiber_label(shown);
+            if (group < g.fiber_groups.size() && label == g.fiber_groups[group].key) label.clear();
+            std::string more;
+            if (visible > 1)
+                more = label.empty() ? std::to_string(visible) + " fibers" : "+" + std::to_string(visible - 1);
+            const float lx = x0 + fs * 2.3f;
+            const float mw = more.empty() ? 0.0f : ImGui::CalcTextSize(more.c_str()).x + 10;
+            const float avail = x0 + w - lx - mw - 6;
+            const float ly = y + (lane_h_ - fs) * 0.5f;
+            if (!label.empty())
+                text_at(dl, lx, ly, IM_COL32(170, 200, 240, 255),
+                        elide_scopes(label.size() <= 256 ? std::string_view(label) : fit_text(label, avail), avail));
+            if (!more.empty()) text_at(dl, x0 + w - mw + 4, ly, kDimText, more);
             break;
         }
         case RowType::CounterHeader: {
@@ -595,6 +656,7 @@ void Timeline::draw_row_content(ImDrawList* dl, const Row& r, float y) {
         case RowType::FiberHeader:
             dl->AddRectFilled(ImVec2(area_x0_, y), ImVec2(area_x0_ + area_w_, y + r.h), IM_COL32(60, 90, 140, 25));
             break;
+        case RowType::FiberGroup: draw_fiber_group(dl, r, y); break;
         case RowType::FiberRow: draw_fiber_row(dl, r, y); break;
         case RowType::CounterHeader:
             dl->AddRectFilled(ImVec2(area_x0_, y), ImVec2(area_x0_ + area_w_, y + r.h), IM_COL32(60, 140, 60, 18));
@@ -792,7 +854,9 @@ void Timeline::draw_zone_box(ImDrawList* dl, const Zone& z, uint32_t track, int3
     // Label: only when there is room (ellipsis when at least a few characters fit).
     const float vx0 = std::max(xa, area_x0_) + 4, vx1 = std::min(xb, ax1) - 3;
     if (vx1 - vx0 > fs * 1.6f) {
-        std::string_view name = fit_text(m_.zone_name(z), vx1 - vx0);
+        std::string fiber_name;
+        if (fiber && !z.name) fiber_name = fiber_label(z.loc);  // short name ("ns::Class::method", not cut off)
+        std::string_view name = fit_text(fiber && !z.name ? std::string_view(fiber_name) : m_.zone_name(z), vx1 - vx0);
         std::string tmp;
         if (fiber) {
             tmp = "fiber: ";
@@ -931,7 +995,7 @@ void Timeline::draw_fiber_row(ImDrawList* dl, const Row& r, float y) {
         dl->AddRectFilled(ImVec2(xa, y), ImVec2(xb, y + r.h), col32(fc, 22));
         dl->AddLine(ImVec2(xa, y), ImVec2(xa, y + r.h), col32(fc, 120));
         // Name tag at the start of the lifetime if there is room before the first zone.
-        const std::string name = track_label(ti);
+        const std::string name = fiber_label(ti);
         if (xb - xa > ImGui::CalcTextSize(name.c_str()).x + fs * 6 && t.lanes().empty())
             text_at(dl, std::max(xa, area_x0_) + 3, y + (lane_h_ - fs) * 0.5f, col32(fc, 200), name);
         // Lanes of the fiber, as many as the packed row has (its height).
@@ -954,6 +1018,61 @@ void Timeline::draw_fiber_row(ImDrawList* dl, const Row& r, float y) {
             hover_.t0 = sat_add(b, off);
             hover_.t1 = sat_add(e, off);
         }
+    }
+}
+
+void Timeline::draw_fiber_group(ImDrawList* dl, const Row& r, float y) {
+    GroupState& g = groups_[r.stream];
+    if (r.track >= g.fiber_groups.size()) return;
+    const GroupState::FiberGroup& fg = g.fiber_groups[r.track];
+    const Stream& s = m_.stream(r.stream);
+    const float x1 = area_x0_ + area_w_;
+    dl->AddRectFilled(ImVec2(area_x0_, y), ImVec2(x1, y + r.h), IM_COL32(60, 90, 140, 14));
+    dl->AddLine(ImVec2(area_x0_, y + r.h - 1), ImVec2(x1, y + r.h - 1), IM_COL32(255, 255, 255, 14));
+    if (fg.step_t.empty() || fg.peak == 0) return;
+    const int64_t off = s.display_offset();
+    const int64_t l0 = sat_sub(start_, off), l1 = sat_sub(view_end(), off);
+    // Per pixel column, the most fibers alive at once inside it (the step function's maximum over the column).
+    const int ncol = std::max(1, static_cast<int>(std::ceil(area_w_)));
+    std::vector<uint32_t> col(static_cast<size_t>(ncol), 0);
+    auto col_of = [&](int64_t t) {
+        return std::clamp(static_cast<int>(std::floor(x_of(sat_add(t, off)) - area_x0_)), 0, ncol - 1);
+    };
+    size_t i = static_cast<size_t>(std::upper_bound(fg.step_t.begin(), fg.step_t.end(), l0) - fg.step_t.begin());
+    uint32_t cur = i > 0 ? fg.step_n[i - 1] : 0;
+    int c = 0;
+    for (; i < fg.step_t.size() && fg.step_t[i] <= l1; ++i) {
+        const int ci = col_of(fg.step_t[i]);
+        for (; c < ci; ++c) col[size_t(c)] = std::max(col[size_t(c)], cur);
+        c = ci;
+        col[size_t(ci)] = std::max(col[size_t(ci)], cur);  // (before the step, inside the column)
+        cur = fg.step_n[i];
+        col[size_t(ci)] = std::max(col[size_t(ci)], cur);
+    }
+    for (; c < ncol; ++c) col[size_t(c)] = std::max(col[size_t(c)], cur);
+    const uint32_t rgb = hash_color(name_hash(fg.key), 0.45, 0.85);
+    const ImU32 fill = col32(rgb, 170);
+    const float h = r.h - 3, yb = y + r.h - 1;
+    for (int a = 0; a < ncol;) {
+        int b = a + 1;
+        while (b < ncol && col[size_t(b)] == col[size_t(a)]) ++b;
+        if (col[size_t(a)] > 0) {
+            const float bh = std::max(1.5f, h * float(col[size_t(a)]) / float(fg.peak));
+            dl->AddRectFilled(ImVec2(area_x0_ + float(a), yb - bh), ImVec2(area_x0_ + float(b), yb), fill);
+        }
+        a = b;
+    }
+    const ImVec2 mp(mouse_x_, mouse_y_);
+    if (hover_.kind == Hover::Kind::None && in_rect(mp, area_x0_, y, x1, y + r.h)) {
+        const int64_t t = t_of(mp.x);
+        const int64_t tl = sat_sub(t, off);
+        const size_t k =
+            static_cast<size_t>(std::upper_bound(fg.step_t.begin(), fg.step_t.end(), tl) - fg.step_t.begin());
+        hover_.kind = Hover::Kind::FiberGroup;
+        hover_.stream = r.stream;
+        hover_.index = r.track;
+        hover_.t0 = hover_.t1 = t;
+        hover_.count = k > 0 ? fg.step_n[k - 1] : 0;
     }
 }
 
@@ -1394,6 +1513,18 @@ void Timeline::draw_tooltip() {
             ImGui::Text("%s zones", format_count(t.zone_count()).c_str());
             ImGui::EndTooltip();
         }
+        return;
+    }
+    if (h.kind == Hover::Kind::FiberGroup) {
+        if (h.stream >= groups_.size() || h.index >= groups_[h.stream].fiber_groups.size()) return;
+        const GroupState::FiberGroup& fg = groups_[h.stream].fiber_groups[h.index];
+        ImGui::BeginTooltip();
+        ImGui::TextUnformatted(fg.key.c_str());
+        ImGui::Text("%llu alive at %s", static_cast<unsigned long long>(h.count),
+                    format_axis_time(sat_sub(h.t0, origin_), std::max<int64_t>(1, sat_llround(npp_))).c_str());
+        ImGui::TextDisabled("%u fibers, at most %u alive at once; click to %s", fg.fibers, fg.peak,
+                            fg.layout_open ? "collapse" : "expand");
+        ImGui::EndTooltip();
         return;
     }
     if (h.kind == Hover::Kind::ProcessHeader) {

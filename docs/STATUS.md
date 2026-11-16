@@ -2,7 +2,8 @@
 
 Written at the end of round 5 (round 5 was cut short; committed
 as 487615b). Toolchain update 2026-11-15: see section 8. Related zones (viewer feature,
-branch `related-flows`, 2026-11-16): section 9. Read this first in a new session.
+branch `related-flows`, 2026-11-16): section 9. Fiber groups in the viewer (2026-11-16):
+section 10. Read this first in a new session.
 
 ## 1. What exists
 
@@ -276,3 +277,29 @@ Please confirm or change them.
   stays on for the next selection (no scrolling down to re-enable it) and the list merges
   the highlighted directions with a direction tag; `--related both`. Headless UI test
   "related-zone highlights stay on across selections".
+
+## 10. Fiber groups in the viewer (2026-11-16)
+
+* Requested after integrating SVKT into an application: a burst of up to 270
+  concurrently alive coroutines (chains of nested coroutines: load -> fetch -> request ->
+  wait) was unreadable, because fibers were packed into at most 12 (max 64) rows per
+  process and the rest drawn on top of each other. Their fiber names are
+  `__PRETTY_FUNCTION__` cut at 47 bytes (`async::Task<bool> Media::PreviewRenderer::rende`).
+* Now (DESIGN 4 "Timeline"): one group per coroutine function (full name from the depth-0
+  zone when the track name is its cut-off prefix; `fiber_short_name` / `fiber_group_key` in
+  `viewer/src/format.cpp`), a header row per group with an alive-count strip, and expanded
+  groups packed into as many rows as needed (no overlap). Setting "expand fiber groups up to
+  N alive" (default 4) replaces "max fiber rows per process". Fiber labels use the full or the
+  short name instead of the cut-off track name. The synthetic generator names two thirds of
+  its fibers like that (`--fibers N`).
+* Tests: unit test of the name reduction (GCC/MSVC signatures, operators, templates, cut-off
+  names, plain names); headless UI test with 2 x 150 concurrent fibers (collapsed by
+  default, reveal expands one group, every fiber in its own row, all 300 distinct with the
+  threshold raised). Verified (VS 2026, Release): 0 warnings outside `_deps`, ctest -R viewer
+  4/4, screenshots with `--fibers 300`. Not verified: Linux / Docker build, a live session
+  with fiber churn (packing cost with thousands of fibers per group is O(n log n) per re-pack,
+  rate-limited as before), and the user's real trace.
+* Possible follow-ups, not done: "running" share in the strip (needs a fiber -> FiberSlice
+  index; the strip counts alive, not running, fibers); grouping by parent fiber; a compact
+  one-line-per-fiber mode for expanded groups of hundreds; Statistics / Find still group
+  fiber slices by the cut-off track name.

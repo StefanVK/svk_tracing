@@ -911,8 +911,20 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   becomes a process group), save session (all streams + StreamAlignment → one .svkt).
 * **Timeline**: shared time axis (consumer monotonic). Process groups stacked
   vertically (collapsible, reorderable), each with frame-set rows, thread tracks,
-  fiber tracks (grouped; packed into a bounded number of rows by interval coloring
-  of fiber lifetimes), counter plots. Zoom (wheel around cursor), pan (drag),
+  fiber tracks, counter plots. **Fibers** are grouped by coroutine function: the key
+  is the fiber's full name (the track name, or the name of its first depth-0 zone when
+  the track name is a cut-off prefix of it: producers keep 47 bytes, coroutine
+  wrappers name the lifetime zone in full) reduced to the qualified function name
+  (return type, calling convention and parameters of a `__PRETTY_FUNCTION__` /
+  `__FUNCSIG__` dropped) with numeric ids replaced by `#` (`conn 17` → `conn #`).
+  Each group is a header row with a strip of how many of its fibers are alive over
+  time (maximum per pixel column); expanded, its fibers are packed by interval
+  coloring of their lifetimes into as many rows as needed, so concurrent fibers never
+  share a row (bursts of hundreds of coroutines were unreadable with the earlier
+  bounded, overlapping rows). Groups whose peak is at most a setting (default 4)
+  start expanded; a click on the header or strip toggles one, and revealing a fiber's
+  zone (Go to fiber, Find, related list) expands its group. Labels of fiber rows and
+  fiber slices on threads use the short function name. Zoom (wheel around cursor), pan (drag),
   range select (measurement + range statistics), "follow live", double-click to zoom
   to zone, per-process time offset adjustment. Shading of Dropped ranges and
   reduced-detail (TierCoverage) ranges. Open zones drawn extending to "now" / end of

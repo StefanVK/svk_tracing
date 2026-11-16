@@ -46,16 +46,64 @@ uint32_t Timeline::stream_color(uint32_t s) const {
 std::string Timeline::track_label(uint32_t ti) const {
     if (ti >= m_.tracks().size()) return "?";
     const Track& t = m_.track(ti);
-    if (!t.name.empty()) {
-        if (t.name.size() <= kMaxLabelBytes) return t.name;
+    const std::string_view name = t.is_fiber() ? fiber_full_name(t) : std::string_view(t.name);
+    if (!name.empty()) {
+        if (name.size() <= kMaxLabelBytes) return std::string(name);
         size_t n = kMaxLabelBytes;  // cut at a UTF-8 character boundary
-        while (n > 0 && (static_cast<unsigned char>(t.name[n]) & 0xC0) == 0x80) --n;
-        return t.name.substr(0, n) + "...";
+        while (n > 0 && (static_cast<unsigned char>(name[n]) & 0xC0) == 0x80) --n;
+        return std::string(name.substr(0, n)) + "...";
     }
     char buf[64];
     std::snprintf(buf, sizeof(buf), "%s 0x%llx", t.is_fiber() ? "fiber" : "track",
                   static_cast<unsigned long long>(t.id));
     return buf;
+}
+
+std::string_view Timeline::fiber_full_name(const Track& t) const {
+    const Zone* z0 = nullptr;
+    if (!t.lanes().empty() && !t.lanes()[0].empty()) z0 = &t.lanes()[0].at(ZoneLane::Pos{0, 0});
+    else if (!t.open_zones().empty() && t.open_zones().front().depth == 0) z0 = &t.open_zones().front();
+    if (!z0 || (z0->flags & zflags::FiberSlice)) return t.name;
+    const std::string_view zn = m_.zone_name(*z0);
+    if (zn.size() > t.name.size() && zn.substr(0, t.name.size()) == t.name) return zn;
+    return t.name;
+}
+
+std::string Timeline::fiber_label(uint32_t ti) const {
+    if (ti >= m_.tracks().size()) return "?";
+    const Track& t = m_.track(ti);
+    if (t.stream < groups_.size()) {
+        const auto& life = groups_[t.stream].fiber_life;
+        auto it = life.find(ti);
+        if (it != life.end() && !it->second.label.empty()) return it->second.label;
+    }
+    if (t.name.empty() && fiber_full_name(t).empty()) return track_label(ti);
+    return fiber_short_name(fiber_full_name(t));
+}
+
+bool Timeline::expand_fiber_group_of(uint32_t ti) {
+    if (ti >= m_.tracks().size() || m_.track(ti).stream >= groups_.size()) return false;
+    GroupState& g = groups_[m_.track(ti).stream];
+    auto it = g.fiber_life.find(ti);
+    if (it == g.fiber_life.end() || it->second.group >= g.fiber_groups.size()) {
+        // Not packed yet (re-packing is rate-limited while data arrives): re-pack at the next layout.
+        if (!m_.track(ti).is_fiber() || g.pack_sig == ~0ull) return false;
+        g.pack_sig = ~0ull;
+        layout_dirty_ = true;
+        return true;
+    }
+    const GroupState::FiberGroup& fg = g.fiber_groups[it->second.group];
+    if (!g.fibers_collapsed && fiber_group_open(g, fg)) return false;
+    g.fibers_collapsed = false;
+    g.fiber_group_open[fg.key] = true;
+    layout_dirty_ = true;
+    return true;
+}
+
+bool Timeline::fiber_group_open(const GroupState& g, const GroupState::FiberGroup& fg) const {
+    auto it = g.fiber_group_open.find(fg.key);
+    if (it != g.fiber_group_open.end()) return it->second;
+    return fg.peak <= settings.fiber_group_auto_open;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -164,7 +212,7 @@ void Timeline::select(const ZoneRef& ref, bool reveal) {
     selected_ = ref;
     selection_changed_ = true;
     if (!reveal || !ref.valid()) return;
-    reveal_track_ = ref.track;
+    reveal_track_ = ref.track;  // (draw() expands its fiber group, if collapsed, and scrolls to it)
     const Zone* z = m_.resolve(ref);
     if (!z) return;
     const Stream& s = m_.stream(m_.track(ref.track).stream);
@@ -436,6 +484,13 @@ bool Timeline::geom_of(uint32_t ti, TrackGeom& out) const {
         out.collapsed = true;
         return true;
     }
+    if (it->second.group >= g.fiber_groups.size()) return false;
+    const GroupState::FiberGroup& fg = g.fiber_groups[it->second.group];
+    if (!fg.layout_open) {
+        out.header_y = out.lanes_y = fg.y + lane_h_ * 0.5f;
+        out.collapsed = true;
+        return true;
+    }
     const uint32_t r = it->second.row;
     if (r >= g.row_y.size() || r >= g.row_lanes.size()) return false;
     out.header_y = g.row_y[r] + lane_h_ * 0.5f;
@@ -448,8 +503,7 @@ bool Timeline::geom_of(uint32_t ti, TrackGeom& out) const {
 void Timeline::pack_fibers(uint32_t si, GroupState& g) {
     const Stream& s = m_.stream(si);
     const uint64_t nfib = g.fiber_tracks.size();
-    const uint64_t sig = (nfib << 40) ^ s.zone_count() ^ (uint64_t(settings.max_fiber_rows) << 56) ^
-                         (settings.show_empty_tracks ? 1ull << 39 : 0);
+    const uint64_t sig = (nfib << 40) ^ s.zone_count() ^ (settings.show_empty_tracks ? 1ull << 39 : 0);
     if (sig == g.pack_sig) return;
     const uint64_t now = monotonic_ns();
     // New/removed fibers re-pack right away and growing extents (live data) at most twice per second - but a
@@ -461,10 +515,16 @@ void Timeline::pack_fibers(uint32_t si, GroupState& g) {
     if (g.pack_sig != ~0ull && now - g.pack_ns < min_gap) return;
     g.pack_sig = sig;
     g.pack_ns = now;
-    std::vector<uint32_t> fibers;
-    std::vector<Interval> iv;
+    struct Fib {
+        uint32_t track;
+        Interval iv;
+        uint32_t key;
+        std::string label;
+    };
+    std::vector<Fib> fibers;
     fibers.reserve(g.fiber_tracks.size());
-    iv.reserve(g.fiber_tracks.size());
+    std::unordered_map<std::string, uint32_t> key_index;
+    std::vector<std::string> keys;
     for (uint32_t ti : g.fiber_tracks) {
         const Track& t = m_.track(ti);
         if (!t.is_fiber()) continue;
@@ -478,32 +538,76 @@ void Timeline::pack_fibers(uint32_t si, GroupState& g) {
             if (t.t_create == kTimeMin) continue;  // nothing known about its lifetime
             e = b;
         }
-        fibers.push_back(ti);
-        iv.push_back(Interval{b, e});
+        const std::string_view full = fiber_full_name(t);
+        std::string key = full.empty() ? std::string("(unnamed)") : fiber_group_key(full);
+        auto [it, added] = key_index.try_emplace(std::move(key), uint32_t(keys.size()));
+        if (added) keys.push_back(it->first);
+        fibers.push_back(Fib{ti, Interval{b, e}, it->second, full.empty() ? std::string() : fiber_short_name(full)});
     }
-    uint32_t rows = 0;
-    bool over = false;
-    std::vector<uint32_t> row_of = pack_intervals(iv, std::max(1u, settings.max_fiber_rows), &rows, &over);
-    g.overcommitted = over;
-    g.fiber_rows.assign(rows, {});
-    g.row_prefix_end.assign(rows, {});
-    g.row_lanes.assign(rows, 1);
+    // Groups in key order (stable while live data arrives); members of each group in begin order.
+    std::vector<uint32_t> korder(keys.size()), krank(keys.size());
+    for (uint32_t i = 0; i < korder.size(); ++i) korder[i] = i;
+    std::sort(korder.begin(), korder.end(), [&](uint32_t a, uint32_t b) { return keys[a] < keys[b]; });
+    for (uint32_t r = 0; r < korder.size(); ++r) krank[korder[r]] = r;
+    std::vector<std::vector<uint32_t>> members(keys.size());
+    {
+        std::vector<uint32_t> order(fibers.size());
+        for (uint32_t i = 0; i < order.size(); ++i) order[i] = i;
+        std::stable_sort(order.begin(), order.end(),
+                         [&](uint32_t a, uint32_t b) { return fibers[a].iv.begin < fibers[b].iv.begin; });
+        for (uint32_t k : order) members[krank[fibers[k].key]].push_back(k);
+    }
+    g.fiber_rows.clear();
+    g.row_prefix_end.clear();
+    g.row_lanes.clear();
     g.fiber_life.clear();
-    // Fibers are already sorted by begin within each row if we insert them in begin order.
-    std::vector<uint32_t> order(fibers.size());
-    for (uint32_t i = 0; i < order.size(); ++i) order[i] = i;
-    std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return iv[a].begin < iv[b].begin; });
-    for (uint32_t k : order) {
-        const uint32_t r = row_of[k];
-        const Track& t = m_.track(fibers[k]);
-        g.fiber_rows[r].push_back(fibers[k]);
-        const int64_t prev = g.row_prefix_end[r].empty() ? kTimeMin : g.row_prefix_end[r].back();
-        g.row_prefix_end[r].push_back(std::max(prev, iv[k].end));
-        uint32_t lanes = static_cast<uint32_t>(std::min<size_t>(t.lanes().size() + t.overflow_lanes().size(), 32));
-        if (!t.open_zones().empty())
-            lanes = std::max<uint32_t>(lanes, std::min<uint32_t>(uint32_t(t.open_zones().back().depth) + 1, 32));
-        g.row_lanes[r] = std::clamp<uint32_t>(std::max(g.row_lanes[r], lanes), 1, 32);
-        g.fiber_life[fibers[k]] = GroupState::FiberLife{iv[k].begin, iv[k].end, r};
+    g.fiber_groups.assign(keys.size(), {});
+    std::vector<Interval> iv;
+    std::vector<std::pair<int64_t, int32_t>> ev;
+    for (uint32_t gi = 0; gi < members.size(); ++gi) {
+        GroupState::FiberGroup& fg = g.fiber_groups[gi];
+        const auto& mem = members[gi];
+        fg.key = keys[korder[gi]];
+        fg.fibers = static_cast<uint32_t>(mem.size());
+        iv.clear();
+        for (uint32_t k : mem) iv.push_back(fibers[k].iv);
+        // As many rows as the group needs: fibers never overlap.
+        uint32_t rows = 0;
+        const std::vector<uint32_t> row_of = pack_intervals(iv, ~0u, &rows);
+        fg.first_row = static_cast<uint32_t>(g.fiber_rows.size());
+        fg.rows = rows;
+        g.fiber_rows.resize(size_t(fg.first_row) + rows);
+        g.row_prefix_end.resize(size_t(fg.first_row) + rows);
+        g.row_lanes.resize(size_t(fg.first_row) + rows, 1);
+        ev.clear();
+        for (size_t m = 0; m < mem.size(); ++m) {  // (begin order: each row stays sorted by begin)
+            Fib& f = fibers[mem[m]];
+            const uint32_t r = fg.first_row + row_of[m];
+            const Track& t = m_.track(f.track);
+            g.fiber_rows[r].push_back(f.track);
+            const int64_t prev = g.row_prefix_end[r].empty() ? kTimeMin : g.row_prefix_end[r].back();
+            g.row_prefix_end[r].push_back(std::max(prev, f.iv.end));
+            uint32_t lanes = static_cast<uint32_t>(std::min<size_t>(t.lanes().size() + t.overflow_lanes().size(), 32));
+            if (!t.open_zones().empty())
+                lanes = std::max<uint32_t>(lanes, std::min<uint32_t>(uint32_t(t.open_zones().back().depth) + 1, 32));
+            g.row_lanes[r] = std::clamp<uint32_t>(std::max(g.row_lanes[r], lanes), 1, 32);
+            g.fiber_life[f.track] = GroupState::FiberLife{f.iv.begin, f.iv.end, r, gi, std::move(f.label)};
+            ev.emplace_back(f.iv.begin, 1);
+            ev.emplace_back(f.iv.end, -1);
+        }
+        // Alive count over time. At equal times ends come first (a fiber ending where the next one begins is not
+        // an overlap, as in the packing); zero-length lifetimes do not count.
+        std::sort(ev.begin(), ev.end());
+        int64_t alive = 0;
+        for (size_t i = 0; i < ev.size();) {
+            const int64_t t = ev[i].first;
+            for (; i < ev.size() && ev[i].first == t; ++i) alive += ev[i].second;
+            const uint32_t n = static_cast<uint32_t>(std::max<int64_t>(alive, 0));
+            if (fg.step_n.empty() ? n == 0 : fg.step_n.back() == n) continue;
+            fg.step_t.push_back(t);
+            fg.step_n.push_back(n);
+            fg.peak = std::max(fg.peak, n);
+        }
     }
     g.pack_cost_ns = monotonic_ns() - now;
 }
@@ -538,7 +642,7 @@ uint64_t Timeline::layout_signature() const {
             uint64_t(g.counters_collapsed) << 3);
     }
     mix(uint64_t(settings.show_empty_tracks) | uint64_t(settings.max_depth_shown) << 1 |
-        uint64_t(settings.max_fiber_rows) << 33);
+        uint64_t(settings.fiber_group_auto_open) << 33);
     for (float f : {lane_h_, header_h_, proc_h_, frame_h_, counter_h_}) mix(uint64_t(std::lround(f * 16)));
     return h;
 }
@@ -619,9 +723,9 @@ void Timeline::build_layout() {
             rows_.push_back(Row{RowType::Gap, y, 3, si, ti, 0, 0});
             y += 3;
         }
-        // Fibers, packed into a bounded number of rows.
+        // Fibers: a header row per group (alive-count strip), then the packed rows of the expanded groups.
         pack_fibers(si, g);
-        if (!g.fiber_rows.empty()) {
+        if (!g.fiber_groups.empty()) {
             const float hdr_y = y;
             rows_.push_back(Row{RowType::FiberHeader, y, header_h_, si, 0, 0, 0});
             y += header_h_;
@@ -629,14 +733,23 @@ void Timeline::build_layout() {
                 g.layout_fibers_collapsed = true;
                 g.fibers_collapsed_y = hdr_y + header_h_ * 0.5f;
             } else {
-                for (uint32_t r = 0; r < g.fiber_rows.size(); ++r) {
-                    const float h = lane_h_ * float(g.row_lanes[r]);
-                    rows_.push_back(Row{RowType::FiberRow, y, h, si, r, 0, 0});
-                    g.row_y.push_back(y);
-                    y += h;
+                g.row_y.assign(g.fiber_rows.size(), 0.0f);
+                for (uint32_t gi = 0; gi < g.fiber_groups.size(); ++gi) {
+                    GroupState::FiberGroup& fg = g.fiber_groups[gi];
+                    fg.y = y;
+                    fg.layout_open = fiber_group_open(g, fg);
+                    rows_.push_back(Row{RowType::FiberGroup, y, lane_h_, si, gi, 0, 0});
+                    y += lane_h_;
+                    if (!fg.layout_open) continue;
+                    for (uint32_t r = fg.first_row; r < fg.first_row + fg.rows && r < g.fiber_rows.size(); ++r) {
+                        const float h = lane_h_ * float(g.row_lanes[r]);
+                        rows_.push_back(Row{RowType::FiberRow, y, h, si, r, 0, 0});
+                        g.row_y[r] = y;
+                        y += h;
+                    }
+                    rows_.push_back(Row{RowType::Gap, y, 3, si, 0, 0, 0});
+                    y += 3;
                 }
-                rows_.push_back(Row{RowType::Gap, y, 3, si, 0, 0, 0});
-                y += 3;
             }
         }
         // Counter plots.
@@ -735,6 +848,16 @@ void Timeline::handle_input(const ImVec2& amin, const ImVec2& amax, bool hovered
                     follow_live = false;
                     const int64_t pad = sat_add(sat_sub(hover_.t1, hover_.t0) / 10, 50);
                     zoom_to(sat_sub(hover_.t0, pad), sat_add(hover_.t1, pad), true);
+                    break;
+                }
+                case Hover::Kind::FiberGroup: {
+                    // Click on a group's strip: expand / collapse it.
+                    if (hover_.stream >= groups_.size()) break;
+                    GroupState& g = groups_[hover_.stream];
+                    if (hover_.index >= g.fiber_groups.size()) break;
+                    const GroupState::FiberGroup& fg = g.fiber_groups[hover_.index];
+                    g.fiber_group_open[fg.key] = !fg.layout_open;
+                    layout_dirty_ = true;
                     break;
                 }
                 case Hover::Kind::None: selected_ = {}; break;

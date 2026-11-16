@@ -17,6 +17,8 @@
 #include <cstdlib>
 #include <filesystem>
 #include <limits>
+#include <set>
+#include <string>
 #include <thread>
 
 using namespace svkt::viewer;
@@ -632,5 +634,76 @@ TEST_CASE("headless UI: related-zone highlights stay on across selections, sever
     CHECK_FALSE(prec.active);
     REQUIRE(fol.active);
     CHECK(fol.cur.zones().size() == 1);  // B
+    CHECK(draw_data_finite());
+}
+
+TEST_CASE("headless UI: concurrent fibers are grouped by function and never share a row") {
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    // Two coroutine functions with 150 fibers each, all alive at the same time. The fiber names are cut off at 47
+    // bytes (as the producer stores them); the lifetime zones carry the full signatures.
+    const std::string fa = "async::Task<bool> Ui::PreviewTile::load(const std::string&)";
+    const std::string fb = "async::Task<bool> Media::PreviewRenderer::renderTile(int)";
+    constexpr uint64_t kPerGroup = 150;
+    Builder b = r3_stream();
+    b.str(2, fa);
+    b.str(3, fb);
+    b.loc(2, 2, 0, 0, 20, 0, 1);
+    b.loc(3, 3, 0, 0, 30, 0, 1);
+    for (uint64_t i = 0; i < 2 * kPerGroup; ++i) {
+        const bool a = i < kPerGroup;
+        b.track(0x1000 + i, P::TrackKind::Fiber, (a ? fa : fb).substr(0, 47), 0, 1, 10000 + i * 10);
+    }
+    for (uint64_t i = 0; i < 2 * kPerGroup; ++i) {
+        b.begin_events(0x1000 + i);
+        b.zone(1, 0, i < kPerGroup ? 2 : 3, 0, 10000 + i * 10, 900000 + i * 10);
+        b.end_events();
+    }
+    r3_feed(app, b);
+    for (int i = 0; i < 3; ++i) frame(app);
+    TraceModel& m = app.model();
+    Timeline& tl = app.timeline();
+    std::vector<ZoneRef> refs;
+    for (uint64_t i = 0; i < 2 * kPerGroup; ++i) {
+        const Track* t = m.find_track(0, 0x1000 + i);
+        REQUIRE(t);
+        REQUIRE(!t->lanes().empty());
+        const Zone& z = t->lanes()[0].at(ZoneLane::Pos{0, 0});
+        refs.push_back(m.zone_at(t->index, z.begin + 1, 0));
+        REQUIRE(refs.back().valid());
+    }
+    // Labels use the full name, not the cut-off track name.
+    CHECK(tl.track_label(refs.front().track) == fa);
+    CHECK(tl.track_label(refs.back().track) == fb);
+
+    // 150 alive at once: both groups start collapsed (one header row each), so nothing of them is laid out.
+    const float lane_h = std::round(ImGui::GetFontSize() + 6);
+    CHECK(tl.content_height() < lane_h * 20);
+    ImVec2 p;
+    CHECK_FALSE(tl.screen_pos_of(refs.front(), p));
+
+    // Revealing a zone of a fiber expands its group: a row per fiber, no two concurrent fibers in the same row.
+    tl.select(refs.front(), true);
+    for (int i = 0; i < 3; ++i) frame(app);
+    std::set<float> ys;
+    for (uint64_t i = 0; i < kPerGroup; ++i) {
+        REQUIRE(tl.screen_pos_of(refs[i], p));
+        ys.insert(p.y);
+    }
+    CHECK(ys.size() == kPerGroup);
+    CHECK_FALSE(tl.screen_pos_of(refs.back(), p));  // the other group stays collapsed
+    CHECK(tl.content_height() > lane_h * float(kPerGroup));
+
+    // Expanding every group (auto-open threshold above the peak): all 300 fibers in rows of their own.
+    tl.settings.fiber_group_auto_open = 1000;
+    for (int i = 0; i < 3; ++i) frame(app);
+    ys.clear();
+    for (const ZoneRef& r : refs) {
+        REQUIRE(tl.screen_pos_of(r, p));
+        ys.insert(p.y);
+    }
+    CHECK(ys.size() == 2 * kPerGroup);
     CHECK(draw_data_finite());
 }

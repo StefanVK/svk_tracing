@@ -2,8 +2,9 @@
 //
 // One shared time axis (the model's timeline = consumer monotonic ns). Process groups (streams) are stacked
 // vertically and contain, in order: frame-set rows, thread tracks (one row per nesting depth, overflow rows, open
-// zones), a fiber group (fibers packed into a bounded number of rows by interval colouring of their lifetimes) and
-// counter plots.
+// zones), fibers (grouped by coroutine function / name; each group is a header row with an "alive fibers" strip and,
+// expanded, its fibers packed into rows by interval colouring of their lifetimes, as many rows as needed) and counter
+// plots.
 //
 // Rendering cost is bounded by pixels, not events: only rows inside the scrolled viewport are queried, each row uses
 // ZoneLane::for_each_lod (binary search to the visible range, sub-pixel zones merged into runs), instants/frames/
@@ -31,7 +32,8 @@ struct TimelineSettings {
     bool show_fiber_slices = true;  // FiberSlice zones on OS-thread tracks
     bool show_empty_tracks = false;
     bool all_flows_in_view = false;
-    uint32_t max_fiber_rows = 12;  // bound for the packed fiber rows of one process
+    // Fiber groups with at most this many fibers alive at once start expanded (the user's choice per group wins).
+    uint32_t fiber_group_auto_open = 4;
     uint32_t max_flows_in_view = 400;
     uint32_t max_depth_shown = 0;  // 0 = all depths; otherwise deeper rows of a track are hidden ("+N" on its label)
 };
@@ -50,15 +52,16 @@ struct Hover {
         Messages,
         Shading,
         ProcessHeader,
-        TrackLabel
+        TrackLabel,
+        FiberGroup
     };
     Kind kind = Kind::None;
     reader::ZoneRef ref;  // Zone
     reader::Zone zone;    // copy of the hovered zone (Zone) or the first zone of a run (Merged)
     uint32_t stream = reader::kNone;
     uint32_t track = reader::kNone;
-    uint32_t index = 0;                       // frame set / counter index
-    uint64_t count = 0;                       // Merged / clusters
+    uint32_t index = 0;                       // frame set / counter / fiber group index
+    uint64_t count = 0;                       // Merged / clusters; FiberGroup: fibers alive at t0
     int64_t t0 = 0, t1 = 0;                   // timeline extent of the hovered item
     double v_min = 0, v_max = 0, v_last = 0;  // Counter
     reader::Instant instant;                  // Instant
@@ -185,20 +188,37 @@ private:
         uint64_t pack_sig = ~0ull;
         uint64_t pack_ns = 0;
         uint64_t pack_cost_ns = 0;  // duration of the last full re-pack (throttles re-packing under fiber churn)
+        // Fibers are grouped by fiber_group_key (groups sorted by key); each group's fibers are packed into rows of
+        // their own (never overlapping), the rows of all groups numbered consecutively.
         std::vector<std::vector<uint32_t>> fiber_rows;     // per row: fiber track indices sorted by begin
         std::vector<std::vector<int64_t>> row_prefix_end;  // per row: running max of lifetime ends
         std::vector<uint32_t> row_lanes;                   // lanes per fiber row
         struct FiberLife {
             int64_t first = 0, second = 0;  // lifetime (local ns)
             uint32_t row = 0;               // packed row
+            uint32_t group = 0;             // index in fiber_groups
+            std::string label;              // fiber_short_name of the full name (row labels, fiber slices)
         };
-        std::unordered_map<uint32_t, FiberLife> fiber_life;  // fiber track -> lifetime and row
-        bool overcommitted = false;
+        std::unordered_map<uint32_t, FiberLife> fiber_life;  // fiber track -> lifetime, row and group
+        struct FiberGroup {
+            std::string key;
+            uint32_t first_row = 0, rows = 0;  // its rows: fiber_rows[first_row, first_row + rows)
+            uint32_t fibers = 0, peak = 0;     // fibers, most fibers alive at once
+            // Fibers alive over time (local ns): step_n[i] from step_t[i] until step_t[i + 1]; 0 before the first.
+            std::vector<int64_t> step_t;
+            std::vector<uint32_t> step_n;
+            // Layout of the last build_layout().
+            bool layout_open = false;
+            float y = 0;  // content y of the group's header row
+        };
+        std::vector<FiberGroup> fiber_groups;
+        // Expanded / collapsed by the user, per group key (groups without an entry follow fiber_group_auto_open).
+        std::unordered_map<std::string, bool> fiber_group_open;
         // Layout of the last build_layout() (fiber geometry is derived on demand, see geom_of).
         uint32_t layout_gen = 0;
         bool layout_collapsed = false, layout_fibers_collapsed = false;
         float collapsed_y = 0, fibers_collapsed_y = 0;
-        std::vector<float> row_y;  // content y of each fiber row
+        std::vector<float> row_y;  // content y of each fiber row (rows of collapsed groups: unused)
     };
     struct TrackGeom {
         uint32_t frame = 0;     // layout generation stamp when valid
@@ -216,6 +236,7 @@ private:
         Lanes,
         Lane,
         FiberHeader,
+        FiberGroup,
         FiberRow,
         CounterHeader,
         Counter,
@@ -225,7 +246,7 @@ private:
         RowType type;
         float y, h;
         uint32_t stream;
-        uint32_t track;  // track index (TrackHeader / Lanes / Lane), fiber row index (FiberRow), set/counter index
+        uint32_t track;  // track index (TrackHeader / Lanes / Lane), fiber group / row index, set/counter index
         int32_t lane;    // Lane: depth lane (>=0) or overflow (-1 - i); Lanes: number of depth lanes
         uint32_t count;  // Lanes: depth lanes + overflow rows
     };
@@ -236,6 +257,16 @@ private:
     uint64_t layout_signature() const;
     uint32_t depth_rows(const reader::Track& t) const;  // lanes laid out for the depths of a thread track
     void pack_fibers(uint32_t stream, GroupState& g);
+    bool fiber_group_open(const GroupState& g, const GroupState::FiberGroup& fg) const;
+    // Expands the fiber group (and the fibers section) holding fiber track ti, or requests a re-pack if the fiber is
+    // not packed yet; true if the layout must be rebuilt (then call it again).
+    bool expand_fiber_group_of(uint32_t ti);
+    // Full name of a fiber: its track name, or the name of its first depth-0 zone when the track name is a cut-off
+    // prefix of it (producers store at most 47 bytes of a fiber name; coroutine wrappers name the lifetime zone the
+    // same, in full).
+    std::string_view fiber_full_name(const reader::Track& t) const;
+    // Short label of a fiber (fiber_short_name), cached by the packing.
+    std::string fiber_label(uint32_t track) const;
     void classify_tracks(uint32_t stream, GroupState& g);
     // Geometry of a track as laid out this frame (false if it is not laid out). Thread tracks are stored in geom_;
     // tracks of collapsed groups and fibers are derived from their group's layout (no per-track work per frame).
@@ -254,6 +285,7 @@ private:
     void draw_lane(ImDrawList* dl, const reader::ZoneLane& lane, uint32_t track, int32_t lane_id, float y);
     void draw_open_zones(ImDrawList* dl, uint32_t track, int depth, float y);
     void draw_fiber_row(ImDrawList* dl, const Row& r, float y);
+    void draw_fiber_group(ImDrawList* dl, const Row& r, float y);
     void draw_counter(ImDrawList* dl, const Row& r, float y);
     void draw_track_shading(ImDrawList* dl, uint32_t track, float y0, float y1);
     void draw_flows(ImDrawList* dl, float content_top);

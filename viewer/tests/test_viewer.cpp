@@ -122,6 +122,38 @@ TEST_CASE("pack_intervals is optimal and bounded") {
     }
 }
 
+TEST_CASE("fiber names: short name and group key") {
+    // GCC / Clang __PRETTY_FUNCTION__ and MSVC __FUNCSIG__ style.
+    CHECK(fiber_short_name("async::Task<bool> Net::GatewayClient::fetchJson(std::string)") ==
+          "Net::GatewayClient::fetchJson");
+    CHECK(fiber_short_name("class async::Task<bool> __cdecl Store::Cache::remove(class std::basic_string<char,"
+                           "struct std::char_traits<char>,class std::allocator<char> >)") == "Store::Cache::remove");
+    CHECK(fiber_short_name("std::map<int, std::pair<int, int> > ns::f<std::vector<int> >(int)") ==
+          "ns::f<std::vector<int> >");
+    CHECK(fiber_short_name("bool Foo::operator()(int) const") == "Foo::operator()");
+    CHECK(fiber_short_name("bool Foo::operator<(const Foo&) const") == "Foo::operator<");
+    CHECK(fiber_short_name("Task<void> run()") == "run");
+    CHECK(fiber_short_name("Task<int>* ns::make(int)") == "ns::make");
+    // Cut off by the producer's 47-byte fiber name limit: a return type and a qualified name are still recognised.
+    CHECK(fiber_short_name("async::Task<bool> Media::PreviewRenderer::rende") == "Media::PreviewRenderer::rende");
+    CHECK(fiber_short_name("async::Task<std::vector<std::pair<int, std::str") ==
+          "async::Task<std::vector<std::pair<int, std::str");
+    // Plain names stay as they are.
+    CHECK(fiber_short_name("conn 17") == "conn 17");
+    CHECK(fiber_short_name("conn (retry)") == "conn (retry)");
+    CHECK(fiber_short_name("") == "");
+    CHECK(fiber_short_name("grab camera 2") == "grab camera 2");
+
+    CHECK(fiber_group_key("conn 17") == "conn #");
+    CHECK(fiber_group_key("conn 0x1f") == "conn #");
+    CHECK(fiber_group_key("conn #17") == "conn #");
+    CHECK(fiber_group_key("cam2 frame 7/12") == "cam2 frame #/#");
+    CHECK(fiber_group_key("async::Task<bool> Net::Gateway::wait(int)") == "Net::Gateway::wait");
+    CHECK(fiber_group_key("Foo::bar2(int)") == "Foo::bar2");
+    CHECK(fiber_group_key("") == "(unnamed)");
+    CHECK(fiber_group_key("17") == "#");
+}
+
 TEST_CASE("PNG encoder produces a valid stored-deflate PNG") {
     const int w = 37, h = 19;
     std::vector<uint8_t> px(size_t(w) * h * 3);
