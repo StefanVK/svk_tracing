@@ -138,6 +138,7 @@ void Timeline::draw(const ImVec2& size) {
     ImGui::BeginChild(
         "##tracks", ImVec2(size.x, child_h), ImGuiChildFlags_None,
         ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_AlwaysVerticalScrollbar | ImGuiWindowFlags_NoNavInputs);
+    update_related(2.0);  // (before the layout: it applies a finished arrangement)
     build_layout();
     const ImVec2 wpos = ImGui::GetWindowPos();
     float scroll = ImGui::GetScrollY();
@@ -221,7 +222,6 @@ void Timeline::draw(const ImVec2& size) {
         const float x = x_of(flash_t_);
         dl->AddLine(ImVec2(x, clip_y0), ImVec2(x, clip_y1), IM_COL32(255, 120, 60, 230), 2.0f);
     }
-    update_related(2.0);
     draw_flows(dl, content_top_screen_);
     draw_related(dl, content_top_screen_);  // after draw_flows: it resets the per-frame chain build budget
     // Cursor line.
@@ -261,6 +261,10 @@ void Timeline::draw(const ImVec2& size) {
             if (ImGui::MenuItem("Set range to zone")) {
                 const Stream& s = m_.stream(m_.track(ctx_ref_.track).stream);
                 set_range(s.to_timeline(z->begin), z->end == kTimeMax ? stream_now(s) : s.to_timeline(z->end));
+            }
+            if (ImGui::MenuItem("Arrange related tracks", "R")) {
+                select(ctx_ref_, false);
+                arrange_related();
             }
             if (ImGui::MenuItem("Find all with this name")) find_request_ = name;
             if (ImGui::MenuItem("Copy name")) ImGui::SetClipboardText(name.c_str());
@@ -400,6 +404,28 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
     };
     const float ty = r.type == RowType::ProcHeader ? y + 3 : y + (r.h - fs) * 0.5f;
     switch (r.type) {
+        case RowType::ArrangeHeader: {
+            dl->AddRectFilled(ImVec2(x0, y), ImVec2(x0 + w, y + r.h), IM_COL32(70, 60, 110, 255));
+            const char* clear = "clear";
+            const float cw = ImGui::CalcTextSize(clear).x + 10;
+            std::string label = "by flow: ";
+            if (const Zone* z = m_.resolve(arranged_from_)) label += fit_text(m_.zone_name(*z), w);
+            text_at(dl, x0 + 6, ty, IM_COL32(225, 215, 255, 255), fit_text(label, w - cw - 12));
+            ImGui::SetCursorScreenPos(ImVec2(x0 + w - cw - 4, y));
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(5, std::max(0.0f, (r.h - fs) * 0.5f - 1)));
+            if (ImGui::SmallButton("clear##arrange")) clear_arrangement();
+            ImGui::PopStyleVar();
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Put the tracks back into their processes (Shift+R)");
+            const ImVec2 mp = ImGui::GetIO().MousePos;
+            if (!ImGui::IsItemHovered() && ImGui::IsWindowHovered() && mp.x >= x0 && mp.x < x0 + w - cw - 4 &&
+                mp.y >= y && mp.y < y + r.h)
+                ImGui::SetTooltip(
+                    "Tracks holding zones related to the arranged zone (%zu), ordered by their first related zone:\n"
+                    "tracks the flow passes before it sit above its track, later ones below.\n"
+                    "Arrange again for another selection (R or the Selection panel).",
+                    arranged_.size());
+            break;
+        }
         case RowType::ProcHeader: {
             const uint32_t pc = stream_color(r.stream);
             dl->AddRectFilled(ImVec2(x0, y), ImVec2(x0 + w, y + r.h), col32(scale_rgb(pc, 0.35f), 255));
@@ -467,8 +493,15 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
         case RowType::TrackHeader: {
             const Track& t = m_.track(r.track);
             const bool open = !track_collapsed_[r.track];
+            std::string name = track_label(r.track);
+            if (r.lane == 1) {  // arranged section: process color, process name when there are several
+                if (r.track == arranged_from_.track)
+                    dl->AddRectFilled(ImVec2(x0, y), ImVec2(x0 + w, y + r.h), IM_COL32(110, 95, 170, 90));
+                dl->AddRectFilled(ImVec2(x0, y), ImVec2(x0 + 3, y + r.h), col32(stream_color(r.stream)));
+                if (m_.streams().size() > 1)
+                    name = (s.info.process_name.empty() ? s.display_name() : s.info.process_name) + ": " + name;
+            }
             draw_arrow_icon(dl, x0 + fs * 0.7f, y + r.h * 0.5f, fs * 0.55f, open, kDimText);
-            const std::string name = track_label(r.track);
             text_at(dl, x0 + fs * 1.5f, ty, kTextCol, name);
             std::string cnt = format_count(t.zone_count());
             if (open && settings.max_depth_shown > 0 && t.lanes().size() > settings.max_depth_shown)
@@ -485,7 +518,11 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
                 ImGui::BeginTooltip();
                 ImGui::Text("%s", name.c_str());
                 ImGui::TextDisabled("%s track 0x%" PRIx64 ", OS thread %" PRIu64,
-                                    t.kind == proto::TrackKind::Thread ? "thread" : "custom", t.id, t.os_thread_id);
+                                    t.is_fiber()                         ? "fiber"
+                                    : t.kind == proto::TrackKind::Thread ? "thread"
+                                                                         : "custom",
+                                    t.id, t.os_thread_id);
+                if (r.lane == 1) ImGui::TextDisabled("in the arranged section (process: %s)", s.display_name().c_str());
                 ImGui::Text("%s zones, max depth %zu, %zu overflow rows", format_count(t.zone_count()).c_str(),
                             t.lanes().size(), t.overflow_lanes().size());
                 if (!t.instants().empty()) ImGui::Text("%s instants", format_count(t.instants().size()).c_str());
@@ -588,7 +625,7 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
                 if (it == g.fiber_life.end()) continue;
                 const int64_t b = s.to_timeline(it->second.first), e = s.to_timeline(it->second.second);
                 if (b > view_end()) break;  // rows are sorted by begin
-                if (e < start_) continue;
+                if (e < start_ || is_arranged(ti)) continue;
                 ++visible;
                 if (shown == kNone || (it->second.first <= c && c <= it->second.second)) {
                     shown = ti;
@@ -637,6 +674,9 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
 // ---------------------------------------------------------------------------------------------------------------
 void Timeline::draw_row_content(ImDrawList* dl, const Row& r, float y) {
     switch (r.type) {
+        case RowType::ArrangeHeader:
+            dl->AddRectFilled(ImVec2(area_x0_, y), ImVec2(area_x0_ + area_w_, y + r.h), IM_COL32(110, 95, 170, 60));
+            break;
         case RowType::ProcHeader: draw_proc_header(dl, r, y); break;
         case RowType::FrameSet: draw_frame_set(dl, r, y); break;
         case RowType::TrackHeader: draw_track_header(dl, r, y); break;
@@ -781,7 +821,9 @@ void Timeline::draw_frame_set(ImDrawList* dl, const Row& r, float y) {
 void Timeline::draw_track_header(ImDrawList* dl, const Row& r, float y) {
     const Track& t = m_.track(r.track);
     const Stream& s = m_.stream(t.stream);
-    dl->AddRectFilled(ImVec2(area_x0_, y), ImVec2(area_x0_ + area_w_, y + r.h), IM_COL32(255, 255, 255, 8));
+    dl->AddRectFilled(
+        ImVec2(area_x0_, y), ImVec2(area_x0_ + area_w_, y + r.h),
+        r.lane == 1 && r.track == arranged_from_.track ? IM_COL32(110, 95, 170, 50) : IM_COL32(255, 255, 255, 8));
     dl->AddLine(ImVec2(area_x0_, y), ImVec2(area_x0_ + area_w_, y), IM_COL32(255, 255, 255, 18));
     if (track_collapsed_[r.track] && t.zone_count() > 0 && !t.lanes().empty()) {
         // Collapsed: a compressed view of depth 0.
@@ -988,7 +1030,7 @@ void Timeline::draw_fiber_row(ImDrawList* dl, const Row& r, float y) {
         if (it == g.fiber_life.end()) continue;
         const int64_t b = it->second.first, e = it->second.second;
         if (b > l1) break;
-        if (e < l0) continue;
+        if (e < l0 || is_arranged(ti)) continue;  // (arranged: drawn in the arranged section)
         const Track& t = m_.track(ti);
         const uint32_t fc = hash_color(t.id, 0.35, 0.8);
         const float xa = x_of(sat_add(b, off)), xb = std::max(x_of(sat_add(e, off)), xa + 1);

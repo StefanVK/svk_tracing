@@ -274,6 +274,20 @@ void App::draw_related_list(const ZoneRef& ref) {
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("%s\nClick to toggle the highlight; it stays on for the next selections.", kHelp[k]);
     }
+    ImGui::SameLine();
+    ImGui::TextDisabled("|");
+    ImGui::SameLine();
+    if (ImGui::SmallButton(tl.arrange_pending() ? "arranging...##arrange" : "arrange tracks##arrange"))
+        tl.arrange_related();
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip(
+            "Move the threads and fibers of the highlighted related zones (preceding + following if none is\n"
+            "highlighted) to the top of the timeline, in flow order: earlier hops above this zone's track, later\n"
+            "ones below. Stays until cleared or arranged again. Shortcut R, Shift+R clears.");
+    if (!tl.arranged_tracks().empty()) {
+        ImGui::SameLine();
+        if (ImGui::SmallButton("clear##arrange")) tl.clear_arrangement();
+    }
     if (!mask) return;
     // The highlighted directions merged into one list in time order (a zone found in several directions is listed
     // once, under the first of preceding / following / connected). Rebuilt for a new result or new stream offsets,

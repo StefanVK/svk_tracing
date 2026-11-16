@@ -54,6 +54,7 @@ struct Options {
     uint32_t streams = 3, threads = 8, fibers = 6;
     bool flows = false;
     unsigned related = 0;  // --related: highlighted directions of the focused zone (bit 1 << RelatedDirection)
+    bool arrange = false;  // --arrange: arrange the tracks of its related zones at the top
     uint32_t max_depth = 0;
     double wait_s = -1;  // screenshot: extra seconds to render before capturing (default 3 with live sources)
 };
@@ -84,6 +85,8 @@ void usage() {
         "     --flows                enable 'all flows in view'\n"
         "     --related prec|fol|both|all  with --focus: highlight its preceding / following / both / connected\n"
         "                            zones and fit the view to them\n"
+        "     --arrange              with --focus: arrange the tracks of its related zones (the --related\n"
+        "                            directions, else preceding + following) at the top\n"
         "     --wait S               keep rendering S seconds before capturing (default 3 s with live sources)\n"
         "  --max-depth N             show at most N depth rows per track (0 = all)\n");
 }
@@ -142,6 +145,7 @@ bool parse_args(int argc, char** argv, Options& o) {
         else if (a == "--show") o.show = true;
         else if (a == "--demo") o.demo = true;
         else if (a == "--flows") o.flows = true;
+        else if (a == "--arrange") o.arrange = true;
         else if (a == "--related" && i + 1 < argc) {
             const std::string v = argv[++i];
             o.related = v == "prec" ? 1u : v == "fol" ? 2u : v == "both" ? 3u : v == "all" ? 4u : 0u;
@@ -581,6 +585,11 @@ int run_screenshot(GLFWwindow* window, App& app, const Options& o) {
         }
         const int64_t pad = a <= b ? std::max<int64_t>(1000, sat_sub(b, a) / 20) : 1000;
         if (a <= b) tl.zoom_to(sat_sub(a, pad), sat_add(b, pad), false);
+    }
+    if (focus.valid() && o.arrange) {
+        tl.arrange_related();
+        while (tl.related_busy()) tl.update_related(1000);
+        std::printf("screenshot: arranged %zu tracks\n", tl.arranged_tracks().size());
     }
     if (!o.tab.empty()) {
         const std::string t = to_lower_ascii(o.tab);

@@ -984,6 +984,20 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   entry, before any zone on the fiber, so it is unbound and the chain stops there.
   A join (the second of two callbacks starting the next step) links only the callback
   that did it; record a flow from the other branch to show both.
+* **Arrange by flow** (R, Shift+R clears; Selection panel, zone context menu, View
+  menu): with dozens of threads and hundreds of fibers a chain's tracks are far apart.
+  Arranging moves every track holding a zone of the highlighted related directions
+  (preceding + following, turned on, when none is) into a section at the top of the
+  timeline, from any process, threads and fibers alike, ordered by the timeline time
+  of the track's first related zone; the selection's own track sorts at the
+  selection's begin. So the tracks the flow passes before the selection sit above its
+  track (tinted) and later hops below it, the next hop adjacent. It is applied once
+  the searches are done (cancelled if the selection changes first) and is a snapshot:
+  later selections and live data do not reorder it (no rows jumping under the mouse)
+  until it is cleared or arranged again. Layout: the section's tracks are laid out
+  like thread tracks (header + lanes, process color stripe, process name when there
+  are several); their own process skips them, and arranged fibers leave a gap in their
+  packed fiber row (the packing does not change). Hidden processes stay hidden.
 * **Details**: hover tooltip (name, duration, track, level, args, flows, file:line);
   selection panel; statistics per name over visible/selected range with filter;
   message log with filter and click-to-jump; find zone by name.
@@ -994,7 +1008,7 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   `--screenshot out.png` renders offscreen (FBO) after loading and writes a PNG
   (`--focus NAME` selects and hovers a zone, `--flows`, `--view A:B`, `--tab`,
   `--related prec|fol|both|all` highlights the focused zone's related zones and fits
-  the view to them).
+  the view to them, `--arrange` arranges their tracks).
   `--demo` streams realtime synthetic data. Automated modes never enable discovery.
 * Layout of the code: `svkt_viewer_lib` (all UI logic, no GL/GLFW, unit-tested
   headless with injected input), `svkt_viewer` (GLFW/GL3 shell). Interactive mode

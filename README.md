@@ -189,7 +189,10 @@ svkt_viewer --demo               # realtime synthetic data, no producer needed
 
 Timeline basics: wheel = zoom around the cursor, drag = pan, right-drag / Shift+drag =
 select a range (statistics), double-click = zoom to a zone, Ctrl+drag on a process header =
-shift its time offset, *Follow live*, *All flows in view*. The Sources panel shows each
+shift its time offset, *Follow live*, *All flows in view*. The Selection panel counts
+the zones preceding / following the selected one (through nesting and flow arrows) and
+highlights them; *arrange tracks* (R) moves their threads and fibers to the top of the
+timeline in flow order. The Sources panel shows each
 connection's rate, queue, drops and clock alignment and can ask a producer to save a
 snapshot on its side ("save on producer").
 

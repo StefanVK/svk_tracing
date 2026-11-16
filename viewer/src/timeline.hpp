@@ -127,9 +127,21 @@ public:
     unsigned related_mask() const { return related_mask_; }
     // Outline color of a direction (0xRRGGBB): preceding cyan, following orange, connected violet.
     static uint32_t related_rgb(reader::RelatedDirection d);
-    bool related_busy() const;
-    // Advances the related searches (draw() calls it; tools may call it to finish them).
+    bool related_busy() const;  // also while an arrangement waits for its searches
+    // Advances the related searches (draw() calls it; tools may call it to finish them) and applies a pending
+    // arrangement whose searches are done.
     void update_related(double budget_ms);
+    // Arrangement by flow: moves every track (thread or fiber, of any process) holding a zone related to the selection
+    // into a section at the top of the timeline, ordered by the time of its first related zone (the selection's own
+    // track by the selection's begin): tracks the flow passes before the selection sit above its track, later ones
+    // below, the next hop next to it. Uses the highlighted directions (turns on preceding + following when none is)
+    // and is applied once their searches are done. A snapshot: it stays for later selections until cleared or
+    // replaced (live data does not reorder it).
+    void arrange_related();
+    void clear_arrangement();
+    bool arrange_pending() const { return arrange_ref_.valid(); }
+    const std::vector<uint32_t>& arranged_tracks() const { return arranged_; }  // top to bottom
+    const reader::ZoneRef& arranged_from() const { return arranged_from_; }     // the selection it was made for
     bool has_range() const { return range_valid_; }
     int64_t range_begin() const { return range_t0_; }
     int64_t range_end() const { return range_t1_; }
@@ -230,6 +242,7 @@ private:
     };
     // Lanes: all lanes of a thread track in one row (only the visible lanes are drawn, as Lane rows); Lane: one lane.
     enum class RowType : uint8_t {
+        ArrangeHeader,  // top of the arranged section (arrange_related)
         ProcHeader,
         FrameSet,
         TrackHeader,
@@ -247,12 +260,15 @@ private:
         float y, h;
         uint32_t stream;
         uint32_t track;  // track index (TrackHeader / Lanes / Lane), fiber group / row index, set/counter index
-        int32_t lane;    // Lane: depth lane (>=0) or overflow (-1 - i); Lanes: number of depth lanes
+        int32_t lane;    // Lane: depth lane (>=0) or overflow (-1 - i); Lanes: number of depth lanes;
+                         // TrackHeader: 1 in the arranged section
         uint32_t count;  // Lanes: depth lanes + overflow rows
     };
 
     void ensure_groups();
     void update_origin();
+    void apply_arrangement();  // a pending arrangement whose searches are done
+    bool is_arranged(uint32_t ti) const { return ti < track_arranged_.size() && track_arranged_[ti]; }
     void build_layout();
     uint64_t layout_signature() const;
     uint32_t depth_rows(const reader::Track& t) const;  // lanes laid out for the depths of a thread track
@@ -406,6 +422,13 @@ private:
     RelatedState related_[3];
     reader::ZoneRef related_ref_;  // selection the searches belong to
     unsigned related_mask_ = 0;
+    // Arrangement (arrange_related).
+    reader::ZoneRef arrange_ref_;  // selection of the pending arrangement (invalid: none pending)
+    unsigned arrange_mask_ = 0;    // its directions
+    reader::ZoneRef arranged_from_;
+    std::vector<uint32_t> arranged_;       // arranged tracks, top to bottom
+    std::vector<uint8_t> track_arranged_;  // per track: in arranged_
+    uint64_t arrange_serial_ = 0;          // changes with arranged_ (layout signature)
     // Tracks with flow points ("all flows in view"), refreshed at a bounded rate.
     std::vector<uint32_t> flow_tracks_;
     size_t flow_tracks_n_ = ~size_t(0), flow_tracks_pts_ = 0;

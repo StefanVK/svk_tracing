@@ -83,6 +83,7 @@ std::string Timeline::fiber_label(uint32_t ti) const {
 
 bool Timeline::expand_fiber_group_of(uint32_t ti) {
     if (ti >= m_.tracks().size() || m_.track(ti).stream >= groups_.size()) return false;
+    if (is_arranged(ti)) return false;  // laid out in the arranged section
     GroupState& g = groups_[m_.track(ti).stream];
     auto it = g.fiber_life.find(ti);
     if (it == g.fiber_life.end() || it->second.group >= g.fiber_groups.size()) {
@@ -271,6 +272,7 @@ void Timeline::request_related(RelatedDirection d) {
 }
 
 bool Timeline::related_busy() const {
+    if (arrange_pending()) return true;
     for (const RelatedState& s : related_)
         if (s.active && (!s.cur.done() || s.refreshing)) return true;
     return false;
@@ -320,6 +322,72 @@ void Timeline::update_related(double budget_ms) {
             s.done_ns = monotonic_ns();
         }
     }
+    apply_arrangement();
+}
+
+void Timeline::arrange_related() {
+    if (!selected_.valid() || !m_.resolve(selected_)) return;
+    if (!(related_mask_ & 7u))
+        set_related_mask(1u << int(RelatedDirection::Preceding) | 1u << int(RelatedDirection::Following));
+    arrange_ref_ = selected_;
+    arrange_mask_ = related_mask_;
+    for (int k = 0; k < 3; ++k)
+        if (arrange_mask_ & (1u << k)) request_related(RelatedDirection(k));
+}
+
+void Timeline::clear_arrangement() {
+    arrange_ref_ = {};
+    for (uint32_t ti : arranged_)
+        if (ti < track_arranged_.size()) track_arranged_[ti] = 0;
+    arranged_.clear();
+    arranged_from_ = {};
+    ++arrange_serial_;
+    layout_dirty_ = true;
+}
+
+void Timeline::apply_arrangement() {
+    if (!arrange_ref_.valid()) return;
+    if (!(selected_ == arrange_ref_)) {  // the selection changed before the searches finished
+        arrange_ref_ = {};
+        return;
+    }
+    for (int k = 0; k < 3; ++k) {
+        if (!(arrange_mask_ & (1u << k))) continue;
+        const RelatedState& s = related_[k];
+        if (!s.active || !(s.cur.start() == arrange_ref_) || !s.cur.done()) return;  // not yet
+    }
+    const ZoneRef sel = arrange_ref_;
+    arrange_ref_ = {};
+    const auto& tracks = m_.tracks();
+    if (sel.track >= tracks.size()) return;
+    // Sort key of a track: timeline time of its first related zone; the selection's own track sits at the selection.
+    std::unordered_map<uint32_t, int64_t> first;
+    auto note = [&](const ZoneRef& r) {
+        if (r.track >= tracks.size() || r.track == sel.track) return;
+        const int64_t t = m_.stream(m_.track(r.track).stream).to_timeline(r.begin);
+        auto [it, added] = first.try_emplace(r.track, t);
+        if (!added) it->second = std::min(it->second, t);
+    };
+    for (int k = 0; k < 3; ++k)
+        if (arrange_mask_ & (1u << k))
+            for (const RelatedZone& z : related_[k].cur.zones()) note(z.ref);
+    first[sel.track] = m_.stream(m_.track(sel.track).stream).to_timeline(sel.begin);
+    std::vector<std::pair<int64_t, uint32_t>> order;
+    order.reserve(first.size());
+    for (const auto& [ti, t] : first) order.emplace_back(t, ti);
+    std::sort(order.begin(), order.end());
+    for (uint32_t ti : arranged_)
+        if (ti < track_arranged_.size()) track_arranged_[ti] = 0;
+    arranged_.clear();
+    if (track_arranged_.size() < tracks.size()) track_arranged_.resize(tracks.size(), 0);
+    for (const auto& [t, ti] : order) {
+        arranged_.push_back(ti);
+        track_arranged_[ti] = 1;
+    }
+    arranged_from_ = sel;
+    ++arrange_serial_;
+    layout_dirty_ = true;
+    reveal_track_ = sel.track;  // its rows moved: scroll the selection back into view
 }
 
 const std::vector<uint64_t>& Timeline::flows_of(const ZoneRef& ref) {
@@ -421,6 +489,10 @@ void Timeline::ensure_groups() {
         user_navigated_ = false;
         auto_fit_ = true;
         layout_dirty_ = true;
+        arrange_ref_ = arranged_from_ = {};
+        arranged_.clear();
+        track_arranged_.clear();
+        ++arrange_serial_;
     }
     while (groups_.size() < ns) {
         order_.push_back(static_cast<uint32_t>(groups_.size()));
@@ -643,6 +715,7 @@ uint64_t Timeline::layout_signature() const {
     }
     mix(uint64_t(settings.show_empty_tracks) | uint64_t(settings.max_depth_shown) << 1 |
         uint64_t(settings.fiber_group_auto_open) << 33);
+    mix(arrange_serial_);
     for (float f : {lane_h_, header_h_, proc_h_, frame_h_, counter_h_}) mix(uint64_t(std::lround(f * 16)));
     return h;
 }
@@ -666,6 +739,50 @@ void Timeline::build_layout() {
     rows_.clear();
     float y = 0;
     const float gap = std::round(lane_h_ * 0.3f);
+    // A track as a header row and one row holding all its lanes (depth lanes, then the overflow rows), of which only
+    // the visible lanes are drawn. Thread and custom tracks in their process; any track in the arranged section.
+    auto add_track = [&](uint32_t si, uint32_t ti, bool arranged) {
+        const Track& t = m_.track(ti);
+        TrackGeom& tg = geom_[ti];
+        tg.frame = layout_gen_;
+        rows_.push_back(Row{RowType::TrackHeader, y, header_h_, si, ti, arranged ? 1 : 0, 0});
+        tg.header_y = y + header_h_ * 0.5f;
+        y += header_h_;
+        tg.lanes_y = y;
+        if (track_collapsed_[ti]) {
+            tg.lanes = 0;
+            tg.overflow = 0;
+            tg.collapsed = true;
+            return;
+        }
+        tg.collapsed = false;
+        const uint32_t nl = depth_rows(t);
+        // With a depth limit the overflow rows are hidden too (they are counted in the "+N deeper" hint).
+        const uint32_t n_over = settings.max_depth_shown > 0 ? 0 : static_cast<uint32_t>(t.overflow_lanes().size());
+        tg.lanes = nl;
+        tg.overflow = n_over;
+        if (nl + n_over > 0) {
+            rows_.push_back(Row{RowType::Lanes, y, lane_h_ * float(nl + n_over), si, ti, int32_t(nl), nl + n_over});
+            y += lane_h_ * float(nl + n_over);
+        }
+        rows_.push_back(Row{RowType::Gap, y, 3, si, ti, 0, 0});
+        y += 3;
+    };
+    // Arranged section: the tracks of the related zones in flow order (hidden processes stay hidden).
+    if (!arranged_.empty()) {
+        const size_t hdr = rows_.size();
+        for (uint32_t ti : arranged_) {
+            if (ti >= m_.tracks().size()) continue;
+            const uint32_t si = m_.track(ti).stream;
+            if (si >= groups_.size() || !groups_[si].visible) continue;
+            if (rows_.size() == hdr) {
+                rows_.push_back(Row{RowType::ArrangeHeader, y, header_h_, si, 0, 0, 0});
+                y += header_h_;
+            }
+            add_track(si, ti, true);
+        }
+        if (rows_.size() > hdr) y += gap * 2;
+    }
     for (uint32_t si : order_) {
         if (si >= m_.streams().size()) continue;
         GroupState& g = groups_[si];
@@ -689,41 +806,18 @@ void Timeline::build_layout() {
             rows_.push_back(Row{RowType::FrameSet, y, frame_h_, si, i, 0, 0});
             y += frame_h_;
         }
-        // Thread (and custom) tracks: a header row and one row holding all their lanes (depth lanes, then the
-        // overflow rows), of which only the visible lanes are drawn.
+        // Thread (and custom) tracks, except those in the arranged section.
         for (uint32_t ti : g.thread_tracks) {
             const Track& t = m_.track(ti);
-            if (t.is_fiber()) continue;
+            if (t.is_fiber() || is_arranged(ti)) continue;
             if (!settings.show_empty_tracks && !track_has_data(t)) {
                 geom_[ti].frame = 0;
                 continue;
             }
-            TrackGeom& tg = geom_[ti];
-            tg.frame = layout_gen_;
-            rows_.push_back(Row{RowType::TrackHeader, y, header_h_, si, ti, 0, 0});
-            tg.header_y = y + header_h_ * 0.5f;
-            y += header_h_;
-            tg.lanes_y = y;
-            if (track_collapsed_[ti]) {
-                tg.lanes = 0;
-                tg.overflow = 0;
-                tg.collapsed = true;
-                continue;
-            }
-            tg.collapsed = false;
-            const uint32_t nl = depth_rows(t);
-            // With a depth limit the overflow rows are hidden too (they are counted in the "+N deeper" hint).
-            const uint32_t n_over = settings.max_depth_shown > 0 ? 0 : static_cast<uint32_t>(t.overflow_lanes().size());
-            tg.lanes = nl;
-            tg.overflow = n_over;
-            if (nl + n_over > 0) {
-                rows_.push_back(Row{RowType::Lanes, y, lane_h_ * float(nl + n_over), si, ti, int32_t(nl), nl + n_over});
-                y += lane_h_ * float(nl + n_over);
-            }
-            rows_.push_back(Row{RowType::Gap, y, 3, si, ti, 0, 0});
-            y += 3;
+            add_track(si, ti, false);
         }
-        // Fibers: a header row per group (alive-count strip), then the packed rows of the expanded groups.
+        // Fibers: a header row per group (alive-count strip), then the packed rows of the expanded groups (arranged
+        // fibers leave a gap in their row).
         pack_fibers(si, g);
         if (!g.fiber_groups.empty()) {
             const float hdr_y = y;

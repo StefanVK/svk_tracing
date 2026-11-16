@@ -637,6 +637,115 @@ TEST_CASE("headless UI: related-zone highlights stay on across selections, sever
     CHECK(draw_data_finite());
 }
 
+TEST_CASE("headless UI: arranging related tracks puts them on top in flow order") {
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    // w5 -> w2 (selected) -> w6 -> w3 -> fiber, with unrelated work on main and w4 in between (track order: main, w2,
+    // w3, w4, w5, w6, fiber).
+    const uint64_t F = P::make_flow_id(1, 41), G = P::make_flow_id(1, 42), H = P::make_flow_id(1, 43),
+                   K = P::make_flow_id(1, 44);
+    Builder b = r3_stream();
+    for (uint64_t t = 2; t <= 6; ++t) b.track(t, P::TrackKind::Thread, "w" + std::to_string(t), t);
+    b.track(0x100, P::TrackKind::Fiber, "coro", 0, 1, 7000);
+    auto events = [&](uint64_t track, uint64_t tb, uint64_t te, const svkt::test::Flows& fl) {
+        b.begin_events(track);
+        b.zone(1, 0, 1, 0, tb, te, fl);
+        b.end_events();
+    };
+    events(1, 50, 9000, {});
+    events(4, 60, 9000, {});
+    events(5, 100, 500, {{1, F}});
+    events(2, 1000, 2000, {{3, F}, {1, G}});
+    events(6, 3000, 4000, {{3, G}, {1, H}});
+    events(3, 5000, 6000, {{3, H}, {1, K}});
+    events(0x100, 7000, 8000, {{3, K}});
+    r3_feed(app, b);
+    for (int i = 0; i < 3; ++i) frame(app);
+    TraceModel& m = app.model();
+    Timeline& tl = app.timeline();
+    auto ref_on = [&](uint64_t id, int64_t t) {
+        const Track* tr = m.find_track(0, id);
+        REQUIRE(tr);
+        const ZoneRef r = m.zone_at(tr->index, t, 0);
+        REQUIRE(r.valid());
+        return r;
+    };
+    const ZoneRef zmain = ref_on(1, 60), z4 = ref_on(4, 70), z5 = ref_on(5, 200), z2 = ref_on(2, 1500),
+                  z6 = ref_on(6, 3500), z3 = ref_on(3, 5500), zf = ref_on(0x100, 7500);
+    auto y_of = [&](const ZoneRef& r) {
+        ImVec2 p;
+        REQUIRE(tl.screen_pos_of(r, p));
+        return p.y;
+    };
+    auto settle = [&] {
+        for (int i = 0; i < 5; ++i) frame(app);
+    };
+    tl.fit_all(false);
+    settle();
+    CHECK(y_of(zmain) < y_of(z2));
+    CHECK(y_of(z2) < y_of(z5));
+
+    // No highlight on: arranging turns on preceding + following and waits for both searches.
+    tl.select(z2, false);
+    tl.arrange_related();
+    CHECK(tl.arrange_pending());
+    CHECK(tl.related_busy());
+    settle();
+    CHECK_FALSE(tl.arrange_pending());
+    CHECK(tl.related_mask() == 3u);
+    const std::vector<uint32_t> want = {z5.track, z2.track, z6.track, z3.track, zf.track};
+    CHECK(tl.arranged_tracks() == want);
+    CHECK(tl.arranged_from() == z2);
+    const float y5 = y_of(z5), y2 = y_of(z2), y6 = y_of(z6), y3 = y_of(z3), yf = y_of(zf);
+    CHECK(y5 < y2);
+    CHECK(y2 < y6);
+    CHECK(y6 < y3);
+    CHECK(y3 < yf);
+    CHECK(yf < y_of(zmain));  // unrelated tracks follow, in their process
+    CHECK(y_of(zmain) < y_of(z4));
+    // Flow arrows anchor at the arranged rows.
+    const auto anchors = tl.flow_anchors(G);
+    REQUIRE(anchors.size() == 2);
+    CHECK(anchors[0].pos.y == doctest::Approx(y2));
+    CHECK(anchors[1].pos.y == doctest::Approx(y6));
+
+    // A snapshot: another selection keeps it.
+    tl.select(zmain, false);
+    settle();
+    CHECK(tl.arranged_tracks() == want);
+    // A selection change before the searches finish cancels the request.
+    tl.select(z6, false);
+    tl.arrange_related();
+    tl.select(z4, false);
+    settle();
+    CHECK_FALSE(tl.arrange_pending());
+    CHECK(tl.arranged_tracks() == want);
+    // Arranging again replaces it.
+    tl.select(z6, false);
+    tl.arrange_related();
+    settle();
+    const std::vector<uint32_t> want6 = {z5.track, z2.track, z6.track, z3.track, zf.track};
+    CHECK(tl.arranged_tracks() == want6);  // the same chain, now anchored at w6
+    CHECK(tl.arranged_from() == z6);
+    tl.set_related_mask(1u << int(RelatedDirection::Following));
+    tl.arrange_related();
+    settle();
+    const std::vector<uint32_t> fol6 = {z6.track, z3.track, zf.track};
+    CHECK(tl.arranged_tracks() == fol6);
+    CHECK(y_of(z6) < y_of(zmain));
+    CHECK(y_of(zmain) < y_of(z2));  // back in its process
+
+    tl.clear_arrangement();
+    settle();
+    CHECK(tl.arranged_tracks().empty());
+    CHECK(y_of(zmain) < y_of(z2));
+    CHECK(y_of(z2) < y_of(z3));
+    CHECK(y_of(z3) < y_of(z6));
+    CHECK(draw_data_finite());
+}
+
 TEST_CASE("headless UI: concurrent fibers are grouped by function and never share a row") {
     Headless h;
     AppOptions ao;

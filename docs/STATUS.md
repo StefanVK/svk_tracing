@@ -3,7 +3,7 @@
 Written at the end of round 5 (round 5 was cut short; committed
 as 487615b). Toolchain update 2026-11-15: see section 8. Related zones (viewer feature,
 branch `related-flows`, 2026-11-16): section 9. Fiber groups in the viewer (2026-11-16):
-section 10. Read this first in a new session.
+section 10. Arrange tracks by flow (2026-11-17): section 11. Read this first in a new session.
 
 ## 1. What exists
 
@@ -303,3 +303,27 @@ Please confirm or change them.
   index; the strip counts alive, not running, fibers); grouping by parent fiber; a compact
   one-line-per-fiber mode for expanded groups of hundreds; Statistics / Find still group
   fiber slices by the cut-off track name.
+
+## 11. Arrange tracks by flow in the viewer (2026-11-17)
+
+* Requested: with dozens of threads and hundreds of fibers, following a flow
+  meant a lot of vertical scrolling. "arrange tracks" (Selection panel next to the related
+  buttons, key R, zone context menu, View menu; Shift+R or the section's "clear" undoes it)
+  moves every track holding a zone of the highlighted related directions (preceding +
+  following, turned on, when none is) into a "by flow: NAME" section at the top of the
+  timeline: threads and fibers of any process, ordered by their first related zone, the
+  selection's track at the selection (tinted), so earlier hops sit above it and the next
+  hop right below. DESIGN 4 "Arrange by flow".
+* A snapshot on purpose: later selections and live data do not reorder it (rows would jump
+  under the mouse); arranging again replaces it. Applied when the searches finish; a
+  selection change before that cancels it. Arranged fibers leave a gap in their packed fiber
+  row; hidden processes stay hidden. `svkt_viewer --screenshot ... --focus NAME
+  [--related ...] --arrange`.
+* Tests: headless UI test "arranging related tracks puts them on top in flow order" (thread
+  chain with a fiber hop and unrelated tracks between them: order, arrow anchors, snapshot,
+  cancel, re-arrange, following only, clear). Verified (VS 2026, Release): 0 warnings outside
+  `_deps`, viewer tests 27/27, ctest -R viewer 4/4, screenshots of the async_pipeline example
+  with 16 pool threads (the four tracks of a `detect` chain on top). Not verified: a live
+  session, the user's real trace.
+* Possible follow-ups, not done: hide the unrelated tracks while arranged; keep the arrangement
+  in sync with the selection (an option, at the cost of rows moving); order processes too.

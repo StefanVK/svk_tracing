@@ -329,6 +329,10 @@ void App::handle_shortcuts() {
     }
     if (ImGui::IsKeyPressed(ImGuiKey_L, false)) tl.follow_live = !tl.follow_live;
     if (ImGui::IsKeyPressed(ImGuiKey_G, false)) tl.settings.all_flows_in_view = !tl.settings.all_flows_in_view;
+    if (ImGui::IsKeyPressed(ImGuiKey_R, false)) {
+        if (io.KeyShift) tl.clear_arrangement();
+        else tl.arrange_related();
+    }
     if (ImGui::IsKeyPressed(ImGuiKey_Z, false) && tl.has_range()) tl.zoom_to(tl.range_begin(), tl.range_end(), true);
     if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
         tl.clear_range();
@@ -379,6 +383,9 @@ void App::draw_menu_bar() {
             tl.zoom_to(tl.range_begin(), tl.range_end(), true);
         ImGui::Separator();
         ImGui::MenuItem("All flows in view", "G", &tl.settings.all_flows_in_view);
+        if (ImGui::MenuItem("Arrange related tracks", "R", false, tl.selected().valid())) tl.arrange_related();
+        if (ImGui::MenuItem("Clear arrangement", "Shift+R", false, !tl.arranged_tracks().empty()))
+            tl.clear_arrangement();
         ImGui::MenuItem("Fiber slices on threads", nullptr, &tl.settings.show_fiber_slices);
         ImGui::MenuItem("Show empty tracks", nullptr, &tl.settings.show_empty_tracks);
         ImGui::Separator();
@@ -593,6 +600,7 @@ void App::draw_dialogs() {
                 {"Ctrl + drag process header", "adjust that process's time offset"},
                 {"Click track / process label", "collapse / expand"},
                 {"F / L / G / Z / Esc", "fit all / follow live / all flows / zoom to range / clear"},
+                {"R / Shift+R", "arrange the tracks of the selection's related zones at the top / clear"},
                 {"W S A D, arrows", "zoom and pan with the keyboard"},
                 {"Ctrl+O / Ctrl+S / Ctrl+F", "open / save session / find"},
                 {"Drop .svkt files", "open them"},
