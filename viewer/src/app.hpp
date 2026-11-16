@@ -112,6 +112,7 @@ private:
     void draw_sources_panel();
     void draw_bottom_panel();
     void draw_selection_panel();
+    void draw_related_list(const reader::ZoneRef& ref);
     void draw_stats_panel();
     void draw_messages_panel();
     void draw_find_panel();
@@ -166,6 +167,13 @@ private:
         uint64_t built_ns = 0;
         std::vector<std::vector<reader::ResolvedFlowPoint>> chains;
     } sel_chains_;
+    struct RelList {  // the highlighted related zones in time order (draw_related_list)
+        int dir = -1;
+        uint64_t serial = 0, sig = 0, built_ns = 0;  // RelatedState::serial, stream offsets signature, build time
+        size_t n = 0;
+        std::vector<int64_t> begin_tl;
+        std::vector<uint32_t> order;
+    } rel_list_;
 
     // UI state
     bool show_sources_ = true, show_bottom_ = true;

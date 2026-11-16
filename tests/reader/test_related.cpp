@@ -1,0 +1,357 @@
+// Related zones (related.hpp): preceding / following / connected over nesting and flow arrows.
+#include "builder.hpp"
+
+#include <doctest/doctest.h>
+#include <svkt/reader/model.hpp>
+#include <svkt/reader/platform.hpp>
+#include <svkt/reader/related.hpp>
+
+#include <algorithm>
+#include <string>
+#include <vector>
+
+using namespace svkt::reader;
+using svkt::test::Builder;
+namespace P = svkt::proto;
+
+namespace {
+
+constexpr uint64_t kReal = 1700000000000000000ull;
+
+Builder rel_preamble() {
+    Builder b;
+    b.hello(1, 1.0, "rel-domain");
+    b.clock(1000, 1000, kReal + 1000);
+    b.clock(1000000000000ull, 1000000000000ull, kReal + 1000000000000ull);
+    b.str(1, "z");
+    b.loc(1, 1, 0, 0, 10, 0, 1);
+    b.track(100, P::TrackKind::Thread, "main", 1);
+    b.track(200, P::TrackKind::Thread, "worker", 2);
+    b.track(900, P::TrackKind::Fiber, "coro", 0, 200);
+    return b;
+}
+
+void ingest(TraceModel& m, const Builder& b) {
+    SourceId s = m.add_manual_source("test");
+    m.feed(s, 0, b.out.data(), b.out.size());
+    m.end_manual_source(s);
+    m.ingest_all();
+}
+
+uint32_t T(const TraceModel& m, uint64_t id) {
+    const Track* t = m.find_track(0, id);
+    REQUIRE(t != nullptr);
+    return t->index;
+}
+
+// Zones as "track:begin" strings, sorted (discovery order is breadth first, not part of the contract).
+std::vector<std::string> names(const TraceModel& m, const std::vector<RelatedZone>& zs) {
+    std::vector<std::string> v;
+    for (const RelatedZone& z : zs)
+        v.push_back(std::to_string(m.track(z.ref.track).id) + ":" + std::to_string(z.ref.begin));
+    std::sort(v.begin(), v.end());
+    return v;
+}
+std::vector<std::string> S(std::vector<std::string> v) {
+    std::sort(v.begin(), v.end());
+    return v;
+}
+
+const uint64_t F1 = P::make_flow_id(1, 1), F2 = P::make_flow_id(1, 2), F3 = P::make_flow_id(1, 3),
+               F4 = P::make_flow_id(1, 4), F5 = P::make_flow_id(1, 5), F6 = P::make_flow_id(1, 6);
+
+// main:   A [1000,2000] > B [1100,1200] (begin F1)          E [5000,6000] (end F2) > G [5100,5200]
+// worker: C [3000,4000] > D [3100,3500] (end F1, begin F2), S [3600,3700]          H [7000,8000]
+// main:   P [9000,9100] (begin F3);  F3 step at 9500 on worker outside any zone (unbound);  worker: Q [9600,9700]
+//         (standalone end F3 at 9650)
+// main:   W [9800,9950] (begin F4);  fiber: K [10000,10500] (end F4, the waker flow of a resumed coroutine)
+// main:   X [20000,20100] (begin F5, end F6);  worker: Y [21000,21100] (end F5, begin F6): a cycle
+Builder pipeline() {
+    Builder b = rel_preamble();
+    b.begin_events(100);
+    b.zone(1, 1, 1, 0, 1100, 1200, {{1, F1}});
+    b.zone(1, 0, 1, 0, 1000, 2000);
+    b.zone(1, 1, 1, 0, 5100, 5200);
+    b.zone(1, 0, 1, 0, 5000, 6000, {{3, F2}});
+    b.zone(1, 0, 1, 0, 9000, 9100, {{1, F3}});
+    b.zone(1, 0, 1, 0, 9800, 9950, {{1, F4}});
+    b.zone(1, 0, 1, 0, 20000, 20100, {{1, F5}, {3, F6}});
+    b.end_events();
+    b.begin_events(200);
+    b.zone(1, 1, 1, 0, 3100, 3500, {{3, F1}, {1, F2}});
+    b.zone(1, 1, 1, 0, 3600, 3700);
+    b.zone(1, 0, 1, 0, 3000, 4000);
+    b.zone(1, 0, 1, 0, 7000, 8000);
+    b.flow(2, F3, 9500);
+    b.zone(1, 0, 1, 0, 9600, 9700);
+    b.flow(3, F3, 9650);
+    b.zone(1, 0, 1, 0, 21000, 21100, {{3, F5}, {1, F6}});
+    b.end_events();
+    b.begin_events(900);
+    b.zone(1, 0, 1, 0, 10000, 10500, {{3, F4}});
+    b.end_events();
+    return b;
+}
+
+}  // namespace
+
+TEST_CASE("related: preceding / following follow nesting one way and flows transitively") {
+    TraceModel m;
+    ingest(m, pipeline());
+    const uint32_t main = T(m, 100), worker = T(m, 200);
+    const ZoneRef A{main, 0, 1000}, B{main, 1, 1100}, E{main, 0, 5000}, G{main, 1, 5100};
+    REQUIRE(m.resolve(B));
+    REQUIRE(m.resolve(G));
+
+    // B -> (F1) D -> (F2) E > G. Not C (D's parent) and not S (D's sibling).
+    RelatedSearch s;
+    s.reset(m, B, RelatedDirection::Following);
+    CHECK(s.run(m));
+    CHECK(names(m, s.zones()) == S({"200:3100", "100:5000", "100:5100"}));
+    CHECK(s.flows() == std::vector<uint64_t>{F1, F2});
+    CHECK_FALSE(s.truncated());
+
+    // A's descendants lead into the same chain.
+    CHECK(names(m, related_zones(m, A, RelatedDirection::Following)) ==
+          S({"100:1100", "200:3100", "100:5000", "100:5100"}));
+
+    // G <- E (parent) <- (F2) D <- C (parent), D <- (F1) B <- A (parent). Not S, not E's other descendants.
+    CHECK(names(m, related_zones(m, G, RelatedDirection::Preceding)) ==
+          S({"100:5000", "200:3100", "200:3000", "100:1100", "100:1000"}));
+    CHECK(names(m, related_zones(m, E, RelatedDirection::Preceding)) ==
+          S({"200:3100", "200:3000", "100:1100", "100:1000"}));
+
+    // Connected from G adds S (a descendant of C) but nothing unrelated (H, P, ...).
+    CHECK(names(m, related_zones(m, G, RelatedDirection::Connected)) ==
+          S({"100:5000", "200:3100", "200:3000", "200:3600", "100:1100", "100:1000"}));
+
+    // An unrelated zone has no related zones.
+    CHECK(related_zones(m, ZoneRef{worker, 0, 7000}, RelatedDirection::Connected).empty());
+    // A stale reference yields nothing (and does not crash).
+    CHECK(related_zones(m, ZoneRef{worker, 0, 7001}, RelatedDirection::Connected).empty());
+    CHECK(related_zones(m, ZoneRef{}, RelatedDirection::Following).empty());
+}
+
+TEST_CASE("related: unbound points are skipped, fibers take part, cycles terminate") {
+    TraceModel m;
+    ingest(m, pipeline());
+    const uint32_t main = T(m, 100), worker = T(m, 200), fiber = T(m, 900);
+    // F3: begin in P, step outside any zone, end in Q: P and Q stay connected.
+    CHECK(names(m, related_zones(m, ZoneRef{main, 0, 9000}, RelatedDirection::Following)) == S({"200:9600"}));
+    CHECK(names(m, related_zones(m, ZoneRef{worker, 0, 9600}, RelatedDirection::Preceding)) == S({"100:9000"}));
+    // F4: the waker flow into a coroutine on its fiber track.
+    CHECK(names(m, related_zones(m, ZoneRef{main, 0, 9800}, RelatedDirection::Following)) == S({"900:10000"}));
+    CHECK(names(m, related_zones(m, ZoneRef{fiber, 0, 10000}, RelatedDirection::Preceding)) == S({"100:9800"}));
+    // F5 / F6 form a cycle X -> Y -> X.
+    for (RelatedDirection d : {RelatedDirection::Preceding, RelatedDirection::Following, RelatedDirection::Connected}) {
+        RelatedSearch s;
+        s.reset(m, ZoneRef{main, 0, 20000}, d);
+        CHECK(s.run(m));
+        CHECK(names(m, s.zones()) == S({"200:21000"}));
+        CHECK(s.flows().size() == 2);
+    }
+}
+
+TEST_CASE("related: resumable in small steps, bounded by the zone limit") {
+    TraceModel m;
+    ingest(m, pipeline());
+    const ZoneRef A{T(m, 100), 0, 1000};
+    RelatedSearch full;
+    full.reset(m, A, RelatedDirection::Connected);
+    full.run(m);
+    RelatedSearch step;
+    step.reset(m, A, RelatedDirection::Connected);
+    size_t calls = 0;
+    while (!step.run(m, 1)) ++calls;
+    CHECK(calls > 2);
+    CHECK(names(m, step.zones()) == names(m, full.zones()));
+    CHECK(step.flows() == full.flows());
+
+    // A parent with 50 children: the limit stops the search and reports truncation.
+    Builder b = rel_preamble();
+    b.begin_events(100);
+    for (int i = 0; i < 50; ++i) b.zone(1, 1, 1, 0, 1000 + uint64_t(i) * 10, 1005 + uint64_t(i) * 10);
+    b.zone(1, 0, 1, 0, 1000, 2000);
+    b.end_events();
+    TraceModel m2;
+    ingest(m2, b);
+    const ZoneRef parent{T(m2, 100), 0, 1000};
+    bool truncated = false;
+    CHECK(related_zones(m2, parent, RelatedDirection::Following, 10, &truncated).size() == 10);
+    CHECK(truncated);
+    CHECK(related_zones(m2, parent, RelatedDirection::Following, 1000, &truncated).size() == 50);
+    CHECK_FALSE(truncated);
+    // A child's preceding zones: just the parent (siblings are not ancestors).
+    CHECK(related_zones(m2, ZoneRef{T(m2, 100), 1, 1100}, RelatedDirection::Preceding).size() == 1);
+}
+
+TEST_CASE("related: open zones nest like closed ones") {
+    Builder b = rel_preamble();
+    const uint64_t F = P::make_flow_id(1, 9);
+    b.begin_events(100);
+    b.zone(1, 0, 1, 0, 1000, 1100, {{1, F}});
+    b.end_events();
+    b.begin_events(200);
+    b.open_zone(1, 0, 1, 0, 2000);
+    b.open_zone(1, 1, 1, 0, 2100);
+    b.flow(3, F, 2150);  // binds to the innermost (open) zone at depth 1
+    b.end_events();
+    TraceModel m;
+    ingest(m, b);
+    const uint32_t worker = T(m, 200);
+    const ZoneRef outer{worker, ZoneRef::kOpenLane, 2000}, inner{worker, ZoneRef::kOpenLane, 2100};
+    REQUIRE(m.resolve(outer));
+    REQUIRE(m.resolve(inner));
+    CHECK(names(m, related_zones(m, outer, RelatedDirection::Following)) == S({"200:2100"}));
+    CHECK(names(m, related_zones(m, inner, RelatedDirection::Preceding)) == S({"200:2000", "100:1000"}));
+    CHECK(names(m, related_zones(m, ZoneRef{T(m, 100), 0, 1000}, RelatedDirection::Following)) == S({"200:2100"}));
+}
+
+TEST_CASE("related: a long outer zone with many children and arrows stays bounded per step") {
+    // 150000 children, each with an arrow to a zone on another thread: Following from the outer zone hits the zone
+    // limit. Each run(1024) call must stay short enough for a UI frame budget even though one expansion (the outer
+    // zone's descendants) is large.
+    constexpr int kN = 150000;
+    Builder b = rel_preamble();
+    b.begin_events(100);
+    for (int i = 0; i < kN; ++i)
+        b.zone(1, 1, 1, 0, 1000 + uint64_t(i) * 10, 1005 + uint64_t(i) * 10,
+               {{1, P::make_flow_id(1, uint64_t(i) + 100)}});
+    b.zone(1, 0, 1, 0, 1000, 1000 + uint64_t(kN) * 10);
+    b.end_events();
+    b.begin_events(200);
+    for (int i = 0; i < kN; ++i)
+        b.zone(1, 0, 1, 0, 1006 + uint64_t(i) * 10, 1009 + uint64_t(i) * 10,
+               {{3, P::make_flow_id(1, uint64_t(i) + 100)}});
+    b.end_events();
+    TraceModel m;
+    ingest(m, b);
+    const ZoneRef outer{T(m, 100), 0, 1000};
+    REQUIRE(m.resolve(outer));
+    for (RelatedDirection d : {RelatedDirection::Following, RelatedDirection::Connected}) {
+        RelatedSearch s;
+        s.reset(m, outer, d);
+        uint64_t worst = 0, total = 0;
+        size_t calls = 0, max_added = 0;
+        while (!s.done()) {
+            const size_t before = s.zones().size();
+            const uint64_t t0 = monotonic_ns();
+            s.run(m, 1024);
+            const uint64_t dt = monotonic_ns() - t0;
+            worst = std::max(worst, dt);
+            total += dt;
+            max_added = std::max(max_added, s.zones().size() - before);
+            ++calls;
+        }
+        // Deterministic form of "bounded per call": every zone added costs at least one work unit (an arrow visit
+        // can add two), so one call adds at most ~2 x 1024; the outer zone's 150000 descendants need many calls.
+        CHECK(max_added <= 2 * 1024 + 2);
+        CHECK(calls >= RelatedSearch::kDefaultMaxZones / (2 * 1024 + 2));
+        CHECK(s.truncated());
+        CHECK(s.zones().size() == RelatedSearch::kDefaultMaxZones);
+        MESSAGE("related: " << (d == RelatedDirection::Following ? "following" : "connected") << " total "
+                            << double(total) / 1e6 << " ms, longest run(1024) " << double(worst) / 1e6 << " ms");
+    }
+    // From one child: just its arrow target (and nothing else).
+    CHECK(related_zones(m, ZoneRef{T(m, 100), 1, 1000 + 500 * 10}, RelatedDirection::Following).size() == 1);
+}
+
+TEST_CASE("related: data ingested between steps, and an open zone that closes mid-search") {
+    const uint64_t Fin = P::make_flow_id(1, 50);
+    TraceModel m;
+    SourceId src = m.add_manual_source("live");
+    auto feed = [&](const Builder& b) {
+        m.feed(src, 0, b.out.data(), b.out.size());
+        m.ingest_all();
+    };
+    // Part 1: an open outer zone on main with 100 closed children; a zone on worker begins a flow that will end in
+    // the outer zone once it closes.
+    Builder b1 = rel_preamble();
+    b1.begin_events(200);
+    b1.zone(1, 0, 1, 0, 500, 600, {{1, Fin}});
+    b1.end_events();
+    b1.begin_events(100);
+    b1.open_zone(1, 0, 1, 0, 1000);
+    for (int i = 0; i < 100; ++i) b1.zone(1, 1, 1, 0, 1100 + uint64_t(i) * 10, 1105 + uint64_t(i) * 10);
+    b1.end_events();
+    feed(b1);
+    const uint32_t main = T(m, 100);
+    const ZoneRef outer_open{main, ZoneRef::kOpenLane, 1000};
+    REQUIRE(m.resolve(outer_open));
+
+    // Following from the open outer zone, one unit per call: the descendant scan is in progress after part 1 ...
+    RelatedSearch fol;
+    fol.reset(m, outer_open, RelatedDirection::Following);
+    for (int i = 0; i < 40; ++i) fol.run(m, 1);
+    CHECK_FALSE(fol.done());
+    // ... and preceding from a child has queued the open outer zone without expanding it yet.
+    RelatedSearch prec;
+    prec.reset(m, ZoneRef{main, 1, 1100}, RelatedDirection::Preceding);
+    prec.run(m, 1);  // starts the child
+    prec.run(m, 1);  // its ancestors: the open outer zone is queued
+    CHECK_FALSE(prec.done());
+
+    // Part 2: 100 more children, then the outer zone closes carrying the end of Fin.
+    Builder b2;
+    b2.begin_events(100);
+    for (int i = 100; i < 200; ++i) b2.zone(1, 1, 1, 0, 1100 + uint64_t(i) * 10, 1105 + uint64_t(i) * 10);
+    b2.zone(1, 0, 1, 0, 1000, 5000, {{3, Fin}});
+    b2.end_events();
+    feed(b2);
+    CHECK_FALSE(m.resolve(outer_open));  // closed: now in depth lane 0
+    REQUIRE(m.resolve(ZoneRef{main, 0, 1000}));
+
+    while (!fol.run(m, 7)) {
+    }
+    // The scan resumed by time: the children of part 2 lie after the resume point and are found too. (The open
+    // start zone keeps its descendant scan bounded by kTimeMax; nothing else is on the track.)
+    CHECK(fol.zones().size() == 200);
+    while (!prec.run(m, 3)) {
+    }
+    // The queued open ref was found again in its depth lane, so its incoming arrow (Fin) was followed.
+    CHECK(names(m, prec.zones()) == S({"100:1000", "200:500"}));
+}
+
+TEST_CASE("related: equal begins in overflow rows, long chains, truncated chains") {
+    Builder b = rel_preamble();
+    // A parent with 20 CROSS_CONTEXT children that all begin at the same time (overflow rows; resume_skip). Ends
+    // 2 us apart: closer ones would be merged as duplicates (1 us tolerance).
+    b.begin_events(100);
+    for (int i = 0; i < 20; ++i)
+        b.zone(1, 1, 1, 0, 2000, 4000 + uint64_t(i) * 2000, {}, {}, P::flags::CrossContext);
+    b.zone(1, 0, 1, 0, 1000, 50000);
+    b.end_events();
+    // A flow whose middle zone A records 100 steps of it (a loop): X -> A (100 points) -> Y.
+    const uint64_t F = P::make_flow_id(1, 77);
+    b.begin_events(200);
+    b.zone(1, 0, 1, 0, 10000, 10100, {{1, F}});
+    b.zone(1, 0, 1, 0, 11000, 13000);
+    for (int i = 0; i < 100; ++i) b.flow(2, F, 11010 + uint64_t(i) * 10);
+    b.zone(1, 0, 1, 0, 14000, 14100, {{3, F}});
+    b.end_events();
+    // A chain longer than kMaxChainPoints (standalone points outside zones).
+    const uint64_t G = P::make_flow_id(1, 78);
+    b.begin_events(200);
+    b.zone(1, 0, 1, 0, 20000, 20100, {{1, G}});
+    for (size_t i = 0; i < RelatedSearch::kMaxChainPoints + 5; ++i) b.flow(2, G, 30000 + uint64_t(i) * 10);
+    b.end_events();
+    TraceModel m;
+    ingest(m, b);
+    const uint32_t main = T(m, 100), worker = T(m, 200);
+
+    RelatedSearch s;
+    s.reset(m, ZoneRef{main, 0, 1000}, RelatedDirection::Following);
+    while (!s.run(m, 1)) {
+    }
+    CHECK(s.zones().size() == 20);
+    for (const RelatedZone& z : s.zones()) CHECK(z.ref.lane < 0);  // all in overflow rows
+
+    CHECK(names(m, related_zones(m, ZoneRef{worker, 0, 10000}, RelatedDirection::Following)) ==
+          S({"200:11000", "200:14000"}));
+    CHECK(names(m, related_zones(m, ZoneRef{worker, 0, 14000}, RelatedDirection::Preceding)) ==
+          S({"200:11000", "200:10000"}));
+
+    bool truncated = false;
+    CHECK(related_zones(m, ZoneRef{worker, 0, 20000}, RelatedDirection::Following, 1000, &truncated).empty());
+    CHECK(truncated);
+}

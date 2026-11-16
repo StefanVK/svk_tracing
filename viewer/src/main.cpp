@@ -53,6 +53,7 @@ struct Options {
     float scale = 0;
     uint32_t streams = 3, threads = 8, fibers = 6;
     bool flows = false;
+    int related = -1;  // --related: highlight the focused zone's related zones (RelatedDirection)
     uint32_t max_depth = 0;
     double wait_s = -1;  // screenshot: extra seconds to render before capturing (default 3 with live sources)
 };
@@ -81,6 +82,7 @@ void usage() {
         "     --focus [NAME]         zoom to a zone (with args) whose name contains NAME, select and hover it\n"
         "     --tab NAME             bottom panel tab: selection|statistics|messages|find|log\n"
         "     --flows                enable 'all flows in view'\n"
+        "     --related prec|fol|all with --focus: highlight its preceding / following / connected zones, fit them\n"
         "     --wait S               keep rendering S seconds before capturing (default 3 s with live sources)\n"
         "  --max-depth N             show at most N depth rows per track (0 = all)\n");
 }
@@ -139,7 +141,14 @@ bool parse_args(int argc, char** argv, Options& o) {
         else if (a == "--show") o.show = true;
         else if (a == "--demo") o.demo = true;
         else if (a == "--flows") o.flows = true;
-        else if (a == "--no-discovery") o.discovery = false;
+        else if (a == "--related" && i + 1 < argc) {
+            const std::string v = argv[++i];
+            o.related = v == "prec" ? 0 : v == "fol" ? 1 : v == "all" ? 2 : -1;
+            if (o.related < 0) {
+                std::fprintf(stderr, "--related: expected prec, fol or all\n");
+                return false;
+            }
+        } else if (a == "--no-discovery") o.discovery = false;
         else if (a == "--no-multicast") o.multicast = false;
         else if (a == "--zones") {
             if (!num(o.zones)) return false;
@@ -537,6 +546,42 @@ int run_screenshot(GLFWwindow* window, App& app, const Options& o) {
             std::fprintf(stderr, "screenshot: no zone matches --focus '%s'\n", o.focus.c_str());
         }
     }
+    if (focus.valid() && o.related >= 0) {
+        const auto dir = static_cast<RelatedDirection>(o.related);
+        tl.update_related(0);  // adopt the selection first (a new selection clears the highlight)
+        tl.request_related(dir);
+        tl.set_related_highlight(o.related);
+        while (tl.related_busy()) tl.update_related(1000);
+        // Cost of the search: total, and the longest single step (what one viewer frame can spend beyond its budget).
+        RelatedSearch probe;
+        probe.reset(m, focus, dir);
+        const uint64_t t_rel = monotonic_ns();
+        uint64_t max_step = 0;
+        while (!probe.done()) {
+            const uint64_t t0 = monotonic_ns();
+            probe.run(m, 1024);
+            max_step = std::max(max_step, monotonic_ns() - t0);
+        }
+        const double rel_ms = double(monotonic_ns() - t_rel) / 1e6, step_ms = double(max_step) / 1e6;
+        // Fit the view to the focused zone and everything related to it.
+        int64_t a = kTimeMax, b = kTimeMin;
+        auto extend = [&](const ZoneRef& r, int64_t end) {
+            const Stream& st = m.stream(m.track(r.track).stream);
+            a = std::min(a, st.to_timeline(r.begin));
+            b = std::max(b, end == kTimeMax ? m.timeline_now() : st.to_timeline(end));
+        };
+        if (const Zone* fz = m.resolve(focus)) extend(focus, fz->end);
+        const RelatedSearch& rs = tl.related(dir).cur;
+        for (const RelatedZone& rz : rs.zones()) extend(rz.ref, rz.end);
+        const int64_t pad = a <= b ? std::max<int64_t>(1000, sat_sub(b, a) / 20) : 1000;
+        if (a <= b) tl.zoom_to(sat_sub(a, pad), sat_add(b, pad), false);
+        std::printf("screenshot: %zu %s zones%s, %zu flow chains (search %.1f ms, longest step %.2f ms)\n",
+                    rs.zones().size(),
+                    o.related == 0   ? "preceding"
+                    : o.related == 1 ? "following"
+                                     : "connected",
+                    rs.truncated() ? " (truncated)" : "", rs.flows().size(), rel_ms, step_ms);
+    }
     if (!o.tab.empty()) {
         const std::string t = to_lower_ascii(o.tab);
         if (t == "statistics" || t == "stats") app.show_tab(App::Tab::Statistics);
@@ -554,7 +599,9 @@ int run_screenshot(GLFWwindow* window, App& app, const Options& o) {
         if (focus.valid() && tl.screen_pos_of(focus, mouse)) have_mouse = true;
         render_frame(window, app, have_mouse ? &mouse : nullptr, &target, o.width, o.height);
         // Keep rendering while background jobs (statistics, messages) are still running, up to a bound.
-        if (i >= 8 && !app.stats_job().running() && !app.message_index().building() && !tl.animating()) break;
+        if (i >= 8 && !app.stats_job().running() && !app.message_index().building() && !tl.animating() &&
+            !tl.related_busy())
+            break;
     }
     std::vector<uint8_t> px;
     if (!target.read_rgba(px)) {

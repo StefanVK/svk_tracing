@@ -149,6 +149,11 @@ svkt::export_chrome_json("run.json");                        // Perfetto / chrom
 * **Across processes**: pass the flow id in your own IPC message; `flow_begin` in one
   process and `flow_step`/`flow_end` in another become one arrow chain
   ([examples/multi_process.cpp](examples/multi_process.cpp)).
+* **Whole chains in the viewer**: the Selection panel counts a zone's *preceding* and *following*
+  zones (as in Chrome's trace viewer: ancestors and incoming arrows, descendants and outgoing
+  arrows, transitively, also through coroutine fibers) and highlights them on click.
+  [examples/async_pipeline.cpp](examples/async_pipeline.cpp) shows post / callback chains with a
+  fan-out, a join and a coroutine hop.
 * **C API** for bindings: [include/svkt/svkt_c.h](include/svkt/svkt_c.h).
 
 ### Python

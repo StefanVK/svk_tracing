@@ -1,7 +1,8 @@
 # SVKT status after review round 5
 
 Written at the end of round 5 (round 5 was cut short; committed
-as 487615b). Toolchain update 2026-11-15: see section 8. Read this first in a new session.
+as 487615b). Toolchain update 2026-11-15: see section 8. Related zones (viewer feature,
+branch `related-flows`, 2026-11-16): section 9. Read this first in a new session.
 
 ## 1. What exists
 
@@ -238,3 +239,35 @@ Please confirm or change them.
   in open item 12. Full WSL ctest not re-run.
 * Not re-verified with the new toolchain: VS 2022 + CMake 4.5, full WSL ctest, sanitizers,
   soak/stress runs, benchmark numbers in README (MSVC 19.38, g++-11).
+
+## 9. Related zones in the viewer (2026-11-16, branch `related-flows`)
+
+* Feature requested: Chrome-trace-viewer style *preceding / following* zones
+  (DESIGN 4 "Related zones"). `reader::RelatedSearch` (`src/reader/.../related.hpp`) computes
+  the transitive closure over nesting (ancestors precede, descendants follow) and flow arrows;
+  the Selection panel shows "N preceding / M following / all connected", a click outlines the
+  zones, draws their flow chains and lists them in time order. Works through coroutine fibers
+  (waker flows), which Chrome cannot do for async slices. `svkt_viewer --screenshot ...
+  --focus NAME --related prec|fol|all` for checks.
+* New example `examples/async_pipeline.cpp` (post / callback chains in the style of
+  boost::asynchronous: fan-out, callbacks to a servant, a join, a coroutine hop, publish on
+  an io servant) with a smoke test. Join callback of a frame: 3 preceding, 5 following,
+  10 connected (the whole frame).
+* Review: one adversarial review of search + viewer integration. No crash/UB/hang
+  found; fixed: unbounded per-step work (ancestor walk over 16-bit depths, quadratic arrow
+  visit for a zone with many points of one chain, `zone_flows` of a long zone, descendant
+  enumeration), live refresh without cost backoff and for hidden panels, the list cache key
+  (stale order after a selection change), eviction not restarting a search, queued open
+  zones that close mid-search, shortcut flags on malformed nesting, chain build budget order,
+  overflow in the `--related` view fit; tests extended (ingest between steps, an open zone
+  closing mid-search, equal begins in overflow rows, long and truncated chains, a
+  deterministic per-call bound). The new tests caught one more bug in the fix itself
+  (re-skipping charged to the budget: no progress at `run(m, 1)`), fixed.
+* Verified (VS 2026, Release): 0 warnings; ctest 26/26; reader tests 97 cases; viewer
+  selftest PASS (sweep p95 3.2 ms, unchanged); worst case 150000 children with arrows:
+  longest `run(1024)` 1.3 ms. Not verified: Linux / Docker build of this branch, a live
+  session with the panel open (refresh path is only unit-reasoned).
+* Known semantics (documented in DESIGN): a `TracedPromise` wake-up ends in the innermost
+  zone open at resumption (usually the lifetime zone), so "following" a long-lived coroutine
+  includes all its zones; with `FiberScope` alone the wake-up end is unbound and the chain
+  stops; a join links only the callback that triggered it.

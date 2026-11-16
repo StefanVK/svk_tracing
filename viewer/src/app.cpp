@@ -169,7 +169,7 @@ void App::find(const std::string& query) {
 }
 
 bool App::needs_redraw() const {
-    if (timeline_.animating() || timeline_.follow_live || last_ingest_.pending) return true;
+    if (timeline_.animating() || timeline_.follow_live || last_ingest_.pending || timeline_.related_busy()) return true;
     if (stats_.running() || find_.running() || msgs_.building() || pending_save_frames_ > 0) return true;
     for (const auto& s : synths_)
         if (!s.finished) return true;

@@ -16,6 +16,7 @@
 
 #include <imgui.h>
 #include <svkt/reader/model.hpp>
+#include <svkt/reader/related.hpp>
 
 #include <cstdint>
 #include <string>
@@ -104,6 +105,25 @@ public:
     const reader::ZoneRef& selected() const { return selected_; }
     void select(const reader::ZoneRef& ref, bool reveal);
     void clear_selection() { selected_ = {}; }
+    // Related zones of the selection (reader::RelatedSearch: preceding / following / connected through nesting and
+    // flow arrows). A search starts on request (the Selection panel requests the counts it shows) and runs
+    // time-budgeted inside draw(); a new selection stops them. Live data: a finished search is refreshed in the
+    // background (rate-limited by its cost) and swapped in when done, so counts and highlights do not flicker.
+    struct RelatedState {
+        reader::RelatedSearch cur, next;
+        bool active = false, refreshing = false;
+        uint64_t done_ns = 0;               // when cur finished (0: still running)
+        uint64_t cost_ns = 0, next_cost_ns = 0;  // time spent in run() for cur / next
+        uint64_t serial = 0;                // changes whenever cur is reset or replaced
+    };
+    const RelatedState& related(reader::RelatedDirection d) const { return related_[int(d)]; }
+    void request_related(reader::RelatedDirection d);
+    // Highlights the zones and flow chains of one direction (-1: none); cleared when the selection changes.
+    void set_related_highlight(int dir) { related_hl_ = dir; }
+    int related_highlight() const { return related_hl_; }
+    bool related_busy() const;
+    // Advances the related searches (draw() calls it; tools may call it to finish them).
+    void update_related(double budget_ms);
     bool has_range() const { return range_valid_; }
     int64_t range_begin() const { return range_t0_; }
     int64_t range_end() const { return range_t1_; }
@@ -234,6 +254,8 @@ private:
     void draw_counter(ImDrawList* dl, const Row& r, float y);
     void draw_track_shading(ImDrawList* dl, uint32_t track, float y0, float y1);
     void draw_flows(ImDrawList* dl, float content_top);
+    void draw_related(ImDrawList* dl, float content_top);
+    void sync_related();  // a new selection stops the searches and the highlight
     void draw_flow_chain(ImDrawList* dl, uint64_t id, float content_top, bool highlight);
     void draw_zone_box(ImDrawList* dl, const reader::Zone& z, uint32_t track, int32_t lane_id, float xa, float xb,
                        float y, bool open_zone);
@@ -346,6 +368,9 @@ private:
     uint64_t chain_gen_ = ~0ull;      // flow_generation() of the cached chains
     uint64_t chain_offsets_sig_ = 0;  // per frame
     uint64_t chain_build_ns_ = 0;     // building time spent this frame
+    RelatedState related_[3];
+    reader::ZoneRef related_ref_;  // selection the searches belong to
+    int related_hl_ = -1;
     // Tracks with flow points ("all flows in view"), refreshed at a bounded rate.
     std::vector<uint32_t> flow_tracks_;
     size_t flow_tracks_n_ = ~size_t(0), flow_tracks_pts_ = 0;

@@ -934,6 +934,41 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   Target ≥ 60 fps with ≥ 10 M zones across ≥ 3 processes.
 * **Flows**: arrows for the hovered/selected zone's flows (also across processes);
   toggle "all flows in view".
+* **Related zones** (like Chrome's preceding / following events): the Selection panel
+  shows how many zones precede, follow or are connected to the selected zone, and a
+  click highlights them (outlines plus every flow chain involved) and lists them in
+  time order. `reader::RelatedSearch` (`related.hpp`) computes the transitive closure
+  over two kinds of edges: nesting on a track (ancestors precede, descendants follow)
+  and flow arrows (in `flow_chain` order the previous bound point's zone precedes, the
+  next one follows; points whose zone is not retained are skipped, so the chain stays
+  connected). Preceding / Following follow only their own edge kind from the start
+  zone; Connected follows both from every zone it reaches. Fibers are tracks like any
+  other, so waker flows carry the chain into and out of coroutines.
+  Cost: the search is resumable and work-bounded (about one unit per zone examined,
+  ancestor looked up, flow point read or chain point visited). Each phase of
+  expanding one zone resumes: the scan of its flow points (instead of
+  `zone_flows`), its flow chains one per step, and the scan of its descendants;
+  scans resume by time plus a count of entries with that time (positions change when
+  the model ingests), and re-skipping is not charged, so every call progresses.
+  Ancestors take one lookup per depth lane plus one pass over the overflow rows (wire
+  depths are 16-bit). Not bounded per step: reading one chain (at most 10000 points).
+  Measured worst case (an outer zone with 150000 children, each with an arrow): about
+  1.3 ms per `run(1024)`. Shortcuts: a zone reached as a descendant in a depth lane
+  needs no lookups of its own descendants or ancestors, one reached as an ancestor
+  that contains the zone entirely none of its ancestors; overflow rows and partial
+  containment get no shortcut. A queued open zone that closed meanwhile is found
+  again in its depth lane. Limits: 100000 zones, 10000 points per chain (reported as
+  truncated). Viewer: the Selection panel requests Preceding and Following (counts),
+  Connected on click; searches run for at most 2 ms per frame, restart on eviction
+  (`flow_generation`), and on live data a finished search is re-run in the background
+  at most every max(1 s, 50 x its cost) and swapped in when done.
+  Semantics to know: a waker flow of a `TracedPromise` coroutine ends in the innermost
+  zone open at resumption, usually the coroutine's lifetime zone, so "following" a
+  long-lived coroutine includes all of its zones (open a zone that spans the
+  `co_await` to narrow it). With `FiberScope` alone the wake-up end is recorded at
+  entry, before any zone on the fiber, so it is unbound and the chain stops there.
+  A join (the second of two callbacks starting the next step) links only the callback
+  that did it; record a flow from the other branch to show both.
 * **Details**: hover tooltip (name, duration, track, level, args, flows, file:line);
   selection panel; statistics per name over visible/selected range with filter;
   message log with filter and click-to-jump; find zone by name.
@@ -942,7 +977,9 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   frames while sweeping zoom/pan, print frame-time percentiles, exit non-zero on
   failure. `--open file.svkt`, `--connect host:port` command-line options.
   `--screenshot out.png` renders offscreen (FBO) after loading and writes a PNG
-  (`--focus NAME` selects and hovers a zone, `--flows`, `--view A:B`, `--tab`).
+  (`--focus NAME` selects and hovers a zone, `--flows`, `--view A:B`, `--tab`,
+  `--related prec|fol|all` highlights the focused zone's related zones and fits the view
+  to them).
   `--demo` streams realtime synthetic data. Automated modes never enable discovery.
 * Layout of the code: `svkt_viewer_lib` (all UI logic, no GL/GLFW, unit-tested
   headless with injected input), `svkt_viewer` (GLFW/GL3 shell). Interactive mode

@@ -196,6 +196,75 @@ bool Timeline::screen_pos_of(const ZoneRef& ref, ImVec2& out) const {
     return true;
 }
 
+void Timeline::sync_related() {
+    if (selected_ == related_ref_) return;
+    related_ref_ = selected_;
+    related_hl_ = -1;
+    for (RelatedState& s : related_) s.active = s.refreshing = false;
+}
+
+void Timeline::request_related(RelatedDirection d) {
+    sync_related();
+    RelatedState& s = related_[int(d)];
+    if (s.active || !selected_.valid()) return;
+    s.active = true;
+    s.refreshing = false;
+    s.done_ns = 0;
+    s.cost_ns = 0;
+    ++s.serial;
+    s.cur.reset(m_, selected_, d);
+}
+
+bool Timeline::related_busy() const {
+    for (const RelatedState& s : related_)
+        if (s.active && (!s.cur.done() || s.refreshing)) return true;
+    return false;
+}
+
+void Timeline::update_related(double budget_ms) {
+    sync_related();
+    const uint64_t now = monotonic_ns();
+    const uint64_t deadline = now + uint64_t(budget_ms * 1e6);
+    for (int k = 0; k < 3; ++k) {
+        RelatedState& s = related_[k];
+        if (!s.active) continue;
+        // Eviction / clear: chains and zones may be gone, start over now.
+        if (s.cur.flow_generation() != m_.flow_generation()) {
+            s.cur.reset(m_, selected_, RelatedDirection(k));
+            s.refreshing = false;
+            s.done_ns = 0;
+            s.cost_ns = 0;
+            ++s.serial;
+        }
+        // Live data: late zones bind more flow points. Refresh a finished result in the background, at a rate that
+        // backs off with its measured cost (at most ~2% of the time), and swap it in when done.
+        if (s.done_ns && !s.refreshing && s.cur.data_generation() != m_.data_generation() &&
+            now - s.done_ns >= std::max<uint64_t>(1000000000ull, s.cost_ns * 50)) {
+            s.next.reset(m_, selected_, RelatedDirection(k));
+            s.refreshing = true;
+            s.next_cost_ns = 0;
+        }
+        RelatedSearch& w = s.refreshing ? s.next : s.cur;
+        uint64_t& cost = s.refreshing ? s.next_cost_ns : s.cost_ns;
+        while (!w.done()) {
+            const uint64_t t0 = monotonic_ns();
+            if (t0 >= deadline) break;
+            w.run(m_, 1024);
+            cost += monotonic_ns() - t0;
+        }
+        if (!w.done()) continue;
+        if (s.refreshing) {
+            std::swap(s.cur, s.next);
+            s.cost_ns = s.next_cost_ns;
+            s.refreshing = false;
+            s.done_ns = monotonic_ns();
+            ++s.serial;
+        } else if (!s.done_ns) {
+            s.done_ns = monotonic_ns();
+        }
+    }
+}
+
 const std::vector<uint64_t>& Timeline::flows_of(const ZoneRef& ref) {
     // Flow points are only appended between flow_generation() changes (eviction / clear renumber them). A cached
     // entry is therefore brought up to date by checking just the points added since it was built: live data must

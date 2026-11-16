@@ -207,7 +207,9 @@ void Timeline::draw(const ImVec2& size) {
         const float x = x_of(flash_t_);
         dl->AddLine(ImVec2(x, clip_y0), ImVec2(x, clip_y1), IM_COL32(255, 120, 60, 230), 2.0f);
     }
+    update_related(2.0);
     draw_flows(dl, content_top_screen_);
+    draw_related(dl, content_top_screen_);  // after draw_flows: it resets the per-frame chain build budget
     // Cursor line.
     if (mouse_x_ >= area_x0_ && mouse_x_ < area_x1)
         dl->AddLine(ImVec2(mouse_x_, clip_y0), ImVec2(mouse_x_, clip_y1), IM_COL32(255, 255, 255, 60));
@@ -1279,6 +1281,32 @@ void Timeline::draw_flow_chain(ImDrawList* dl, uint64_t id, float content_top, b
         if (p.bound) dl->AddCircleFilled(ImVec2(p.x, p.y), highlight ? 3.0f : 2.0f, col);
         else dl->AddCircle(ImVec2(p.x, p.y), 4.0f, col, 0, 1.5f);  // "zone not retained"
     }
+}
+
+void Timeline::draw_related(ImDrawList* dl, float content_top) {
+    if (related_hl_ < 0 || related_hl_ > 2 || !related_[related_hl_].active) return;
+    const RelatedSearch& s = related_[related_hl_].cur;
+    // Outlines (with a light fill) of every related zone in view, bounded per frame.
+    constexpr ImU32 kRelCol = IM_COL32(80, 220, 255, 235), kRelFill = IM_COL32(80, 220, 255, 45);
+    const float hy = lane_h_ * 0.5f;
+    const float xmin = area_x0_ - 2, xmax = area_x0_ + area_w_ + 2;
+    size_t drawn = 0;
+    for (const RelatedZone& rz : s.zones()) {
+        if (drawn >= 20000) break;
+        if (rz.ref.track >= m_.tracks().size()) continue;
+        const int64_t off = m_.stream(m_.track(rz.ref.track).stream).display_offset();
+        const float xa = x_of(sat_add(rz.ref.begin, off));
+        const float xb = rz.end == kTimeMax ? x_of(m_.timeline_now()) : x_of(sat_add(rz.end, off));
+        if (xb < xmin || xa > xmax) continue;
+        float y = 0;
+        if (!row_y_for(rz.ref.track, int(rz.depth), rz.ref.lane, content_top, y)) continue;
+        const ImVec2 a(xa - 1, y - hy), b(std::max(xb, xa + 2) + 1, y + hy);
+        dl->AddRectFilled(a, b, kRelFill);
+        dl->AddRect(a, b, kRelCol, 0, 0, 2.0f);
+        ++drawn;
+    }
+    // The flow chains that connect them.
+    for (size_t i = 0; i < s.flows().size() && i < 128; ++i) draw_flow_chain(dl, s.flows()[i], content_top, true);
 }
 
 void Timeline::draw_flows(ImDrawList* dl, float content_top) {
