@@ -14,9 +14,9 @@ as 487615b). Toolchain update 2026-11-15: see section 8. Read this first in a ne
   format), `README.md` (usage and measured performance).
 * Platforms: Windows 11 (MSVC 2026 19.52 with CMake 4.5 as the primary build, MSVC 2022
   19.38 earlier; /W4 /permissive-, warning-clean) and Linux via WSL2 Ubuntu 22.04 (g++-11
-  and g++-12, -Wall -Wextra -Wpedantic, warning-clean). macOS and native Linux hardware
-  untested. Docker (`docker/ci.sh`) is only exercised under WSL, not in a real container;
-  Docker Desktop works on the dev machine since 2026-11-15, so that is now testable (open item 9).
+  and g++-12, -Wall -Wextra -Wpedantic, warning-clean), plus the Docker image (Ubuntu 24.04,
+  g++ 13.3, CMake 3.28, Python 3.12; `docker/ci.sh` passes in a real container since
+  2026-11-15, section 8). macOS and native Linux hardware untested.
 * Harnesses kept in the repo, opt-in and out of CI: `tests/soak/` (CV-application soak
   with ground truth, driver and validators) and `tests/stress/` (concurrency stress for
   sanitizers, hot-path and throughput harnesses). Latency: `bench/switch_latency.cpp`
@@ -93,10 +93,8 @@ See section 7 (final verification log) for the numbers of the last run.
 8. One tracer per DLL/process image (separate copies of the library in two DLLs are not
    supported); Windows concurrent-save tail latency (a save while the app runs shows in the
    p99.9 of the writer threads on the same cores).
-9. **Run the Docker image/CI script in a real container** (never done; Docker Desktop
-   29.9.3 works on the dev machine since 2026-11-15, previously its engine was unresponsive):
-   `docker build -t svkt-linux -f docker/Dockerfile .` then `docker run --rm svkt-linux`.
-   macOS untested; no native-Linux hardware numbers.
+9. Docker image/CI script: passes in a real container since 2026-11-15 (section 8). macOS
+   untested; no native-Linux hardware numbers (every Linux number so far is from the WSL2 VM).
 10. **Triage the stress harness failures** (section 7): either the harness' accounting is
     too strict for records aged out of the last tier / skipped by a failed snapshot copy
     ("snapshot missed N aged M" in the FAIL lines), or `TierCoverage` over-claims under
@@ -111,6 +109,24 @@ See section 7 (final verification log) for the numbers of the last run.
     documented skew residual).
 11. Python client has no chunk pool, so no counterpart to `events_dropped_no_chunk`
     semantics; documented in python/README.md.
+12. **Unexplained latency observations with g++ 13 (Docker image), 2026-11-15** (details in
+    section 8). Not reproduced reliably; not investigated further:
+    * The R2 test case in `svkt_client_pool_tests` ("chunk switch never waits for a
+      descheduled pool-lock holder") failed once in 3 full container ctest runs: one emit of
+      8.76 ms wall time against the 5 ms gate. 30 isolated reruns in the container passed
+      (max emit 54-413 us). The gate measures wall time, so preemption counts.
+    * `svkt_switch_latency --seconds 20 --hold-ms 50 --hogs 4 --cpus 4 --oncpu`: in the
+      container the worst > 1 ms event had 2.3-8.1 ms *on-CPU* in 4 of 5 runs; on WSL
+      (g++-11, same commit, same VM, run back to back) 28 us, 59 us and 1.35 ms in 3 runs.
+      Inside a Hyper-V VM on-CPU time can include host preemption (steal time reads 0), so
+      this needs native Linux or a profiler to settle.
+    * Both environments now show 54-99 events > 1 ms per 20 s run, against <= 2 in the
+      round-5 baseline (tests/stress/README.md): the host was noisier than at baseline time,
+      and the on-CPU numbers above are the part that does not fit that explanation.
+    * `svkt_bench --quick` named zone + 2 args 47.7 ns with g++ 13.3 (one run) against
+      34-37 ns with g++-11/12. Same range as the g++-11 SLP-vectorizer regression
+      (R5-DIFF-CORE-1), whose workaround (`-fno-tree-slp-vectorize`) only applies to GCC < 12:
+      check whether g++ 13 needs it too.
 
 ## 5. Open decisions for the user
 
@@ -153,7 +169,10 @@ Please confirm or change them.
 * Default build and tests: see README (`cmake -S . -B build/x`, `ctest --test-dir build/x -C Release`).
   Windows: `-G "Visual Studio 18 2026" -A x64` needs a CMake 4.x that knows this generator
   (verified with 4.5; 3.23 does not have it).
-  Linux CI script: `docker/ci.sh` (`BUILD=...` to choose the directory).
+  Linux CI script: `docker/ci.sh` (`BUILD=...` to choose the directory). In a container, from
+  the repo root: `docker build -t svkt-linux -f docker/Dockerfile .` then `docker run --rm
+  svkt-linux` (~5 min; `.dockerignore` is an allowlist, so the context is only the sources:
+  add new top-level source directories there).
 * Soak: `tests/soak/README.md` (CV simulation with consumer chaos; fiber ground-truth soak).
 * Stress / sanitizers / hot path / throughput: `tests/stress/README.md`.
 * Lock latency under contention: `svkt_switch_latency --hold-ms 50 --hogs 4 --cpus 4`
@@ -204,5 +223,18 @@ Please confirm or change them.
   regex `\[` -> `\\[` (CMake's string escape ate the backslash, CMake 4 rejects the bare `[`).
 * Verified: `-G "Visual Studio 18 2026" -A x64`, Release, full tree: 0 warnings outside
   `_deps`; ctest 25/25 (`reader_cli_smoke` after the regex fix); Python 105 tests OK (4 skipped).
-* Not re-verified with the new toolchain: VS 2022 + CMake 4.5, WSL builds, Docker container
-  (open item 9), sanitizers, soak/stress, benchmark numbers (README numbers are MSVC 19.38).
+* Docker container (first real-container run; Ubuntu 24.04, g++ 13.3, clang 18 installed but
+  unused, CMake 3.28, Python 3.12.3; image from 9817651 plus the test fix below):
+  * Build warning-clean; ctest 24/24 in 2 of 3 runs (the third: R2 timing gate, open item 12);
+    Python 105 tests OK (1 skipped); viewer selftest PASS; `svkt_bench --quick`: static zone
+    20.7 ns, named zone + 2 args 47.7 ns, 4 writers with demotion + concurrent save p99.99
+    2.3 us, 0 events > 1 ms; `CI OK`.
+  * Python 3.12 exposed a test-harness bug: `test_robustness` "one async exception at any
+    bytecode" got no opcode trace events on the first traced call of a code path (Python
+    3.12.3 behaviour; 3.10/3.11 deliver them), took that for "operation finished before
+    bytecode 1" and stopped with 0 injections. Fixed with one non-injecting warm-up run per
+    operation; passes on 3.11 (Windows) and 3.12 (container). Library code unaffected.
+* WSL Ubuntu 22.04 g++-11.4 at 9817651: client + bench build; `svkt_switch_latency` numbers
+  in open item 12. Full WSL ctest not re-run.
+* Not re-verified with the new toolchain: VS 2022 + CMake 4.5, full WSL ctest, sanitizers,
+  soak/stress runs, benchmark numbers in README (MSVC 19.38, g++-11).

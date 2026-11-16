@@ -384,6 +384,16 @@ class ReentrancyTests(TracerTestCase):
             return local
 
         def inject(name, op, setup=None):
+            # Warm-up: one traced run that never injects. Python 3.12 delivers no opcode events during the first
+            # traced call of a code path, which the loop below would mistake for "op completed before bytecode 1".
+            if setup is not None:
+                setup()
+            st["n"], st["at"] = 0, 0
+            sys.settrace(glob)
+            try:
+                op()
+            finally:
+                sys.settrace(None)
             at = 0
             raised = 0
             while True:
