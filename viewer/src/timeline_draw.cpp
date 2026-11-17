@@ -1494,11 +1494,23 @@ void Timeline::draw_flow_chain(ImDrawList* dl, uint64_t id, float content_top, b
         const P& a = pts[i];
         const P& b = pts[i + 1];
         if (!a.ok || !b.ok) continue;
-        const float d = std::clamp(std::fabs(b.x - a.x) * 0.4f, 15.0f, 120.0f);
-        dl->AddBezierCubic(ImVec2(a.x, a.y), ImVec2(a.x + d, a.y), ImVec2(b.x - d, b.y), ImVec2(b.x, b.y), col, th);
-        // Arrow head pointing into the target.
+        // Handles (hx, hy) at both ends: c1 = a + h, c2 = b - h. The curve's x is monotonic as long as
+        // |hx| <= |dx| (x' at the midpoint is (dx - hx) * 1.5), so it never bends back in time. Shallow links get
+        // horizontal handles (an S curve); steep ones blend toward a straight line (h = (dx, dy) / 3), which keeps
+        // nearly vertical links from wobbling sideways.
+        const float dx = b.x - a.x, dy = b.y - a.y, adx = std::fabs(dx);
+        const float steep = std::clamp((std::fabs(dy) / std::max(adx, 1.0f) - 1.0f) / 3.0f, 0.0f, 1.0f);
+        const float hs = std::min(std::clamp(adx * 0.4f, 15.0f, 120.0f), adx);
+        const float hx = std::copysign(hs + (adx / 3.0f - hs) * steep, dx), hy = dy * steep / 3.0f;
+        dl->AddBezierCubic(ImVec2(a.x, a.y), ImVec2(a.x + hx, a.y + hy), ImVec2(b.x - hx, b.y - hy), ImVec2(b.x, b.y),
+                           col, th);
+        // Arrow head pointing into the target along the curve's end tangent.
         const float s = highlight ? 7.0f : 5.0f;
-        dl->AddTriangleFilled(ImVec2(b.x, b.y), ImVec2(b.x - s, b.y - s * 0.6f), ImVec2(b.x - s, b.y + s * 0.6f), col);
+        const float tl = std::sqrt(hx * hx + hy * hy);
+        const float ux = tl > 1e-3f ? hx / tl : 1.0f, uy = tl > 1e-3f ? hy / tl : 0.0f;
+        const float bx = b.x - ux * s, by = b.y - uy * s, w = s * 0.6f;
+        dl->AddTriangleFilled(ImVec2(b.x, b.y), ImVec2(bx + uy * w, by - ux * w), ImVec2(bx - uy * w, by + ux * w),
+                              col);
         ++stats_.flows;
     }
     for (const P& p : pts) {
