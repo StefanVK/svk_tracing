@@ -998,6 +998,28 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   like thread tracks (header + lanes, process color stripe, process name when there
   are several); their own process skips them, and arranged fibers leave a gap in their
   packed fiber row (the packing does not change). Hidden processes stay hidden.
+* **Track filter** (Sources panel "Threads and fibers"; right-click a track label, a
+  fiber group label or a zone): hundreds of fiber groups and dozens of threads are
+  shown or hidden *by name*: thread and custom tracks by their label (one entry covers
+  every track of that name in every process), fibers by fiber group key. The panel
+  lists every known name (thread names first, then fiber groups, with track and
+  process counts) under a text filter (`ImGuiTextFilter`: case-insensitive substrings,
+  `a, b` matches either, `-c` excludes) and a kind selector; *show / hide listed*
+  apply to all names listed, *only listed* shows them and hides every other name of
+  the selected kind(s). Hidden names are a set, not a per-track flag: a track that
+  arrives later with a hidden name is hidden too, and the set survives a cleared model
+  (reopening a trace keeps the filter); names that appear later are shown, also after
+  *only listed*. The toolbar shows "N names hidden" with *Show all* so that a filter is
+  never forgotten. Layout: hidden tracks get no rows, a hidden fiber group no header
+  row (the fibers section disappears when all of a process's groups are hidden), and
+  `geom_of` reports them as not laid out, so flow arrows and related highlights skip
+  them as for hidden processes; arranged tracks with a hidden name stay hidden.
+  Revealing a zone on a hidden track (Find, related list, Go to fiber) shows its name
+  again: the user asked to go there. Cost: the per-track flags are recomputed in each
+  layout rebuild while any name is hidden (one label per thread, a hash lookup per
+  packed fiber, the group key computed only for fibers of unpacked processes); the
+  name list is rebuilt on data changes, at once while that takes < 1 ms, else at most
+  every max(500 ms, 20 × its cost), and only while the panel is open.
 * **Details**: hover tooltip (name, duration, track, level, args, flows, file:line);
   selection panel; statistics per name over visible/selected range with filter;
   message log with filter and click-to-jump; find zone by name.

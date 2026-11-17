@@ -13,6 +13,19 @@
 
 namespace svkt::viewer {
 
+// A qualified name that fits max_w: leading scopes are dropped first ("..GatewayClient::fetchJson"), the end of a
+// function name being the part that tells fibers apart.
+inline std::string elide_scopes(std::string_view name, float max_w) {
+    std::string out(name);
+    for (int k = 0; k < 16 && ImGui::CalcTextSize(out.c_str()).x > max_w; ++k) {
+        const size_t sep = name.find("::");
+        if (sep == std::string_view::npos || sep + 2 >= name.size()) break;
+        name.remove_prefix(sep + 2);
+        out = ".." + std::string(name);
+    }
+    return out;
+}
+
 // ---- overflow-safe time arithmetic -------------------------------------------------------------------------------
 // Timeline values may span the whole int64 range (corrupt or hostile timestamps saturate to kTimeMin / kTimeMax), so
 // spans, midpoints and pixel <-> ns conversions must never overflow (signed overflow is UB).

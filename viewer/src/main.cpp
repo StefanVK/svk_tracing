@@ -53,8 +53,9 @@ struct Options {
     float scale = 0;
     uint32_t streams = 3, threads = 8, fibers = 6;
     bool flows = false;
-    unsigned related = 0;  // --related: highlighted directions of the focused zone (bit 1 << RelatedDirection)
-    bool arrange = false;  // --arrange: arrange the tracks of its related zones at the top
+    unsigned related = 0;           // --related: highlighted directions of the focused zone (bit 1 << RelatedDirection)
+    bool arrange = false;           // --arrange: arrange the tracks of its related zones at the top
+    std::vector<std::string> hide;  // --hide: hide thread names / fiber groups containing this text
     uint32_t max_depth = 0;
     TimeAxis time_axis = TimeAxis::Relative;
     double wait_s = -1;  // screenshot: extra seconds to render before capturing (default 3 with live sources)
@@ -89,6 +90,7 @@ void usage() {
         "     --arrange              with --focus: arrange the tracks of its related zones (the --related\n"
         "                            directions, else preceding + following) at the top\n"
         "     --wait S               keep rendering S seconds before capturing (default 3 s with live sources)\n"
+        "     --hide TEXT            hide thread names and fiber groups containing TEXT (repeatable)\n"
         "  --max-depth N             show at most N depth rows per track (0 = all)\n"
         "  --time-axis seconds|local|utc  time ruler: seconds from the origin (default) or wall clock\n");
 }
@@ -196,6 +198,10 @@ bool parse_args(int argc, char** argv, Options& o) {
                 std::fprintf(stderr, "invalid --view (expected A:B with 0 <= A < B <= 1)\n");
                 return false;
             }
+        } else if (a == "--hide") {
+            const char* v = next("--hide");
+            if (!v) return false;
+            o.hide.push_back(v);
         } else if (a == "--tab") {
             const char* v = next("--tab");
             if (!v) return false;
@@ -522,6 +528,17 @@ int run_screenshot(GLFWwindow* window, App& app, const Options& o) {
         render_frame(window, app, nullptr, nullptr, o.width, o.height);
     if (!live) tl.set_auto_fit(false);
     tl.settings.all_flows_in_view = o.flows;
+    if (!o.hide.empty()) {
+        size_t n = 0;
+        for (const Timeline::FilterEntry& e : tl.filter_entries())
+            for (const std::string& h : o.hide)
+                if (e.name.find(h) != std::string::npos) {
+                    tl.set_name_hidden(e.fiber, e.name, true);
+                    ++n;
+                    break;
+                }
+        std::printf("screenshot: hid %zu thread names / fiber groups\n", n);
+    }
     // Settle the layout.
     for (int i = 0; i < 2; ++i) render_frame(window, app, nullptr, nullptr, o.width, o.height);
     const int64_t first = m.timeline_first(), last = m.timeline_last();

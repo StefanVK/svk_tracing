@@ -21,7 +21,9 @@
 #include <svkt/reader/wall_clock.hpp>
 
 #include <cstdint>
+#include <set>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -195,6 +197,33 @@ public:
     std::string track_label(uint32_t track) const;
     static constexpr size_t kMaxLabelBytes = 256;
 
+    // ---- track filter (DESIGN 4 "Track filter") ----
+    // Thread (and custom) tracks are hidden by name (their track_label; one name covers every track of that name in
+    // every process), fibers by fiber group key (the group they are shown in). Names stay hidden for tracks that
+    // arrive later and across a cleared model. Hidden tracks are not laid out: flow arrows and related highlights skip
+    // them, as for hidden processes. Revealing a zone on a hidden track (Find, related list) shows its name again.
+    struct FilterEntry {
+        std::string name;
+        bool fiber = false;
+        bool hidden = false;
+        uint32_t tracks = 0;     // threads of this name / fibers of this group, all processes
+        uint32_t processes = 0;  // processes having at least one of them
+    };
+    // Known names (tracks without data only with show_empty_tracks): thread names, then fiber groups, each sorted by
+    // name. Rebuilt on data changes, at a bounded rate once that costs more than 1 ms (at most every max(500 ms, 20 x
+    // its cost)); `hidden` is always current.
+    const std::vector<FilterEntry>& filter_entries();
+    // Changes whenever filter_entries() was rebuilt or a name was hidden / shown.
+    uint64_t filter_version() const { return filter_entries_ns_ * 31 + filter_serial_; }
+    bool name_hidden(bool fiber, std::string_view name) const;
+    void set_name_hidden(bool fiber, std::string_view name, bool hidden);
+    void show_all_names();
+    size_t hidden_name_count() const { return hidden_threads_.size() + hidden_fibers_.size(); }
+    // The filter key of a track: track_label for threads, the fiber group key for fibers.
+    std::string filter_key(uint32_t track) const;
+    // Hidden by the filter (as of the last layout).
+    bool track_filtered(uint32_t track) const { return track < track_hidden_.size() && track_hidden_[track]; }
+
 private:
     struct GroupState {
         bool visible = true;
@@ -232,7 +261,8 @@ private:
             std::vector<uint32_t> step_n;
             // Layout of the last build_layout().
             bool layout_open = false;
-            float y = 0;  // content y of the group's header row
+            bool layout_hidden = false;  // hidden by the track filter (not laid out)
+            float y = 0;                 // content y of the group's header row
         };
         std::vector<FiberGroup> fiber_groups;
         // Expanded / collapsed by the user, per group key (groups without an entry follow fiber_group_auto_open).
@@ -278,7 +308,9 @@ private:
 
     void ensure_groups();
     void update_origin();
-    void apply_arrangement();  // a pending arrangement whose searches are done
+    void update_track_filter();      // track_hidden_ for all tracks (build_layout)
+    bool unhide_track(uint32_t ti);  // shows the name hiding track ti; true if it was hidden
+    void apply_arrangement();        // a pending arrangement whose searches are done
     bool is_arranged(uint32_t ti) const { return ti < track_arranged_.size() && track_arranged_[ti]; }
     void build_layout();
     uint64_t layout_signature() const;
@@ -441,6 +473,14 @@ private:
     std::vector<uint32_t> arranged_;       // arranged tracks, top to bottom
     std::vector<uint8_t> track_arranged_;  // per track: in arranged_
     uint64_t arrange_serial_ = 0;          // changes with arranged_ (layout signature)
+    // Track filter: hidden thread names and fiber group keys, per-track result of the last layout, known names.
+    std::set<std::string, std::less<>> hidden_threads_, hidden_fibers_;
+    std::vector<uint8_t> track_hidden_;
+    uint64_t filter_serial_ = 0;  // changes with the hidden sets (layout signature)
+    std::vector<FilterEntry> filter_entries_;
+    uint64_t filter_entries_ns_ = 0, filter_entries_cost_ns_ = 0, filter_entries_serial_ = ~0ull;
+    uint64_t filter_entries_sig_ = 0;  // data generation and show_empty_tracks when built
+    size_t filter_entries_tracks_ = 0;
     // Tracks with flow points ("all flows in view"), refreshed at a bounded rate.
     std::vector<uint32_t> flow_tracks_;
     size_t flow_tracks_n_ = ~size_t(0), flow_tracks_pts_ = 0;

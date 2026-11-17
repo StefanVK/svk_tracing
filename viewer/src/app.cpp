@@ -450,6 +450,18 @@ void App::draw_toolbar() {
     ImGui::SameLine();
     if (ImGui::Button("Clear range")) tl.clear_range();
     ImGui::EndDisabled();
+    // Hidden thread names / fiber groups (Threads and fibers panel): never hidden without a visible hint.
+    if (const size_t hidden = tl.hidden_name_count()) {
+        ImGui::SameLine(0, ImGui::GetFontSize() * 1.5f);
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.4f, 1), "%zu name%s hidden", hidden, hidden == 1 ? "" : "s");
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip(
+                "Thread names and fiber groups hidden in the Threads and fibers panel (Sources panel)\n"
+                "or with a right-click on a track label.");
+        ImGui::SameLine();
+        if (ImGui::Button("Show all")) tl.show_all_names();
+    }
     // Loading progress for files still being read.
     uint64_t done = 0, total = 0;
     for (const auto& si : model_.sources()) {
@@ -608,6 +620,9 @@ void App::draw_dialogs() {
                 {"Right-click zone", "context menu"},
                 {"Ctrl + drag process header", "adjust that process's time offset"},
                 {"Click track / process label", "collapse / expand"},
+                {"Right-click track / fiber group label",
+                 "hide that thread name / fiber group (Sources panel: "
+                 "Threads and fibers lists and filters all names)"},
                 {"F / L / G / Z / Esc", "fit all / follow live / all flows / zoom to range / clear"},
                 {"R / Shift+R", "arrange the tracks of the selection's related zones at the top / clear"},
                 {"W / S", "zoom in / out around the cursor (the center when it is elsewhere)"},

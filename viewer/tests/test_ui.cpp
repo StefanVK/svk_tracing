@@ -834,3 +834,136 @@ TEST_CASE("headless UI: concurrent fibers are grouped by function and never shar
     CHECK(ys.size() == 2 * kPerGroup);
     CHECK(draw_data_finite());
 }
+
+TEST_CASE("headless UI: hiding thread names and fiber groups") {
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    // Process 1: main, three threads named "worker", one "io"; fibers "conn 1".."conn 6" (group "conn #") and three
+    // "upload" fibers. A flow goes from io to the first worker.
+    const uint64_t F = P::make_flow_id(1, 51);
+    Builder b = r3_stream();
+    for (uint64_t t = 2; t <= 4; ++t) b.track(t, P::TrackKind::Thread, "worker", t);
+    b.track(5, P::TrackKind::Thread, "io", 5);
+    for (uint64_t i = 0; i < 6; ++i)
+        b.track(0x100 + i, P::TrackKind::Fiber, "conn " + std::to_string(i + 1), 0, 1, 1000 + i * 1000);
+    for (uint64_t i = 0; i < 3; ++i) b.track(0x200 + i, P::TrackKind::Fiber, "upload", 0, 1, 1000 + i * 1000);
+    auto events = [&](uint64_t track, uint64_t tb, uint64_t te, const svkt::test::Flows& fl = {}) {
+        b.begin_events(track);
+        b.zone(1, 0, 1, 0, tb, te, fl);
+        b.end_events();
+    };
+    events(1, 50, 20000);
+    events(5, 100, 500, {{1, F}});
+    events(2, 1000, 2000, {{3, F}});
+    events(3, 1100, 2100);
+    events(4, 1200, 2200);
+    for (uint64_t i = 0; i < 6; ++i) events(0x100 + i, 1000 + i * 1000, 1500 + i * 1000);
+    for (uint64_t i = 0; i < 3; ++i) events(0x200 + i, 1000 + i * 1000, 1500 + i * 1000);
+    r3_feed(app, b);
+    for (int i = 0; i < 3; ++i) frame(app);
+    TraceModel& m = app.model();
+    Timeline& tl = app.timeline();
+    tl.settings.fiber_group_auto_open = 100;  // every fiber group expanded
+    for (int i = 0; i < 3; ++i) frame(app);
+    auto ref_on = [&](uint32_t stream, uint64_t id, int64_t t) {
+        const Track* tr = m.find_track(stream, id);
+        REQUIRE(tr);
+        const ZoneRef r = m.zone_at(tr->index, t, 0);
+        REQUIRE(r.valid());
+        return r;
+    };
+    const ZoneRef zio = ref_on(0, 5, 200), zw2 = ref_on(0, 2, 1500), zw3 = ref_on(0, 3, 1500),
+                  zconn = ref_on(0, 0x100, 1200), zup = ref_on(0, 0x200, 1200);
+    auto shown = [&](const ZoneRef& r) {
+        ImVec2 p;
+        return tl.screen_pos_of(r, p);
+    };
+    auto entry = [&](bool fiber, const std::string& name) -> const Timeline::FilterEntry* {
+        for (const Timeline::FilterEntry& e : tl.filter_entries())
+            if (e.fiber == fiber && e.name == name) return &e;
+        return nullptr;
+    };
+    for (const ZoneRef& r : {zio, zw2, zw3, zconn, zup}) CHECK(shown(r));
+    const float full_h = tl.content_height();
+
+    // Known names: thread names (one entry per name) before fiber groups, each sorted by name.
+    {
+        const auto& es = tl.filter_entries();
+        REQUIRE(es.size() == 5);
+        CHECK((!es[0].fiber && es[0].name == "io"));
+        CHECK((!es[1].fiber && es[1].name == "main"));
+        CHECK((!es[2].fiber && es[2].name == "worker" && es[2].tracks == 3 && es[2].processes == 1));
+        CHECK((es[3].fiber && es[3].name == "conn #" && es[3].tracks == 6));
+        CHECK((es[4].fiber && es[4].name == "upload" && es[4].tracks == 3));
+        for (const auto& e : es) CHECK_FALSE(e.hidden);
+    }
+
+    // Hiding a thread name hides every thread of that name (and the flow end on it); the rest stays.
+    tl.set_name_hidden(false, "worker", true);
+    for (int i = 0; i < 2; ++i) frame(app);
+    CHECK_FALSE(shown(zw2));
+    CHECK_FALSE(shown(zw3));
+    CHECK(shown(zio));
+    CHECK(shown(zconn));
+    CHECK(tl.track_filtered(zw2.track));
+    CHECK(tl.content_height() < full_h);
+    REQUIRE(entry(false, "worker"));
+    CHECK(entry(false, "worker")->hidden);
+    CHECK(tl.hidden_name_count() == 1);
+
+    // Hiding a fiber group: its fibers are gone, the other group stays; all groups hidden: no fibers section.
+    tl.set_name_hidden(true, "conn #", true);
+    for (int i = 0; i < 2; ++i) frame(app);
+    CHECK_FALSE(shown(zconn));
+    CHECK(shown(zup));
+    tl.set_name_hidden(true, "upload", true);
+    for (int i = 0; i < 2; ++i) frame(app);
+    CHECK_FALSE(shown(zup));
+    CHECK(tl.hidden_name_count() == 3);
+    const float hidden_h = tl.content_height();
+
+    // A second process with another "worker" thread: hidden as it arrives; the entry counts both processes.
+    {
+        Builder b2 = r3_stream(6);
+        b2.track(2, P::TrackKind::Thread, "worker", 2);
+        b2.begin_events(2);
+        b2.zone(1, 0, 1, 0, 3000, 4000);
+        b2.end_events();
+        r3_feed(app, b2);
+    }
+    for (int i = 0; i < 3; ++i) frame(app);
+    REQUIRE(m.streams().size() == 2);
+    const ZoneRef zw_other = ref_on(1, 2, 3500);
+    CHECK_FALSE(shown(zw_other));
+    REQUIRE(entry(false, "worker"));
+    CHECK(entry(false, "worker")->tracks == 4);
+    CHECK(entry(false, "worker")->processes == 2);
+
+    // Arranging related tracks leaves hidden ones out: io -> worker 2, worker hidden.
+    tl.select(zio, false);
+    tl.arrange_related();
+    for (int i = 0; i < 100 && tl.related_busy(); ++i) frame(app);
+    for (int i = 0; i < 2; ++i) frame(app);
+    CHECK(tl.arranged_tracks().size() == 2);  // (both are arranged; the hidden one is not laid out)
+    CHECK(shown(zio));
+    CHECK_FALSE(shown(zw2));
+    tl.clear_arrangement();
+
+    // Revealing a zone on a hidden track (Find, related list) shows its name again.
+    tl.select(zw2, true);
+    for (int i = 0; i < 3; ++i) frame(app);
+    CHECK(shown(zw2));
+    CHECK(shown(zw_other));
+    CHECK_FALSE(tl.name_hidden(false, "worker"));
+    CHECK(tl.hidden_name_count() == 2);
+
+    // Show all: everything is back.
+    tl.show_all_names();
+    for (int i = 0; i < 2; ++i) frame(app);
+    for (const ZoneRef& r : {zio, zw2, zw3, zconn, zup, zw_other}) CHECK(shown(r));
+    CHECK(tl.content_height() > hidden_h);
+    CHECK(tl.hidden_name_count() == 0);
+    CHECK(draw_data_finite());
+}

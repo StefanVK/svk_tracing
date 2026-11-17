@@ -192,7 +192,9 @@ select a range (statistics), double-click = zoom to a zone, Ctrl+drag on a proce
 shift its time offset, *Follow live*, *All flows in view*. The Selection panel counts
 the zones preceding / following the selected one (through nesting and flow arrows) and
 highlights them; *arrange tracks* (R) moves their threads and fibers to the top of the
-timeline in flow order. Right-click the time ruler (or *View > Time axis*) to label it
+timeline in flow order. *Threads and fibers* in the Sources panel lists every thread name
+and fiber group with a text filter, to show or hide them one by one or all listed at once
+(right-click a track label to hide it directly). Right-click the time ruler (or *View > Time axis*) to label it
 with the wall clock (local time or UTC) instead of seconds from the first event; hovering
 the ruler and the Selection panel show the date and time either way. Wall-clock times come
 from the producers' clock samples: approximate (as good as that machine's clock), while

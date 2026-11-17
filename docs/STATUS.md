@@ -4,7 +4,7 @@ Written at the end of round 5 (round 5 was cut short; committed
 as 487615b). Toolchain update 2026-11-15: see section 8. Related zones (viewer feature,
 branch `related-flows`, 2026-11-16): section 9. Fiber groups in the viewer (2026-11-16):
 section 10. Arrange tracks by flow (2026-11-17): section 11. Wall-clock date and time (2026-11-17):
-section 12. Read this first in a new session.
+section 12. Track filter by name (2026-11-17): section 13. Read this first in a new session.
 
 ## 1. What exists
 
@@ -349,3 +349,29 @@ Please confirm or change them.
 * Possible follow-ups, not done: wall clock in zone hover tooltips and in the flow / message
   tables; per-tick wall-clock offsets so a step inside the view bends the ruler; persisting
   the time-axis choice (the viewer has no settings file yet).
+
+## 13. Track filter by name in the viewer (2026-11-17)
+
+* Requested: a dynamic list of known thread and fiber names to toggle, with a
+  filter inside the widget and "toggle all listed" (there can be hundreds of fiber names).
+* Sources panel section "Threads and fibers": every thread name (one entry per name across
+  processes) and fiber group key (the groups of section 10), with track / process counts; a
+  text filter (`a, b` any of, `-c` excludes, case-insensitive), all / threads / fibers, "hidden"
+  (list only hidden names); *show listed*, *hide listed*, *only listed*; a checkbox per name.
+  Right-click on a track label, a fiber group label or a zone hides that name. Toolbar: "N names
+  hidden" + *Show all*. `svkt_viewer --screenshot ... --hide TEXT` (repeatable). DESIGN 4
+  "Track filter".
+* Semantics: hidden names are a set (late tracks of a hidden name are hidden, the set survives
+  a cleared model; new names are shown, also after *only listed*). Hidden tracks are not laid
+  out, so flow arrows and related highlights skip them; revealing a zone on one (Find, related
+  list) un-hides its name.
+* Tests: headless UI test "hiding thread names and fiber groups" (entries and counts, thread
+  name across two processes, fiber groups, the fibers section disappearing, a late track of a
+  hidden name, arrangement, reveal, show all). Verified (VS 2026, Release): 0 warnings outside
+  `_deps`, viewer tests 29/29, ctest -R viewer 4/4, screenshots of synthetic data with `--hide`.
+  Not verified: Linux / Docker build, a live session, the user's real trace, a model with
+  ~100k tracks while a name is hidden (per-layout cost is O(tracks) then).
+* Possible follow-ups, not done (see the reply of 2026-11-17 for the list): persisting the filter
+  (no settings file yet), grouping thread names by pattern (`worker_2`, `worker_4` -> `worker_#`),
+  hiding tracks with no data in the view, a zone-name / duration / level filter that dims zones,
+  Statistics and Find restricted to shown tracks, hiding unrelated tracks while arranged.

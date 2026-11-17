@@ -108,6 +108,124 @@ bool Timeline::fiber_group_open(const GroupState& g, const GroupState::FiberGrou
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// Track filter
+// ---------------------------------------------------------------------------------------------------------------
+static bool track_has_data(const Track& t) {
+    return t.zone_count() > 0 || !t.instants().empty() || !t.open_zones().empty() || !t.flow_points().empty();
+}
+
+std::string Timeline::filter_key(uint32_t ti) const {
+    if (ti >= m_.tracks().size()) return {};
+    const Track& t = m_.track(ti);
+    if (!t.is_fiber()) return track_label(ti);
+    // The group the fiber is shown in (its key can differ from a fresh computation until the next re-pack).
+    if (t.stream < groups_.size()) {
+        const GroupState& g = groups_[t.stream];
+        auto it = g.fiber_life.find(ti);
+        if (it != g.fiber_life.end() && it->second.group < g.fiber_groups.size())
+            return g.fiber_groups[it->second.group].key;
+    }
+    const std::string_view full = fiber_full_name(t);
+    return full.empty() ? std::string("(unnamed)") : fiber_group_key(full);
+}
+
+bool Timeline::name_hidden(bool fiber, std::string_view name) const {
+    const auto& set = fiber ? hidden_fibers_ : hidden_threads_;
+    return !set.empty() && set.find(name) != set.end();
+}
+
+void Timeline::set_name_hidden(bool fiber, std::string_view name, bool hidden) {
+    auto& set = fiber ? hidden_fibers_ : hidden_threads_;
+    if (hidden) {
+        if (!set.emplace(name).second) return;
+    } else {
+        auto it = set.find(name);
+        if (it == set.end()) return;
+        set.erase(it);
+    }
+    ++filter_serial_;
+    layout_dirty_ = true;
+}
+
+void Timeline::show_all_names() {
+    if (hidden_threads_.empty() && hidden_fibers_.empty()) return;
+    hidden_threads_.clear();
+    hidden_fibers_.clear();
+    ++filter_serial_;
+    layout_dirty_ = true;
+}
+
+bool Timeline::unhide_track(uint32_t ti) {
+    if (ti >= m_.tracks().size()) return false;
+    const bool fiber = m_.track(ti).is_fiber();
+    const std::string key = filter_key(ti);
+    if (!name_hidden(fiber, key)) return false;
+    set_name_hidden(fiber, key, false);
+    return true;
+}
+
+void Timeline::update_track_filter() {
+    if (hidden_threads_.empty() && hidden_fibers_.empty()) {
+        track_hidden_.clear();
+        return;
+    }
+    const size_t n = m_.tracks().size();
+    track_hidden_.assign(n, 0);
+    for (uint32_t ti = 0; ti < n; ++ti)
+        if (!(m_.track(ti).is_fiber() ? hidden_fibers_ : hidden_threads_).empty())
+            track_hidden_[ti] = name_hidden(m_.track(ti).is_fiber(), filter_key(ti)) ? 1 : 0;
+}
+
+const std::vector<Timeline::FilterEntry>& Timeline::filter_entries() {
+    ensure_groups();
+    const uint64_t now = monotonic_ns();
+    const size_t ntracks = m_.tracks().size();
+    // Rebuilt when tracks or data changed (live: names, late fiber names, data on empty tracks): at once while that
+    // is cheap (< 1 ms, as the layout), else at most every max(500 ms, 20 x its cost); at once when the model shrank
+    // (cleared).
+    const uint64_t sig = m_.data_generation() * 2 + (settings.show_empty_tracks ? 1 : 0);
+    const bool changed = filter_entries_ns_ == 0 || ntracks != filter_entries_tracks_ || sig != filter_entries_sig_;
+    const uint64_t gap =
+        filter_entries_cost_ns_ < 1000000ull ? 0 : std::max<uint64_t>(500000000ull, filter_entries_cost_ns_ * 20);
+    if (changed && (filter_entries_ns_ == 0 || ntracks < filter_entries_tracks_ || now - filter_entries_ns_ >= gap)) {
+        filter_entries_tracks_ = ntracks;
+        filter_entries_sig_ = sig;
+        std::unordered_map<std::string, uint32_t> index[2];  // thread names, fiber groups
+        std::vector<uint32_t> last_stream;
+        filter_entries_.clear();
+        for (uint32_t si = 0; si < m_.streams().size(); ++si) {
+            for (uint32_t ti : m_.stream(si).tracks()) {
+                const Track& t = m_.track(ti);
+                if (!settings.show_empty_tracks && !track_has_data(t)) continue;
+                const bool fiber = t.is_fiber();
+                auto [it, added] = index[fiber].try_emplace(filter_key(ti), uint32_t(filter_entries_.size()));
+                if (added) {
+                    filter_entries_.push_back(FilterEntry{it->first, fiber, false, 0, 0});
+                    last_stream.push_back(kNone);
+                }
+                FilterEntry& e = filter_entries_[it->second];
+                ++e.tracks;
+                if (last_stream[it->second] != si) {
+                    last_stream[it->second] = si;
+                    ++e.processes;
+                }
+            }
+        }
+        std::sort(filter_entries_.begin(), filter_entries_.end(), [](const FilterEntry& a, const FilterEntry& b) {
+            return a.fiber != b.fiber ? b.fiber : a.name < b.name;
+        });
+        filter_entries_serial_ = ~0ull;
+        filter_entries_ns_ = monotonic_ns();
+        filter_entries_cost_ns_ = filter_entries_ns_ - now;
+    }
+    if (filter_entries_serial_ != filter_serial_) {
+        for (FilterEntry& e : filter_entries_) e.hidden = name_hidden(e.fiber, e.name);
+        filter_entries_serial_ = filter_serial_;
+    }
+    return filter_entries_;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // View control
 // ---------------------------------------------------------------------------------------------------------------
 void Timeline::set_view(int64_t start, double ns_per_px) {
@@ -515,10 +633,6 @@ void Timeline::update_origin() {
     if (f < origin_ || origin_ == kTimeMax || sat_sub(f, origin_) > (int64_t(1) << 50)) origin_ = f;
 }
 
-static bool track_has_data(const Track& t) {
-    return t.zone_count() > 0 || !t.instants().empty() || !t.open_zones().empty() || !t.flow_points().empty();
-}
-
 void Timeline::classify_tracks(uint32_t si, GroupState& g) {
     const auto& all = m_.stream(si).tracks();
     const uint64_t now = monotonic_ns();
@@ -538,7 +652,7 @@ void Timeline::classify_tracks(uint32_t si, GroupState& g) {
 }
 
 bool Timeline::geom_of(uint32_t ti, TrackGeom& out) const {
-    if (ti >= geom_.size() || ti >= m_.tracks().size()) return false;
+    if (ti >= geom_.size() || ti >= m_.tracks().size() || track_filtered(ti)) return false;
     if (geom_[ti].frame == layout_gen_) {
         out = geom_[ti];
         return true;
@@ -556,6 +670,7 @@ bool Timeline::geom_of(uint32_t ti, TrackGeom& out) const {
     }
     auto it = g.fiber_life.find(ti);
     if (it == g.fiber_life.end()) return false;
+    if (it->second.group < g.fiber_groups.size() && g.fiber_groups[it->second.group].layout_hidden) return false;
     if (g.layout_fibers_collapsed) {
         out.header_y = out.lanes_y = g.fibers_collapsed_y;
         out.collapsed = true;
@@ -721,6 +836,7 @@ uint64_t Timeline::layout_signature() const {
     mix(uint64_t(settings.show_empty_tracks) | uint64_t(settings.max_depth_shown) << 1 |
         uint64_t(settings.fiber_group_auto_open) << 33);
     mix(arrange_serial_);
+    mix(filter_serial_);
     for (float f : {lane_h_, header_h_, proc_h_, frame_h_, counter_h_}) mix(uint64_t(std::lround(f * 16)));
     return h;
 }
@@ -741,6 +857,7 @@ void Timeline::build_layout() {
     layout_sig_ = sig;
     layout_ns_ = now;
     if (++layout_gen_ == 0) layout_gen_ = 1;
+    update_track_filter();
     rows_.clear();
     float y = 0;
     const float gap = std::round(lane_h_ * 0.3f);
@@ -773,11 +890,11 @@ void Timeline::build_layout() {
         rows_.push_back(Row{RowType::Gap, y, 3, si, ti, 0, 0});
         y += 3;
     };
-    // Arranged section: the tracks of the related zones in flow order (hidden processes stay hidden).
+    // Arranged section: the tracks of the related zones in flow order (hidden processes and names stay hidden).
     if (!arranged_.empty()) {
         const size_t hdr = rows_.size();
         for (uint32_t ti : arranged_) {
-            if (ti >= m_.tracks().size()) continue;
+            if (ti >= m_.tracks().size() || track_filtered(ti)) continue;
             const uint32_t si = m_.track(ti).stream;
             if (si >= groups_.size() || !groups_[si].visible) continue;
             if (rows_.size() == hdr) {
@@ -815,16 +932,22 @@ void Timeline::build_layout() {
         for (uint32_t ti : g.thread_tracks) {
             const Track& t = m_.track(ti);
             if (t.is_fiber() || is_arranged(ti)) continue;
-            if (!settings.show_empty_tracks && !track_has_data(t)) {
+            if (track_filtered(ti) || (!settings.show_empty_tracks && !track_has_data(t))) {
                 geom_[ti].frame = 0;
                 continue;
             }
             add_track(si, ti, false);
         }
         // Fibers: a header row per group (alive-count strip), then the packed rows of the expanded groups (arranged
-        // fibers leave a gap in their row).
+        // fibers leave a gap in their row). Groups hidden by the filter are left out, and the whole section when
+        // all are.
         pack_fibers(si, g);
-        if (!g.fiber_groups.empty()) {
+        size_t shown_groups = 0;
+        for (GroupState::FiberGroup& fg : g.fiber_groups) {
+            fg.layout_hidden = name_hidden(true, fg.key);
+            shown_groups += fg.layout_hidden ? 0 : 1;
+        }
+        if (shown_groups > 0) {
             const float hdr_y = y;
             rows_.push_back(Row{RowType::FiberHeader, y, header_h_, si, 0, 0, 0});
             y += header_h_;
@@ -835,6 +958,10 @@ void Timeline::build_layout() {
                 g.row_y.assign(g.fiber_rows.size(), 0.0f);
                 for (uint32_t gi = 0; gi < g.fiber_groups.size(); ++gi) {
                     GroupState::FiberGroup& fg = g.fiber_groups[gi];
+                    if (fg.layout_hidden) {
+                        fg.layout_open = false;
+                        continue;
+                    }
                     fg.y = y;
                     fg.layout_open = fiber_group_open(g, fg);
                     rows_.push_back(Row{RowType::FiberGroup, y, lane_h_, si, gi, 0, 0});

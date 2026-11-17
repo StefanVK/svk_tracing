@@ -110,6 +110,7 @@ private:
     void draw_toolbar();
     void draw_status_bar();
     void draw_sources_panel();
+    void draw_track_filter();
     void draw_bottom_panel();
     void draw_selection_panel();
     void draw_related_list(const reader::ZoneRef& ref);
@@ -158,6 +159,13 @@ private:
     int msg_level_ = 0;
     bool msg_autoscroll_ = true;
     bool msgs_visible_ = false;
+    // Threads and fibers filter (sources panel): text filter (ImGuiTextFilter syntax), kind (0 all, 1 threads,
+    // 2 fibers), only hidden names.
+    ImGuiTextFilter track_filter_;
+    int track_filter_kind_ = 0;
+    bool track_filter_hidden_only_ = false;
+    std::vector<uint32_t> track_filter_rows_;  // matching filter_entries() indices
+    uint64_t track_filter_key_ = ~0ull;        // inputs track_filter_rows_ was built for
     // Selection panel: resolved flow chains of the selected zone (re-resolved when the zone, the flow data
     // generation or - at most 4x per second - the number of flow points changes; not every frame).
     struct SelChains {

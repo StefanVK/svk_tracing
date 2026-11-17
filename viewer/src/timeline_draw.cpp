@@ -37,19 +37,6 @@ void draw_arrow_icon(ImDrawList* dl, float x, float y, float sz, bool open, ImU3
                               ImVec2(x + sz * 0.85f, y), col);
 }
 
-// A qualified name that fits max_w: leading scopes are dropped first ("..GatewayClient::fetchJson"), the end of a
-// function name being the part that tells fibers apart.
-std::string elide_scopes(std::string_view name, float max_w) {
-    std::string out(name);
-    for (int k = 0; k < 16 && ImGui::CalcTextSize(out.c_str()).x > max_w; ++k) {
-        const size_t sep = name.find("::");
-        if (sep == std::string_view::npos || sep + 2 >= name.size()) break;
-        name.remove_prefix(sep + 2);
-        out = ".." + std::string(name);
-    }
-    return out;
-}
-
 void dashed_hline(ImDrawList* dl, float x0, float x1, float y, ImU32 col, float dash = 5, float gap = 4) {
     for (float x = x0; x < x1; x += dash + gap) dl->AddLine(ImVec2(x, y), ImVec2(std::min(x + dash, x1), y), col);
 }
@@ -155,6 +142,7 @@ void Timeline::draw(const ImVec2& size) {
     float scroll = ImGui::GetScrollY();
     // Reveal a track (selection from a panel) by scrolling it into view.
     if (reveal_track_ != kNone) {
+        if (unhide_track(reveal_track_)) build_layout();  // the user asked to go there: show its name again
         for (int k = 0; k < 2 && expand_fiber_group_of(reveal_track_); ++k) build_layout();
         TrackGeom rg;
         if (geom_of(reveal_track_, rg)) {
@@ -279,6 +267,11 @@ void Timeline::draw(const ImVec2& size) {
             }
             if (ImGui::MenuItem("Find all with this name")) find_request_ = name;
             if (ImGui::MenuItem("Copy name")) ImGui::SetClipboardText(name.c_str());
+            if (ctx_ref_.track < m_.tracks().size()) {
+                const bool fiber = m_.track(ctx_ref_.track).is_fiber();
+                if (ImGui::MenuItem(fiber ? "Hide its fiber group" : "Hide its thread name"))
+                    set_name_hidden(fiber, filter_key(ctx_ref_.track), true);
+            }
         }
         ImGui::EndPopup();
     }
@@ -589,7 +582,28 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
                 track_collapsed_[r.track] = open ? 1 : 0;
                 layout_dirty_ = true;
             }
-            if (ImGui::IsItemHovered()) {
+            const bool hovered = ImGui::IsItemHovered();
+            ImGui::PushID("trk_ctx");
+            ImGui::PushID(static_cast<int>(r.track));
+            if (hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Right)) ImGui::OpenPopup("##trk_ctx");
+            const bool ctx_open = ImGui::BeginPopup("##trk_ctx");
+            if (ctx_open) {
+                const std::string key = filter_key(r.track);
+                const std::string_view title = fit_text(key, fs * 40);
+                ImGui::TextUnformatted(title.data(), title.data() + title.size());
+                ImGui::Separator();
+                if (ImGui::MenuItem(open ? "Collapse" : "Expand")) {
+                    track_collapsed_[r.track] = open ? 1 : 0;
+                    layout_dirty_ = true;
+                }
+                if (ImGui::MenuItem(t.is_fiber() ? "Hide this fiber group" : "Hide threads with this name"))
+                    set_name_hidden(t.is_fiber(), key, true);
+                ImGui::TextDisabled("Threads and fibers panel (left) lists and filters all names");
+                ImGui::EndPopup();
+            }
+            ImGui::PopID();
+            ImGui::PopID();
+            if (hovered && !ctx_open) {
                 ImGui::BeginTooltip();
                 ImGui::Text("%s", name.c_str());
                 ImGui::TextDisabled("%s track 0x%" PRIx64 ", OS thread %" PRIu64,
@@ -618,7 +632,7 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
                 if (dropped)
                     ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), "%s records dropped by the producer",
                                        format_count(dropped).c_str());
-                ImGui::TextDisabled("click to collapse / expand");
+                ImGui::TextDisabled("click to collapse / expand, right-click to hide");
                 ImGui::EndTooltip();
             }
             break;
@@ -641,8 +655,15 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
         }
         case RowType::FiberHeader: {
             draw_arrow_icon(dl, x0 + fs * 0.7f, y + r.h * 0.5f, fs * 0.55f, !g.fibers_collapsed, kDimText);
-            char buf[96];
-            std::snprintf(buf, sizeof(buf), "fibers (%zu in %zu groups)", g.fiber_life.size(), g.fiber_groups.size());
+            size_t hidden = 0;
+            for (const GroupState::FiberGroup& fg : g.fiber_groups) hidden += fg.layout_hidden ? 1 : 0;
+            char buf[128];
+            if (hidden)
+                std::snprintf(buf, sizeof(buf), "fibers (%zu in %zu groups, %zu hidden)", g.fiber_life.size(),
+                              g.fiber_groups.size(), hidden);
+            else
+                std::snprintf(buf, sizeof(buf), "fibers (%zu in %zu groups)", g.fiber_life.size(),
+                              g.fiber_groups.size());
             text_at(dl, x0 + fs * 1.5f, ty, IM_COL32(160, 200, 255, 255), buf);
             if (button("fib", r.stream, r.h)) g.fibers_collapsed = !g.fibers_collapsed;
             if (ImGui::IsItemHovered())
@@ -674,11 +695,33 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
                 g.fiber_group_open[fg.key] = !fg.layout_open;
                 layout_dirty_ = true;
             }
-            if (ImGui::IsItemHovered()) {
+            const bool hovered = ImGui::IsItemHovered();
+            ImGui::PushID("fgr_ctx");
+            ImGui::PushID(static_cast<int>(r.stream));
+            ImGui::PushID(static_cast<int>(r.track));
+            if (hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Right)) ImGui::OpenPopup("##fgr_ctx");
+            const bool ctx_open = ImGui::BeginPopup("##fgr_ctx");
+            if (ctx_open) {
+                const std::string key = fg.key;  // (hiding it below must not invalidate what is shown)
+                const std::string_view title = fit_text(key, fs * 40);
+                ImGui::TextUnformatted(title.data(), title.data() + title.size());
+                ImGui::Separator();
+                if (ImGui::MenuItem(fg.layout_open ? "Collapse" : "Expand")) {
+                    g.fiber_group_open[key] = !fg.layout_open;
+                    layout_dirty_ = true;
+                }
+                if (ImGui::MenuItem("Hide this fiber group")) set_name_hidden(true, key, true);
+                ImGui::TextDisabled("Threads and fibers panel (left) lists and filters all names");
+                ImGui::EndPopup();
+            }
+            ImGui::PopID();
+            ImGui::PopID();
+            ImGui::PopID();
+            if (hovered && !ctx_open) {
                 ImGui::BeginTooltip();
                 ImGui::TextUnformatted(fg.key.c_str());
                 ImGui::Text("%u fibers, at most %u alive at once", fg.fibers, fg.peak);
-                ImGui::TextDisabled("%u rows when expanded; click to %s", fg.rows,
+                ImGui::TextDisabled("%u rows when expanded; click to %s, right-click to hide", fg.rows,
                                     fg.layout_open ? "collapse" : "expand");
                 ImGui::EndTooltip();
             }

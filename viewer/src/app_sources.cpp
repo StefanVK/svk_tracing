@@ -5,6 +5,7 @@
 #include "timeline_util.hpp"
 
 #include <imgui.h>
+#include <imgui_internal.h>  // RenderTextEllipsis
 #include <svkt/reader/platform.hpp>
 
 #include <algorithm>
@@ -353,6 +354,146 @@ void App::draw_sources_panel() {
             ImGui::PopID();
         }
     }
+
+    // ---- threads and fibers: show / hide by name ----
+    if (!model_.streams().empty() && ImGui::CollapsingHeader("Threads and fibers", ImGuiTreeNodeFlags_DefaultOpen))
+        draw_track_filter();
+}
+
+void App::draw_track_filter() {
+    Timeline& tl = timeline_;
+    const auto& entries = tl.filter_entries();
+    const float fs = ImGui::GetFontSize();
+    ImGui::PushID("track_filter");
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    if (ImGui::InputTextWithHint("##text", "filter names: a, b, -c", track_filter_.InputBuf,
+                                 IM_ARRAYSIZE(track_filter_.InputBuf)))
+        track_filter_.Build();
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip(
+            "Case-insensitive substrings. Comma-separated terms: a name matching any is listed;\n"
+            "a term starting with - excludes names containing it.");
+    ImGui::RadioButton("all", &track_filter_kind_, 0);
+    ImGui::SameLine();
+    ImGui::RadioButton("threads", &track_filter_kind_, 1);
+    ImGui::SameLine();
+    ImGui::RadioButton("fibers", &track_filter_kind_, 2);
+    ImGui::SameLine();
+    ImGui::Checkbox("hidden", &track_filter_hidden_only_);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("List only hidden names");
+
+    // Matching entries, rebuilt when the entries, the hidden names or the filter inputs changed.
+    auto kind_ok = [&](const Timeline::FilterEntry& e) {
+        return track_filter_kind_ == 0 || (track_filter_kind_ == 2) == e.fiber;
+    };
+    uint64_t key = tl.filter_version() * 1099511628211ull ^ entries.size();
+    key = key * 31 + uint64_t(track_filter_kind_) * 2 + (track_filter_hidden_only_ ? 1 : 0);
+    for (const char* c = track_filter_.InputBuf; *c; ++c) key = key * 131 + uint8_t(*c);
+    if (key != track_filter_key_) {
+        track_filter_key_ = key;
+        track_filter_rows_.clear();
+        for (uint32_t i = 0; i < entries.size(); ++i) {
+            const Timeline::FilterEntry& e = entries[i];
+            if (!kind_ok(e) || (track_filter_hidden_only_ && !e.hidden)) continue;
+            if (!track_filter_.PassFilter(e.name.data(), e.name.data() + e.name.size())) continue;
+            track_filter_rows_.push_back(i);
+        }
+    }
+    size_t hidden_all = 0;
+    for (const auto& e : entries) hidden_all += e.hidden ? 1 : 0;
+
+    // Bulk actions on the listed names (set_name_hidden does not touch the entries; their flags follow next frame).
+    const size_t n = track_filter_rows_.size();
+    ImGui::BeginDisabled(n == 0);
+    if (ImGui::SmallButton("show listed")) {
+        for (uint32_t i : track_filter_rows_) tl.set_name_hidden(entries[i].fiber, entries[i].name, false);
+    }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Show the %zu names listed", n);
+    ImGui::SameLine();
+    if (ImGui::SmallButton("hide listed")) {
+        for (uint32_t i : track_filter_rows_) tl.set_name_hidden(entries[i].fiber, entries[i].name, true);
+    }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Hide the %zu names listed", n);
+    ImGui::SameLine();
+    if (ImGui::SmallButton("only listed")) {
+        std::vector<uint8_t> listed(entries.size(), 0);
+        for (uint32_t i : track_filter_rows_) listed[i] = 1;
+        for (uint32_t i = 0; i < entries.size(); ++i)
+            if (kind_ok(entries[i]))  // the other kind is left alone
+                tl.set_name_hidden(entries[i].fiber, entries[i].name, !listed[i]);
+    }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("Show the %zu names listed and hide every other %s", n,
+                          track_filter_kind_ == 1   ? "thread name"
+                          : track_filter_kind_ == 2 ? "fiber group"
+                                                    : "thread name and fiber group");
+    ImGui::EndDisabled();
+    ImGui::TextDisabled("%zu of %zu listed, %zu hidden", n, entries.size(), hidden_all);
+    if (tl.hidden_name_count() > 0) {
+        ImGui::SameLine();
+        if (ImGui::SmallButton("show all")) tl.show_all_names();
+    }
+
+    // The list: a checkbox per name (visible = checked), clipped to the rows on screen.
+    const float row_h = ImGui::GetFrameHeightWithSpacing();
+    const float list_h = row_h * float(std::clamp<size_t>(n, 3, 14)) + ImGui::GetStyle().WindowPadding.y * 2;
+    if (ImGui::BeginChild("##list", ImVec2(0, list_h), ImGuiChildFlags_Borders | ImGuiChildFlags_ResizeY)) {
+        ImGuiListClipper clip;
+        clip.Begin(static_cast<int>(n), row_h);
+        while (clip.Step()) {
+            for (int k = clip.DisplayStart; k < clip.DisplayEnd; ++k) {
+                const uint32_t i = track_filter_rows_[size_t(k)];
+                if (i >= entries.size()) continue;
+                const Timeline::FilterEntry& e = entries[i];
+                ImGui::PushID(k);
+                bool vis = !e.hidden;
+                if (ImGui::Checkbox("##vis", &vis)) tl.set_name_hidden(e.fiber, e.name, !vis);
+                ImGui::SameLine();
+                // Name (fiber groups drop leading scopes first) and the count, the rest of the row toggles too.
+                const ImVec2 p = ImGui::GetCursorScreenPos();
+                const float w = std::max(fs * 4, ImGui::GetContentRegionAvail().x);
+                char cnt[48];
+                if (e.processes > 1) std::snprintf(cnt, sizeof(cnt), "x%u / %u proc", e.tracks, e.processes);
+                else std::snprintf(cnt, sizeof(cnt), "x%u", e.tracks);
+                const float cw = ImGui::CalcTextSize(cnt).x;
+                const float name_w = std::max(fs, w - cw - fs * 0.8f);
+                const ImU32 col = e.hidden  ? ImGui::GetColorU32(ImGuiCol_TextDisabled)
+                                  : e.fiber ? IM_COL32(170, 200, 240, 255)
+                                            : ImGui::GetColorU32(ImGuiCol_Text);
+                const std::string shown =
+                    e.fiber ? elide_scopes(e.name.size() <= 256 ? std::string_view(e.name)
+                                                                : std::string_view(e.name).substr(0, 256),
+                                           name_w)
+                            : e.name;
+                ImDrawList* dl = ImGui::GetWindowDrawList();
+                const float ty = p.y + ImGui::GetStyle().FramePadding.y;
+                ImGui::PushStyleColor(ImGuiCol_Text, col);
+                ImGui::RenderTextEllipsis(dl, ImVec2(p.x, ty), ImVec2(p.x + name_w, ty + fs), p.x + name_w,
+                                          p.x + name_w, shown.data(), shown.data() + shown.size(), nullptr);
+                ImGui::PopStyleColor();
+                dl->AddText(ImVec2(p.x + w - cw, ty), ImGui::GetColorU32(ImGuiCol_TextDisabled), cnt);
+                if (ImGui::InvisibleButton("##row", ImVec2(w, ImGui::GetFrameHeight())))
+                    tl.set_name_hidden(e.fiber, e.name, !e.hidden);
+                if (ImGui::IsItemHovered()) {
+                    ImGui::BeginTooltip();
+                    ImGui::PushTextWrapPos(fs * 40);
+                    ImGui::TextUnformatted(e.name.c_str());
+                    ImGui::PopTextWrapPos();
+                    if (e.fiber)
+                        ImGui::TextDisabled("fiber group: %u fibers in %u process%s", e.tracks, e.processes,
+                                            e.processes == 1 ? "" : "es");
+                    else
+                        ImGui::TextDisabled("thread name: %u track%s in %u process%s", e.tracks,
+                                            e.tracks == 1 ? "" : "s", e.processes, e.processes == 1 ? "" : "es");
+                    ImGui::TextDisabled("%s; click to %s", e.hidden ? "hidden" : "shown", e.hidden ? "show" : "hide");
+                    ImGui::EndTooltip();
+                }
+                ImGui::PopID();
+            }
+        }
+    }
+    ImGui::EndChild();
+    ImGui::PopID();
 }
 
 }  // namespace svkt::viewer
