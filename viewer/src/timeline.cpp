@@ -915,7 +915,7 @@ uint64_t Timeline::layout_signature() const {
     }
     mix(uint64_t(settings.show_empty_tracks) | uint64_t(settings.max_depth_shown) << 1 |
         uint64_t(settings.fiber_group_auto_open) << 33);
-    mix(arrange_serial_);
+    mix(arrange_serial_ * 2 + (arrange_focus_ ? 1 : 0));
     mix(filter_serial_);
     // (The view range is not part of it: with hide_idle_tracks a rebuild follows panning and zooming at the data rate.)
     mix(settings.hide_idle_tracks ? 0x100000000ull | selected_.track : 0);
@@ -1005,6 +1005,13 @@ void Timeline::build_layout() {
             add_track(si, ti, true, idle ? &use : nullptr);
         }
         if (rows_.size() > hdr) y += gap * 2;
+        // Focus: the arranged section alone (unless none of its tracks is shown). The processes keep their previous
+        // layout generation, so geom_of reports their tracks as not laid out (flow arrows to them are skipped).
+        if (arrange_focus_ && rows_.size() > hdr) {
+            content_h_ = y;
+            layout_cost_ns_ = monotonic_ns() - now;
+            return;
+        }
     }
     for (uint32_t si : order_) {
         if (si >= m_.streams().size()) continue;

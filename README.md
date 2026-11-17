@@ -192,7 +192,7 @@ select a range (statistics), double-click = zoom to a zone, Ctrl+drag on a proce
 shift its time offset, *Follow live*, *All flows in view*. The Selection panel counts
 the zones preceding / following the selected one (through nesting and flow arrows) and
 highlights them; *arrange tracks* (R) moves their threads and fibers to the top of the
-timeline in flow order. *Threads and fibers* in the Sources panel lists every thread name
+timeline in flow order, and *only these* (O) hides everything else while they are arranged. *Threads and fibers* in the Sources panel lists every thread name
 and fiber group with a text filter, to show or hide them one by one or all listed at once
 (right-click a track label to hide it directly). *Hide idle tracks* (H, on by default, as in
 Tracy) lays out only the threads, fibers and depth rows that have something in the visible

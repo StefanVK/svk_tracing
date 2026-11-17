@@ -153,7 +153,11 @@ void Timeline::draw(const ImVec2& size) {
     const ImVec2 wpos = ImGui::GetWindowPos();
     // Reveal a track (selection from a panel) by scrolling it into view.
     if (reveal_track_ != kNone) {
-        if (unhide_track(reveal_track_)) build_layout();  // the user asked to go there: show its name again
+        if (unhide_track(reveal_track_)) build_layout();      // the user asked to go there: show its name again
+        if (focus_active() && !is_arranged(reveal_track_)) {  // and leave the focus on the arrangement
+            set_arrange_focus(false);
+            build_layout();
+        }
         for (int k = 0; k < 2 && expand_fiber_group_of(reveal_track_); ++k) build_layout();
         TrackGeom rg;
         if (geom_of(reveal_track_, rg)) {
@@ -479,25 +483,38 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
         case RowType::ArrangeHeader: {
             dl->AddRectFilled(ImVec2(x0, y), ImVec2(x0 + w, y + r.h), IM_COL32(70, 60, 110, 255));
             const char* clear = "clear";
-            const float cw = ImGui::CalcTextSize(clear).x + 10;
+            const char* focus = arrange_focus_ ? "show all" : "only these";
+            const float cw = ImGui::CalcTextSize(clear).x + 10, fw = ImGui::CalcTextSize(focus).x + 10;
             std::string label = "by flow: ";
             if (const Zone* z = m_.resolve(arranged_from_)) label += fit_text(m_.zone_name(*z), w);
-            // Exact ellipsis left of the button (fit_text only bounds the length, the text can still overrun).
-            const float tx1 = x0 + w - cw - 10;
+            // Exact ellipsis left of the buttons (fit_text only bounds the length, the text can still overrun).
+            const float tx1 = x0 + w - cw - fw - 14;
             if (tx1 > x0 + 6) {
                 ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(225, 215, 255, 255));
                 ImGui::RenderTextEllipsis(dl, ImVec2(x0 + 6, ty), ImVec2(tx1, y + r.h), tx1, tx1, label.data(),
                                           label.data() + label.size(), nullptr);
                 ImGui::PopStyleColor();
             }
-            ImGui::SetCursorScreenPos(ImVec2(x0 + w - cw - 4, y));
             ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(5, std::max(0.0f, (r.h - fs) * 0.5f - 1)));
-            if (ImGui::SmallButton("clear##arrange")) clear_arrangement();
+            ImGui::SetCursorScreenPos(ImVec2(x0 + w - cw - fw - 8, y));
+            if (arrange_focus_) ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(120, 95, 190, 255));
+            const bool focus_clicked = ImGui::SmallButton(arrange_focus_ ? "show all##afocus" : "only these##afocus");
+            if (arrange_focus_) ImGui::PopStyleColor();
+            const bool focus_hovered = ImGui::IsItemHovered();
+            ImGui::SetCursorScreenPos(ImVec2(x0 + w - cw - 4, y));
+            const bool clear_clicked = ImGui::SmallButton("clear##arrange");
+            const bool clear_hovered = ImGui::IsItemHovered();
             ImGui::PopStyleVar();
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Put the tracks back into their processes (Shift+R)");
+            if (focus_hovered)
+                ImGui::SetTooltip(arrange_focus_ ? "Show the processes again below the arranged tracks (O)"
+                                                 : "Show only the arranged tracks, nothing else (O). Stays on for "
+                                                   "later arrangements.");
+            if (clear_hovered) ImGui::SetTooltip("Put the tracks back into their processes (Shift+R)");
+            if (focus_clicked) set_arrange_focus(!arrange_focus_);
+            if (clear_clicked) clear_arrangement();
             const ImVec2 mp = ImGui::GetIO().MousePos;
-            if (!ImGui::IsItemHovered() && ImGui::IsWindowHovered() && mp.x >= x0 && mp.x < x0 + w - cw - 4 &&
-                mp.y >= y && mp.y < y + r.h)
+            if (!focus_hovered && !clear_hovered && ImGui::IsWindowHovered() && mp.x >= x0 &&
+                mp.x < x0 + w - cw - fw - 8 && mp.y >= y && mp.y < y + r.h)
                 ImGui::SetTooltip(
                     "Tracks holding zones related to the arranged zone (%zu), ordered by their first related zone:\n"
                     "tracks the flow passes before it sit above its track, later ones below.\n"

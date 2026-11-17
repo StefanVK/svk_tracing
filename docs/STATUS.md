@@ -5,7 +5,7 @@ as 487615b). Toolchain update 2026-11-15: see section 8. Related zones (viewer f
 branch `related-flows`, 2026-11-16): section 9. Fiber groups in the viewer (2026-11-16):
 section 10. Arrange tracks by flow (2026-11-17): section 11. Wall-clock date and time (2026-11-17):
 section 12. Track filter by name (2026-11-17): section 13. Hide idle tracks (2026-11-17): section 14.
-Read this first in a new session.
+Focus on arranged tracks (2026-11-17): section 15. Read this first in a new session.
 
 ## 1. What exists
 
@@ -375,7 +375,7 @@ Please confirm or change them.
 * Possible follow-ups, not done (see the reply of 2026-11-17 for the list): persisting the filter
   (no settings file yet), grouping thread names by pattern (`worker_2`, `worker_4` -> `worker_#`),
   a zone-name / duration / level filter that dims zones, Statistics and Find restricted to shown
-  tracks, hiding unrelated tracks while arranged. (Hiding idle tracks: section 14.)
+  tracks. (Hiding idle tracks: section 14; hiding unrelated tracks while arranged: section 15.)
 
 ## 14. Hide idle tracks in the viewer (2026-11-17)
 
@@ -400,3 +400,18 @@ Please confirm or change them.
   20 x their cost), so rows lag behind a fast pan).
 * Known: flow arrows into a track with nothing in view are not drawn (as for hidden processes);
   turn the setting off to follow a long arrow.
+
+## 15. Focus on the arranged tracks in the viewer (2026-11-17)
+
+* Requested (follow-up 5 of section 13): a mode that shows only the arranged tracks.
+  "only these" in the arranged section's header and next to "arrange tracks" in the Selection
+  panel, View > Only arranged tracks, key O; `--arrange-only` for screenshots. While tracks are
+  arranged, only the section is laid out (no processes); flow arrows between arranged tracks are
+  drawn, arrows to other tracks are not. Sticky: the next arrangement is focused at once.
+  Revealing a zone on a track outside the arrangement (Find, related list) turns it off.
+  DESIGN 4 "Arrange by flow".
+* Tests: headless UI test "focus on the arranged tracks hides everything else" (no effect
+  without an arrangement, the five chain tracks only, arrows, off / on, leaving by reveal,
+  sticky across clear and re-arrange). Verified (VS 2026, Release): 0 warnings outside `_deps`,
+  viewer tests 31/31, ctest -R viewer 4/4, screenshot of synthetic data with `--arrange-only`.
+  Not verified: Linux / Docker build, a live session, the user's real trace.

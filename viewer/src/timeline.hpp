@@ -156,6 +156,14 @@ public:
     bool arrange_pending() const { return arrange_ref_.valid(); }
     const std::vector<uint32_t>& arranged_tracks() const { return arranged_; }  // top to bottom
     const reader::ZoneRef& arranged_from() const { return arranged_from_; }     // the selection it was made for
+    // Focus on the arrangement: while tracks are arranged, only the arranged section is laid out (no processes).
+    // Sticky: stays on for later arrangements; revealing a zone on a track outside the arrangement turns it off.
+    bool arrange_focus() const { return arrange_focus_; }
+    void set_arrange_focus(bool v) {
+        if (v != arrange_focus_) layout_dirty_ = true;
+        arrange_focus_ = v;
+    }
+    bool focus_active() const { return arrange_focus_ && !arranged_.empty(); }
     bool has_range() const { return range_valid_; }
     int64_t range_begin() const { return range_t0_; }
     int64_t range_end() const { return range_t1_; }
@@ -495,6 +503,7 @@ private:
     std::vector<uint32_t> arranged_;       // arranged tracks, top to bottom
     std::vector<uint8_t> track_arranged_;  // per track: in arranged_
     uint64_t arrange_serial_ = 0;          // changes with arranged_ (layout signature)
+    bool arrange_focus_ = false;           // only the arranged section is laid out (while there is one)
     // Track filter: hidden thread names and fiber group keys, per-track result of the last layout, known names.
     std::set<std::string, std::less<>> hidden_threads_, hidden_fibers_;
     std::vector<uint8_t> track_hidden_;

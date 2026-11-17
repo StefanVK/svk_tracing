@@ -330,6 +330,7 @@ void App::handle_shortcuts() {
     if (ImGui::IsKeyPressed(ImGuiKey_L, false)) tl.follow_live = !tl.follow_live;
     if (ImGui::IsKeyPressed(ImGuiKey_G, false)) tl.settings.all_flows_in_view = !tl.settings.all_flows_in_view;
     if (ImGui::IsKeyPressed(ImGuiKey_H, false)) tl.settings.hide_idle_tracks = !tl.settings.hide_idle_tracks;
+    if (ImGui::IsKeyPressed(ImGuiKey_O, false)) tl.set_arrange_focus(!tl.arrange_focus());
     if (ImGui::IsKeyPressed(ImGuiKey_R, false)) {
         if (io.KeyShift) tl.clear_arrangement();
         else tl.arrange_related();
@@ -387,6 +388,7 @@ void App::draw_menu_bar() {
         if (ImGui::MenuItem("Arrange related tracks", "R", false, tl.selected().valid())) tl.arrange_related();
         if (ImGui::MenuItem("Clear arrangement", "Shift+R", false, !tl.arranged_tracks().empty()))
             tl.clear_arrangement();
+        if (ImGui::MenuItem("Only arranged tracks", "O", tl.arrange_focus())) tl.set_arrange_focus(!tl.arrange_focus());
         ImGui::MenuItem("Fiber slices on threads", nullptr, &tl.settings.show_fiber_slices);
         ImGui::MenuItem("Hide idle tracks", "H", &tl.settings.hide_idle_tracks);
         ImGui::MenuItem("Show empty tracks", nullptr, &tl.settings.show_empty_tracks);
@@ -634,6 +636,7 @@ void App::draw_dialogs() {
                 {"F / L / G / Z / Esc", "fit all / follow live / all flows / zoom to range / clear"},
                 {"H", "hide idle tracks: only rows with something in the visible time range (on / off)"},
                 {"R / Shift+R", "arrange the tracks of the selection's related zones at the top / clear"},
+                {"O", "only the arranged tracks: hide everything else while tracks are arranged (on / off)"},
                 {"W / S", "zoom in / out around the cursor (the center when it is elsewhere)"},
                 {"A / D, arrows", "pan"},
                 {"Ctrl+O / Ctrl+S / Ctrl+F", "open / save session / find"},

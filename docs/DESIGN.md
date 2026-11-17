@@ -998,6 +998,13 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   like thread tracks (header + lanes, process color stripe, process name when there
   are several); their own process skips them, and arranged fibers leave a gap in their
   packed fiber row (the packing does not change). Hidden processes stay hidden.
+  **Focus** ("only these" in the section header and the Selection panel, View menu, O):
+  while tracks are arranged, the section alone is laid out, no processes; their layout
+  generation is left stale, so `geom_of` reports every other track as not laid out and
+  arrows to them are skipped. Sticky (the next arrangement is focused at once) because
+  following one flow after another is the use case; revealing a zone on a track outside
+  the arrangement (Find, related list) turns it off, as it un-hides a filtered name.
+  With idle-track hiding, arranged tracks stay (their depth rows follow the view).
 * **Hide idle tracks** (default on, toolbar / View menu / H; as Tracy does): only what
   has something in the view's time range is laid out. A thread track with no zone, open
   zone or instant intersecting the view gets no rows; a thread track in view gets depth

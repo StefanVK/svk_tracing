@@ -300,6 +300,13 @@ void App::draw_related_list(const ZoneRef& ref) {
         ImGui::SameLine();
         if (ImGui::SmallButton("clear##arrange")) tl.clear_arrangement();
     }
+    ImGui::SameLine();
+    bool focus = tl.arrange_focus();
+    if (ImGui::Checkbox("only these##afocus", &focus)) tl.set_arrange_focus(focus);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip(
+            "While tracks are arranged, show only them (O). Stays on for later arrangements; jumping to\n"
+            "a zone on another track (Find, related list) turns it off.");
     if (!mask) return;
     // The highlighted directions merged into one list in time order (a zone found in several directions is listed
     // once, under the first of preceding / following / connected). Rebuilt for a new result or new stream offsets,

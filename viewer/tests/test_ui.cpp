@@ -1090,3 +1090,100 @@ TEST_CASE("headless UI: hide idle tracks lays out only what is in view, keeping 
     CHECK(std::fabs(after.y - before.y) < 0.5f);
     CHECK(draw_data_finite());
 }
+
+TEST_CASE("headless UI: focus on the arranged tracks hides everything else") {
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    // w5 -> w2 -> w6 -> w3 -> fiber; main and w4 unrelated.
+    const uint64_t F = P::make_flow_id(1, 61), G = P::make_flow_id(1, 62), H = P::make_flow_id(1, 63),
+                   K = P::make_flow_id(1, 64);
+    Builder b = r3_stream();
+    for (uint64_t t = 2; t <= 6; ++t) b.track(t, P::TrackKind::Thread, "w" + std::to_string(t), t);
+    b.track(0x100, P::TrackKind::Fiber, "coro", 0, 1, 7000);
+    auto events = [&](uint64_t track, uint64_t tb, uint64_t te, const svkt::test::Flows& fl) {
+        b.begin_events(track);
+        b.zone(1, 0, 1, 0, tb, te, fl);
+        b.end_events();
+    };
+    events(1, 50, 9000, {});
+    events(4, 60, 9000, {});
+    events(5, 100, 500, {{1, F}});
+    events(2, 1000, 2000, {{3, F}, {1, G}});
+    events(6, 3000, 4000, {{3, G}, {1, H}});
+    events(3, 5000, 6000, {{3, H}, {1, K}});
+    events(0x100, 7000, 8000, {{3, K}});
+    r3_feed(app, b);
+    for (int i = 0; i < 3; ++i) frame(app);
+    TraceModel& m = app.model();
+    Timeline& tl = app.timeline();
+    auto ref_on = [&](uint64_t id, int64_t t) {
+        const Track* tr = m.find_track(0, id);
+        REQUIRE(tr);
+        const ZoneRef r = m.zone_at(tr->index, t, 0);
+        REQUIRE(r.valid());
+        return r;
+    };
+    auto shown = [&](const ZoneRef& r) {
+        ImVec2 p;
+        return tl.screen_pos_of(r, p);
+    };
+    const ZoneRef zmain = ref_on(1, 60), z4 = ref_on(4, 70), z5 = ref_on(5, 200), z2 = ref_on(2, 1500),
+                  z6 = ref_on(6, 3500), z3 = ref_on(3, 5500), zf = ref_on(0x100, 7500);
+    const std::vector<ZoneRef> chain = {z5, z2, z6, z3, zf};
+    auto settle = [&] {
+        for (int i = 0; i < 100 && tl.related_busy(); ++i) frame(app);
+        for (int i = 0; i < 3; ++i) frame(app);
+    };
+
+    // Focus without an arrangement changes nothing.
+    tl.set_arrange_focus(true);
+    settle();
+    CHECK_FALSE(tl.focus_active());
+    CHECK(shown(zmain));
+    const float h_all = tl.content_height();
+
+    // Arranging with focus on: only the chain's five tracks are laid out, the flow arrows between them still drawn.
+    tl.select(z2, false);
+    tl.arrange_related();
+    settle();
+    REQUIRE(tl.arranged_tracks().size() == chain.size());
+    CHECK(tl.focus_active());
+    for (const ZoneRef& r : chain) CHECK(shown(r));
+    CHECK_FALSE(shown(zmain));
+    CHECK_FALSE(shown(z4));
+    CHECK(tl.content_height() < h_all);
+    CHECK(tl.flow_anchors(F).size() == 2);
+
+    // Off and on again.
+    tl.set_arrange_focus(false);
+    settle();
+    CHECK(shown(zmain));
+    CHECK(shown(z2));
+    tl.set_arrange_focus(true);
+    settle();
+    CHECK_FALSE(shown(zmain));
+
+    // Revealing a zone outside the arrangement (Find, related list) leaves the focus.
+    tl.select(z4, true);
+    settle();
+    CHECK_FALSE(tl.arrange_focus());
+    CHECK(shown(z4));
+    CHECK(shown(zmain));
+
+    // Sticky: clearing keeps the choice, the next arrangement is focused at once.
+    tl.set_arrange_focus(true);
+    tl.clear_arrangement();
+    settle();
+    CHECK(tl.arrange_focus());
+    CHECK_FALSE(tl.focus_active());
+    CHECK(shown(zmain));
+    tl.select(z6, false);
+    tl.arrange_related();
+    settle();
+    CHECK(tl.focus_active());
+    CHECK_FALSE(shown(zmain));
+    CHECK(shown(z6));
+    CHECK(draw_data_finite());
+}
