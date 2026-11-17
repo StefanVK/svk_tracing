@@ -177,6 +177,11 @@ Please confirm or change them.
   the repo root: `docker build -t svkt-linux -f docker/Dockerfile .` then `docker run --rm
   svkt-linux` (~5 min; `.dockerignore` is an allowlist, so the context is only the sources:
   add new top-level source directories there).
+* GitHub Actions: `.github/workflows/ci.yml`, on push to `master`, pull requests and manual
+  dispatch. Linux (ubuntu-24.04, g++, Ninja) and Windows (windows-latest, MSVC): full Release
+  build, fails on warnings outside `_deps`, `ctest -LE integration` (serial, a failed test
+  executable is rerun once for the wall-time gates), Python tests. The integration tests
+  and the benchmark run only in `docker/ci.sh`.
 * Soak: `tests/soak/README.md` (CV simulation with consumer chaos; fiber ground-truth soak).
 * Stress / sanitizers / hot path / throughput: `tests/stress/README.md`.
 * Lock latency under contention: `svkt_switch_latency --hold-ms 50 --hogs 4 --cpus 4`

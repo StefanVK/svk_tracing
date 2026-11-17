@@ -1,0 +1,101 @@
+# Build check + quick tests on every push to master and every pull request.
+#   - Full tree (libraries, CLI, viewer, examples, bench, tests), Release, warning-clean (outside _deps).
+#   - ctest without the "integration" label (client, reader, viewer unit tests, example smoke tests; ~1 min),
+#     serial: tests bind 127.0.0.1 ports with short heartbeat deadlines.
+#   - The pure-Python client tests.
+# The full Linux run including the integration tests, the viewer selftest and the benchmark stays in docker/ci.sh.
+#
+# Some client tests gate on wall time; a shared runner can miss a gate once (docs/STATUS.md open item 12), so a
+# failed test executable is rerun once (--repeat until-pass:2). The log still shows the first failure.
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux (g++, Ninja)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      BUILD: build/ci
+      LIBGL_ALWAYS_SOFTWARE: 1   # software GL (llvmpipe) for the headless viewer tests under Xvfb
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build pkg-config \
+            libgl-dev libgl1-mesa-dev libglu1-mesa-dev libxrandr-dev libxinerama-dev \
+            libxcursor-dev libxi-dev libxkbcommon-dev libwayland-dev wayland-protocols \
+            xvfb xauth libgl1-mesa-dri
+
+      - name: Configure
+        run: cmake -S . -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build (fails on warnings outside _deps)
+        run: |
+          set -o pipefail
+          cmake --build "$BUILD" -j"$(nproc)" 2>&1 | tee "$BUILD/build.log"
+          if grep -E "warning:" "$BUILD/build.log" | grep -v "/_deps/"; then
+            echo "::error::compiler warnings in SVKT sources (see above)"; exit 1
+          fi
+
+      - name: Unit tests (ctest, without integration)
+        # Without a DISPLAY the viewer tests start xvfb-run themselves.
+        run: env -u DISPLAY ctest --test-dir "$BUILD" -LE integration --output-on-failure --timeout 600 --no-tests=error --repeat until-pass:2
+
+      - name: Python client tests
+        working-directory: python
+        env:
+          PYTHONDONTWRITEBYTECODE: 1
+        run: python3 -m unittest discover -s tests -v
+
+  windows:
+    name: Windows (MSVC)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      BUILD: build/ci
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Configure
+        # Default generator: the newest Visual Studio on the runner.
+        run: cmake -S . -B "$BUILD" -A x64
+
+      - name: Build (fails on warnings outside _deps)
+        run: |
+          set -o pipefail
+          cmake --build "$BUILD" --config Release --parallel 2>&1 | tee "$BUILD/build.log"
+          if grep -E ": warning [A-Z]+[0-9]+" "$BUILD/build.log" | grep -v -E "[\\/]_deps[\\/]"; then
+            echo "::error::compiler warnings in SVKT sources (see above)"; exit 1
+          fi
+
+      - name: Unit tests (ctest, without integration)
+        run: ctest --test-dir "$BUILD" -C Release -LE integration --output-on-failure --timeout 600 --no-tests=error --repeat until-pass:2
+
+      - name: Python client tests
+        working-directory: python
+        env:
+          PYTHONDONTWRITEBYTECODE: 1
+        run: python -m unittest discover -s tests -v
