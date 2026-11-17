@@ -883,7 +883,6 @@ void Timeline::handle_input(const ImVec2& amin, const ImVec2& amax, bool hovered
             ImGui::SetScrollY(std::max(0.0f, ImGui::GetScrollY() - io.MouseWheel * lane_h_ * 3.0f));
         } else {
             zoom_at(std::pow(0.8, double(io.MouseWheel)), mp.x - area_x0_);
-            if (follow_live) user_navigated_ = true;
         }
     }
     if (in_area && io.MouseWheelH != 0.0f) pan_px(double(io.MouseWheelH) * 40.0);

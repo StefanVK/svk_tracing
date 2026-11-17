@@ -338,8 +338,8 @@ void App::handle_shortcuts() {
         tl.clear_range();
         tl.clear_selection();
     }
-    if (ImGui::IsKeyDown(ImGuiKey_W)) tl.zoom_at(std::pow(0.97, 60.0 * io.DeltaTime * 1.5), w * 0.5f);
-    if (ImGui::IsKeyDown(ImGuiKey_S)) tl.zoom_at(std::pow(1.0 / 0.97, 60.0 * io.DeltaTime * 1.5), w * 0.5f);
+    if (ImGui::IsKeyDown(ImGuiKey_W)) tl.zoom_at(std::pow(0.97, 60.0 * io.DeltaTime * 1.5), tl.zoom_anchor_x());
+    if (ImGui::IsKeyDown(ImGuiKey_S)) tl.zoom_at(std::pow(1.0 / 0.97, 60.0 * io.DeltaTime * 1.5), tl.zoom_anchor_x());
     if (ImGui::IsKeyDown(ImGuiKey_A) || ImGui::IsKeyDown(ImGuiKey_LeftArrow)) tl.pan_px(w * 1.2 * io.DeltaTime);
     if (ImGui::IsKeyDown(ImGuiKey_D) || ImGui::IsKeyDown(ImGuiKey_RightArrow)) tl.pan_px(-w * 1.2 * io.DeltaTime);
 }
@@ -599,7 +599,7 @@ void App::draw_dialogs() {
         ImGui::SetNextWindowSize(ImVec2(ImGui::GetFontSize() * 34, 0), ImGuiCond_Appearing);
         if (ImGui::Begin("Controls", &show_help_, ImGuiWindowFlags_NoSavedSettings)) {
             static const char* rows[][2] = {
-                {"Mouse wheel", "zoom around the cursor"},
+                {"Mouse wheel (tracks or time ruler)", "zoom around the cursor"},
                 {"Shift/Ctrl + wheel, wheel on labels", "scroll vertically"},
                 {"Left drag", "pan (horizontal and vertical)"},
                 {"Right drag / Shift + left drag", "select a time range (measurement + statistics)"},
@@ -610,7 +610,8 @@ void App::draw_dialogs() {
                 {"Click track / process label", "collapse / expand"},
                 {"F / L / G / Z / Esc", "fit all / follow live / all flows / zoom to range / clear"},
                 {"R / Shift+R", "arrange the tracks of the selection's related zones at the top / clear"},
-                {"W S A D, arrows", "zoom and pan with the keyboard"},
+                {"W / S", "zoom in / out around the cursor (the center when it is elsewhere)"},
+                {"A / D, arrows", "pan"},
                 {"Ctrl+O / Ctrl+S / Ctrl+F", "open / save session / find"},
                 {"Drop .svkt files", "open them"},
             };

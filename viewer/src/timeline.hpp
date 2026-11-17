@@ -104,6 +104,8 @@ public:
     int64_t view_end() const;
     double ns_per_px() const { return npp_; }
     float area_width() const { return area_w_; }
+    // Where keyboard zoom anchors (pixels from area left): the mouse while it is over the timeline, else the center.
+    float zoom_anchor_x() const { return zoom_anchor_x_; }
     bool user_navigated() const { return user_navigated_; }
     void set_auto_fit(bool v) { auto_fit_ = v; }
 
@@ -350,6 +352,7 @@ private:
     int64_t start_ = 0;
     double npp_ = 1e6;
     float area_x0_ = 0, area_w_ = 1;
+    float zoom_anchor_x_ = 0;
     bool have_view_ = false;
     bool auto_fit_ = true;
     bool user_navigated_ = false;

@@ -187,7 +187,7 @@ svkt_viewer --open run.svkt other.svkt
 svkt_viewer --demo               # realtime synthetic data, no producer needed
 ```
 
-Timeline basics: wheel = zoom around the cursor, drag = pan, right-drag / Shift+drag =
+Timeline basics: wheel and W/S = zoom around the cursor, A/D = pan, drag = pan, right-drag / Shift+drag =
 select a range (statistics), double-click = zoom to a zone, Ctrl+drag on a process header =
 shift its time offset, *Follow live*, *All flows in view*. The Selection panel counts
 the zones preceding / following the selected one (through nesting and flow arrows) and

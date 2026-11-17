@@ -924,7 +924,7 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   bounded, overlapping rows). Groups whose peak is at most a setting (default 4)
   start expanded; a click on the header or strip toggles one, and revealing a fiber's
   zone (Go to fiber, Find, related list) expands its group. Labels of fiber rows and
-  fiber slices on threads use the short function name. Zoom (wheel around cursor), pan (drag),
+  fiber slices on threads use the short function name. Zoom (wheel and W/S around cursor), pan (drag),
   range select (measurement + range statistics), "follow live", double-click to zoom
   to zone, per-process time offset adjustment. Shading of Dropped ranges and
   reduced-detail (TierCoverage) ranges. Open zones drawn extending to "now" / end of

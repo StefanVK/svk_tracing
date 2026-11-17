@@ -264,6 +264,24 @@ TEST_CASE("headless UI: shortcuts, dialogs, menus and context menus") {
     io.AddKeyEvent(ImGuiKey_W, false);
     frame(app);
     CHECK(tl.ns_per_px() < npp0);
+    // With the mouse over the tracks, W zooms around it (as chrome://tracing does), not around the center.
+    {
+        const ImVec2 mouse(1450, 300);
+        frame(app, &mouse);
+        const float ax = tl.zoom_anchor_x();
+        CHECK(ax > tl.area_width() * 0.6f);
+        const double npp1 = tl.ns_per_px();
+        const int64_t before = tl.view_begin() + int64_t(double(ax) * npp1);
+        io.AddKeyEvent(ImGuiKey_W, true);
+        for (int i = 0; i < 10; ++i) frame(app);
+        io.AddKeyEvent(ImGuiKey_W, false);
+        frame(app);
+        CHECK(tl.ns_per_px() < npp1);
+        const int64_t after = tl.view_begin() + int64_t(double(ax) * tl.ns_per_px());
+        CHECK(std::llabs(after - before) <= int64_t(npp1) + 2);
+        io.AddMousePosEvent(-std::numeric_limits<float>::max(), -std::numeric_limits<float>::max());
+        frame(app);
+    }
     key(app, ImGuiKey_F);
     for (int i = 0; i < 120 && tl.animating(); ++i) frame(app);
     CHECK(tl.view_begin() <= m.timeline_first());
