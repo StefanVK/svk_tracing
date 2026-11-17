@@ -44,6 +44,12 @@
 //    the fiber, so the viewer draws an arrow from waker to wakee. Recording with SVKT_FIBER_ZONE
 //    without entering the fiber does not consume it: call note_wake() only for a continuation
 //    that will enter the fiber, otherwise the arrow stays open until a later entry (or forever).
+//    With FiberScope, leave the fiber before the continuation can run: call note_wake() inside the
+//    scope (the arrow then starts on the fiber track), end the scope, then post. A fiber is
+//    entered on one thread at a time, so a continuation that another thread starts while the
+//    poster is still inside its scope does not enter (FiberScope::entered() == false): it records
+//    on that thread's track and the pending wake-up is not consumed. TracedPromise already works
+//    this way (leave protocol below).
 //
 // Leave protocol of the wrappers (normative, DESIGN 1.8): in await_suspend the fiber is left
 // first (FiberSlice recorded, the thread's previous context restored, ownership released), then

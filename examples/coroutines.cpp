@@ -294,30 +294,45 @@ public:
 private:
     static std::string name_for(int id) { return "legacy conn " + std::to_string(id); }
 
+    // Every step leaves the fiber (end of the FiberScope block) BEFORE it schedules the next step.
+    // A fiber is entered on one thread at a time: if the next step were scheduled inside the
+    // scope, another pool thread could start it while this thread still holds the fiber (it only
+    // takes a preemption between the post and the end of the scope). That step's FiberScope would
+    // then not enter: its zones would land on the pool thread's track and the pending wake-up
+    // would never be consumed (an arrow without an end).
+    // note_wake() is still called inside the scope, so the arrow starts in this step's zone on
+    // the fiber track; nothing can consume it before the step is posted.
     void on_connected() {
-        svkt::FiberScope scope(fiber_);  // enter: ordinary zones below record on the fiber
-        SVKT_ZONE("handshake");
-        busy_us(120);
+        {
+            svkt::FiberScope scope(fiber_);  // enter: ordinary zones below record on the fiber
+            SVKT_ZONE("handshake");
+            busy_us(120);
+            svkt::coro::note_wake(fiber_);  // arrow from this step to the next one
+        }
         next([self = shared_from_this()] { self->on_data(); }, 400);
     }
     void on_data() {
-        svkt::FiberScope scope(fiber_);
-        SVKT_ZONE_NAMED(z, "read message");
-        z.arg("message", messages_);
-        busy_us(80);
-        if (++messages_ < 4) next([self = shared_from_this()] { self->on_data(); }, 250);
-        // on_close() does not enter the fiber, and only entering it (FiberScope, a TracedPromise
-        // resumption) consumes a pending note_wake(): a wake-up noted for it would leave an arrow
-        // that never ends. So it is scheduled without one.
-        else next([self = shared_from_this()] { self->on_close(); }, 100, /*wake=*/false);
+        bool more = false;
+        {
+            svkt::FiberScope scope(fiber_);
+            SVKT_ZONE_NAMED(z, "read message");
+            z.arg("message", messages_);
+            busy_us(80);
+            more = ++messages_ < 4;
+            // on_close() does not enter the fiber, and only entering it (FiberScope, a
+            // TracedPromise resumption) consumes a pending note_wake(): a wake-up noted for it
+            // would leave an arrow that never ends. So only another on_data() gets one.
+            if (more) svkt::coro::note_wake(fiber_);
+        }
+        if (more) next([self = shared_from_this()] { self->on_data(); }, 250);
+        else next([self = shared_from_this()] { self->on_close(); }, 100);
     }
     void on_close() {
         SVKT_FIBER_ZONE(fiber_, "close");  // record on the fiber without entering it
         busy_us(50);
     }
-    // wake: draw an arrow from this step to the next one; only for steps that enter the fiber.
-    void next(std::function<void()> fn, int delay_us, bool wake = true) {
-        if (wake) svkt::coro::note_wake(fiber_);
+    // Runs fn on a pool thread after delay_us. Call it outside the FiberScope (see above).
+    void next(std::function<void()> fn, int delay_us) {
         s_.post_after(std::chrono::microseconds(delay_us),
                       [this, fn = std::move(fn)]() mutable { s_.post(std::move(fn)); });
     }
