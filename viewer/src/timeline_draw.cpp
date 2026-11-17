@@ -410,7 +410,14 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
             const float cw = ImGui::CalcTextSize(clear).x + 10;
             std::string label = "by flow: ";
             if (const Zone* z = m_.resolve(arranged_from_)) label += fit_text(m_.zone_name(*z), w);
-            text_at(dl, x0 + 6, ty, IM_COL32(225, 215, 255, 255), fit_text(label, w - cw - 12));
+            // Exact ellipsis left of the button (fit_text only bounds the length, the text can still overrun).
+            const float tx1 = x0 + w - cw - 10;
+            if (tx1 > x0 + 6) {
+                ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(225, 215, 255, 255));
+                ImGui::RenderTextEllipsis(dl, ImVec2(x0 + 6, ty), ImVec2(tx1, y + r.h), tx1, tx1, label.data(),
+                                          label.data() + label.size(), nullptr);
+                ImGui::PopStyleColor();
+            }
             ImGui::SetCursorScreenPos(ImVec2(x0 + w - cw - 4, y));
             ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(5, std::max(0.0f, (r.h - fs) * 0.5f - 1)));
             if (ImGui::SmallButton("clear##arrange")) clear_arrangement();
