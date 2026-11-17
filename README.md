@@ -192,7 +192,11 @@ select a range (statistics), double-click = zoom to a zone, Ctrl+drag on a proce
 shift its time offset, *Follow live*, *All flows in view*. The Selection panel counts
 the zones preceding / following the selected one (through nesting and flow arrows) and
 highlights them; *arrange tracks* (R) moves their threads and fibers to the top of the
-timeline in flow order. The Sources panel shows each
+timeline in flow order. Right-click the time ruler (or *View > Time axis*) to label it
+with the wall clock (local time or UTC) instead of seconds from the first event; hovering
+the ruler and the Selection panel show the date and time either way. Wall-clock times come
+from the producers' clock samples: approximate (as good as that machine's clock), while
+times between events stay exact. The Sources panel shows each
 connection's rate, queue, drops and clock alignment and can ask a producer to save a
 snapshot on its side ("save on producer").
 
@@ -201,7 +205,7 @@ snapshot on its side ("save on producer").
 ```bash
 svkt discover                                         # list producers
 svkt capture 127.0.0.1:47474 127.0.0.1:47475 -o session.svkt [--seconds 30]   # Ctrl+C stops
-svkt info session.svkt [--tracks] [--bench]           # streams, tracks, counts, alignment
+svkt info session.svkt [--tracks] [--bench]           # streams, tracks, counts, alignment, wall-clock span
 svkt convert session.svkt -o session.json             # Chrome Trace Event JSON
 svkt convert a.svkt -o merged.svkt                    # re-save (several inputs -> use the viewer)
 svkt gen -o big.svkt --zones 10000000 --streams 3     # synthetic data for viewer testing

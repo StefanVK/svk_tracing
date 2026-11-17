@@ -26,6 +26,14 @@ std::string format_wallclock_utc(int64_t realtime_ns);
 
 // Axis tick step (1, 2 or 5 x 10^k ns) so that ticks are at least `min_px` pixels apart.
 int64_t nice_time_step(double ns_per_px, double min_px);
+// Wall-clock axis: steps that fall on clock boundaries (1/2/5 x 10^k below a second, then 1 2 5 10 15 30 s,
+// 1 2 5 10 15 30 min, 1 2 3 6 12 h, 1 2 5 10 ... days) at least `min_px` pixels apart, and the minor step for one.
+int64_t nice_wall_step(double ns_per_px, double min_px);
+int64_t wall_minor_step(int64_t step_ns);
+// Wall-clock axis label of a tick at `local_ns` (ns since 1970-01-01 in the displayed time zone, i.e. the zone
+// offset already added): a date at midnight and for day steps, "14:05" for minute steps, "14:05:30" for second
+// steps; below a second, "14:05:31" on whole seconds and only the fraction (".250", ".482 315") elsewhere.
+std::string format_wall_tick(int64_t local_ns, int64_t step_ns);
 // Same for value axes (doubles): 1, 2, 5 x 10^k.
 double nice_value_step(double range, int target_ticks);
 // Compact number for counter values: "1.25k", "3.5", "-0.002", "1.2e+09".

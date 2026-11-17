@@ -3,7 +3,8 @@
 Written at the end of round 5 (round 5 was cut short; committed
 as 487615b). Toolchain update 2026-11-15: see section 8. Related zones (viewer feature,
 branch `related-flows`, 2026-11-16): section 9. Fiber groups in the viewer (2026-11-16):
-section 10. Arrange tracks by flow (2026-11-17): section 11. Read this first in a new session.
+section 10. Arrange tracks by flow (2026-11-17): section 11. Wall-clock date and time (2026-11-17):
+section 12. Read this first in a new session.
 
 ## 1. What exists
 
@@ -327,3 +328,24 @@ Please confirm or change them.
   session, the user's real trace.
 * Possible follow-ups, not done: hide the unrelated tracks while arranged; keep the arrangement
   in sync with the selection (an option, at the cost of rows moving); order processes too.
+
+## 12. Wall-clock date and time (2026-11-17)
+
+* Requested: approximate date and time of events. No protocol change: ClockSync
+  samples already carry `realtime_ns` and producers retain them for their history. Reader:
+  `ClockMap::realtime_offset_at` (nearest sample), `Stream::wall_clock_ns`,
+  `TraceModel::timeline_wall_clock_ns`, `svkt/reader/wall_clock.hpp` (formatting, local zone
+  offset). Viewer: Selection panel row "wall clock" (begin, local time, µs; hover: UTC and
+  whose clock); ruler hover shows local time and UTC from the trace's own clock samples (it used
+  the viewer's current clock offset before, wrong after a wall-clock step); right-click on the
+  ruler / View > Time axis / `--time-axis` labels the ruler with the wall clock, local or UTC.
+  `svkt info` prints the wall-clock span. DESIGN 4 "Wall clock".
+* Tests: reader "wall clock: nearest clock sample, wall-clock steps, model fallback" and
+  "wall clock: formatting"; viewer "wall-clock axis: steps on clock boundaries and labels".
+  Verified (VS 2026, Release): 0 warnings outside `_deps`, ctest 26/26, screenshots (local
+  and UTC axis on a generated file, live `--demo`), Docker Linux CI: build warning-clean, 24/25
+  (`svkt_client_pool_tests` "chunk switch never waits..." failed its wall-time gate once, max emit
+  10.7 ms; the case passed 3/3 when rerun alone, max emit < 0.1 ms; client code untouched).
+* Possible follow-ups, not done: wall clock in zone hover tooltips and in the flow / message
+  tables; per-tick wall-clock offsets so a step inside the view bends the ruler; persisting
+  the time-axis choice (the viewer has no settings file yet).

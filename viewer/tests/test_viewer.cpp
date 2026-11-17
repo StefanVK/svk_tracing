@@ -67,6 +67,33 @@ TEST_CASE("nice steps and values") {
     CHECK(format_wallclock_utc(1700000000123000000ll) == "2023-11-14 22:13:20.123 UTC");
 }
 
+TEST_CASE("wall-clock axis: steps on clock boundaries and labels") {
+    constexpr int64_t s = 1000000000ll, mn = 60 * s, h = 60 * mn, d = 24 * h;
+    CHECK(nice_wall_step(1000.0, 80) == 100000);  // below a second: 1/2/5 x 10^k
+    CHECK(nice_wall_step(5e6, 80) == 500000000);
+    CHECK(nice_wall_step(1e7, 80) == s);
+    CHECK(nice_wall_step(1.2e8, 100) == 15 * s);  // 12 s -> 15 s, not 20 s
+    CHECK(nice_wall_step(4e8, 100) == mn);        // 40 s -> 1 min, not 50 s
+    CHECK(nice_wall_step(1.5e10, 100) == 1800 * s);
+    CHECK(nice_wall_step(1e11, 100) == 3 * h);
+    CHECK(nice_wall_step(1e12, 100) == 2 * d);
+    for (int64_t st : {int64_t(100000), int64_t(200000000), s, 15 * s, mn, 5 * mn, h, 3 * h, 12 * h, d, 2 * d, 5 * d}) {
+        const int64_t mi = wall_minor_step(st);
+        CHECK(mi > 0);
+        CHECK(mi < st);
+        CHECK(st % mi == 0);
+    }
+    const int64_t t = 1700000000ll * s;  // 2023-11-14 22:13:20 (as local-zone ns)
+    CHECK(format_wall_tick(t, 2 * d) == "2023-11-14");
+    CHECK(format_wall_tick(t - (22 * h + 13 * mn + 20 * s), h) == "2023-11-14");  // midnight: the date
+    CHECK(format_wall_tick(t - 20 * s, 5 * mn) == "22:13");
+    CHECK(format_wall_tick(t, 10 * s) == "22:13:20");
+    CHECK(format_wall_tick(t, 200000000) == "22:13:20");  // whole second below a second step
+    CHECK(format_wall_tick(t + 400000000, 200000000) == ".4");
+    CHECK(format_wall_tick(t + 482315000, 1000) == ".482315");
+    CHECK(format_wall_tick(t + 482315700, 100) == ".482 315 7");
+}
+
 TEST_CASE("parse_duration and icontains") {
     int64_t v = 0;
     CHECK(parse_duration("12.5ms", v));

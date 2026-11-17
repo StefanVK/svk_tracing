@@ -16,6 +16,7 @@ add_library(svkt_reader STATIC
   src/model_save.cpp
   src/related.cpp
   src/chrome_export.cpp
+  src/wall_clock.cpp
 )
 add_library(svkt::reader ALIAS svkt_reader)
 

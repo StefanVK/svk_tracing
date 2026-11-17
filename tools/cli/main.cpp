@@ -13,6 +13,7 @@
 #include <svkt/reader/file.hpp>
 #include <svkt/reader/model.hpp>
 #include <svkt/reader/platform.hpp>
+#include <svkt/reader/wall_clock.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -376,7 +377,11 @@ int cmd_info(int argc, char** argv) {
                     m.tracks().empty() ? 0.0 : double(after) / double(m.tracks().size()));
     }
     int64_t tf = m.timeline_first(), tl = m.timeline_last();
-    if (tf <= tl) std::printf("timeline span: %s\n", fmt_ns(tl - tf).c_str());
+    if (tf <= tl) {
+        std::printf("timeline span: %s\n", fmt_ns(tl - tf).c_str());
+        std::printf("wall clock (approx.): %s .. %s\n", format_wall_clock(m.timeline_wall_clock_ns(tf), 0, 3).c_str(),
+                    format_wall_clock(m.timeline_wall_clock_ns(tl), 0, 3).c_str());
+    }
     for (const auto& sp : m.streams()) {
         const Stream& s = *sp;
         std::printf("\nstream %u: %s\n", s.index, s.display_name().c_str());
@@ -391,6 +396,10 @@ int cmd_info(int argc, char** argv) {
         if (s.first_ns() <= s.last_ns())
             std::printf("  time span: %s (local %lld .. %lld ns)\n", fmt_ns(s.last_ns() - s.first_ns()).c_str(),
                         static_cast<long long>(s.first_ns()), static_cast<long long>(s.last_ns()));
+        if (int64_t w0 = 0, w1 = 0;
+            s.first_ns() <= s.last_ns() && s.wall_clock_ns(s.first_ns(), w0) && s.wall_clock_ns(s.last_ns(), w1))
+            std::printf("  wall clock (producer's clock, approx.): %s .. %s\n", format_wall_clock(w0, 0, 3).c_str(),
+                        format_wall_clock(w1, 0, 3).c_str());
         uint64_t open = 0, inst = 0, fibers = 0;
         for (uint32_t ti : s.tracks()) {
             open += m.track(ti).open_zones().size();

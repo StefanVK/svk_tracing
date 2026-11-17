@@ -92,6 +92,18 @@ void App::draw_selection_panel() {
                              : format_duration_precise(zc.duration()));
         row("begin", format_axis_time(sat_sub(b, tl.origin()), 1));
         if (!open) row("end", format_axis_time(sat_sub(e, tl.origin()), 1));
+        // Wall clock of the begin, from this producer's own clock samples (what its machine's clock said).
+        if (int64_t wall = 0; s.wall_clock_ns(zc.begin, wall)) {
+            row("wall clock", tl.format_wall(wall, 6));
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip(
+                    "Begin of the zone by the wall clock of %s (approx.).\n"
+                    "%s\n"
+                    "As accurate as that machine's clock (NTP: milliseconds; unsynchronised: possibly minutes).\n"
+                    "Times relative to other zones stay exact. Time zone: right-click the time ruler.",
+                    s.info.host_name.empty() ? "the producer's machine" : s.info.host_name.c_str(),
+                    format_wall_clock(wall, 0, 6).c_str());
+        }
         row("process", s.display_name());
         row("track", tl.track_label(ref.track) + (t.is_fiber() ? " (fiber)" : ""));
         row("depth", std::to_string(zc.depth) + (ref.lane < 0 && !open ? " (overflow row)" : ""));

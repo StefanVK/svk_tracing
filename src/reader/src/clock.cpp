@@ -105,6 +105,21 @@ int64_t ClockMap::realtime_offset_ns() const {
     return sat_sub(static_cast<int64_t>(s.realtime_ns), static_cast<int64_t>(s.monotonic_ns));
 }
 
+int64_t ClockMap::realtime_offset_at(int64_t local_ns) const {
+    if (samples_.empty()) return 0;
+    // Samples are ordered by ticks and monotonic_ns alike (add() keeps both increasing): the first sample at or
+    // after local_ns and its predecessor bracket it; take the nearer one.
+    auto it = samples_.lower_bound(MonoKey{local_ns});
+    if (it == samples_.end()) it = std::prev(it);
+    else if (it != samples_.begin()) {
+        auto p = std::prev(it);
+        const int64_t dp = sat_sub(local_ns, static_cast<int64_t>(p->monotonic_ns));
+        const int64_t dn = sat_sub(static_cast<int64_t>(it->monotonic_ns), local_ns);
+        if (dp <= dn) it = p;
+    }
+    return sat_sub(static_cast<int64_t>(it->realtime_ns), static_cast<int64_t>(it->monotonic_ns));
+}
+
 const char* align_method_name(proto::AlignMethod m) {
     switch (m) {
         case proto::AlignMethod::SameDomain: return "same-domain";

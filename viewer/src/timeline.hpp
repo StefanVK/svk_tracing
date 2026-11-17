@@ -18,6 +18,7 @@
 #include <imgui.h>
 #include <svkt/reader/model.hpp>
 #include <svkt/reader/related.hpp>
+#include <svkt/reader/wall_clock.hpp>
 
 #include <cstdint>
 #include <string>
@@ -27,7 +28,12 @@
 
 namespace svkt::viewer {
 
+// What the time ruler shows: seconds from the origin, or the approximate wall clock in the viewer's local time zone
+// or in UTC (from the producers' clock samples, TraceModel::timeline_wall_clock_ns).
+enum class TimeAxis : uint8_t { Relative, LocalTime, Utc };
+
 struct TimelineSettings {
+    TimeAxis time_axis = TimeAxis::Relative;
     float lod_px = 2.0f;            // zones narrower than this many pixels are merged into runs
     bool show_fiber_slices = true;  // FiberSlice zones on OS-thread tracks
     bool show_empty_tracks = false;
@@ -152,6 +158,9 @@ public:
 
     // Origin for time labels (first data on the timeline).
     int64_t origin() const { return origin_; }
+    // Wall-clock text in the zone chosen by settings.time_axis (UTC for Utc, else the viewer's local time zone),
+    // e.g. "2026-11-17 14:03:21.482 +01:00".
+    std::string format_wall(int64_t wall_ns, int frac_digits, unsigned fields = reader::kWallAll) const;
     const Hover& hover() const { return hover_; }
     // Screen position of the centre of a zone as drawn in the last frame (false if its row was not laid out).
     bool screen_pos_of(const reader::ZoneRef& ref, ImVec2& out) const;

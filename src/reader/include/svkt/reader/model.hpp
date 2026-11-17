@@ -289,6 +289,13 @@ public:
     int64_t to_local(int64_t timeline) const { return sat_add(sat_sub(timeline, user_offset_ns), alignment.offset_ns); }
     // Total offset added to local times: timeline = local + display_offset().
     int64_t display_offset() const { return sat_sub(user_offset_ns, alignment.offset_ns); }
+    // Approximate wall clock (Unix-epoch ns) of a local time as this producer's own clock samples report it (the
+    // nearest sample's realtime - monotonic). Without clock samples: false.
+    bool wall_clock_ns(int64_t local, int64_t& out) const {
+        if (clock.empty()) return false;
+        out = sat_add(local, clock.realtime_offset_at(local));
+        return true;
+    }
 
     const std::vector<uint32_t>& tracks() const { return tracks_; }  // global track indices in creation order
     const BlockSeries<LogMessage>& messages() const { return messages_; }
@@ -509,6 +516,11 @@ public:
     // "Now" on the timeline for live data (consumer monotonic clock), or timeline_last() if nothing is live.
     int64_t timeline_now() const;
     bool any_live() const;
+    // Approximate wall clock (Unix-epoch ns) of a timeline time, for axes and cursors that belong to no stream: the
+    // clock of the first stream with clock samples (Stream::wall_clock_ns), else the consumer's own clock (the
+    // timeline is the consumer's monotonic clock). *stream receives the stream used, or UINT32_MAX for the
+    // consumer's clock.
+    int64_t timeline_wall_clock_ns(int64_t timeline, uint32_t* stream = nullptr) const;
 
     // ---- alignment ----
     void set_user_offset(uint32_t stream, int64_t offset_ns);

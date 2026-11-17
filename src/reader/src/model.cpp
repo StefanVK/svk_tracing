@@ -648,6 +648,18 @@ int64_t TraceModel::timeline_now() const {
     return timeline_last();
 }
 
+int64_t TraceModel::timeline_wall_clock_ns(int64_t timeline, uint32_t* stream) const {
+    for (const auto& s : streams_) {
+        int64_t w = 0;
+        if (s->wall_clock_ns(s->to_local(timeline), w)) {
+            if (stream) *stream = s->index;
+            return w;
+        }
+    }
+    if (stream) *stream = UINT32_MAX;
+    return sat_add(timeline, local_realtime_offset_ns());
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Alignment (PROTOCOL 2.3)
 // ---------------------------------------------------------------------------------------------------------------

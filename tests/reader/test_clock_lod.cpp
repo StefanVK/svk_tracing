@@ -4,7 +4,9 @@
 #include <doctest/doctest.h>
 #include <svkt/reader/clock.hpp>
 #include <svkt/reader/model.hpp>
+#include <svkt/reader/platform.hpp>
 #include <svkt/reader/series.hpp>
+#include <svkt/reader/wall_clock.hpp>
 
 #include <random>
 
@@ -277,4 +279,73 @@ TEST_CASE("series: out-of-order flush, near-duplicate handling and eviction") {
     CHECK(s.pop_front_block());
     CHECK(s.size() == before - BlockSeries<Instant>::kBlockItems);
     CHECK(s.lower_bound_index(0) == 0);
+}
+
+TEST_CASE("wall clock: nearest clock sample, wall-clock steps, model fallback") {
+    ClockMap c;
+    CHECK(c.realtime_offset_at(123) == 0);
+    // realtime - monotonic is 1000 for the first two samples, then the wall clock steps forward by 500.
+    c.add({1000, 10000, 11000});
+    c.add({2000, 20000, 21000});
+    c.add({3000, 30000, 31500});
+    CHECK(c.realtime_offset_at(-5) == 1000);     // before the first sample (negative local times too)
+    CHECK(c.realtime_offset_at(14999) == 1000);  // nearer to the first
+    CHECK(c.realtime_offset_at(15000) == 1000);  // tie: the earlier sample
+    CHECK(c.realtime_offset_at(24000) == 1000);
+    CHECK(c.realtime_offset_at(26000) == 1500);  // after the step
+    CHECK(c.realtime_offset_at(1000000) == 1500);
+    CHECK(c.realtime_offset_ns() == 1500);
+
+    // A stream in a foreign clock domain, saved with its clock log: wall clock follows its own samples.
+    Builder b;
+    b.hello(1, 1.0, "other-machine-1");
+    b.clock(10000, 10000, 1700000000000010000ull);
+    b.clock(20000, 20000, 1700000000000020000ull);
+    b.clock(30000, 30000, 1700000000000030500ull);  // wall clock stepped by 500 ns
+    b.track(100, P::TrackKind::Thread, "main", 1);
+    b.zone_msg(100, 0, 0, 0, 11000, 12000);
+    TraceModel m;
+    SourceId s = m.add_manual_source("test");
+    m.feed(s, 0, b.out.data(), b.out.size());
+    m.end_manual_source(s);
+    m.ingest_all();
+    REQUIRE(m.streams().size() == 1);
+    const Stream& st = m.stream(0);
+    int64_t w = 0;
+    REQUIRE(st.wall_clock_ns(11000, w));
+    CHECK(w == 1700000000000011000ll);
+    REQUIRE(st.wall_clock_ns(29000, w));
+    CHECK(w == 1700000000000029500ll);
+    uint32_t used = 99;
+    CHECK(m.timeline_wall_clock_ns(st.to_timeline(11000), &used) == 1700000000000011000ll);
+    CHECK(used == 0);
+    // No streams: the consumer's clock (the timeline is its monotonic clock).
+    TraceModel empty;
+    const int64_t now = static_cast<int64_t>(monotonic_ns());
+    const int64_t wall = empty.timeline_wall_clock_ns(now, &used);
+    CHECK(used == UINT32_MAX);
+    const int64_t real = static_cast<int64_t>(realtime_ns());
+    CHECK(wall <= real + 1000000000ll);
+    CHECK(wall >= real - 1000000000ll);
+}
+
+TEST_CASE("wall clock: formatting") {
+    CHECK(format_wall_clock(0, 0, 3) == "1970-01-01 00:00:00.000 UTC");
+    CHECK(format_wall_clock(1700000000123456789ll, 0, 3) == "2023-11-14 22:13:20.123 UTC");
+    CHECK(format_wall_clock(1700000000123456789ll, 3600, 6) == "2023-11-14 23:13:20.123456 +01:00");
+    CHECK(format_wall_clock(1700000000123456789ll, -(5 * 3600 + 30 * 60), 9) ==
+          "2023-11-14 16:43:20.123 456 789 -05:30");
+    CHECK(format_wall_clock(1700000000999999999ll, 0, 0, kWallTime) == "22:13:20");  // truncated, not rounded
+    CHECK(format_wall_clock(1700000000000000000ll, 7200, 0, kWallDate) == "2023-11-15");
+    CHECK(format_wall_clock(-1, 0, 3) == "1969-12-31 23:59:59.999 UTC");
+    CHECK(format_wall_clock(951782400000000000ll, 0, 0, kWallDate) == "2000-02-29");
+    CHECK(time_decimals_for_step(1) == 9);
+    CHECK(time_decimals_for_step(1000) == 6);
+    CHECK(time_decimals_for_step(250000000) == 1);
+    CHECK(time_decimals_for_step(1000000000) == 0);
+    // The consumer's zone offset is a whole number of minutes within +-14 h.
+    const int32_t tz = local_utc_offset_s(1700000000000000000ll);
+    CHECK(tz % 60 == 0);
+    CHECK(tz >= -14 * 3600);
+    CHECK(tz <= 14 * 3600);
 }

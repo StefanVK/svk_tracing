@@ -284,26 +284,48 @@ void Timeline::draw_ruler(ImDrawList* dl, const ImVec2& p0, float w, float h) {
     dl->AddLine(ImVec2(p0.x, p0.y + h - 1), ImVec2(x1, p0.y + h - 1), IM_COL32(70, 72, 80, 255));
     if (origin_ == kTimeMax) return;
     const float fs = ImGui::GetFontSize();
-    // Pick a step whose labels fit.
-    int64_t step = nice_time_step(npp_, 80);
-    for (int i = 0; i < 4; ++i) {
-        const std::string sample = format_axis_time(sat_sub(view_end(), origin_), step);
-        const float lw = ImGui::CalcTextSize(sample.c_str()).x + fs * 1.5f;
-        if (double(step) / npp_ >= lw) break;
-        step = nice_time_step(npp_, lw);
+    const bool wall = settings.time_axis != TimeAxis::Relative;
+    // Tick values are times relative to `base`: the origin, or for the wall-clock axis the timeline time of
+    // 1970-01-01 00:00 in the displayed zone, so that values are local wall-clock ns and ticks fall on clock
+    // boundaries. One wall-clock offset (at the view centre) and one zone offset serve the whole view: a wall-clock
+    // step or a DST change inside the view shifts the ticks on one side of it (the cursor readout is exact).
+    int64_t base = origin_;
+    if (wall) {
+        const int64_t mid = sat_add(start_, sat_sub(view_end(), start_) / 2);
+        const int64_t wall_mid = m_.timeline_wall_clock_ns(mid);
+        const int64_t tz = settings.time_axis == TimeAxis::Utc ? 0 : reader::local_utc_offset_s(wall_mid);
+        base = sat_sub(mid, sat_add(wall_mid, tz * 1000000000ll));
     }
-    int64_t mantissa = step;
-    while (mantissa >= 10) mantissa /= 10;
-    const int64_t minor = mantissa == 2 ? step / 4 : step / 5;
+    auto label_of = [&](int64_t rel, int64_t st) {
+        return wall ? format_wall_tick(rel, st) : format_axis_time(rel, st);
+    };
+    // Pick a step whose labels fit.
+    int64_t step = wall ? nice_wall_step(npp_, 80) : nice_time_step(npp_, 80);
+    for (int i = 0; i < 4; ++i) {
+        float lw = ImGui::CalcTextSize(label_of(sat_sub(view_end(), base), step).c_str()).x;
+        // Wall clock below a second: whole seconds are labelled "14:05:31", the rest ".250".
+        if (wall && step < 1000000000ll) lw = std::max(lw, ImGui::CalcTextSize("00:00:00").x);
+        lw += fs * 1.5f;
+        if (double(step) / npp_ >= lw) break;
+        step = wall ? nice_wall_step(npp_, lw) : nice_time_step(npp_, lw);
+    }
+    int64_t minor = 0;
+    if (wall) {
+        minor = wall_minor_step(step);
+    } else {
+        int64_t mantissa = step;
+        while (mantissa >= 10) mantissa /= 10;
+        minor = mantissa == 2 ? step / 4 : step / 5;
+    }
     dl->PushClipRect(p0, ImVec2(x1, p0.y + h), true);
-    const int64_t rel0 = sat_sub(start_, origin_);
+    const int64_t rel0 = sat_sub(start_, base);
     // First tick at or before the left edge (floor division that works for negative values).
     auto floor_div = [](int64_t a, int64_t b) { return a / b - ((a % b != 0) && ((a < 0) != (b < 0))); };
     if (minor > 0 && double(minor) / npp_ >= 5) {
         int64_t k = floor_div(rel0, minor);
         for (int i = 0; i < 2000; ++i, ++k) {
             const int64_t rel = sat_mul(k, minor);
-            const float x = x_of(sat_add(origin_, rel));
+            const float x = x_of(sat_add(base, rel));
             if (x > x1 || rel == INT64_MAX) break;
             dl->AddLine(ImVec2(x, p0.y + h - 5), ImVec2(x, p0.y + h - 1), IM_COL32(110, 110, 120, 255));
         }
@@ -311,12 +333,22 @@ void Timeline::draw_ruler(ImDrawList* dl, const ImVec2& p0, float w, float h) {
     int64_t k = floor_div(rel0, step);
     for (int i = 0; i < 500; ++i, ++k) {
         const int64_t rel = sat_mul(k, step);
-        const float x = x_of(sat_add(origin_, rel));
+        const float x = x_of(sat_add(base, rel));
         if (x > x1 + 200 || rel == INT64_MAX) break;  // (saturated: no further ticks exist)
         dl->AddLine(ImVec2(x, p0.y + h * 0.35f), ImVec2(x, p0.y + h - 1), IM_COL32(170, 170, 180, 255));
         if (x < p0.x) continue;  // label of a tick left of the area would only be partially visible
-        const std::string label = format_axis_time(rel, step);
-        text_at(dl, x + 4, p0.y + 2, kTextCol, label);
+        text_at(dl, x + 4, p0.y + 2, kTextCol, label_of(rel, step));
+    }
+    if (wall) {
+        // Context for the tick labels: the date (and below a second the time of day) at the left edge, and the zone.
+        const std::string ctx =
+            format_wall_clock(rel0, 0, 0,
+                              step < 1000000000ll ? reader::kWallDate | reader::kWallTime : reader::kWallDate) +
+            (settings.time_axis == TimeAxis::Utc ? " UTC" : " local time");
+        const float cw = ImGui::CalcTextSize(ctx.c_str()).x;
+        dl->AddRectFilled(ImVec2(p0.x + 1, p0.y + h - fs - 3), ImVec2(p0.x + cw + 7, p0.y + h - 1),
+                          IM_COL32(28, 30, 36, 235), 3);
+        text_at(dl, p0.x + 4, p0.y + h - fs - 2, kDimText, ctx);
     }
     if (range_valid_) {
         const float xa = x_of(range_t0_), xb = x_of(range_t1_);
@@ -330,21 +362,46 @@ void Timeline::draw_ruler(ImDrawList* dl, const ImVec2& p0, float w, float h) {
     }
     // Cursor time readout.
     const ImVec2 mp = ImGui::GetIO().MousePos;
+    const bool over_ruler = mp.x >= p0.x && mp.x < x1 && mp.y >= p0.y && mp.y < p0.y + h &&
+                            ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows);
     if (mp.x >= p0.x && mp.x < x1 && mp.y >= p0.y && ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows)) {
-        const std::string t = format_axis_time(sat_sub(t_of(mp.x), origin_), std::max<int64_t>(1, int64_t(npp_)));
+        const int64_t tc = t_of(mp.x);
+        const int64_t res = std::max<int64_t>(1, int64_t(npp_));
+        uint32_t clock_stream = UINT32_MAX;
+        const int64_t wall_ns = m_.timeline_wall_clock_ns(tc, &clock_stream);
+        const std::string rel = format_axis_time(sat_sub(tc, origin_), res);
+        const std::string t =
+            wall ? format_wall(wall_ns, std::max(3, reader::time_decimals_for_step(res)), reader::kWallTime) : rel;
         const float tw = ImGui::CalcTextSize(t.c_str()).x;
         const float tx = std::clamp(mp.x - tw * 0.5f, p0.x, x1 - tw);
         dl->AddRectFilled(ImVec2(tx - 3, p0.y + h - fs - 3), ImVec2(tx + tw + 3, p0.y + h - 1),
                           IM_COL32(60, 60, 70, 240), 3);
         text_at(dl, tx, p0.y + h - fs - 2, IM_COL32(255, 255, 255, 255), t);
-        if (mp.y < p0.y + h) {
-            const int64_t local = static_cast<int64_t>(monotonic_ns());
-            const int64_t wall = sat_add(t_of(mp.x), sat_sub(static_cast<int64_t>(realtime_ns()), local));
-            ImGui::SetTooltip("t = %s\nwall clock (approx.) %s\norigin = first event on the timeline", t.c_str(),
-                              format_wallclock_utc(wall).c_str());
+        if (over_ruler && !ImGui::IsPopupOpen("##ruler_ctx")) {
+            // Whose clock: matters only when several producers (possibly on other machines) are loaded.
+            std::string whose;
+            if (clock_stream == UINT32_MAX) whose = "\n(this viewer's clock: no clock samples loaded)";
+            else if (m_.streams().size() > 1) whose = "\n(clock of " + m_.stream(clock_stream).display_name() + ")";
+            const int digits = std::max(3, reader::time_decimals_for_step(res));
+            ImGui::SetTooltip(
+                "t = %s from the origin (first event on the timeline)\nwall clock (approx.)\n  %s\n  %s%s"
+                "\nright-click: time axis in seconds or wall clock",
+                rel.c_str(), format_wall_clock(wall_ns, reader::local_utc_offset_s(wall_ns), digits).c_str(),
+                format_wall_clock(wall_ns, 0, digits).c_str(), whose.c_str());
         }
     }
     dl->PopClipRect();
+    if (over_ruler && ImGui::IsMouseReleased(ImGuiMouseButton_Right)) ImGui::OpenPopup("##ruler_ctx");
+    if (ImGui::BeginPopup("##ruler_ctx")) {
+        ImGui::TextDisabled("Time axis");
+        if (ImGui::MenuItem("Seconds from origin", nullptr, settings.time_axis == TimeAxis::Relative))
+            settings.time_axis = TimeAxis::Relative;
+        if (ImGui::MenuItem("Wall clock, local time", nullptr, settings.time_axis == TimeAxis::LocalTime))
+            settings.time_axis = TimeAxis::LocalTime;
+        if (ImGui::MenuItem("Wall clock, UTC", nullptr, settings.time_axis == TimeAxis::Utc))
+            settings.time_axis = TimeAxis::Utc;
+        ImGui::EndPopup();
+    }
 }
 
 void Timeline::draw_overview(ImDrawList* dl, const ImVec2& p0, float w, float h) {

@@ -388,6 +388,15 @@ void App::draw_menu_bar() {
             tl.clear_arrangement();
         ImGui::MenuItem("Fiber slices on threads", nullptr, &tl.settings.show_fiber_slices);
         ImGui::MenuItem("Show empty tracks", nullptr, &tl.settings.show_empty_tracks);
+        if (ImGui::BeginMenu("Time axis")) {
+            if (ImGui::MenuItem("Seconds from origin", nullptr, tl.settings.time_axis == TimeAxis::Relative))
+                tl.settings.time_axis = TimeAxis::Relative;
+            if (ImGui::MenuItem("Wall clock, local time", nullptr, tl.settings.time_axis == TimeAxis::LocalTime))
+                tl.settings.time_axis = TimeAxis::LocalTime;
+            if (ImGui::MenuItem("Wall clock, UTC", nullptr, tl.settings.time_axis == TimeAxis::Utc))
+                tl.settings.time_axis = TimeAxis::Utc;
+            ImGui::EndMenu();
+        }
         ImGui::Separator();
         ImGui::MenuItem("Sources panel", nullptr, &show_sources_);
         ImGui::MenuItem("Details panel", nullptr, &show_bottom_);

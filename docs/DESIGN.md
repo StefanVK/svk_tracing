@@ -1001,6 +1001,25 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
 * **Details**: hover tooltip (name, duration, track, level, args, flows, file:line);
   selection panel; statistics per name over visible/selected range with filter;
   message log with filter and click-to-jump; find zone by name.
+* **Wall clock** (approximate date and time): every ClockSync sample carries
+  `realtime_ns`, and producers retain samples for their whole history (PROTOCOL 2.2), so
+  a local time maps to the producer's wall clock through the *nearest* sample
+  (`ClockMap::realtime_offset_at`, `Stream::wall_clock_ns`): a wall-clock step (NTP step,
+  resume) shows up from the first sample after it, as the producer saw it. Accuracy is
+  that of the producer machine's clock (NTP: ms; unsynchronised: possibly minutes); drift
+  between samples is negligible (<= 1 min apart, both clocks run off the same hardware).
+  Things that belong to no stream (ruler, cursor) use `TraceModel::timeline_wall_clock_ns`:
+  the first stream with clock samples, else the consumer's own clock (the timeline is its
+  monotonic clock). The Selection panel shows the zone's begin by its own stream's clock
+  (hover: UTC, whose clock). The ruler hover shows local time and UTC; right-click on the
+  ruler (or View > Time axis, `--time-axis seconds|local|utc`) switches its labels from
+  seconds-from-origin to wall clock, local or UTC: ticks fall on clock boundaries (1/2/5 x
+  10^k below a second, then 1 2 5 10 15 30 s / min, 1 2 3 6 12 h, days), below a second
+  whole seconds read "14:05:31" and the rest only their fraction (".250"), with the date
+  (and time of the left edge) in a chip at the bottom left. One wall-clock offset and one
+  zone offset (at the view centre) serve the whole view, so a wall-clock step or DST change
+  inside the view shifts the ticks on one side; the cursor readout is exact. `svkt info`
+  prints the wall-clock span (UTC) of the timeline and of each stream.
 * Ingestion of queued live data is time-sliced on the UI thread (budget per frame).
 * `--selftest` (headless-friendly): generate synthetic data in memory, render N
   frames while sweeping zoom/pan, print frame-time percentiles, exit non-zero on
@@ -1008,7 +1027,8 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   `--screenshot out.png` renders offscreen (FBO) after loading and writes a PNG
   (`--focus NAME` selects and hovers a zone, `--flows`, `--view A:B`, `--tab`,
   `--related prec|fol|both|all` highlights the focused zone's related zones and fits
-  the view to them, `--arrange` arranges their tracks).
+  the view to them, `--arrange` arranges their tracks, `--time-axis local` labels the
+  ruler with the wall clock).
   `--demo` streams realtime synthetic data. Automated modes never enable discovery.
 * Layout of the code: `svkt_viewer_lib` (all UI logic, no GL/GLFW, unit-tested
   headless with injected input), `svkt_viewer` (GLFW/GL3 shell). Interactive mode

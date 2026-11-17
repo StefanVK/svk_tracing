@@ -1,5 +1,7 @@
 #include "format.hpp"
 
+#include <svkt/reader/wall_clock.hpp>
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -131,37 +133,7 @@ std::string format_bytes(uint64_t b) {
     return buf;
 }
 
-std::string format_wallclock_utc(int64_t realtime_ns) {
-    // Days-from-civil inverse (H. Hinnant), valid for the whole int64 ns range used here.
-    int64_t secs = realtime_ns / 1000000000ll;
-    int64_t ms = (realtime_ns % 1000000000ll) / 1000000ll;
-    if (ms < 0) {
-        ms += 1000;
-        --secs;
-    }
-    int64_t days = secs / 86400;
-    int64_t rem = secs % 86400;
-    if (rem < 0) {
-        rem += 86400;
-        --days;
-    }
-    days += 719468;
-    const int64_t era = (days >= 0 ? days : days - 146096) / 146097;
-    const int64_t doe = days - era * 146097;
-    const int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    int64_t y = yoe + era * 400;
-    const int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    const int64_t mp = (5 * doy + 2) / 153;
-    const int64_t d = doy - (153 * mp + 2) / 5 + 1;
-    const int64_t m = mp < 10 ? mp + 3 : mp - 9;
-    if (m <= 2) ++y;
-    char buf[64];
-    std::snprintf(buf, sizeof(buf), "%04lld-%02lld-%02lld %02lld:%02lld:%02lld.%03lld UTC", static_cast<long long>(y),
-                  static_cast<long long>(m), static_cast<long long>(d), static_cast<long long>(rem / 3600),
-                  static_cast<long long>((rem / 60) % 60), static_cast<long long>(rem % 60),
-                  static_cast<long long>(ms));
-    return buf;
-}
+std::string format_wallclock_utc(int64_t realtime_ns) { return reader::format_wall_clock(realtime_ns, 0, 3); }
 
 int64_t nice_time_step(double ns_per_px, double min_px) {
     const double target = std::max(1.0, ns_per_px * min_px);
@@ -172,6 +144,68 @@ int64_t nice_time_step(double ns_per_px, double min_px) {
         p *= 10;
     }
     return p;
+}
+
+namespace {
+constexpr int64_t kSec = 1000000000ll, kMin = 60 * kSec, kHour = 60 * kMin, kDay = 24 * kHour;
+}  // namespace
+
+int64_t nice_wall_step(double ns_per_px, double min_px) {
+    const double target = std::max(1.0, ns_per_px * min_px);
+    if (target <= 5e8) return nice_time_step(ns_per_px, min_px);
+    static const int64_t kSteps[] = {kSec,  2 * kSec,  5 * kSec,  10 * kSec, 15 * kSec, 30 * kSec,
+                                     kMin,  2 * kMin,  5 * kMin,  10 * kMin, 15 * kMin, 30 * kMin,
+                                     kHour, 2 * kHour, 3 * kHour, 6 * kHour, 12 * kHour};
+    for (int64_t s : kSteps)
+        if (double(s) >= target) return s;
+    int64_t p = 1;  // days: 1, 2, 5 x 10^k
+    for (int k = 0; k < 8; ++k) {
+        for (int64_t m : {1, 2, 5})
+            if (double(m * p * kDay) >= target) return m * p * kDay;
+        p *= 10;
+    }
+    return p * kDay;
+}
+
+int64_t wall_minor_step(int64_t step) {
+    auto decimal_minor = [](int64_t unit, int64_t n) {  // n units, n = 1/2/5 x 10^k
+        int64_t mantissa = n;
+        while (mantissa >= 10) mantissa /= 10;
+        return mantissa == 2 ? n * unit / 4 : n * unit / 5;
+    };
+    if (step < kSec) return decimal_minor(1, step);
+    if (step >= kDay) return step == kDay ? 6 * kHour : decimal_minor(kDay, step / kDay);
+    switch (step / kSec) {
+        case 1: return kSec / 5;
+        case 2: return kSec / 2;
+        case 5: return kSec;
+        case 10: return 2 * kSec;
+        case 15: return 5 * kSec;
+        case 30: return 10 * kSec;
+        case 60: return 10 * kSec;
+        case 120: return 30 * kSec;
+        case 300: return kMin;
+        case 600: return 2 * kMin;
+        case 900: return 5 * kMin;
+        case 1800: return 10 * kMin;
+        case 3600: return 10 * kMin;
+        case 7200: return 30 * kMin;
+        case 10800: return kHour;
+        case 21600: return kHour;
+        case 43200: return 2 * kHour;
+        default: return step / 5;
+    }
+}
+
+std::string format_wall_tick(int64_t local_ns, int64_t step) {
+    const int64_t in_day = ((local_ns % kDay) + kDay) % kDay;
+    if (step >= kDay || (in_day == 0 && step >= kSec))
+        return reader::format_wall_clock(local_ns, 0, 0, reader::kWallDate);
+    if (step >= kMin) return reader::format_wall_clock(local_ns, 0, 0, reader::kWallTime).substr(0, 5);
+    if (step >= kSec || in_day % kSec == 0) return reader::format_wall_clock(local_ns, 0, 0, reader::kWallTime);
+    const std::string t =
+        reader::format_wall_clock(local_ns, 0, reader::time_decimals_for_step(step), reader::kWallTime);
+    return t.substr(t.find('.'));
 }
 
 double nice_value_step(double range, int target_ticks) {

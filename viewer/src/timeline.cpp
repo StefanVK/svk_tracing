@@ -445,6 +445,11 @@ void Timeline::set_range(int64_t t0, int64_t t1) {
     range_valid_ = true;
 }
 
+std::string Timeline::format_wall(int64_t wall_ns, int frac_digits, unsigned fields) const {
+    const int32_t tz = settings.time_axis == TimeAxis::Utc ? 0 : reader::local_utc_offset_s(wall_ns);
+    return reader::format_wall_clock(wall_ns, tz, frac_digits, fields);
+}
+
 void Timeline::flash_time(int64_t t) {
     flash_t_ = t;
     flash_until_ns_ = monotonic_ns() + 1500000000ull;

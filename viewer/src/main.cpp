@@ -56,6 +56,7 @@ struct Options {
     unsigned related = 0;  // --related: highlighted directions of the focused zone (bit 1 << RelatedDirection)
     bool arrange = false;  // --arrange: arrange the tracks of its related zones at the top
     uint32_t max_depth = 0;
+    TimeAxis time_axis = TimeAxis::Relative;
     double wait_s = -1;  // screenshot: extra seconds to render before capturing (default 3 with live sources)
 };
 
@@ -88,7 +89,8 @@ void usage() {
         "     --arrange              with --focus: arrange the tracks of its related zones (the --related\n"
         "                            directions, else preceding + following) at the top\n"
         "     --wait S               keep rendering S seconds before capturing (default 3 s with live sources)\n"
-        "  --max-depth N             show at most N depth rows per track (0 = all)\n");
+        "  --max-depth N             show at most N depth rows per track (0 = all)\n"
+        "  --time-axis seconds|local|utc  time ruler: seconds from the origin (default) or wall clock\n");
 }
 
 bool parse_u64(const char* s, uint64_t& out) {
@@ -213,6 +215,17 @@ bool parse_args(int argc, char** argv, Options& o) {
             const char* v = next("--wait");
             if (!v) return false;
             o.wait_s = std::clamp(std::atof(v), 0.0, 3600.0);
+        } else if (a == "--time-axis") {
+            const char* v = next("--time-axis");
+            if (!v) return false;
+            const std::string_view t = v;
+            if (t == "seconds") o.time_axis = TimeAxis::Relative;
+            else if (t == "local") o.time_axis = TimeAxis::LocalTime;
+            else if (t == "utc") o.time_axis = TimeAxis::Utc;
+            else {
+                std::fprintf(stderr, "invalid --time-axis (seconds, local or utc)\n");
+                return false;
+            }
         } else if (a == "--max-depth") {
             if (!num(u)) return false;
             o.max_depth = static_cast<uint32_t>(std::min<uint64_t>(u, 4096));
@@ -707,6 +720,7 @@ int main(int argc, char** argv) {
         App app(ao);
         g_app = &app;
         app.timeline().settings.max_depth_shown = o.max_depth;
+        app.timeline().settings.time_axis = o.time_axis;
         glfwSetDropCallback(window, drop_callback);
         glfwSetWindowContentScaleCallback(window, scale_callback);
         for (const auto& f : o.open) app.open_file(f);

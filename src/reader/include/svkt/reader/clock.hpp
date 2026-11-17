@@ -56,6 +56,10 @@ public:
     }
     // realtime_ns - monotonic_ns of the most recent sample (0 if none).
     int64_t realtime_offset_ns() const;
+    // realtime_ns - monotonic_ns of the sample nearest to local monotonic time `local_ns` (0 if none): the wall
+    // clock the producer reported around that time is local_ns + this. Using the nearest sample (rather than one
+    // offset for the whole stream) follows wall-clock steps (NTP step, resume) the way the producer saw them.
+    int64_t realtime_offset_at(int64_t local_ns) const;
     size_t memory_bytes() const { return samples_.size() * (sizeof(ClockSample) + 4 * sizeof(void*)); }
     void clear();
 
