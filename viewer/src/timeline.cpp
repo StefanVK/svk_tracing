@@ -353,6 +353,7 @@ bool Timeline::screen_pos_of(const ZoneRef& ref, ImVec2& out) const {
     const float xa = std::max(x_of(b), area_x0_), xb = std::min(x_of(e), area_x0_ + area_w_);
     if (g.collapsed) return false;
     int row = ref.lane >= 0 ? ref.lane : int(z->depth);
+    if (ref.lane >= 0 && row >= int(g.lanes)) return false;  // a depth row that is not laid out
     if (ref.lane < 0 && ref.lane != ZoneRef::kOpenLane) {
         uint32_t r = 0;
         if (!overflow_row_of(ref.track, g, uint64_t(-1 - int64_t(ref.lane)), r)) return false;
@@ -670,7 +671,9 @@ bool Timeline::geom_of(uint32_t ti, TrackGeom& out) const {
     }
     auto it = g.fiber_life.find(ti);
     if (it == g.fiber_life.end()) return false;
-    if (it->second.group < g.fiber_groups.size() && g.fiber_groups[it->second.group].layout_hidden) return false;
+    if (it->second.group < g.fiber_groups.size() &&
+        (g.fiber_groups[it->second.group].layout_hidden || g.fiber_groups[it->second.group].layout_idle))
+        return false;
     if (g.layout_fibers_collapsed) {
         out.header_y = out.lanes_y = g.fibers_collapsed_y;
         out.collapsed = true;
@@ -684,7 +687,7 @@ bool Timeline::geom_of(uint32_t ti, TrackGeom& out) const {
         return true;
     }
     const uint32_t r = it->second.row;
-    if (r >= g.row_y.size() || r >= g.row_lanes.size()) return false;
+    if (r >= g.row_y.size() || r >= g.row_lanes.size() || g.row_y[r] < 0) return false;
     out.header_y = g.row_y[r] + lane_h_ * 0.5f;
     out.lanes_y = g.row_y[r];
     out.lanes = g.row_lanes[r];
@@ -815,6 +818,83 @@ uint32_t Timeline::depth_rows(const Track& t) const {
     return static_cast<uint32_t>(nl);
 }
 
+Timeline::ViewUse Timeline::view_use(const Track& t, int64_t l0, int64_t l1) const {
+    ViewUse u;
+    // A zone of the row intersects [l0, l1]. Rows without overlaps: the first zone ending at or after l0 decides; the
+    // overlapping catch-all row is scanned (bounded: a long scan counts as in use).
+    auto lane_has = [&](const ZoneLane& lane) {
+        if (lane.empty()) return false;
+        ZoneLane::Pos p = lane.first_visible(l0);
+        for (int k = 0; lane.valid(p); ++k, lane.next(p)) {
+            const Zone& z = lane.at(p);
+            if (z.begin > l1) return false;
+            if (z.end >= l0) return true;
+            if (!lane.may_overlap() || k >= 256) return lane.may_overlap();
+        }
+        return false;
+    };
+    const uint32_t cap = depth_rows(t);
+    const auto& lanes = t.lanes();
+    for (size_t d = std::min<size_t>(lanes.size(), cap); d-- > 0;)
+        if (lane_has(lanes[d])) {
+            u.depth_rows = static_cast<uint32_t>(d + 1);
+            break;
+        }
+    // Open zones extend to the stream's "now"; they are sorted by depth, so the deepest one in view is found first.
+    const auto& oz = t.open_zones();
+    if (!oz.empty()) {
+        const Stream& s = m_.stream(t.stream);
+        if (sat_sub(stream_now(s), s.display_offset()) >= l0) {
+            for (size_t i = oz.size(); i-- > 0;) {
+                if (oz[i].depth >= cap || oz[i].begin > l1) continue;
+                u.depth_rows = std::max<uint32_t>(u.depth_rows, uint32_t(oz[i].depth) + 1);
+                break;
+            }
+        }
+    }
+    if (settings.max_depth_shown == 0)
+        for (const ZoneLane& lane : t.overflow_lanes())
+            if (lane_has(lane)) {
+                u.overflow = true;
+                break;
+            }
+    const auto p = t.instants().lower_bound(l0);
+    u.instants = t.instants().valid(p) && t.instants().at(p).t <= l1;
+    return u;
+}
+
+Timeline::ScrollAnchor Timeline::pick_scroll_anchor(float scroll, float view_h) const {
+    // The selection's track while its header is on screen, else the first track or process header at or below the
+    // top of the view.
+    TrackGeom g;
+    if (selected_.valid() && geom_of(selected_.track, g) && g.header_y >= scroll && g.header_y < scroll + view_h)
+        return ScrollAnchor{ScrollAnchor::Kind::Track, selected_.track, g.header_y};
+    auto it = std::lower_bound(rows_.begin(), rows_.end(), scroll, [](const Row& r, float y) { return r.y < y; });
+    for (int k = 0; it != rows_.end() && it->y < scroll + view_h && k < 256; ++it, ++k) {
+        if (it->type == RowType::TrackHeader && geom_of(it->track, g))
+            return ScrollAnchor{ScrollAnchor::Kind::Track, it->track, g.header_y};
+        if (it->type == RowType::ProcHeader) return ScrollAnchor{ScrollAnchor::Kind::Process, it->stream, it->y};
+    }
+    return {};
+}
+
+bool Timeline::anchor_y(const ScrollAnchor& a, float& y) const {
+    if (a.kind == ScrollAnchor::Kind::Track) {
+        TrackGeom g;
+        if (!geom_of(a.id, g)) return false;
+        y = g.header_y;
+        return true;
+    }
+    if (a.kind == ScrollAnchor::Kind::Process) {
+        for (const Row& r : rows_)
+            if (r.type == RowType::ProcHeader && r.stream == a.id) {
+                y = r.y;
+                return true;
+            }
+    }
+    return false;
+}
+
 uint64_t Timeline::layout_signature() const {
     // Inputs of the layout that change by user action or rarely, O(streams): a change rebuilds the layout at once.
     // Data-driven changes (new tracks, deeper lanes, open zones, fiber packing) are picked up by the periodic rebuild
@@ -837,6 +917,8 @@ uint64_t Timeline::layout_signature() const {
         uint64_t(settings.fiber_group_auto_open) << 33);
     mix(arrange_serial_);
     mix(filter_serial_);
+    // (The view range is not part of it: with hide_idle_tracks a rebuild follows panning and zooming at the data rate.)
+    mix(settings.hide_idle_tracks ? 0x100000000ull | selected_.track : 0);
     for (float f : {lane_h_, header_h_, proc_h_, frame_h_, counter_h_}) mix(uint64_t(std::lround(f * 16)));
     return h;
 }
@@ -863,7 +945,15 @@ void Timeline::build_layout() {
     const float gap = std::round(lane_h_ * 0.3f);
     // A track as a header row and one row holding all its lanes (depth lanes, then the overflow rows), of which only
     // the visible lanes are drawn. Thread and custom tracks in their process; any track in the arranged section.
-    auto add_track = [&](uint32_t si, uint32_t ti, bool arranged) {
+    const bool idle = settings.hide_idle_tracks;
+    // The view range in a stream's local time.
+    auto local_view = [&](uint32_t si, int64_t& l0, int64_t& l1) {
+        const int64_t off = m_.stream(si).display_offset();
+        l0 = sat_sub(start_, off);
+        l1 = sat_sub(view_end(), off);
+    };
+    // use: what of the track is in view (hide_idle_tracks), else null (everything is laid out).
+    auto add_track = [&](uint32_t si, uint32_t ti, bool arranged, const ViewUse* use) {
         const Track& t = m_.track(ti);
         TrackGeom& tg = geom_[ti];
         tg.frame = layout_gen_;
@@ -878,9 +968,12 @@ void Timeline::build_layout() {
             return;
         }
         tg.collapsed = false;
-        const uint32_t nl = depth_rows(t);
+        // Depth rows down to the deepest zone in view (hide_idle_tracks), overflow rows when one has a zone in view.
         // With a depth limit the overflow rows are hidden too (they are counted in the "+N deeper" hint).
-        const uint32_t n_over = settings.max_depth_shown > 0 ? 0 : static_cast<uint32_t>(t.overflow_lanes().size());
+        const uint32_t nl = use ? std::min(depth_rows(t), use->depth_rows) : depth_rows(t);
+        const uint32_t n_over = settings.max_depth_shown > 0 || (use && !use->overflow)
+                                    ? 0
+                                    : static_cast<uint32_t>(t.overflow_lanes().size());
         tg.lanes = nl;
         tg.overflow = n_over;
         if (nl + n_over > 0) {
@@ -901,7 +994,15 @@ void Timeline::build_layout() {
                 rows_.push_back(Row{RowType::ArrangeHeader, y, header_h_, si, 0, 0, 0});
                 y += header_h_;
             }
-            add_track(si, ti, true);
+            // (Arranged tracks stay when idle: the section shows the whole flow, only their depth rows follow
+            // the view.)
+            ViewUse use;
+            if (idle) {
+                int64_t l0 = 0, l1 = 0;
+                local_view(si, l0, l1);
+                use = view_use(m_.track(ti), l0, l1);
+            }
+            add_track(si, ti, true, idle ? &use : nullptr);
         }
         if (rows_.size() > hdr) y += gap * 2;
     }
@@ -918,6 +1019,7 @@ void Timeline::build_layout() {
         g.layout_collapsed = g.collapsed;
         g.layout_fibers_collapsed = false;
         g.row_y.clear();
+        g.idle_tracks = 0;
         if (g.collapsed) {
             // Every track of the group sits on the process header (geom_of derives it).
             g.collapsed_y = proc_y + proc_h_ * 0.5f;
@@ -928,24 +1030,65 @@ void Timeline::build_layout() {
             rows_.push_back(Row{RowType::FrameSet, y, frame_h_, si, i, 0, 0});
             y += frame_h_;
         }
-        // Thread (and custom) tracks, except those in the arranged section.
+        int64_t l0 = 0, l1 = 0;
+        local_view(si, l0, l1);
+        // Thread (and custom) tracks, except those in the arranged section. Idle ones (hide_idle_tracks) are left
+        // out, except the selection's track; tracks without any data follow show_empty_tracks.
         for (uint32_t ti : g.thread_tracks) {
             const Track& t = m_.track(ti);
             if (t.is_fiber() || is_arranged(ti)) continue;
-            if (track_filtered(ti) || (!settings.show_empty_tracks && !track_has_data(t))) {
+            const bool has_data = track_has_data(t);
+            if (track_filtered(ti) || (!settings.show_empty_tracks && !has_data)) {
                 geom_[ti].frame = 0;
                 continue;
             }
-            add_track(si, ti, false);
+            // (The selection's track keeps all its rows: the selected zone is drawn there when it comes into view and
+            // anchors its flow arrows.)
+            ViewUse use;
+            const bool compact = idle && ti != selected_.track;
+            if (compact) {
+                use = view_use(t, l0, l1);
+                if (!use.any() && has_data) {
+                    geom_[ti].frame = 0;
+                    ++g.idle_tracks;
+                    continue;
+                }
+            }
+            add_track(si, ti, false, compact ? &use : nullptr);
         }
         // Fibers: a header row per group (alive-count strip), then the packed rows of the expanded groups (arranged
         // fibers leave a gap in their row). Groups hidden by the filter are left out, and the whole section when
         // all are.
+        // With hide_idle_tracks only fiber rows holding a fiber alive in view (or the selection) are laid out, and
+        // only groups having such a row.
         pack_fibers(si, g);
+        std::vector<uint8_t> row_active;
+        if (idle) {
+            row_active.assign(g.fiber_rows.size(), 0);
+            for (size_t r = 0; r < g.fiber_rows.size(); ++r) {
+                // Fibers of a row do not overlap and are sorted by begin: the first one ending at or after l0 decides.
+                const auto& row = g.fiber_rows[r];
+                const auto& pend = g.row_prefix_end[r];
+                const size_t i = size_t(std::lower_bound(pend.begin(), pend.end(), l0) - pend.begin());
+                if (i >= row.size()) continue;
+                auto it = g.fiber_life.find(row[i]);
+                row_active[r] = it != g.fiber_life.end() && it->second.first <= l1 ? 1 : 0;
+            }
+            if (selected_.valid() && selected_.track < m_.tracks().size() && m_.track(selected_.track).stream == si) {
+                auto it = g.fiber_life.find(selected_.track);
+                if (it != g.fiber_life.end() && it->second.row < row_active.size()) row_active[it->second.row] = 1;
+            }
+        }
         size_t shown_groups = 0;
         for (GroupState::FiberGroup& fg : g.fiber_groups) {
             fg.layout_hidden = name_hidden(true, fg.key);
-            shown_groups += fg.layout_hidden ? 0 : 1;
+            fg.layout_idle = false;
+            if (idle) {
+                fg.layout_idle = true;
+                for (uint32_t r = fg.first_row; r < fg.first_row + fg.rows && r < row_active.size(); ++r)
+                    if (row_active[r]) fg.layout_idle = false;
+            }
+            shown_groups += fg.layout_hidden || fg.layout_idle ? 0 : 1;
         }
         if (shown_groups > 0) {
             const float hdr_y = y;
@@ -955,10 +1098,10 @@ void Timeline::build_layout() {
                 g.layout_fibers_collapsed = true;
                 g.fibers_collapsed_y = hdr_y + header_h_ * 0.5f;
             } else {
-                g.row_y.assign(g.fiber_rows.size(), 0.0f);
+                g.row_y.assign(g.fiber_rows.size(), -1.0f);
                 for (uint32_t gi = 0; gi < g.fiber_groups.size(); ++gi) {
                     GroupState::FiberGroup& fg = g.fiber_groups[gi];
-                    if (fg.layout_hidden) {
+                    if (fg.layout_hidden || fg.layout_idle) {
                         fg.layout_open = false;
                         continue;
                     }
@@ -968,6 +1111,7 @@ void Timeline::build_layout() {
                     y += lane_h_;
                     if (!fg.layout_open) continue;
                     for (uint32_t r = fg.first_row; r < fg.first_row + fg.rows && r < g.fiber_rows.size(); ++r) {
+                        if (idle && !row_active[r]) continue;
                         const float h = lane_h_ * float(g.row_lanes[r]);
                         rows_.push_back(Row{RowType::FiberRow, y, h, si, r, 0, 0});
                         g.row_y[r] = y;

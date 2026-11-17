@@ -137,9 +137,20 @@ void Timeline::draw(const ImVec2& size) {
         "##tracks", ImVec2(size.x, child_h), ImGuiChildFlags_None,
         ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_AlwaysVerticalScrollbar | ImGuiWindowFlags_NoNavInputs);
     update_related(2.0);  // (before the layout: it applies a finished arrangement)
-    build_layout();
-    const ImVec2 wpos = ImGui::GetWindowPos();
     float scroll = ImGui::GetScrollY();
+    // Rows come and go while panning (hide_idle_tracks), with live data and on collapse: keep a track on screen (the
+    // selection's, else the first one at the top) where it was, unless the view is at the top.
+    const ScrollAnchor anchor = scroll > 0 ? pick_scroll_anchor(scroll, child_h) : ScrollAnchor{};
+    const uint32_t gen_before = layout_gen_;
+    build_layout();
+    if (anchor.kind != ScrollAnchor::Kind::None && layout_gen_ != gen_before) {
+        float y = 0;
+        if (anchor_y(anchor, y) && y != anchor.y) {
+            scroll = std::clamp(scroll + (y - anchor.y), 0.0f, std::max(0.0f, content_h_ - child_h));
+            ImGui::SetScrollY(scroll);
+        }
+    }
+    const ImVec2 wpos = ImGui::GetWindowPos();
     // Reveal a track (selection from a panel) by scrolling it into view.
     if (reveal_track_ != kNone) {
         if (unhide_track(reveal_track_)) build_layout();  // the user asked to go there: show its name again
@@ -504,6 +515,7 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
                 std::string sub =
                     s.info.host_name.empty() ? std::string() : std::string(fit_text(s.info.host_name, w)) + "  ";
                 sub += format_count(s.zone_count()) + " zones";
+                if (g.idle_tracks) sub += ", " + format_count(g.idle_tracks) + " idle tracks hidden";
                 text_at(dl, x0 + 10 + fs * 0.8f, ty + fs + 1, kDimText, sub);
             }
             char pid[32];
@@ -655,15 +667,16 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
         }
         case RowType::FiberHeader: {
             draw_arrow_icon(dl, x0 + fs * 0.7f, y + r.h * 0.5f, fs * 0.55f, !g.fibers_collapsed, kDimText);
-            size_t hidden = 0;
-            for (const GroupState::FiberGroup& fg : g.fiber_groups) hidden += fg.layout_hidden ? 1 : 0;
-            char buf[128];
-            if (hidden)
-                std::snprintf(buf, sizeof(buf), "fibers (%zu in %zu groups, %zu hidden)", g.fiber_life.size(),
-                              g.fiber_groups.size(), hidden);
-            else
-                std::snprintf(buf, sizeof(buf), "fibers (%zu in %zu groups)", g.fiber_life.size(),
-                              g.fiber_groups.size());
+            size_t hidden = 0, idle = 0;
+            for (const GroupState::FiberGroup& fg : g.fiber_groups) {
+                hidden += fg.layout_hidden ? 1 : 0;
+                idle += !fg.layout_hidden && fg.layout_idle ? 1 : 0;
+            }
+            std::string buf = "fibers (" + std::to_string(g.fiber_life.size()) + " in " +
+                              std::to_string(g.fiber_groups.size()) + " groups";
+            if (hidden) buf += ", " + std::to_string(hidden) + " hidden";
+            if (idle) buf += ", " + std::to_string(idle) + " idle";
+            buf += ")";
             text_at(dl, x0 + fs * 1.5f, ty, IM_COL32(160, 200, 255, 255), buf);
             if (button("fib", r.stream, r.h)) g.fibers_collapsed = !g.fibers_collapsed;
             if (ImGui::IsItemHovered())

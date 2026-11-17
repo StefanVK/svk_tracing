@@ -4,7 +4,8 @@ Written at the end of round 5 (round 5 was cut short; committed
 as 487615b). Toolchain update 2026-11-15: see section 8. Related zones (viewer feature,
 branch `related-flows`, 2026-11-16): section 9. Fiber groups in the viewer (2026-11-16):
 section 10. Arrange tracks by flow (2026-11-17): section 11. Wall-clock date and time (2026-11-17):
-section 12. Track filter by name (2026-11-17): section 13. Read this first in a new session.
+section 12. Track filter by name (2026-11-17): section 13. Hide idle tracks (2026-11-17): section 14.
+Read this first in a new session.
 
 ## 1. What exists
 
@@ -373,5 +374,29 @@ Please confirm or change them.
   ~100k tracks while a name is hidden (per-layout cost is O(tracks) then).
 * Possible follow-ups, not done (see the reply of 2026-11-17 for the list): persisting the filter
   (no settings file yet), grouping thread names by pattern (`worker_2`, `worker_4` -> `worker_#`),
-  hiding tracks with no data in the view, a zone-name / duration / level filter that dims zones,
-  Statistics and Find restricted to shown tracks, hiding unrelated tracks while arranged.
+  a zone-name / duration / level filter that dims zones, Statistics and Find restricted to shown
+  tracks, hiding unrelated tracks while arranged. (Hiding idle tracks: section 14.)
+
+## 14. Hide idle tracks in the viewer (2026-11-17)
+
+* Requested (Tracy's default): only rows with something in the visible time range.
+  Setting "Hide idle tracks", on by default (toolbar, View menu, H; `--all-tracks` turns it off
+  for screenshots). Threads and fibers with nothing in view are not laid out, depth rows stop at
+  the deepest zone in view, overflow rows only when one has a zone in view, fiber rows / groups
+  only with a fiber alive in view. The selection's track (all its rows) and arranged tracks stay.
+  Process header: "N idle tracks hidden"; fibers header: "N idle". DESIGN 4 "Hide idle tracks".
+* Scroll anchoring (all layout rebuilds): the selection's track when on screen, else the first
+  track / process header at the top, keeps its screen position, so rows appearing or vanishing
+  above the viewport while panning do not move the content.
+* `screen_pos_of` now reports a zone in a depth row that is not laid out as not shown (it
+  returned a position inside the next track before; only reachable with "max depth shown").
+* Tests: headless UI test "hide idle tracks lays out only what is in view, keeping the scroll
+  anchored" (threads in and out of view, depth rows, the selection's track, fiber rows and groups,
+  off, scroll anchoring with 30 tracks vanishing above). Verified (VS 2026, Release): 0 warnings
+  outside `_deps`, viewer tests 30/30 (all existing UI tests pass with the new default), ctest -R
+  viewer 4/4, selftest sweep p95 3.16 ms (3.2 ms before), screenshots on / off.
+* Not verified: Linux / Docker build, a live session, the user's real trace, layout cost while
+  panning with thousands of tracks (rebuilds then follow the view at most every max(100 ms,
+  20 x their cost), so rows lag behind a fast pan).
+* Known: flow arrows into a track with nothing in view are not drawn (as for hidden processes);
+  turn the setting off to follow a long arrow.

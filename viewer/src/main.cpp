@@ -56,6 +56,7 @@ struct Options {
     unsigned related = 0;           // --related: highlighted directions of the focused zone (bit 1 << RelatedDirection)
     bool arrange = false;           // --arrange: arrange the tracks of its related zones at the top
     std::vector<std::string> hide;  // --hide: hide thread names / fiber groups containing this text
+    bool all_tracks = false;        // --all-tracks: also lay out tracks idle in the view
     uint32_t max_depth = 0;
     TimeAxis time_axis = TimeAxis::Relative;
     double wait_s = -1;  // screenshot: extra seconds to render before capturing (default 3 with live sources)
@@ -91,6 +92,7 @@ void usage() {
         "                            directions, else preceding + following) at the top\n"
         "     --wait S               keep rendering S seconds before capturing (default 3 s with live sources)\n"
         "     --hide TEXT            hide thread names and fiber groups containing TEXT (repeatable)\n"
+        "     --all-tracks           also show tracks with nothing in the view (turns off 'Hide idle tracks')\n"
         "  --max-depth N             show at most N depth rows per track (0 = all)\n"
         "  --time-axis seconds|local|utc  time ruler: seconds from the origin (default) or wall clock\n");
 }
@@ -150,6 +152,7 @@ bool parse_args(int argc, char** argv, Options& o) {
         else if (a == "--demo") o.demo = true;
         else if (a == "--flows") o.flows = true;
         else if (a == "--arrange") o.arrange = true;
+        else if (a == "--all-tracks") o.all_tracks = true;
         else if (a == "--related" && i + 1 < argc) {
             const std::string v = argv[++i];
             o.related = v == "prec" ? 1u : v == "fol" ? 2u : v == "both" ? 3u : v == "all" ? 4u : 0u;
@@ -528,6 +531,7 @@ int run_screenshot(GLFWwindow* window, App& app, const Options& o) {
         render_frame(window, app, nullptr, nullptr, o.width, o.height);
     if (!live) tl.set_auto_fit(false);
     tl.settings.all_flows_in_view = o.flows;
+    if (o.all_tracks) tl.settings.hide_idle_tracks = false;
     if (!o.hide.empty()) {
         size_t n = 0;
         for (const Timeline::FilterEntry& e : tl.filter_entries())

@@ -329,6 +329,7 @@ void App::handle_shortcuts() {
     }
     if (ImGui::IsKeyPressed(ImGuiKey_L, false)) tl.follow_live = !tl.follow_live;
     if (ImGui::IsKeyPressed(ImGuiKey_G, false)) tl.settings.all_flows_in_view = !tl.settings.all_flows_in_view;
+    if (ImGui::IsKeyPressed(ImGuiKey_H, false)) tl.settings.hide_idle_tracks = !tl.settings.hide_idle_tracks;
     if (ImGui::IsKeyPressed(ImGuiKey_R, false)) {
         if (io.KeyShift) tl.clear_arrangement();
         else tl.arrange_related();
@@ -387,6 +388,7 @@ void App::draw_menu_bar() {
         if (ImGui::MenuItem("Clear arrangement", "Shift+R", false, !tl.arranged_tracks().empty()))
             tl.clear_arrangement();
         ImGui::MenuItem("Fiber slices on threads", nullptr, &tl.settings.show_fiber_slices);
+        ImGui::MenuItem("Hide idle tracks", "H", &tl.settings.hide_idle_tracks);
         ImGui::MenuItem("Show empty tracks", nullptr, &tl.settings.show_empty_tracks);
         if (ImGui::BeginMenu("Time axis")) {
             if (ImGui::MenuItem("Seconds from origin", nullptr, tl.settings.time_axis == TimeAxis::Relative))
@@ -444,6 +446,12 @@ void App::draw_toolbar() {
     ImGui::Checkbox("Follow live", &tl.follow_live);
     ImGui::SameLine();
     ImGui::Checkbox("All flows in view", &tl.settings.all_flows_in_view);
+    ImGui::SameLine();
+    ImGui::Checkbox("Hide idle tracks", &tl.settings.hide_idle_tracks);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip(
+            "Show only threads, fibers and depth rows with something in the visible time range (H).\n"
+            "The selected zone's track and arranged tracks stay.");
     ImGui::SameLine();
     ImGui::BeginDisabled(!tl.has_range());
     if (ImGui::Button("Zoom to range")) tl.zoom_to(tl.range_begin(), tl.range_end(), true);
@@ -624,6 +632,7 @@ void App::draw_dialogs() {
                  "hide that thread name / fiber group (Sources panel: "
                  "Threads and fibers lists and filters all names)"},
                 {"F / L / G / Z / Esc", "fit all / follow live / all flows / zoom to range / clear"},
+                {"H", "hide idle tracks: only rows with something in the visible time range (on / off)"},
                 {"R / Shift+R", "arrange the tracks of the selection's related zones at the top / clear"},
                 {"W / S", "zoom in / out around the cursor (the center when it is elsewhere)"},
                 {"A / D, arrows", "pan"},

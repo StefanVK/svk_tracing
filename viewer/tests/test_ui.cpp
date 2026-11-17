@@ -967,3 +967,126 @@ TEST_CASE("headless UI: hiding thread names and fiber groups") {
     CHECK(tl.hidden_name_count() == 0);
     CHECK(draw_data_finite());
 }
+
+TEST_CASE("headless UI: hide idle tracks lays out only what is in view, keeping the scroll anchored") {
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    app.show_sources_panel(false);
+    // Thread i (track 2 + i, 60 of them): a zone at [i * 1000, i * 1000 + 500]; threads 30 and up also one at
+    // [100000, 100500]. Track 100: three nested zones at [1000, 1500], one depth-0 zone at [5000, 6000]. Fibers: group
+    // "conn #" (conn 1 at [1000, 1500] and conn 3 at [1200, 1400] need two packed rows, conn 2 at [8000, 8500] goes
+    // into one of them), group "late" ([8000, 9000]).
+    Builder b = r3_stream();
+    constexpr uint64_t kThreads = 60;
+    for (uint64_t i = 0; i < kThreads; ++i) b.track(2 + i, P::TrackKind::Thread, "w" + std::to_string(i), 2 + i);
+    b.track(100, P::TrackKind::Thread, "deep", 100);
+    b.track(0x200, P::TrackKind::Fiber, "conn 1", 0, 1, 1000);
+    b.track(0x201, P::TrackKind::Fiber, "conn 2", 0, 1, 8000);
+    b.track(0x202, P::TrackKind::Fiber, "conn 3", 0, 1, 1200);
+    b.track(0x300, P::TrackKind::Fiber, "late", 0, 1, 8000);
+    for (uint64_t i = 0; i < kThreads; ++i) {
+        b.begin_events(2 + i);
+        b.zone(1, 0, 1, 0, i * 1000, i * 1000 + 500);
+        if (i >= 30) b.zone(1, 0, 1, 0, 100000, 100500);
+        b.end_events();
+    }
+    b.begin_events(100);
+    b.zone(1, 0, 1, 0, 1000, 1500);
+    b.zone(1, 1, 1, 0, 1100, 1400);
+    b.zone(1, 2, 1, 0, 1200, 1300);
+    b.zone(1, 0, 1, 0, 5000, 6000);
+    b.end_events();
+    auto fiber_zone = [&](uint64_t id, uint64_t tb, uint64_t te) {
+        b.begin_events(id);
+        b.zone(1, 0, 1, 0, tb, te);
+        b.end_events();
+    };
+    fiber_zone(0x200, 1000, 1500);
+    fiber_zone(0x201, 8000, 8500);
+    fiber_zone(0x202, 1200, 1400);
+    fiber_zone(0x300, 8000, 9000);
+    r3_feed(app, b);
+    TraceModel& m = app.model();
+    Timeline& tl = app.timeline();
+    tl.set_auto_fit(false);
+    tl.settings.fiber_group_auto_open = 100;
+    REQUIRE(tl.settings.hide_idle_tracks);  // the default
+    auto ref_on = [&](uint64_t id, int64_t t, int depth = 0) {
+        const Track* tr = m.find_track(0, id);
+        REQUIRE(tr);
+        const ZoneRef r = m.zone_at(tr->index, t, static_cast<uint16_t>(depth));
+        REQUIRE(r.valid());
+        return r;
+    };
+    auto shown = [&](const ZoneRef& r) {
+        ImVec2 p;
+        return tl.screen_pos_of(r, p);
+    };
+    auto view = [&](int64_t a, int64_t e) {
+        const Stream& s = m.stream(0);
+        tl.zoom_to(s.to_timeline(a), s.to_timeline(e), false);
+        for (int i = 0; i < 3; ++i) frame(app);
+    };
+    const ZoneRef w1 = ref_on(3, 1200), w5 = ref_on(7, 5200), deep0 = ref_on(100, 1200, 0),
+                  deep2 = ref_on(100, 1250, 2), deep_late = ref_on(100, 5500, 0), conn1 = ref_on(0x200, 1200),
+                  conn2 = ref_on(0x201, 8200), conn3 = ref_on(0x202, 1300), late = ref_on(0x300, 8200);
+
+    // [900, 1600]: w1, the deep track with all three rows, both conn rows; w5 and the "late" group are idle.
+    view(900, 1600);
+    CHECK(shown(w1));
+    CHECK_FALSE(shown(w5));
+    CHECK(shown(deep0));
+    CHECK(shown(deep2));
+    CHECK(shown(conn1));
+    CHECK(shown(conn3));
+    CHECK(shown(conn2));  // (its row is laid out for conn 1 or conn 3)
+    CHECK_FALSE(shown(late));
+    const float h_early = tl.content_height();
+
+    // [4900, 6100]: w5 and the deep track with one row (its nested zones are out of view).
+    view(4900, 6100);
+    CHECK_FALSE(shown(w1));
+    CHECK(shown(w5));
+    CHECK(shown(deep_late));
+    CHECK_FALSE(shown(deep2));
+    CHECK_FALSE(shown(conn1));
+    // The selection's track stays when idle, with all its rows.
+    tl.select(w1, false);
+    for (int i = 0; i < 2; ++i) frame(app);
+    CHECK(shown(w1));
+    tl.clear_selection();
+    for (int i = 0; i < 2; ++i) frame(app);
+    CHECK_FALSE(shown(w1));
+
+    // [7900, 9100]: conn 2's row and the "late" group; the other conn row is gone.
+    view(7900, 9100);
+    CHECK(shown(conn2));
+    CHECK(shown(late));
+    CHECK(shown(conn1) != shown(conn3));
+
+    // Off: everything is laid out again.
+    tl.settings.hide_idle_tracks = false;
+    for (int i = 0; i < 3; ++i) frame(app);
+    for (const ZoneRef& r : {w1, w5, deep0, deep2, conn1, conn2, conn3, late}) CHECK(shown(r));
+    CHECK(tl.content_height() > h_early);
+    tl.settings.hide_idle_tracks = true;
+
+    // Scroll anchoring: with all 60 threads in view, scroll w40 into view, then narrow the view so that the 30
+    // threads above it disappear: the tracks on screen keep their screen position.
+    const ZoneRef b40 = ref_on(42, 100200);
+    view(0, 101000);
+    tl.select(b40, true);  // (reveal: scrolls its track into view)
+    for (int i = 0; i < 3; ++i) frame(app);
+    tl.clear_selection();
+    for (int i = 0; i < 2; ++i) frame(app);
+    ImVec2 before, after;
+    REQUIRE(tl.screen_pos_of(b40, before));
+    const float h_all = tl.content_height();
+    view(99000, 101000);
+    CHECK(tl.content_height() < h_all);
+    REQUIRE(tl.screen_pos_of(b40, after));
+    CHECK(std::fabs(after.y - before.y) < 0.5f);
+    CHECK(draw_data_finite());
+}

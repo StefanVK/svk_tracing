@@ -39,6 +39,10 @@ struct TimelineSettings {
     float lod_px = 2.0f;            // zones narrower than this many pixels are merged into runs
     bool show_fiber_slices = true;  // FiberSlice zones on OS-thread tracks
     bool show_empty_tracks = false;
+    // Lay out only what has something in the view's time range (as Tracy does): threads and fibers without zones,
+    // open zones or instants in view are hidden, fiber groups and fiber rows without a fiber alive in view too, and
+    // depth rows below the deepest zone in view are dropped. The selection's track and arranged tracks stay.
+    bool hide_idle_tracks = true;
     bool all_flows_in_view = false;
     // Fiber groups with at most this many fibers alive at once start expanded (the user's choice per group wins).
     uint32_t fiber_group_auto_open = 4;
@@ -262,6 +266,7 @@ private:
             // Layout of the last build_layout().
             bool layout_open = false;
             bool layout_hidden = false;  // hidden by the track filter (not laid out)
+            bool layout_idle = false;    // no fiber alive in the view (hide_idle_tracks; not laid out)
             float y = 0;                 // content y of the group's header row
         };
         std::vector<FiberGroup> fiber_groups;
@@ -271,7 +276,8 @@ private:
         uint32_t layout_gen = 0;
         bool layout_collapsed = false, layout_fibers_collapsed = false;
         float collapsed_y = 0, fibers_collapsed_y = 0;
-        std::vector<float> row_y;  // content y of each fiber row (rows of collapsed groups: unused)
+        std::vector<float> row_y;  // content y of each fiber row (< 0: not laid out)
+        uint32_t idle_tracks = 0;  // thread tracks hidden by hide_idle_tracks in the last layout
     };
     struct TrackGeom {
         uint32_t frame = 0;     // layout generation stamp when valid
@@ -315,6 +321,22 @@ private:
     void build_layout();
     uint64_t layout_signature() const;
     uint32_t depth_rows(const reader::Track& t) const;  // lanes laid out for the depths of a thread track
+    // What of a track has something in [l0, l1] (local ns): depth rows needed (deepest zone or open zone in view + 1),
+    // any overflow-row zone, any instant. Used by hide_idle_tracks.
+    struct ViewUse {
+        uint32_t depth_rows = 0;
+        bool overflow = false, instants = false;
+        bool any() const { return depth_rows > 0 || overflow || instants; }
+    };
+    ViewUse view_use(const reader::Track& t, int64_t l0, int64_t l1) const;
+    // Scroll anchoring across layout rebuilds: a track (or process header) on screen keeps its screen position.
+    struct ScrollAnchor {
+        enum class Kind : uint8_t { None, Track, Process } kind = Kind::None;
+        uint32_t id = 0;
+        float y = 0;  // content y in the old layout
+    };
+    ScrollAnchor pick_scroll_anchor(float scroll, float view_h) const;
+    bool anchor_y(const ScrollAnchor& a, float& y) const;
     void pack_fibers(uint32_t stream, GroupState& g);
     bool fiber_group_open(const GroupState& g, const GroupState::FiberGroup& fg) const;
     // Expands the fiber group (and the fibers section) holding fiber track ti, or requests a re-pack if the fiber is

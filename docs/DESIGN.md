@@ -998,6 +998,29 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   like thread tracks (header + lanes, process color stripe, process name when there
   are several); their own process skips them, and arranged fibers leave a gap in their
   packed fiber row (the packing does not change). Hidden processes stay hidden.
+* **Hide idle tracks** (default on, toolbar / View menu / H; as Tracy does): only what
+  has something in the view's time range is laid out. A thread track with no zone, open
+  zone or instant intersecting the view gets no rows; a thread track in view gets depth
+  rows down to its deepest zone in view only, and its overflow rows only when one of
+  them has a zone in view. Fibers: a packed fiber row is laid out when a fiber of it is
+  alive in view (rows hold non-overlapping fibers sorted by begin, so the first one
+  ending at or after the view start decides; one binary search per row), a group when
+  one of its rows is, the fibers section when one group is. Exceptions: the selection's
+  track keeps all its rows (and the selected fiber's row stays), arranged tracks stay
+  (their depth rows follow the view), tracks without any data follow "show empty
+  tracks". Process headers, frame sets and counters always stay; the process header
+  counts idle thread tracks, the fibers header idle groups. Cost: one lookup per depth
+  row (from the deepest down, so a track in view usually stops at the first) and per
+  overflow row (the overlapping catch-all row is scanned at most 256 zones, then counted
+  as in use) in each layout rebuild; the view is not part of the layout signature, so
+  panning follows at the data-driven rebuild rate (every frame while the rebuild costs
+  < 1 ms). Flow arrows to a hidden track are not drawn (as for hidden processes).
+  **Scroll anchoring**: rows appearing and disappearing above the viewport would make the
+  content jump while panning. Before each rebuild (view scrolled away from the top) the
+  selection's track, when its header is on screen, else the first track or process
+  header at or below the top of the viewport is noted with its content y; after the
+  rebuild the scroll moves by the change of that y. Applies to every rebuild (live data,
+  collapsing a track above the view, the filter), not only to idle tracks.
 * **Track filter** (Sources panel "Threads and fibers"; right-click a track label, a
   fiber group label or a zone): hundreds of fiber groups and dozens of threads are
   shown or hidden *by name*: thread and custom tracks by their label (one entry covers
