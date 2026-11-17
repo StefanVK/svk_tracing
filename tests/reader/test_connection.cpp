@@ -303,10 +303,21 @@ TEST_CASE("connection: bounded queue applies TCP backpressure; pings continue; a
     REQUIRE(conn.start());
     // Nobody pops: the queue fills, the reader pauses, the producer's sends stall.
     REQUIRE(wait_for([&] { return conn.status().backpressure_events > 0; }, 5000));
-    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
-    uint64_t sent_while_blocked = mock.flood_sent.load();
-    std::this_thread::sleep_for(std::chrono::milliseconds(500));
-    CHECK(mock.flood_sent.load() == sent_while_blocked);  // plateau: no progress while the consumer is full
+    // Plateau: no progress while the consumer is full. The kernel buffers keep accepting for a while after the
+    // reader stops (on hosted Windows CI runners still ~100-200 KB per 500 ms after 1.5 s), so wait until a
+    // 500 ms window shows no progress instead of sampling once after a fixed delay.
+    uint64_t sent_while_blocked = 0;
+    uint64_t sent_before = 0;
+    bool plateau = wait_for(
+        [&] {
+            sent_before = mock.flood_sent.load();
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            sent_while_blocked = mock.flood_sent.load();
+            return sent_before == sent_while_blocked;
+        },
+        15000);
+    INFO("flood_sent " << sent_before << " -> " << sent_while_blocked << " in the last 500 ms window");
+    CHECK(plateau);
     CHECK(sent_while_blocked < kFlood);
     CHECK_FALSE(mock.flood_done.load());
     ConnectionStatus st = conn.status();

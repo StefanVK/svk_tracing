@@ -81,6 +81,10 @@ viewer self-test under Xvfb): `docker build -t svkt-linux -f docker/Dockerfile .
 `docker run --rm svkt-linux` (script: [docker/ci.sh](docker/ci.sh); Ubuntu 24.04 with g++ 13,
 about 5 minutes).
 
+GitHub Actions ([.github/workflows/ci.yml](.github/workflows/ci.yml)) builds the full tree on
+Linux (g++, Ninja) and Windows (MSVC) for every push to `master` and every pull request, fails
+on compiler warnings, and runs ctest without the `integration` label plus the Python tests.
+
 ### Instrument a C++ application
 
 From [examples/quickstart.cpp](examples/quickstart.cpp) (built and smoke-tested):
