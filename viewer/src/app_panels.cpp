@@ -604,7 +604,7 @@ void App::draw_find_panel() {
     const bool enter = ImGui::InputTextWithHint("##find", "zone name (substring)", find_query_, sizeof(find_query_),
                                                 ImGuiInputTextFlags_EnterReturnsTrue);
     ImGui::SameLine();
-    if (ImGui::Button("Find") || enter) find_.start(model_, find_query_, find_exact_, find_fibers_);
+    if (ImGui::Button("Find") || enter) find_.start(model_, find_query_, find_exact_, find_fibers_, find_keep_);
     ImGui::SameLine();
     ImGui::Checkbox("exact", &find_exact_);
     ImGui::SameLine();
@@ -640,30 +640,72 @@ void App::draw_find_panel() {
         return;
     }
     if (!find_.has_results() || find_.query().empty()) {
-        ImGui::TextDisabled("Search zone names across all processes (case-insensitive). Results are sorted by time.");
+        ImGui::TextDisabled(
+            "Search zone names across all processes (case-insensitive). Click Begin or Duration to sort the results.");
         return;
+    }
+    char trunc[64] = "";
+    if (find_.truncated()) {
+        static constexpr const char* kKept[] = {"earliest", "latest", "shortest", "longest"};
+        std::snprintf(trunc, sizeof(trunc), "  (list shows the %s %s)", format_count(hits.size()).c_str(),
+                      kKept[size_t(find_.keep())]);
     }
     ImGui::TextDisabled(
         "'%s': %s matches, total %s, mean %s, min %s, max %s%s", find_.query().c_str(),
         format_count(find_.total_matches()).c_str(), format_duration(find_.total_ns()).c_str(),
         format_duration(find_.total_matches() ? find_.total_ns() / int64_t(find_.total_matches()) : 0).c_str(),
-        format_duration(find_.min_ns()).c_str(), format_duration(find_.max_ns()).c_str(),
-        find_.truncated() ? "  (list truncated)" : "");
+        format_duration(find_.min_ns()).c_str(), format_duration(find_.max_ns()).c_str(), trunc);
     if (ImGui::BeginTable("##hits", 5,
-                          ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable |
-                              ImGuiTableFlags_BordersInnerV)) {
+                          ImGuiTableFlags_Sortable | ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg |
+                              ImGuiTableFlags_Resizable | ImGuiTableFlags_BordersInnerV)) {
         ImGui::TableSetupScrollFreeze(0, 1);
-        ImGui::TableSetupColumn("#", ImGuiTableColumnFlags_WidthFixed, fs * 4);
-        ImGui::TableSetupColumn("Begin", ImGuiTableColumnFlags_WidthFixed, fs * 8);
-        ImGui::TableSetupColumn("Duration", ImGuiTableColumnFlags_WidthFixed, fs * 6);
-        ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableSetupColumn("Process / track", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("#", ImGuiTableColumnFlags_WidthFixed | ImGuiTableColumnFlags_NoSort, fs * 4);
+        ImGui::TableSetupColumn("Begin", ImGuiTableColumnFlags_WidthFixed | ImGuiTableColumnFlags_DefaultSort, fs * 8);
+        ImGui::TableSetupColumn("Duration",
+                                ImGuiTableColumnFlags_WidthFixed | ImGuiTableColumnFlags_PreferSortDescending, fs * 6);
+        ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch | ImGuiTableColumnFlags_NoSort);
+        ImGui::TableSetupColumn("Process / track", ImGuiTableColumnFlags_WidthStretch | ImGuiTableColumnFlags_NoSort);
         ImGui::TableHeadersRow();
+        // hits are sorted by begin; the display order is an index sorted by the header's sort spec (stable, so
+        // equal durations stay in time order).
+        ImGuiTableSortSpecs* specs = ImGui::TableGetSortSpecs();
+        if (specs && specs->SpecsDirty) {
+            find_sort_dirty_ = true;
+            specs->SpecsDirty = false;
+            if (specs->SpecsCount > 0) {
+                const ImGuiTableColumnSortSpecs& sp = specs->Specs[0];
+                const bool asc = sp.SortDirection == ImGuiSortDirection_Ascending;
+                find_keep_ = sp.ColumnIndex == 2 ? (asc ? FindJob::Keep::Shortest : FindJob::Keep::Longest)
+                                                 : (asc ? FindJob::Keep::Earliest : FindJob::Keep::Latest);
+            }
+        }
+        // A truncated list holds only the first kMaxHits of the order it was searched with: search again for the
+        // first ones of the new order.
+        if (find_.truncated() && find_.keep() != find_keep_) {
+            find_.start(model_, find_.query(), find_.exact(), find_.fiber_slices(), find_keep_);
+            ImGui::EndTable();
+            return;
+        }
+        if (find_sort_dirty_ || find_order_gen_ != find_.generation() || find_order_.size() != hits.size()) {
+            find_order_.resize(hits.size());
+            for (uint32_t i = 0; i < hits.size(); ++i) find_order_[i] = i;
+            if (specs && specs->SpecsCount > 0) {
+                const ImGuiTableColumnSortSpecs& sp = specs->Specs[0];
+                const bool asc = sp.SortDirection == ImGuiSortDirection_Ascending;
+                if (sp.ColumnIndex == 2)
+                    std::stable_sort(find_order_.begin(), find_order_.end(), [&](uint32_t a, uint32_t b) {
+                        return asc ? hits[a].duration < hits[b].duration : hits[a].duration > hits[b].duration;
+                    });
+                else if (!asc) std::reverse(find_order_.begin(), find_order_.end());
+            }
+            find_order_gen_ = find_.generation();
+            find_sort_dirty_ = false;
+        }
         ImGuiListClipper clip;
-        clip.Begin(static_cast<int>(hits.size()));
+        clip.Begin(static_cast<int>(find_order_.size()));
         while (clip.Step()) {
             for (int i = clip.DisplayStart; i < clip.DisplayEnd; ++i) {
-                const FindHit& h = hits[size_t(i)];
+                const FindHit& h = hits[find_order_[size_t(i)]];
                 ImGui::TableNextRow();
                 ImGui::TableNextColumn();
                 ImGui::PushID(i);

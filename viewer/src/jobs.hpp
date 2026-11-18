@@ -121,29 +121,41 @@ struct FindHit {
 class FindJob {
 public:
     static constexpr size_t kMaxHits = 50000;
-    void start(const reader::TraceModel& m, const std::string& query, bool exact, bool include_fiber_slices);
+    // Which kMaxHits matches the list keeps when there are more: the first ones of the display sort order, so a
+    // sorted list always starts with the true first matches of that order.
+    enum class Keep : uint8_t { Earliest, Latest, Shortest, Longest };
+    void start(const reader::TraceModel& m, const std::string& query, bool exact, bool include_fiber_slices,
+               Keep keep = Keep::Earliest);
     bool advance(const reader::TraceModel& m, double budget_ms);
     void clear();
     bool running() const { return running_; }
     bool has_results() const { return has_results_; }
     double progress() const { return running_ ? scan_.progress() : 1.0; }
     const std::string& query() const { return query_; }
-    const std::vector<FindHit>& hits() const { return hits_; }  // sorted by begin once finished
+    bool exact() const { return exact_; }
+    bool fiber_slices() const { return fibers_; }
+    Keep keep() const { return keep_; }
+    // Sorted by begin once finished; beyond kMaxHits matches only the first kMaxHits by keep() are kept.
+    const std::vector<FindHit>& hits() const { return hits_; }
     uint64_t total_matches() const { return total_; }
     int64_t total_ns() const { return total_ns_; }
     int64_t min_ns() const { return min_ns_; }
     int64_t max_ns() const { return max_ns_; }
     bool truncated() const { return total_ > hits_.size(); }
+    // Changes whenever hits() changes (start, finish, clear): views that sort hits() re-sort on a change.
+    uint64_t generation() const { return generation_; }
 
 private:
     bool name_matches(const reader::TraceModel& m, uint32_t id);
     std::string query_, needle_;
     bool exact_ = false, fibers_ = false;
+    Keep keep_ = Keep::Earliest;
     ZoneScan scan_;
     std::vector<int8_t> match_;  // per string id: -1 unknown, 0 no, 1 yes
     std::vector<FindHit> hits_;
     uint64_t total_ = 0;
     int64_t total_ns_ = 0, min_ns_ = 0, max_ns_ = 0;
+    uint64_t generation_ = 0;
     bool running_ = false, has_results_ = false;
 };
 

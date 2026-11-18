@@ -155,6 +155,10 @@ private:
     char find_query_[256] = "";
     bool find_exact_ = false, find_fibers_ = false;
     bool focus_find_ = false;
+    FindJob::Keep find_keep_ = FindJob::Keep::Earliest;  // follows the results table's sort order
+    std::vector<uint32_t> find_order_;                   // display order: sorted indices into find_.hits()
+    uint64_t find_order_gen_ = ~uint64_t(0);
+    bool find_sort_dirty_ = true;
     char msg_filter_[256] = "";
     int msg_level_ = 0;
     bool msg_autoscroll_ = true;

@@ -163,7 +163,7 @@ void App::log(std::string line) {
 
 void App::find(const std::string& query) {
     std::snprintf(find_query_, sizeof(find_query_), "%s", query.c_str());
-    find_.start(model_, query, find_exact_, find_fibers_);
+    find_.start(model_, query, find_exact_, find_fibers_, find_keep_);
     pending_tab_ = Tab::Find;
     tab_pending_ = true;
 }
