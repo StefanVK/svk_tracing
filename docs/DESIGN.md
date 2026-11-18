@@ -1059,7 +1059,9 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   every max(500 ms, 20 × its cost), and only while the panel is open.
 * **Details**: hover tooltip (name, duration, track, level, args, flows, file:line);
   selection panel; statistics per name over visible/selected range with filter;
-  message log with filter and click-to-jump; find zone by name.
+  message log with filter and click-to-jump; find zone by name (searches 200 ms after
+  the last edit of the query or at once on Enter / a changed option; the scan runs
+  3 ms per frame, so a restart per keystroke never stalls the UI).
 * **Wall clock** (approximate date and time): every ClockSync sample carries
   `realtime_ns`, and producers retain samples for their whole history (PROTOCOL 2.2), so
   a local time maps to the producer's wall clock through the *nearest* sample

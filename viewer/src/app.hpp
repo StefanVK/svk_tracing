@@ -117,6 +117,7 @@ private:
     void draw_stats_panel();
     void draw_messages_panel();
     void draw_find_panel();
+    void start_find();  // searches for find_query_ with the current options now
     void draw_log_panel();
     void draw_dialogs();
     void do_pending_save();
@@ -155,6 +156,9 @@ private:
     char find_query_[256] = "";
     bool find_exact_ = false, find_fibers_ = false;
     bool focus_find_ = false;
+    bool find_pending_ = false;  // query edited: search once it has been unchanged for kFindDebounceNs
+    uint64_t find_edit_ns_ = 0;  // time of the last query edit
+    static constexpr uint64_t kFindDebounceNs = 200000000ull;
     char msg_filter_[256] = "";
     int msg_level_ = 0;
     bool msg_autoscroll_ = true;

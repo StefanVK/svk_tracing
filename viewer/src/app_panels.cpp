@@ -594,6 +594,11 @@ void App::draw_messages_panel() {
 // ---------------------------------------------------------------------------------------------------------------
 // Find
 // ---------------------------------------------------------------------------------------------------------------
+void App::start_find() {
+    find_pending_ = false;
+    find_.start(model_, find_query_, find_exact_, find_fibers_);
+}
+
 void App::draw_find_panel() {
     const float fs = ImGui::GetFontSize();
     if (focus_find_) {
@@ -603,12 +608,18 @@ void App::draw_find_panel() {
     ImGui::SetNextItemWidth(fs * 16);
     const bool enter = ImGui::InputTextWithHint("##find", "zone name (substring)", find_query_, sizeof(find_query_),
                                                 ImGuiInputTextFlags_EnterReturnsTrue);
+    // Search as you type once the query has been unchanged for a moment (update_jobs); Enter / Find search now.
+    if (ImGui::IsItemEdited()) {
+        find_pending_ = true;
+        find_edit_ns_ = monotonic_ns();
+    }
     ImGui::SameLine();
-    if (ImGui::Button("Find") || enter) find_.start(model_, find_query_, find_exact_, find_fibers_);
+    bool search_now = ImGui::Button("Find") || enter;
     ImGui::SameLine();
-    ImGui::Checkbox("exact", &find_exact_);
+    search_now |= ImGui::Checkbox("exact", &find_exact_);
     ImGui::SameLine();
-    ImGui::Checkbox("fiber slices", &find_fibers_);
+    search_now |= ImGui::Checkbox("fiber slices", &find_fibers_);
+    if (search_now) start_find();
     const auto& hits = find_.hits();
     // Prev / next relative to the selection (or the view centre).
     auto navigate = [&](int dir) {

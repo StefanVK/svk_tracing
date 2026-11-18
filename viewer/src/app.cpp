@@ -163,14 +163,15 @@ void App::log(std::string line) {
 
 void App::find(const std::string& query) {
     std::snprintf(find_query_, sizeof(find_query_), "%s", query.c_str());
-    find_.start(model_, query, find_exact_, find_fibers_);
+    start_find();
     pending_tab_ = Tab::Find;
     tab_pending_ = true;
 }
 
 bool App::needs_redraw() const {
     if (timeline_.animating() || timeline_.follow_live || last_ingest_.pending || timeline_.related_busy()) return true;
-    if (stats_.running() || find_.running() || msgs_.building() || pending_save_frames_ > 0) return true;
+    if (stats_.running() || find_.running() || find_pending_ || msgs_.building() || pending_save_frames_ > 0)
+        return true;
     for (const auto& s : synths_)
         if (!s.finished) return true;
     for (const auto& si : model_.sources())
@@ -556,6 +557,7 @@ void App::update_jobs() {
         }
     }
     if (stats_.running() && stats_.advance(model_, 3.0)) stats_sort_dirty_ = true;
+    if (find_pending_ && now - find_edit_ns_ >= kFindDebounceNs) start_find();
     if (find_.running()) find_.advance(model_, 3.0);
     if (msgs_visible_ || msgs_.building()) {
         msgs_.set_filter(msg_filter_, static_cast<uint8_t>(msg_level_));
