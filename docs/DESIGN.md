@@ -1061,7 +1061,10 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   selection panel; statistics per name over visible/selected range with filter;
   message log with filter and click-to-jump; find zone by name (searches 200 ms after
   the last edit of the query or at once on Enter / a changed option; the scan runs
-  3 ms per frame, so a restart per keystroke never stalls the UI).
+  3 ms per frame, so a restart per keystroke never stalls the UI; results sortable by
+  begin or duration; beyond 50000 matches the list keeps the first 50000 of the current
+  sort order, so a sorted list always starts with the true earliest / latest / shortest /
+  longest matches; changing the sort of a truncated list searches again).
 * **Wall clock** (approximate date and time): every ClockSync sample carries
   `realtime_ns`, and producers retain samples for their whole history (PROTOCOL 2.2), so
   a local time maps to the producer's wall clock through the *nearest* sample

@@ -413,6 +413,9 @@ TEST_CASE("find job and message index") {
     while (!fj.advance(L.m, 0.5)) {
     }
     CHECK(fj.total_matches() > 0);
+    const uint64_t gen = fj.generation();
+    fj.clear();
+    CHECK(fj.generation() != gen);
 
     MessageIndex mi;
     uint64_t total = 0;
@@ -452,6 +455,65 @@ TEST_CASE("find job and message index") {
         if (!mi.building()) break;
     }
     for (const auto& r : mi.rows()) CHECK(L.m.stream(r.stream).messages()[r.index].level >= 2);
+}
+
+TEST_CASE("find job keeps the first matches of the sort order when the list is truncated") {
+    Loaded L;
+    SynthOptions so;
+    so.zones = 300000;
+    load_synth(L, so);
+    // A one-letter query that matches more than kMaxHits zones.
+    FindJob fj;
+    std::string query;
+    for (const char* q : {"e", "a", "i", "o", "r", "n", "t"}) {
+        fj.start(L.m, q, false, false);
+        while (!fj.advance(L.m, 0.0)) {
+        }
+        if (fj.truncated()) {
+            query = q;
+            break;
+        }
+    }
+    REQUIRE_MESSAGE(!query.empty(), "no query matched more than kMaxHits zones");
+    // Reference: begin (timeline) and duration of all matching non-fiber zones.
+    std::vector<int64_t> all_begin, all_dur;
+    ZoneScan scan;
+    scan.reset(L.m, {}, ZoneScan::Range{});
+    WorkBudget budget(1e9);
+    while (!scan.run(L.m, budget, [&](uint32_t ti, int32_t, const Zone& z) {
+        if ((z.flags & zflags::FiberSlice) != 0 || !icontains(L.m.zone_name(z), query)) return;
+        all_begin.push_back(L.m.stream(L.m.track(ti).stream).to_timeline(z.begin));
+        all_dur.push_back(z.duration());
+    })) {
+    }
+    REQUIRE(all_dur.size() > FindJob::kMaxHits);
+    // The kept keys must be exactly the first kMaxHits keys of the keep order.
+    auto first_n = [](std::vector<int64_t> v, bool descending) {
+        if (descending) std::sort(v.begin(), v.end(), std::greater<>());
+        else std::sort(v.begin(), v.end());
+        v.resize(FindJob::kMaxHits);
+        return v;
+    };
+    using K = FindJob::Keep;
+    for (const K keep : {K::Earliest, K::Latest, K::Shortest, K::Longest}) {
+        CAPTURE(int(keep));
+        fj.start(L.m, query, false, false, keep);
+        while (!fj.advance(L.m, 0.0)) {
+        }
+        CHECK(fj.keep() == keep);
+        CHECK(fj.total_matches() == all_dur.size());
+        REQUIRE(fj.hits().size() == FindJob::kMaxHits);
+        CHECK(std::is_sorted(fj.hits().begin(), fj.hits().end(),
+                             [](const FindHit& a, const FindHit& b) { return a.begin_tl < b.begin_tl; }));
+        const bool by_dur = keep == K::Shortest || keep == K::Longest;
+        const bool desc = keep == K::Latest || keep == K::Longest;
+        std::vector<int64_t> kept;
+        for (const FindHit& h : fj.hits()) kept.push_back(by_dur ? h.duration : h.begin_tl);
+        kept = first_n(std::move(kept), desc);
+        CHECK(kept == first_n(by_dur ? all_dur : all_begin, desc));
+        if (keep == K::Longest) CHECK(kept.front() == fj.max_ns());
+        if (keep == K::Shortest) CHECK(kept.front() == fj.min_ns());
+    }
 }
 
 TEST_CASE("timeline flow cache follows live flow points incrementally") {

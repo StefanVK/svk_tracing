@@ -159,6 +159,10 @@ private:
     bool find_pending_ = false;  // query edited: search once it has been unchanged for kFindDebounceNs
     uint64_t find_edit_ns_ = 0;  // time of the last query edit
     static constexpr uint64_t kFindDebounceNs = 200000000ull;
+    FindJob::Keep find_keep_ = FindJob::Keep::Earliest;  // follows the results table's sort order
+    std::vector<uint32_t> find_order_;                   // display order: sorted indices into find_.hits()
+    uint64_t find_order_gen_ = ~uint64_t(0);
+    bool find_sort_dirty_ = true;
     char msg_filter_[256] = "";
     int msg_level_ = 0;
     bool msg_autoscroll_ = true;

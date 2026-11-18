@@ -143,13 +143,15 @@ void FindJob::clear() {
     hits_.clear();
     total_ = 0;
     query_.clear();
+    ++generation_;
 }
 
-void FindJob::start(const TraceModel& m, const std::string& query, bool exact, bool include_fiber_slices) {
+void FindJob::start(const TraceModel& m, const std::string& query, bool exact, bool include_fiber_slices, Keep keep) {
     query_ = query;
     needle_ = to_lower_ascii(query);
     exact_ = exact;
     fibers_ = include_fiber_slices;
+    keep_ = keep;
     match_.assign(m.strings().size(), int8_t(-1));
     hits_.clear();
     total_ = 0;
@@ -159,6 +161,7 @@ void FindJob::start(const TraceModel& m, const std::string& query, bool exact, b
     scan_.reset(m, {}, ZoneScan::Range{});
     running_ = !query.empty();
     has_results_ = query.empty();
+    ++generation_;
 }
 
 bool FindJob::name_matches(const TraceModel& m, uint32_t id) {
@@ -174,6 +177,17 @@ bool FindJob::name_matches(const TraceModel& m, uint32_t id) {
 bool FindJob::advance(const TraceModel& m, double budget_ms) {
     if (!running_) return false;
     WorkBudget budget(budget_ms);
+    // before(a, b): a comes first in the keep order. Once kMaxHits are kept, hits_ is a heap whose front is the
+    // last kept hit in that order, and a match that comes before it replaces it.
+    const Keep keep = keep_;
+    const auto before = [keep](const FindHit& a, const FindHit& b) {
+        switch (keep) {
+            case Keep::Latest: return a.begin_tl > b.begin_tl;
+            case Keep::Shortest: return a.duration < b.duration;
+            case Keep::Longest: return a.duration > b.duration;
+            default: return a.begin_tl < b.begin_tl;
+        }
+    };
     const bool finished = scan_.run(m, budget, [&](uint32_t ti, int32_t lane, const Zone& z) {
         const bool fiber = (z.flags & zflags::FiberSlice) != 0;
         uint32_t nid = 0;
@@ -195,17 +209,22 @@ bool FindJob::advance(const TraceModel& m, double budget_ms) {
         total_ns_ = sat_add(total_ns_, d);
         min_ns_ = std::min(min_ns_, d);
         max_ns_ = std::max(max_ns_, d);
+        const Track& t = m.track(ti);
+        const Stream& s = m.stream(t.stream);
+        FindHit h;
+        h.ref = ZoneRef{ti, lane, z.begin};
+        h.begin_tl = s.to_timeline(z.begin);
+        h.end_tl = s.to_timeline(z.end);
+        h.duration = d;
+        h.name = nid;
+        h.depth = z.depth;
         if (hits_.size() < kMaxHits) {
-            const Track& t = m.track(ti);
-            const Stream& s = m.stream(t.stream);
-            FindHit h;
-            h.ref = ZoneRef{ti, lane, z.begin};
-            h.begin_tl = s.to_timeline(z.begin);
-            h.end_tl = s.to_timeline(z.end);
-            h.duration = d;
-            h.name = nid;
-            h.depth = z.depth;
             hits_.push_back(h);
+            if (hits_.size() == kMaxHits) std::make_heap(hits_.begin(), hits_.end(), before);
+        } else if (before(h, hits_.front())) {
+            std::pop_heap(hits_.begin(), hits_.end(), before);
+            hits_.back() = h;
+            std::push_heap(hits_.begin(), hits_.end(), before);
         }
     });
     if (!finished) return false;
@@ -215,6 +234,7 @@ bool FindJob::advance(const TraceModel& m, double budget_ms) {
     if (total_ == 0) min_ns_ = 0;
     running_ = false;
     has_results_ = true;
+    ++generation_;
     return true;
 }
 
