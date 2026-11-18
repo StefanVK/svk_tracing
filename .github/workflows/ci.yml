@@ -10,8 +10,6 @@
 # failed test executable is rerun once (--repeat until-pass:2). The log still shows the first failure.
 #
 # Excluded:
-#   - Linux: svkt_example_coroutines_flows, open item 2 in docs/STATUS.md (waker flows dangling on 'legacy conn'
-#     fibers under CPU load; reproduces 2 of 2 on the ubuntu-24.04 runner). Re-enable once it is fixed.
 #   - Windows: viewer_selftest needs an OpenGL context, the hosted runner has none (it runs on Linux under Xvfb).
 name: CI
 
@@ -62,7 +60,7 @@ jobs:
       - name: Unit tests (ctest, without integration)
         # Without a DISPLAY the viewer tests start xvfb-run themselves.
         run: >-
-          env -u DISPLAY ctest --test-dir "$BUILD" -LE integration -E "^svkt_example_coroutines_flows$"
+          env -u DISPLAY ctest --test-dir "$BUILD" -LE integration
           --output-on-failure --timeout 600 --no-tests=error --repeat until-pass:2
 
       - name: Python client tests

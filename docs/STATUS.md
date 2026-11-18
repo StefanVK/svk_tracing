@@ -71,15 +71,22 @@ See section 7 (final verification log) for the numbers of the last run.
    vector in `pure_writer`, stress.cpp:188). Both runs hit the silent-hole check of open item
    10 (TSan run: 1 hole; ASan run: ~13.6k). Logs: `build/r5-verify-concurrency/tsan-long.log`,
    `asan-long.log`.
-2. `svkt_example_coroutines_flows` is **flaky under CPU load** on WSL (pre-existing; fails
-   5 of 5 with the HEAD library when run next to the client test suite): "waker flows
-   dangling on 'legacy conn' fibers"; some `fiber_enter` calls fail under preemption so the
-   flow begin lands on the thread track. Root cause not found. Start with why `fiber_enter`
-   (src/client/core.cpp) fails under preemption (owner not yet released? `ctx_sp` reaching
-   `kCtxStackDepth`?). Could be a real fiber-handoff bug. Also fails 2 of 2 on the GitHub
-   ubuntu-24.04 runner (4 vCPUs, test run alone after the other smoke tests, 2026-11-17: 1 of
-   395 fiber flows dangling on 'fiber: legacy conn 4'), so it is excluded from the Linux job of
-   `.github/workflows/ci.yml` until fixed.
+2. **Fixed 2026-11-17 (bug in the example, not in the library):** `svkt_example_coroutines_flows`
+   was flaky under CPU load ("waker flows dangling on 'legacy conn' fibers"). The legacy
+   connection steps in `examples/coroutines.cpp` scheduled the next step while still inside
+   their `FiberScope`. A preemption between the post and the end of the scope (longer than the
+   250-400 us step delay) let another pool thread start the next step while the first thread
+   still owned the fiber: `fiber_enter` correctly refused (`Context::owner` held), the step
+   recorded on the thread track, and its `note_wake()` replaced the pending flow id, so the
+   earlier arrow never ended. Now every step notes the wake-up inside the scope, leaves the
+   fiber, then posts. Verified: a 1 ms sleep after the post reproduced the failure on Windows
+   and no longer does; WSL (g++-11, 12 CPUs + 24 busy-loop hogs) HEAD example 10 of 10 failed
+   (1-11 dangling), fixed example 0 of 10. The rule is documented in `svkt/coro.hpp` and
+   DESIGN 1.8. The test is back in the Linux job of `.github/workflows/ci.yml` (not yet
+   confirmed on the hosted runner). Left as is: `tests/soak/fm_soak.cpp` and
+   `tests/soak/soak_app.cpp` have the same post-inside-the-scope pattern in their
+   `LegacyConnection` (their step delays are 1-3 ms, so it takes a longer preemption; their
+   validators do not check waker flows).
 3. R5-HP-2 residual: **burst-after-idle** self-recycles above ~11 chunks/ms (~350 MB/s) at
    the defaults, because writers never wake the polled service. Options: shorter idle poll
    period, larger headroom cap than pool/16, or a writer wake-up (syscall on the switch
@@ -184,8 +191,8 @@ Please confirm or change them.
   dispatch. Linux (ubuntu-24.04, g++, Ninja) and Windows (windows-latest, MSVC): full Release
   build, fails on warnings outside `_deps`, `ctest -LE integration` (serial, a failed test
   executable is rerun once for the wall-time gates), Python tests. The integration tests
-  and the benchmark run only in `docker/ci.sh`. Excluded: `svkt_example_coroutines_flows` on
-  Linux (open item 2), `viewer_selftest` on Windows (no OpenGL on the hosted runner).
+  and the benchmark run only in `docker/ci.sh`. Excluded: `viewer_selftest` on Windows (no
+  OpenGL on the hosted runner).
 * Soak: `tests/soak/README.md` (CV simulation with consumer chaos; fiber ground-truth soak).
 * Stress / sanitizers / hot path / throughput: `tests/stress/README.md`.
 * Lock latency under contention: `svkt_switch_latency --hold-ms 50 --hogs 4 --cpus 4`

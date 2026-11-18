@@ -711,6 +711,13 @@ exports so they never stall streaming.
   it, so call `note_wake()` only for a continuation that will enter the fiber;
   otherwise the arrow stays open until a later entry, or forever
   (`examples/coroutines.cpp`, checked by `svkt_example_coroutines_flows`).
+  With `FiberScope` the poster must leave the fiber before the continuation can run:
+  `note_wake()` inside the scope, end the scope, then post. A fiber is entered on one
+  thread at a time (`Context::owner`), so a continuation started by another thread
+  while the poster is still inside its scope fails to enter: it records on that
+  thread's track, does not consume the wake-up, and its own `note_wake()` replaces the
+  pending id (the earlier arrow never ends). A preemption between the post and the end
+  of the scope is enough. `TracedPromise` cannot hit this (leave protocol, step 1).
 * Example: a small thread-pool scheduler + task type hopping threads, plus an
   example using explicit fibers with a foreign-style task type.
 * As implemented, `TracedPromise` also records one **lifetime zone** per coroutine
