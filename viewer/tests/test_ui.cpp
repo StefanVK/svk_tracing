@@ -1160,6 +1160,94 @@ TEST_CASE("headless UI: zoom to zone scrolls the zone's row into view") {
     settle();
     REQUIRE(tl.screen_pos_of(top, after));
     CHECK(after.y == before.y);
+
+    // Rows at the edges of the view: the first / last fully visible row does not scroll; its neighbour across the
+    // edge, when the edge cuts it, moves by less than a row and is then fully visible.
+    auto row_y = [&](int d) {
+        ImVec2 p;
+        REQUIRE(tl.screen_pos_of(ref_on(1, 1500, d), p));
+        return p.y;
+    };
+    const float lane_h = row_y(1) - row_y(0), half = lane_h * 0.5f;
+    auto fully_visible = [&](int d) {
+        const float y = row_y(d);
+        return y - half >= tl.tracks_view_top() - 1 && y + half <= tl.tracks_view_bottom() + 1;
+    };
+    int cut_rows = 0;
+    auto check_edge = [&](int inside, int outside) {
+        REQUIRE(fully_visible(inside));
+        float y0 = row_y(inside);
+        tl.zoom_to_zone(ref_on(1, 1500, inside), true);
+        settle();
+        CHECK(row_y(inside) == y0);
+        y0 = row_y(outside);
+        const bool cut = y0 + half > tl.tracks_view_top() + 2 && y0 - half < tl.tracks_view_bottom() - 2;
+        REQUIRE_FALSE(fully_visible(outside));
+        tl.zoom_to_zone(ref_on(1, 1500, outside), true);
+        settle();
+        CHECK(fully_visible(outside));
+        if (cut) {
+            CHECK(std::fabs(row_y(outside) - y0) < lane_h);
+            ++cut_rows;
+        }
+    };
+    // Bottom edge: the view is at the top, the rows of "deep" run out of it at the bottom.
+    int last_full = 0;
+    while (last_full + 1 < int(kDepth) && fully_visible(last_full + 1)) ++last_full;
+    REQUIRE(last_full + 1 < int(kDepth));
+    check_edge(last_full, last_full + 1);
+    // Top edge: with the deepest row in view the header of "deep" is above the view.
+    tl.zoom_to_zone(bottom, true);
+    settle();
+    int first_full = int(kDepth) - 1;
+    while (first_full > 0 && fully_visible(first_full - 1)) --first_full;
+    REQUIRE(first_full > 0);
+    check_edge(first_full, first_full - 1);
+    CHECK(cut_rows > 0);  // (at least one of the two edges cuts a row in this window size)
+    CHECK(draw_data_finite());
+}
+
+TEST_CASE("headless UI: zoom to zone reveals a track that the layout did not show yet") {
+    // With hide_idle_tracks the rows depend on the view, and a layout costing more than 1 ms is rebuilt at a limited
+    // rate (Timeline::build_layout): the reveal must not be spent on the rows of the view before the zoom. (On a
+    // machine where this layout takes less than 1 ms the test passes without exercising that.)
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    app.show_sources_panel(false);
+    // Track "far" has a zone at [900000, 900100]; 30000 threads have one at [1000, 1100].
+    Builder b = r3_stream();
+    constexpr uint64_t kThreads = 30000;
+    b.track(1, P::TrackKind::Thread, "far", 1);
+    for (uint64_t i = 0; i < kThreads; ++i) b.track(2 + i, P::TrackKind::Thread, "w" + std::to_string(i), 2 + i);
+    b.begin_events(1);
+    b.zone(1, 0, 1, 0, 900000, 900100);
+    b.end_events();
+    for (uint64_t i = 0; i < kThreads; ++i) {
+        b.begin_events(2 + i);
+        b.zone(1, 0, 1, 0, 1000, 1100);
+        b.end_events();
+    }
+    r3_feed(app, b);
+    TraceModel& m = app.model();
+    Timeline& tl = app.timeline();
+    tl.set_auto_fit(false);
+    REQUIRE(tl.settings.hide_idle_tracks);  // the default
+    const Stream& s = m.stream(0);
+    tl.zoom_to(s.to_timeline(899000), s.to_timeline(901000), false);
+    for (int i = 0; i < 3; ++i) frame(app);
+    const Track* tr = m.find_track(0, 2 + kThreads - 1);
+    REQUIRE(tr);
+    const ZoneRef last = m.zone_at(tr->index, 1050, 0);
+    REQUIRE(last.valid());
+    ImVec2 p;
+    CHECK_FALSE(tl.screen_pos_of(last, p));  // idle in this view: not laid out
+    tl.zoom_to_zone(last, false);
+    for (int i = 0; i < 2; ++i) frame(app);
+    REQUIRE(tl.screen_pos_of(last, p));
+    CHECK(p.y >= tl.tracks_view_top());
+    CHECK(p.y <= tl.tracks_view_bottom());
     CHECK(draw_data_finite());
 }
 

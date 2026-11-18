@@ -438,8 +438,16 @@ Please confirm or change them.
   zone (Selection panel, zone context menu, double-click, Find) also scrolls the zone's row into
   view, and a reveal from a panel scrolls to the zone's row rather than to its track header
   (a deep zone could stay below the window before). DESIGN 4 "Reveal".
-* Tests: headless UI test "zoom to zone scrolls the zone's row into view" (the deepest of 60
+* Review follow-up: a row that is fully on screen never scrolls (before, the first and the last
+  one or two rows of the view counted as hidden, so a double-click there made the view jump); a
+  row cut off by an edge moves by less than a row. The frame that finishes a reveal forces a
+  layout rebuild: with hide idle tracks and a layout costing more than 1 ms (rate-limited
+  rebuild) the reveal was spent on the rows of an earlier view and could miss the zone.
+* Tests: headless UI tests "zoom to zone scrolls the zone's row into view" (the deepest of 60
   nested rows under an on-screen header, the last of 40 tracks, back up, no scroll when already
-  visible); fails without the change. Verified (VS 2026, Release): 0 warnings outside `_deps`,
-  viewer tests 33/33, ctest -R viewer 4/4. Not verified: Linux / Docker build, by hand in the
-  viewer.
+  visible, the rows at both edges of the view) and "zoom to zone reveals a track that the layout
+  did not show yet" (30000 threads, a zone on a track that is idle in the view before the zoom);
+  both fail without the changes. The second one only exercises the rate limit where that layout
+  takes more than 1 ms (it does on the development machine). Verified (VS 2026, Release): 0
+  warnings outside `_deps`, viewer tests 34/34, ctest -R viewer 4/4. Not verified: Linux /
+  Docker build, by hand in the viewer.

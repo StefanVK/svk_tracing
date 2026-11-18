@@ -1038,9 +1038,13 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   **Reveal**: selecting a zone from a panel (Find, related list) and every "zoom to zone"
   (Selection panel, context menu, double-click) scroll the zone's own row into view, not
   just its track header: the header in the upper third when both fit on screen, else the
-  row in the lower third; nothing moves when the row is already visible. The reveal is
-  re-applied every frame while the zoom animation runs, because rows come and go with the
-  view (idle tracks) and the anchor above would otherwise carry the zone off screen.
+  row in the lower third. Nothing moves when the row is fully on screen (also in the first
+  or last row of the view: a double-click must not make the view jump); a row cut off by
+  an edge of the view moves just far enough to show all of it. The reveal is re-applied
+  every frame while the zoom animation runs, because rows come and go with the view (idle
+  tracks) and the anchor above would otherwise carry the zone off screen. The frame that
+  finishes a reveal forces a layout rebuild, so that it works on the rows of the final
+  view even when the layout is expensive and otherwise rebuilt at a limited rate.
 * **Track filter** (Sources panel "Threads and fibers"; right-click a track label, a
   fiber group label or a zone): hundreds of fiber groups and dozens of threads are
   shown or hidden *by name*: thread and custom tracks by their label (one entry covers

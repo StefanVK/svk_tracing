@@ -142,6 +142,9 @@ void Timeline::draw(const ImVec2& size) {
     // selection's, else the first one at the top) where it was, unless the view is at the top.
     const ScrollAnchor anchor = scroll > 0 ? pick_scroll_anchor(scroll, child_h) : ScrollAnchor{};
     const uint32_t gen_before = layout_gen_;
+    // A reveal that finishes in this frame (no zoom animation running) needs the rows of the view as it is now: an
+    // expensive layout is otherwise rebuilt at a limited rate and can still show the rows of an earlier view.
+    if (reveal_.valid() && !animating_) layout_dirty_ = true;
     build_layout();
     if (anchor.kind != ScrollAnchor::Kind::None && layout_gen_ != gen_before) {
         float y = 0;
@@ -162,13 +165,22 @@ void Timeline::draw(const ImVec2& size) {
         for (int k = 0; k < 2 && expand_fiber_group_of(rt); ++k) build_layout();
         TrackGeom rg;
         if (geom_of(rt, rg)) {
-            // The zone's row (the track header if that row is not laid out) goes on screen, with the header in the
-            // upper third when both fit, else the row in the lower third.
-            float y = rg.header_y;
-            if (!zone_row_y(reveal_, y)) y = rg.header_y;
-            if (y < scroll + lane_h_ || y > scroll + child_h - lane_h_ * 2) {
-                float s = rg.header_y - child_h * 0.3f;
+            const float half = lane_h_ * 0.5f;
+            float y = rg.header_y, s = scroll;
+            if (!zone_row_y(reveal_, y)) {
+                // Its row is not laid out (collapsed track or process): the track header goes to the upper third.
+                if (y < scroll + lane_h_ || y > scroll + child_h - lane_h_ * 2) s = y - child_h * 0.3f;
+            } else if (y + half <= scroll || y - half >= scroll + child_h) {
+                // Off screen: the header goes to the upper third when the row fits below it, else the row to the
+                // lower third.
+                s = rg.header_y - child_h * 0.3f;
                 if (y > s + child_h - lane_h_ * 2) s = y - child_h * 0.7f;
+            } else {
+                // On screen: nothing moves, except that a row cut off by an edge of the view is brought fully into
+                // view (less than a row).
+                s = std::min(y - half, std::max(scroll, y + half - child_h));
+            }
+            if (std::fabs(s - scroll) >= 1.0f) {  // (ImGui keeps whole pixels)
                 scroll = std::clamp(s, 0.0f, std::max(0.0f, content_h_ - child_h));
                 ImGui::SetScrollY(scroll);
             }
