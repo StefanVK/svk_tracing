@@ -1035,6 +1035,12 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   header at or below the top of the viewport is noted with its content y; after the
   rebuild the scroll moves by the change of that y. Applies to every rebuild (live data,
   collapsing a track above the view, the filter), not only to idle tracks.
+  **Reveal**: selecting a zone from a panel (Find, related list) and every "zoom to zone"
+  (Selection panel, context menu, double-click) scroll the zone's own row into view, not
+  just its track header: the header in the upper third when both fit on screen, else the
+  row in the lower third; nothing moves when the row is already visible. The reveal is
+  re-applied every frame while the zoom animation runs, because rows come and go with the
+  view (idle tracks) and the anchor above would otherwise carry the zone off screen.
 * **Track filter** (Sources panel "Threads and fibers"; right-click a track label, a
   fiber group label or a zone): hundreds of fiber groups and dozens of threads are
   shown or hidden *by name*: thread and custom tracks by their label (one entry covers

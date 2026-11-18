@@ -151,23 +151,30 @@ void Timeline::draw(const ImVec2& size) {
         }
     }
     const ImVec2 wpos = ImGui::GetWindowPos();
-    // Reveal a track (selection from a panel) by scrolling it into view.
-    if (reveal_track_ != kNone) {
-        if (unhide_track(reveal_track_)) build_layout();      // the user asked to go there: show its name again
-        if (focus_active() && !is_arranged(reveal_track_)) {  // and leave the focus on the arrangement
+    // Reveal a zone (selection from a panel, zoom to zone) by scrolling its row into view.
+    if (reveal_.valid()) {
+        const uint32_t rt = reveal_.track;
+        if (unhide_track(rt)) build_layout();      // the user asked to go there: show its name again
+        if (focus_active() && !is_arranged(rt)) {  // and leave the focus on the arrangement
             set_arrange_focus(false);
             build_layout();
         }
-        for (int k = 0; k < 2 && expand_fiber_group_of(reveal_track_); ++k) build_layout();
+        for (int k = 0; k < 2 && expand_fiber_group_of(rt); ++k) build_layout();
         TrackGeom rg;
-        if (geom_of(reveal_track_, rg)) {
-            const float y = rg.header_y;
+        if (geom_of(rt, rg)) {
+            // The zone's row (the track header if that row is not laid out) goes on screen, with the header in the
+            // upper third when both fit, else the row in the lower third.
+            float y = rg.header_y;
+            if (!zone_row_y(reveal_, y)) y = rg.header_y;
             if (y < scroll + lane_h_ || y > scroll + child_h - lane_h_ * 2) {
-                scroll = std::max(0.0f, y - child_h * 0.3f);
+                float s = rg.header_y - child_h * 0.3f;
+                if (y > s + child_h - lane_h_ * 2) s = y - child_h * 0.7f;
+                scroll = std::clamp(s, 0.0f, std::max(0.0f, content_h_ - child_h));
                 ImGui::SetScrollY(scroll);
             }
         }
-        reveal_track_ = kNone;
+        // While a zoom animation runs, rows come and go (hide_idle_tracks): keep the zone in view until it ends.
+        if (!animating_) reveal_ = {};
     }
     content_top_screen_ = wpos.y - scroll;
     view_y0_ = scroll;

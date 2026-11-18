@@ -273,6 +273,7 @@ void Timeline::zoom_to_zone(const ZoneRef& ref, bool animate) {
     user_navigated_ = true;
     follow_live = false;
     zoom_to(sat_sub(b, pad), sat_add(e, pad), animate);
+    reveal_ = ref;  // (draw() scrolls its row into view)
 }
 
 void Timeline::center_on(int64_t t, bool animate) {
@@ -331,7 +332,7 @@ void Timeline::select(const ZoneRef& ref, bool reveal) {
     selected_ = ref;
     selection_changed_ = true;
     if (!reveal || !ref.valid()) return;
-    reveal_track_ = ref.track;  // (draw() expands its fiber group, if collapsed, and scrolls to it)
+    reveal_ = ref;  // (draw() expands its fiber group, if collapsed, and scrolls to its row)
     const Zone* z = m_.resolve(ref);
     if (!z) return;
     const Stream& s = m_.stream(m_.track(ref.track).stream);
@@ -345,13 +346,20 @@ void Timeline::select(const ZoneRef& ref, bool reveal) {
 
 bool Timeline::screen_pos_of(const ZoneRef& ref, ImVec2& out) const {
     const Zone* z = m_.resolve(ref);
-    TrackGeom g;
-    if (!z || !geom_of(ref.track, g)) return false;
+    float y = 0;
+    if (!z || !zone_row_y(ref, y)) return false;
     const Stream& s = m_.stream(m_.track(ref.track).stream);
     const int64_t b = s.to_timeline(z->begin);
     const int64_t e = z->end == kTimeMax ? stream_now(s) : s.to_timeline(z->end);
     const float xa = std::max(x_of(b), area_x0_), xb = std::min(x_of(e), area_x0_ + area_w_);
-    if (g.collapsed) return false;
+    out = ImVec2((xa + xb) * 0.5f, content_top_screen_ + y);
+    return true;
+}
+
+bool Timeline::zone_row_y(const ZoneRef& ref, float& y) const {
+    const Zone* z = m_.resolve(ref);
+    TrackGeom g;
+    if (!z || !geom_of(ref.track, g) || g.collapsed) return false;
     int row = ref.lane >= 0 ? ref.lane : int(z->depth);
     if (ref.lane >= 0 && row >= int(g.lanes)) return false;  // a depth row that is not laid out
     if (ref.lane < 0 && ref.lane != ZoneRef::kOpenLane) {
@@ -360,7 +368,7 @@ bool Timeline::screen_pos_of(const ZoneRef& ref, ImVec2& out) const {
         row = int(r);
     }
     if (ref.lane == ZoneRef::kOpenLane && row >= int(g.lanes)) return false;  // deeper than the rows laid out
-    out = ImVec2((xa + xb) * 0.5f, content_top_screen_ + g.lanes_y + lane_h_ * (float(row) + 0.5f));
+    y = g.lanes_y + lane_h_ * (float(row) + 0.5f);
     return true;
 }
 
@@ -506,7 +514,7 @@ void Timeline::apply_arrangement() {
     arranged_from_ = sel;
     ++arrange_serial_;
     layout_dirty_ = true;
-    reveal_track_ = sel.track;  // its rows moved: scroll the selection back into view
+    reveal_ = sel;  // its rows moved: scroll the selection back into view
 }
 
 const std::vector<uint64_t>& Timeline::flows_of(const ZoneRef& ref) {

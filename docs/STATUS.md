@@ -431,3 +431,15 @@ Please confirm or change them.
   sticky across clear and re-arrange). Verified (VS 2026, Release): 0 warnings outside `_deps`,
   viewer tests 31/31, ctest -R viewer 4/4, screenshot of synthetic data with `--arrange-only`.
   Not verified: Linux / Docker build, a live session, the user's real trace.
+
+## 16. Zoom to zone scrolls vertically too (2026-11-18)
+
+* Requested: Selection > "Zoom to" only zoomed the time axis. Now every zoom to
+  zone (Selection panel, zone context menu, double-click, Find) also scrolls the zone's row into
+  view, and a reveal from a panel scrolls to the zone's row rather than to its track header
+  (a deep zone could stay below the window before). DESIGN 4 "Reveal".
+* Tests: headless UI test "zoom to zone scrolls the zone's row into view" (the deepest of 60
+  nested rows under an on-screen header, the last of 40 tracks, back up, no scroll when already
+  visible); fails without the change. Verified (VS 2026, Release): 0 warnings outside `_deps`,
+  viewer tests 33/33, ctest -R viewer 4/4. Not verified: Linux / Docker build, by hand in the
+  viewer.

@@ -1091,6 +1091,78 @@ TEST_CASE("headless UI: hide idle tracks lays out only what is in view, keeping 
     CHECK(draw_data_finite());
 }
 
+TEST_CASE("headless UI: zoom to zone scrolls the zone's row into view") {
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    app.show_sources_panel(false);
+    // Track "deep" first: 60 nested zones at [1000, 2000] (taller than the window). Then 40 threads, thread i with a
+    // zone at [i * 100, i * 100 + 50].
+    Builder b = r3_stream();
+    constexpr uint64_t kThreads = 40, kDepth = 60;
+    b.track(1, P::TrackKind::Thread, "deep", 1);
+    for (uint64_t i = 0; i < kThreads; ++i) b.track(2 + i, P::TrackKind::Thread, "w" + std::to_string(i), 2 + i);
+    b.begin_events(1);
+    for (uint64_t d = 0; d < kDepth; ++d) b.zone(1, static_cast<uint16_t>(d), 1, 0, 1000 + d * 5, 2000 - d * 5);
+    b.end_events();
+    for (uint64_t i = 0; i < kThreads; ++i) {
+        b.begin_events(2 + i);
+        b.zone(1, 0, 1, 0, i * 100, i * 100 + 50);
+        b.end_events();
+    }
+    r3_feed(app, b);
+    TraceModel& m = app.model();
+    Timeline& tl = app.timeline();
+    tl.set_auto_fit(false);
+    tl.settings.hide_idle_tracks = false;  // (a fixed layout: every row of every track)
+    auto ref_on = [&](uint64_t id, int64_t t, int depth = 0) {
+        const Track* tr = m.find_track(0, id);
+        REQUIRE(tr);
+        const ZoneRef r = m.zone_at(tr->index, t, static_cast<uint16_t>(depth));
+        REQUIRE(r.valid());
+        return r;
+    };
+    auto on_screen = [&](const ZoneRef& r) {
+        ImVec2 p;
+        return tl.screen_pos_of(r, p) && p.y >= tl.tracks_view_top() && p.y <= tl.tracks_view_bottom();
+    };
+    auto settle = [&] {
+        for (int i = 0; i < 3 || (tl.animating() && i < 400); ++i) frame(app);
+        CHECK_FALSE(tl.animating());
+    };
+    const Stream& s = m.stream(0);
+    tl.zoom_to(s.to_timeline(0), s.to_timeline(4100), false);
+    settle();
+    const ZoneRef top = ref_on(1, 1500, 0), bottom = ref_on(1, 1500, int(kDepth) - 1), last = ref_on(2 + 39, 3925);
+    REQUIRE(tl.content_height() > 2 * (tl.tracks_view_bottom() - tl.tracks_view_top()));
+    CHECK(on_screen(top));
+    CHECK_FALSE(on_screen(bottom));  // the track header is on screen, its deepest row is not
+    CHECK_FALSE(on_screen(last));
+
+    // Deepest row of a track whose header is on screen.
+    tl.zoom_to_zone(bottom, true);
+    settle();
+    CHECK(on_screen(bottom));
+    // A zone on the last track, far below.
+    tl.zoom_to_zone(last, true);
+    settle();
+    CHECK(on_screen(last));
+    CHECK_FALSE(on_screen(top));
+    // And back up, without animation.
+    tl.zoom_to_zone(top, false);
+    settle();
+    CHECK(on_screen(top));
+    // A zone already on screen does not scroll.
+    ImVec2 before, after;
+    REQUIRE(tl.screen_pos_of(top, before));
+    tl.zoom_to_zone(ref_on(1, 1500, 3), true);
+    settle();
+    REQUIRE(tl.screen_pos_of(top, after));
+    CHECK(after.y == before.y);
+    CHECK(draw_data_finite());
+}
+
 TEST_CASE("headless UI: focus on the arranged tracks hides everything else") {
     Headless h;
     AppOptions ao;

@@ -101,6 +101,7 @@ public:
     // ---- view control ----
     void fit_all(bool animate = true);
     void zoom_to(int64_t t0, int64_t t1, bool animate = true);
+    // Zooms the time axis onto the zone and scrolls its row into view (as select() with reveal does).
     void zoom_to_zone(const reader::ZoneRef& ref, bool animate = true);
     void center_on(int64_t t, bool animate = true);
     void set_view(int64_t start, double ns_per_px);  // immediate, no animation (selftest)
@@ -180,6 +181,9 @@ public:
     const Hover& hover() const { return hover_; }
     // Screen position of the centre of a zone as drawn in the last frame (false if its row was not laid out).
     bool screen_pos_of(const reader::ZoneRef& ref, ImVec2& out) const;
+    // Screen y range of the track rows visible in the last frame (the scrolled region below ruler and overview).
+    float tracks_view_top() const { return content_top_screen_ + view_y0_; }
+    float tracks_view_bottom() const { return content_top_screen_ + view_y1_; }
     // Flow ids of a zone (TraceModel::zone_flows), cached per zone: for a long outer zone the lookup scans every
     // flow point inside it, which must not happen every frame. Flow points added later (live data) are checked
     // incrementally; a full rescan happens on eviction / clear and, rarely, to pick up rebinding by late zones.
@@ -395,6 +399,8 @@ private:
     bool row_y_for(uint32_t track, int depth, int32_t lane, float content_top, float& y) const;
     // Row (counted from TrackGeom::lanes_y) of overflow row oi of a laid-out, expanded track; false if not shown.
     bool overflow_row_of(uint32_t track, const TrackGeom& g, uint64_t oi, uint32_t& row) const;
+    // Content y of the centre of a zone's row in the current layout (false if that row is not laid out).
+    bool zone_row_y(const reader::ZoneRef& ref, float& y) const;
     int64_t stream_now(const reader::Stream& s) const;  // where open zones end (timeline)
 
     reader::TraceModel& m_;
@@ -456,7 +462,9 @@ private:
     float lane_h_ = 20, header_h_ = 18, proc_h_ = 24, frame_h_ = 16, counter_h_ = 46;
     float content_top_screen_ = 0;
     float view_y0_ = 0, view_y1_ = 0;  // visible content y range
-    uint32_t reveal_track_ = reader::kNone;
+    // Zone to scroll into view (select with reveal, zoom_to_zone): draw() shows its track and scrolls to its row, and
+    // keeps doing so while a zoom animation runs (rows come and go with hide_idle_tracks).
+    reader::ZoneRef reveal_;
     struct FlowCacheEntry {
         reader::ZoneRef ref;
         size_t points_seen = 0;  // flow_points().size() covered by ids (newer points are checked incrementally)
