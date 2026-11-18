@@ -18,6 +18,9 @@ constexpr double kMinNsPerPx = 0.002;  // ~500 px per ns
 // single outlier timestamp must not leave the fitted view showing only empty padding.
 constexpr double kMaxNsPerPx = 4e17;
 constexpr int kMaxAnimationFrames = 600;  // safety net: an animation always ends
+constexpr double kZoomToRate = 14.0;      // zoom_to: 95% of the way in ~210 ms
+constexpr double kWheelZoomRate = 24.0;   // wheel: 95% in ~125 ms, short enough not to feel laggy
+constexpr double kWheelZoomStep = 0.85;   // view span factor per wheel notch (zoom in)
 }  // namespace
 
 Timeline::Timeline(TraceModel& model) : m_(model) {}
@@ -252,6 +255,7 @@ void Timeline::zoom_to(int64_t t0, int64_t t1, bool animate) {
     anim_t0_ = t0;
     anim_t1_ = t1;
     anim_frames_ = 0;
+    anim_rate_ = kZoomToRate;
     animating_ = true;
 }
 
@@ -291,6 +295,27 @@ void Timeline::zoom_at(double factor, float x) {
     animating_ = false;
 }
 
+void Timeline::wheel_zoom(float wheel, float x) {
+    const double factor = std::pow(kWheelZoomStep, double(wheel));
+    const double w = std::max(1.0f, area_w_);
+    // The zoom level compounds onto a running animation's target, so that fast scrolling loses no notches.
+    const double base = animating_ ? span_ns(anim_t0_, anim_t1_) / w : npp_;
+    const double npp = std::clamp(base * factor, kMinNsPerPx, kMaxNsPerPx);
+    // Immediate while following live (that moves the view every frame) and for spans beyond the int64 range.
+    if (!have_view_ || follow_live || npp * w >= 9e18) {
+        zoom_at(factor, x);
+        return;
+    }
+    // Both edges approach the target at the same rate, so the time under the cursor now stays under it throughout.
+    const int64_t t = t_of(area_x0_ + x);
+    anim_t0_ = sat_sub(t, sat_llround(double(x) * npp));
+    anim_t1_ = sat_add(anim_t0_, sat_llround(npp * w));
+    anim_frames_ = 0;
+    anim_rate_ = kWheelZoomRate;
+    animating_ = true;
+    user_navigated_ = true;
+}
+
 void Timeline::pan_px(double dx) {
     if (dx == 0) return;
     start_ = sat_sub(start_, sat_llround(dx * npp_));
@@ -302,7 +327,7 @@ void Timeline::pan_px(double dx) {
 void Timeline::step_animation() {
     if (!animating_) return;
     const float dt = std::clamp(ImGui::GetIO().DeltaTime, 0.0f, 0.1f);
-    const double k = 1.0 - std::exp(-double(dt) * 14.0);
+    const double k = 1.0 - std::exp(-double(dt) * anim_rate_);
     const double w = std::max(1.0f, area_w_);
     const double target_span = span_ns(anim_t0_, anim_t1_);  // can exceed INT64_MAX
     // Exponential approach of both view edges, computed on the exact int64 distance to the target (absolute times
@@ -1168,7 +1193,7 @@ void Timeline::handle_input(const ImVec2& amin, const ImVec2& amax, bool hovered
         if (in_labels || io.KeyShift || io.KeyCtrl) {
             ImGui::SetScrollY(std::max(0.0f, ImGui::GetScrollY() - io.MouseWheel * lane_h_ * 3.0f));
         } else {
-            zoom_at(std::pow(0.8, double(io.MouseWheel)), mp.x - area_x0_);
+            wheel_zoom(io.MouseWheel, mp.x - area_x0_);
         }
     }
     if (in_area && io.MouseWheelH != 0.0f) pan_px(double(io.MouseWheelH) * 40.0);

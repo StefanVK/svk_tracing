@@ -122,8 +122,7 @@ void Timeline::draw(const ImVec2& size) {
         const bool over = mp.x >= area_x0_ && mp.x < area_x0_ + area_w_ && mp.y >= p0.y && mp.y < p0.y + size.y &&
                           ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows);
         zoom_anchor_x_ = over ? mp.x - area_x0_ : area_w_ * 0.5f;
-        if (over && mp.y < p0.y + ruler_h && io.MouseWheel != 0.0f)
-            zoom_at(std::pow(0.8, double(io.MouseWheel)), mp.x - area_x0_);
+        if (over && mp.y < p0.y + ruler_h && io.MouseWheel != 0.0f) wheel_zoom(io.MouseWheel, mp.x - area_x0_);
     }
     draw_ruler(wdl, ImVec2(area_x0_, p0.y), area_w_, ruler_h);
     draw_overview(wdl, ImVec2(area_x0_, p0.y + ruler_h), area_w_, ov_h);

@@ -113,6 +113,25 @@ TEST_CASE("headless UI: load, sweep, hover, select, panels") {
         const int64_t after = tl.view_begin() + int64_t(double(x) * tl.ns_per_px());
         CHECK(std::llabs(after - before) <= int64_t(tl.ns_per_px()) + 1);
     }
+    // Wheel zoom animates, keeps the time under the cursor fixed throughout, and compounds notches that arrive
+    // during the animation.
+    {
+        const float x = 300;
+        const double npp0 = tl.ns_per_px();
+        const int64_t anchor = tl.view_begin() + int64_t(double(x) * npp0);
+        tl.wheel_zoom(1.0f, x);
+        CHECK(tl.animating());
+        frame(app);
+        tl.wheel_zoom(1.0f, x);
+        int frames = 0;
+        for (; tl.animating() && frames < 300; ++frames) {
+            frame(app);
+            CHECK(std::llabs(tl.view_begin() + int64_t(double(x) * tl.ns_per_px()) - anchor) <= int64_t(npp0) + 2);
+        }
+        CHECK_FALSE(tl.animating());
+        CHECK(frames < 60);
+        CHECK(tl.ns_per_px() == doctest::Approx(npp0 * 0.85 * 0.85).epsilon(1e-3));  // (edges are whole ns)
+    }
 
     // Click on a hovered zone selects it (mouse down + up without movement).
     bool selected = false;

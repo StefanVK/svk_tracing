@@ -106,6 +106,8 @@ public:
     void center_on(int64_t t, bool animate = true);
     void set_view(int64_t start, double ns_per_px);  // immediate, no animation (selftest)
     void zoom_at(double factor, float x_px);         // factor < 1 zooms in, around x (pixels from area left)
+    // Mouse wheel zoom around x: a short animation; notches during it compound onto its target.
+    void wheel_zoom(float wheel, float x_px);
     void pan_px(double dx);
     int64_t view_begin() const { return start_; }
     int64_t view_end() const;
@@ -427,6 +429,7 @@ private:
     bool animating_ = false;
     int64_t anim_t0_ = 0, anim_t1_ = 0;
     int anim_frames_ = 0;
+    double anim_rate_ = 14.0;  // 1/s: the view edges cover 1 - exp(-rate * t) of the remaining distance
     int64_t origin_ = reader::kTimeMax;
 
     // interaction
