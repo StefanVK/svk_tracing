@@ -11,6 +11,7 @@
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
+#include <initializer_list>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -19,23 +20,48 @@ namespace svkt::viewer {
 
 using namespace svkt::reader;
 
+namespace {
+
+// ImGui::TableHeadersRow with a tooltip per column (nullptr: none), in column order.
+void headers_row(std::initializer_list<const char*> tips) {
+    ImGui::TableNextRow(ImGuiTableRowFlags_Headers);
+    int column = 0;
+    for (const char* tip : tips) {
+        if (ImGui::TableSetColumnIndex(column)) {
+            ImGui::PushID(column);
+            ImGui::TableHeader(ImGui::TableGetColumnName(column));
+            ImGui::PopID();
+            if (tip) ImGui::SetItemTooltip("%s", tip);
+        }
+        ++column;
+    }
+}
+
+}  // namespace
+
 void App::draw_bottom_panel() {
     if (!ImGui::BeginTabBar("##bottom_tabs")) return;
     struct T {
         Tab tab;
         const char* label;
+        const char* help;
     };
-    static const T tabs[] = {{Tab::Selection, "Selection"},
-                             {Tab::Statistics, "Statistics"},
-                             {Tab::Messages, "Messages"},
-                             {Tab::Find, "Find"},
-                             {Tab::Log, "Log"}};
+    static const T tabs[] = {
+        {Tab::Selection, "Selection",
+         "Details, arguments, flows and related zones of the zone selected in the timeline."},
+        {Tab::Statistics, "Statistics",
+         "Count and durations per zone name, for the visible range, a selected range or all."},
+        {Tab::Messages, "Messages", "Log messages of all processes in time order, filtered by text and level."},
+        {Tab::Find, "Find", "Search zones by name (Ctrl+F)."},
+        {Tab::Log, "Log", "What the viewer did: files opened, connections, saves, errors."}};
     stats_visible_ = false;
     msgs_visible_ = false;
     for (const T& t : tabs) {
         ImGuiTabItemFlags flags = 0;
         if (tab_pending_ && pending_tab_ == t.tab) flags |= ImGuiTabItemFlags_SetSelected;
-        if (ImGui::BeginTabItem(t.label, nullptr, flags)) {
+        const bool open = ImGui::BeginTabItem(t.label, nullptr, flags);
+        ImGui::SetItemTooltip("%s", t.help);
+        if (open) {
             current_tab_ = t.tab;
             switch (t.tab) {
                 case Tab::Selection: draw_selection_panel(); break;
@@ -93,36 +119,48 @@ void App::draw_selection_panel() {
                        int(name.size()), name.data());
     draw_related_bar(ref);  // at the top: used often, and the details below can be long
     if (ImGui::BeginTable("##props", 2, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg)) {
-        auto row = [](const char* k, const std::string& v) {
+        // A tooltip, when given, explains the row: shown over its name and its value.
+        auto row = [](const char* k, const std::string& v, const char* tip = nullptr) {
             ImGui::TableNextRow();
             ImGui::TableNextColumn();
             ImGui::TextDisabled("%s", k);
+            if (tip) ImGui::SetItemTooltip("%s", tip);
             ImGui::TableNextColumn();
             ImGui::TextUnformatted(v.c_str());
+            if (tip) ImGui::SetItemTooltip("%s", tip);
         };
+        static constexpr const char* kTimeTip = "Time from the origin (the first event on the timeline).";
         row("duration", open ? "open (running " + format_duration_precise(sat_sub(e, b)) + ")"
                              : format_duration_precise(zc.duration()));
-        row("begin", format_axis_time(sat_sub(b, tl.origin()), 1));
-        if (!open) row("end", format_axis_time(sat_sub(e, tl.origin()), 1));
+        row("begin", format_axis_time(sat_sub(b, tl.origin()), 1), kTimeTip);
+        if (!open) row("end", format_axis_time(sat_sub(e, tl.origin()), 1), kTimeTip);
         // Wall clock of the begin, from this producer's own clock samples (what its machine's clock said).
         if (int64_t wall = 0; s.wall_clock_ns(zc.begin, wall)) {
             row("wall clock", tl.format_wall(wall, 6));
-            if (ImGui::IsItemHovered())
-                ImGui::SetTooltip(
-                    "Begin of the zone by the wall clock of %s (approx.).\n"
-                    "%s\n"
-                    "As accurate as that machine's clock (NTP: milliseconds; unsynchronised: possibly minutes).\n"
-                    "Times relative to other zones stay exact. Time zone: right-click the time ruler.",
-                    s.info.host_name.empty() ? "the producer's machine" : s.info.host_name.c_str(),
-                    format_wall_clock(wall, 0, 6).c_str());
+            ImGui::SetItemTooltip(
+                "Begin of the zone by the wall clock of %s (approx.).\n"
+                "%s\n"
+                "As accurate as that machine's clock (NTP: milliseconds; unsynchronised: possibly minutes).\n"
+                "Times relative to other zones stay exact. Time zone: right-click the time ruler.",
+                s.info.host_name.empty() ? "the producer's machine" : s.info.host_name.c_str(),
+                format_wall_clock(wall, 0, 6).c_str());
         }
         row("process", s.display_name());
         row("track", tl.track_label(ref.track) + (t.is_fiber() ? " (fiber)" : ""));
-        row("depth", std::to_string(zc.depth) + (ref.lane < 0 && !open ? " (overflow row)" : ""));
+        const bool overflow = ref.lane < 0 && !open;
+        row("depth", std::to_string(zc.depth) + (overflow ? " (overflow row)" : ""),
+            overflow ? "Nesting level on its track (0 = outermost).\nShown in the overflow row: it overlapped a "
+                       "neighbour at its depth, is CROSS_CONTEXT\nor is deeper than the model limit."
+                     : "Nesting level on its track (0 = outermost).");
         if (fiber) {
-            row("fiber", tl.track_label(zc.loc));
+            row("fiber", tl.track_label(zc.loc),
+                "This is a fiber slice: the thread ran this fiber (coroutine) during it. 'Go to fiber' shows the "
+                "fiber's own zones.");
         } else {
-            row("level", level_name(zc.level));
+            row("level", level_name(zc.level),
+                "Importance the producer recorded it with: Detail < Normal < Important < Critical.\n"
+                "Lower levels are discarded first when the producer runs short of trace memory,\n"
+                "and a live session's 'stream level' filters by it.");
             const LocInfo& li = model_.loc(zc.loc);
             if (zc.loc && li.defined) {
                 row("function", std::string(model_.str(li.function)));
@@ -133,7 +171,12 @@ void App::draw_selection_panel() {
         if (zc.flags & zflags::CrossContext) flags += "CROSS_CONTEXT ";
         if (zc.flags & zflags::Truncated) flags += "TRUNCATED ";
         if (open) flags += "OPEN ";
-        if (!flags.empty()) row("flags", flags);
+        if (!flags.empty())
+            row("flags", flags,
+                "CROSS_CONTEXT: ended in another execution context than it began (e.g. across a co_await);\n"
+                "  its depth is unreliable, so it is shown in the overflow row\n"
+                "TRUNCATED: the producer shortened its name, arguments or text\n"
+                "OPEN: not ended in the data received so far (still running, or the data ends first)");
         // Self time: duration minus the direct children at depth + 1 (bounded work).
         if (!open && !fiber && ref.lane >= 0 && size_t(ref.lane) + 1 < t.lanes().size()) {
             const ZoneLane& child = t.lanes()[size_t(ref.lane) + 1];
@@ -155,17 +198,22 @@ void App::draw_selection_panel() {
                     ++n;
                 }
             }
-            row("children", format_count(n) + (capped ? "+" : ""));
-            row("self time",
-                (capped ? "<= " : "") + format_duration_precise(std::max<int64_t>(0, zc.duration() - sum)));
+            row("children", format_count(n) + (capped ? "+" : ""),
+                "Zones nested directly in it (one level deeper). Counting stops at 200,000 (\"+\").");
+            row("self time", (capped ? "<= " : "") + format_duration_precise(std::max<int64_t>(0, zc.duration() - sum)),
+                "Its duration minus the durations of its direct children:\ntime spent in the zone itself, not in "
+                "nested zones.");
         }
         ImGui::EndTable();
     }
     if (ImGui::Button("Zoom to")) tl.zoom_to_zone(ref, true);
+    ImGui::SetItemTooltip("Zoom the timeline to this zone (or double-click it in the timeline).");
     ImGui::SameLine();
     if (ImGui::Button("Set range")) tl.set_range(b, e);
+    ImGui::SetItemTooltip("Make its time span the selected range: measured on the time ruler, usable in Statistics.");
     ImGui::SameLine();
     if (ImGui::Button("Find all with this name")) find(std::string(name));
+    ImGui::SetItemTooltip("Search for its name in the Find tab (all processes).");
     if (fiber) {
         ImGui::SameLine();
         if (ImGui::Button("Go to fiber")) {
@@ -173,6 +221,7 @@ void App::draw_selection_panel() {
             const ZoneRef fr = ft.lanes().empty() ? ZoneRef{} : model_.zone_at(zc.loc, zc.begin + zc.duration() / 2, 0);
             if (fr.valid()) tl.select(fr, true);
         }
+        ImGui::SetItemTooltip("Select the fiber's own outermost zone at this time, on the fiber's track.");
     }
     draw_related_list(ref);
     ImGui::EndChild();
@@ -200,6 +249,7 @@ void App::draw_selection_panel() {
     if (zc.payload) p = model_.payload(t.stream, zc.payload);
     if (!p.args.empty()) {
         ImGui::TextDisabled("Arguments");
+        ImGui::SetItemTooltip("Key / value pairs the producer recorded with this zone.");
         if (ImGui::BeginTable("##args", 2,
                               ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV)) {
             for (const Arg& a : p.args) {
@@ -233,12 +283,18 @@ void App::draw_selection_panel() {
     }
     if (!flows.empty()) {
         ImGui::TextDisabled("Flows");
+        ImGui::SetItemTooltip(
+            "Flows link zones across threads and processes (the arrows in the timeline),\n"
+            "e.g. a request handed from one thread to another. Every point of each flow, in order.");
         for (size_t fi = 0; fi < flows.size() && fi < 32 && fi < sel_chains_.chains.size(); ++fi) {
             ImGui::PushID(static_cast<int>(fi));
             const auto& chain = sel_chains_.chains[fi];
             const uint32_t fc = hash_color(flows[fi], 0.55, 1.0);
-            if (ImGui::TreeNodeEx("##flow", ImGuiTreeNodeFlags_DefaultOpen, "flow 0x%016" PRIx64 " (%zu points)",
-                                  flows[fi], chain.size())) {
+            const bool flow_open = ImGui::TreeNodeEx("##flow", ImGuiTreeNodeFlags_DefaultOpen,
+                                                     "flow 0x%016" PRIx64 " (%zu points)", flows[fi], chain.size());
+            ImGui::SetItemTooltip("The flow's id and its points: begin, steps, end.%s",
+                                  chain.size() > 200 ? " The first 200 are listed." : "");
+            if (flow_open) {
                 if (ImGui::BeginTable("##pts", 4, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg)) {
                     for (size_t k = 0; k < chain.size() && k < 200; ++k) {
                         const ResolvedFlowPoint& rp = chain[k];
@@ -261,12 +317,17 @@ void App::draw_selection_panel() {
                             if (ImGui::SmallButton(self ? "(this zone)" : "go")) {
                                 if (!self) tl.select(rp.zone, true);
                             }
+                            if (!self) ImGui::SetItemTooltip("Select the zone at this point of the flow.");
                             ImGui::SameLine();
                             ImGui::Text("%.*s", int(bn.size()), bn.data());
                         } else {
                             if (ImGui::SmallButton("go")) tl.center_on(rp.t_timeline, true);
+                            ImGui::SetItemTooltip("Center the timeline on this point.");
                             ImGui::SameLine();
                             ImGui::TextDisabled("zone not retained");
+                            ImGui::SetItemTooltip(
+                                "No zone found for this point: it belongs to an instant event, or its zone\n"
+                                "was not recorded, was dropped or was evicted. Only the point's time is known.");
                         }
                         ImGui::PopID();
                     }
@@ -306,6 +367,9 @@ void App::draw_related_bar(const ZoneRef& ref) {
         return ImGui::CalcTextSize(label, nullptr, true).x + style.FramePadding.x * 2;
     };
     ImGui::TextDisabled("Related");
+    ImGui::SetItemTooltip(
+        "Zones connected to this one through nesting and flow arrows, like the preceding /\n"
+        "following events in Chrome's trace viewer.");
     const unsigned mask = tl.related_mask();
     for (int k = 0; k < 3; ++k) {
         const Timeline::RelatedState& rs = tl.related(RelatedDirection(k));
@@ -322,8 +386,10 @@ void App::draw_related_bar(const ZoneRef& ref) {
         }
         if (ImGui::SmallButton(label.c_str())) tl.set_related_mask(mask ^ (1u << k));
         if (on) ImGui::PopStyleColor();
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("%s\nClick to toggle the highlight; it stays on for the next selections.", kHelp[k]);
+        ImGui::SetItemTooltip(
+            "%s\nThe count updates while the search runs (+: it stopped at its limit).\n"
+            "Click to highlight them in the timeline and list them below; it stays on for the next selections.",
+            kHelp[k]);
     }
     const char* arrange_label = tl.arrange_pending() ? "arranging...##arrange" : "arrange tracks##arrange";
     if (place(ImGui::CalcTextSize("|").x + style.ItemSpacing.x + button_w(arrange_label))) {
@@ -331,23 +397,22 @@ void App::draw_related_bar(const ZoneRef& ref) {
         ImGui::SameLine();
     }
     if (ImGui::SmallButton(arrange_label)) tl.arrange_related();
-    if (ImGui::IsItemHovered())
-        ImGui::SetTooltip(
-            "Move the threads and fibers of the highlighted related zones (preceding + following if none is\n"
-            "highlighted) to the top of the timeline, in flow order: earlier hops above this zone's track, later\n"
-            "ones below. Stays until cleared or arranged again. Shortcut R, Shift+R clears.");
+    ImGui::SetItemTooltip(
+        "Move the threads and fibers of the highlighted related zones (preceding + following if none is\n"
+        "highlighted) to the top of the timeline, in flow order: earlier hops above this zone's track, later\n"
+        "ones below. Stays until cleared or arranged again (R; Shift+R clears).");
     if (!tl.arranged_tracks().empty()) {
         place(button_w("clear##arrange"));
         if (ImGui::SmallButton("clear##arrange")) tl.clear_arrangement();
+        ImGui::SetItemTooltip("Put the arranged tracks back into their processes (Shift+R).");
     }
     place(ImGui::GetFrameHeight() + style.ItemInnerSpacing.x +
           ImGui::CalcTextSize("only these##afocus", nullptr, true).x);
     bool focus = tl.arrange_focus();
     if (ImGui::Checkbox("only these##afocus", &focus)) tl.set_arrange_focus(focus);
-    if (ImGui::IsItemHovered())
-        ImGui::SetTooltip(
-            "While tracks are arranged, show only them (O). Stays on for later arrangements; jumping to\n"
-            "a zone on another track (Find, related list) turns it off.");
+    ImGui::SetItemTooltip(
+        "While tracks are arranged, show only them (O). Stays on for later arrangements; jumping to\n"
+        "a zone on another track (Find, related list) turns it off.");
 }
 
 void App::draw_related_list(const ZoneRef& ref) {
@@ -464,21 +529,22 @@ void App::draw_related_list(const ZoneRef& ref) {
                 ImGui::TableNextColumn();
                 const uint32_t rgb = Timeline::related_rgb(RelatedDirection(row.dir));
                 ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(col32(rgb)), "%s", kTag[row.dir]);
+                static const char* const kTagHelp[] = {"preceding", "following", "all connected"};
+                ImGui::SetItemTooltip("Found by the '%s' search", kTagHelp[row.dir]);
             }
             ImGui::TableNextColumn();
             ImGui::TextDisabled("%s", c.time.c_str());
             ImGui::TableNextColumn();
             if (ImGui::SmallButton("select")) tl.select(row.ref, true);
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Select it and inspect it here.");
+            ImGui::SetItemTooltip("Select it and inspect it here (this list then follows the new selection).");
             ImGui::TableNextColumn();
             if (ImGui::Selectable(c.name.c_str(), false, ImGuiSelectableFlags_None, ImVec2(0, 0)))
                 tl.center_on(row.begin_tl, true);
-            if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("%s\n%s\nClick: show it (keeps this list). Select: inspect it.", c.name.c_str(),
-                                  c.track.c_str());
+            ImGui::SetItemTooltip("%s\n%s\nClick: show it in the timeline (keeps this list). Select: inspect it.",
+                                  c.name.c_str(), c.track.c_str());
             ImGui::TableNextColumn();
             ImGui::TextDisabled("%s", c.track.c_str());
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", c.track.c_str());
+            ImGui::SetItemTooltip("%s", c.track.c_str());
             ImGui::PopID();
         }
         ImGui::EndTable();
@@ -494,6 +560,9 @@ void App::draw_stats_panel() {
     const float fs = ImGui::GetFontSize();
     ImGui::SetNextItemWidth(fs * 9);
     ImGui::Combo("range", &stats_range_mode_, "visible range\0selected range\0whole trace\0");
+    ImGui::SetItemTooltip(
+        "Time span the statistics cover. Visible range follows the view as you pan and zoom;\n"
+        "selected range: right-drag or Shift+drag in the timeline. Zones overlapping the span count.");
     ImGui::SameLine();
     ImGui::SetNextItemWidth(fs * 12);
     std::string scope_label = stats_scope_ < 0 || size_t(stats_scope_) >= model_.streams().size()
@@ -506,13 +575,21 @@ void App::draw_stats_panel() {
                 stats_scope_ = int(i);
         ImGui::EndCombo();
     }
+    ImGui::SetItemTooltip("Count the zones of all processes or of one.");
     ImGui::SameLine();
     ImGui::Checkbox("fiber slices", &stats_fibers_);
+    ImGui::SetItemTooltip(
+        "Also count fiber slices: the spans in which a thread ran a fiber, named after the fiber.\n"
+        "Off by default: that time is usually covered by the fiber's own zones already.");
     ImGui::SameLine();
     ImGui::Checkbox("clip to range", &stats_clip_);
+    ImGui::SetItemTooltip(
+        "Count only the part of each zone inside the range.\n"
+        "Off: a zone overlapping the range counts with its full duration.");
     ImGui::SameLine();
     ImGui::SetNextItemWidth(fs * 10);
     ImGui::InputTextWithHint("##filter", "filter names", stats_filter_, sizeof(stats_filter_));
+    ImGui::SetItemTooltip("Show only names containing this text (case-insensitive).");
     if (stats_range_mode_ == 1 && !timeline_.has_range()) {
         ImGui::SameLine();
         ImGui::TextDisabled("(no range selected: right-drag in the timeline; using the visible range)");
@@ -549,7 +626,12 @@ void App::draw_stats_panel() {
         ImGui::TableSetupColumn("Min", ImGuiTableColumnFlags_PreferSortDescending);
         ImGui::TableSetupColumn("Max", ImGuiTableColumnFlags_PreferSortDescending);
         ImGui::TableSetupColumn(whole ? "% of total" : "% of range", ImGuiTableColumnFlags_PreferSortDescending);
-        ImGui::TableHeadersRow();
+        headers_row({"Zone name. Click a row to list its zones in the Find tab.", "Number of zones with this name.",
+                     "Sum of their durations. Nested zones of the same name count each time.", "Average duration.",
+                     "Shortest zone.", "Longest zone.",
+                     whole ? "Share of the sum of all totals (nested zones count in every level)."
+                           : "Total divided by the length of the range. Above 100 % when the zones\n"
+                             "run in parallel on several threads (or nest within each other)."});
         ImGuiTableSortSpecs* specs = ImGui::TableGetSortSpecs();
         if (specs && specs->SpecsDirty) {
             stats_sort_dirty_ = true;
@@ -594,7 +676,7 @@ void App::draw_stats_panel() {
                 ImGui::TableNextColumn();
                 ImGui::PushID(k);
                 if (ImGui::Selectable(r.name.c_str(), false, ImGuiSelectableFlags_SpanAllColumns)) find(r.name);
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("click: find all '%s'", r.name.c_str());
+                ImGui::SetItemTooltip("%s\nClick to list these zones in the Find tab.", r.name.c_str());
                 ImGui::PopID();
                 ImGui::TableNextColumn();
                 ImGui::TextUnformatted(format_count(r.count).c_str());
@@ -622,11 +704,16 @@ void App::draw_messages_panel() {
     const float fs = ImGui::GetFontSize();
     ImGui::SetNextItemWidth(fs * 14);
     ImGui::InputTextWithHint("##mfilter", "filter text", msg_filter_, sizeof(msg_filter_));
+    ImGui::SetItemTooltip("Show only messages containing this text (case-insensitive).");
     ImGui::SameLine();
     ImGui::SetNextItemWidth(fs * 8);
     ImGui::Combo("min level", &msg_level_, "Detail\0Normal\0Important\0Critical\0");
+    ImGui::SetItemTooltip("Hide messages below this level (Detail < Normal < Important < Critical).");
     ImGui::SameLine();
     ImGui::Checkbox("auto-scroll", &msg_autoscroll_);
+    ImGui::SetItemTooltip(
+        "While following live data, keep the newest message in view.\nScroll up to stop, back to the bottom to "
+        "resume.");
     ImGui::SameLine();
     ImGui::TextDisabled("%s of %s messages%s", format_count(msgs_.rows().size()).c_str(),
                         format_count(msgs_.total_messages()).c_str(), msgs_.building() ? " (updating)" : "");
@@ -639,7 +726,8 @@ void App::draw_messages_panel() {
         ImGui::TableSetupColumn("Process / thread", ImGuiTableColumnFlags_WidthFixed, fs * 13);
         ImGui::TableSetupColumn("Level", ImGuiTableColumnFlags_WidthFixed, fs * 5);
         ImGui::TableSetupColumn("Message", ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableHeadersRow();
+        headers_row(
+            {"Time from the origin. Click a row to show that moment in the timeline.", nullptr, nullptr, nullptr});
         ImGuiListClipper clip;
         clip.Begin(static_cast<int>(rows.size()));
         while (clip.Step()) {
@@ -661,6 +749,7 @@ void App::draw_messages_panel() {
                     timeline_.center_on(t_tl, true);
                     timeline_.flash_time(t_tl);
                 }
+                const bool row_hovered = ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip);
                 ImGui::PopID();
                 ImGui::TableNextColumn();
                 ImGui::TextDisabled("%s / %s", s.info.process_name.c_str(), timeline_.track_label(m.track).c_str());
@@ -674,6 +763,15 @@ void App::draw_messages_panel() {
                                           ImGui::ColorConvertU32ToFloat4(col32(mix_rgb(m.color, 0xffffff, 0.3f))));
                 ImGui::TextUnformatted(text.data(), text.data() + text.size());
                 if (m.color) ImGui::PopStyleColor();
+                // A message longer than its column (or with several lines) is cut off: the whole text on hover.
+                const ImVec2 tsz = ImGui::GetItemRectSize();
+                if (row_hovered && (tsz.x > ImGui::GetContentRegionAvail().x || tsz.y > fs * 1.5f)) {
+                    ImGui::BeginTooltip();
+                    ImGui::PushTextWrapPos(fs * 50);
+                    ImGui::TextUnformatted(text.data(), text.data() + text.size());
+                    ImGui::PopTextWrapPos();
+                    ImGui::EndTooltip();
+                }
             }
         }
         if (msg_autoscroll_ && timeline_.follow_live && ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - fs * 3)
@@ -704,12 +802,16 @@ void App::draw_find_panel() {
         find_pending_ = true;
         find_edit_ns_ = monotonic_ns();
     }
+    ImGui::SetItemTooltip("Part of a zone name, case-insensitive (Ctrl+F). Searches as you type.");
     ImGui::SameLine();
     bool search_now = ImGui::Button("Find") || enter;
+    ImGui::SetItemTooltip("Search now (Enter).");
     ImGui::SameLine();
     search_now |= ImGui::Checkbox("exact", &find_exact_);
+    ImGui::SetItemTooltip("Match the whole name (still case-insensitive), not a part of it.");
     ImGui::SameLine();
     search_now |= ImGui::Checkbox("fiber slices", &find_fibers_);
+    ImGui::SetItemTooltip("Also find fiber slices: the spans in which a thread ran a fiber, named after the fiber.");
     if (search_now) start_find();
     const auto& hits = find_.hits();
     // Prev / next relative to the selection (or the view centre).
@@ -733,8 +835,10 @@ void App::draw_find_panel() {
     ImGui::SameLine();
     ImGui::BeginDisabled(hits.empty() || find_.running());
     if (ImGui::ArrowButton("##prev", ImGuiDir_Left)) navigate(-1);
+    ImGui::SetItemTooltip("Select and zoom to the previous match before the selected zone (or the view centre).");
     ImGui::SameLine();
     if (ImGui::ArrowButton("##next", ImGuiDir_Right)) navigate(+1);
+    ImGui::SetItemTooltip("Select and zoom to the next match after the selected zone (or the view centre).");
     ImGui::EndDisabled();
     if (find_.running()) {
         ImGui::SameLine();
@@ -767,7 +871,9 @@ void App::draw_find_panel() {
                                 ImGuiTableColumnFlags_WidthFixed | ImGuiTableColumnFlags_PreferSortDescending, fs * 6);
         ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch | ImGuiTableColumnFlags_NoSort);
         ImGui::TableSetupColumn("Process / track", ImGuiTableColumnFlags_WidthStretch | ImGuiTableColumnFlags_NoSort);
-        ImGui::TableHeadersRow();
+        headers_row({"Click a row to select the zone and zoom to it.",
+                     "Time from the origin. Click to sort by time (again: latest first).",
+                     "Click to sort by duration (again: shortest first).", nullptr, nullptr});
         // hits are sorted by begin; the display order is an index sorted by the header's sort spec (stable, so
         // equal durations stay in time order).
         ImGuiTableSortSpecs* specs = ImGui::TableGetSortSpecs();
@@ -846,12 +952,14 @@ void App::draw_find_panel() {
 // ---------------------------------------------------------------------------------------------------------------
 void App::draw_log_panel() {
     if (ImGui::SmallButton("Clear")) log_.clear();
+    ImGui::SetItemTooltip("Empty the log (the trace data is not affected).");
     ImGui::SameLine();
     if (ImGui::SmallButton("Copy")) {
         std::string all;
         for (const auto& l : log_) all += l + "\n";
         ImGui::SetClipboardText(all.c_str());
     }
+    ImGui::SetItemTooltip("Copy the whole log to the clipboard.");
     ImGui::BeginChild("##logscroll", ImVec2(0, 0), ImGuiChildFlags_None, ImGuiWindowFlags_HorizontalScrollbar);
     ImGuiListClipper clip;
     clip.Begin(static_cast<int>(log_.size()));

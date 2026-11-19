@@ -119,6 +119,7 @@ bool FileDialog::draw() {
     }
     // Directory bar.
     if (ImGui::Button("Up")) navigate(dir_.parent_path());
+    ImGui::SetItemTooltip("Go to the parent directory.");
     ImGui::SameLine();
     if (!drives_.empty()) {
         ImGui::SetNextItemWidth(fs * 4);
@@ -127,15 +128,19 @@ bool FileDialog::draw() {
                 if (ImGui::Selectable(d.c_str())) navigate(from_utf8(d));
             ImGui::EndCombo();
         }
+        ImGui::SetItemTooltip("Drive");
         ImGui::SameLine();
     }
     ImGui::SetNextItemWidth(-fs * 10);
     if (ImGui::InputText("##dir", dir_buf_, sizeof(dir_buf_), ImGuiInputTextFlags_EnterReturnsTrue))
         navigate(from_utf8(dir_buf_));
+    ImGui::SetItemTooltip("Current directory: type or paste a path and press Enter to go there.");
     ImGui::SameLine();
     if (ImGui::Button("Refresh")) refresh();
+    ImGui::SetItemTooltip("Read the directory again.");
     ImGui::SameLine();
     if (ImGui::Checkbox("all files", &all_files_)) refresh();
+    ImGui::SetItemTooltip("List every file, not only *%s.", ext_.c_str());
     if (!error_.empty()) ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), "%s", error_.c_str());
 
     // Listing.
@@ -192,12 +197,20 @@ bool FileDialog::draw() {
         ImGui::SetNextItemWidth(-fs * 12);
         if (ImGui::InputText("file name", name_buf_, sizeof(name_buf_), ImGuiInputTextFlags_EnterReturnsTrue))
             open_now = true;
+        ImGui::SetItemTooltip(
+            "Name of the file, in the directory above (or a full path). Selecting a file fills it in.");
     } else {
         ImGui::SetNextItemWidth(-fs * 12);
         ImGui::InputText("or path", name_buf_, sizeof(name_buf_));
+        ImGui::SetItemTooltip("Used when no file is selected: a file name in the directory above, or a full path.");
     }
     const char* ok_label = mode_ == Mode::Open ? "Open" : "Save";
-    if (ImGui::Button(ok_label, ImVec2(fs * 6, 0)) || open_now) {
+    const bool ok_clicked = ImGui::Button(ok_label, ImVec2(fs * 6, 0));
+    ImGui::SetItemTooltip("%s", mode_ == Mode::Open
+                                    ? "Open the selected files (Ctrl+click or Shift+click selects several;\n"
+                                      "double-click opens one directly)."
+                                    : "Save (a missing extension is added).");
+    if (ok_clicked || open_now) {
         result_.clear();
         if (mode_ == Mode::Open) {
             for (size_t i = 0; i < entries_.size(); ++i)

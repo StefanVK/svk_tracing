@@ -452,3 +452,20 @@ Please confirm or change them.
   takes more than 1 ms (it does on the development machine). Verified (VS 2026, Release): 0
   warnings outside `_deps`, viewer tests 34/34, ctest -R viewer 4/4. Not verified: Linux /
   Docker build, by hand in the viewer.
+
+## 17. Viewer tooltips (2026-11-19)
+
+* Requested: tooltips wherever they help, and a review of the existing ones.
+  Added to the toolbar, View and File menus, status bar (what each field means), Settings,
+  the bottom panel tabs, Selection rows (begin / end, depth, level, flags, children, self
+  time) and buttons, flows, Statistics / Find / Messages controls and column headers, the
+  Log, the Sources panel (discovery, address field with a `host:port` hint, live session
+  queue / offsets / save / stream level, processes, alignment, offsets) and the file dialog;
+  in the timeline the counter and frame rows and the hide / offset context-menu items.
+  A message cut off by its column shows its full text.
+* Existing control tooltips now use `SetItemTooltip` (short delay, shown on disabled
+  controls too); they and the new ones are checked against the code (e.g. follow live stops
+  on panning, not on zooming). DESIGN 4 "Tooltips".
+* Verified (VS 2026, Release): 0 warnings outside `_deps`, ctest -R viewer 4/4, screenshot of
+  the Selection panel; Docker Linux CI OK (25/25). Not verified: hovering by hand (tooltips
+  need the mouse).

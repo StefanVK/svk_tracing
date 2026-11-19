@@ -294,16 +294,23 @@ void Timeline::draw(const ImVec2& size) {
                 const Stream& s = m_.stream(m_.track(ctx_ref_.track).stream);
                 set_range(s.to_timeline(z->begin), z->end == kTimeMax ? stream_now(s) : s.to_timeline(z->end));
             }
+            ImGui::SetItemTooltip("Make its time span the selected range (measured on the time ruler).");
             if (ImGui::MenuItem("Arrange related tracks", "R")) {
                 select(ctx_ref_, false);
                 arrange_related();
             }
+            ImGui::SetItemTooltip(
+                "Select it and move the tracks of its related zones (connected by nesting and flows) to the top.");
             if (ImGui::MenuItem("Find all with this name")) find_request_ = name;
+            ImGui::SetItemTooltip("Search for its name in the Find tab (all processes).");
             if (ImGui::MenuItem("Copy name")) ImGui::SetClipboardText(name.c_str());
             if (ctx_ref_.track < m_.tracks().size()) {
                 const bool fiber = m_.track(ctx_ref_.track).is_fiber();
                 if (ImGui::MenuItem(fiber ? "Hide its fiber group" : "Hide its thread name"))
                     set_name_hidden(fiber, filter_key(ctx_ref_.track), true);
+                ImGui::SetItemTooltip(fiber ? "Hide all fibers of this group, in every process.\n%s"
+                                            : "Hide every thread with this name, in every process.\n%s",
+                                      "Undo: Threads and fibers (Sources panel) or 'Show all' in the toolbar.");
             }
         }
         ImGui::EndPopup();
@@ -585,12 +592,18 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
                 if (ImGui::MenuItem("Move up")) move_stream(r.stream, -1);
                 if (ImGui::MenuItem("Move down")) move_stream(r.stream, +1);
                 if (ImGui::MenuItem("Hide")) g.visible = false;
+                ImGui::SetItemTooltip(
+                    "Hide this process. Bring it back with its checkbox in the Sources panel\n"
+                    "or in View > Processes.");
                 ImGui::Separator();
                 double off_us = double(s.user_offset_ns) / 1e3;
                 ImGui::SetNextItemWidth(fs * 10);
                 if (ImGui::DragScalar("time offset (us)", ImGuiDataType_Double, &off_us,
                                       float(std::max(0.001, npp_ / 1e3))))
                     m_.set_user_offset(r.stream, static_cast<int64_t>(std::llround(off_us * 1e3)));
+                ImGui::SetItemTooltip(
+                    "Shift this process in time to line it up with the others.\n"
+                    "Drag, or double-click to type a value.");
                 if (ImGui::MenuItem("Reset time offset")) m_.set_user_offset(r.stream, 0);
                 ImGui::TextDisabled("Tip: Ctrl+drag the process header bar to shift it in time");
                 ImGui::EndPopup();
@@ -603,6 +616,14 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
             std::string label = "frames: ";
             label += fit_text(m_.str(fsx.name), w);
             text_at(dl, x0 + fs * 1.4f, ty, IM_COL32(200, 180, 120, 255), label);
+            const ImVec2 mp = ImGui::GetIO().MousePos;
+            if (ImGui::IsWindowHovered() && mp.x >= x0 && mp.x < x0 + w && mp.y >= y && mp.y < y + r.h) {
+                const std::string_view n = m_.str(fsx.name);
+                ImGui::SetTooltip(
+                    "Frames '%.*s': consecutive intervals the program marks (e.g. one per image processed).\n"
+                    "Hover a frame for its number and duration; double-click it to zoom to it.",
+                    int(n.size()), n.data());
+            }
             break;
         }
         case RowType::TrackHeader: {
@@ -645,6 +666,7 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
                 }
                 if (ImGui::MenuItem(t.is_fiber() ? "Hide this fiber group" : "Hide threads with this name"))
                     set_name_hidden(t.is_fiber(), key, true);
+                ImGui::SetItemTooltip("Applies to every process. Undo: the Threads and fibers list or 'Show all'.");
                 ImGui::TextDisabled("Threads and fibers panel (left) lists and filters all names");
                 ImGui::EndPopup();
             }
@@ -759,6 +781,7 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
                     layout_dirty_ = true;
                 }
                 if (ImGui::MenuItem("Hide this fiber group")) set_name_hidden(true, key, true);
+                ImGui::SetItemTooltip("Applies to every process. Undo: the Threads and fibers list or 'Show all'.");
                 ImGui::TextDisabled("Threads and fibers panel (left) lists and filters all names");
                 ImGui::EndPopup();
             }
@@ -819,15 +842,23 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
             std::snprintf(buf, sizeof(buf), "counters (%zu)", s.counters().size());
             text_at(dl, x0 + fs * 1.5f, ty, IM_COL32(170, 230, 170, 255), buf);
             if (button("ctr", r.stream, r.h)) g.counters_collapsed = !g.counters_collapsed;
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip(
+                    "Counters: numeric values the process recorded over time, one plot each.\n"
+                    "Hover a plot for its values; click here to collapse / expand.");
             break;
         }
         case RowType::Counter: {
             const CounterSeries& c = s.counters()[r.track];
-            text_at(dl, x0 + fs * 1.5f, y + 3, kTextCol, fit_text(m_.str(c.name), w));
+            const std::string_view cname = m_.str(c.name);
+            text_at(dl, x0 + fs * 1.5f, y + 3, kTextCol, fit_text(cname, w));
             char buf[96];
             std::snprintf(buf, sizeof(buf), "%s .. %s", format_value(c.min_value()).c_str(),
                           format_value(c.max_value()).c_str());
             text_at(dl, x0 + fs * 1.5f, y + 3 + fs, kDimText, buf);
+            const ImVec2 mp = ImGui::GetIO().MousePos;
+            if (ImGui::IsWindowHovered() && mp.x >= x0 && mp.x < x0 + w && mp.y >= y && mp.y < y + r.h)
+                ImGui::SetTooltip("%.*s\nlowest .. highest value: %s", int(cname.size()), cname.data(), buf);
             break;
         }
         case RowType::Lanes:  // expanded into Lane rows by draw()
@@ -1834,7 +1865,7 @@ void Timeline::draw_tooltip() {
             ImGui::Text("span %s", format_duration(sat_sub(h.t1, h.t0)).c_str());
             const std::string_view n = m_.zone_name(h.zone);
             ImGui::TextDisabled("first: %.*s", int(n.size()), n.data());
-            ImGui::TextDisabled("click or zoom in to see them individually");
+            ImGui::TextDisabled("too narrow to draw one by one: click to zoom in on them");
             break;
         }
         case Hover::Kind::Instant: {

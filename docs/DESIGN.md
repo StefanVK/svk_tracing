@@ -1089,6 +1089,12 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   begin or duration; beyond 50000 matches the list keeps the first 50000 of the current
   sort order, so a sorted list always starts with the true earliest / latest / shortest /
   longest matches; changing the sort of a truncated list searches again).
+* **Tooltips**: every control that is not self-explanatory says what it does when the
+  mouse rests on it (`ImGui::SetItemTooltip`: a short delay, so moving across the
+  toolbar shows nothing, and it also works on disabled controls, which then say why they
+  are disabled). Tooltips that show data (zones, rows, ruler, overview) appear at once.
+  Column headers of the Statistics, Find and Messages tables explain their columns, and
+  a message cut off by its column shows its full text.
 * **Wall clock** (approximate date and time): every ClockSync sample carries
   `realtime_ns`, and producers retain samples for their whole history (PROTOCOL 2.2), so
   a local time maps to the producer's wall clock through the *nearest* sample

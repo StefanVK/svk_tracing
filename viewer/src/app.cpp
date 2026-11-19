@@ -33,6 +33,18 @@ uint64_t budget_mib_to_bytes(float mib) {
     return b < 1.0 ? 1 : static_cast<uint64_t>(b);
 }
 
+// Tooltips shared by the View menu and the toolbar.
+constexpr const char* kFollowLiveHelp =
+    "Keep the newest data at the right edge while live sources stream (L).\n"
+    "Zooming keeps following; panning stops it.";
+constexpr const char* kAllFlowsHelp =
+    "Draw the flow arrows of every zone in the visible range (G), up to 'max flows in view' (View > Settings).\n"
+    "Off: only the arrows of the hovered or selected zone.";
+constexpr const char* kHideIdleHelp =
+    "Show only threads, fibers and depth rows with something in the visible time range (H).\n"
+    "The selected zone's track and arranged tracks stay.";
+constexpr const char* kNoRangeHelp = "No time range selected: right-drag or Shift+drag in the timeline to select one.";
+
 // Scripts the embedded Roboto covers: Latin (incl. extended and Vietnamese), Greek, Cyrillic, punctuation, symbols.
 const ImWchar kRobotoRanges[] = {0x0020, 0x024F, 0x0370, 0x03FF, 0x0400, 0x052F, 0x1E00, 0x1EFF, 0x2000, 0x206F, 0x20A0,
                                  0x20CF, 0x2100, 0x214F, 0x2190, 0x21FF, 0x2200, 0x22FF, 0xFFFD, 0xFFFD, 0};
@@ -342,10 +354,12 @@ void App::draw_menu_bar() {
             dialog_.open(FileDialog::Mode::Save, "Save session", ".svkt", "session.svkt");
             dialog_purpose_ = DialogPurpose::SaveSession;
         }
+        ImGui::SetItemTooltip("Write everything loaded (files and live data) into one .svkt file.");
         if (ImGui::MenuItem("Export Chrome JSON...", nullptr, false, !model_.streams().empty())) {
             dialog_.open(FileDialog::Mode::Save, "Export Chrome trace JSON", ".json", "trace.json");
             dialog_purpose_ = DialogPurpose::ExportChrome;
         }
+        ImGui::SetItemTooltip("Write the loaded data as Chrome trace-event JSON (for Perfetto or chrome://tracing).");
         ImGui::Separator();
         if (ImGui::MenuItem("Close all sources and clear", nullptr, false, !model_.sources().empty())) {
             sessions_.clear();
@@ -355,6 +369,7 @@ void App::draw_menu_bar() {
             find_.clear();
             log("cleared all data");
         }
+        ImGui::SetItemTooltip("Disconnect live sessions, close all files and discard everything loaded.");
         ImGui::Separator();
         if (ImGui::MenuItem("Quit")) quit_ = true;
         ImGui::EndMenu();
@@ -365,18 +380,28 @@ void App::draw_menu_bar() {
             tl.follow_live = false;
             tl.fit_all(true);
         }
-        ImGui::MenuItem("Follow live", "L", &tl.follow_live);
+        ImGui::SetItemTooltip("%s", kFollowLiveHelp);
         if (ImGui::MenuItem("Zoom to range", "Z", false, tl.has_range()))
             tl.zoom_to(tl.range_begin(), tl.range_end(), true);
+        if (!tl.has_range()) ImGui::SetItemTooltip("%s", kNoRangeHelp);
         ImGui::Separator();
         ImGui::MenuItem("All flows in view", "G", &tl.settings.all_flows_in_view);
+        ImGui::SetItemTooltip("%s", kAllFlowsHelp);
         if (ImGui::MenuItem("Arrange related tracks", "R", false, tl.selected().valid())) tl.arrange_related();
+        ImGui::SetItemTooltip(tl.selected().valid()
+                                  ? "Move the threads and fibers of the selected zone's related zones to the top."
+                                  : "Select a zone first: its related zones' tracks are moved to the top.");
         if (ImGui::MenuItem("Clear arrangement", "Shift+R", false, !tl.arranged_tracks().empty()))
             tl.clear_arrangement();
+        ImGui::SetItemTooltip("Put the arranged tracks back into their processes.");
         if (ImGui::MenuItem("Only arranged tracks", "O", tl.arrange_focus())) tl.set_arrange_focus(!tl.arrange_focus());
+        ImGui::SetItemTooltip("While tracks are arranged, hide everything else.");
         ImGui::MenuItem("Fiber slices on threads", nullptr, &tl.settings.show_fiber_slices);
+        ImGui::SetItemTooltip("On thread tracks, show which fiber (coroutine) the thread was running, and when.");
         ImGui::MenuItem("Hide idle tracks", "H", &tl.settings.hide_idle_tracks);
+        ImGui::SetItemTooltip("%s", kHideIdleHelp);
         ImGui::MenuItem("Show empty tracks", nullptr, &tl.settings.show_empty_tracks);
+        ImGui::SetItemTooltip("Also show threads and fibers that have recorded nothing (yet).");
         if (ImGui::BeginMenu("Time axis")) {
             if (ImGui::MenuItem("Seconds from origin", nullptr, tl.settings.time_axis == TimeAxis::Relative))
                 tl.settings.time_axis = TimeAxis::Relative;
@@ -400,11 +425,14 @@ void App::draw_menu_bar() {
         }
         ImGui::Separator();
         ImGui::MenuItem("Settings...", nullptr, &show_settings_);
+        ImGui::SetItemTooltip("Ingest budget, level of detail, depth and flow limits, memory budget.");
         ImGui::MenuItem("ImGui metrics", nullptr, &show_metrics_);
+        ImGui::SetItemTooltip("Dear ImGui's debug window: frame times, windows, draw calls (for diagnosing the UI).");
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Help")) {
         ImGui::MenuItem("Controls", nullptr, &show_help_);
+        ImGui::SetItemTooltip("Mouse and keyboard controls of the timeline.");
         ImGui::EndMenu();
     }
     ImGui::EndMenuBar();
@@ -416,6 +444,7 @@ void App::draw_toolbar() {
         dialog_.open(FileDialog::Mode::Open, "Open trace", ".svkt");
         dialog_purpose_ = DialogPurpose::Open;
     }
+    ImGui::SetItemTooltip("Open .svkt trace files (Ctrl+O). Dropping files onto the window opens them too.");
     ImGui::SameLine();
     ImGui::BeginDisabled(model_.streams().empty());
     if (ImGui::Button("Save session")) {
@@ -423,39 +452,45 @@ void App::draw_toolbar() {
         dialog_purpose_ = DialogPurpose::SaveSession;
     }
     ImGui::EndDisabled();
+    ImGui::SetItemTooltip(model_.streams().empty()
+                              ? "Nothing to save yet: open a file or connect to a producer."
+                              : "Write everything loaded (files and live data) into one .svkt file (Ctrl+S).");
     ImGui::SameLine(0, ImGui::GetFontSize() * 1.5f);
     if (ImGui::Button("Fit")) {
         tl.follow_live = false;
         tl.fit_all(true);
     }
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Show everything (F)");
+    ImGui::SetItemTooltip("Zoom out to show the whole trace (F). Stops following live.");
     ImGui::SameLine();
     ImGui::Checkbox("Follow live", &tl.follow_live);
+    ImGui::SetItemTooltip("%s", kFollowLiveHelp);
     ImGui::SameLine();
     ImGui::Checkbox("All flows in view", &tl.settings.all_flows_in_view);
+    ImGui::SetItemTooltip("%s", kAllFlowsHelp);
     ImGui::SameLine();
     ImGui::Checkbox("Hide idle tracks", &tl.settings.hide_idle_tracks);
-    if (ImGui::IsItemHovered())
-        ImGui::SetTooltip(
-            "Show only threads, fibers and depth rows with something in the visible time range (H).\n"
-            "The selected zone's track and arranged tracks stay.");
+    ImGui::SetItemTooltip("%s", kHideIdleHelp);
     ImGui::SameLine();
     ImGui::BeginDisabled(!tl.has_range());
     if (ImGui::Button("Zoom to range")) tl.zoom_to(tl.range_begin(), tl.range_end(), true);
+    ImGui::SetItemTooltip("%s", tl.has_range() ? "Zoom to the selected time range (Z)." : kNoRangeHelp);
     ImGui::SameLine();
     if (ImGui::Button("Clear range")) tl.clear_range();
+    ImGui::SetItemTooltip("%s", tl.has_range()
+                                    ? "Remove the selected time range (Esc clears the range and the selection)."
+                                    : kNoRangeHelp);
     ImGui::EndDisabled();
     // Hidden thread names / fiber groups (Threads and fibers panel): never hidden without a visible hint.
     if (const size_t hidden = tl.hidden_name_count()) {
         ImGui::SameLine(0, ImGui::GetFontSize() * 1.5f);
         ImGui::AlignTextToFramePadding();
         ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.4f, 1), "%zu name%s hidden", hidden, hidden == 1 ? "" : "s");
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip(
-                "Thread names and fiber groups hidden in the Threads and fibers panel (Sources panel)\n"
-                "or with a right-click on a track label.");
+        ImGui::SetItemTooltip(
+            "Thread names and fiber groups hidden in the Threads and fibers list (Sources panel)\n"
+            "or with a right-click on a track label.");
         ImGui::SameLine();
         if (ImGui::Button("Show all")) tl.show_all_names();
+        ImGui::SetItemTooltip("Show every hidden thread name and fiber group again.");
     }
     // Loading progress for files still being read.
     uint64_t done = 0, total = 0;
@@ -469,6 +504,8 @@ void App::draw_toolbar() {
         char buf[64];
         std::snprintf(buf, sizeof(buf), "loading %s / %s", format_bytes(done).c_str(), format_bytes(total).c_str());
         ImGui::ProgressBar(float(double(done) / double(total)), ImVec2(ImGui::GetFontSize() * 14, 0), buf);
+        ImGui::SetItemTooltip(
+            "Files still being read: the timeline fills in while they load (Files in the Sources panel).");
     }
 }
 
@@ -490,6 +527,14 @@ void App::draw_status_bar() {
         double(io.Framerate), io.Framerate > 0 ? 1000.0 / double(io.Framerate) : 0.0, timeline_.stats().rows_drawn,
         timeline_.stats().items);
     ImGui::TextDisabled("%s", buf);
+    ImGui::SetItemTooltip(
+        "processes: loaded processes (live: still streaming)\n"
+        "zones / events: everything loaded\n"
+        "model: viewer memory for the trace data / memory budget (View > Settings)\n"
+        "ingest: data decoded per second, and time spent on it per frame (behind: data is waiting;\n"
+        "  raise the ingest budget in View > Settings to catch up faster)\n"
+        "fps: frames per second (frame time)\n"
+        "rows, items: timeline rows and items drawn in this frame");
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -627,6 +672,7 @@ void App::draw_dialogs() {
                 {"A / D, arrows", "pan"},
                 {"Ctrl+O / Ctrl+S / Ctrl+F", "open / save session / find"},
                 {"Drop .svkt files", "open them"},
+                {"Hold the mouse still over a control", "a tooltip explains it"},
             };
             if (ImGui::BeginTable("##help", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
                 for (auto& r : rows) {
@@ -648,26 +694,38 @@ void App::draw_dialogs() {
             float budget = float(opt_.ingest_budget_ms);
             if (ImGui::SliderFloat("ingest budget (ms/frame)", &budget, 1.0f, 30.0f, "%.1f"))
                 opt_.ingest_budget_ms = budget;
+            ImGui::SetItemTooltip(
+                "Time per frame spent decoding incoming data. Higher catches up faster with heavy\n"
+                "live streams or large files; lower keeps the UI smoother. Ctrl+click to type a value.");
             ImGui::SliderFloat("merge zones below (px)", &tl.settings.lod_px, 1.0f, 6.0f, "%.1f");
+            ImGui::SetItemTooltip(
+                "Zones narrower than this on screen are drawn merged into one block (hover it for the count).\n"
+                "Lower shows more individual zones but draws slower.");
             int fib_open = int(tl.settings.fiber_group_auto_open);
             if (ImGui::SliderInt("expand fiber groups up to N alive", &fib_open, 0, 64))
                 tl.settings.fiber_group_auto_open = uint32_t(fib_open);
-            if (ImGui::IsItemHovered())
-                ImGui::SetTooltip(
-                    "Fiber groups with at most this many fibers alive at once start expanded.\n"
-                    "Clicking a group's header expands or collapses it regardless.");
+            ImGui::SetItemTooltip(
+                "Fiber groups with at most this many fibers alive at once start expanded.\n"
+                "Clicking a group's header expands or collapses it regardless.");
             int depth = int(tl.settings.max_depth_shown);
             if (ImGui::SliderInt("max depth shown (0 = all)", &depth, 0, 64))
                 tl.settings.max_depth_shown = uint32_t(depth);
+            ImGui::SetItemTooltip(
+                "Rows per thread: deeper nesting levels are not drawn, and the track label\n"
+                "shows how many rows are left out (\"+N rows\"). 0 shows every depth.");
             int flows = int(tl.settings.max_flows_in_view);
             if (ImGui::SliderInt("max flows in view", &flows, 10, 5000))
                 tl.settings.max_flows_in_view = uint32_t(flows);
+            ImGui::SetItemTooltip("With 'All flows in view' (G): draw the arrows of at most this many flows.");
             if (ImGui::InputFloat("memory budget (MiB, 0 = none)", &memory_budget_mb_, 64, 1024, "%.0f")) {
                 // NaN and negative values become 0 (std::max returns its first argument for NaN); huge ones are
                 // clamped where the byte count still fits.
                 memory_budget_mb_ = std::min(std::max(0.0f, memory_budget_mb_), float(SIZE_MAX >> 20));
                 model_.set_memory_budget(budget_mib_to_bytes(memory_budget_mb_));
             }
+            ImGui::SetItemTooltip(
+                "Upper limit for the trace data the viewer keeps in memory (current use: status bar, 'model').\n"
+                "0: no limit.");
             ImGui::TextDisabled(
                 "The memory budget is enforced while live sources are attached:\nlow-level data is evicted first, then "
                 "the oldest.");
