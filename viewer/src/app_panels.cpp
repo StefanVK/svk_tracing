@@ -11,7 +11,9 @@
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
+#include <string>
 #include <tuple>
+#include <vector>
 
 namespace svkt::viewer {
 
@@ -77,7 +79,16 @@ void App::draw_selection_panel() {
     const int64_t e = open ? model_.timeline_now() : s.to_timeline(zc.end);
     const float fs = ImGui::GetFontSize();
 
-    ImGui::BeginChild("##sel_left", ImVec2(std::max(fs * 26, ImGui::GetContentRegionAvail().x * 0.45f), 0));
+    // Details on the left, arguments / flows on the right, with a draggable divider between them. Until it is
+    // dragged the split follows the panel width (sel_left_w_ == 0); a dragged width is kept as set, clamped to the
+    // panel without storing the clamp, so a window shrunk and grown again gets it back.
+    const float avail_w = ImGui::GetContentRegionAvail().x;
+    const float split_w = std::round(fs * 0.6f), gap = std::round(fs * 0.4f);
+    const float min_left = fs * 12, max_left = std::max(min_left, avail_w - split_w - 2 * gap - fs * 8);
+    const float shown_left_w =
+        std::clamp(sel_left_w_ > 0 ? sel_left_w_ : std::round(std::max(fs * 26, avail_w * 0.45f)), min_left, max_left);
+    float left_w = shown_left_w;
+    ImGui::BeginChild("##sel_left", ImVec2(left_w, 0));
     ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(col32(mix_rgb(model_.zone_color(zc), 0xffffff, 0.3f))), "%.*s",
                        int(name.size()), name.data());
     draw_related_bar(ref);  // at the top: used often, and the details below can be long
@@ -165,7 +176,24 @@ void App::draw_selection_panel() {
     }
     draw_related_list(ref);
     ImGui::EndChild();
-    ImGui::SameLine();
+    const float panel_h = ImGui::GetItemRectSize().y;
+    ImGui::SameLine(0, gap);
+    splitter("##sel_split", true, split_w, panel_h, &left_w, min_left, max_left, false);
+    // Only a drag stores a width: a click leaves the split as it is, and the button held after a double-click must
+    // not turn a few pixels of mouse movement into a new width right after the reset.
+    const bool sel_split_active = ImGui::IsItemActive();
+    const bool reset_click = ImGui::GetIO().MouseClickedLastCount[ImGuiMouseButton_Left] >= 2;
+    if (sel_split_active && !reset_click && left_w != shown_left_w) sel_left_w_ = left_w;
+    if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
+        sel_left_w_ = 0;  // back to the default split
+    if (!sel_split_active && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
+        ImGui::SetTooltip("Drag to resize, double-click to reset.");
+    {
+        const ImVec2 lo = ImGui::GetItemRectMin(), hi = ImGui::GetItemRectMax();
+        const float x = std::floor((lo.x + hi.x) * 0.5f) + 0.5f;
+        ImGui::GetWindowDrawList()->AddLine(ImVec2(x, lo.y), ImVec2(x, hi.y), ImGui::GetColorU32(ImGuiCol_Separator));
+    }
+    ImGui::SameLine(0, gap);
     ImGui::BeginChild("##sel_right", ImVec2(0, 0));
     // Args.
     Payload p;
@@ -265,16 +293,28 @@ void App::draw_related_bar(const ZoneRef& ref) {
     // The counts shown here are what starts the searches (Connected only when highlighted).
     tl.request_related(RelatedDirection::Preceding);
     tl.request_related(RelatedDirection::Following);
+    // The panel can be narrower than the bar (and has no horizontal scrollbar): an item that does not fit on the
+    // line starts a new one.
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const float x_max = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+    auto place = [&](float w) {
+        const bool fits = ImGui::GetItemRectMax().x + style.ItemSpacing.x + w <= x_max;
+        if (fits) ImGui::SameLine();
+        return fits;
+    };
+    auto button_w = [&](const char* label) {
+        return ImGui::CalcTextSize(label, nullptr, true).x + style.FramePadding.x * 2;
+    };
     ImGui::TextDisabled("Related");
     const unsigned mask = tl.related_mask();
     for (int k = 0; k < 3; ++k) {
-        ImGui::SameLine();
         const Timeline::RelatedState& rs = tl.related(RelatedDirection(k));
         std::string label = kLabel[k];
         if (rs.active && rs.cur.start() == ref)
             label = format_count(rs.cur.zones().size()) + (rs.cur.truncated() ? "+ " : " ") + label +
                     (rs.cur.done() ? "" : "...");
         label += "##rel" + std::to_string(k);
+        place(button_w(label.c_str()));
         const bool on = (mask & (1u << k)) != 0;
         if (on) {
             const uint32_t c = mix_rgb(Timeline::related_rgb(RelatedDirection(k)), 0x000000, 0.45f);
@@ -285,21 +325,23 @@ void App::draw_related_bar(const ZoneRef& ref) {
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("%s\nClick to toggle the highlight; it stays on for the next selections.", kHelp[k]);
     }
-    ImGui::SameLine();
-    ImGui::TextDisabled("|");
-    ImGui::SameLine();
-    if (ImGui::SmallButton(tl.arrange_pending() ? "arranging...##arrange" : "arrange tracks##arrange"))
-        tl.arrange_related();
+    const char* arrange_label = tl.arrange_pending() ? "arranging...##arrange" : "arrange tracks##arrange";
+    if (place(ImGui::CalcTextSize("|").x + style.ItemSpacing.x + button_w(arrange_label))) {
+        ImGui::TextDisabled("|");  // only between items on the same line
+        ImGui::SameLine();
+    }
+    if (ImGui::SmallButton(arrange_label)) tl.arrange_related();
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip(
             "Move the threads and fibers of the highlighted related zones (preceding + following if none is\n"
             "highlighted) to the top of the timeline, in flow order: earlier hops above this zone's track, later\n"
             "ones below. Stays until cleared or arranged again. Shortcut R, Shift+R clears.");
     if (!tl.arranged_tracks().empty()) {
-        ImGui::SameLine();
+        place(button_w("clear##arrange"));
         if (ImGui::SmallButton("clear##arrange")) tl.clear_arrangement();
     }
-    ImGui::SameLine();
+    place(ImGui::GetFrameHeight() + style.ItemInnerSpacing.x +
+          ImGui::CalcTextSize("only these##afocus", nullptr, true).x);
     bool focus = tl.arrange_focus();
     if (ImGui::Checkbox("only these##afocus", &focus)) tl.set_arrange_focus(focus);
     if (ImGui::IsItemHovered())
@@ -373,33 +415,75 @@ void App::draw_related_list(const ZoneRef& ref) {
     if (any_truncated) ImGui::TextDisabled("(a search stopped at its zone limit or a very long flow chain)");
     constexpr size_t kMaxRows = 500;
     const bool several = (mask & (mask - 1)) != 0;
-    if (ImGui::BeginTable("##related", several ? 5 : 4, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg)) {
-        for (size_t k = 0; k < rl.rows.size() && k < kMaxRows; ++k) {
-            const RelList::Row& row = rl.rows[k];
-            const Zone* z = model_.resolve(row.ref);
-            if (!z) continue;
+    // The table fits the panel width (which has no horizontal scrollbar): the fixed columns and the select button
+    // come first, then the name and the track, clipped when they do not fit (full text in the tooltip). Names have
+    // priority: the track column gets what the longest name leaves, but at least a third of the space (or its
+    // content, if less). ImGui re-applies a fixed width each frame for a non-resizable table.
+    struct Cell {
+        const RelList::Row* row;
+        std::string time, name, track;
+    };
+    std::vector<Cell> cells;
+    cells.reserve(std::min(rl.rows.size(), kMaxRows));
+    const ImGuiStyle& style = ImGui::GetStyle();
+    float time_w = 0, name_w = 0, track_w = 0;
+    for (size_t k = 0; k < rl.rows.size() && k < kMaxRows; ++k) {
+        const RelList::Row& row = rl.rows[k];
+        const Zone* z = model_.resolve(row.ref);
+        if (!z) continue;
+        Cell& c = cells.emplace_back(Cell{&row, format_axis_time(sat_sub(row.begin_tl, tl.origin()), 1000),
+                                          std::string(model_.zone_name(*z)), tl.track_label(row.ref.track)});
+        time_w = std::max(time_w, ImGui::CalcTextSize(c.time.c_str()).x);
+        name_w = std::max(name_w, ImGui::CalcTextSize(c.name.c_str()).x);
+        track_w = std::max(track_w, ImGui::CalcTextSize(c.track.c_str()).x);
+    }
+    const float fs = ImGui::GetFontSize();
+    const int ncols = several ? 5 : 4;
+    const float pad = std::max(style.CellPadding.x, fs * 0.5f);  // visible gaps between the columns
+    float dir_w = 0;  // the direction tags, shown when several directions are listed
+    for (int k = 0; several && k < 3; ++k)
+        if (mask & (1u << k)) dir_w = std::max(dir_w, ImGui::CalcTextSize(kTag[k]).x);
+    // A table without borders has its padding between the columns only, not at the outer edges.
+    const float fixed_w =
+        dir_w + time_w + ImGui::CalcTextSize("select").x + style.FramePadding.x * 2 + 2 * pad * float(ncols - 1);
+    const float free_w = ImGui::GetContentRegionAvail().x - fixed_w;
+    const float track_col = std::max(fs * 2, std::clamp(free_w - name_w, std::min(track_w, free_w / 3), track_w));
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(pad, style.CellPadding.y));
+    if (ImGui::BeginTable("##related", ncols, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg)) {
+        if (several) ImGui::TableSetupColumn("dir", ImGuiTableColumnFlags_WidthFixed);
+        ImGui::TableSetupColumn("time", ImGuiTableColumnFlags_WidthFixed);
+        ImGui::TableSetupColumn("select", ImGuiTableColumnFlags_WidthFixed);
+        ImGui::TableSetupColumn("name", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("track", ImGuiTableColumnFlags_WidthFixed, track_col);
+        for (size_t k = 0; k < cells.size(); ++k) {
+            const Cell& c = cells[k];
+            const RelList::Row& row = *c.row;
             ImGui::PushID(static_cast<int>(k));
             ImGui::TableNextRow();
             if (several) {
                 ImGui::TableNextColumn();
-                const uint32_t c = Timeline::related_rgb(RelatedDirection(row.dir));
-                ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(col32(c)), "%s", kTag[row.dir]);
+                const uint32_t rgb = Timeline::related_rgb(RelatedDirection(row.dir));
+                ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(col32(rgb)), "%s", kTag[row.dir]);
             }
             ImGui::TableNextColumn();
-            ImGui::TextDisabled("%s", format_axis_time(sat_sub(row.begin_tl, tl.origin()), 1000).c_str());
-            ImGui::TableNextColumn();
-            const std::string nm(model_.zone_name(*z));
-            if (ImGui::Selectable(nm.c_str(), false, ImGuiSelectableFlags_None, ImVec2(0, 0)))
-                tl.center_on(row.begin_tl, true);
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Click: show it (keeps this list). Select: inspect it.");
-            ImGui::TableNextColumn();
-            ImGui::TextDisabled("%s", tl.track_label(row.ref.track).c_str());
+            ImGui::TextDisabled("%s", c.time.c_str());
             ImGui::TableNextColumn();
             if (ImGui::SmallButton("select")) tl.select(row.ref, true);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Select it and inspect it here.");
+            ImGui::TableNextColumn();
+            if (ImGui::Selectable(c.name.c_str(), false, ImGuiSelectableFlags_None, ImVec2(0, 0)))
+                tl.center_on(row.begin_tl, true);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("%s\n%s\nClick: show it (keeps this list). Select: inspect it.", c.name.c_str(),
+                                  c.track.c_str());
+            ImGui::TableNextColumn();
+            ImGui::TextDisabled("%s", c.track.c_str());
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", c.track.c_str());
             ImGui::PopID();
         }
         ImGui::EndTable();
     }
+    ImGui::PopStyleVar();
     if (rl.rows.size() > kMaxRows) ImGui::TextDisabled("... %s more", format_count(rl.rows.size() - kMaxRows).c_str());
 }
 

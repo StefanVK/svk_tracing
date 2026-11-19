@@ -1,4 +1,4 @@
-// SVKT viewer: small colour / naming helpers shared by the timeline and the panels.
+// SVKT viewer: small colour / naming / widget helpers shared by the timeline and the panels.
 #pragma once
 
 #include <imgui.h>
@@ -12,6 +12,24 @@
 #include <string_view>
 
 namespace svkt::viewer {
+
+// A draggable divider (vertical: between side-by-side panels, resizing the width *size of the one before it;
+// horizontal: between stacked panels). invert: dragging towards the panel grows it (a panel after the divider).
+inline void splitter(const char* id, bool vertical, float thickness, float length, float* size, float min_v,
+                     float max_v, bool invert) {
+    ImGui::InvisibleButton(id, vertical ? ImVec2(thickness, length) : ImVec2(length, thickness));
+    const bool active = ImGui::IsItemActive();
+    if (active) {
+        const float d = vertical ? ImGui::GetIO().MouseDelta.x : ImGui::GetIO().MouseDelta.y;
+        *size += invert ? -d : d;
+    }
+    *size = std::clamp(*size, min_v, std::max(min_v, max_v));
+    if (active || ImGui::IsItemHovered()) {
+        ImGui::SetMouseCursor(vertical ? ImGuiMouseCursor_ResizeEW : ImGuiMouseCursor_ResizeNS);
+        const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+        ImGui::GetWindowDrawList()->AddRectFilled(a, b, IM_COL32(90, 130, 200, active ? 200 : 120));
+    }
+}
 
 // A qualified name that fits max_w: leading scopes are dropped first ("..GatewayClient::fetchJson"), the end of a
 // function name being the part that tells fibers apart.

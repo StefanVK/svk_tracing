@@ -197,7 +197,7 @@ private:
 
     // UI state
     bool show_sources_ = true, show_bottom_ = true;
-    float sources_w_ = 0, bottom_h_ = 0;
+    float sources_w_ = 0, bottom_h_ = 0, sel_left_w_ = 0;  // splitters (0: default)
     Tab current_tab_ = Tab::Selection;
     Tab pending_tab_ = Tab::Selection;
     bool tab_pending_ = false;

@@ -966,7 +966,12 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   following orange, connected violet, plus every flow chain involved); any combination
   can be on, and it stays on for later selections, which re-run the highlighted
   searches (also while the panel is hidden). The highlighted zones are listed merged
-  in time order, tagged with their direction when several are on. `reader::RelatedSearch` (`related.hpp`) computes the transitive closure
+  in time order, tagged with their direction when several are on. The panel has no
+  horizontal scrollbar, so both adapt to its width: a button that does not fit starts
+  a new line, and the list puts time and "select" first, then the name and the track,
+  clipped when they do not fit (full text in the tooltip; the track column gets what
+  the longest name leaves, at least a third of the space). `reader::RelatedSearch`
+  (`related.hpp`) computes the transitive closure
   over two kinds of edges: nesting on a track (ancestors precede, descendants follow)
   and flow arrows (in `flow_chain` order the previous bound point's zone precedes, the
   next one follows; points whose zone is not retained are skipped, so the chain stays
@@ -1075,7 +1080,9 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   name list is rebuilt on data changes, at once while that takes < 1 ms, else at most
   every max(500 ms, 20 × its cost), and only while the panel is open.
 * **Details**: hover tooltip (name, duration, track, level, args, flows, file:line);
-  selection panel; statistics per name over visible/selected range with filter;
+  selection panel (details left, arguments and flows right; the divider between them
+  is draggable, double-click resets it to follow the panel width); statistics per
+  name over visible/selected range with filter;
   message log with filter and click-to-jump; find zone by name (searches 200 ms after
   the last edit of the query or at once on Enter / a changed option; the scan runs
   3 ms per frame, so a restart per keystroke never stalls the UI; results sortable by
