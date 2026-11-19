@@ -15,6 +15,7 @@
 #include <svkt/coro.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cinttypes>
@@ -596,10 +597,25 @@ TEST_CASE("property: cross-thread fibers - orphans only from other threads' reco
             if (sleep_ms) std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
         }
     };
+    // Overload losses (DESIGN 1.8, residual 5): this tiny pool is overrun by three hoppers on a
+    // loaded machine (one CPU: thousands of chunk drops per snapshot interval). A FiberEnd can then
+    // be lost while older records of its fiber stay: not written for lack of a chunk
+    // (fiber_meta_lost), lost mid-demotion (events_lost_demote), or in a younger tier's chunk dropped while the older
+    // records wait in the next tier's demotion chunk, which an overload drop does not take
+    // (chunks_dropped). A same-thread orphan is a failure only if none of these counters moved
+    // after its fiber was destroyed.
+    auto overload_losses = [] {
+        const sd::Global& gg = *sd::G();
+        return std::array<uint64_t, 3>{gg.fiber_meta_lost.load(), gg.events_lost_demote.load(),
+                                       gg.chunks_dropped.load()};
+    };
+    const std::array<uint64_t, 3> loss0 = overload_losses();
+    std::vector<std::array<uint64_t, 3>> loss_at_copy;  // [i]: read before snapshot i's destroyer copy
+    std::map<uint64_t, size_t> first_listed;            // dead fiber -> first snapshot whose copy lists it
     std::vector<std::thread> ths;
     for (int i = 0; i < 3; ++i) ths.emplace_back(worker, i, 0);
     ths.emplace_back(worker, 3, 20);  // a sparse thread
-    uint64_t same_thread_orphans = 0, cross_orphans = 0, rescued = 0, dead_refs = 0, snaps = 0;
+    uint64_t same_thread_orphans = 0, overload_orphans = 0, cross_orphans = 0, rescued = 0, dead_refs = 0, snaps = 0;
     double max_snap_ms = 0;
     const auto t_start = std::chrono::steady_clock::now();
     // at least 3 s and 10 snapshots (sanitizer builds are slow), at most 60 s
@@ -607,14 +623,18 @@ TEST_CASE("property: cross-thread fibers - orphans only from other threads' reco
         const auto el = std::chrono::steady_clock::now() - t_start;
         if ((el >= std::chrono::seconds(3) && snaps >= 10) || el >= std::chrono::seconds(60)) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        const size_t si = loss_at_copy.size();
+        loss_at_copy.push_back(overload_losses());
         std::map<uint64_t, uint64_t> destroyer;
         {
             std::lock_guard<std::mutex> lk(pool.mu);
             destroyer = pool.destroyer;
         }
+        for (const auto& kv : destroyer) first_listed.emplace(kv.first, si);
         sd::Snapshot s;
         const auto s0 = std::chrono::steady_clock::now();
         REQUIRE(sd::take_snapshot(s));
+        const std::array<uint64_t, 3> loss_now = overload_losses();
         max_snap_ms = std::max(
             max_snap_ms, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s0).count());
         ++snaps;
@@ -637,17 +657,29 @@ TEST_CASE("property: cross-thread fibers - orphans only from other threads' reco
                 ++rescued;
                 continue;
             }
-            if (kv.second.count(destroyer[kv.first])) ++same_thread_orphans;
-            else ++cross_orphans;
+            if (!kv.second.count(destroyer[kv.first])) {
+                ++cross_orphans;
+                continue;
+            }
+            // Destroyed after the destroyer copy of the snapshot before the one that first listed
+            // it, so after that snapshot's loss reading (or before the first snapshot: loss0).
+            const size_t fl = first_listed[kv.first];
+            const std::array<uint64_t, 3>& base = fl == 0 ? loss0 : loss_at_copy[fl - 1];
+            if (loss_now != base) ++overload_orphans;
+            else ++same_thread_orphans;
         }
     }
     stop = true;
     for (auto& t : ths) t.join();
+    const std::array<uint64_t, 3> loss_end = overload_losses();
     MESSAGE(
         "snapshots " << snaps << " (longest " << max_snap_ms << " ms), referenced dead fibers " << dead_refs
                      << ", cross-thread orphans " << cross_orphans << " ("
                      << (dead_refs ? 100.0 * static_cast<double>(cross_orphans) / static_cast<double>(dead_refs) : 0.0)
-                     << "%), table rescue " << rescued);
+                     << "%), table rescue " << rescued << ", same-thread orphans after overload losses "
+                     << overload_orphans << " (FiberEnds lost " << loss_end[0] - loss0[0]
+                     << ", records lost mid-demotion " << loss_end[1] - loss0[1] << ", chunks dropped "
+                     << loss_end[2] - loss0[2] << ")");
     CHECK(dead_refs > 100);
     CHECK(same_thread_orphans == 0);
 }

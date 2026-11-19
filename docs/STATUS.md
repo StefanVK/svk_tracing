@@ -100,7 +100,8 @@ See section 7 (final verification log) for the numbers of the last run.
    list of exited slots. (App threads can still park in these rare paths.)
 6. `BlockSeries` (instants/messages/frames/counters) still tolerance-dedupes across ingests
    of one session (flows were fixed with epochs). Fix: epoch in the item padding.
-7. Producer may lose a FiberEnd (no slot / no chunk: `fiber_meta_lost`), cross-thread
+7. Producer may lose a FiberEnd (no slot / no chunk: `fiber_meta_lost`; under pool overload
+   also mid-demotion or with a younger tier's dropped chunk, see DESIGN 1.8 residual 5), cross-thread
    fiber destruction has a small skew residual (0% idle, ~1.3% under heavy WSL contention);
    a static `Fiber` destroyed at DLL detach may take `PoolMutex::lock()` (hazard if a killed
    thread holds it).

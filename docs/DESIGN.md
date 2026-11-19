@@ -669,8 +669,13 @@ exports so they never stall streaming.
     deterministically, cross-thread destroy has a skew residual (a record from thread A
     can be emitted before B's FiberEnd is visible; measured 0% unloaded, 1.3% under heavy
     WSL contention); (5) other residuals: FiberEnd lost when there is no slot or chunk
-    (`fiber_meta_lost`), fibers living entirely within one snapshot window, and PROTOCOL
-    4 only says producers SHOULD (not MUST) send TrackEnd for them.
+    (`fiber_meta_lost`), and under pool overload also without that counter while older
+    records of its fiber stay: lost mid-demotion (`events_lost_demote`), or in a younger
+    tier's chunk that an overload drop (`reclaim_drop`, `chunks_dropped`) takes while the
+    older records wait in the next tier's demotion chunk, which overload drops never take
+    (the thread's `t_lost` covers both, so TierCoverage does not claim that span); fibers
+    living entirely within one snapshot window, and PROTOCOL 4 only says producers SHOULD
+    (not MUST) send TrackEnd for them.
 * The `Fiber` object owns its own context (depth counter, open-zone stack).
   `SVKT_FIBER_ZONE(f, "read")` records on f's track using f's depth and never
   touches TLS — correct across any suspension and thread hop. Declare the Fiber as
