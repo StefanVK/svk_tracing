@@ -113,6 +113,7 @@ private:
     void draw_track_filter();
     void draw_bottom_panel();
     void draw_selection_panel();
+    void draw_related_bar(const reader::ZoneRef& ref);
     void draw_related_list(const reader::ZoneRef& ref);
     void draw_stats_panel();
     void draw_messages_panel();

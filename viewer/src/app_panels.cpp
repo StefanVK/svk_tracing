@@ -80,6 +80,7 @@ void App::draw_selection_panel() {
     ImGui::BeginChild("##sel_left", ImVec2(std::max(fs * 26, ImGui::GetContentRegionAvail().x * 0.45f), 0));
     ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(col32(mix_rgb(model_.zone_color(zc), 0xffffff, 0.3f))), "%.*s",
                        int(name.size()), name.data());
+    draw_related_bar(ref);  // at the top: used often, and the details below can be long
     if (ImGui::BeginTable("##props", 2, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg)) {
         auto row = [](const char* k, const std::string& v) {
             ImGui::TableNextRow();
@@ -254,18 +255,16 @@ void App::draw_selection_panel() {
 
 // Related zones of the selection, like the preceding / following events of Chrome's trace viewer: a button per
 // direction shows the count (updating while the search runs) and toggles the highlight in the timeline; the
-// highlighted direction is listed below in time order.
-void App::draw_related_list(const ZoneRef& ref) {
+// highlighted directions are listed in time order by draw_related_list, below the zone's details.
+void App::draw_related_bar(const ZoneRef& ref) {
     Timeline& tl = timeline_;
     static const char* const kLabel[] = {"preceding", "following", "all connected"};
-    static const char* const kTag[] = {"prec", "fol", "conn"};
     static const char* const kHelp[] = {"Ancestors, zones with a flow arrow into it, and so on transitively.",
                                         "Descendants, zones its flow arrows lead to, and so on transitively.",
                                         "Everything reachable through nesting and flow arrows in either direction."};
     // The counts shown here are what starts the searches (Connected only when highlighted).
     tl.request_related(RelatedDirection::Preceding);
     tl.request_related(RelatedDirection::Following);
-    ImGui::Separator();
     ImGui::TextDisabled("Related");
     const unsigned mask = tl.related_mask();
     for (int k = 0; k < 3; ++k) {
@@ -307,7 +306,15 @@ void App::draw_related_list(const ZoneRef& ref) {
         ImGui::SetTooltip(
             "While tracks are arranged, show only them (O). Stays on for later arrangements; jumping to\n"
             "a zone on another track (Find, related list) turns it off.");
+}
+
+void App::draw_related_list(const ZoneRef& ref) {
+    Timeline& tl = timeline_;
+    static const char* const kTag[] = {"prec", "fol", "conn"};
+    const unsigned mask = tl.related_mask();
     if (!mask) return;
+    ImGui::Separator();
+    ImGui::TextDisabled("Related zones");
     // The highlighted directions merged into one list in time order (a zone found in several directions is listed
     // once, under the first of preceding / following / connected). Rebuilt for a new result or new stream offsets,
     // and while a search grows at most every 250 ms.

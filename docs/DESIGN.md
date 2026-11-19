@@ -960,7 +960,8 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
 * **Flows**: arrows for the hovered/selected zone's flows (also across processes);
   toggle "all flows in view".
 * **Related zones** (like Chrome's preceding / following events): the Selection panel
-  shows how many zones precede, follow or are connected to the selected zone. Each
+  shows, right under the zone name, how many zones precede, follow or are connected to
+  the selected zone (the list of highlighted zones stays below the zone's details). Each
   of the three buttons toggles a highlight (outlines in its own color: preceding cyan,
   following orange, connected violet, plus every flow chain involved); any combination
   can be on, and it stays on for later selections, which re-run the highlighted
