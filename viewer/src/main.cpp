@@ -46,6 +46,8 @@ struct Options {
     std::string focus;
     bool have_focus = false;
     double view_a = -1, view_b = -1;
+    float mouse_x = 0, mouse_y = 0;  // --mouse: where the mouse rests in a screenshot
+    bool have_mouse = false;
     std::string tab;
     bool discovery = true, multicast = true;
     double ingest_budget_ms = 6.0;
@@ -87,7 +89,9 @@ void usage() {
         "     --view A:B             view fractions of the whole range (e.g. 0.4:0.41)\n"
         "     --focus [NAME]         zoom to a zone (with args) whose name contains NAME, select and hover it\n"
         "     --tab NAME             bottom panel tab: selection|statistics|messages|find|log\n"
-        "     --flows                enable 'all flows in view'\n"
+        "     --mouse X,Y            rest the mouse at this pixel (instead of on the --focus zone), long enough\n"
+        "                            for the tooltip there to show\n"
+        "     --flows               enable 'all flows in view'\n"
         "     --related prec|fol|both|all  with --focus: highlight its preceding / following / both / connected\n"
         "                            zones and fit the view to them\n"
         "     --arrange              with --focus: arrange the tracks of its related zones (the --related\n"
@@ -226,6 +230,13 @@ bool parse_args(int argc, char** argv, Options& o) {
                              static_cast<unsigned long long>(SIZE_MAX >> 20));
                 return false;
             }
+        } else if (a == "--mouse") {
+            const char* v = next("--mouse");
+            if (!v || std::sscanf(v, "%f,%f", &o.mouse_x, &o.mouse_y) != 2) {
+                std::fprintf(stderr, "invalid --mouse (expected X,Y in pixels)\n");
+                return false;
+            }
+            o.have_mouse = true;
         } else if (a == "--wait") {
             const char* v = next("--wait");
             if (!v) return false;
@@ -645,11 +656,18 @@ int run_screenshot(GLFWwindow* window, App& app, const Options& o) {
         std::fprintf(stderr, "screenshot: cannot create an offscreen framebuffer\n");
         return 1;
     }
-    for (int i = 0; i < 40; ++i) {
-        if (focus.valid() && tl.screen_pos_of(focus, mouse)) have_mouse = true;
+    // --mouse: the mouse rests at the given pixel, for longer than the tooltip delay (ImGui measures it in real time).
+    if (o.have_mouse) {
+        mouse = ImVec2(o.mouse_x, o.mouse_y);
+        have_mouse = true;
+    }
+    const uint64_t t_rest = monotonic_ns();
+    auto resting = [&] { return o.have_mouse && monotonic_ns() - t_rest < 800000000ull; };
+    for (int i = 0; i < 40 || resting(); ++i) {
+        if (!o.have_mouse && focus.valid() && tl.screen_pos_of(focus, mouse)) have_mouse = true;
         render_frame(window, app, have_mouse ? &mouse : nullptr, &target, o.width, o.height);
         // Keep rendering while background jobs (statistics, messages) are still running, up to a bound.
-        if (i >= 8 && !app.stats_job().running() && !app.message_index().building() && !tl.animating() &&
+        if (i >= 8 && !resting() && !app.stats_job().running() && !app.message_index().building() && !tl.animating() &&
             !tl.related_busy())
             break;
     }

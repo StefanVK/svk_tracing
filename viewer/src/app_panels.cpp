@@ -37,6 +37,17 @@ void headers_row(std::initializer_list<const char*> tips) {
     }
 }
 
+// Tooltip of a time shown in seconds from the origin: its wall clock (Timeline::wall_clock_tip), below `lead` if
+// given. `hovered`: the item or table cell showing the time has been hovered long enough for a tooltip
+// (ImGuiHoveredFlags_ForTooltip); the text is only built then. `stream`: what the time belongs to.
+void time_tooltip(bool hovered, const Timeline& tl, uint32_t stream, int64_t t_timeline, int frac_digits,
+                  const char* lead = nullptr) {
+    if (!hovered) return;
+    const std::string wall = tl.wall_clock_tip(stream, t_timeline, frac_digits);
+    if (lead) ImGui::SetTooltip("%s\n%s", lead, wall.c_str());
+    else ImGui::SetTooltip("%s", wall.c_str());
+}
+
 }  // namespace
 
 void App::draw_bottom_panel() {
@@ -119,21 +130,25 @@ void App::draw_selection_panel() {
                        int(name.size()), name.data());
     draw_related_bar(ref);  // at the top: used often, and the details below can be long
     if (ImGui::BeginTable("##props", 2, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg)) {
-        // A tooltip, when given, explains the row: shown over its name and its value.
+        // A tooltip, when given, explains the row: shown over its name and its value. Returns whether the name or
+        // the value is hovered long enough for a tooltip (for rows that build theirs only then).
         auto row = [](const char* k, const std::string& v, const char* tip = nullptr) {
             ImGui::TableNextRow();
             ImGui::TableNextColumn();
             ImGui::TextDisabled("%s", k);
+            bool hovered = ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip);
             if (tip) ImGui::SetItemTooltip("%s", tip);
             ImGui::TableNextColumn();
             ImGui::TextUnformatted(v.c_str());
+            hovered = hovered || ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip);
             if (tip) ImGui::SetItemTooltip("%s", tip);
+            return hovered;
         };
         static constexpr const char* kTimeTip = "Time from the origin (the first event on the timeline).";
         row("duration", open ? "open (running " + format_duration_precise(sat_sub(e, b)) + ")"
                              : format_duration_precise(zc.duration()));
-        row("begin", format_axis_time(sat_sub(b, tl.origin()), 1), kTimeTip);
-        if (!open) row("end", format_axis_time(sat_sub(e, tl.origin()), 1), kTimeTip);
+        time_tooltip(row("begin", format_axis_time(sat_sub(b, tl.origin()), 1)), tl, t.stream, b, 9, kTimeTip);
+        if (!open) time_tooltip(row("end", format_axis_time(sat_sub(e, tl.origin()), 1)), tl, t.stream, e, 9, kTimeTip);
         // Wall clock of the begin, from this producer's own clock samples (what its machine's clock said).
         if (int64_t wall = 0; s.wall_clock_ns(zc.begin, wall)) {
             row("wall clock", tl.format_wall(wall, 6));
@@ -309,6 +324,8 @@ void App::draw_selection_panel() {
                                     tl.track_label(rp.track).c_str());
                         ImGui::TableNextColumn();
                         ImGui::TextDisabled("%s", format_axis_time(sat_sub(rp.t_timeline, tl.origin()), 1000).c_str());
+                        time_tooltip(ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip), tl, rp.stream, rp.t_timeline,
+                                     6, "Time of this point from the origin.");
                         ImGui::TableNextColumn();
                         if (rp.bound) {
                             const Zone* bz = model_.resolve(rp.zone);
@@ -534,6 +551,8 @@ void App::draw_related_list(const ZoneRef& ref) {
             }
             ImGui::TableNextColumn();
             ImGui::TextDisabled("%s", c.time.c_str());
+            time_tooltip(ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip), tl, model_.track(row.ref.track).stream,
+                         row.begin_tl, 6, "Begin of the zone, from the origin.");
             ImGui::TableNextColumn();
             if (ImGui::SmallButton("select")) tl.select(row.ref, true);
             ImGui::SetItemTooltip("Select it and inspect it here (this list then follows the new selection).");
@@ -734,7 +753,9 @@ void App::draw_messages_panel() {
         ImGui::TableSetupColumn("Level", ImGuiTableColumnFlags_WidthFixed, fs * 5);
         ImGui::TableSetupColumn("Message", ImGuiTableColumnFlags_WidthStretch);
         headers_row(
-            {"Time from the origin. Click a row to show that moment in the timeline.", nullptr, nullptr, nullptr});
+            {"Time from the origin (hover a time for its wall clock).\n"
+             "Click a row to show that moment in the timeline.",
+             nullptr, nullptr, nullptr});
         ImGuiListClipper clip;
         clip.Begin(static_cast<int>(rows.size()));
         while (clip.Step()) {
@@ -756,7 +777,11 @@ void App::draw_messages_panel() {
                     timeline_.center_on(t_tl, true);
                     timeline_.flash_time(t_tl);
                 }
+                // The row is one item (the selectable spans it): over the Time column it shows the wall clock, over
+                // the others the whole text of a message that is cut off.
                 const bool row_hovered = ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip);
+                const bool time_hovered = row_hovered && ImGui::TableGetHoveredColumn() == 0;
+                time_tooltip(time_hovered, timeline_, r.stream, t_tl, 6);
                 ImGui::PopID();
                 ImGui::TableNextColumn();
                 ImGui::TextDisabled("%s / %s", s.info.process_name.c_str(), timeline_.track_label(m.track).c_str());
@@ -772,7 +797,7 @@ void App::draw_messages_panel() {
                 if (m.color) ImGui::PopStyleColor();
                 // A message longer than its column (or with several lines) is cut off: the whole text on hover.
                 const ImVec2 tsz = ImGui::GetItemRectSize();
-                if (row_hovered && (tsz.x > ImGui::GetContentRegionAvail().x || tsz.y > fs * 1.5f)) {
+                if (row_hovered && !time_hovered && (tsz.x > ImGui::GetContentRegionAvail().x || tsz.y > fs * 1.5f)) {
                     ImGui::BeginTooltip();
                     ImGui::PushTextWrapPos(fs * 50);
                     ImGui::TextUnformatted(text.data(), text.data() + text.size());
@@ -879,7 +904,8 @@ void App::draw_find_panel() {
         ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch | ImGuiTableColumnFlags_NoSort);
         ImGui::TableSetupColumn("Process / track", ImGuiTableColumnFlags_WidthStretch | ImGuiTableColumnFlags_NoSort);
         headers_row({"Click a row to select the zone and zoom to it.",
-                     "Time from the origin. Click to sort by time (again: latest first).",
+                     "Time from the origin (hover a time for its wall clock).\n"
+                     "Click to sort by time (again: latest first).",
                      "Click to sort by duration (again: shortest first).", nullptr, nullptr});
         // hits are sorted by begin; the display order is an index sorted by the header's sort spec (stable, so
         // equal durations stay in time order).
@@ -931,6 +957,11 @@ void App::draw_find_panel() {
                     timeline_.select(h.ref, true);
                     timeline_.zoom_to_zone(h.ref, true);
                 }
+                // The row is one item (the selectable spans it): the wall clock shows over the Begin column only.
+                time_tooltip(ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip) && ImGui::TableGetHoveredColumn() == 1,
+                             timeline_,
+                             h.ref.track < model_.tracks().size() ? model_.track(h.ref.track).stream : UINT32_MAX,
+                             h.begin_tl, 6);
                 ImGui::PopID();
                 ImGui::TableNextColumn();
                 ImGui::TextUnformatted(format_timestamp(sat_sub(h.begin_tl, timeline_.origin())).c_str());

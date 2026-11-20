@@ -1303,7 +1303,12 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   Things that belong to no stream (ruler, cursor) use `TraceModel::timeline_wall_clock_ns`:
   the first stream with clock samples, else the consumer's own clock (the timeline is its
   monotonic clock). The Selection panel shows the zone's begin by its own stream's clock
-  (hover: UTC, whose clock). The ruler hover shows local time and UTC; right-click on the
+  (hover: UTC, whose clock). Every time the bottom panels show in seconds from the origin
+  (Selection begin / end, flow points, related zones, Messages "Time", Find "Begin") has
+  a tooltip with its wall clock in local time and UTC and whose clock that is
+  (`Timeline::wall_clock_tip`): the clock of the stream the time belongs to, else as for
+  the ruler. In Messages and Find a row is one item, so the tooltip is tied to the hovered
+  column. The ruler hover shows local time and UTC; right-click on the
   ruler (or View > Time axis, `--time-axis seconds|local|utc`) switches its labels from
   seconds-from-origin to wall clock, local or UTC: ticks fall on clock boundaries (1/2/5 x
   10^k below a second, then 1 2 5 10 15 30 s / min, 1 2 3 6 12 h, days), below a second
@@ -1317,7 +1322,8 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   frames while sweeping zoom/pan, print frame-time percentiles, exit non-zero on
   failure. `--open file.svkt`, `--connect host:port` command-line options.
   `--screenshot out.png` renders offscreen (FBO) after loading and writes a PNG
-  (`--focus NAME` selects and hovers a zone, `--flows`, `--view A:B`, `--tab`,
+  (`--focus NAME` selects and hovers a zone, `--mouse X,Y` rests the mouse at a pixel
+  until the tooltip there shows, `--flows`, `--view A:B`, `--tab`,
   `--related prec|fol|both|all` highlights the focused zone's related zones and fits
   the view to them, `--arrange` arranges their tracks, `--time-axis local` labels the
   ruler with the wall clock).

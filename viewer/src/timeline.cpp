@@ -665,6 +665,24 @@ std::string Timeline::format_wall(int64_t wall_ns, int frac_digits, unsigned fie
     return reader::format_wall_clock(wall_ns, tz, frac_digits, fields);
 }
 
+std::string Timeline::wall_clock_tip(uint32_t stream, int64_t t_timeline, int frac_digits) const {
+    int64_t wall = 0;
+    std::string whose;
+    const Stream* s = stream < m_.streams().size() ? &m_.stream(stream) : nullptr;
+    if (s && s->wall_clock_ns(s->to_local(t_timeline), wall)) {
+        whose = "clock of " + (s->info.host_name.empty() ? s->display_name() : s->info.host_name);
+    } else {
+        uint32_t other = UINT32_MAX;
+        wall = m_.timeline_wall_clock_ns(t_timeline, &other);
+        whose = other == UINT32_MAX
+                    ? std::string("this viewer's clock: no clock samples loaded")
+                    : "clock of " + m_.stream(other).display_name() + ": its own process sent no clock samples";
+    }
+    std::string out = "wall clock (approx.)\n  ";
+    if (const int32_t tz = local_utc_offset_s(wall); tz != 0) out += format_wall_clock(wall, tz, frac_digits) + "\n  ";
+    return out + format_wall_clock(wall, 0, frac_digits) + "\n(" + whose + ")";
+}
+
 void Timeline::flash_time(int64_t t) {
     flash_t_ = t;
     flash_until_ns_ = monotonic_ns() + 1500000000ull;

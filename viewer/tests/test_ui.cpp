@@ -1635,3 +1635,36 @@ TEST_CASE("headless UI: revealing a zone shows its hidden process; reveal withou
     CHECK(on_screen(zfib));
     CHECK(draw_data_finite());
 }
+
+TEST_CASE("headless UI: wall-clock tooltip text of a time (Timeline::wall_clock_tip)") {
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    const Timeline& tl = app.timeline();
+    // Nothing loaded: the viewer's own clock, and it says so.
+    CHECK(tl.wall_clock_tip(0, 0, 3).find("(this viewer's clock: no clock samples loaded)") != std::string::npos);
+
+    SynthOptions so;
+    so.zones = 2000;
+    so.streams = 3;
+    so.threads = 2;
+    app.add_synthetic(so);
+    load(app);
+    const TraceModel& m = app.model();
+    REQUIRE(m.streams().size() == 3);
+    const Stream& s = m.stream(2);  // the synthetic stream on host "edge-box"
+    const int64_t local = s.first_ns() + 1234567;
+    int64_t wall = 0;
+    REQUIRE(s.wall_clock_ns(local, wall));
+    // The stream's own clock: local time (unless the viewer's zone is UTC), then UTC, then whose clock.
+    const int32_t tz = local_utc_offset_s(wall);
+    std::string want = "wall clock (approx.)\n  ";
+    if (tz != 0) want += format_wall_clock(wall, tz, 6) + "\n  ";
+    want += format_wall_clock(wall, 0, 6) + "\n(clock of edge-box)";
+    CHECK(tl.wall_clock_tip(2, s.to_timeline(local), 6) == want);
+    // Not a stream: the first stream with clock samples, named.
+    const std::string other = tl.wall_clock_tip(UINT32_MAX, s.to_timeline(local), 3);
+    CHECK(other.find("(clock of " + m.stream(0).display_name() + ": ") != std::string::npos);
+    CHECK(other.find(" UTC\n") != std::string::npos);
+}

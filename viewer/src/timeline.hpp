@@ -188,6 +188,11 @@ public:
     // Wall-clock text in the zone chosen by settings.time_axis (UTC for Utc, else the viewer's local time zone),
     // e.g. "2026-11-17 14:03:21.482 +01:00".
     std::string format_wall(int64_t wall_ns, int frac_digits, unsigned fields = reader::kWallAll) const;
+    // Tooltip text for a time shown in seconds from the origin: the approximate wall clock at timeline time
+    // `t_timeline` of something that belongs to `stream`, in the viewer's local time zone and in UTC (once if they
+    // are the same), and whose clock it is. That stream's own clock samples are used; if it has none (or the index
+    // is not a stream), TraceModel::timeline_wall_clock_ns: another stream's samples, else the viewer's clock.
+    std::string wall_clock_tip(uint32_t stream, int64_t t_timeline, int frac_digits) const;
     const Hover& hover() const { return hover_; }
     // Screen position of the centre of a zone as drawn in the last frame (false if its row was not laid out).
     bool screen_pos_of(const reader::ZoneRef& ref, ImVec2& out) const;

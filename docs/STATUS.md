@@ -493,6 +493,20 @@ log).
 
 ## 6. Change log, newest first
 
+### 2026-11-20: viewer, wall clock in the tooltip of every time shown in seconds
+
+* Resting the mouse on a time in the bottom panels shows its wall clock (local time and UTC, and
+  whose clock): Selection "begin" / "end", the points of a flow, the related zones list, the
+  Time column of Messages and the Begin column of Find (`Timeline::wall_clock_tip`, DESIGN 4
+  "Wall clock"). The clock is the one of the stream the time belongs to; a stream without clock
+  samples falls back to the ruler's clock and says so.
+* `--screenshot` got `--mouse X,Y`: the mouse rests at that pixel long enough for the tooltip
+  there, so tooltips can be checked without a display.
+* Verified: warning-clean Windows build, `svkt_viewer_tests` 38/38 (new: the tooltip text), and
+  `--mouse` screenshots of the Selection rows, a flow point, the related list and Messages. Not
+  checked: the Find table (no screenshot option runs a search; same mechanism as Messages), by
+  hand, on Linux.
+
 ### 2026-11-20: viewer, "Threads and fibers" list fills the Sources panel
 
 * The names list shows all names when they fit, else extends to the bottom of the Sources panel
@@ -683,7 +697,7 @@ Second fix round (every re-review finding; patches applied after the first merge
   thousands of fibers per group is O(n log n) per re-pack (rate-limited).
 * Arrange: hide the unrelated tracks while arranged (partly: "only these"); keep the arrangement
   in sync with the selection (an option); order processes too.
-* Wall clock: wall clock in zone hover tooltips and in the flow / message tables; per-tick
+* Wall clock: wall clock in the timeline's zone hover tooltips; per-tick
   wall-clock offsets so a step inside the view bends the ruler; persisting the time-axis choice.
 * Track filter: persisting the filter (the viewer has no settings file yet); grouping thread names
   by pattern (`worker_2`, `worker_4` -> `worker_#`); a zone-name / duration / level filter that
@@ -694,7 +708,8 @@ Second fix round (every re-review finding; patches applied after the first merge
   most every max(100 ms, 20 x their cost), so rows lag behind a fast pan. The flow panel's "go"
   buttons only centre the time axis.
 * Related zones: a live session with the panel open (the refresh path is only unit-reasoned).
-* Hand checks that tests cannot do (mouse): hovering tooltips, the name click in the related list,
+* Hand checks that tests cannot do (mouse): hovering tooltips (a resting mouse can be
+  screenshotted: `--screenshot ... --mouse X,Y`), the name click in the related list,
   drag / double-click / hover delay, the user's real trace; viewer features are otherwise covered
   on Linux by the CI Linux job (viewer tests and selftest under Xvfb) and the Docker run of
   2026-11-19.
