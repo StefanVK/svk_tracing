@@ -45,12 +45,13 @@ share a time base:
 |----------|---------------------|
 | C/C++ on Windows | `QueryPerformanceCounter` c, frequency f: `(c / f) * 1e9 + (c % f) * 1e9 / f` (integer math) — use QPC directly, not a `std::chrono` implementation detail |
 | C/C++ on Linux | `clock_gettime(CLOCK_MONOTONIC)` |
-| Python (all platforms) | `time.perf_counter_ns()` (QPC-based on Windows with the same integer formula; CLOCK_MONOTONIC on Linux). NOT `time.monotonic_ns()` |
+| Python (all platforms) | `time.perf_counter_ns()` (QPC-based on Windows with the same integer formula; CLOCK_MONOTONIC on Linux). NOT `time.monotonic_ns()`. On Windows it is system-wide only from Python 3.10; 3.8 / 3.9 subtract the QPC value read at interpreter start, so there the Python client reports `perf_counter_ns() + offset`, the offset to QPC being measured once at import (ticks stay `perf_counter_ns()`). That offset can only be bracketed, not read: it is accurate to about 200 ns (half the measured bracket, rounded up to the 100 ns QPC period), so such a process may be that far off against other processes of the host |
 
 `realtime_ns` = wall clock, ns since Unix epoch.
 
 A producer with no faster tick source uses `monotonic_ns` as ticks with
-`ns_per_tick = 1.0` (the Python client does this). The C++ library uses `rdtsc`
+`ns_per_tick = 1.0` (the Python client does this; on Windows with Python 3.8 / 3.9
+its ticks differ from `monotonic_ns` by the constant offset above). The C++ library uses `rdtsc`
 when an invariant TSC is available.
 
 ### 2.2 ClockSync samples
@@ -65,7 +66,8 @@ one per 100 ms for the last minute + one per 10 s for the last hour + one per
 minute in a 1024-entry ring). On connect and in every snapshot file, **all
 retained samples** are sent before any event data. While streaming, a new
 sample is sent at least once per second; producers whose ticks are not the
-monotonic clock SHOULD send one every 100 ms (the C++ library does).
+monotonic clock SHOULD send one every 100 ms (the C++ library does, and so does
+the Python client on Windows with Python 3.8 / 3.9, 2.1).
 
 Why the density matters: the tick rate is *not* constant against
 `monotonic_ns` — NTP slews CLOCK_MONOTONIC (≤ 500 ppm), and WSL2 was measured
@@ -84,9 +86,12 @@ until a covering `ClockSync` arrives, and map them by interpolation then; on
 HistoryEnd, Goodbye, end of input or after a short bounded wait (the reader
 library uses 250 ms) they are mapped by extrapolation. Streams whose ticks are
 monotonic ns (`ns_per_tick` 1 and samples with `ticks == monotonic_ns`, e.g. the
-Python client) map exactly and need not wait. Files recorded by a consumer
-(`svkt capture`) contain the live interleaving of samples and events and are
-read the same way.
+Python client, except on Windows with Python 3.8 / 3.9, 2.1) map exactly and need
+not wait. A stream whose ticks differ from monotonic ns by a constant (the
+Python client on Windows with Python 3.8 / 3.9) is held back like any other
+until its next sample, at most about 100 ms with the 100 ms cadence above.
+Files recorded by a consumer (`svkt capture`) contain the live interleaving of
+samples and events and are read the same way.
 
 ### 2.3 Cross-stream alignment
 

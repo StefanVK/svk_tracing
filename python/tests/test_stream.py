@@ -2,11 +2,13 @@
 
 import socket
 import struct
+import sys
 import threading
 import time
 import unittest
 
 import svkt
+from svkt import _clock
 from svkt import _proto as P
 from helpers import TracerTestCase
 from svkt_decoder import Consumer
@@ -47,11 +49,12 @@ class StreamTests(TracerTestCase):
         caps = h["capabilities"]
         for bit in (P.CAP_PING_PONG, P.CAP_OPEN_ZONES, P.CAP_SET_STREAM_LEVEL, P.CAP_SAVE_REQUEST):
             self.assertTrue(caps & bit)
-        # clock samples are sorted and ticks == monotonic_ns (ns_per_tick 1)
+        # clock samples are sorted and ticks + MONO_OFFSET == monotonic_ns
+        # (ns_per_tick 1; the offset is 0 except on Windows with Python < 3.10)
         ticks = [s[0] for s in c.model.clock]
         self.assertEqual(ticks, sorted(ticks))
         for t, mono, real in c.model.clock:
-            self.assertEqual(t, mono)
+            self.assertEqual(t + _clock.MONO_OFFSET, mono)
             self.assertGreater(real, 1_500_000_000 * 10**9)
         z = c.model.zones("before_connect")
         self.assertEqual(len(z), 1)
@@ -62,6 +65,33 @@ class StreamTests(TracerTestCase):
         # history reports coverage of the current thread's tier 0
         self.assertTrue(any(cv["source_track"] == z[0]["track"] and cv["tier"] == 0
                             for cv in c.model.coverage))
+
+    def test_clock_sync_cadence_follows_tick_identity(self):
+        # PROTOCOL 2.2: a sample per second while ticks are the monotonic clock
+        # (consumers need not wait); one per 100 ms when they are not (Windows,
+        # Python 3.8 / 3.9: ticks + MONO_OFFSET == monotonic_ns), so a live
+        # consumer holds events back at most about 100 ms.
+        real = _clock.MONO_OFFSET
+        self.addCleanup(setattr, _clock, "MONO_OFFSET", real)
+        if sys.platform == "win32" and sys.version_info < (3, 10):
+            self.assertNotEqual(real, 0)
+        self.assertEqual(_clock.ClockLog().interval_ns, 1_000_000_000 if real == 0 else 100_000_000)
+        for offset in (0, real or 358_775_259_540_200):
+            _clock.MONO_OFFSET = offset
+            self.restart()
+            self.assertEqual(svkt._core.current_tracer().clock.interval_ns,
+                             1_000_000_000 if offset == 0 else 100_000_000)
+            c = self.connect()
+            self.assertTrue(c.wait_for(history_done))
+            n0 = len(c.model.clock)
+            c.wait_for(lambda m: False, timeout=1.2, ping_every=0.3)
+            live = len(c.model.clock) - n0
+            if offset == 0:
+                self.assertLessEqual(live, 3, "identity ticks: one sample per second")
+            else:
+                self.assertGreaterEqual(live, 5, "non-identity ticks: one sample per 100 ms")
+            self.assertTrue(all(mono - ticks == offset for ticks, mono, _r in c.model.clock))
+            c.close()
 
     def test_live_events_and_clock_sync(self):
         c = self.connect()
@@ -145,8 +175,8 @@ class StreamTests(TracerTestCase):
         after = time.perf_counter_ns()
         p = c.model.pongs[0]
         self.assertEqual((p["token"], p["consumer_ns"]), (0xDEADBEEF, 12345))
-        self.assertTrue(before <= p["monotonic_ns"] <= after)
-        self.assertEqual(p["ticks"], p["monotonic_ns"])
+        self.assertTrue(before <= p["ticks"] <= after)
+        self.assertEqual(p["ticks"] + _clock.MONO_OFFSET, p["monotonic_ns"])
 
     def test_open_zones(self):
         entered = threading.Event()

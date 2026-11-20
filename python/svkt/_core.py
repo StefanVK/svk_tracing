@@ -46,8 +46,9 @@ Concurrency model
   thread that owns the context (the OS thread for a thread context, the event
   loop thread for an asyncio-task fiber). The server thread only *reads* the
   open-zone stacks, by taking a list slice (atomic in CPython). A zone that
-  ends on another thread only adds its key to the owner's ``xend`` set; the
-  owner pops such zones off its stack at its next zone begin.
+  ends on another thread (or, for a fiber, in another task or a plain loop
+  callback) only adds its key to the owner's ``xend`` set; the owner pops such
+  zones off its stack at its next zone begin.
 """
 
 import asyncio
@@ -269,9 +270,10 @@ class _TracerLock(_RLockBase):
 class Ctx:
     """An execution context: an OS thread or an asyncio task (fiber).
 
-    ``depth`` and ``open`` are only mutated by the owning thread (``ident``).
+    ``depth`` and ``open`` are only mutated by the owner: the thread
+    (``ident``), and for a fiber only while its task (``task_ref``) runs.
     ``xend`` holds (depth, t_begin) keys of this context's zones that were ended
-    on another thread (added by that thread, consumed by the owner)."""
+    by a non-owner (added by it, consumed by the owner)."""
     __slots__ = ("track", "depth", "open", "ident", "fiber", "task_ref", "task_id",
                  "info", "native", "xend", "in_slice", "_sentinel_ref", "__weakref__")
 
@@ -526,7 +528,7 @@ class Config:
         self.registry_dir = None
         self.discovery_group = P.DISCOVERY_GROUP
         self.discovery_port = P.DISCOVERY_PORT
-        self.discovery_interfaces = None   # None = all IPv4 interfaces found
+        self.discovery_interfaces = None   # None = the listener's (PROTOCOL 7.1: all for 0.0.0.0)
         self.install_atexit = True
         for k, v in kw.items():
             if not hasattr(self, k):
@@ -982,7 +984,7 @@ class Tracer:
                     continue
                 x = c.xend
                 if x:
-                    # Zones ended on another thread are no longer open.
+                    # Zones ended by a non-owner are no longer open.
                     entries = [e for e in entries if (e[1], e[4]) not in x]
                     if not entries:
                         continue
@@ -1322,10 +1324,11 @@ class Tracer:
 
 
 def _pop_ended_elsewhere(ctx, d):
-    """Owner side of a cross-thread zone end (``Ctx.xend``): pops zones that
-    were ended on another thread off the top of the open-zone stack and returns
-    the depth for the next zone. Keys of zones no longer on the stack are
-    forgotten, so ``xend`` is normally empty again afterwards."""
+    """Owner side of a cross-context zone end (``Ctx.xend``): pops zones that
+    were ended by a non-owner (another thread or task) off the top of the
+    open-zone stack and returns the depth for the next zone. Keys of zones no
+    longer on the stack are forgotten, so ``xend`` is normally empty again
+    afterwards."""
     x = ctx.xend
     op = ctx.open
     while 0 < d <= len(op):
@@ -1463,7 +1466,14 @@ class zone:  # noqa: N801 - public API name
         tr = self._tr
         d = self._depth
         flags = self._flags
-        if _get_ident() == ctx.ident:
+        owner = _get_ident() == ctx.ident
+        if owner and ctx.fiber:
+            # All tasks of a loop share its thread: a task's fiber is owned by
+            # that task only (not by another task or a plain loop callback, e.g.
+            # the aclose() task of an abandoned async generator).
+            loop = _get_running_loop()
+            owner = loop is not None and _current_task(loop) is ctx.task_ref()
+        if owner:
             # Owner: restore by assignment so non-LIFO ends self-heal.
             ctx.depth = d
             op = ctx.open
@@ -1471,8 +1481,9 @@ class zone:  # noqa: N801 - public API name
                 del op[d:]
             src = self._src
         else:
-            # Ended on another thread: never touch the owner's stack or depth (the
-            # owner may be changing them right now). Publish the end instead
+            # Ended on another thread or task: never touch the owner's stack or
+            # depth (the owner may be changing them right now, or be suspended
+            # with deeper zones open). Publish the end instead
             # (atomic set add): open-zone snapshots stop reporting the zone and
             # the owner pops it off its stack at its next zone begin.
             flags |= P.FLAG_CROSS_CONTEXT
@@ -1753,11 +1764,15 @@ def frame(name="frame", level=NORMAL):
 
 
 def _flow_point(phase, flow_id, name, level):
+    if flow_id is None:
+        # Only a begin may create an id (also before init, so the id can be
+        # handed on); a step or end of "no flow" records nothing.
+        if phase != P.FLOW_BEGIN:
+            return None
+        flow_id = new_flow_id()
     tr = _tracer
     if tr is None:
         return flow_id
-    if flow_id is None:
-        flow_id = tr.new_flow_id()
     if level.__class__ is not int or not DETAIL <= level <= CRITICAL:
         level = _norm_level(level)
     if level < tr.min_level:
@@ -1776,15 +1791,18 @@ def _flow_point(phase, flow_id, name, level):
 
 def flow_begin(flow_id=None, name=None, level=NORMAL):
     """Standalone flow begin bound to the innermost open zone of the current
-    context. Generates a new id if none is given. Returns the flow id."""
+    context. Generates a new id if none is given (also before init(), like
+    new_flow_id()). Returns the flow id."""
     return _flow_point(P.FLOW_BEGIN, flow_id, name, level)
 
 
 def flow_step(flow_id, name=None, level=NORMAL):
+    """Standalone flow step. ``flow_id`` None records nothing and returns None."""
     return _flow_point(P.FLOW_STEP, flow_id, name, level)
 
 
 def flow_end(flow_id, name=None, level=NORMAL):
+    """Standalone flow end. ``flow_id`` None records nothing and returns None."""
     return _flow_point(P.FLOW_END, flow_id, name, level)
 
 

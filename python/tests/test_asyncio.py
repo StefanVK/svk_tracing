@@ -5,6 +5,7 @@ import threading
 import unittest
 
 import svkt
+from svkt import _core
 from svkt import _proto as P
 from helpers import TracerTestCase
 from svkt_decoder import Consumer
@@ -37,6 +38,11 @@ async def failing():
 @svkt.traced
 def sync_traced(x):
     return x + 1
+
+
+def open_name(tr, entry):
+    """Name of an open-zone stack entry (level, depth, loc, name, t_begin)."""
+    return entry[3] if entry[3] is not None else tr.loc_name(entry[2])
 
 
 class AsyncioTests(TracerTestCase):
@@ -129,6 +135,101 @@ class AsyncioTests(TracerTestCase):
         self.assertEqual(m.tracks[w["track"]]["track_kind"], P.TRACK_THREAD)
         self.assertEqual(m.tracks[w["track"]]["os_thread_id"], tid)
         self.assertEqual(w["depth"], 0)
+
+    def test_async_generator_closed_by_another_task_is_cross_context(self):
+        """`break` out of an async generator holding a zone across `yield`:
+        asyncio closes the generator in a new task, which ends the zone while
+        the consumer task runs. That task does not own the consumer's fiber, so
+        the zone is CROSS_CONTEXT and the consumer's depth stack stays intact."""
+        tr = _core.current_tracer()
+        seen = {}
+
+        async def frames(closed):
+            try:
+                with svkt.zone("stream"):
+                    while True:
+                        await asyncio.sleep(0)
+                        yield 1
+            finally:
+                closed.set()
+
+        async def main():
+            closed = asyncio.Event()
+            with svkt.zone("session"):
+                async for _f in frames(closed):
+                    break
+                with svkt.zone("post"):
+                    # The generator's aclose() task runs while "post" is open.
+                    await asyncio.wait_for(closed.wait(), 5)
+                    ctx = tr.task_ctx(asyncio.get_running_loop(), tr.thread_ctx())
+                    seen["open"] = [open_name(tr, e) for e in ctx.open]
+                    seen["snap"] = sorted(open_name(tr, e) for _t, es in tr.snapshot_open_zones()
+                                          for e in es if _t == ctx.track)
+                    with svkt.zone("inner"):
+                        pass
+        asyncio.run(main())
+        self.assertEqual(seen["open"], ["session", "stream", "post"])
+        self.assertEqual(seen["snap"], ["post", "session"])   # stream no longer open
+        m = self.roundtrip()
+        s = m.zones("stream")[0]
+        self.assertTrue(s["flags"] & P.FLAG_CROSS_CONTEXT)
+        self.assertEqual(s["depth"], 1)
+        depths = {n: m.zones(n)[0]["depth"] for n in ("session", "post", "inner")}
+        self.assertEqual(depths, {"session": 0, "post": 2, "inner": 3})
+        self.assertFalse(m.zones("session")[0]["flags"] & P.FLAG_CROSS_CONTEXT)
+        self.assertFalse(m.zones("post")[0]["flags"] & P.FLAG_CROSS_CONTEXT)
+
+    def test_zone_ended_by_other_task_or_callback_keeps_owner_depth(self):
+        tr = _core.current_tracer()
+        seen = {}
+
+        async def owner(handed, resume):
+            by_task = svkt.zone("by_task")
+            by_task.__enter__()
+            by_callback = svkt.zone("by_callback")
+            by_callback.__enter__()
+            with svkt.zone("owner_inner"):
+                handed.set_result((by_task, by_callback))
+                await resume.wait()
+                ctx = tr.task_ctx(asyncio.get_running_loop(), tr.thread_ctx())
+                seen["depth"] = ctx.depth
+                seen["open"] = [open_name(tr, e) for e in ctx.open]
+            with svkt.zone("owner_next"):
+                seen["next_depth"] = ctx.depth   # both ended zones popped here
+            seen["final"] = (ctx.depth, list(ctx.open), set(ctx.xend or ()))
+
+        async def main():
+            loop = asyncio.get_running_loop()
+            handed = loop.create_future()
+            resume = asyncio.Event()
+            t = asyncio.ensure_future(owner(handed, resume))
+            by_task, by_callback = await handed
+
+            async def ender():
+                by_task.__exit__(None, None, None)
+            await asyncio.ensure_future(ender())
+            done = loop.create_future()
+
+            def callback():   # a plain loop callback: no current task
+                by_callback.__exit__(None, None, None)
+                done.set_result(None)
+            loop.call_soon(callback)
+            await done
+            resume.set()
+            await t
+        asyncio.run(main())
+        self.assertEqual(seen["depth"], 3)
+        self.assertEqual(seen["open"], ["by_task", "by_callback", "owner_inner"])
+        self.assertEqual(seen["next_depth"], 1)
+        self.assertEqual(seen["final"], (0, [], set()))
+        m = self.roundtrip()
+        for name, depth in (("by_task", 0), ("by_callback", 1)):
+            z = m.zones(name)[0]
+            self.assertTrue(z["flags"] & P.FLAG_CROSS_CONTEXT, name)
+            self.assertEqual(z["depth"], depth)
+        self.assertEqual(m.zones("owner_inner")[0]["depth"], 2)
+        self.assertFalse(m.zones("owner_inner")[0]["flags"] & P.FLAG_CROSS_CONTEXT)
+        self.assertEqual(m.zones("owner_next")[0]["depth"], 0)
 
     def test_fibers_streamed_live(self):
         c = Consumer(svkt.port())

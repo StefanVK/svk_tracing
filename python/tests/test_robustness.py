@@ -785,6 +785,36 @@ class CrossThreadEndTests(TracerTestCase):
         self.assertEqual(tr.thread_ctx().depth, 0)
 
 
+class StandaloneFlowTests(TracerTestCase):
+    def test_flow_begin_before_init_returns_id_that_connects_after_init(self):
+        svkt.shutdown()
+        fid = svkt.flow_begin()          # before init: like new_flow_id()
+        self.assertIsInstance(fid, int)
+        self.assertIsNone(svkt.flow_step(None))
+        self.assertIsNone(svkt.flow_end(None))
+        self.start()
+        with svkt.zone("receiver"):
+            self.assertEqual(svkt.flow_end(fid), fid)
+        m = self.roundtrip()
+        flows = m.of_kind("Flow")
+        self.assertEqual([(f["phase"], f["flow_id"]) for f in flows], [(P.FLOW_END, fid)])
+
+    def test_step_or_end_without_id_records_nothing(self):
+        with svkt.zone("z"):
+            self.assertIsNone(svkt.flow_step(None, name="s"))
+            self.assertIsNone(svkt.flow_end(None))
+            fid = svkt.flow_begin()
+            self.assertIsNotNone(fid)
+        m = self.roundtrip()
+        flows = m.of_kind("Flow")
+        self.assertEqual([(f["phase"], f["flow_id"]) for f in flows], [(P.FLOW_BEGIN, fid)])
+
+    def test_flow_begin_keyword_is_flow_id(self):
+        with svkt.zone("z"):
+            fid = svkt.new_flow_id()
+            self.assertEqual(svkt.flow_begin(flow_id=fid, name="n"), fid)
+
+
 class BadInputTests(TracerTestCase):
     def test_invalid_levels_are_clamped_and_never_poison_the_stream(self):
         with svkt.zone("float level", level=1.5):
@@ -1291,6 +1321,67 @@ class ChromeConformanceTests(TracerTestCase):
         labels = [e for e in doc["traceEvents"] if e.get("name") == "process_labels"][0]
         self.assertIsInstance(labels["args"]["svkt_origin_realtime_ns"], str)
         int(labels["args"]["svkt_origin_realtime_ns"])
+
+
+@unittest.skipUnless(hasattr(os, "fork") and os.path.isdir("/proc/self/fd"), "fork + /proc")
+class ForkTests(TracerTestCase):
+    def test_child_closes_inherited_sockets_and_parent_keeps_serving(self):
+        import warnings
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(udp.close)
+        udp.bind(("127.0.0.1", 0))
+        udp.settimeout(5)
+        reg = os.path.join(self.tmp, "registry")
+        self.restart(enable_discovery=True, registry_dir=reg, discovery_group="127.0.0.1",
+                     discovery_port=udp.getsockname()[1], discovery_interfaces=["127.0.0.1"])
+        udp.recvfrom(4096)                      # the announcer socket exists
+        c = Consumer(svkt.port())
+        self.addCleanup(c.close)
+        self.assertTrue(c.wait_for(history_done))
+        srv = _core.current_tracer().server
+        deadline = time.monotonic() + 5
+        while srv._consumer is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        socks = [srv.listener, srv._consumer.sock, srv.announcer._sock]
+        inodes = {os.fstat(s.fileno()).st_ino for s in socks}
+        registry = srv.announcer.registry_path
+        self.assertTrue(os.path.exists(registry))
+
+        r, w = os.pipe()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)   # multi-threaded fork
+            pid = os.fork()
+        if pid == 0:   # child: report and leave without running any cleanup
+            code = 1
+            try:
+                left = 0
+                for fd in os.listdir("/proc/self/fd"):
+                    try:
+                        if os.fstat(int(fd)).st_ino in inodes:
+                            left += 1
+                    except OSError:
+                        pass
+                reinit = svkt.init("svkt_child", port=0, bind_address="127.0.0.1",
+                                   enable_discovery=False, install_atexit=False)
+                child_port = svkt.port()
+                svkt.shutdown()
+                os.write(w, ("%d %d %d" % (left, reinit, child_port)).encode())
+                code = 0
+            finally:
+                os._exit(code)
+        os.close(w)
+        with os.fdopen(r, "rb") as f:
+            left, reinit, child_port = (int(x) for x in f.read().split())
+        _, status = os.waitpid(pid, 0)
+        self.assertEqual(status, 0)
+        self.assertEqual(left, 0, "child kept the parent's sockets open")
+        self.assertEqual(reinit, 1)
+        self.assertNotEqual(child_port, 0)
+        self.assertTrue(os.path.exists(registry), "child removed the parent's registry file")
+        # The parent's server still answers on its connection (selector intact).
+        with svkt.zone("after_fork"):
+            pass
+        self.assertTrue(c.wait_for(lambda m: m.pongs and m.zones("after_fork"), ping_every=0.2))
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "POSIX registry permissions / interfaces")

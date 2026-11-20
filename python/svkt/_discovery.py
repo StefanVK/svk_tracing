@@ -1,5 +1,6 @@
 """Discovery (PROTOCOL 7): multicast announcements and the local registry file."""
 
+import ipaddress
 import os
 import socket
 import stat
@@ -97,6 +98,34 @@ def _local_ipv4_addresses():
     return sorted(addrs)
 
 
+def announce_interfaces_for_bind(address):
+    """Interfaces to announce on for a listener bound to ``address`` (PROTOCOL
+    7.1: only where the producer listens; same rule as the C++ client's
+    announce_interface_for_bind). None: every up interface (0.0.0.0, "::" or
+    an empty address). ["127.0.0.1"] for any loopback address (127.x.x.x,
+    ::1). [address] for any other IPv4 address, also an IPv4-mapped one: if
+    it cannot be selected as multicast interface, nothing is sent (never the
+    default route). [] for any other IPv6 address: the announcement is IPv4
+    only, so it is not sent at all (the registry file is still written). An
+    address that does not parse is treated like the C++ client treats it: all
+    interfaces (init passes the listener's numeric address, never a name)."""
+    if not address:
+        return None
+    try:
+        ip = ipaddress.ip_address(str(address).split("%", 1)[0])
+    except ValueError:
+        return None
+    if getattr(ip, "ipv4_mapped", None) is not None:
+        ip = ip.ipv4_mapped
+    if ip.is_unspecified:
+        return None
+    if ip.is_loopback:
+        return ["127.0.0.1"]
+    if ip.version == 4:
+        return [str(ip)]
+    return []
+
+
 def _ensure_registry_dir(path):
     """Creates the registry directory world-writable with the sticky bit
     (PROTOCOL 7.2) so producers of all users can register; an existing
@@ -117,12 +146,20 @@ def _ensure_registry_dir(path):
 class Announcer:
     """Owned by the server thread; all methods are called from it only."""
 
-    def __init__(self, tr):
+    def __init__(self, tr, listen_address=None):
+        """listen_address: the address the TCP listener is bound to (its
+        getsockname()); defaults to cfg.bind_address. Without an explicit
+        cfg.discovery_interfaces it limits the announcement interfaces
+        (announce_interfaces_for_bind)."""
         self.tr = tr
         cfg = tr.cfg
         self.group = cfg.discovery_group
         self.port = int(cfg.discovery_port)
-        self.interfaces = list(cfg.discovery_interfaces) if cfg.discovery_interfaces else None
+        if cfg.discovery_interfaces:
+            self.interfaces = list(cfg.discovery_interfaces)
+        else:
+            self.interfaces = announce_interfaces_for_bind(
+                cfg.bind_address if listen_address is None else listen_address)
         self.registry_dir = cfg.registry_dir or default_registry_dir()
         self.registry_path = os.path.join(self.registry_dir, "%016x.ann" % tr.instance_id)
         self._sock = None
@@ -167,8 +204,9 @@ class Announcer:
         return self._sock
 
     def announce(self, port, busy):
-        """Sends one announcement on every interface and refreshes the registry
-        file if the port/busy state changed. Never raises."""
+        """Sends one announcement on every announcement interface (all up
+        interfaces, or only the listener's, see __init__) and refreshes the
+        registry file if the port/busy state changed. Never raises."""
         data = announcement(self.tr, port, busy)
         state = (port, busy)
         if state != self._last_state:

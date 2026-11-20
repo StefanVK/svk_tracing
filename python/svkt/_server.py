@@ -140,6 +140,36 @@ class Server(threading.Thread):
         if self.is_alive() and threading.current_thread() is not self:
             self.join(timeout)
 
+    def close_fds_after_fork(self):
+        """Child side of fork(): closes the child's copies of the parent's
+        listener, consumer, pending-connection and announcer sockets and of the
+        selector, so the child does not keep the parent's port listening or its
+        connections open. Only the file descriptors are closed: no protocol
+        traffic, no shutdown(), no selector unregister (an epoll instance is
+        shared with the parent, so EPOLL_CTL_DEL would remove the parent's
+        registrations), and the registry file stays (it is the parent's). Runs
+        on the only thread of the child; never raises."""
+        socks = [self.listener]
+        c = self._consumer
+        if c is not None:
+            socks.append(c.sock)
+        socks.extend(p.sock for p in list(self._pending))
+        a = self.announcer
+        if a is not None:
+            socks.append(a._sock)
+        for s in socks:
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+        sel = self._sel
+        if sel is not None:
+            try:
+                sel.close()
+            except (OSError, ValueError):
+                pass
+
     def run(self):
         try:
             self._run()

@@ -1328,7 +1328,8 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
 Pure Python ≥ 3.8, standard library only. Producer side of the protocol: server
 thread (TCP, heartbeat handling, Ping/Pong, SaveRequest, SetStreamLevel), multicast
 announce + registry file, tiers as `collections.deque(maxlen)` with demotion on
-eviction, clock log, `ticks = time.perf_counter_ns()` (`ns_per_tick = 1`). API:
+eviction, clock log, `ticks = time.perf_counter_ns()` (`ns_per_tick = 1`; see the end of
+this section for Windows with Python 3.8 / 3.9). API:
 
 ```python
 svkt.init(process_name=None, port=47474, ...)
@@ -1343,7 +1344,11 @@ svkt.wsgi_middleware(app)                    # optional, e.g. Flask: app.wsgi_ap
 Depth is tracked per execution context with `contextvars` storing
 `(task_id, fiber_track, depth)`; if `task_id != id(asyncio.current_task())` it resets
 to the current task's own fiber with depth 0 (child tasks don't inherit). Each
-asyncio task gets its own fiber track; threads get thread tracks. Exceptions inside
+asyncio task gets its own fiber track; threads get thread tracks. A fiber's depth
+and open-zone stack belong to its task: a zone ended by another thread, another task
+or a plain loop callback (e.g. the `aclose()` task asyncio starts for an async
+generator left with `break`) is recorded `CROSS_CONTEXT` and published to the owner's
+`xend` set, like a non-owner end in the C++ client (1.4). Exceptions inside
 zones are recorded as an arg (`"exception": "ValueError: ..."`).
 
 As implemented: all threads share **one** set of tier deques (capacities in records,
@@ -1378,7 +1383,16 @@ streaming and stats finish draining the intake before they read, so history and 
 data split the record stream exactly. Native threads not started by `threading`
 share one track per OS thread id. The default save directory follows the C++ client
 (1.7). Ticks are
-`perf_counter_ns` (identity clock), so consumers never need to hold Python records back.
+`perf_counter_ns` (identity clock), so consumers never need to hold Python records back,
+except on Windows with Python 3.8 / 3.9: there `perf_counter_ns` counts from interpreter
+start, so `monotonic_ns` (ClockSync, Pong, Chrome origin, `clock_domain_id`) is
+`ticks + offset`, the constant offset to QPC measured once at import (PROTOCOL 2.1);
+the recording path is unchanged. The offset is bracketed between two ctypes QPC reads, not
+read (CPython keeps its QPC start value private), so it is accurate to about 200 ns, not
+exact (bound in `_clock._windows_qpc_offset`). Since those ticks are not the monotonic clock, the clock
+log then samples (and streams ClockSync) every 100 ms instead of every second, as PROTOCOL
+2.2 asks of such producers: a live consumer holds Python events back until the next
+sample, so this bounds the wait to about 100 ms (the reader's own bound is 250 ms).
 
 ## 6. Performance targets
 

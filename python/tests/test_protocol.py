@@ -3,12 +3,14 @@
 import re
 import sys
 import threading
+import time
 import unittest
 
 import svkt
+from svkt import _clock
 from svkt import _proto as P
 from svkt._clock import clock_domain_id
-from helpers import TracerTestCase
+from helpers import TracerTestCase, system_monotonic_ns as qpc_ns
 
 
 class PrimitiveTests(unittest.TestCase):
@@ -48,6 +50,26 @@ class PrimitiveTests(unittest.TestCase):
                 self.assertEqual(cid, f.read().strip())
         elif sys.platform == "win32":
             self.assertRegex(cid, r"^[0-9A-Fa-f-]{36}-\d+$")
+            # Boot time from the system-wide QPC clock (PROTOCOL 2.1), not from
+            # a process-relative perf_counter (Python < 3.10 on Windows).
+            q = qpc_ns()
+            boot_s = (time.time_ns() - q + 500_000_000) // 1_000_000_000
+            self.assertLessEqual(abs(int(cid.rsplit("-", 1)[1]) - boot_s), 1)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows QPC")
+    def test_monotonic_ns_is_system_wide_qpc_on_windows(self):
+        """ClockSync / Pong monotonic_ns is QueryPerformanceCounter with the
+        PROTOCOL 2.1 formula on every Python version (3.8 / 3.9 count
+        perf_counter_ns from interpreter start: corrected by MONO_OFFSET)."""
+        for _ in range(20):
+            before = qpc_ns()
+            _t, mono, _r = _clock.sample()
+            after = qpc_ns()
+            # The offset is exact when the QPC period is a whole number of ns,
+            # else within the measurement bracket (well under 1 us).
+            self.assertLessEqual(before - 1000, mono)
+            self.assertLessEqual(mono, after + 1000)
+        self.assertEqual(_clock.MONO_OFFSET == 0, sys.version_info >= (3, 10))
 
 
 class FlowIdTests(TracerTestCase):

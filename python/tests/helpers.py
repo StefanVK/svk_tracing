@@ -2,11 +2,30 @@
 
 import os
 import shutil
+import sys
 import tempfile
+import time
 import unittest
 
 import svkt
 from svkt_decoder import read_file
+
+
+def system_monotonic_ns():
+    """The system-wide monotonic clock of PROTOCOL 2.1, read independently of
+    svkt: QueryPerformanceCounter with the integer formula on Windows (on
+    Python < 3.10 perf_counter_ns() is process-relative there), else
+    perf_counter_ns() (CLOCK_MONOTONIC)."""
+    if sys.platform != "win32":
+        return time.perf_counter_ns()
+    import ctypes
+    k32 = ctypes.WinDLL("kernel32")
+    c = ctypes.c_int64()
+    f = ctypes.c_int64()
+    k32.QueryPerformanceFrequency(ctypes.byref(f))
+    k32.QueryPerformanceCounter(ctypes.byref(c))
+    c, f = c.value, f.value
+    return (c // f) * 1_000_000_000 + (c % f) * 1_000_000_000 // f
 
 
 class TracerTestCase(unittest.TestCase):

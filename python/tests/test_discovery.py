@@ -2,6 +2,7 @@
 
 import os
 import socket
+import threading
 import time
 import unittest
 
@@ -73,6 +74,90 @@ class DiscoveryTests(TracerTestCase):
         self.assertTrue(busy)
         svkt.shutdown()
         self.assertFalse(os.path.exists(path), "registry file removed on clean exit")
+
+
+class _RecordingSocket:
+    """Stands in for the announcer's UDP socket: records the interface choice
+    and the sends; selecting `refuse` as multicast interface fails (as for an
+    address that is not up)."""
+
+    def __init__(self, refuse=()):
+        self.refuse = set(refuse)
+        self.iface = None
+        self.sent = []
+
+    def setsockopt(self, level, opt, value):
+        if opt == socket.IP_MULTICAST_IF:
+            addr = socket.inet_ntoa(value)
+            if addr in self.refuse:
+                raise OSError("cannot select %s" % addr)
+            self.iface = addr
+
+    def sendto(self, data, dest):
+        self.sent.append(self.iface)
+
+    def close(self):
+        pass
+
+
+class AnnounceInterfaceTests(TracerTestCase):
+    """PROTOCOL 7.1: a producer announces only on the interface(s) it listens
+    on (same rule as the C++ client's announce_interface_for_bind)."""
+
+    def test_interfaces_for_bind_address(self):
+        from svkt._discovery import announce_interfaces_for_bind as f
+        for addr in ("", None, "0.0.0.0", "::", "::ffff:0.0.0.0", "not-an-address"):
+            self.assertIsNone(f(addr), addr)
+        for addr in ("127.0.0.1", "127.1.2.3", "::1", "::ffff:127.0.0.5"):
+            self.assertEqual(f(addr), ["127.0.0.1"], addr)
+        self.assertEqual(f("192.0.2.7"), ["192.0.2.7"])
+        self.assertEqual(f("::ffff:192.0.2.7"), ["192.0.2.7"])
+        self.assertEqual(f("2001:db8::1"), [])        # IPv4 announcements only
+        self.assertEqual(f("fe80::1%3"), [])
+
+    def announcer(self, **cfg):
+        from svkt._discovery import Announcer
+        tr = svkt._core.current_tracer()
+        for k, v in dict(dict(registry_dir=os.path.join(self.tmp, "registry"),
+                              discovery_interfaces=None), **cfg).items():
+            setattr(tr.cfg, k, v)
+        return Announcer(tr, cfg.get("bind_address"))
+
+    def test_loopback_bind_announces_on_loopback_only(self):
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(udp.close)
+        udp.bind(("127.0.0.1", 0))
+        udp.settimeout(5)
+        # No discovery_interfaces: the bind address alone limits the announcement.
+        self.restart(enable_discovery=True, bind_address="127.0.0.1",
+                     registry_dir=os.path.join(self.tmp, "registry"),
+                     discovery_group="127.0.0.1", discovery_port=udp.getsockname()[1])
+        a = svkt._core.current_tracer().server.announcer
+        self.assertEqual(a.interfaces, ["127.0.0.1"])
+        for _ in range(2):                          # two rounds: no enumeration replaces the list
+            data, _src = udp.recvfrom(4096)
+            self.assertEqual(parse_announcement(data)["port"], svkt.port())
+        self.assertEqual(a._ifaces, ["127.0.0.1"])
+        self.assertFalse(a._resolving)
+        self.assertFalse(any(t.name == "svkt-ifaces" for t in threading.enumerate()))
+
+    def test_unselectable_address_sends_nothing(self):
+        a = self.announcer(bind_address="192.0.2.7")
+        self.addCleanup(a.close)
+        a._sock = sock = _RecordingSocket(refuse={"192.0.2.7"})
+        a.announce(1234, False)
+        self.assertEqual(sock.sent, [], "never falls back to the default route")
+        a._sock = sock = _RecordingSocket()
+        a.announce(1234, False)
+        self.assertEqual(sock.sent, ["192.0.2.7"])
+
+    def test_explicit_interfaces_and_any_address(self):
+        a = self.announcer(bind_address="127.0.0.1", discovery_interfaces=["127.0.0.1", "192.0.2.9"])
+        self.addCleanup(a.close)
+        self.assertEqual(a.interfaces, ["127.0.0.1", "192.0.2.9"])   # explicit list wins
+        b = self.announcer(bind_address="0.0.0.0")
+        self.addCleanup(b.close)
+        self.assertIsNone(b.interfaces)                               # every up interface
 
 
 if __name__ == "__main__":

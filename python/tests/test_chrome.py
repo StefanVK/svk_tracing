@@ -8,7 +8,7 @@ import threading
 import unittest
 
 import svkt
-from helpers import TracerTestCase
+from helpers import TracerTestCase, system_monotonic_ns
 
 
 @svkt.traced
@@ -26,6 +26,7 @@ class ChromeTests(TracerTestCase):
         return raw, json.loads(raw)
 
     def test_mapping(self):
+        mono_lo = system_monotonic_ns()
         fid = svkt.new_flow_id()
         with svkt.zone("outer", big=(1 << 60), small=5, nan=float("nan"), text="€") as z:
             z.flow_begin(fid)
@@ -54,6 +55,7 @@ class ChromeTests(TracerTestCase):
         self.assertTrue(entered.wait(5))
         try:
             raw, doc = self.export()
+            mono_hi = system_monotonic_ns()
         finally:
             release.set()
             h.join()
@@ -72,6 +74,10 @@ class ChromeTests(TracerTestCase):
         # PROTOCOL 9 metadata keys (shared with the C++ library and the reader).
         labels = names[("process_labels", 0)]
         self.assertIn("svkt_origin_monotonic_ns", labels)
+        # The system-wide monotonic clock (PROTOCOL 2.1), also on Windows with
+        # Python < 3.10 where perf_counter_ns() is process-relative.
+        self.assertLessEqual(mono_lo, int(labels["svkt_origin_monotonic_ns"]))
+        self.assertLessEqual(int(labels["svkt_origin_monotonic_ns"]), mono_hi)
         self.assertNotIn("svkt_origin_ticks", labels)
         for e in meta:
             if e["name"] != "thread_name":
@@ -119,6 +125,11 @@ class ChromeTests(TracerTestCase):
         fs = [e for e in evs if e.get("cat") == "fiber"]
         self.assertTrue(fs)
         self.assertTrue(all(e["ph"] == "X" and e["tid"] != fiber_tids[0] for e in fs))
+        # PROTOCOL 9: fiber_track is the only exporter-defined FiberSlice arg.
+        fiber_track = [e["args"]["track_id"] for e in meta
+                       if e["name"] == "thread_name" and e["tid"] == fiber_tids[0]][0]
+        for e in fs:
+            self.assertEqual(e["args"], {"fiber_track": fiber_track})
         self.assertEqual(by_name["still_open"][0]["ph"], "B")
         self.assertFalse([e for e in evs if e["ph"] == "E"])
         # ts / dur relative to the earliest event, 3 decimals

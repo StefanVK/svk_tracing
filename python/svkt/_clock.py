@@ -1,8 +1,14 @@
 """Timestamps, clock samples, the retained clock log and clock_domain_id.
 
 Ticks are ``time.perf_counter_ns()`` (PROTOCOL 2.1: QPC on Windows with the
-exact integer formula, CLOCK_MONOTONIC on Linux), so ``ticks == monotonic_ns``
-and ``ns_per_tick == 1.0``.
+exact integer formula, CLOCK_MONOTONIC on Linux) and ``ns_per_tick == 1.0``.
+``monotonic_ns = ticks + MONO_OFFSET``; ``MONO_OFFSET`` is 0 except on Windows
+with Python < 3.10, where ``perf_counter_ns()`` counts from interpreter start
+(CPython subtracts the QPC value it read first) instead of being system-wide:
+there the offset back to the system-wide QPC clock is measured once at import
+(:func:`_windows_qpc_offset`), so ClockSync, Pong, ``clock_domain_id`` and the
+Chrome export report the system-wide clock while the recording path keeps
+calling ``perf_counter_ns`` directly.
 """
 
 import collections
@@ -11,6 +17,85 @@ import threading
 import time
 
 now = time.perf_counter_ns
+
+
+def _windows_qpc_offset(trials=200):
+    """System-wide QPC ns minus ``perf_counter_ns()`` (Windows, Python < 3.10).
+
+    QPC ns use the PROTOCOL 2.1 integer formula. Each trial reads QPC, then
+    ``perf_counter_ns``, then QPC again; the offset lies inside every trial's
+    interval [lo, hi], so it lies in the intersection of all of them, which is
+    at most as wide as the narrowest bracket. The midpoint is returned; when
+    the QPC period is a whole number of ns (1e9 % f == 0, e.g. 10 MHz) the
+    offset is a multiple of the period and the midpoint is rounded to one
+    (still inside the intersection, whose ends are multiples too).
+
+    Not exact, and no exact method exists: CPython 3.8 / 3.9 compute
+    ``perf_counter_ns = muldiv(QPC - t0, 1e9, f)`` with t0, the QPC value read
+    at interpreter start, kept in a private C static, so the offset (t0 x the
+    period at 10 MHz) can only be bracketed, and a bracket of two ctypes QPC
+    calls is wider than one QPC period. Bound: the error is at most the
+    distance to the farther end of the intersection, about half its width
+    rounded up to one QPC period. Measured on a 10 MHz QPC: intersections 200
+    to 300 ns wide on 3.8, so the error is at most 200 ns (in practice 0 or
+    one period, varying from process to process). Python 3.8 / 3.9 events can
+    thus be up to that far off against other processes on the host.
+    Returns None if QPC cannot be read."""
+    import ctypes
+    k32 = ctypes.WinDLL("kernel32")
+    freq = ctypes.c_int64()
+    if not k32.QueryPerformanceFrequency(ctypes.byref(freq)) or freq.value <= 0:
+        return None
+    f = freq.value
+    c = ctypes.c_int64()
+    ref = ctypes.byref(c)
+    qpc = k32.QueryPerformanceCounter
+    pc = time.perf_counter_ns
+    lo = hi = None
+    for _ in range(trials):
+        qpc(ref)
+        c1 = c.value
+        p = pc()
+        qpc(ref)
+        c2 = c.value
+        a = (c1 // f) * 1_000_000_000 + (c1 % f) * 1_000_000_000 // f - p
+        b = (c2 // f) * 1_000_000_000 + (c2 % f) * 1_000_000_000 // f - p
+        lo = a if lo is None else max(lo, a)
+        hi = b if hi is None else min(hi, b)
+    if lo > hi:  # only possible through +-1 ns conversion rounding
+        lo, hi = hi, lo
+    off = (lo + hi) // 2
+    if 1_000_000_000 % f == 0:
+        period = 1_000_000_000 // f
+        off = (off + period // 2) // period * period
+    return off
+
+
+# ticks + MONO_OFFSET == system-wide monotonic ns (PROTOCOL 2.1). MONO_OK is
+# False if the offset is needed but could not be measured (then the clock
+# domain is reported as unknown).
+MONO_OFFSET = 0
+MONO_OK = True
+if sys.platform == "win32" and sys.version_info < (3, 10):
+    try:
+        _off = _windows_qpc_offset()
+    except (OSError, AttributeError, ImportError):  # pragma: no cover
+        _off = None
+    if _off is None:  # pragma: no cover
+        MONO_OK = False
+    else:
+        MONO_OFFSET = _off
+
+
+def sample_interval_ns():
+    """Spacing of the retained and live clock samples (PROTOCOL 2.2). 1 s while
+    ticks are the monotonic clock (identity: consumers map events exactly
+    without waiting for a sample). 100 ms when they are not (``MONO_OFFSET !=
+    0``: Windows, Python 3.8 / 3.9), as PROTOCOL 2.2 asks of such producers:
+    a live consumer holds events newer than the newest sample back until the
+    next one, so this bounds that wait to about 100 ms (the C++ reader's own
+    bound is 250 ms)."""
+    return 1_000_000_000 if MONO_OFFSET == 0 else 100_000_000
 
 
 def sample():
@@ -28,32 +113,36 @@ def sample():
         if best is None or b - a < best[0]:
             best = (b - a, (a + b) // 2, r)
     mid = best[1]
-    return (mid, mid, best[2])
+    return (mid, mid + MONO_OFFSET, best[2])
 
 
 class ClockLog:
     """Retained clock samples, independent of any consumer (PROTOCOL 2.2).
 
-    Keeps the init sample, one sample per second for the last 60 s and one per
-    minute in a 1024-entry ring. (The C++ library keeps denser samples because
-    its TSC ticks drift against the monotonic clock; Python ticks *are* the
-    monotonic clock, so mapping is exact at any spacing.) Maintained by the
-    background thread via :meth:`tick`; thread safe."""
+    Keeps the init sample, one sample per :func:`sample_interval_ns` (1 s, or
+    100 ms on Windows with Python 3.8 / 3.9) for the last 60 s and one per
+    minute in a 1024-entry ring. (Python ticks are the monotonic clock, or
+    differ from it by the constant MONO_OFFSET, so mapping is exact at any
+    spacing; the 100 ms spacing only shortens how long a live consumer holds
+    events back, see :func:`sample_interval_ns`.) Each new sample is also
+    streamed to the consumer. Maintained by the background thread via
+    :meth:`tick`; thread safe."""
 
-    def __init__(self):
+    def __init__(self, interval_ns=None):
         self._lock = threading.Lock()
+        self.interval_ns = sample_interval_ns() if interval_ns is None else int(interval_ns)
         self._init = sample()
-        self._seconds = collections.deque(maxlen=60)
+        self._seconds = collections.deque(maxlen=max(1, 60_000_000_000 // self.interval_ns))
         self._minutes = collections.deque(maxlen=1024)
         self._last_sec_tick = self._init[0]
         self._last_min_tick = self._init[0]
         self._latest = self._init
 
     def tick(self, force=False):
-        """Takes a new sample if >= 1 s passed since the last one (or force).
-        Returns the new sample or None."""
+        """Takes a new sample if >= interval_ns passed since the last one (or
+        force). Returns the new sample or None."""
         t = now()
-        if not force and t - self._last_sec_tick < 1_000_000_000:
+        if not force and t - self._last_sec_tick < self.interval_ns:
             return None
         s = sample()
         with self._lock:
@@ -122,7 +211,7 @@ def clock_domain_id():
                 return f.read().strip()
         if sys.platform == "win32":
             guid = _windows_machine_guid()
-            if not guid:
+            if not guid or not MONO_OK:
                 return ""
             _, mono, real = sample()
             boot_s = (real - mono + 500_000_000) // 1_000_000_000

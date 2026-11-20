@@ -52,7 +52,8 @@ def init(process_name=None, port=P.DEFAULT_PORT, **options):
     Options (keyword arguments, see :class:`svkt.Config`):
 
     * ``bind_address`` ("0.0.0.0"), ``port`` (47474; 0 = ephemeral), ``port_range`` (16)
-    * ``enable_server`` (True), ``enable_discovery`` (True: multicast + registry file)
+    * ``enable_server`` (True), ``enable_discovery`` (True: multicast + registry file;
+      multicast only on the interface(s) ``bind_address`` listens on, PROTOCOL 7.1)
     * ``tiers``: list of ``(capacity_in_records, min_level)``; shared by all threads.
       Default ``[(100000, DETAIL), (50000, NORMAL), (25000, IMPORTANT)]``.
     * ``min_level`` (DETAIL): runtime recording filter.
@@ -78,7 +79,12 @@ def init(process_name=None, port=P.DEFAULT_PORT, **options):
         announcer = None
         if cfg.enable_server and cfg.enable_discovery and listener is not None:
             from ._discovery import Announcer
-            announcer = Announcer(tr)
+            try:
+                listen_address = listener.getsockname()[0]
+            except OSError:
+                listen_address = None
+            # Announced only where the listener listens (PROTOCOL 7.1).
+            announcer = Announcer(tr, listen_address)
         from ._server import Server
         srv = Server(tr, listener, bound_port, announcer)
         tr.server = srv
@@ -170,9 +176,18 @@ def export_chrome_json(path):
 def _after_fork_in_child():
     # The child has no server thread and possibly a lock held by a thread that
     # does not exist there: tracing is off in the child until init() is called.
+    # The child's copies of the parent's sockets are closed (no traffic), so a
+    # long-lived child does not keep the parent's port listening.
     global _init_lock
     _init_lock = threading.Lock()
+    tr = _core._tracer
     _core._set_tracer(None)
+    srv = getattr(tr, "server", None)
+    if srv is not None:
+        try:
+            srv.close_fds_after_fork()
+        except Exception:  # noqa: BLE001 - never break the child's fork
+            pass
 
 
 if hasattr(os, "register_at_fork"):

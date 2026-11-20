@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 
+from . import _clock
 from . import _proto as P
 from ._encode import Encoder, int_text
 
@@ -232,7 +233,8 @@ def write_chrome_json(tr, f):
                                      _jstr(tr.host_name), tr.instance_id))
     w('{"name":"process_labels","ph":"M","pid":1,"tid":0,"args":{"labels":%s,'
       '"svkt_origin_realtime_ns":%s,"svkt_origin_monotonic_ns":%s,"clock_domain_id":%s}}'
-      % (json.dumps("svkt pid %d" % tr.pid), json.dumps(str(origin_real)), _jnum(origin),
+      % (json.dumps("svkt pid %d" % tr.pid), json.dumps(str(origin_real)),
+         _jnum(origin + _clock.MONO_OFFSET),
          json.dumps(tr.clock_domain_id)))
     w('{"name":"process_sort_index","ph":"M","pid":1,"tid":0,"args":{"sort_index":1}}')
     for track, tid in tids.items():
@@ -296,8 +298,8 @@ def write_chrome_json(tr, f):
             info = tr.track_info(r[6])
             fname = (info[4] if info is not None and info[4] else "fiber %d" % r[6])
             w('{"name":%s,"cat":"fiber","ph":"X","ts":%s,"dur":%s,"pid":1,"tid":%d,'
-              '"args":{"fiber_track":"0x%016x","fiber_tid":%d}}'
-              % (_jstr(fname), _us(r[4] - origin), _us(max(0, r[5] - r[4])), tid, r[6], tids[r[6]]))
+              '"args":{"fiber_track":"0x%016x"}}'
+              % (_jstr(fname), _us(r[4] - origin), _us(max(0, r[5] - r[4])), tid, r[6]))
     for track, entries in open_snap:
         tid = tids[track]
         for level, depth, lid, nm, t0 in entries:

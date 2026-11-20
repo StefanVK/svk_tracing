@@ -50,7 +50,7 @@ Everything is a cheap no-op before `init()` and after `shutdown()`.
 | `zone(name, level=NORMAL, color=0, **args)` | Context manager (`with` / `async with`). Methods: `arg(k, v)`, `set_name(n)`, `flow_begin/step/end(fid)` (all chainable). Exceptions escaping the block are recorded as arg `exception` (`"ValueError: msg"`) and re-raised. |
 | `traced` / `traced("name", level=..., color=...)` | Decorator for sync and `async def` functions (generator functions are returned unchanged). |
 | `instant`, `plot`, `message`, `frame` | Point events, counters, log text (`LoggingHandler` forwards `logging`), frame boundaries. |
-| `flow_begin(fid=None, name=None)`, `flow_step`, `flow_end` | Standalone flow points bound to the innermost open zone of the current context. `flow_begin()` without an id creates one and returns it. |
+| `flow_begin(flow_id=None, name=None, level=NORMAL)`, `flow_step(flow_id, ...)`, `flow_end(flow_id, ...)` | Standalone flow points bound to the innermost open zone of the current context. `flow_begin()` without an id creates one and returns it (also before `init()`, like `new_flow_id()`); `flow_step` / `flow_end` with `None` record nothing and return `None`. |
 | `new_flow_id()` | PROTOCOL 5.4 normative formula (`splitmix64(instance_id) + counter * 0x9E3779B97F4A7C15`). |
 | `save(path=None)`, `export_chrome_json(path)` | Snapshots of all tiers + open zones + clock log; run on the calling thread. |
 | `wsgi_middleware(app)` | One zone per request (method, path, query, status, remote_addr). Flask: `app.wsgi_app = svkt.wsgi_middleware(app.wsgi_app)`. Header `X-SVKT-Flow: <id>` ends that flow in the request zone. |
@@ -112,14 +112,26 @@ record bodies never exceed 65535 bytes (excess args are dropped, flagged).
   client needs `FiberEnd` records in trace memory for this; here nothing
   changes).
   Zone ends restore depth by assignment, so non-LIFO ends self-heal; a zone
-  ended on another thread is flagged `CROSS_CONTEXT`, disappears from the open
-  zones at once, and the owner pops it off its depth stack at its next zone.
+  ended in another thread or task (also a plain loop callback, or the
+  `aclose()` task asyncio runs for an async generator left with `break`) is
+  flagged `CROSS_CONTEXT`, disappears from the open zones at once, and the
+  owner pops it off its depth stack at its next zone.
   Threads not started by `threading` (native SDK/camera threads calling Python
   through ctypes/cffi/pybind11) keep one track per native thread id, although
   CPython gives each such callback a fresh thread state.
 * **Timestamps.** `time.perf_counter_ns()` (QPC on Windows, `CLOCK_MONOTONIC`
-  on Linux), `ns_per_tick = 1`. Clock samples are retained independent of any
-  consumer (init + 1/s for 60 s + 1/min ring of 1024) and sent on connect and
+  on Linux), `ns_per_tick = 1`. Ticks are the system-wide monotonic clock,
+  except on Windows with Python 3.8 / 3.9, where `perf_counter_ns()` counts
+  from interpreter start: there the client measures the constant offset to
+  the system-wide QPC clock once at import (to about 200 ns: it can only be
+  bracketed, not read) and reports `ticks + offset` as
+  `monotonic_ns` (ClockSync, Pong, the Chrome export's
+  `svkt_origin_monotonic_ns`, `clock_domain_id`); the recording path is
+  unchanged. Those ticks are not the monotonic clock, so a live consumer
+  holds events back until the next ClockSync: the client then samples every
+  100 ms instead of every second (PROTOCOL 2.2), which bounds that wait to
+  about 100 ms. Clock samples are retained independent of any consumer
+  (init + one per sample interval for 60 s + 1/min ring of 1024) and sent on connect and
   in every saved file. `clock_domain_id`: Linux boot_id, Windows
   `MachineGuid-<boot time s>`.
 * **Server.** One consumer at a time (second one gets `Error{Busy}` right after
@@ -139,10 +151,15 @@ record bodies never exceed 65535 bytes (excess args are dropped, flagged).
   created 0700 and refused unless it is a real directory owned by the user),
   1 in flight, >= 5 s apart, quota (50 files / 2 GiB).
 * **Discovery.** Multicast announcement every second (239.255.47.73:47473) on
-  every up IPv4 interface (re-enumerated every 30 s; Linux via ioctls) and a
-  registry file `<temp>/svkt-registry/<instance_id>.ann` (deleted on exit;
-  written through a randomly named O_EXCL temp file; a directory the producer
-  creates is mode 1777).
+  the interface(s) the server listens on (PROTOCOL 7.1, as the C++ client):
+  every up IPv4 interface for `bind_address="0.0.0.0"` (re-enumerated every
+  30 s; Linux via ioctls), only 127.0.0.1 for a loopback bind (not announced
+  on the network), only that interface for any other IPv4 address (nothing is
+  sent if it cannot be selected; never the default route) and none for a
+  specific IPv6 address. Plus a registry file
+  `<temp>/svkt-registry/<instance_id>.ann` (deleted on exit; written through a
+  randomly named O_EXCL temp file; a directory the producer creates is mode
+  1777).
 
 ## Interop: viewing Python and C++ processes together
 
@@ -155,7 +172,8 @@ alike:
    `svkt capture 127.0.0.1:47474 127.0.0.1:47475 -o session.svkt`).
 2. All processes on one machine report the same `clock_domain_id` and use the
    system monotonic clock (Python: `perf_counter_ns`, which is QPC /
-   `CLOCK_MONOTONIC`; C++: TSC calibrated against the same clock), so the
+   `CLOCK_MONOTONIC`, corrected by a constant offset on Windows with Python
+   3.8 / 3.9; C++: TSC calibrated against the same clock), so the
    viewer puts them on one timeline without offset estimation. Processes on
    other machines are aligned with Ping/Pong.
 3. Connect work across processes with flow ids: create one with
@@ -185,9 +203,10 @@ functions.
 ## Examples and tests
 
 ```
+cd python                                   # the commands below run from here
 python examples/wsgi_server.py [--selftest]
 python examples/asyncio_example.py --seconds 10
-cd python && python -m unittest discover -s tests -v
+python -m unittest discover -s tests -v
 ```
 
 The tests contain an independent pure-Python reference consumer/decoder
@@ -202,7 +221,10 @@ loopback unicast), decodes and validates every message, and reads `.svkt` files.
   threads for the interpreter, so a busy application thread can wait up to the
   interpreter switch interval (`sys.getswitchinterval()`, 5 ms) for it.
   Application threads never block on the network or on the tracer lock.
-* Forked children have tracing disabled until they call `init()` again.
+* Forked children have tracing disabled until they call `init()` again. The
+  child closes its copies of the parent's listener, connection and announcer
+  sockets at fork (without sending anything), so it never keeps the parent's
+  port listening; the registry file stays the parent's.
 * `FiberSlice` records are only produced by `@traced` coroutines (asyncio has
   no portable hook for task resumption); zones inside any task still land on
   that task's fiber track.
