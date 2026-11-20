@@ -493,6 +493,13 @@ log).
 
 ## 6. Change log, newest first
 
+### 2026-11-20: viewer, "Threads and fibers" list fills the Sources panel
+
+* The names list shows all names when they fit, else extends to the bottom of the Sources panel
+  and scrolls inside (filter and bulk buttons stay visible); at least 6 rows, below that the
+  panel scrolls. The drag handle is gone (its height saved in `imgui.ini` overrode the default).
+  Verified with screenshots at window heights 500, 700 and 1000; not checked by hand or on Linux.
+
 ### 2026-11-20: viewer, names that matter first in "Threads and fibers"
 
 * The names list puts the names whose toggle changes the timeline first (tinted), then a

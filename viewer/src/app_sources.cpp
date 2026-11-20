@@ -540,10 +540,17 @@ void App::draw_track_filter() {
     // timeline when toggled come first, on a tinted background, then a divider row and the others, dimmed.
     const size_t split = std::min(track_filter_split_, n);
     const bool divided = split < n;
+    // Height: all rows if they fit, else down to the bottom of the Sources panel (the list is its last section), but
+    // at least a few rows (then the panel scrolls). The space left is measured without the panel's scroll offset,
+    // so scrolling the panel does not grow the list.
     const float row_h = ImGui::GetFrameHeightWithSpacing();
     const size_t n_rows = n + (divided ? 1 : 0);
-    const float list_h = row_h * float(std::clamp<size_t>(n_rows, 3, 14)) + ImGui::GetStyle().WindowPadding.y * 2;
-    if (ImGui::BeginChild("##list", ImVec2(0, list_h), ImGuiChildFlags_Borders | ImGuiChildFlags_ResizeY)) {
+    const float pad_y = ImGui::GetStyle().WindowPadding.y;
+    const float all_h = row_h * float(std::max<size_t>(n_rows, 3)) + pad_y * 2;
+    const float min_h = row_h * 6 + pad_y * 2;
+    const float room_h = ImGui::GetWindowHeight() - ImGui::GetCursorPosY() - pad_y;
+    const float list_h = std::min(all_h, std::max(min_h, std::floor(room_h)));
+    if (ImGui::BeginChild("##list", ImVec2(0, list_h), ImGuiChildFlags_Borders)) {
         ImGuiListClipper clip;
         clip.Begin(static_cast<int>(n_rows), row_h);
         while (clip.Step()) {
