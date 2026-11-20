@@ -100,10 +100,15 @@ struct Instant {
     uint32_t name = 0, loc = 0, payload = 0;
     uint32_t hash = 0;  // payload content hash (duplicate detection across reconnects)
     uint8_t level = 0, flags = 0;
+    // Ingest epoch of the session that delivered the item (see FlowIndexEntry::epoch). BlockSeries::flush matches a
+    // copy within the dedupe tolerance only across epochs; exact copies in any. Not part of ==, not hashed.
+    // Occupies what was padding.
+    uint32_t epoch = 0;
     bool operator==(const Instant& o) const {
         return t == o.t && name == o.name && loc == o.loc && hash == o.hash && level == o.level;
     }
 };
+static_assert(sizeof(Instant) == 32);
 inline uint64_t series_key_hash(const Instant& x) {
     return series_hash_mix(series_hash_mix(uint64_t(x.name) << 32 | x.loc, x.hash), x.level);
 }
@@ -199,12 +204,14 @@ struct LogMessage {
     uint32_t payload = 0;  // text in the stream payload arena (TraceModel::message_text)
     uint32_t color = 0;
     uint8_t level = 0, flags = 0;
+    uint16_t epoch = 0;  // low 16 bits of the ingest epoch (see Instant::epoch); in what was padding
     uint32_t loc = 0;
     uint32_t hash = 0;  // text hash (duplicate detection)
     bool operator==(const LogMessage& o) const {
         return t == o.t && track == o.track && color == o.color && level == o.level && loc == o.loc && hash == o.hash;
     }
 };
+static_assert(sizeof(LogMessage) == 32);
 inline uint64_t series_key_hash(const LogMessage& x) {
     return series_hash_mix(series_hash_mix(series_hash_mix(uint64_t(x.track) << 32 | x.color, x.loc), x.hash), x.level);
 }
@@ -212,8 +219,10 @@ struct FrameMark {
     int64_t t = 0;
     uint32_t track = 0;
     uint8_t level = 0;
-    bool operator==(const FrameMark&) const = default;
+    uint16_t epoch = 0;  // low 16 bits of the ingest epoch (see Instant::epoch); in what was padding
+    bool operator==(const FrameMark& o) const { return t == o.t && track == o.track && level == o.level; }
 };
+static_assert(sizeof(FrameMark) == 16);
 inline uint64_t series_key_hash(const FrameMark& x) { return series_hash_mix(uint64_t(x.track) << 8 | x.level, 0); }
 struct FrameSet {
     uint32_t name = 0;  // global string id
@@ -225,8 +234,10 @@ struct CounterSample {
     int64_t t = 0;
     double v = 0;
     uint32_t track = 0;  // global index of the track that recorded the sample
-    bool operator==(const CounterSample&) const = default;
+    uint32_t epoch = 0;  // ingest epoch (see Instant::epoch); in what was padding
+    bool operator==(const CounterSample& o) const { return t == o.t && v == o.v && track == o.track; }
 };
+static_assert(sizeof(CounterSample) == 24);
 inline uint64_t series_key_hash(const CounterSample& x) {
     const double v = x.v == 0 ? 0.0 : x.v;  // -0.0 == 0.0
     uint64_t bits = 0;

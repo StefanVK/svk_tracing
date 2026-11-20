@@ -1,5 +1,6 @@
 // Decoder: round trips for every message / record kind, skipping unknowns, truncation and fuzzing.
 #include "builder.hpp"
+#include "temp_path.hpp"
 
 #include <doctest/doctest.h>
 #include <svkt/reader/decoder.hpp>
@@ -454,7 +455,8 @@ TEST_CASE("file writer/reader: on-disk round trip of framed sequences") {
     Builder a;
     a.hello(1);
     for (int i = 0; i < 1000; ++i) a.str(uint32_t(i + 1), "string number " + std::to_string(i));
-    std::string path = "test_reader_roundtrip.svkt";
+    const svkt::test::TempPath tmp_path("test_reader_roundtrip.svkt");
+    const std::string& path = tmp_path.str();
     {
         FileWriter w;
         REQUIRE(w.open(path));
@@ -471,5 +473,4 @@ TEST_CASE("file writer/reader: on-disk round trip of framed sequences") {
     }
     CHECK(n == 1001);
     CHECK(r.bytes_read() == r.file_size());
-    std::remove(path.c_str());
 }

@@ -32,9 +32,10 @@ struct TraceModel::Session final : DecodeHandler {
     uint32_t file_stream_id = 0;
     uint32_t stream = kNone;
     bool in_history = false;
-    // Ingest epoch (FlowIndexEntry::epoch): new per session, and again at Hello and HistoryBegin, where a producer
-    // (re)starts sending what it retained. Points of one epoch are never copies of each other within the dedupe
-    // tolerance: a producer sends each record once per connection.
+    // Ingest epoch (FlowIndexEntry::epoch; Instant, LogMessage, FrameMark and CounterSample carry it too): new per
+    // session, and again at Hello and HistoryBegin, where a producer (re)starts sending what it retained. Points and
+    // items of one epoch are never copies of each other within the dedupe tolerance: a producer sends each record
+    // once per connection.
     uint32_t epoch = 0;
     void new_epoch() { epoch = ++m.next_epoch_; }
     int64_t live_span = -1;  // index into Stream::live_spans_ of this live session's span (-1 = none)

@@ -16,6 +16,16 @@ int64_t clamp_to_i64(double v) {
     if (v <= -9.2e18) return std::numeric_limits<int64_t>::min();
     return static_cast<int64_t>(v);
 }
+
+// base + delta for a clock mapping. The base (a sample's monotonic ns, i.e. nanoseconds since boot) stays an
+// integer and only the delta from it goes through double: summing in double would round the result to the
+// precision of the base, 2 ns and more once the producer's monotonic clock passes 2^53 ns (104 days of uptime).
+// A wire base beyond int64 keeps the former all-double sum (no real clock gets there; it must only not overflow).
+int64_t base_plus(uint64_t base, double delta) {
+    if (base > uint64_t(std::numeric_limits<int64_t>::max())) return clamp_to_i64(static_cast<double>(base) + delta);
+    // floor: the same result as the truncated double sum for every non-negative time, and monotonic across the base.
+    return sat_add(static_cast<int64_t>(base), clamp_to_i64(std::floor(delta)));
+}
 }  // namespace
 
 void ClockMap::set_ns_per_tick(double v) {
@@ -63,21 +73,24 @@ ClockMap::Segment ClockMap::segment_from(Set::const_iterator a) const {
 
 int64_t ClockMap::to_ns(uint64_t ticks) const {
     const size_t n = samples_.size();
-    if (n == 0) return clamp_to_i64(static_cast<double>(ticks) * ns_per_tick_);
+    if (n == 0) {
+        if (ns_per_tick_ == 1.0) return base_plus(ticks, 0.0);  // identity: exact
+        return clamp_to_i64(static_cast<double>(ticks) * ns_per_tick_);
+    }
     if (n == 1) {
         const ClockSample& s = *samples_.begin();
         double d = ticks >= s.ticks ? static_cast<double>(ticks - s.ticks) : -static_cast<double>(s.ticks - ticks);
-        return clamp_to_i64(static_cast<double>(s.monotonic_ns) + d * ns_per_tick_);
+        return base_plus(s.monotonic_ns, d * ns_per_tick_);
     }
     // Segment [samples[i].ticks, samples[i+1].ticks). Consecutive lookups are almost always in the cached segment.
     if (!cache_.valid || (!cache_.open_lo && ticks < cache_.lo) || (!cache_.open_hi && ticks >= cache_.hi)) {
         auto it = samples_.upper_bound(ClockSample{ticks, 0, 0});  // first sample with ticks > t
         cache_ = segment_from(it == samples_.begin() ? it : std::prev(it));
     }
-    // Doubles represent tick deltas up to 2^53 exactly, i.e. > 100 days at 1 GHz.
+    // Doubles represent tick deltas up to 2^53 exactly, i.e. > 100 days at 1 GHz; the base stays an integer.
     const double d =
         ticks >= cache_.lo ? static_cast<double>(ticks - cache_.lo) : -static_cast<double>(cache_.lo - ticks);
-    return clamp_to_i64(static_cast<double>(cache_.a_mono) + d * cache_.slope);
+    return base_plus(cache_.a_mono, d * cache_.slope);
 }
 
 uint64_t ClockMap::to_ticks(int64_t ns) const {
@@ -92,10 +105,20 @@ uint64_t ClockMap::to_ticks(int64_t ns) const {
         a_mono = g.a_mono;
         slope = g.slope;
     }
-    double t = static_cast<double>(a_ticks) + (static_cast<double>(ns) - static_cast<double>(a_mono)) / slope;
-    if (t <= 0) return 0;
-    if (t >= 1.8e19) return ~0ull;
-    return static_cast<uint64_t>(t);
+    // As in to_ns: the delta from the segment start in double, the base (a_ticks) in integers.
+    const double dn = a_mono <= uint64_t(std::numeric_limits<int64_t>::max())
+                          ? static_cast<double>(sat_sub(ns, static_cast<int64_t>(a_mono)))
+                          : static_cast<double>(ns) - static_cast<double>(a_mono);
+    const double dt = dn / slope;
+    if (!(dt == dt)) return a_ticks;  // NaN
+    if (dt >= 0) {
+        if (dt >= 1.8e19) return ~0ull;
+        const uint64_t u = static_cast<uint64_t>(dt);
+        return u > ~0ull - a_ticks ? ~0ull : a_ticks + u;
+    }
+    if (-dt >= 1.8e19) return 0;
+    const uint64_t u = static_cast<uint64_t>(std::ceil(-dt));  // floor(dt), as for non-negative dt
+    return u >= a_ticks ? 0 : a_ticks - u;
 }
 
 int64_t ClockMap::realtime_offset_ns() const {

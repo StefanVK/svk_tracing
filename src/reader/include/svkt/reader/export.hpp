@@ -17,8 +17,10 @@ struct SaveOptions {
     std::vector<uint32_t> streams;  // stream indices to save; empty = all
 };
 
-// Re-encodes the model: ticks are the stored stream-local ns (Hello.ns_per_tick = 1, identity ClockSync samples
-// carrying the stream's realtime offset), ids are the model's global ids. Returns false on I/O error.
+// Re-encodes the model: ticks are the stored stream-local ns (Hello.ns_per_tick = 1; the stream's clock log is
+// written as identity ClockSync samples with their realtime_ns, thinned to the samples where the realtime offset
+// moved by more than 100 us, so wall-clock steps and drift survive), ids are the model's global ids. Returns false
+// on I/O error.
 bool save_svkt(const TraceModel& model, const std::string& path, std::string* error = nullptr,
                const SaveOptions& opt = {});
 

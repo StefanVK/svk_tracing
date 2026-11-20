@@ -1,5 +1,6 @@
 // Multi-stream file round trip (save_svkt -> reload) and Chrome JSON export validity.
 #include "builder.hpp"
+#include "temp_path.hpp"
 
 #include <doctest/doctest.h>
 #include <svkt/reader/export.hpp>
@@ -195,13 +196,6 @@ struct Json {
     }
 };
 
-std::string read_all(const std::string& path) {
-    std::ifstream f(path, std::ios::binary);
-    std::stringstream ss;
-    ss << f.rdbuf();
-    return ss.str();
-}
-
 struct Summary {
     size_t streams, tracks, zones, open, instants, messages, counters, frames, flows, dropped;
     std::vector<std::string> names;
@@ -244,7 +238,8 @@ TEST_CASE("file: multi-stream load, save_svkt and reload preserve the model") {
     CHECK(chain[1].stream == 1);
     CHECK(chain[1].bound);
     CHECK(chain[1].zone.lane == 1);
-    const std::string path = "test_reader_model_roundtrip.svkt";
+    const svkt::test::TempPath tmp_path("test_reader_model_roundtrip.svkt");
+    const std::string& path = tmp_path.str();
     std::string err;
     REQUIRE(save_svkt(a, path, &err));
     TraceModel b;
@@ -277,18 +272,43 @@ TEST_CASE("file: multi-stream load, save_svkt and reload preserve the model") {
     auto chain2 = b.flow_chain(P::make_flow_id(100, 1));
     REQUIRE(chain2.size() == 2);
     CHECK(chain2[1].bound);
-    std::remove(path.c_str());
+}
+
+TEST_CASE("file: a fully read file is released, so the model can save over it and the file can be deleted") {
+    // svkt convert x.svkt -o x.svkt and the viewer's "Save session" to the loaded path: a finished file source
+    // kept its handle open, and Windows opens it deny-write ("Permission denied").
+    TraceModel a;
+    a.add_file_image(two_stream_file(), "two");
+    a.ingest_all();
+    const svkt::test::TempPath tmp_path("test_reader_resave.svkt");
+    const std::string& path = tmp_path.str();
+    std::string err;
+    REQUIRE(save_svkt(a, path, &err));
+    TraceModel b;
+    REQUIRE(b.load_file(path, &err));
+    REQUIRE(b.sources().size() == 1);
+    CHECK(b.sources()[0].done);
+    CHECK(b.sources()[0].error.empty());
+    CHECK(b.sources()[0].bytes == b.sources()[0].total_bytes);
+    CHECK(save_svkt(b, path, &err));
+    INFO(err);
+    TraceModel c;
+    REQUIRE(c.load_file(path, &err));
+    CHECK(summarize(b) == summarize(c));
+    std::error_code ec;
+    CHECK(std::filesystem::remove(tmp_path.path(), ec));  // the finished file source released its handle
 }
 
 TEST_CASE("chrome export: valid JSON with all event kinds") {
     TraceModel m;
     m.add_file_image(two_stream_file(), "two");
     m.ingest_all();
-    const std::string path = "test_reader_export.json";
+    const svkt::test::TempPath tmp_path("test_reader_export.json");
+    const std::string& path = tmp_path.str();
     ChromeJsonExporter ex(m);
     std::string err;
     REQUIRE(ex.write(path, {}, &err));
-    std::string json = read_all(path);
+    std::string json = svkt::test::read_file(tmp_path.path());
     Json j(json);
     REQUIRE(j.parse());
     CHECK(j.ph_counts["X"] == 2 * (40 + 1 + 1));  // zones + fiber slices + fiber zone
@@ -320,11 +340,10 @@ TEST_CASE("chrome export: valid JSON with all event kinds") {
     o.streams = {0};
     o.flows = false;
     REQUIRE(ex.write(path, o, &err));
-    std::string json2 = read_all(path);
+    std::string json2 = svkt::test::read_file(tmp_path.path());
     Json j2(json2);
     REQUIRE(j2.parse());
     CHECK(j2.ph_counts["X"] == 42);
-    std::remove(path.c_str());
 }
 
 TEST_CASE("json escaping") {
@@ -357,13 +376,13 @@ TEST_CASE("chrome export: numbers do not depend on the C locale of the embedding
     TraceModel m;
     m.add_file_image(two_stream_file(), "two");
     m.ingest_all();
-    const std::string path = "test_reader_export_locale.json";
+    const svkt::test::TempPath tmp_path("test_reader_export_locale.json");
+    const std::string& path = tmp_path.str();
     ChromeJsonExporter ex(m);
     const bool ok = ex.write(path);
     std::setlocale(LC_NUMERIC, saved.c_str());
     REQUIRE(ok);
-    std::string json = read_all(path);
-    std::remove(path.c_str());
+    std::string json = svkt::test::read_file(tmp_path.path());
     INFO(used);
     Json j(json);
     CHECK(j.parse());

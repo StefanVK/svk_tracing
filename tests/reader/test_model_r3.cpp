@@ -1,6 +1,7 @@
 // Round 3 regressions: empty strings, flow point dedupe, flow binding to overflow rows, NaN counters, bounded flow
 // chains, O(streams) totals.
 #include "builder.hpp"
+#include "temp_path.hpp"
 
 #include <doctest/doctest.h>
 #include <svkt/reader/export.hpp>
@@ -68,12 +69,12 @@ TEST_CASE("r3: a StringDef with empty text is the empty string, not a placeholde
     CHECK(m.str(m.stream(0).counters()[0].name).empty());
 
     // The model's own save writes StringDef "" for it: the round trip keeps the empty key / name.
-    const std::string path = "test_reader_r3_empty_string.svkt";
+    const svkt::test::TempPath tmp_path("test_reader_r3_empty_string.svkt");
+    const std::string& path = tmp_path.str();
     std::string err;
     REQUIRE(save_svkt(m, path, &err));
     TraceModel m2;
     REQUIRE(m2.load_file(path, &err));
-    std::remove(path.c_str());
     const Track& t2 = r3_track(m2, 100);
     REQUIRE(t2.lanes().size() == 1);
     const Zone& z2 = t2.lanes()[0].blocks()[0].z[0];

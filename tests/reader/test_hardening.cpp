@@ -1,6 +1,7 @@
 // Robustness of the reader against adversarial / unusual input (review round 2): algorithmic complexity of the
 // out-of-order paths, memory amplification, saturating time arithmetic and duplicate detection rules.
 #include "builder.hpp"
+#include "temp_path.hpp"
 
 #include <doctest/doctest.h>
 #include <svkt/reader/clock.hpp>
@@ -10,6 +11,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <random>
@@ -61,10 +63,11 @@ int64_t ref_to_ns(const std::vector<ClockSample>& v, uint64_t ticks) {
     const ClockSample& b = v[seg + 1];
     const double slope = double(b.monotonic_ns - a.monotonic_ns) / double(b.ticks - a.ticks);
     const double d = ticks >= a.ticks ? double(ticks - a.ticks) : -double(a.ticks - ticks);
-    const double r = double(a.monotonic_ns) + d * slope;
+    // The base stays an integer; the delta is floored (ClockMap::to_ns, 1 ns resolution at any uptime).
+    const double r = std::floor(d * slope);
     if (r >= 9.2e18) return kTimeMax;
     if (r <= -9.2e18) return kTimeMin;
-    return int64_t(r);
+    return sat_add(int64_t(a.monotonic_ns), int64_t(r));
 }
 
 // The documented BlockSeries::flush semantics with a brute-force duplicate scan (reference for the indexed lookup).
@@ -75,7 +78,10 @@ std::vector<T> ref_flush(std::vector<T> old, std::vector<T> pending, int64_t tol
         T c = b;
         c.t = a.t;
         const int64_t d = sat_sub(a.t, b.t);
-        return d <= tol && d >= -tol && a == c;
+        // Within the tolerance only across ingest epochs; exact copies in any.
+        bool epoch_ok = true;
+        if constexpr (requires(const T& v) { v.epoch; }) epoch_ok = d == 0 || a.epoch != b.epoch;
+        return d <= tol && d >= -tol && a == c && epoch_ok;
     };
     std::vector<T> out;
     size_t i = 0, j = 0;
@@ -238,16 +244,13 @@ TEST_CASE("hardening: zone durations and counter buckets saturate on extreme tim
                     [&](int64_t, int64_t, double, double, double, double, uint64_t n) { total += n; });
     CHECK(total == 2);
     // Chrome JSON never gets a negative "dur".
-    const std::string path = "test_hardening_extreme.json";
+    const svkt::test::TempPath tmp_path("test_hardening_extreme.json");
+    const std::string& path = tmp_path.str();
     ChromeJsonExporter ex(m);
     REQUIRE(ex.write(path));
-    std::ifstream f(path, std::ios::binary);
-    std::stringstream ss;
-    ss << f.rdbuf();
-    f.close();
-    CHECK(ss.str().find("\"dur\":-") == std::string::npos);
-    CHECK(ss.str().find("\"dur\":") != std::string::npos);
-    std::remove(path.c_str());
+    const std::string json = svkt::test::read_file(tmp_path.path());
+    CHECK(json.find("\"dur\":-") == std::string::npos);
+    CHECK(json.find("\"dur\":") != std::string::npos);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -273,8 +276,8 @@ TEST_CASE("hardening: many items at one timestamp merge without quadratic duplic
         for (uint32_t i = 0; i < n; ++i) s.push(CounterSample{T, double(i), 3});
         s.push(CounterSample{T - 1, -1, 3});
         for (uint32_t i = 0; i < n; ++i) s.push(CounterSample{T, double(n + i), 3});
-        // Re-sent copies (slightly different mapping) of stored samples are still found.
-        for (uint32_t i = 0; i < 100; ++i) s.push(CounterSample{T + 400, double(i * 7), 3});
+        // Re-sent copies (another ingest epoch, slightly different mapping) of stored samples are still found.
+        for (uint32_t i = 0; i < 100; ++i) s.push(CounterSample{T + 400, double(i * 7), 3, 1});
         std::vector<CounterSample> dups;
         const auto t0 = std::chrono::steady_clock::now();
         s.flush(1000, &dups);
@@ -294,13 +297,16 @@ TEST_CASE("hardening: indexed duplicate lookup equals the brute-force rule") {
             stored.push_back(CounterSample{int64_t(rng() % uint64_t(span)), double(rng() % 5), uint32_t(rng() % 3)});
         std::sort(stored.begin(), stored.end(), [](const auto& a, const auto& b) { return a.t < b.t; });
         for (int i = 0; i < 400; ++i) {
+            // Stored items are of epoch 0. Re-sent copies (shifted within / beyond tol) come mostly from another
+            // epoch; some from the same one, where only exact copies count.
             if (rng() % 2) {
-                CounterSample c = stored[rng() % stored.size()];  // re-sent, shifted within / beyond tol
+                CounterSample c = stored[rng() % stored.size()];
                 c.t += int64_t(rng() % 2500) - 1250;
+                c.epoch = rng() % 4 ? 1 : 0;
                 pending.push_back(c);
             } else {
-                pending.push_back(
-                    CounterSample{int64_t(rng() % uint64_t(span)), double(rng() % 5), uint32_t(rng() % 3)});
+                pending.push_back(CounterSample{int64_t(rng() % uint64_t(span)), double(rng() % 5), uint32_t(rng() % 3),
+                                                uint32_t(rng() % 2)});
             }
         }
         BlockSeries<CounterSample, 64> s;  // small blocks: the stored tail spans several blocks
@@ -327,6 +333,82 @@ TEST_CASE("hardening: indexed duplicate lookup equals the brute-force rule") {
 // ---------------------------------------------------------------------------------------------------------------
 // Counters of several threads (R2NU-1)
 // ---------------------------------------------------------------------------------------------------------------
+TEST_CASE("hardening: counter min / max summaries stay right when blocks are evicted inside a history") {
+    // Summaries are not updated while a stream is inside a history (flush_all skips it). Samples appended to the
+    // last block there, then an eviction of the front blocks, must not leave that block's summary stale - also when
+    // no later sample lands in that block (variant 0: the history ends right away; variant 1: the block was filled
+    // up and the next samples start a new one). Variant 2: more samples go into the same block first.
+    constexpr uint64_t kBlock = BlockSeries<CounterSample, 4096>::kBlockItems;
+    for (int variant = 0; variant < 3; ++variant) {
+        INFO("variant " << variant);
+        TraceModel m;
+        const SourceId src = m.add_manual_source("test");
+        auto feed = [&](const Builder& b) {
+            m.feed(src, 0, b.out.data(), b.out.size());
+            m.ingest(IngestBudget{1e9, ~0ull});
+        };
+        uint64_t t = 2000;
+        Builder b1 = preamble();
+        b1.begin_events(100);
+        for (uint64_t i = 0; i < 2 * kBlock + 100; ++i, t += 10) b1.counter(4, t, double(i % 7));
+        b1.end_events();
+        feed(b1);  // live data: summarized
+        REQUIRE(m.stream(0).counters().size() == 1);
+        REQUIRE(m.stream(0).counters()[0].samples().blocks().size() == 3);
+        Builder b2;
+        b2.history_begin();
+        b2.begin_events(100);
+        const uint64_t n2 = variant == 1 ? kBlock - 100 : 50;
+        for (uint64_t i = 0; i < n2; ++i, t += 10) b2.counter(4, t, i == 20 ? 1000.0 : i == 30 ? -1000.0 : 3.0);
+        b2.end_events();
+        feed(b2);  // into the last block, inside the history: not summarized yet
+        REQUIRE(m.stream(0).counters()[0].samples().size() == 2 * kBlock + 100 + n2);
+        CHECK(m.stream(0).counters()[0].max_value() == 6.0);
+        m.evict_to(0);
+        const CounterSeries& cs = m.stream(0).counters()[0];
+        REQUIRE(cs.samples().blocks().size() == 1);  // the last block is never evicted
+        Builder b3;
+        if (variant >= 1) {
+            b3.begin_events(100);
+            for (uint64_t i = 0; i < kBlock + 10; ++i, t += 10) b3.counter(4, t, double(i % 5));
+            b3.end_events();
+        }
+        b3.history_end();
+        feed(b3);
+        m.end_manual_source(src);
+        m.ingest_all();
+        double mn = 0, mx = 0;
+        bool first = true;
+        for (const auto& blk : cs.samples().blocks())
+            for (const CounterSample& c : blk) {
+                mn = first ? c.v : std::min(mn, c.v);
+                mx = first ? c.v : std::max(mx, c.v);
+                first = false;
+            }
+        CHECK(mn == -1000.0);
+        CHECK(mx == 1000.0);
+        CHECK(cs.min_value() == mn);
+        CHECK(cs.max_value() == mx);
+        // Zoomed out (one bucket over everything) and per block-sized bucket.
+        for (int64_t bucket : {int64_t(1) << 40, int64_t(kBlock) * 10, int64_t(kBlock) * 5}) {
+            double lmn = 0, lmx = 0;
+            bool any = false;
+            uint64_t n = 0;
+            cs.for_each_lod(kTimeMin, kTimeMax, bucket,
+                            [&](int64_t, int64_t, double a, double b, double, double, uint64_t k) {
+                                lmn = any ? std::min(lmn, a) : a;
+                                lmx = any ? std::max(lmx, b) : b;
+                                any = true;
+                                n += k;
+                            });
+            INFO("bucket " << bucket);
+            CHECK(n == cs.samples().size());
+            CHECK(lmn == mn);
+            CHECK(lmx == mx);
+        }
+    }
+}
+
 TEST_CASE("hardening: equal counter samples of different threads are not duplicates") {
     Builder b = preamble();
     // Thread 200 reports first; thread 100's sample 300 ns earlier with the same value arrives late.
@@ -354,11 +436,13 @@ TEST_CASE("hardening: equal counter samples of different threads are not duplica
     CHECK(s.counters()[0].samples().size() == 4);
     CHECK(s.duplicates_dropped() == 4);
     // The recording thread survives a save / reload.
-    const std::string path = "test_hardening_counters.svkt";
+    const svkt::test::TempPath tmp_path("test_hardening_counters.svkt");
+    const std::string& path = tmp_path.str();
     REQUIRE(save_svkt(m, path));
     TraceModel r;
     REQUIRE(r.load_file(path));
-    std::remove(path.c_str());
+    std::error_code ec;
+    CHECK(std::filesystem::remove(tmp_path.path(), ec));  // the finished file source released its handle
     REQUIRE(r.streams().size() == 1);
     REQUIRE(r.stream(0).counters().size() == 1);
     const auto& rs = r.stream(0).counters()[0].samples();

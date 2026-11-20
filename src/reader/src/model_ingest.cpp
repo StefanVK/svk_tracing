@@ -387,6 +387,7 @@ void TraceModel::Session::on_instant(uint64_t track_id, const InstantRec& r) {
     e.loc = gloc(r.loc_id);
     e.level = clamp_level(r.level);
     e.flags = static_cast<uint8_t>(r.flags & zflags::Truncated);
+    e.epoch = epoch;
     if (!r.flows.empty() || !r.args.empty()) {
         bool trunc = false;
         e.payload = encode_payload(r.flows, r.args, trunc);
@@ -444,7 +445,7 @@ void TraceModel::Session::on_counter(uint64_t track_id, const CounterRec& r) {
         static_cast<uint32_t>(s.counters_.size()));
     if (renamed) s.counters_[ci].name = renamed;  // resolved name of a series created under a placeholder
     int64_t tn = ns(r.t);
-    if (!s.counters_[ci].samples_.push(CounterSample{tn, r.value, t.index})) {
+    if (!s.counters_[ci].samples_.push(CounterSample{tn, r.value, t.index, epoch})) {
         ++s.dups_;
         return;
     }
@@ -464,6 +465,7 @@ void TraceModel::Session::on_message(uint64_t track_id, const MessageRec& r) {
     msg.color = r.color & 0xFFFFFF;
     msg.level = clamp_level(r.level);
     msg.flags = static_cast<uint8_t>(r.flags & zflags::Truncated);
+    msg.epoch = static_cast<uint16_t>(epoch);
     msg.loc = gloc(r.loc_id);
     msg.hash = static_cast<uint32_t>(fnv1a(r.text.data(), r.text.size()));
     msg.payload = m.alloc_payload(s, reinterpret_cast<const uint8_t*>(r.text.data()), r.text.size());
@@ -498,7 +500,7 @@ void TraceModel::Session::on_frame(uint64_t track_id, const FrameRec& r) {
         static_cast<uint32_t>(s.frames_.size()));
     if (renamed) s.frames_[fi].name = renamed;
     int64_t tn = ns(r.t);
-    if (!s.frames_[fi].marks.push(FrameMark{tn, t.index, clamp_level(r.level)})) {
+    if (!s.frames_[fi].marks.push(FrameMark{tn, t.index, clamp_level(r.level), static_cast<uint16_t>(epoch)})) {
         ++s.dups_;
         return;
     }

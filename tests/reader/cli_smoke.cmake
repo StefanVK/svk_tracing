@@ -62,6 +62,69 @@ if(NOT z1 STREQUAL z2)
 endif()
 message(STATUS "cli smoke ok: ${z1}")
 
+# A .svkt suffix in any case selects the native format (not Chrome JSON).
+run_svkt(o convert "${WORK}/gen.svkt" -o "${WORK}/upper.SVKT")
+# HEX: file(READ ... LIMIT n) without HEX reads line-wise and appends "\n" when the line goes on past n bytes, so the
+# result depends on where the first 0x0a byte of the binary data falls (and on Windows, which reads in text mode, a
+# 0x1a byte before it ends the read: the platforms gave different results for the same check).
+file(READ "${WORK}/upper.SVKT" head LIMIT 8 HEX)
+if(NOT head STREQUAL "53564b5446494c45")  # "SVKTFILE"
+  message(FATAL_ERROR "convert -o upper.SVKT did not write a .svkt file: ${head}")
+endif()
+# Saving over the loaded file: the finished file source must not keep it open (Windows: deny-write).
+file(COPY_FILE "${WORK}/upper.SVKT" "${WORK}/same.svkt")
+run_svkt(o convert "${WORK}/same.svkt" -o "${WORK}/same.svkt")
+run_svkt(o info "${WORK}/same.svkt")
+
+# Help: "svkt --help" and "svkt <command> --help" print the usage and exit 0.
+foreach(args "--help" "help" "info;--help" "capture;-h" "gen;--zones;5;--help" "convert;--help")
+  execute_process(COMMAND "${SVKT}" ${args} RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err TIMEOUT 60)
+  if(NOT rc EQUAL 0 OR NOT out MATCHES "usage:")
+    message(FATAL_ERROR "svkt ${args} exited ${rc}:\n${out}${err}")
+  endif()
+endforeach()
+# Usage errors exit 2.
+execute_process(COMMAND "${SVKT}" info RESULT_VARIABLE rc OUTPUT_QUIET ERROR_QUIET TIMEOUT 60)
+if(NOT rc EQUAL 2)
+  message(FATAL_ERROR "svkt info without a file exited ${rc}, expected 2")
+endif()
+
+# Whole numbers only: NaN, fractions, negative values and overflowing --queue-mb are usage errors.
+foreach(args "gen;-o;${WORK}/bad.svkt;--zones;nan" "gen;-o;${WORK}/bad.svkt;--zones;1.5"
+             "gen;-o;${WORK}/bad.svkt;--seed;nan" "gen;-o;${WORK}/bad.svkt;--zones;-1"
+             "gen;-o;${WORK}/bad.svkt;--zones;inf")
+  execute_process(COMMAND "${SVKT}" ${args} RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err TIMEOUT 60)
+  if(NOT rc EQUAL 2)
+    message(FATAL_ERROR "svkt ${args} exited ${rc}, expected 2:\n${out}${err}")
+  endif()
+endforeach()
+if(EXISTS "${WORK}/bad.svkt")
+  message(FATAL_ERROR "a rejected gen command wrote its output")
+endif()
+
+# capture validates its arguments before it touches the output, and keeps an existing file when it gets no data.
+file(COPY_FILE "${WORK}/upper.SVKT" "${WORK}/keep.svkt")
+file(SIZE "${WORK}/keep.svkt" keep_size)
+foreach(args "127.0.0.1:99999;-o;${WORK}/keep.svkt" "127.0.0.1:1;-o;${WORK}/keep.svkt;--queue-mb;1e15"
+             "127.0.0.1:1;-o;${WORK}/keep.svkt;--queue-mb;nan")
+  execute_process(COMMAND "${SVKT}" capture ${args} RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err
+                  TIMEOUT 60)
+  if(NOT rc EQUAL 2)
+    message(FATAL_ERROR "svkt capture ${args} exited ${rc}, expected 2:\n${out}${err}")
+  endif()
+endforeach()
+# Port 1 on loopback: nobody listens, the connection is refused; the capture ends with no data.
+execute_process(COMMAND "${SVKT}" capture 127.0.0.1:1 -o "${WORK}/keep.svkt" --seconds 1
+                RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err TIMEOUT 60)
+if(rc EQUAL 0 OR NOT err MATCHES "left unchanged")
+  message(FATAL_ERROR "capture without data exited ${rc}:\n${out}${err}")
+endif()
+file(SIZE "${WORK}/keep.svkt" keep_size2)
+if(NOT keep_size EQUAL keep_size2)
+  message(FATAL_ERROR "capture without data changed the existing output (${keep_size} -> ${keep_size2} bytes)")
+endif()
+message(STATUS "cli smoke: argument checks ok")
+
 # Non-ASCII paths (Windows: arguments must reach open_file_utf8 as UTF-8, not in the ANSI code page).
 set(u8dir "${WORK}/Prüfstand Ж中")
 file(MAKE_DIRECTORY "${u8dir}")

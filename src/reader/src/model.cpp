@@ -474,6 +474,10 @@ void TraceModel::finish_source(Source& src, IngestStats* st) {
     if (src.file) {
         if (src.file->truncated()) si.error = "file truncated (partial last record ignored)";
         else if (!src.file->error().empty()) si.error = src.file->error();
+        // Nothing reads a done source again: release the handle (Windows opens it deny-write, so a later save to
+        // the same path or a delete would fail while the model lives) and the read buffer. close() keeps the
+        // error, truncation flag and byte count.
+        src.file->close();
     }
     if (src.conn) {
         ConnectionStatus cs = src.conn->status();
@@ -990,10 +994,12 @@ size_t TraceModel::evict_to(size_t target) {
             Stream& s = *streams_[c.owner];
             CounterSeries& cs = s.counters_[c.idx];
             before = cs.samples_.memory_bytes();
+            // The summaries drop their front entry in step with the block; pop_front_block() shifts the dirty mark
+            // likewise, so blocks that received samples since the last update_summary() (inside a history) are
+            // still recomputed.
             cs.samples_.pop_front_block();
             if (!cs.block_mm_.empty()) cs.block_mm_.erase(cs.block_mm_.begin());
             if (!cs.group_mm_.empty()) cs.group_mm_.erase(cs.group_mm_.begin());
-            cs.samples_.clear_dirty();
             after = cs.samples_.memory_bytes();
             if (cs.samples_.blocks().size() >= 2)
                 push_series_cand(CounterK, s.index, c.idx, cs.samples_.blocks().front().back().t, s.index);

@@ -1,4 +1,6 @@
 // Discovery: announcement parsing, registry scanning (with dead-pid pruning), dedupe by instance id.
+#include "temp_path.hpp"
+
 #include <ostream>
 #include <doctest/doctest.h>
 #include <svkt/reader/discovery.hpp>
@@ -87,8 +89,8 @@ TEST_CASE("discovery: datagrams dedupe by instance id and prefer loopback") {
 }
 
 TEST_CASE("discovery: registry scan, dead pid pruning, unrelated files untouched") {
-    fs::path dir = fs::path("test_registry_" + std::to_string(current_pid()));
-    fs::remove_all(dir);
+    const svkt::test::TempPath tmp_dir("test_registry");
+    const fs::path& dir = tmp_dir.path();
     fs::create_directories(dir);
     const uint64_t alive = 0x00000000000A11CEull, dead = 0x00000000000DEADull, mism = 0x123ull;
     write_file(dir / (hex16(alive) + ".ann"), encode_announcement(ann(alive, current_pid(), 40001, "me")));
@@ -99,7 +101,7 @@ TEST_CASE("discovery: registry scan, dead pid pruning, unrelated files untouched
     write_file(dir / (hex16(0x555) + ".ann"), std::vector<uint8_t>{1, 2, 3});
     DiscoveryOptions o;
     o.multicast = false;
-    o.registry_dir = dir.string();
+    o.registry_dir = tmp_dir.str();
     Discovery d(o);
     d.scan_registry_now();
     auto list = d.producers();
@@ -122,8 +124,8 @@ TEST_CASE("discovery: registry scan, dead pid pruning, unrelated files untouched
 }
 
 TEST_CASE("discovery: registry files with non-ASCII names are ignored without throwing") {
-    fs::path dir = fs::path("test_registry_u8_" + std::to_string(current_pid()));
-    fs::remove_all(dir);
+    const svkt::test::TempPath tmp_dir("test_registry_u8");
+    const fs::path& dir = tmp_dir.path();
     fs::create_directories(dir);
     const uint64_t alive = 0x00000000000B0B0Bull;
     write_file(dir / (hex16(alive) + ".ann"), encode_announcement(ann(alive, current_pid(), 40011, "me")));
@@ -133,7 +135,7 @@ TEST_CASE("discovery: registry files with non-ASCII names are ignored without th
                encode_announcement(ann(0x43, current_pid(), 40013)));
     DiscoveryOptions o;
     o.multicast = false;
-    o.registry_dir = dir.string();
+    o.registry_dir = tmp_dir.str();
     Discovery d(o);
     CHECK_NOTHROW(d.scan_registry_now());
     auto list = d.producers();

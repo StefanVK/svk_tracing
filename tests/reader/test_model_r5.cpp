@@ -1,6 +1,7 @@
 // Round 5 regressions: flow point dedupe across ingest() calls (ingest epochs), the model's data generation when a
 // source ends with deferred Events, TrackEnd t = 0 (ended at an unknown time, PROTOCOL 4).
 #include "builder.hpp"
+#include "temp_path.hpp"
 
 #include <doctest/doctest.h>
 #include <svkt/reader/export.hpp>
@@ -283,12 +284,12 @@ TEST_CASE("r5: TrackEnd t = 0 ends a track at an unknown time") {
     CHECK(m.find_track(0, 2000)->ended);
 
     // Saved and reloaded: the unknown end stays an (unknown) end.
-    const std::string path = "test_reader_r5_trackend0.svkt";
+    const svkt::test::TempPath tmp_path("test_reader_r5_trackend0.svkt");
+    const std::string& path = tmp_path.str();
     std::string err;
     REQUIRE(save_svkt(m, path, &err));
     TraceModel r;
     REQUIRE(r.load_file(path, &err));
-    std::remove(path.c_str());
     for (uint64_t f = 0; f < kFibers; ++f) {
         const Track* t = r.find_track(0, 2000 + f);
         REQUIRE(t != nullptr);
@@ -303,4 +304,157 @@ TEST_CASE("r5: TrackEnd t = 0 ends a track at an unknown time") {
     for (uint64_t f = 0; f < kFibers; ++f) CHECK(m.find_track(0, 2000 + f)->zone_count() == 0);
     CHECK(alive->zone_count() > 0);
     CHECK(m.total_zones() == alive->zone_count());
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The same ingest-epoch rule for instants, messages, frame marks and counter samples (BlockSeries::flush): items of
+// one epoch closer than the dedupe tolerance are distinct events, also when a frame boundary (ingest() call) falls
+// between them; re-sent copies of another epoch are still dropped.
+// ---------------------------------------------------------------------------------------------------------------
+namespace {
+
+enum class SeriesKind { Instant, Counter, Message, Frame };
+constexpr SeriesKind kSeriesKinds[] = {SeriesKind::Instant, SeriesKind::Counter, SeriesKind::Message,
+                                       SeriesKind::Frame};
+const char* series_kind_name(SeriesKind k) {
+    switch (k) {
+        case SeriesKind::Instant: return "instant";
+        case SeriesKind::Counter: return "counter";
+        case SeriesKind::Message: return "message";
+        case SeriesKind::Frame: return "frame";
+    }
+    return "?";
+}
+
+// One item of the kind at local time t: every item of a test is equal but for t (a tight loop).
+void r5_item(Builder& b, SeriesKind k, uint64_t t) {
+    b.begin_events(100);
+    switch (k) {
+        case SeriesKind::Instant: b.instant(1, 1, 1, t); break;
+        case SeriesKind::Counter: b.counter(1, t, 2.0); break;
+        case SeriesKind::Message: b.message(t, "tick"); break;
+        case SeriesKind::Frame: b.frame(1, t); break;
+    }
+    b.end_events();
+}
+
+size_t r5_items(const TraceModel& m, SeriesKind k) {
+    if (m.streams().empty()) return 0;
+    const Stream& s = m.stream(0);
+    switch (k) {
+        case SeriesKind::Instant: {
+            const Track* t = m.find_track(0, 100);
+            return t ? t->instants().size() : 0;
+        }
+        case SeriesKind::Counter: return s.counters().empty() ? 0 : s.counters()[0].samples().size();
+        case SeriesKind::Message: return s.messages().size();
+        case SeriesKind::Frame: return s.frame_sets().empty() ? 0 : s.frame_sets()[0].marks.size();
+    }
+    return 0;
+}
+
+}  // namespace
+
+TEST_CASE("r5: distinct late instants / messages / frames / counter samples split across ingests are all kept") {
+    for (SeriesKind k : kSeriesKinds) {
+        INFO(series_kind_name(k));
+        TraceModel m;
+        const SourceId s = m.add_manual_source("r5");
+        Builder b = r5_preamble();
+        r5_item(b, k, 5000);  // the newest item (another OS thread's chunk arrived first)
+        r5_item(b, k, 1000);
+        r5_feed(m, s, b);
+        REQUIRE(r5_items(m, k) == 2);
+        // Next frame (a separate ingest): 600 ns after the item at 1000, late.
+        Builder c;
+        r5_item(c, k, 1600);
+        r5_feed(m, s, c);
+        CHECK(r5_items(m, k) == 3);
+        // ... and more, each in its own ingest, even 1 ns apart.
+        for (uint64_t t : {1601ull, 1602ull, 999ull}) {
+            Builder d;
+            r5_item(d, k, t);
+            r5_feed(m, s, d);
+        }
+        CHECK(r5_items(m, k) == 6);
+        CHECK(m.stream(0).duplicates_dropped() == 0);
+    }
+}
+
+TEST_CASE("r5: control - the same instants / messages / frames / counter samples in one ingest are kept") {
+    for (SeriesKind k : kSeriesKinds) {
+        INFO(series_kind_name(k));
+        TraceModel m;
+        const SourceId s = m.add_manual_source("r5");
+        Builder b = r5_preamble();
+        r5_item(b, k, 5000);
+        r5_item(b, k, 1000);
+        r5_item(b, k, 1600);
+        r5_feed(m, s, b);
+        CHECK(r5_items(m, k) == 3);
+    }
+}
+
+TEST_CASE("r5: re-sent instants / messages / frames / counter samples of a new connection are still deduplicated") {
+    for (SeriesKind k : kSeriesKinds) {
+        INFO(series_kind_name(k));
+        TraceModel m;
+        const SourceId s1 = m.add_manual_source("r5 first connection");
+        Builder b = r5_preamble();
+        b.history_begin(0);
+        b.history_end();
+        r5_item(b, k, 5000);
+        r5_item(b, k, 1000);
+        r5_item(b, k, 1600);
+        r5_feed(m, s1, b);
+        m.end_manual_source(s1);
+        m.ingest_all();
+        REQUIRE(r5_items(m, k) == 3);
+
+        // Reconnect: the new connection re-sends its history (mapped up to 40 ns apart), one copy per ingest, then
+        // a new item.
+        const SourceId s2 = m.add_manual_source("r5 second connection");
+        Builder h;
+        r5_defs(h);
+        h.history_begin(0);
+        r5_feed(m, s2, h);
+        for (uint64_t t : {1040ull, 1600ull, 1570ull}) {  // tolerance copy, exact copy, tolerance copy
+            Builder d;
+            r5_item(d, k, t);
+            r5_feed(m, s2, d);
+        }
+        Builder e;
+        r5_item(e, k, 4970);  // tolerance copy
+        e.history_end();
+        r5_item(e, k, 9000);  // new (live)
+        r5_feed(m, s2, e);
+        CHECK(m.streams().size() == 1);
+        CHECK(r5_items(m, k) == 4);
+        CHECK(m.stream(0).duplicates_dropped() == 4);
+    }
+}
+
+TEST_CASE("r5: HistoryBegin starts a new epoch for instants / messages / frames / counter samples") {
+    for (SeriesKind k : kSeriesKinds) {
+        INFO(series_kind_name(k));
+        TraceModel m;
+        const SourceId s = m.add_manual_source("r5");
+        Builder b = r5_preamble();
+        r5_item(b, k, 5000);
+        r5_item(b, k, 1000);
+        r5_feed(m, s, b);
+        Builder r;
+        r.history_begin(0);
+        r5_item(r, k, 1000 + 40);  // re-sent copy within the tolerance
+        r.history_end();
+        r5_feed(m, s, r);
+        CHECK(r5_items(m, k) == 2);
+        // Distinct late items of the new epoch, closer than the tolerance and each in its own ingest, are kept.
+        for (uint64_t t : {3000ull, 3010ull}) {
+            Builder d;
+            r5_item(d, k, t);
+            r5_feed(m, s, d);
+        }
+        CHECK(r5_items(m, k) == 4);
+    }
 }

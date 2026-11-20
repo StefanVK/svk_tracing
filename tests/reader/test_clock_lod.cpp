@@ -1,13 +1,16 @@
 // Clock mapping, ping estimation and LOD helper correctness (vs brute force).
 #include "builder.hpp"
+#include "temp_path.hpp"
 
 #include <doctest/doctest.h>
 #include <svkt/reader/clock.hpp>
+#include <svkt/reader/export.hpp>
 #include <svkt/reader/model.hpp>
 #include <svkt/reader/platform.hpp>
 #include <svkt/reader/series.hpp>
 #include <svkt/reader/wall_clock.hpp>
 
+#include <algorithm>
 #include <random>
 
 using namespace svkt::reader;
@@ -63,6 +66,41 @@ TEST_CASE("clock: TSC-like large tick values keep precision") {
     c.add({base + 3'000'000'000ull, 1'000'000'000'000ull + 1'000'000'000ull, 0});  // 3 GHz
     CHECK(c.to_ns(base + 3) == 1'000'000'000'001ll);
     CHECK(c.to_ns(base + 1'500'000'000ull) == 1'000'000'000'000ll + 500'000'000ll);
+}
+
+TEST_CASE("clock: 1 ns resolution after a long producer uptime (monotonic ns beyond 2^53)") {
+    // 2^55 ns is 417 days of uptime: a double holds such a value only to a multiple of 8 ns. The mapping keeps
+    // the sample's monotonic ns as an integer and puts only the delta through double.
+    const uint64_t mono = (1ull << 55) + 1;
+    // Identity clock (Python client, re-saved files): two samples, one sample and none.
+    ClockMap two, one, none;
+    two.add({mono, mono, 0});
+    two.add({mono + 1'000'000'000ull, mono + 1'000'000'000ull, 0});
+    one.add({mono, mono, 0});
+    for (uint64_t k = 0; k < 40; ++k) {
+        const uint64_t t = mono + 1000 + k;
+        CHECK(two.to_ns(t) == int64_t(t));
+        CHECK(one.to_ns(t) == int64_t(t));
+        CHECK(none.to_ns(t) == int64_t(t));
+        CHECK(two.to_ticks(int64_t(t)) == t);
+        CHECK(one.to_ticks(int64_t(t)) == t);
+    }
+    // Before the first sample (extrapolated) too.
+    CHECK(two.to_ns(mono - 3) == int64_t(mono - 3));
+    CHECK(one.to_ns(mono - 3) == int64_t(mono - 3));
+    // A 3 GHz tick counter whose samples sit at that uptime: 3 ticks are 1 ns.
+    ClockMap tsc;
+    const uint64_t tb = 9'000'000'000'000'000ull;
+    tsc.add({tb, mono, 0});
+    tsc.add({tb + 3'000'000'000ull, mono + 1'000'000'000ull, 0});
+    for (uint64_t k = 0; k < 40; ++k) CHECK(tsc.to_ns(tb + 3000 + 3 * k) == int64_t(mono + 1000 + k));
+    // Results stay monotonic across the segment start, also for deltas that are not whole ns.
+    int64_t prev = tsc.to_ns(tb - 100);
+    for (uint64_t t = tb - 99; t < tb + 100; ++t) {
+        const int64_t cur = tsc.to_ns(t);
+        CHECK(cur >= prev);
+        prev = cur;
+    }
 }
 
 TEST_CASE("ping estimator: min RTT, freeze after history, explicit refinement") {
@@ -254,11 +292,13 @@ TEST_CASE("series: out-of-order flush, near-duplicate handling and eviction") {
         CHECK(s.push(e));  // same name every 100 ns: tight loop, all distinct
     }
     CHECK(s.size() == 9000);
-    // Re-sent copies (with 30 ns mapping drift) of stored items are duplicates; new interleaved ones are not.
+    // Re-sent copies (another ingest epoch, with 30 ns mapping drift) of stored items are duplicates; new
+    // interleaved ones are not.
     for (int i = 100; i < 200; ++i) {
         Instant e;
         e.t = int64_t(i) * 100 + 30;
         e.name = 1;
+        e.epoch = 1;
         s.push(e);
         e.t = int64_t(i) * 100 + 50;
         e.name = 2;
@@ -275,6 +315,19 @@ TEST_CASE("series: out-of-order flush, near-duplicate handling and eviction") {
             prev = e.t;
         }
     CHECK(s[5].t == 500);
+    // The same drifted items from the stored items' own epoch are distinct events (a tight loop split across
+    // ingests), not copies; an exact copy is a duplicate in any epoch.
+    for (int i = 300; i < 310; ++i) {
+        Instant e;
+        e.t = int64_t(i) * 100 + 30;
+        e.name = 1;
+        s.push(e);
+    }
+    s.push(s[5]);
+    dups.clear();
+    s.flush(40, &dups);
+    CHECK(dups.size() == 1);
+    CHECK(s.size() == 9110);
     size_t before = s.size();
     CHECK(s.pop_front_block());
     CHECK(s.size() == before - BlockSeries<Instant>::kBlockItems);
@@ -327,6 +380,79 @@ TEST_CASE("wall clock: nearest clock sample, wall-clock steps, model fallback") 
     const int64_t real = static_cast<int64_t>(realtime_ns());
     CHECK(wall <= real + 1000000000ll);
     CHECK(wall >= real - 1000000000ll);
+}
+
+TEST_CASE("wall clock: save_svkt keeps the clock log (steps and drift), thinned; no samples stay none") {
+    // Stream 1: a 2 GHz tick counter, a sample every 100 ms for 400 s, the wall clock drifting 10 ppm against the
+    // monotonic clock and stepping forward by one hour after 100 s. Stream 2: no clock sample at all.
+    constexpr uint64_t kN = 4000, kStep = 1000;
+    constexpr uint64_t kHour = 3600'000'000'000ull, kEpoch = 1'700'000'000'000'000'000ull;
+    Builder b1;
+    b1.hello(1, 0.5, "other-machine-1");
+    for (uint64_t i = 0; i < kN; ++i) {
+        const uint64_t mono = 1'000'000'000ull + i * 100'000'000ull;
+        b1.clock(2 * mono, mono, kEpoch + mono + i * 1000 + (i >= kStep ? kHour : 0));
+    }
+    b1.track(100, P::TrackKind::Thread, "main", 1);
+    for (uint64_t k = 0; k < 400; ++k) {
+        const uint64_t tb = 1'000'000'000ull + k * 1'000'000'000ull + 500'000'000ull;
+        b1.zone_msg(100, 0, 0, 0, 2 * tb, 2 * (tb + 1000 + k));
+    }
+    Builder b2;
+    b2.hello(2, 1.0, "other-machine-2");
+    b2.track(200, P::TrackKind::Thread, "main", 1);
+    b2.zone_msg(200, 0, 0, 0, 5000, 6000);
+    TraceModel m;
+    SourceId s1 = m.add_manual_source("one"), s2 = m.add_manual_source("two");
+    m.feed(s1, 0, b1.out.data(), b1.out.size());
+    m.feed(s2, 0, b2.out.data(), b2.out.size());
+    m.end_manual_source(s1);
+    m.end_manual_source(s2);
+    m.ingest_all();
+    REQUIRE(m.streams().size() == 2);
+    REQUIRE(m.stream(0).clock.size() == kN);
+    REQUIRE(m.stream(1).clock.empty());
+
+    const svkt::test::TempPath tmp_path("test_reader_clock_log.svkt");
+    std::string err;
+    REQUIRE(save_svkt(m, tmp_path.str(), &err));
+    TraceModel r;
+    REQUIRE(r.load_file(tmp_path.str(), &err));
+    REQUIRE(r.streams().size() == 2);
+    const Stream& a = m.stream(0);
+    const Stream& ra = r.stream(0);
+    REQUIRE(ra.info.instance_id == 1);
+    CHECK(ra.clock.size() < kN / 10);  // thinned: 10 ppm drift is 100 us per 10 s
+    CHECK(ra.clock.size() >= 2 * 40);
+    CHECK(ra.synchronized());
+    CHECK(ra.clock.realtime_offset_ns() == a.clock.realtime_offset_ns());
+    CHECK(ra.zone_count() == a.zone_count());
+    CHECK(ra.first_ns() == a.first_ns());
+    CHECK(ra.last_ns() == a.last_ns());
+    int64_t worst = 0;
+    for (int64_t t = 0; t < 42'000'000'000ll; t += 7'000'001) {
+        int64_t w0 = 0, w1 = 0;
+        REQUIRE(a.wall_clock_ns(t, w0));
+        REQUIRE(ra.wall_clock_ns(t, w1));
+        worst = std::max(worst, w1 > w0 ? w1 - w0 : w0 - w1);
+    }
+    CHECK(worst <= 200'000);  // drift between kept samples; the one-hour step is where it was
+    // Around the step: the nearest-sample rule switches between the same two samples as before the save.
+    const int64_t before = 1'000'000'000ll + int64_t(kStep - 1) * 100'000'000ll;
+    for (int64_t t : {before, before + 49'999'999, before + 50'000'001, before + 100'000'000}) {
+        int64_t w0 = 0, w1 = 0;
+        REQUIRE(a.wall_clock_ns(t, w0));
+        REQUIRE(ra.wall_clock_ns(t, w1));
+        CHECK(w0 == w1);
+    }
+    // No samples before the save: still none (no invented 1970 wall clock).
+    const Stream& rb = r.stream(1);
+    REQUIRE(rb.info.instance_id == 2);
+    CHECK(rb.clock.empty());
+    int64_t w = 0;
+    CHECK_FALSE(rb.wall_clock_ns(5000, w));
+    CHECK(rb.first_ns() == 5000);
+    CHECK(rb.last_ns() == 6000);
 }
 
 TEST_CASE("wall clock: formatting") {

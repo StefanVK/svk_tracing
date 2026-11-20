@@ -1,6 +1,7 @@
 // Connection against an in-test mock producer on 127.0.0.1:<ephemeral>: handshake, ping/pong offset estimation,
 // requests, backpressure, busy/refused handling, model ingestion of live data.
 #include "builder.hpp"
+#include "temp_path.hpp"
 #include "net.hpp"
 
 #include <doctest/doctest.h>
@@ -493,28 +494,23 @@ TEST_CASE("connection: host:port parsing") {
 
 #ifdef SVKT_CLI_PATH
 namespace {
-// Runs a command line, returns its exit code; stdout+stderr go to `out_file`.
-int run_cmd(const std::string& args, const std::string& out_file) {
-    std::string cmd = std::string("\"") + SVKT_CLI_PATH + "\" " + args + " > \"" + out_file + "\" 2>&1";
+// Runs a command line (UTF-8), returns its exit code; stdout+stderr go to `out_file`.
+int run_cmd(const std::string& args, const svkt::test::TempPath& out_file) {
+    std::string cmd = std::string("\"") + SVKT_CLI_PATH + "\" " + args + " > \"" + out_file.str() + "\" 2>&1";
 #ifdef _WIN32
     cmd = "\"" + cmd + "\"";  // cmd.exe strips one outer pair of quotes
 #endif
-    return std::system(cmd.c_str());
+    return svkt::test::run_utf8(cmd);
 }
-std::string slurp(const std::string& p) {
-    std::ifstream f(p, std::ios::binary);
-    std::stringstream ss;
-    ss << f.rdbuf();
-    return ss.str();
-}
+std::string slurp(const svkt::test::TempPath& p) { return svkt::test::read_file(p.path()); }
 }  // namespace
 
 TEST_CASE("cli: svkt capture records a live producer (with StreamAlignment) and svkt discover lists the registry") {
     MockProducer mock(MockProducer::Mode::Normal);
-    const std::string out = "test_cli_capture.svkt", log = "test_cli_capture.log";
-    std::remove(out.c_str());
-    int rc = run_cmd("capture 127.0.0.1:" + std::to_string(mock.port) + " -o " + out + " --seconds 2", log);
-    INFO(slurp(log));
+    const svkt::test::TempPath tmp_out("test_cli_capture.svkt"), tmp_log("test_cli_capture.log");
+    const std::string& out = tmp_out.str();
+    int rc = run_cmd("capture 127.0.0.1:" + std::to_string(mock.port) + " -o \"" + out + "\" --seconds 2", tmp_log);
+    INFO(slurp(tmp_log));
     REQUIRE(rc == 0);
     CHECK(mock.byes.load() == 1);
     TraceModel m;
@@ -527,12 +523,10 @@ TEST_CASE("cli: svkt capture records a live producer (with StreamAlignment) and 
     CHECK(s.alignment.from_file);
     CHECK(s.alignment.method == P::AlignMethod::Ping);
     CHECK(std::llabs(s.alignment.offset_ns - MockProducer::kOffset) < 50'000'000);
-    std::remove(out.c_str());
-    std::remove(log.c_str());
 
     namespace fs = std::filesystem;
-    fs::path dir = fs::path("test_cli_registry_" + std::to_string(current_pid()));
-    fs::remove_all(dir);
+    const svkt::test::TempPath tmp_dir("test_cli_registry");
+    const fs::path& dir = tmp_dir.path();
     fs::create_directories(dir);
     Announcement a;
     a.protocol_version = 1;
@@ -546,14 +540,13 @@ TEST_CASE("cli: svkt capture records a live producer (with StreamAlignment) and 
         std::ofstream f(dir / "0000000000c0ffee.ann", std::ios::binary);
         f.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
     }
-    rc = run_cmd("discover --seconds 1 --no-multicast --registry-dir " + dir.string(), log);
-    std::string text = slurp(log);
+    rc = run_cmd("discover --seconds 1 --no-multicast --registry-dir \"" + tmp_dir.str() + "\"", tmp_log);
+    std::string text = slurp(tmp_log);
     INFO(text);
     CHECK(rc == 0);
     CHECK(text.find("registry-proc") != std::string::npos);
     CHECK(text.find("127.0.0.1:45678") != std::string::npos);
     fs::remove_all(dir);
-    std::remove(log.c_str());
 }
 
 TEST_CASE("cli: capture --seconds accepts fractions; a stream without data says why") {
@@ -568,18 +561,17 @@ TEST_CASE("cli: capture --seconds accepts fractions; a stream without data says 
     socklen_t len = sizeof(sa);
     getsockname(ls, reinterpret_cast<sockaddr*>(&sa), &len);
     const uint16_t port = ntohs(sa.sin_port);
-    const std::string out = "test_cli_fraction.svkt", log = "test_cli_fraction.log";
+    const svkt::test::TempPath tmp_out("test_cli_fraction.svkt"), tmp_log("test_cli_fraction.log");
+    const std::string& out = tmp_out.str();
     const auto t0 = Clock::now();
-    int rc = run_cmd("capture 127.0.0.1:" + std::to_string(port) + " -o " + out + " --seconds 1.5", log);
+    int rc = run_cmd("capture 127.0.0.1:" + std::to_string(port) + " -o \"" + out + "\" --seconds 1.5", tmp_log);
     const double elapsed = std::chrono::duration<double>(Clock::now() - t0).count();
     net::close_socket(ls);
-    std::string text = slurp(log);
+    std::string text = slurp(tmp_log);
     INFO(text);
     CHECK(rc != 0);         // exit code 1 (std::system returns a wait status on POSIX)
     CHECK(elapsed >= 1.4);  // was truncated to 1 s (and anything below 1 s meant "until Ctrl+C")
     CHECK(elapsed < 30.0);
     CHECK(text.find("no Hello before the capture ended") != std::string::npos);
-    std::remove(out.c_str());
-    std::remove(log.c_str());
 }
 #endif

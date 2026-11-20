@@ -16,7 +16,9 @@
 #include <svkt/reader/wall_clock.hpp>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
@@ -35,8 +37,9 @@ namespace {
 volatile std::sig_atomic_t g_interrupted = 0;
 extern "C" void on_sigint(int) { g_interrupted = 1; }
 
-int usage() {
-    std::fprintf(stderr,
+// Prints the usage to `f` (stdout for an explicit --help) and returns the exit code of a usage error.
+int usage(std::FILE* f = stderr) {
+    std::fprintf(f,
                  "usage:\n"
                  "  svkt discover [--seconds N] [--no-multicast] [--registry-dir DIR]\n"
                  "  svkt capture HOST[:PORT]... -o out.svkt [--seconds N] [--queue-mb M]\n"
@@ -47,12 +50,28 @@ int usage() {
     return 2;
 }
 
+bool is_help(const std::string& a) { return a == "-h" || a == "--help"; }
+
+// A whole number ("1000", "1e7"). NaN, infinities, negative and fractional values are rejected: casting NaN to
+// uint64_t is undefined, and a fraction would be truncated without notice.
 bool parse_u64(const char* s, uint64_t& out) {
     if (!s || !*s) return false;
     char* end = nullptr;
-    double d = std::strtod(s, &end);  // accepts 1e7
-    if (!end || *end || d < 0 || d > 1.8e19) return false;
+    const double d = std::strtod(s, &end);  // accepts 1e7
+    if (!end || *end || !(d >= 0) || d >= 18446744073709551616.0 || d != std::floor(d)) return false;
     out = static_cast<uint64_t>(d);
+    return true;
+}
+
+// File name suffix test ignoring ASCII case (".svkt" also matches "OUT.SVKT").
+bool has_suffix_ci(const std::string& s, const char* suffix) {
+    const size_t n = std::strlen(suffix);
+    if (s.size() < n) return false;
+    for (size_t i = 0; i < n; ++i) {
+        char c = s[s.size() - n + i];
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        if (c != suffix[i]) return false;
+    }
     return true;
 }
 
@@ -146,12 +165,9 @@ int cmd_capture(int argc, char** argv) {
         else endpoints.push_back(a);
     }
     if (endpoints.empty() || out.empty()) return usage();
-    FileWriter fw;
-    if (!fw.open(out)) {
-        std::fprintf(stderr, "error: %s\n", fw.error().c_str());
-        return 1;
-    }
-    std::vector<std::shared_ptr<Connection>> conns;
+    if (queue_mb > (SIZE_MAX >> 20)) return usage();  // shifted into bytes it would wrap
+    // Everything is validated before the output file is touched.
+    std::vector<ConnectionOptions> opts;
     for (const std::string& ep : endpoints) {
         ConnectionOptions co;
         if (!parse_host_port(ep, co.host, co.port)) {
@@ -159,6 +175,34 @@ int cmd_capture(int argc, char** argv) {
             return 2;
         }
         co.max_queue_bytes = static_cast<size_t>(std::max<uint64_t>(queue_mb, 4)) << 20;
+        opts.push_back(std::move(co));
+    }
+    // The output is created (truncated) when the first data arrives, so a capture that receives nothing (no
+    // producer answers, Ctrl+C before any data) leaves an existing file of that name as it was. An unwritable path
+    // still fails at once: "ab" creates a missing file but never truncates an existing one.
+    bool existed = false;
+    if (std::FILE* f = open_file_utf8(out, "rb")) {
+        existed = true;
+        std::fclose(f);
+    }
+    if (std::FILE* f = open_file_utf8(out, "ab")) {
+        std::fclose(f);
+    } else {
+        std::fprintf(stderr, "error: cannot create '%s': %s\n", out.c_str(), std::strerror(errno));
+        return 1;
+    }
+    FileWriter fw;
+    bool opened = false, open_failed = false;
+    auto ensure_open = [&]() {
+        if (!opened && !open_failed) {
+            opened = fw.open(out);
+            open_failed = !opened;
+            if (open_failed) std::fprintf(stderr, "error: %s\n", fw.error().c_str());
+        }
+        return opened;
+    };
+    std::vector<std::shared_ptr<Connection>> conns;
+    for (const ConnectionOptions& co : opts) {
         auto c = std::make_shared<Connection>(co);
         c->start();
         conns.push_back(std::move(c));
@@ -174,6 +218,7 @@ int cmd_capture(int argc, char** argv) {
         for (size_t i = 0; i < conns.size(); ++i) {
             Batch b;
             while (conns[i]->pop(b)) {
+                if (!ensure_open()) return;
                 fw.write_framed_sequence(static_cast<uint32_t>(i), b.data);
                 bytes[i] += b.data.size();
                 any = true;
@@ -196,7 +241,7 @@ int cmd_capture(int argc, char** argv) {
                              double(st.queue_bytes) / 1048576.0);
             }
         }
-        if (!fw.ok()) break;
+        if (open_failed || (opened && !fw.ok())) break;
     }
     // Snapshot alignment info before disconnecting, then stop (Bye) and drain what is left.
     std::vector<ConnectionStatus> status;
@@ -206,10 +251,13 @@ int cmd_capture(int argc, char** argv) {
     // The connection threads have ended: an attempt that failed after the snapshot reports its error now.
     for (size_t i = 0; i < conns.size(); ++i)
         if (!status[i].have_hello && status[i].error.empty()) status[i].error = conns[i]->status().error;
+    // Nothing received: an existing file stays as it was; a new one gets the header (an empty capture), as before.
+    const bool keep_existing = !opened && !open_failed && existed;
+    if (!keep_existing) ensure_open();
     int rc = 0;
     for (size_t i = 0; i < conns.size(); ++i) {
         const ConnectionStatus& st = status[i];
-        if (st.have_hello) {
+        if (st.have_hello && opened) {
             // StreamAlignment maps each stream onto this consumer's monotonic clock (the file's reference).
             Alignment a = compute_live_alignment(st);
             std::vector<uint8_t> m;
@@ -230,6 +278,11 @@ int cmd_capture(int argc, char** argv) {
             rc = 1;
         }
     }
+    if (keep_existing) {
+        std::fprintf(stderr, "no data received: %s left unchanged\n", out.c_str());
+        return 1;
+    }
+    if (!opened) return 1;  // the output could not be created (reported above)
     if (!fw.close()) {
         std::fprintf(stderr, "error: %s\n", fw.error().c_str());
         return 1;
@@ -277,7 +330,7 @@ int cmd_convert(int argc, char** argv) {
     TraceModel m;
     if (!load_model(m, in, nullptr, true)) return 1;
     std::string err;
-    bool native = out.size() >= 5 && out.compare(out.size() - 5, 5, ".svkt") == 0;
+    const bool native = has_suffix_ci(out, ".svkt");
     if (native) {
         if (!save_svkt(m, out, &err)) {
             std::fprintf(stderr, "error: %s\n", err.c_str());
@@ -494,14 +547,17 @@ int main(int argc, char** argv) {
     argv = argp.data();
     if (argc < 2) return usage();
     std::string cmd = argv[1];
+    // "svkt --help", "svkt help" and "svkt <command> ... --help" print the usage and succeed.
+    bool help = cmd == "help";
+    for (int i = 1; i < argc; ++i) help = help || is_help(argv[i]);
+    if (help) {
+        usage(stdout);
+        return 0;
+    }
     if (cmd == "discover") return cmd_discover(argc - 2, argv + 2);
     if (cmd == "capture") return cmd_capture(argc - 2, argv + 2);
     if (cmd == "convert") return cmd_convert(argc - 2, argv + 2);
     if (cmd == "info") return cmd_info(argc - 2, argv + 2);
     if (cmd == "gen") return cmd_gen(argc - 2, argv + 2);
-    if (cmd == "-h" || cmd == "--help" || cmd == "help") {
-        usage();
-        return 0;
-    }
     return usage();
 }

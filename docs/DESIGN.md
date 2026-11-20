@@ -927,14 +927,18 @@ Used by the viewer and CLI; no GUI dependency.
     (method, offset, rtt; PROTOCOL §2.3), user offset, string/loc tables, tracks.
     Reconnecting to the same `instance_id` merges into the existing stream.
   * Stored times are **stream-local monotonic ns (int64)**; the per-stream offset
-    is applied at query/render time.
+    is applied at query/render time. The mapping adds the bracketing sample's
+    monotonic ns as an integer and puts only the tick delta from it through double,
+    so times keep 1 ns resolution at any producer uptime (a double sum would round to
+    2 ns and more once the monotonic clock passes 2^53 ns, 104 days).
   * Ticks are mapped when a record is ingested. `Events` holding ticks newer than
     the stream's newest ClockSync are **held back** (in arrival order) until a
     covering sample arrives and are then interpolated, instead of being extrapolated
     with a slope that may have changed (PROTOCOL §2.2). Forced out with
     extrapolation at HistoryEnd / Goodbye / end of source / `flush_pending()`, after
     250 ms on a live source, or beyond 64 MiB per stream. Identity clocks (Python:
-    ticks are monotonic ns) never wait. Effect measured on WSL2 (multi-process
+    ticks are monotonic ns) never wait; Python on Windows 3.8 / 3.9 (ticks + a
+    constant offset, §5) waits for its next sample, which it sends every 100 ms. Effect measured on WSL2 (multi-process
     example, ~2400 cross-process flow chains per run, together with the 10 Hz
     ClockSync): before, chains ran backwards in time by up to 3 ms; after, the
     largest backward step over 30 runs was 0.37 ms (in most runs none). The
@@ -985,10 +989,16 @@ Used by the viewer and CLI; no GUI dependency.
     one epoch are never tolerance-matched against each other, whichever `ingest()`
     call they arrive in (so distinct points of a burst within 1 µs are all kept). The
     epoch lives in `FlowIndexEntry` padding (16 B) and survives `compact_flows()`.
-    Known gap: `BlockSeries` items (instants, messages, frames, counter samples) still
-    tolerance-match across ingests of the same session (identical content, lower
-    impact; fix direction: an epoch in the item padding). Candidates come from the track's time index (bounded scan), so the
-    cost does not depend on the chain length.
+    Candidates come from the track's time index (bounded scan), so the cost does not
+    depend on the chain length.
+  * `BlockSeries` items (instants, messages, frames, counter samples) follow the same
+    epoch rule (`BlockSeries::equal_tol`): a late item is a tolerance copy of a stored
+    one only if it comes from another ingest epoch; exact copies are duplicates in any
+    epoch. The epoch sits in each item's former padding, so the sizes stay (Instant 32,
+    LogMessage 32, FrameMark 16, CounterSample 24 bytes); LogMessage and FrameMark
+    keep only its low 16 bits (two epochs 65536 apart then do not tolerance-match: a
+    re-sent copy is kept, which is harmless). The epoch is not part of `==` or of
+    the key hash.
   * Known limitation of dedupe after a reconnect: the 40-bit record `seq` is not on
     the wire, so re-sent history is deduplicated by content and time within the
     tolerance (1 µs). A point, instant or zone that the live stream lost and the
@@ -1044,6 +1054,13 @@ Used by the viewer and CLI; no GUI dependency.
     into collapsed runs by jumping with binary search (O(pixels · log n)).
 * `ChromeJsonExporter` — model → Trace Event JSON per PROTOCOL §9; streaming
   writer (no DOM). `save_svkt()` writes all streams + StreamAlignment/TimeOffset.
+  Ticks are then the stored local ns (`ns_per_tick` 1), and each stream's clock log
+  goes out as identity ClockSync samples (`ticks == monotonic_ns`) with their
+  `realtime_ns`, thinned to the first and last sample and those where the realtime
+  offset moved by more than 100 us (with the sample before each), so a re-saved file
+  shows the same wall clock, steps included; a stream without samples gets none.
+  A file source closes its file once it is fully read, so a session can be saved
+  over the file it was loaded from.
 * Bounded UI work: `ingest(IngestBudget)` checks its time budget every 256 messages
   or 64 KiB, and the HistoryEnd merge is time-sliced per track
   (`IngestStats::pending` stays true until it is done).
@@ -1053,17 +1070,24 @@ Used by the viewer and CLI; no GUI dependency.
 ## 3. CLI (`svkt`)
 
 ```
-svkt discover [--seconds N]                        list producers (multicast + local registry)
-svkt capture HOST[:PORT]... -o out.svkt [--seconds N]   multi-producer capture (Ctrl+C stops)
-svkt convert in.svkt -o out.json                   Chrome Trace Event JSON
-svkt info in.svkt                                  streams, tracks, counts, time span, alignment
-svkt gen -o big.svkt --zones 10000000 [--streams 3] [--threads 8]   synthetic data (viewer perf)
+svkt discover [--seconds N] [--no-multicast] [--registry-dir DIR]   list producers (multicast + local registry)
+svkt capture HOST[:PORT]... -o out.svkt [--seconds N] [--queue-mb M]   multi-producer capture (Ctrl+C stops)
+svkt convert in.svkt -o out.json|out.svkt          Chrome Trace Event JSON, or re-save as .svkt
+svkt info in.svkt [--tracks] [--bench] [--budget-mb M]   streams, tracks, counts, time span, alignment
+svkt gen -o big.svkt [--zones N] [--streams S] [--threads T] [--fibers F] [--seed X]
+                     [--same-domain] [--quiet]     synthetic data (viewer perf)
 ```
 
 `info --tracks` lists every track, `info --bench` runs an LOD sweep (1920 px, all
 lanes) and range-statistics timing. `capture` writes one stream per producer plus a
 `StreamAlignment` record each and stops when every producer has said Goodbye (or
-after `--seconds`, or Ctrl+C). The executable is the CMake target `svkt_cli`
+after `--seconds`, or Ctrl+C). It checks its arguments (endpoints, `--queue-mb`)
+before it touches the output file and creates (truncates) the file only when the
+first data arrives: a capture that receives nothing leaves an existing file alone
+and exits 1. `convert` writes the native format for a `.svkt` suffix in any case,
+otherwise JSON. Count options take whole numbers only (`1e7` is fine, `1.5` and
+`nan` are usage errors, exit 2); `--help` after any command prints the usage and
+exits 0. The executable is the CMake target `svkt_cli`
 (output name `svkt`, because `svkt` is the instrumentation library's target).
 
 ## 4. Viewer (`svkt_viewer`)

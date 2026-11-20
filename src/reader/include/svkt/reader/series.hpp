@@ -270,9 +270,10 @@ public:
         return true;
     }
     // Merges pending items. A pending item is a duplicate if it equals an item that was already stored, with
-    // |dt| <= tol (re-sent history after a reconnect may map to slightly different ns), or exactly equals the
-    // previously merged item. Pending items are never tolerance-matched against each other, so distinct events of
-    // a tight loop survive. Duplicates are returned via dups if given.
+    // |dt| <= tol (re-sent history after a reconnect may map to slightly different ns; for item types with an
+    // ingest epoch only an item of another epoch, see equal_tol), or exactly equals the previously merged item.
+    // Pending items are never tolerance-matched against each other, so distinct events of a tight loop survive.
+    // Duplicates are returned via dups if given.
     void flush(int64_t tol, std::vector<T>* dups = nullptr) {
         if (pending.empty()) return;
         std::stable_sort(pending.begin(), pending.end(), [](const T& a, const T& b) { return a.t < b.t; });
@@ -388,7 +389,10 @@ public:
             block_start_[b] = acc;
             acc += blocks_[b].size();
         }
-        dirty_from_ = 0;
+        // Block indices shift down by one; summaries kept per block (CounterSeries) drop their front entry in step.
+        // Resetting the mark to "clean" here would forget blocks that received items since the last summary update
+        // (summaries are not updated while a stream is inside a history).
+        dirty_from_ = dirty_from_ > 0 ? dirty_from_ - 1 : 0;
         ++evict_generation_;
         return true;
     }
@@ -407,12 +411,21 @@ public:
     std::vector<T> pending;
 
 private:
+    // A stored item `a` and a pending item `b` are duplicates when equal, or equal but for t within +-tol. Items
+    // with an ingest epoch (model.hpp) match within the tolerance only across epochs: a producer sends each record
+    // once per connection, so two near-equal items of one epoch are distinct events (a tight loop), never a
+    // re-sent copy. Exact copies are duplicates in any epoch.
     static bool equal_tol(const T& a, const T& b, int64_t tol) {
         if (tol == 0) return a == b;
         T c = b;
         c.t = a.t;
-        int64_t d = sat_sub(a.t, b.t);
-        return (d <= tol && d >= -tol) && a == c;
+        if (!(a == c)) return false;
+        if (a.t == b.t) return true;
+        if constexpr (requires(const T& v) { v.epoch; }) {
+            if (a.epoch == b.epoch) return false;
+        }
+        const int64_t d = sat_sub(a.t, b.t);
+        return d <= tol && d >= -tol;
     }
     void append_unchecked(const T& x) {
         if (blocks_.empty() || blocks_.back().size() >= kBlock) {

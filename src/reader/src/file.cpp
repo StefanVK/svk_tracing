@@ -58,7 +58,7 @@ void FileReader::close() {
     if (file_) std::fclose(file_);
     file_ = nullptr;
     memory_mode_ = false;
-    buf_.clear();
+    std::vector<uint8_t>().swap(buf_);  // release the (up to 4 MiB) read buffer, not just its contents
     pos_ = end_ = 0;
     eof_ = false;
 }

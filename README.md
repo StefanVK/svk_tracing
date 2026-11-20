@@ -214,11 +214,16 @@ snapshot on its side ("save on producer").
 ```bash
 svkt discover                                         # list producers
 svkt capture 127.0.0.1:47474 127.0.0.1:47475 -o session.svkt [--seconds 30]   # Ctrl+C stops
-svkt info session.svkt [--tracks] [--bench]           # streams, tracks, counts, alignment, wall-clock span
+svkt info session.svkt [--tracks] [--bench] [--budget-mb M]   # streams, tracks, counts, alignment, wall-clock span
 svkt convert session.svkt -o session.json             # Chrome Trace Event JSON
 svkt convert a.svkt -o merged.svkt                    # re-save (several inputs -> use the viewer)
 svkt gen -o big.svkt --zones 10000000 --streams 3     # synthetic data for viewer testing
 ```
+
+`capture` buffers received data in a queue of 256 MiB by default (`--queue-mb M`). `discover`
+also takes `--no-multicast` (local registry only, for hosts where multicast is blocked) and
+`--registry-dir DIR`. `gen` further accepts `--threads`, `--fibers`, `--seed`, `--same-domain`
+and `--quiet`; `svkt` without arguments prints the full usage.
 
 Chrome JSON (from the CLI, `svkt::export_chrome_json`, `svkt.export_chrome_json`, or the
 viewer's *File → Export Chrome JSON*) opens in [ui.perfetto.dev](https://ui.perfetto.dev)

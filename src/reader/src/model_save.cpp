@@ -11,6 +11,39 @@ namespace {
 
 uint64_t to_ticks(int64_t ns) { return ns <= 0 ? 0 : static_cast<uint64_t>(ns); }
 
+// A clock sample is written when its realtime offset moved by more than this from the last one written.
+constexpr int64_t kClockKeepNs = 100'000;  // 100 us
+
+int64_t realtime_offset(const ClockSample& c) {
+    return sat_sub(static_cast<int64_t>(c.realtime_ns), static_cast<int64_t>(c.monotonic_ns));
+}
+
+// The samples of a stream's clock log that save_svkt writes. Kept: the first and the last sample, every sample
+// whose realtime offset differs from the last kept one by more than kClockKeepNs, and the sample before it (so a
+// wall-clock step stays between the same two samples and the nearest-sample rule of ClockMap::realtime_offset_at
+// switches at the same time). Between two kept samples every dropped one is within kClockKeepNs of the earlier,
+// so a reloaded wall clock is off by at most 2 * kClockKeepNs (drift); steps are kept exactly.
+std::vector<ClockSample> clock_samples_to_save(const ClockMap& clock) {
+    std::vector<ClockSample> all;
+    all.reserve(clock.size());
+    clock.for_each([&](const ClockSample& c) { all.push_back(c); });
+    if (all.size() <= 2) return all;
+    std::vector<uint8_t> keep(all.size(), 0);
+    keep.front() = keep.back() = 1;
+    size_t last = 0;
+    for (size_t i = 1; i < all.size(); ++i) {
+        const int64_t d = sat_sub(realtime_offset(all[i]), realtime_offset(all[last]));
+        if (d > kClockKeepNs || d < -kClockKeepNs) {
+            keep[i - 1] = keep[i] = 1;
+            last = i;
+        }
+    }
+    std::vector<ClockSample> out;
+    for (size_t i = 0; i < all.size(); ++i)
+        if (keep[i]) out.push_back(all[i]);
+    return out;
+}
+
 // Accumulates Events messages for one track at a time and writes them to the file.
 class EventsOut {
 public:
@@ -81,14 +114,15 @@ bool save_svkt(const TraceModel& m, const std::string& path, std::string* error,
         w.str(s.info.client_library);
         emit(sid, proto::Msg::Hello);
 
-        // Identity clock samples keep the realtime offset (needed for realtime / same-domain alignment).
-        const int64_t rt = s.clock.realtime_offset_ns();
-        int64_t a = std::max<int64_t>(0, s.first_ns() <= s.last_ns() ? s.first_ns() : 0);
-        int64_t b = std::max<int64_t>(sat_add(a, 1), s.last_ns());
-        for (int64_t x : {a, b}) {
-            w.u64(to_ticks(x));
-            w.u64(to_ticks(x));
-            w.u64(static_cast<uint64_t>(sat_add(x, rt)));
+        // The clock log as identity samples (ticks = monotonic ns = the stored time base): the realtime offsets
+        // they carry give the wall clock (nearest sample) and the realtime / same-domain alignment, so they must
+        // follow wall-clock steps and drift as the producer reported them. Add() kept monotonic_ns strictly
+        // increasing with ticks, so the reload accepts every sample. A stream without samples gets none
+        // (Hello.ns_per_tick 1 maps ticks 1:1 already, and it reports no wall clock, as before the save).
+        for (const ClockSample& c : clock_samples_to_save(s.clock)) {
+            w.u64(c.monotonic_ns);
+            w.u64(c.monotonic_ns);
+            w.u64(c.realtime_ns);
             emit(sid, proto::Msg::ClockSync);
         }
         w.u8(1);
