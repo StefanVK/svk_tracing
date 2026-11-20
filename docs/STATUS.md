@@ -1,10 +1,10 @@
 # SVKT status (updated 2026-11-20)
 
-State: `master` is at ac11088 (2026-11-19, CI green). The branch `polish-2026-11-19` holds review
-round 6 (a review of every component, a fix round, an adversarial re-review and a second fix
-round), uncommitted when this was written. Everything described as "fixed" in the change log of
-2026-11-20 is in that working tree. Evidence levels are stated per fact: "verified" names the
-platform and the tree; anything not named was not run.
+State: review round 6 (a review of every component, a fix round, an adversarial re-review and
+a second fix round) is on `master` (75a252e..1b7b4af, 2026-11-20); the hosted CI run on 1b7b4af
+passed on Windows and Linux. Everything described as "fixed" in the change log of 2026-11-20 is
+in those commits. Evidence levels are stated per fact: "verified" names the platform and the
+tree; anything not named was not run.
 
 Map: **Verification of the final tree** (filled in after the last runs) / 1 open items /
 2 open decisions for the user / 3 how to run things / 4 what exists and review history /
@@ -14,8 +14,8 @@ Map: **Verification of the final tree** (filled in after the last runs) / 1 open
 
 ## Verification of the final tree
 
-Final tree = ac11088 plus the uncommitted working tree of `polish-2026-11-19` after both fix rounds
-(79 files), 2026-11-20:
+Final tree = the working tree after both fix rounds (79 files), committed unchanged as
+75a252e..1b7b4af on 2026-11-20:
 
 * Windows 11, MSVC 19.52 (VS 2026), Release, full tree in `build/vs2026`: 0 warnings outside
   `_deps`; ctest 26/26 (serial); Python 3.11: 117 tests OK (5 skipped). clang-format 22 reports
@@ -38,8 +38,9 @@ Final tree = ac11088 plus the uncommitted working tree of `polish-2026-11-19` af
   one TSan failure of that tree (`slow consumer: Dropped with exact accounting`, 4 of 4) was
   caused by the non-parking attach and passed 3 of 3 under TSan with the second-round core
   patch. **Not rerun on the final tree:** the full TSan / ASan suites.
-* Not verified at all: the hosted GitHub Actions run (nothing is pushed; the `ci.yml` edits are
-  only parsed), the soak (`tests/soak` compile-checked only), VS 2022, the viewer changes by
+* Hosted GitHub Actions on 1b7b4af (2026-11-20): Windows (MSVC) and Linux (g++, Ninja) passed,
+  no test annotated as needing a rerun.
+* Not verified at all: the soak (`tests/soak` compile-checked only), VS 2022, the viewer changes by
   hand (headless tests and screenshots only), `svkt_stress` on Windows with the final merged
   tree (the snapshot fixer's own tree: 9 of 10 runs clean, 1 run with 4 holes, item 10).
 
@@ -181,8 +182,8 @@ Final tree = ac11088 plus the uncommitted working tree of `polish-2026-11-19` af
     `.svkt` under `tests/` would be dropped by `.dockerignore` (add `!tests/**/fixtures/*.svkt`);
     `.vscode/` is not in `.gitignore` on purpose.
 19. **Not verified on the final tree** (see "Verification of the final tree" for what ran):
-    the full TSan / ASan suites after the second fix round, the soak, the hosted GitHub Actions
-    run, and by hand in the viewer:
+    the full TSan / ASan suites after the second fix round, the soak, and by hand in the
+    viewer:
     clicking a name in the related list, Z / toolbar / View menu with follow live in a live
     session, the ruler at the deepest zoom-out with a wall-clock axis, tooltips, a live session
     with the user's real trace. Unidentified wall-time or single-assertion failures seen once
@@ -401,7 +402,7 @@ the alternative.
 | 3 | c440e48 | 43 findings: latency, Windows-native, viewer robustness. Criticals: `PoolMutex::lock()` parking = ms stalls on app threads; FLS index never freed (crash on DLL unload) |
 | 4 | 821682b | lock policy (bulk users never park), DLL-teardown use-after-free, hot path, soak findings |
 | 5 | 487615b | lock-free chunk hand-off, bounded self-recycle, polled service, fiber-metadata retention (FiberEnd), consumer and Python hardening. Cut short by the maintainer: adversarial verification and the 20-minute re-soak were not done (open item 1) |
-| 6 | uncommitted (`polish-2026-11-19`) | 58 findings in 7 areas (core switch 2, core lifecycle 6, reader / CLI 7, viewer 6, Python 5, API / examples 8, docs / CI / hygiene 24), a fix round, an adversarial re-review of the merged fixes (6 reviewers: 5 "ship after fixes", reader "ship") and a second fix round for every re-review finding |
+| 6 | 75a252e..1b7b4af | 58 findings in 7 areas (core switch 2, core lifecycle 6, reader / CLI 7, viewer 6, Python 5, API / examples 8, docs / CI / hygiene 24), a fix round, an adversarial re-review of the merged fixes (6 reviewers: 5 "ship after fixes", reader "ship") and a second fix round for every re-review finding |
 
 Round 6, notable findings: CONC-1 (library bug: the snapshot never aged writing-chunk copies, the
 root cause of most stress "silent holes"); CONC-2 (`reset_slow_path_stats()` underflow biased the
@@ -492,7 +493,17 @@ log).
 
 ## 6. Change log, newest first
 
-### 2026-11-20: review round 6, fix rounds 1 and 2 (branch `polish-2026-11-19`, uncommitted)
+### 2026-11-20: viewer, names that matter first in "Threads and fibers"
+
+* The names list puts the names whose toggle changes the timeline first (tinted), then a
+  "not in the timeline now" divider and the others, dimmed: names all of whose tracks are idle in
+  the view (*Hide idle tracks*), outside the arranged tracks (*only these*) or in hidden
+  processes. Hidden names count by what showing them would add. `Timeline::filter_relevance()`,
+  from the per-track result of the last layout (fiber groups by their idle flag). Test:
+  `headless UI: the names that change the timeline when toggled`. Verified on Windows (viewer
+  tests, screenshots); not checked by hand with mouse interaction or on Linux.
+
+### 2026-11-20: review round 6, fix rounds 1 and 2 (committed as 75a252e..1b7b4af)
 
 First fix round (merged, verified on Windows and partly on Linux, see section 5):
 

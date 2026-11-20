@@ -1259,7 +1259,11 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   process counts) under a text filter (`ImGuiTextFilter`: case-insensitive substrings,
   `a, b` matches either, `-c` excludes) and a kind selector; *show / hide listed*
   apply to all names listed, *only listed* shows them and hides every other name of
-  the selected kind(s). Hidden names are a set, not a per-track flag: a track that
+  the selected kind(s). While some names cannot change the timeline (all their tracks
+  idle in the view with *Hide idle tracks*, outside the arranged tracks with *only
+  these*, or in hidden processes), the list shows the others first, tinted, then a
+  "not in the timeline now" divider and those names dimmed (`filter_relevance()`, from
+  the last layout; a hidden name counts by what showing it would add). Hidden names are a set, not a per-track flag: a track that
   arrives later with a hidden name is hidden too, and the set survives a cleared model
   (reopening a trace keeps the filter); names that appear later are shown, also after
   *only listed*. The toolbar shows "N names hidden" with *Show all* so that a filter is

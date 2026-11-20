@@ -446,6 +446,7 @@ void App::draw_sources_panel() {
 
 void App::draw_track_filter() {
     Timeline& tl = timeline_;
+    const auto& rel = tl.filter_relevance();  // (refreshes the entries first)
     const auto& entries = tl.filter_entries();
     const float fs = ImGui::GetFontSize();
     ImGui::PushID("track_filter");
@@ -468,22 +469,28 @@ void App::draw_track_filter() {
     ImGui::Checkbox("hidden", &track_filter_hidden_only_);
     ImGui::SetItemTooltip("List only hidden names.");
 
-    // Matching entries, rebuilt when the entries, the hidden names or the filter inputs changed.
+    // Matching entries, rebuilt when the entries, the hidden names, which of them change the timeline or the filter
+    // inputs changed. The names that change the timeline when toggled come first (each part sorted by name).
     auto kind_ok = [&](const Timeline::FilterEntry& e) {
         return track_filter_kind_ == 0 || (track_filter_kind_ == 2) == e.fiber;
     };
+    auto relevant = [&](uint32_t i) { return i >= rel.size() || rel[i] != 0; };
     uint64_t key = tl.filter_version() * 1099511628211ull ^ entries.size();
+    key = (key ^ tl.filter_relevance_version()) * 1099511628211ull;
     key = key * 31 + uint64_t(track_filter_kind_) * 2 + (track_filter_hidden_only_ ? 1 : 0);
     for (const char* c = track_filter_.InputBuf; *c; ++c) key = key * 131 + uint8_t(*c);
     if (key != track_filter_key_) {
         track_filter_key_ = key;
         track_filter_rows_.clear();
+        std::vector<uint32_t> others;
         for (uint32_t i = 0; i < entries.size(); ++i) {
             const Timeline::FilterEntry& e = entries[i];
             if (!kind_ok(e) || (track_filter_hidden_only_ && !e.hidden)) continue;
             if (!track_filter_.PassFilter(e.name.data(), e.name.data() + e.name.size())) continue;
-            track_filter_rows_.push_back(i);
+            (relevant(i) ? track_filter_rows_ : others).push_back(i);
         }
+        track_filter_split_ = track_filter_rows_.size();
+        track_filter_rows_.insert(track_filter_rows_.end(), others.begin(), others.end());
     }
     size_t hidden_all = 0;
     for (const auto& e : entries) hidden_all += e.hidden ? 1 : 0;
@@ -520,18 +527,66 @@ void App::draw_track_filter() {
         ImGui::SetItemTooltip("Show every hidden thread name and fiber group again.");
     }
 
-    // The list: a checkbox per name (visible = checked), clipped to the rows on screen.
+    // Why toggling a name can leave the timeline unchanged (the divider row and the tooltips).
+    std::string why;
+    if (tl.focus_active()) why = "not among the arranged tracks ('only these')";
+    else if (tl.settings.hide_idle_tracks) why = "nothing of them in the view ('Hide idle tracks')";
+    bool any_hidden_process = false;
+    for (uint32_t si = 0; si < model_.streams().size(); ++si)
+        any_hidden_process = any_hidden_process || !tl.stream_visible(si);
+    if (any_hidden_process) why += why.empty() ? "in hidden processes" : ", or in hidden processes";
+
+    // The list: a checkbox per name (visible = checked), clipped to the rows on screen. The names that change the
+    // timeline when toggled come first, on a tinted background, then a divider row and the others, dimmed.
+    const size_t split = std::min(track_filter_split_, n);
+    const bool divided = split < n;
     const float row_h = ImGui::GetFrameHeightWithSpacing();
-    const float list_h = row_h * float(std::clamp<size_t>(n, 3, 14)) + ImGui::GetStyle().WindowPadding.y * 2;
+    const size_t n_rows = n + (divided ? 1 : 0);
+    const float list_h = row_h * float(std::clamp<size_t>(n_rows, 3, 14)) + ImGui::GetStyle().WindowPadding.y * 2;
     if (ImGui::BeginChild("##list", ImVec2(0, list_h), ImGuiChildFlags_Borders | ImGuiChildFlags_ResizeY)) {
         ImGuiListClipper clip;
-        clip.Begin(static_cast<int>(n), row_h);
+        clip.Begin(static_cast<int>(n_rows), row_h);
         while (clip.Step()) {
             for (int k = clip.DisplayStart; k < clip.DisplayEnd; ++k) {
-                const uint32_t i = track_filter_rows_[size_t(k)];
+                if (divided && size_t(k) == split) {
+                    // Divider: a line with a caption, aligned with the rows' frame height.
+                    const ImVec2 p = ImGui::GetCursorScreenPos();
+                    const float w = ImGui::GetContentRegionAvail().x;
+                    const char* caption = "not in the timeline now";
+                    const ImVec2 ts = ImGui::CalcTextSize(caption);
+                    const float cy = p.y + ImGui::GetFrameHeight() * 0.5f;
+                    ImDrawList* dl = ImGui::GetWindowDrawList();
+                    const ImU32 dim = ImGui::GetColorU32(ImGuiCol_TextDisabled);
+                    dl->AddText(ImVec2(p.x, cy - ts.y * 0.5f), dim, caption);
+                    if (p.x + ts.x + fs * 0.5f < p.x + w)
+                        dl->AddLine(ImVec2(p.x + ts.x + fs * 0.5f, cy), ImVec2(p.x + w, cy),
+                                    ImGui::GetColorU32(ImGuiCol_Separator));
+                    ImGui::Dummy(ImVec2(w, ImGui::GetFrameHeight()));
+                    ImGui::SetItemTooltip(
+                        "Showing or hiding the names below changes nothing in the timeline right now:\n%s.\n"
+                        "Those above have tracks in the timeline (or would have, if shown).",
+                        why.empty() ? "none of their tracks is laid out" : why.c_str());
+                    continue;
+                }
+                const size_t idx = divided && size_t(k) > split ? size_t(k) - 1 : size_t(k);
+                const uint32_t i = track_filter_rows_[idx];
                 if (i >= entries.size()) continue;
                 const Timeline::FilterEntry& e = entries[i];
+                const bool in_timeline = idx < split;
+                if (divided && in_timeline) {
+                    // Tint behind the row (the names that matter now).
+                    const ImVec2 p = ImGui::GetCursorScreenPos();
+                    const float w = ImGui::GetContentRegionAvail().x;
+                    ImVec4 tint = ImGui::GetStyleColorVec4(ImGuiCol_Header);
+                    tint.w *= 0.45f;
+                    ImGui::GetWindowDrawList()->AddRectFilled(p, ImVec2(p.x + w, p.y + ImGui::GetFrameHeight()),
+                                                              ImGui::ColorConvertFloat4ToU32(tint),
+                                                              ImGui::GetStyle().FrameRounding);
+                }
                 ImGui::PushID(k);
+                // The names below the divider dimmed as a whole (checkbox, name, count); hidden ones stay darker.
+                const bool dim = divided && !in_timeline;
+                if (dim) ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * 0.55f);
                 bool vis = !e.hidden;
                 if (ImGui::Checkbox("##vis", &vis)) tl.set_name_hidden(e.fiber, e.name, !vis);
                 ImGui::SameLine();
@@ -544,7 +599,7 @@ void App::draw_track_filter() {
                 const float cw = ImGui::CalcTextSize(cnt).x;
                 const float name_w = std::max(fs, w - cw - fs * 0.8f);
                 const ImU32 col = e.hidden  ? ImGui::GetColorU32(ImGuiCol_TextDisabled)
-                                  : e.fiber ? IM_COL32(170, 200, 240, 255)
+                                  : e.fiber ? ImGui::GetColorU32(ImVec4(170 / 255.f, 200 / 255.f, 240 / 255.f, 1))
                                             : ImGui::GetColorU32(ImGuiCol_Text);
                 const std::string shown =
                     e.fiber ? elide_scopes(e.name.size() <= 256 ? std::string_view(e.name)
@@ -560,6 +615,7 @@ void App::draw_track_filter() {
                 dl->AddText(ImVec2(p.x + w - cw, ty), ImGui::GetColorU32(ImGuiCol_TextDisabled), cnt);
                 if (ImGui::InvisibleButton("##row", ImVec2(w, ImGui::GetFrameHeight())))
                     tl.set_name_hidden(e.fiber, e.name, !e.hidden);
+                if (dim) ImGui::PopStyleVar();  // (not for the tooltip)
                 if (ImGui::IsItemHovered()) {
                     ImGui::BeginTooltip();
                     ImGui::PushTextWrapPos(fs * 40);
@@ -572,6 +628,9 @@ void App::draw_track_filter() {
                         ImGui::TextDisabled("thread name: %u track%s in %u process%s", e.tracks,
                                             e.tracks == 1 ? "" : "s", e.processes, e.processes == 1 ? "" : "es");
                     ImGui::TextDisabled("%s; click to %s", e.hidden ? "hidden" : "shown", e.hidden ? "show" : "hide");
+                    if (divided && !in_timeline)
+                        ImGui::TextDisabled("Not in the timeline now (%s):\ntoggling it changes nothing there yet.",
+                                            why.empty() ? "no track laid out" : why.c_str());
                     ImGui::EndTooltip();
                 }
                 ImGui::PopID();

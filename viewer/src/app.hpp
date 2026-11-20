@@ -173,8 +173,11 @@ private:
     ImGuiTextFilter track_filter_;
     int track_filter_kind_ = 0;
     bool track_filter_hidden_only_ = false;
-    std::vector<uint32_t> track_filter_rows_;  // matching filter_entries() indices
-    uint64_t track_filter_key_ = ~0ull;        // inputs track_filter_rows_ was built for
+    // Matching filter_entries() indices: the names that change the timeline when toggled first (filter_relevance),
+    // then the others. track_filter_split_: number of the first ones (rows.size() when there are no others).
+    std::vector<uint32_t> track_filter_rows_;
+    size_t track_filter_split_ = 0;
+    uint64_t track_filter_key_ = ~0ull;  // inputs track_filter_rows_ was built for
     // Selection panel: resolved flow chains of the selected zone (re-resolved when the zone, the flow data
     // generation or - at most 4x per second - the number of flow points changes; not every frame).
     struct SelChains {

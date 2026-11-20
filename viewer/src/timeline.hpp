@@ -249,6 +249,13 @@ public:
     std::string filter_key(uint32_t track) const;
     // Hidden by the filter (as of the last layout).
     bool track_filtered(uint32_t track) const { return track < track_hidden_.size() && track_hidden_[track]; }
+    // Per filter_entries() index: 1 if showing or hiding the name changes the timeline, as of the last layout. 0
+    // when none of its tracks would be laid out even if the name were shown: all of them are idle in the view
+    // (hide_idle_tracks), outside the arranged section while only it is shown (focus_active), or in hidden
+    // processes. Tracks newer than the last layout count as relevant.
+    const std::vector<uint8_t>& filter_relevance();
+    // Changes whenever filter_relevance() changed.
+    uint64_t filter_relevance_version() const { return filter_rel_version_; }
 
 private:
     struct GroupState {
@@ -531,6 +538,12 @@ private:
     uint64_t filter_entries_ns_ = 0, filter_entries_cost_ns_ = 0, filter_entries_serial_ = ~0ull;
     uint64_t filter_entries_sig_ = 0;  // data generation and show_empty_tracks when built
     size_t filter_entries_tracks_ = 0;
+    std::vector<uint32_t> filter_entry_of_track_;  // per track: its filter_entries_ index (kNone: not listed)
+    // Per track: would be laid out if its name were shown (last layout; fibers in process rows: by group, below).
+    std::vector<uint8_t> track_relevant_;
+    std::vector<uint8_t> filter_rel_;
+    uint32_t filter_rel_layout_gen_ = 0;
+    uint64_t filter_rel_entries_ns_ = 0, filter_rel_version_ = 0;
     // Tracks with flow points ("all flows in view"), refreshed at a bounded rate.
     std::vector<uint32_t> flow_tracks_;
     size_t flow_tracks_n_ = ~size_t(0), flow_tracks_pts_ = 0;

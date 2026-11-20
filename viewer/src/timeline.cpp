@@ -195,18 +195,20 @@ const std::vector<Timeline::FilterEntry>& Timeline::filter_entries() {
         filter_entries_sig_ = sig;
         std::unordered_map<std::string, uint32_t> index[2];  // thread names, fiber groups
         std::vector<uint32_t> last_stream;
-        filter_entries_.clear();
+        std::vector<FilterEntry> found;
+        filter_entry_of_track_.assign(ntracks, kNone);
         for (uint32_t si = 0; si < m_.streams().size(); ++si) {
             for (uint32_t ti : m_.stream(si).tracks()) {
                 const Track& t = m_.track(ti);
-                if (!settings.show_empty_tracks && !track_has_data(t)) continue;
+                if (ti >= ntracks || (!settings.show_empty_tracks && !track_has_data(t))) continue;
                 const bool fiber = t.is_fiber();
-                auto [it, added] = index[fiber].try_emplace(filter_key(ti), uint32_t(filter_entries_.size()));
+                auto [it, added] = index[fiber].try_emplace(filter_key(ti), uint32_t(found.size()));
                 if (added) {
-                    filter_entries_.push_back(FilterEntry{it->first, fiber, false, 0, 0});
+                    found.push_back(FilterEntry{it->first, fiber, false, 0, 0});
                     last_stream.push_back(kNone);
                 }
-                FilterEntry& e = filter_entries_[it->second];
+                filter_entry_of_track_[ti] = it->second;
+                FilterEntry& e = found[it->second];
                 ++e.tracks;
                 if (last_stream[it->second] != si) {
                     last_stream[it->second] = si;
@@ -214,9 +216,21 @@ const std::vector<Timeline::FilterEntry>& Timeline::filter_entries() {
                 }
             }
         }
-        std::sort(filter_entries_.begin(), filter_entries_.end(), [](const FilterEntry& a, const FilterEntry& b) {
-            return a.fiber != b.fiber ? b.fiber : a.name < b.name;
+        // Sorted through a permutation, so that the per-track entry indices can follow.
+        std::vector<uint32_t> order(found.size());
+        for (uint32_t i = 0; i < order.size(); ++i) order[i] = i;
+        std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+            return found[a].fiber != found[b].fiber ? found[b].fiber : found[a].name < found[b].name;
         });
+        std::vector<uint32_t> pos(found.size());
+        filter_entries_.clear();
+        filter_entries_.reserve(found.size());
+        for (uint32_t k = 0; k < order.size(); ++k) {
+            pos[order[k]] = k;
+            filter_entries_.push_back(std::move(found[order[k]]));
+        }
+        for (uint32_t& e : filter_entry_of_track_)
+            if (e != kNone) e = pos[e];
         filter_entries_serial_ = ~0ull;
         filter_entries_ns_ = monotonic_ns();
         filter_entries_cost_ns_ = filter_entries_ns_ - now;
@@ -226,6 +240,42 @@ const std::vector<Timeline::FilterEntry>& Timeline::filter_entries() {
         filter_entries_serial_ = filter_serial_;
     }
     return filter_entries_;
+}
+
+const std::vector<uint8_t>& Timeline::filter_relevance() {
+    const std::vector<FilterEntry>& entries = filter_entries();
+    if (filter_rel_.size() == entries.size() && filter_rel_layout_gen_ == layout_gen_ &&
+        filter_rel_entries_ns_ == filter_entries_ns_)
+        return filter_rel_;
+    filter_rel_layout_gen_ = layout_gen_;
+    filter_rel_entries_ns_ = filter_entries_ns_;
+    std::vector<uint8_t> rel(entries.size(), 0);
+    if (layout_gen_ == 0) {
+        rel.assign(entries.size(), 1);  // nothing laid out yet
+    } else {
+        // Thread tracks and arranged tracks: recorded per track by build_layout (tracks it has not seen yet count).
+        for (size_t ti = 0; ti < filter_entry_of_track_.size(); ++ti) {
+            const uint32_t e = filter_entry_of_track_[ti];
+            if (e < rel.size() && (ti >= track_relevant_.size() || track_relevant_[ti])) rel[e] = 1;
+        }
+        // Fibers in the process rows: by fiber group, for the processes laid out in the last layout (none while
+        // only the arranged section is shown). A collapsed process counts as a whole.
+        for (const GroupState& g : groups_) {
+            if (!g.visible || g.layout_gen != layout_gen_) continue;
+            for (const GroupState::FiberGroup& fg : g.fiber_groups) {
+                if (!g.layout_collapsed && fg.layout_idle) continue;
+                auto it = std::lower_bound(
+                    entries.begin(), entries.end(), fg.key,
+                    [](const FilterEntry& x, const std::string& key) { return !x.fiber || x.name < key; });
+                if (it != entries.end() && it->fiber && it->name == fg.key) rel[size_t(it - entries.begin())] = 1;
+            }
+        }
+    }
+    if (rel != filter_rel_) {
+        filter_rel_ = std::move(rel);
+        ++filter_rel_version_;
+    }
+    return filter_rel_;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -988,6 +1038,7 @@ void Timeline::build_layout() {
     layout_ns_ = now;
     if (++layout_gen_ == 0) layout_gen_ = 1;
     update_track_filter();
+    track_relevant_.assign(m_.tracks().size(), 0);  // filter_relevance
     rows_.clear();
     float y = 0;
     const float gap = std::round(lane_h_ * 0.3f);
@@ -1053,9 +1104,11 @@ void Timeline::build_layout() {
     if (!arranged_.empty()) {
         const size_t hdr = rows_.size();
         for (uint32_t ti : arranged_) {
-            if (ti >= m_.tracks().size() || track_filtered(ti)) continue;
+            if (ti >= m_.tracks().size()) continue;
             const uint32_t si = m_.track(ti).stream;
             if (si >= groups_.size() || !groups_[si].visible) continue;
+            track_relevant_[ti] = 1;
+            if (track_filtered(ti)) continue;
             if (rows_.size() == hdr) {
                 rows_.push_back(Row{RowType::ArrangeHeader, y, header_h_, si, 0, 0, 0});
                 y += header_h_;
@@ -1095,6 +1148,7 @@ void Timeline::build_layout() {
         g.row_y.clear();
         g.idle_tracks = 0;
         if (g.collapsed) {
+            for (uint32_t ti : g.thread_tracks) track_relevant_[ti] = 1;  // (its fibers: by group)
             // Every track of the group sits on the process header (geom_of derives it).
             g.collapsed_y = proc_y + proc_h_ * 0.5f;
             y += gap;
@@ -1112,20 +1166,27 @@ void Timeline::build_layout() {
             const Track& t = m_.track(ti);
             if (t.is_fiber() || is_arranged(ti)) continue;
             const bool has_data = track_has_data(t);
-            if (track_filtered(ti) || (!settings.show_empty_tracks && !has_data)) {
+            const bool filtered = track_filtered(ti);
+            if (!settings.show_empty_tracks && !has_data) {
                 geom_[ti].frame = 0;
                 continue;
             }
-            // (The selection's track stays, with the row of the selected zone: keep_selection_row.)
+            // (The selection's track stays, with the row of the selected zone: keep_selection_row.) Hidden tracks
+            // are checked for use too: filter_relevance tells whether showing them would add a row.
             ViewUse use;
             if (idle) {
                 use = view_use(t, l0, l1);
                 keep_selection_row(ti, t, use);
                 if (!use.any() && has_data && ti != selected_.track) {
                     geom_[ti].frame = 0;
-                    ++g.idle_tracks;
+                    if (!filtered) ++g.idle_tracks;
                     continue;
                 }
+            }
+            track_relevant_[ti] = 1;
+            if (filtered) {
+                geom_[ti].frame = 0;
+                continue;
             }
             add_track(si, ti, false, idle ? &use : nullptr);
         }

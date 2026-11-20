@@ -1398,6 +1398,117 @@ TEST_CASE("headless UI: focus on the arranged tracks hides everything else") {
     CHECK(draw_data_finite());
 }
 
+TEST_CASE("headless UI: the names that change the timeline when toggled (filter_relevance)") {
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);  // (the sources panel with the names list is drawn every frame)
+    // Process 1: main [50, 9000]; threads "a" [1000, 1500] -flow-> "c" [1200, 1400], "b" [5000, 5500]; fibers
+    // "early" [1000, 1500] and "late" [8000, 9000]. Process 2: thread "d" [1000, 1500].
+    const uint64_t F = P::make_flow_id(1, 71);
+    Builder b = r3_stream();
+    b.track(2, P::TrackKind::Thread, "a", 2);
+    b.track(3, P::TrackKind::Thread, "b", 3);
+    b.track(4, P::TrackKind::Thread, "c", 4);
+    b.track(0x100, P::TrackKind::Fiber, "early", 0, 1, 1000);
+    b.track(0x200, P::TrackKind::Fiber, "late", 0, 1, 8000);
+    auto events = [](Builder& bb, uint64_t track, uint64_t tb, uint64_t te, const svkt::test::Flows& fl = {}) {
+        bb.begin_events(track);
+        bb.zone(1, 0, 1, 0, tb, te, fl);
+        bb.end_events();
+    };
+    events(b, 1, 50, 9000);
+    events(b, 2, 1000, 1500, {{1, F}});
+    events(b, 3, 5000, 5500);
+    events(b, 4, 1200, 1400, {{3, F}});
+    events(b, 0x100, 1000, 1500);
+    events(b, 0x200, 8000, 9000);
+    r3_feed(app, b);
+    Builder b2 = r3_stream(6);
+    b2.track(2, P::TrackKind::Thread, "d", 2);
+    events(b2, 2, 1000, 1500);
+    r3_feed(app, b2);
+    TraceModel& m = app.model();
+    Timeline& tl = app.timeline();
+    tl.set_auto_fit(false);
+    REQUIRE(m.streams().size() == 2);
+    REQUIRE(tl.settings.hide_idle_tracks);  // the default
+    auto settle = [&] {
+        for (int i = 0; i < 100 && tl.related_busy(); ++i) frame(app);
+        for (int i = 0; i < 3; ++i) frame(app);
+    };
+    auto view = [&](int64_t a, int64_t e) {
+        const Stream& s = m.stream(0);
+        tl.zoom_to(s.to_timeline(a), s.to_timeline(e), false);
+        settle();
+    };
+    // The relevant names, as "fiber:name" / "name", sorted like the entries.
+    auto relevant = [&] {
+        const std::vector<uint8_t> rel = tl.filter_relevance();
+        const auto& es = tl.filter_entries();
+        REQUIRE(rel.size() == es.size());
+        std::string out;
+        for (size_t i = 0; i < es.size(); ++i)
+            if (rel[i]) out += (out.empty() ? "" : " ") + std::string(es[i].fiber ? "fiber:" : "") + es[i].name;
+        return out;
+    };
+    settle();
+    REQUIRE(tl.filter_entries().size() == 7);
+
+    // Hide idle tracks: the names with something in the view.
+    view(900, 1600);
+    CHECK(relevant() == "a c d main fiber:early");
+    // Hidden names count by their tracks' use of the view (showing them would add a row).
+    tl.set_name_hidden(false, "a", true);
+    tl.set_name_hidden(false, "b", true);
+    tl.set_name_hidden(true, "early", true);
+    settle();
+    CHECK(relevant() == "a c d main fiber:early");
+    tl.show_all_names();
+    const uint64_t v = tl.filter_relevance_version();
+    view(4900, 5600);
+    CHECK(relevant() == "b main");
+    CHECK(tl.filter_relevance_version() != v);
+    view(7900, 9100);
+    CHECK(relevant() == "main fiber:late");
+
+    // A hidden process: its names change nothing.
+    view(900, 1600);
+    tl.set_stream_visible(1, false);
+    settle();
+    CHECK(relevant() == "a c main fiber:early");
+    tl.set_stream_visible(1, true);
+    settle();
+
+    // Without hide idle tracks every name counts.
+    tl.settings.hide_idle_tracks = false;
+    settle();
+    CHECK(relevant() == "a b c d main fiber:early fiber:late");
+
+    // Only these: the arranged tracks (a, c), also when idle in the view.
+    const Track* ta = m.find_track(0, 2);
+    REQUIRE(ta);
+    const ZoneRef za = m.zone_at(ta->index, 1200, 0);
+    REQUIRE(za.valid());
+    tl.select(za, false);
+    tl.arrange_related();
+    tl.set_arrange_focus(true);
+    settle();
+    REQUIRE(tl.focus_active());
+    CHECK(relevant() == "a c");
+    tl.settings.hide_idle_tracks = true;
+    view(4900, 5600);
+    CHECK(relevant() == "a c");
+    tl.set_name_hidden(false, "c", true);  // a hidden arranged name still counts
+    settle();
+    CHECK(relevant() == "a c");
+    // Focus off: the arranged tracks stay (also when idle), the rest follows the view.
+    tl.set_arrange_focus(false);
+    settle();
+    CHECK(relevant() == "a b c main");
+    CHECK(draw_data_finite());
+}
+
 TEST_CASE("headless UI: zoom to range stays with auto-fit and follow-live on") {
     // Auto-fit is on in interactive use (the other tests turn it off): a zoom the user asked for must not be undone
     // by it, nor by follow-live, once the animation ends.
