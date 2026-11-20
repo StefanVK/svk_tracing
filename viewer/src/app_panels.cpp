@@ -22,16 +22,25 @@ using namespace svkt::reader;
 
 namespace {
 
-// ImGui::TableHeadersRow with a tooltip per column (nullptr: none), in column order.
+// ImGui::TableHeadersRow with a tooltip per column (nullptr: none), in column order. A column too narrow for its
+// name (the header then shows the start of it) has the name as the first line of its tooltip.
 void headers_row(std::initializer_list<const char*> tips) {
     ImGui::TableNextRow(ImGuiTableRowFlags_Headers);
     int column = 0;
     for (const char* tip : tips) {
         if (ImGui::TableSetColumnIndex(column)) {
+            const char* name = ImGui::TableGetColumnName(column);
+            // The header item spans the column whatever its label's width: whether the name fits is measured
+            // (the sorted column also holds the sort arrow, sized as in ImGui::TableHeader).
+            const float arrow_w = (ImGui::TableGetColumnFlags(column) & ImGuiTableColumnFlags_IsSorted)
+                                      ? std::floor(ImGui::GetFontSize() * 0.65f + ImGui::GetStyle().FramePadding.x)
+                                      : 0.0f;
+            const bool cut = ImGui::CalcTextSize(name).x + arrow_w > ImGui::GetContentRegionAvail().x;
             ImGui::PushID(column);
-            ImGui::TableHeader(ImGui::TableGetColumnName(column));
+            ImGui::TableHeader(name);
             ImGui::PopID();
-            if (tip) ImGui::SetItemTooltip("%s", tip);
+            if (cut) ImGui::SetItemTooltip("%s%s%s", name, tip ? "\n" : "", tip ? tip : "");
+            else if (tip) ImGui::SetItemTooltip("%s", tip);
         }
         ++column;
     }
@@ -71,7 +80,10 @@ void App::draw_bottom_panel() {
         ImGuiTabItemFlags flags = 0;
         if (tab_pending_ && pending_tab_ == t.tab) flags |= ImGuiTabItemFlags_SetSelected;
         const bool open = ImGui::BeginTabItem(t.label, nullptr, flags);
-        ImGui::SetItemTooltip("%s", t.help);
+        // A tab squeezed below its label's width (narrow window) names itself in the tooltip.
+        const bool cut =
+            ImGui::GetItemRectSize().x < ImGui::CalcTextSize(t.label).x + ImGui::GetStyle().FramePadding.x * 2;
+        ImGui::SetItemTooltip("%s%s%s", cut ? t.label : "", cut ? "\n" : "", t.help);
         if (open) {
             current_tab_ = t.tab;
             switch (t.tab) {
@@ -128,10 +140,12 @@ void App::draw_selection_panel() {
     ImGui::BeginChild("##sel_left", ImVec2(left_w, 0));
     ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(col32(mix_rgb(model_.zone_color(zc), 0xffffff, 0.3f))), "%.*s",
                        int(name.size()), name.data());
+    full_text_tooltip(name);
     draw_related_bar(ref);  // at the top: used often, and the details below can be long
     if (ImGui::BeginTable("##props", 2, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg)) {
-        // A tooltip, when given, explains the row: shown over its name and its value. Returns whether the name or
-        // the value is hovered long enough for a tooltip (for rows that build theirs only then).
+        // A tooltip, when given, explains the row: shown over its name and its value. A value the panel cuts off
+        // (a long function name or location) shows whole in its tooltip. Returns whether the name or the value is
+        // hovered long enough for a tooltip (for rows that build theirs only then).
         auto row = [](const char* k, const std::string& v, const char* tip = nullptr) {
             ImGui::TableNextRow();
             ImGui::TableNextColumn();
@@ -141,7 +155,7 @@ void App::draw_selection_panel() {
             ImGui::TableNextColumn();
             ImGui::TextUnformatted(v.c_str());
             hovered = hovered || ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip);
-            if (tip) ImGui::SetItemTooltip("%s", tip);
+            full_text_tooltip(v, tip);
             return hovered;
         };
         static constexpr const char* kTimeTip = "Time from the origin (the first event on the timeline).";
@@ -271,9 +285,11 @@ void App::draw_selection_panel() {
                 ImGui::TableNextRow();
                 ImGui::TableNextColumn();
                 ImGui::TextColored(ImVec4(0.6f, 0.8f, 1, 1), "%.*s", int(a.key.size()), a.key.data());
+                full_text_tooltip(a.key);
                 ImGui::TableNextColumn();
                 const std::string v = format_arg_value(a);
                 ImGui::TextUnformatted(v.c_str());
+                full_text_tooltip(v);
             }
             ImGui::EndTable();
         }
@@ -320,8 +336,8 @@ void App::draw_selection_panel() {
                         ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(col32(fc)), "%s",
                                            ph[rp.phase <= 3 ? rp.phase : 0]);
                         ImGui::TableNextColumn();
-                        ImGui::Text("%s / %s", model_.stream(rp.stream).info.process_name.c_str(),
-                                    tl.track_label(rp.track).c_str());
+                        text_tip(nullptr, "%s / %s", model_.stream(rp.stream).info.process_name.c_str(),
+                                 tl.track_label(rp.track).c_str());
                         ImGui::TableNextColumn();
                         ImGui::TextDisabled("%s", format_axis_time(sat_sub(rp.t_timeline, tl.origin()), 1000).c_str());
                         time_tooltip(ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip), tl, rp.stream, rp.t_timeline,
@@ -336,7 +352,8 @@ void App::draw_selection_panel() {
                             }
                             if (!self) ImGui::SetItemTooltip("Select the zone at this point of the flow.");
                             ImGui::SameLine();
-                            ImGui::Text("%.*s", int(bn.size()), bn.data());
+                            ImGui::TextUnformatted(bn.data(), bn.data() + bn.size());
+                            full_text_tooltip(bn);
                         } else {
                             if (ImGui::SmallButton("go")) tl.center_on(rp.t_timeline, true);
                             ImGui::SetItemTooltip("Center the timeline on this point.");
@@ -633,9 +650,9 @@ void App::draw_stats_panel() {
     const auto& rp = stats_.result_params();
     const bool whole = rp.t0 == kTimeMin;
     const int64_t span = whole ? 0 : sat_sub(rp.t1, rp.t0);
-    ImGui::TextDisabled("%s zones, %zu names over %s  (%.1f ms)", format_count(stats_.zones_in_results()).c_str(),
-                        res.size(), whole ? "the whole trace" : format_duration(span).c_str(),
-                        stats_.last_duration_ms());
+    text_disabled_tip(nullptr, "%s zones, %zu names over %s  (%.1f ms)",
+                      format_count(stats_.zones_in_results()).c_str(), res.size(),
+                      whole ? "the whole trace" : format_duration(span).c_str(), stats_.last_duration_ms());
     progress_bar();
     // Sorting.
     const std::string filter = to_lower_ascii(stats_filter_);
@@ -704,19 +721,20 @@ void App::draw_stats_panel() {
                 if (ImGui::Selectable(r.name.c_str(), false, ImGuiSelectableFlags_SpanAllColumns)) find(r.name);
                 ImGui::SetItemTooltip("%s\nClick to list these zones in the Find tab.", r.name.c_str());
                 ImGui::PopID();
-                ImGui::TableNextColumn();
-                ImGui::TextUnformatted(format_count(r.count).c_str());
-                ImGui::TableNextColumn();
-                ImGui::TextUnformatted(format_duration(r.total_ns).c_str());
-                ImGui::TableNextColumn();
-                ImGui::TextUnformatted(format_duration(int64_t(std::llround(r.mean_ns()))).c_str());
-                ImGui::TableNextColumn();
-                ImGui::TextUnformatted(format_duration(r.min_ns).c_str());
-                ImGui::TableNextColumn();
-                ImGui::TextUnformatted(format_duration(r.max_ns).c_str());
+                // A number its column cuts off shows whole in a tooltip (in place of the row's).
+                auto cell = [](const std::string& v) {
+                    ImGui::TableNextColumn();
+                    ImGui::TextUnformatted(v.c_str());
+                    full_text_tooltip(v);
+                };
+                cell(format_count(r.count));
+                cell(format_duration(r.total_ns));
+                cell(format_duration(int64_t(std::llround(r.mean_ns()))));
+                cell(format_duration(r.min_ns));
+                cell(format_duration(r.max_ns));
                 ImGui::TableNextColumn();
                 const double denom = whole ? double(grand_total) : double(span);
-                ImGui::Text("%.1f", denom > 0 ? 100.0 * double(r.total_ns) / denom : 0.0);
+                text_tip(nullptr, "%.1f", denom > 0 ? 100.0 * double(r.total_ns) / denom : 0.0);
             }
         }
         ImGui::EndTable();
@@ -778,16 +796,20 @@ void App::draw_messages_panel() {
                     timeline_.flash_time(t_tl);
                 }
                 // The row is one item (the selectable spans it): over the Time column it shows the wall clock, over
-                // the others the whole text of a message that is cut off.
+                // a process / thread or level that is cut off its whole text, and elsewhere the whole text of a
+                // message that is cut off.
                 const bool row_hovered = ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip);
                 const bool time_hovered = row_hovered && ImGui::TableGetHoveredColumn() == 0;
                 time_tooltip(time_hovered, timeline_, r.stream, t_tl, 6);
                 ImGui::PopID();
                 ImGui::TableNextColumn();
-                ImGui::TextDisabled("%s / %s", s.info.process_name.c_str(), timeline_.track_label(m.track).c_str());
+                const std::string who = s.info.process_name + " / " + timeline_.track_label(m.track);
+                ImGui::TextDisabled("%s", who.c_str());
+                bool cell_tip = full_text_tooltip(who);
                 ImGui::TableNextColumn();
                 ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(col32(level_color(m.level))), "%s",
                                    level_name(m.level));
+                cell_tip = full_text_tooltip(level_name(m.level)) || cell_tip;
                 ImGui::TableNextColumn();
                 const std::string_view text = model_.message_text(r.stream, m);
                 if (m.color)
@@ -797,7 +819,8 @@ void App::draw_messages_panel() {
                 if (m.color) ImGui::PopStyleColor();
                 // A message longer than its column (or with several lines) is cut off: the whole text on hover.
                 const ImVec2 tsz = ImGui::GetItemRectSize();
-                if (row_hovered && !time_hovered && (tsz.x > ImGui::GetContentRegionAvail().x || tsz.y > fs * 1.5f)) {
+                if (row_hovered && !time_hovered && !cell_tip &&
+                    (tsz.x > ImGui::GetContentRegionAvail().x || tsz.y > fs * 1.5f)) {
                     ImGui::BeginTooltip();
                     ImGui::PushTextWrapPos(fs * 50);
                     ImGui::TextUnformatted(text.data(), text.data() + text.size());
@@ -888,8 +911,8 @@ void App::draw_find_panel() {
         std::snprintf(trunc, sizeof(trunc), "  (list shows the %s %s)", format_count(hits.size()).c_str(),
                       kKept[size_t(find_.keep())]);
     }
-    ImGui::TextDisabled(
-        "'%s': %s matches, total %s, mean %s, min %s, max %s%s", find_.query().c_str(),
+    text_disabled_tip(
+        nullptr, "'%s': %s matches, total %s, mean %s, min %s, max %s%s", find_.query().c_str(),
         format_count(find_.total_matches()).c_str(), format_duration(find_.total_ns()).c_str(),
         format_duration(find_.total_matches() ? find_.total_ns() / int64_t(find_.total_matches()) : 0).c_str(),
         format_duration(find_.min_ns()).c_str(), format_duration(find_.max_ns()).c_str(), trunc);
@@ -957,25 +980,31 @@ void App::draw_find_panel() {
                     timeline_.select(h.ref, true);
                     timeline_.zoom_to_zone(h.ref, true);
                 }
-                // The row is one item (the selectable spans it): the wall clock shows over the Begin column only.
-                time_tooltip(ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip) && ImGui::TableGetHoveredColumn() == 1,
-                             timeline_,
-                             h.ref.track < model_.tracks().size() ? model_.track(h.ref.track).stream : UINT32_MAX,
-                             h.begin_tl, 6);
+                // The row is one item (the selectable spans it): the wall clock shows over the Begin column only
+                // (below the whole time, if that is cut off); the other cells show their whole text when cut off.
+                const bool begin_hovered =
+                    ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip) && ImGui::TableGetHoveredColumn() == 1;
                 ImGui::PopID();
                 ImGui::TableNextColumn();
-                ImGui::TextUnformatted(format_timestamp(sat_sub(h.begin_tl, timeline_.origin())).c_str());
+                const std::string begin = format_timestamp(sat_sub(h.begin_tl, timeline_.origin()));
+                ImGui::TextUnformatted(begin.c_str());
+                time_tooltip(begin_hovered, timeline_,
+                             h.ref.track < model_.tracks().size() ? model_.track(h.ref.track).stream : UINT32_MAX,
+                             h.begin_tl, 6, item_cut_off() ? begin.c_str() : nullptr);
                 ImGui::TableNextColumn();
-                ImGui::TextUnformatted(format_duration(h.duration).c_str());
+                const std::string duration = format_duration(h.duration);
+                ImGui::TextUnformatted(duration.c_str());
+                full_text_tooltip(duration);
                 ImGui::TableNextColumn();
                 if (h.ref.track < model_.tracks().size()) {
                     const Zone* z = model_.resolve(h.ref);
                     const std::string_view n = z ? model_.zone_name(*z) : model_.str(h.name);
                     ImGui::TextUnformatted(n.data(), n.data() + n.size());
+                    full_text_tooltip(n);
                     ImGui::TableNextColumn();
                     const Track& t = model_.track(h.ref.track);
-                    ImGui::TextDisabled("%s / %s", model_.stream(t.stream).info.process_name.c_str(),
-                                        timeline_.track_label(h.ref.track).c_str());
+                    text_disabled_tip(nullptr, "%s / %s", model_.stream(t.stream).info.process_name.c_str(),
+                                      timeline_.track_label(h.ref.track).c_str());
                 } else {
                     ImGui::TableNextColumn();
                 }

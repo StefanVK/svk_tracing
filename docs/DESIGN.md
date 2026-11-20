@@ -1293,6 +1293,16 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   are disabled). Tooltips that show data (zones, rows, ruler, overview) appear at once.
   Column headers of the Statistics, Find and Messages tables explain their columns, and
   a message cut off by its column shows its full text.
+  Text that its panel or table column cuts off shows whole in a tooltip (above the
+  item's own explanation, if it has one): `item_cut_off` compares the item's rectangle
+  with the clip rectangle it was drawn in (the window's or the column's), so nothing is
+  measured twice and text that fits gets no tooltip; `full_text_tooltip` and the
+  `text_tip` / `text_disabled_tip` / `text_colored_tip` wrappers (`timeline_util.hpp`)
+  apply it to the Selection title, values, arguments and flow points, the cells of
+  Statistics, Messages and Find, the summary lines and the Sources panel. Items that
+  span their space whatever their label's width are measured instead (table headers,
+  the bottom tabs, process nodes in Sources). The timeline's label column names what it
+  shortens in the row tooltips (also the arranged-section header and fiber rows).
 * **Wall clock** (approximate date and time): every ClockSync sample carries
   `realtime_ns`, and producers retain samples for their whole history (PROTOCOL 2.2), so
   a local time maps to the producer's wall clock through the *nearest* sample

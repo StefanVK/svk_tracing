@@ -6,7 +6,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdarg>
 #include <cstdint>
+#include <cstdio>
 #include <functional>
 #include <string>
 #include <string_view>
@@ -29,6 +31,77 @@ inline void splitter(const char* id, bool vertical, float thickness, float lengt
         const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
         ImGui::GetWindowDrawList()->AddRectFilled(a, b, IM_COL32(90, 130, 200, active ? 200 : 120));
     }
+}
+
+// ---- whole text of a cut-off item ---------------------------------------------------------------------------------
+
+// Whether the last item is cut off at its left or right edge by the clip rectangle it was drawn in (its window's, or
+// its table column's): a text wider than its panel or column.
+inline bool item_cut_off() {
+    const ImDrawList* dl = ImGui::GetWindowDrawList();
+    return ImGui::GetItemRectMax().x > dl->GetClipRectMax().x || ImGui::GetItemRectMin().x < dl->GetClipRectMin().x;
+}
+
+// Tooltip of the last item, after the usual delay: when the item is cut off, its whole text (wrapped) with `tip`, the
+// item's own explanation, below it; otherwise `tip` alone, if given. Replaces a tooltip set earlier in the frame.
+// Returns whether a tooltip is shown.
+inline bool full_text_tooltip(std::string_view text, const char* tip = nullptr) {
+    const bool cut = item_cut_off();
+    if ((!cut && !tip) || !ImGui::BeginItemTooltip()) return false;
+    if (cut) {
+        ImGui::PushTextWrapPos(ImGui::GetFontSize() * 50);
+        ImGui::TextUnformatted(text.data(), text.data() + text.size());
+        ImGui::PopTextWrapPos();
+    }
+    if (tip) ImGui::TextUnformatted(tip);
+    ImGui::EndTooltip();
+    return true;
+}
+
+// ImGui::Text / TextDisabled / TextColored with full_text_tooltip: for text that its panel or column may cut off.
+void text_tip(const char* tip, const char* fmt, ...) IM_FMTARGS(2);
+void text_disabled_tip(const char* tip, const char* fmt, ...) IM_FMTARGS(2);
+void text_colored_tip(const ImVec4& col, const char* tip, const char* fmt, ...) IM_FMTARGS(3);
+
+inline void text_tip_v(const ImVec4* col, const char* tip, const char* fmt, va_list args) {
+    char stack[256];
+    std::string heap;
+    va_list again;
+    va_copy(again, args);
+    const int n = std::vsnprintf(stack, sizeof(stack), fmt, args);
+    const size_t len = n > 0 ? size_t(n) : 0;
+    const char* s = stack;
+    if (len >= sizeof(stack)) {  // did not fit: format again into a buffer of the right size
+        heap.resize(len + 1);
+        std::vsnprintf(heap.data(), heap.size(), fmt, again);
+        s = heap.data();
+    }
+    va_end(again);
+    if (col) ImGui::PushStyleColor(ImGuiCol_Text, *col);
+    ImGui::TextUnformatted(s, s + len);
+    if (col) ImGui::PopStyleColor();
+    full_text_tooltip(std::string_view(s, len), tip);
+}
+
+inline void text_tip(const char* tip, const char* fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    text_tip_v(nullptr, tip, fmt, args);
+    va_end(args);
+}
+
+inline void text_disabled_tip(const char* tip, const char* fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    text_tip_v(&ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled), tip, fmt, args);
+    va_end(args);
+}
+
+inline void text_colored_tip(const ImVec4& col, const char* tip, const char* fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    text_tip_v(&col, tip, fmt, args);
+    va_end(args);
 }
 
 // A qualified name that fits max_w: leading scopes are dropped first ("..GatewayClient::fetchJson"), the end of a

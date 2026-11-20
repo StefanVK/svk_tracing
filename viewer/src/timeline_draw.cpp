@@ -523,7 +523,12 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
             const char* focus = arrange_focus_ ? "show all" : "only these";
             const float cw = ImGui::CalcTextSize(clear).x + 10, fw = ImGui::CalcTextSize(focus).x + 10;
             std::string label = "by flow: ";
-            if (const Zone* z = m_.resolve(arranged_from_)) label += fit_text(m_.zone_name(*z), w);
+            std::string_view from_name;  // for the tooltip: the label is cut off when it does not fit
+            if (const Zone* z = m_.resolve(arranged_from_)) {
+                from_name = m_.zone_name(*z);
+                from_name = from_name.substr(0, utf8_prefix_bytes(from_name, 200));
+                label += fit_text(from_name, w);
+            }
             // Exact ellipsis left of the buttons (fit_text only bounds the length, the text can still overrun).
             const float tx1 = x0 + w - cw - fw - 14;
             if (tx1 > x0 + 6) {
@@ -553,10 +558,11 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
             if (!focus_hovered && !clear_hovered && ImGui::IsWindowHovered() && mp.x >= x0 &&
                 mp.x < x0 + w - cw - fw - 8 && mp.y >= y && mp.y < y + r.h)
                 ImGui::SetTooltip(
+                    "%.*s%s"
                     "Tracks holding zones related to the arranged zone (%zu), ordered by their first related zone:\n"
                     "tracks the flow passes before it sit above its track, later ones below.\n"
                     "Arrange again for another selection (R or the Selection panel).",
-                    arranged_.size());
+                    int(from_name.size()), from_name.data(), from_name.empty() ? "" : "\n", arranged_.size());
             break;
         }
         case RowType::ProcHeader: {
@@ -845,9 +851,16 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
             const float mw = more.empty() ? 0.0f : ImGui::CalcTextSize(more.c_str()).x + 10;
             const float avail = x0 + w - lx - mw - 6;
             const float ly = y + (lane_h_ - fs) * 0.5f;
-            if (!label.empty())
-                text_at(dl, lx, ly, IM_COL32(170, 200, 240, 255),
-                        elide_scopes(label.size() <= 256 ? std::string_view(label) : fit_text(label, avail), avail));
+            if (!label.empty()) {
+                const std::string fitted =
+                    elide_scopes(label.size() <= 256 ? std::string_view(label) : fit_text(label, avail), avail);
+                text_at(dl, lx, ly, IM_COL32(170, 200, 240, 255), fitted);
+                // A name shortened to fit, or still cut off by the label column: the whole name on hover.
+                const ImVec2 mp = ImGui::GetIO().MousePos;
+                if ((fitted != label || ImGui::CalcTextSize(fitted.c_str()).x > avail) && ImGui::IsWindowHovered() &&
+                    mp.x >= x0 && mp.x < x0 + w && mp.y >= y && mp.y < y + r.h)
+                    ImGui::SetTooltip("%.*s", int(utf8_prefix_bytes(label, 400)), label.c_str());
+            }
             if (!more.empty()) text_at(dl, x0 + w - mw + 4, ly, kDimText, more);
             break;
         }

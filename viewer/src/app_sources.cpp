@@ -156,7 +156,8 @@ void App::draw_sources_panel() {
             ImGui::SetItemTooltip("Turned off (--no-discovery or an automated mode): connect by address below.");
         } else {
             const auto list = discovery_->producers();
-            if (list.empty()) ImGui::TextDisabled("none found (multicast + %s)", discovery_->registry_dir().c_str());
+            if (list.empty())
+                text_disabled_tip(nullptr, "none found (multicast + %s)", discovery_->registry_dir().c_str());
             for (size_t i = 0; i < list.size(); ++i) {
                 const ProducerInfo& p = list[i];
                 ImGui::PushID(static_cast<int>(i));
@@ -175,19 +176,19 @@ void App::draw_sources_panel() {
                                    "so this connection is refused unless that viewer has gone silent."
                                  : "Connect and stream its data live (recorded history first).");
                 ImGui::SameLine();
-                ImGui::Text("%s", p.ann.process_name.c_str());
+                text_tip(nullptr, "%s", p.ann.process_name.c_str());
                 ImGui::SameLine();
                 ImGui::TextDisabled("pid %u  %s%s", p.ann.pid, p.endpoint().c_str(), p.ann.busy ? "  (busy)" : "");
-                if (ImGui::IsItemHovered())
+                if (ImGui::IsItemHovered())  // (with the pid and address: the panel may cut the line off)
                     ImGui::SetTooltip(
-                        "host %s\ninstance %016" PRIx64 "\nclock domain %s\nvia %s%s%s", p.ann.host_name.c_str(),
-                        p.ann.instance_id, p.ann.clock_domain_id.c_str(), p.via_multicast ? "multicast " : "",
-                        p.via_registry ? "registry" : "",
+                        "pid %u  %s\nhost %s\ninstance %016" PRIx64 "\nclock domain %s\nvia %s%s%s", p.ann.pid,
+                        p.endpoint().c_str(), p.ann.host_name.c_str(), p.ann.instance_id, p.ann.clock_domain_id.c_str(),
+                        p.via_multicast ? "multicast " : "", p.via_registry ? "registry" : "",
                         p.ann.busy ? "\nbusy: another viewer is connected (a producer serves one at a time)" : "");
                 ImGui::PopID();
             }
             const std::string err = discovery_->multicast_error();
-            if (!err.empty()) ImGui::TextDisabled("multicast: %s", err.c_str());
+            if (!err.empty()) text_disabled_tip(nullptr, "multicast: %s", err.c_str());
         }
         ImGui::SetNextItemWidth(-fs * 5.5f);
         const bool enter = ImGui::InputTextWithHint("##endpoint", "host:port", connect_buf_, sizeof(connect_buf_),
@@ -214,10 +215,10 @@ void App::draw_sources_panel() {
                                                                : ImVec4(0.9f, 0.8f, 0.4f, 1);
             ImGui::TextColored(sc, "%s", conn_state_name(st.state));
             ImGui::SameLine();
-            ImGui::Text("%s", st.have_hello ? st.hello.process_name.c_str() : "?");
+            text_tip(nullptr, "%s", st.have_hello ? st.hello.process_name.c_str() : "?");
             ImGui::SameLine();
-            ImGui::TextDisabled("%s", s.endpoint.c_str());
-            if (!st.error.empty()) ImGui::TextColored(ImVec4(1, 0.5f, 0.5f, 1), "%s", st.error.c_str());
+            text_disabled_tip(nullptr, "%s", s.endpoint.c_str());
+            if (!st.error.empty()) text_colored_tip(ImVec4(1, 0.5f, 0.5f, 1), nullptr, "%s", st.error.c_str());
             if (st.goodbye) ImGui::TextDisabled("producer shut down (Goodbye)");
             ImGui::Text("%s ev/s  %s/s", format_count(uint64_t(s.events_per_s)).c_str(),
                         format_bytes(uint64_t(s.bytes_per_s)).c_str());
@@ -237,26 +238,24 @@ void App::draw_sources_panel() {
             for (uint32_t sx : si.streams)
                 if (sx < model_.streams().size()) dropped += model_.stream(sx).dropped_count();
             if (dropped || st.backpressure_events) {
-                ImGui::TextColored(ImVec4(1, 0.6f, 0.4f, 1), "dropped %s, backpressure x%" PRIu64,
-                                   format_count(dropped).c_str(), st.backpressure_events);
-                ImGui::SetItemTooltip(
-                    "dropped: records the producer could not deliver (lost; marked red on the tracks)\n"
-                    "backpressure: times the viewer paused reading because its queue was full");
+                text_colored_tip(ImVec4(1, 0.6f, 0.4f, 1),
+                                 "dropped: records the producer could not deliver (lost; marked red on the tracks)\n"
+                                 "backpressure: times the viewer paused reading because its queue was full",
+                                 "dropped %s, backpressure x%" PRIu64, format_count(dropped).c_str(),
+                                 st.backpressure_events);
             }
             if (st.offset_valid) {
-                ImGui::TextDisabled(
+                text_disabled_tip(
+                    "Clock offset of the producer to this viewer, measured with ping / pong messages:\n"
+                    "taken from the ping with the shortest round trip (rtt). Settling: not enough pongs yet.",
                     "ping offset %s, rtt %s%s (%zu pongs)", format_duration_precise(st.offset_ns).c_str(),
                     format_duration(int64_t(st.rtt_ns)).c_str(), st.offset_frozen ? "" : " (settling)", st.pongs);
-                ImGui::SetItemTooltip(
-                    "Clock offset of the producer to this viewer, measured with ping / pong messages:\n"
-                    "taken from the ping with the shortest round trip (rtt). Settling: not enough pongs yet.");
             }
             for (uint32_t sx : si.streams) {
                 if (sx >= model_.streams().size()) continue;
                 const Stream& sm = model_.stream(sx);
-                ImGui::TextDisabled("alignment: %s%s", align_method_name(sm.alignment.method),
-                                    sm.alignment.approximate ? " (approx.)" : "");
-                ImGui::SetItemTooltip("%s", kAlignmentHelp);
+                text_disabled_tip(kAlignmentHelp, "alignment: %s%s", align_method_name(sm.alignment.method),
+                                  sm.alignment.approximate ? " (approx.)" : "");
                 if (st.refinement_available) {
                     ImGui::SameLine();
                     if (ImGui::SmallButton("apply refined offset")) model_.apply_alignment_refinement(sx);
@@ -344,14 +343,13 @@ void App::draw_sources_panel() {
                 ImGui::ProgressBar(float(double(si.bytes) / double(si.total_bytes)), ImVec2(-1, fs * 0.9f));
             } else {
                 ImGui::SameLine();
-                ImGui::TextDisabled("%s, %zu stream%s%s", format_bytes(si.bytes).c_str(), si.streams.size(),
-                                    si.streams.size() == 1 ? "" : "s",
-                                    si.done                    ? ""
-                                    : is_endless_source(si.id) ? " (streaming)"
-                                                               : " (loading)");
-                ImGui::SetItemTooltip("Size read, and the number of processes (streams) in it.");
+                text_disabled_tip("Size read, and the number of processes (streams) in it.", "%s, %zu stream%s%s",
+                                  format_bytes(si.bytes).c_str(), si.streams.size(), si.streams.size() == 1 ? "" : "s",
+                                  si.done                    ? ""
+                                  : is_endless_source(si.id) ? " (streaming)"
+                                                             : " (loading)");
             }
-            if (!si.error.empty()) ImGui::TextColored(ImVec4(1, 0.6f, 0.4f, 1), "%s", si.error.c_str());
+            if (!si.error.empty()) text_colored_tip(ImVec4(1, 0.6f, 0.4f, 1), nullptr, "%s", si.error.c_str());
             ImGui::PopID();
         }
     }
@@ -371,38 +369,41 @@ void App::draw_sources_panel() {
                                                       col32(timeline_.stream_color(si)));
             ImGui::Dummy(ImVec2(6, 1));
             ImGui::SameLine();
-            const bool open =
-                ImGui::TreeNodeEx("##proc", ImGuiTreeNodeFlags_SpanAvailWidth, "%s", s.display_name().c_str());
-            ImGui::SetItemTooltip("Host, counts, clock alignment, time offset and order of this process.");
+            // The node spans the panel width whatever its label's: whether the name fits is measured.
+            const std::string proc_name = s.display_name();
+            const bool name_cut = ImGui::GetTreeNodeToLabelSpacing() + ImGui::CalcTextSize(proc_name.c_str()).x >
+                                  ImGui::GetContentRegionAvail().x;
+            const bool open = ImGui::TreeNodeEx("##proc", ImGuiTreeNodeFlags_SpanAvailWidth, "%s", proc_name.c_str());
+            ImGui::SetItemTooltip("%s%sHost, counts, clock alignment, time offset and order of this process.",
+                                  name_cut ? proc_name.c_str() : "", name_cut ? "\n" : "");
             if (open) {
-                ImGui::TextDisabled("%s  |  %s", s.info.host_name.c_str(), s.info.client_library.c_str());
-                ImGui::TextDisabled("%s zones, %s events%s", format_count(s.zone_count()).c_str(),
-                                    format_count(s.event_count()).c_str(), s.live ? ", live" : "");
+                text_disabled_tip(nullptr, "%s  |  %s", s.info.host_name.c_str(), s.info.client_library.c_str());
+                text_disabled_tip(nullptr, "%s zones, %s events%s", format_count(s.zone_count()).c_str(),
+                                  format_count(s.event_count()).c_str(), s.live ? ", live" : "");
                 if (s.dropped_count()) {
-                    ImGui::TextColored(ImVec4(1, 0.6f, 0.4f, 1), "%s records dropped by the producer",
-                                       format_count(s.dropped_count()).c_str());
-                    ImGui::SetItemTooltip(
+                    text_colored_tip(
+                        ImVec4(1, 0.6f, 0.4f, 1),
                         "Records the producer recorded but could not deliver (viewer too slow, or its buffer\n"
-                        "was reused first). The gaps are marked red on the affected tracks.");
+                        "was reused first). The gaps are marked red on the affected tracks.",
+                        "%s records dropped by the producer", format_count(s.dropped_count()).c_str());
                 }
                 if (s.malformed_count()) {
-                    ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), "%s malformed records skipped",
-                                       format_count(s.malformed_count()).c_str());
-                    ImGui::SetItemTooltip(
-                        "Records the viewer could not decode (damaged or inconsistent data); they are left out.");
+                    text_colored_tip(
+                        ImVec4(1, 0.4f, 0.4f, 1),
+                        "Records the viewer could not decode (damaged or inconsistent data); they are left out.",
+                        "%s malformed records skipped", format_count(s.malformed_count()).c_str());
                 }
-                ImGui::Text("alignment: %s", align_method_name(s.alignment.method));
-                ImGui::SetItemTooltip("%s", kAlignmentHelp);
+                text_tip(kAlignmentHelp, "alignment: %s", align_method_name(s.alignment.method));
                 ImGui::SameLine();
-                ImGui::TextDisabled("%s%s", format_duration_precise(s.alignment.offset_ns).c_str(),
-                                    s.alignment.approximate ? " approx." : "");
-                ImGui::SetItemTooltip("Offset of this process's clock from the timeline's reference clock.");
+                text_disabled_tip("Offset of this process's clock from the timeline's reference clock.", "%s%s",
+                                  format_duration_precise(s.alignment.offset_ns).c_str(),
+                                  s.alignment.approximate ? " approx." : "");
                 if (s.alignment.method == proto::AlignMethod::Ping) {
                     ImGui::SameLine();
-                    ImGui::TextDisabled("rtt %s", format_duration(int64_t(s.alignment.rtt_ns)).c_str());
-                    ImGui::SetItemTooltip(
+                    text_disabled_tip(
                         "Round trip of the ping the offset was taken from: the offset is\n"
-                        "accurate to about half of it.");
+                        "accurate to about half of it.",
+                        "rtt %s", format_duration(int64_t(s.alignment.rtt_ns)).c_str());
                 }
                 if (!s.synchronized()) {
                     ImGui::TextColored(ImVec4(1, 0.7f, 0.3f, 1), "clock unsynchronised");
@@ -520,7 +521,7 @@ void App::draw_track_filter() {
                           : track_filter_kind_ == 2 ? "fiber group"
                                                     : "thread name and fiber group");
     ImGui::EndDisabled();
-    ImGui::TextDisabled("%zu of %zu listed, %zu hidden", n, entries.size(), hidden_all);
+    text_disabled_tip(nullptr, "%zu of %zu listed, %zu hidden", n, entries.size(), hidden_all);
     if (tl.hidden_name_count() > 0) {
         ImGui::SameLine();
         if (ImGui::SmallButton("show all")) tl.show_all_names();

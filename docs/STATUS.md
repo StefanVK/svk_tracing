@@ -493,6 +493,23 @@ log).
 
 ## 6. Change log, newest first
 
+### 2026-11-20: viewer, whole text of anything cut off in a tooltip
+
+* Text that its panel or table column cuts off shows whole when the mouse rests on it, above
+  the item's own explanation if it has one: Selection (title, values such as function and
+  location, arguments, flow points), the cells and summary lines of Statistics, Messages and
+  Find, and the Sources panel (process names, addresses, errors, counts). Text that fits gets
+  no extra tooltip. Column headers, the bottom tabs and process nodes too narrow for their
+  name put the name first in their tooltip; the timeline's arranged-section header and fiber
+  rows name what they shorten (`item_cut_off`, `full_text_tooltip`, `text_tip` in
+  `timeline_util.hpp`; DESIGN 4 "Tooltips").
+* Verified: warning-clean Windows build, viewer tests 4/4, Docker Linux CI OK (g++ 13 checks
+  the formats of the `text_tip` wrappers), and `--mouse` screenshots in narrow windows: a cut-off Selection value and argument, an uncut value (no tooltip), a Messages
+  level and message, a Statistics number, header and summary line, a squeezed tab, a process
+  node and a file line in Sources. Not checked: the Find table (no screenshot option runs a
+  search; same helpers as Statistics), live sessions and discovered producers in Sources (need
+  a producer), the timeline label rows, by hand.
+
 ### 2026-11-20: viewer, wall clock in the tooltip of every time shown in seconds
 
 * Resting the mouse on a time in the bottom panels shows its wall clock (local time and UTC, and
