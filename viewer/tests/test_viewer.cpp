@@ -77,7 +77,13 @@ TEST_CASE("wall-clock axis: steps on clock boundaries and labels") {
     CHECK(nice_wall_step(1.5e10, 100) == 1800 * s);
     CHECK(nice_wall_step(1e11, 100) == 3 * h);
     CHECK(nice_wall_step(1e12, 100) == 2 * d);
-    for (int64_t st : {int64_t(100000), int64_t(200000000), s, 15 * s, mn, 5 * mn, h, 3 * h, 12 * h, d, 2 * d, 5 * d}) {
+    CHECK(nice_wall_step(5e16, 100) == 100000 * d);  // 5.8e4 days -> 10^5 days, the largest step that fits int64
+    // The deepest zoom-out (4e17 ns/px): no nice step fits int64 any more, and the step stays at 10^5 days (no
+    // signed overflow, no wrapped value).
+    CHECK(nice_wall_step(4e17, 80) == 100000 * d);
+    CHECK(nice_wall_step(4e17, 1e4) == 100000 * d);
+    for (int64_t st :
+         {int64_t(100000), int64_t(200000000), s, 15 * s, mn, 5 * mn, h, 3 * h, 12 * h, d, 2 * d, 5 * d, 100000 * d}) {
         const int64_t mi = wall_minor_step(st);
         CHECK(mi > 0);
         CHECK(mi < st);

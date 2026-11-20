@@ -156,7 +156,15 @@ void Timeline::draw(const ImVec2& size) {
     // Reveal a zone (selection from a panel, zoom to zone) by scrolling its row into view.
     if (reveal_.valid()) {
         const uint32_t rt = reveal_.track;
-        if (unhide_track(rt)) build_layout();      // the user asked to go there: show its name again
+        // The user asked to go there: show its process and its name again.
+        if (rt < m_.tracks().size()) {
+            const uint32_t si = m_.track(rt).stream;
+            if (si < groups_.size() && !groups_[si].visible) {
+                groups_[si].visible = true;
+                build_layout();
+            }
+        }
+        if (unhide_track(rt)) build_layout();
         if (focus_active() && !is_arranged(rt)) {  // and leave the focus on the arrangement
             set_arrange_focus(false);
             build_layout();
@@ -375,13 +383,17 @@ void Timeline::draw_ruler(ImDrawList* dl, const ImVec2& p0, float w, float h) {
         }
     }
     int64_t k = floor_div(rel0, step);
+    // (Labels never overlap: at the deepest zoom-out no step that fits int64 is wide enough for them.)
+    float label_end = -std::numeric_limits<float>::max();
     for (int i = 0; i < 500; ++i, ++k) {
         const int64_t rel = sat_mul(k, step);
         const float x = x_of(sat_add(base, rel));
         if (x > x1 + 200 || rel == INT64_MAX) break;  // (saturated: no further ticks exist)
         dl->AddLine(ImVec2(x, p0.y + h * 0.35f), ImVec2(x, p0.y + h - 1), IM_COL32(170, 170, 180, 255));
-        if (x < p0.x) continue;  // label of a tick left of the area would only be partially visible
-        text_at(dl, x + 4, p0.y + 2, kTextCol, label_of(rel, step));
+        if (x < p0.x || x < label_end) continue;  // left of the area it would only be partially visible
+        const std::string label = label_of(rel, step);
+        text_at(dl, x + 4, p0.y + 2, kTextCol, label);
+        label_end = x + 4 + ImGui::CalcTextSize(label.c_str()).x + fs * 0.5f;
     }
     if (wall) {
         // Context for the tick labels: the date (and below a second the time of day) at the left edge, and the zone.
@@ -557,7 +569,9 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
                 std::string sub =
                     s.info.host_name.empty() ? std::string() : std::string(fit_text(s.info.host_name, w)) + "  ";
                 sub += format_count(s.zone_count()) + " zones";
-                if (g.idle_tracks) sub += ", " + format_count(g.idle_tracks) + " idle tracks hidden";
+                if (g.idle_tracks)
+                    sub += ", " + format_count(g.idle_tracks) +
+                           (g.idle_tracks == 1 ? " idle track hidden" : " idle tracks hidden");
                 text_at(dl, x0 + 10 + fs * 0.8f, ty + fs + 1, kDimText, sub);
             }
             char pid[32];
@@ -730,7 +744,8 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
                 idle += !fg.layout_hidden && fg.layout_idle ? 1 : 0;
             }
             std::string buf = "fibers (" + std::to_string(g.fiber_life.size()) + " in " +
-                              std::to_string(g.fiber_groups.size()) + " groups";
+                              std::to_string(g.fiber_groups.size()) +
+                              (g.fiber_groups.size() == 1 ? " group" : " groups");
             if (hidden) buf += ", " + std::to_string(hidden) + " hidden";
             if (idle) buf += ", " + std::to_string(idle) + " idle";
             buf += ")";

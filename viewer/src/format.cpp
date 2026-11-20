@@ -158,13 +158,17 @@ int64_t nice_wall_step(double ns_per_px, double min_px) {
                                      kHour, 2 * kHour, 3 * kHour, 6 * kHour, 12 * kHour};
     for (int64_t s : kSteps)
         if (double(s) >= target) return s;
-    int64_t p = 1;  // days: 1, 2, 5 x 10^k
-    for (int k = 0; k < 8; ++k) {
-        for (int64_t m : {1, 2, 5})
-            if (double(m * p * kDay) >= target) return m * p * kDay;
-        p *= 10;
+    // Days: 1, 2, 5 x 10^k, up to the largest that fits int64 (10^5 days = 8.64e18 ns; 2 x 10^5 days would overflow).
+    // Beyond that (the deepest zoom-out) the step stays there: the tick loop draws the few ticks that exist.
+    int64_t step = kDay;
+    for (int64_t p = 1; p <= 100000; p *= 10) {
+        for (int64_t m : {1, 2, 5}) {
+            if (double(m) * double(p) * double(kDay) > 9.2e18) return step;
+            step = m * p * kDay;
+            if (double(step) >= target) return step;
+        }
     }
-    return p * kDay;
+    return step;
 }
 
 int64_t wall_minor_step(int64_t step) {

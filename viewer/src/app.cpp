@@ -36,7 +36,8 @@ uint64_t budget_mib_to_bytes(float mib) {
 // Tooltips shared by the View menu and the toolbar.
 constexpr const char* kFollowLiveHelp =
     "Keep the newest data at the right edge while live sources stream (L).\n"
-    "Zooming keeps following; panning stops it.";
+    "Zooming with the wheel or W/S keeps following;\n"
+    "panning, zoom to range, zoom to zone and fit all stop it.";
 constexpr const char* kAllFlowsHelp =
     "Draw the flow arrows of every zone in the visible range (G), up to 'max flows in view' (View > Settings).\n"
     "Off: only the arrows of the hovered or selected zone.";
@@ -332,7 +333,7 @@ void App::handle_shortcuts() {
         if (io.KeyShift) tl.clear_arrangement();
         else tl.arrange_related();
     }
-    if (ImGui::IsKeyPressed(ImGuiKey_Z, false) && tl.has_range()) tl.zoom_to(tl.range_begin(), tl.range_end(), true);
+    if (ImGui::IsKeyPressed(ImGuiKey_Z, false) && tl.has_range()) tl.zoom_to_range();
     if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
         tl.clear_range();
         tl.clear_selection();
@@ -381,8 +382,7 @@ void App::draw_menu_bar() {
             tl.fit_all(true);
         }
         ImGui::SetItemTooltip("%s", kFollowLiveHelp);
-        if (ImGui::MenuItem("Zoom to range", "Z", false, tl.has_range()))
-            tl.zoom_to(tl.range_begin(), tl.range_end(), true);
+        if (ImGui::MenuItem("Zoom to range", "Z", false, tl.has_range())) tl.zoom_to_range();
         if (!tl.has_range()) ImGui::SetItemTooltip("%s", kNoRangeHelp);
         ImGui::Separator();
         ImGui::MenuItem("All flows in view", "G", &tl.settings.all_flows_in_view);
@@ -472,7 +472,7 @@ void App::draw_toolbar() {
     ImGui::SetItemTooltip("%s", kHideIdleHelp);
     ImGui::SameLine();
     ImGui::BeginDisabled(!tl.has_range());
-    if (ImGui::Button("Zoom to range")) tl.zoom_to(tl.range_begin(), tl.range_end(), true);
+    if (ImGui::Button("Zoom to range")) tl.zoom_to_range();
     ImGui::SetItemTooltip("%s", tl.has_range() ? "Zoom to the selected time range (Z)." : kNoRangeHelp);
     ImGui::SameLine();
     if (ImGui::Button("Clear range")) tl.clear_range();

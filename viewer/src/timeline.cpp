@@ -259,6 +259,15 @@ void Timeline::zoom_to(int64_t t0, int64_t t1, bool animate) {
     animating_ = true;
 }
 
+void Timeline::zoom_to_range() {
+    if (!range_valid_) return;
+    // A user action: auto-fit (until the user navigates) and follow-live would otherwise move the view away again
+    // as soon as the animation ends.
+    user_navigated_ = true;
+    follow_live = false;
+    zoom_to(range_t0_, range_t1_, true);
+}
+
 void Timeline::fit_all(bool animate) {
     int64_t t0 = m_.timeline_first(), t1 = m_.timeline_last();
     if (t0 > t1) return;
@@ -356,8 +365,12 @@ void Timeline::step_animation() {
 void Timeline::select(const ZoneRef& ref, bool reveal) {
     selected_ = ref;
     selection_changed_ = true;
-    if (!reveal || !ref.valid()) return;
-    reveal_ = ref;  // (draw() expands its fiber group, if collapsed, and scrolls to its row)
+    if (reveal) this->reveal(ref);
+}
+
+void Timeline::reveal(const ZoneRef& ref) {
+    if (!ref.valid() || ref.track >= m_.tracks().size()) return;
+    reveal_ = ref;  // (draw() shows its process / name, expands its fiber group and scrolls to its row)
     const Zone* z = m_.resolve(ref);
     if (!z) return;
     const Stream& s = m_.stream(m_.track(ref.track).stream);
@@ -952,6 +965,8 @@ uint64_t Timeline::layout_signature() const {
     mix(filter_serial_);
     // (The view range is not part of it: with hide_idle_tracks a rebuild follows panning and zooming at the data rate.)
     mix(settings.hide_idle_tracks ? 0x100000000ull | selected_.track : 0);
+    // (and the selected zone's row on it: keep_selection_row)
+    if (settings.hide_idle_tracks) mix(uint64_t(uint32_t(selected_.lane)) ^ uint64_t(selected_.begin) << 20);
     for (float f : {lane_h_, header_h_, proc_h_, frame_h_, counter_h_}) mix(uint64_t(std::lround(f * 16)));
     return h;
 }
@@ -1016,6 +1031,24 @@ void Timeline::build_layout() {
         rows_.push_back(Row{RowType::Gap, y, 3, si, ti, 0, 0});
         y += 3;
     };
+    // ---- Selection row (hide_idle_tracks) ----
+    // The selection's track is compacted to what is in view like any other, but always keeps the row of the selected
+    // zone (and the depth rows above it), so that the zone is drawn there when it comes into view and anchors its
+    // flow arrows (the thread loop keeps the track even when nothing of it is in view). The row follows zone_row_y: a
+    // depth lane, an open zone at its depth (capped like the open-zone rows), or an overflow row. Also applied in
+    // the arranged section.
+    auto keep_selection_row = [&](uint32_t ti, const Track& t, ViewUse& use) {
+        if (ti != selected_.track) return;
+        if (selected_.lane >= 0) {
+            use.depth_rows = std::max(use.depth_rows, uint32_t(selected_.lane) + 1);
+        } else if (selected_.lane == ZoneRef::kOpenLane) {
+            if (const Zone* z = m_.resolve(selected_))
+                use.depth_rows = std::max(use.depth_rows, std::min(uint32_t(z->depth) + 1, depth_rows(t)));
+        } else {
+            use.overflow = true;
+        }
+    };
+    // ---- end selection row ----
     // Arranged section: the tracks of the related zones in flow order (hidden processes and names stay hidden).
     if (!arranged_.empty()) {
         const size_t hdr = rows_.size();
@@ -1034,6 +1067,7 @@ void Timeline::build_layout() {
                 int64_t l0 = 0, l1 = 0;
                 local_view(si, l0, l1);
                 use = view_use(m_.track(ti), l0, l1);
+                keep_selection_row(ti, m_.track(ti), use);
             }
             add_track(si, ti, true, idle ? &use : nullptr);
         }
@@ -1082,19 +1116,18 @@ void Timeline::build_layout() {
                 geom_[ti].frame = 0;
                 continue;
             }
-            // (The selection's track keeps all its rows: the selected zone is drawn there when it comes into view and
-            // anchors its flow arrows.)
+            // (The selection's track stays, with the row of the selected zone: keep_selection_row.)
             ViewUse use;
-            const bool compact = idle && ti != selected_.track;
-            if (compact) {
+            if (idle) {
                 use = view_use(t, l0, l1);
-                if (!use.any() && has_data) {
+                keep_selection_row(ti, t, use);
+                if (!use.any() && has_data && ti != selected_.track) {
                     geom_[ti].frame = 0;
                     ++g.idle_tracks;
                     continue;
                 }
             }
-            add_track(si, ti, false, compact ? &use : nullptr);
+            add_track(si, ti, false, idle ? &use : nullptr);
         }
         // Fibers: a header row per group (alive-count strip), then the packed rows of the expanded groups (arranged
         // fibers leave a gap in their row). Groups hidden by the filter are left out, and the whole section when

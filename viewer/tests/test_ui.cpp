@@ -1016,6 +1016,7 @@ TEST_CASE("headless UI: hide idle tracks lays out only what is in view, keeping 
     b.zone(1, 1, 1, 0, 1100, 1400);
     b.zone(1, 2, 1, 0, 1200, 1300);
     b.zone(1, 0, 1, 0, 5000, 6000);
+    b.zone(1, 0, 1, 0, 3000, 3100, {}, {}, P::flags::CrossContext);  // -> an overflow row
     b.end_events();
     auto fiber_zone = [&](uint64_t id, uint64_t tb, uint64_t te) {
         b.begin_events(id);
@@ -1071,13 +1072,43 @@ TEST_CASE("headless UI: hide idle tracks lays out only what is in view, keeping 
     CHECK(shown(deep_late));
     CHECK_FALSE(shown(deep2));
     CHECK_FALSE(shown(conn1));
-    // The selection's track stays when idle, with all its rows.
+    // The selection's track stays when idle, with the selected zone's row.
     tl.select(w1, false);
     for (int i = 0; i < 2; ++i) frame(app);
     CHECK(shown(w1));
     tl.clear_selection();
     for (int i = 0; i < 2; ++i) frame(app);
     CHECK_FALSE(shown(w1));
+    // The selection's track is compacted to the view like the others (no block of empty depth rows under it), but
+    // keeps the row of the selected zone (and the rows above it): a depth row, or the overflow rows.
+    {
+        const float lane_h = std::round(ImGui::GetFontSize() + 6);
+        const float h_none = tl.content_height();
+        const Track* deep = m.find_track(0, 100);
+        REQUIRE(deep);
+        const ZoneRef deep_over{deep->index, -1, 3000};
+        REQUIRE(m.resolve(deep_over));
+        CHECK_FALSE(shown(deep_over));
+        tl.select(deep_late, false);
+        for (int i = 0; i < 2; ++i) frame(app);
+        CHECK(shown(deep_late));
+        CHECK_FALSE(shown(deep2));
+        CHECK_FALSE(shown(deep_over));
+        CHECK(tl.content_height() == h_none);
+        tl.select(deep2, false);  // out of view, at depth 2
+        for (int i = 0; i < 2; ++i) frame(app);
+        CHECK(shown(deep2));
+        CHECK(shown(deep_late));
+        CHECK(tl.content_height() == h_none + 2 * lane_h);
+        tl.select(deep_over, false);  // out of view, in an overflow row
+        for (int i = 0; i < 2; ++i) frame(app);
+        CHECK(shown(deep_over));
+        CHECK_FALSE(shown(deep2));
+        CHECK(tl.content_height() == h_none + lane_h);
+        tl.clear_selection();
+        for (int i = 0; i < 2; ++i) frame(app);
+        CHECK(tl.content_height() == h_none);
+    }
 
     // [7900, 9100]: conn 2's row and the "late" group; the other conn row is gone.
     view(7900, 9100);
@@ -1364,5 +1395,132 @@ TEST_CASE("headless UI: focus on the arranged tracks hides everything else") {
     CHECK(tl.focus_active());
     CHECK_FALSE(shown(zmain));
     CHECK(shown(z6));
+    CHECK(draw_data_finite());
+}
+
+TEST_CASE("headless UI: zoom to range stays with auto-fit and follow-live on") {
+    // Auto-fit is on in interactive use (the other tests turn it off): a zoom the user asked for must not be undone
+    // by it, nor by follow-live, once the animation ends.
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    Builder b = r3_stream();
+    b.begin_events(1);
+    for (uint64_t i = 0; i < 1000; ++i) b.zone(1, 0, 1, 0, 1000 + i * 1000, 1500 + i * 1000);
+    b.end_events();
+    r3_feed(app, b);
+    for (int i = 0; i < 3; ++i) frame(app);
+    const TraceModel& m = app.model();
+    Timeline& tl = app.timeline();
+    REQUIRE_FALSE(tl.user_navigated());
+    CHECK(tl.view_begin() <= m.timeline_first());  // auto-fit
+    CHECK(tl.view_end() >= m.timeline_last());
+    const Stream& s = m.stream(0);
+    auto zoom_and_check = [&](int64_t a, int64_t e) {
+        const int64_t t0 = s.to_timeline(a), t1 = s.to_timeline(e);
+        tl.set_range(t0, t1);
+        key(app, ImGuiKey_Z);
+        for (int i = 0; i < 400 && tl.animating(); ++i) frame(app);
+        for (int i = 0; i < 5; ++i) frame(app);  // frames after the animation ended
+        CHECK_FALSE(tl.animating());
+        CHECK_FALSE(tl.follow_live);
+        CHECK(tl.view_begin() == t0);
+        CHECK(std::llabs(tl.view_end() - t1) <= 1);
+    };
+    zoom_and_check(200000, 300000);
+    // Follow live on: the zoom stops following (as zoom to zone does).
+    tl.follow_live = true;
+    for (int i = 0; i < 3; ++i) frame(app);
+    zoom_and_check(400000, 410000);
+    // The toolbar and View menu entries call Timeline::zoom_to_range as Z does.
+    tl.fit_all(false);
+    tl.follow_live = true;
+    tl.set_range(s.to_timeline(600000), s.to_timeline(650000));
+    tl.zoom_to_range();
+    for (int i = 0; i < 400 && tl.animating(); ++i) frame(app);
+    for (int i = 0; i < 5; ++i) frame(app);
+    CHECK(tl.view_begin() == s.to_timeline(600000));
+    CHECK(draw_data_finite());
+}
+
+TEST_CASE("headless UI: revealing a zone shows its hidden process; reveal without selecting") {
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    app.show_sources_panel(false);
+    // Process A: 40 threads with a zone each at [1000, 2000]. Process B: thread "only_b" with a zone at [5000, 6000]
+    // and ten "job" fibers alive at once (a collapsed group: more than fiber_group_auto_open).
+    {
+        Builder b = r3_stream(5);
+        for (uint64_t i = 0; i < 40; ++i) b.track(2 + i, P::TrackKind::Thread, "a" + std::to_string(i), 2 + i);
+        for (uint64_t i = 0; i < 40; ++i) {
+            b.begin_events(2 + i);
+            b.zone(1, 0, 1, 0, 1000, 2000);
+            b.end_events();
+        }
+        r3_feed(app, b);
+    }
+    {
+        Builder b = r3_stream(6);
+        b.track(2, P::TrackKind::Thread, "only_b", 2);
+        b.begin_events(2);
+        b.zone(1, 0, 1, 0, 5000, 6000);
+        b.end_events();
+        for (uint64_t i = 0; i < 10; ++i) b.track(0x100 + i, P::TrackKind::Fiber, "job", 0, 1, 3000);
+        for (uint64_t i = 0; i < 10; ++i) {
+            b.begin_events(0x100 + i);
+            b.zone(1, 0, 1, 0, 3000, 9000);
+            b.end_events();
+        }
+        r3_feed(app, b);
+    }
+    TraceModel& m = app.model();
+    REQUIRE(m.streams().size() == 2);
+    Timeline& tl = app.timeline();
+    tl.set_auto_fit(false);
+    tl.settings.fiber_group_auto_open = 4;
+    auto ref_on = [&](uint32_t stream, uint64_t id, int64_t t) {
+        const Track* tr = m.find_track(stream, id);
+        REQUIRE(tr);
+        const ZoneRef r = m.zone_at(tr->index, t, 0);
+        REQUIRE(r.valid());
+        return r;
+    };
+    auto on_screen = [&](const ZoneRef& r) {
+        ImVec2 p;
+        return tl.screen_pos_of(r, p) && p.y >= tl.tracks_view_top() && p.y <= tl.tracks_view_bottom();
+    };
+    auto settle = [&] {
+        for (int i = 0; i < 3 || (tl.animating() && i < 400); ++i) frame(app);
+    };
+    const ZoneRef za = ref_on(0, 2, 1500), zb = ref_on(1, 2, 5500), zfib = ref_on(1, 0x105, 4000);
+    const Stream& sa = m.stream(0);
+    tl.zoom_to(sa.to_timeline(900), sa.to_timeline(2100), false);
+    settle();
+    CHECK(on_screen(za));
+
+    // Find / related list "select" on a zone of a hidden process: the process is shown again.
+    tl.set_stream_visible(1, false);
+    settle();
+    CHECK_FALSE(on_screen(zb));
+    tl.select(zb, true);
+    settle();
+    CHECK(tl.stream_visible(1));
+    CHECK(on_screen(zb));
+
+    // Related list name click: reveal without selecting (the selection and its list stay), here in a hidden process
+    // and a collapsed fiber group, below the 40 tracks of process A.
+    tl.select(za, false);
+    tl.set_stream_visible(1, false);
+    tl.zoom_to(sa.to_timeline(900), sa.to_timeline(2100), false);
+    settle();
+    CHECK_FALSE(on_screen(zfib));
+    tl.reveal(zfib);
+    settle();
+    CHECK(tl.selected() == za);
+    CHECK(tl.stream_visible(1));
+    CHECK(on_screen(zfib));
     CHECK(draw_data_finite());
 }

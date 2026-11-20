@@ -538,8 +538,7 @@ void App::draw_related_list(const ZoneRef& ref) {
             if (ImGui::SmallButton("select")) tl.select(row.ref, true);
             ImGui::SetItemTooltip("Select it and inspect it here (this list then follows the new selection).");
             ImGui::TableNextColumn();
-            if (ImGui::Selectable(c.name.c_str(), false, ImGuiSelectableFlags_None, ImVec2(0, 0)))
-                tl.center_on(row.begin_tl, true);
+            if (ImGui::Selectable(c.name.c_str(), false, ImGuiSelectableFlags_None, ImVec2(0, 0))) tl.reveal(row.ref);
             ImGui::SetItemTooltip("%s\n%s\nClick: show it in the timeline (keeps this list). Select: inspect it.",
                                   c.name.c_str(), c.track.c_str());
             ImGui::TableNextColumn();

@@ -100,7 +100,11 @@ public:
 
     // ---- view control ----
     void fit_all(bool animate = true);
+    // Moves the view (no user intent: auto-fit and follow-live may move it again). User actions go through
+    // zoom_to_range / zoom_to_zone / center_on, which turn both off.
     void zoom_to(int64_t t0, int64_t t1, bool animate = true);
+    // "Zoom to range" (Z, toolbar, View menu): zooms onto the selected time range, if any.
+    void zoom_to_range();
     // Zooms the time axis onto the zone and scrolls its row into view (as select() with reveal does).
     void zoom_to_zone(const reader::ZoneRef& ref, bool animate = true);
     void center_on(int64_t t, bool animate = true);
@@ -124,6 +128,10 @@ public:
     // ---- selection ----
     const reader::ZoneRef& selected() const { return selected_; }
     void select(const reader::ZoneRef& ref, bool reveal);
+    // Shows a zone in the timeline without selecting it (as select() with reveal): brings it into the time range,
+    // shows its process and its name again if they are hidden, leaves the focus on an arrangement that does not hold
+    // its track, expands its fiber group and scrolls to its row (draw() does the layout part).
+    void reveal(const reader::ZoneRef& ref);
     void clear_selection() { selected_ = {}; }
     // Related zones of the selection (reader::RelatedSearch: preceding / following / connected through nesting and
     // flow arrows). A search starts on request (the Selection panel requests the counts it shows) and runs

@@ -69,8 +69,10 @@ void usage() {
         "usage: svkt_viewer [options]\n"
         "  --open FILE.svkt          open a trace file (repeatable; files are also accepted without --open)\n"
         "  --connect HOST[:PORT]     connect to a live producer (repeatable)\n"
-        "  --synth N                 generate N synthetic zones in memory (3 processes)\n"
+        "  --synth N                 generate N synthetic zones in memory\n"
         "  --demo                    endless realtime synthetic data (exercises follow-live / open zones)\n"
+        "     --streams/--threads/--fibers N   synthetic data for --synth, --demo and --selftest: processes,\n"
+        "                            threads and fibers per process (default 3/8/6; --demo: at most 4 threads)\n"
         "  --no-discovery            do not scan for producers;  --no-multicast: registry only\n"
         "  --ingest-budget-ms X      time slice per frame for ingestion (default 6)\n"
         "  --memory-budget-mb N      model memory budget while live (default unlimited)\n"
@@ -78,7 +80,6 @@ void usage() {
         "  --selftest                headless performance self test (synthetic data), exit 0/1\n"
         "     --zones N              zones to generate (default 2e6; accepts 1e7)\n"
         "     --frames N             frames in the zoom/pan sweep (default 600)\n"
-        "     --streams/--threads/--fibers N   synthetic layout (default 3/8/6)\n"
         "     --max-p95-ms X         fail if the sweep's p95 frame time exceeds X\n"
         "     --show                 show the window while testing\n"
         "  --screenshot OUT.png      render one frame after loading and write a PNG\n"
@@ -156,8 +157,10 @@ bool parse_args(int argc, char** argv, Options& o) {
         else if (a == "--arrange") o.arrange = true;
         else if (a == "--all-tracks") o.all_tracks = true;
         else if (a == "--arrange-only") o.arrange = o.arrange_only = true;
-        else if (a == "--related" && i + 1 < argc) {
-            const std::string v = argv[++i];
+        else if (a == "--related") {
+            const char* nv = next("--related");
+            if (!nv) return false;
+            const std::string v = nv;
             o.related = v == "prec" ? 1u : v == "fol" ? 2u : v == "both" ? 3u : v == "all" ? 4u : 0u;
             if (!o.related) {
                 std::fprintf(stderr, "--related: expected prec, fol, both or all\n");

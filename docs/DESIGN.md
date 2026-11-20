@@ -1115,13 +1115,21 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   zone (Go to fiber, Find, related list) expands its group. Labels of fiber rows and
   fiber slices on threads use the short function name. Zoom (wheel and W/S around cursor; a wheel notch is
   a 0.85x span step animated over ~125 ms, notches during it compound onto its target), pan (drag),
-  range select (measurement + range statistics), "follow live", double-click to zoom
-  to zone, per-process time offset adjustment. Shading of Dropped ranges and
+  range select (measurement + range statistics; "Zoom to range", Z, zooms onto it),
+  "follow live", double-click to zoom to zone, per-process time offset adjustment.
+  Fit-all on new data (until the user navigates) and follow live move the view every
+  frame: every navigation the user asks for (zoom to range, zoom to zone, double-click,
+  centring from a panel, panning) turns both off, or the view would snap back when the
+  zoom animation ends; "fit all" (F) also stops following, while zooming with the wheel
+  or W/S keeps following. Shading of Dropped ranges and
   reduced-detail (TierCoverage) ranges. Open zones drawn extending to "now" / end of
   data with a distinct style; open-zone rows are capped at `ModelOptions::max_depth`
   (deeper ones are counted in the track tooltip). Fit / zoom allow up to 4e17 ns per
   pixel, so any timeline range (even the whole int64 range) can be shown; all
-  time ↔ pixel math saturates instead of overflowing.
+  time ↔ pixel math saturates instead of overflowing. The wall-clock ruler's largest
+  step is 10^5 days (the largest 1/2/5 × 10^k days that fits int64); at the deepest
+  zoom-out that is narrower than a label, so tick labels that would overlap the
+  previous one are skipped.
 * **Layout**: cached. Rebuilt at once on user-driven changes (an O(streams)
   signature of group flags, order, settings and font metrics, plus a dirty flag on
   track collapse); for data changes rebuilt every frame while cheap (< 1 ms), else at
@@ -1209,9 +1217,14 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   alive in view (rows hold non-overlapping fibers sorted by begin, so the first one
   ending at or after the view start decides; one binary search per row), a group when
   one of its rows is, the fibers section when one group is. Exceptions: the selection's
-  track keeps all its rows (and the selected fiber's row stays), arranged tracks stay
-  (their depth rows follow the view), tracks without any data follow "show empty
-  tracks". Process headers, frame sets and counters always stay; the process header
+  track stays even when idle; its depth rows follow the view as well, but always
+  include the selected zone's row and the rows above it (its overflow rows when the
+  zone is in one), so that the zone is drawn and anchors its flow arrows when it comes
+  into view, and selecting another zone does not add a block of empty rows (all depths
+  the thread ever reached) that pushes the tracks below it away. The selected fiber's
+  row stays. Arranged tracks stay (their depth rows follow the view, with the same
+  rule for the selection), tracks without any data follow "show empty tracks".
+  Process headers, frame sets and counters always stay; the process header
   counts idle thread tracks, the fibers header idle groups. Cost: one lookup per depth
   row (from the deepest down, so a track in view usually stops at the first) and per
   overflow row (the overlapping catch-all row is scanned at most 256 zones, then counted
@@ -1226,8 +1239,12 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   collapsing a track above the view, the filter), not only to idle tracks.
   **Reveal**: selecting a zone from a panel (Find, related list) and every "zoom to zone"
   (Selection panel, context menu, double-click) scroll the zone's own row into view, not
-  just its track header: the header in the upper third when both fit on screen, else the
-  row in the lower third. Nothing moves when the row is fully on screen (also in the first
+  just its track header (a click on a zone's name in the related list reveals it without
+  selecting it, so the list stays). The user asked to go there, so a reveal also shows
+  the zone's process again when it is hidden (Sources panel, View > Processes), shows
+  its name again (track filter), leaves the focus on an arrangement that does not hold
+  its track and expands its fiber group. Placement: the header in the upper third when
+  both fit on screen, else the row in the lower third. Nothing moves when the row is fully on screen (also in the first
   or last row of the view: a double-click must not make the view jump); a row cut off by
   an edge of the view moves just far enough to show all of it. The reveal is re-applied
   every frame while the zoom animation runs, because rows come and go with the view (idle
