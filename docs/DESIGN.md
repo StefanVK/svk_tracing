@@ -110,13 +110,45 @@ Stats stats();
 }
 ```
 
-Macros (compile to nothing when `SVKT_ENABLED` is 0; `SVKT_MIN_COMPILE_LEVEL`
+Macros (compile to no code when `SVKT_ENABLED` is 0; `SVKT_MIN_COMPILE_LEVEL`
 strips lower-level zones at compile time; `svkt::coro::TracedPromise` compiles out
 the same way, see 1.8). Explicit API objects (`svkt::Fiber`, `svkt::FiberScope`,
 `svkt::Zone`) and the functions stay functional when `SVKT_ENABLED` is 0. Each macro call site defines a
 `static constinit svkt::SourceLoc` (name, function, file, line, color, level and an
 `std::atomic<uint32_t> id{0}`); the first execution registers it (slow path: short
 mutex, strings copied into a preallocated arena); afterwards one relaxed load.
+
+Argument evaluation is the same for both ways of compiling a macro out: nothing is
+evaluated. With `SVKT_ENABLED` 0 the macros name their arguments only inside a discarded
+`if constexpr (false)` statement. The arguments are still compiled, so locals used only
+for tracing raise no unused-variable warning, but a variable declared only under
+`#if SVKT_ENABLED` cannot appear in a macro. A `co_await` / `co_yield` in an argument
+compiles and is skipped. (An unevaluated operand such as `sizeof` would reject
+`co_await` and make clang warn `-Wunevaluated-expression` about side-effecting
+arguments.) A level-stripped macro is an `if constexpr (false)` statement or a
+`NullZone`, and the runtime name / args / fiber of a stripped zone sit behind a
+constant-false condition. Zone variables are declared `[[maybe_unused]]` (clang warns
+about an unused variable of the trivially destructible `NullZone`). A function with
+internal linkage that is called only in tracing macros still needs `[[maybe_unused]]`
+for clang with `SVKT_ENABLED` 0 (`-Wunneeded-internal-declaration`; before, when the
+arguments were dropped, it was `-Wunused-function`).
+When compiled in, the runtime name of `SVKT_ZONE_DYN*` / `SVKT_ZONE_NAMED_DYN` and the
+args of `SVKT_ZONE_ARGS` are evaluated only if the zone is active: the expansion ends in
+`(zone.active() ? zone.name(n) : zone.self_())`, and `active()` is constexpr false for
+`NullZone`. A filtered zone or one before `init()` therefore does not run an expensive
+name expression, and the macro is still an expression of the zone's type, so a member
+call can be chained onto it (`SVKT_ZONE_ARGS("step", "id", i).flow_end(f);`, in every
+mode). The other macros (the fiber of `SVKT_FIBER_ZONE*`, instant args, plot values,
+message text and format args, flow ids, thread names) evaluate their arguments whenever
+they are compiled in, like function arguments; the runtime filter is applied inside the
+out-of-line call. Member calls on a named zone (`z.arg(k, v)`) always evaluate their
+arguments.
+
+Zone macros name their locals after `__LINE__`, so only one zone macro fits on a source
+line (two give a redefinition error, nested ones a C4456 / `-Wshadow` warning).
+`__COUNTER__` would lift that limit but gives different local names in different
+translation units for the same inline function in a header, so the rule is documented
+next to the macros instead.
 
 | Macro | Purpose |
 |-------|---------|
@@ -164,19 +196,78 @@ Memory model (similar to Perfetto's shared-memory buffer / LTTng sub-buffers):
   activity.
 * `thread_local` state is a **trivially constructible/destructible** pointer +
   state enum `{uninit, active, dead}`. First event on a thread: claim a thread-table
-  slot (a short pool-lock hold with `PoolMutex::lock()`, one of the few application
-  paths that may still park after 50 µs of spinning, see 1.3) and pop a free chunk from
+  slot (a short pool-lock hold) and pop a free chunk from
   the lock-free free stack (no allocation by svkt; the thread-exit
   hook below (`pthread_setspecific` / `FlsSetValue`, first use per thread) can make
   libc / the OS allocate per-thread key / FLS storage once per thread (glibc for key
   indices >= 32), and reading the OS thread name costs one syscall
   (`prctl`/`pthread_getname_np` / `NtQueryInformationThread`) once per thread).
+  **Attach and the pool lock.** By default every attach waits for the pool lock
+  (`PoolMutex::lock()`: 50 µs of spinning, then it may park): the explicit
+  `register_thread()` (and the internal `current_slot()` used by tests) and the
+  implicit attach at a thread's first event, `Fiber` creation / entry and
+  `new_flow_id`. A thread's first event is therefore never lost to lock contention, at
+  the price of a rare wait (a descheduled holder) at that one event.
+  The non-parking attach is an opt-in, internal run-time switch
+  (`detail::g_attach_never_waits`, default off, read only in the attach slow path):
+  with it on, the implicit attach spins at most 50 µs (`try_lock_until`, announced as a
+  waiter); if the lock stays busy the attach fails, the event is counted in
+  `events_dropped_no_chunk` (no `seq` is consumed: the thread has no track yet, so no
+  `Dropped` range reports it) and the thread backs off like rule R2 (1.3: 0.2 ms
+  doubling to 2 ms; inside the window each event makes one single `try_lock`, so the
+  thread attaches as soon as the lock is free again). A `Fiber` created in such a
+  window gets parent 0 and an id from the global counter. Why it is not the default
+  (measured): threads that start together contend for the attach, and one preempted
+  inside it makes the others time out; under 16x parallel test load 40 of 192 runs of
+  `many short-lived threads` (test_api) lost whole threads (0 of 192 with the waiting
+  attach), and under TSan `slow consumer` (test_server) lost 12-492 records per writer
+  that the stream neither delivered nor reported as `Dropped` (6 of 6 runs; 0 of 3
+  with the waiting attach).
+  `~Fiber`'s attach (a thread that only destroys fibers) never parks, whatever the
+  switch (1.8 invariant (3)); `register_thread()` always waits.
+  `set_thread_name()` on a thread that has a slot likewise spins at most 50 µs; if the
+  lock stays busy the rename is deferred (`ThreadSlot::name_pending`; the newest name
+  is in the thread-local pending name) and applied at the thread's next chunk switch
+  (one `try_lock`) or at its exit. The slot name is read only under the pool lock
+  (track lookups, the graveyard), so it is never written without it; a deferred rename
+  is never wrong data, only a late TrackDef re-send.
   Thread exit is detected
   with `pthread_key_create` destructor (Linux) / `FlsAlloc` callback (Windows),
   registered on first use: the current chunk is closed (pushed onto the closed list,
   which the next pool-lock holder moves into the tier-0 FIFO, keeping its data), the
   table slot is marked exited, state = `dead`:
   later instrumentation on that thread (e.g. in thread_local destructors) is a no-op.
+  **Thread exit hand-off**: the exiting thread spins at most 50 µs for the pool lock and
+  marks its slot itself (t_exit, pending rename, `state = Exited`, exited-slot queue,
+  `slot_epoch++`, `active_threads--`). If the lock stays busy it never waits (no
+  yielding, no parking: someone may be joining it; during process teardown the holder
+  may have been killed): it writes its pending name (if any) into a hand-off field of
+  its slot and pushes the slot index onto a lock-free list
+  (`Global::fl.exit_pending_head`, next to the closed-list head, Treiber list through
+  `ThreadSlot::exit_link`, release CAS; push only, the list is taken whole, so no ABA
+  tag). The pool lock's acquire hook takes the list (one relaxed load when empty, then
+  an acquire exchange) **before** it drains the closed list, and retires each slot
+  exactly as the owner would have, in hand-off order. `t_exit` is always sampled under
+  the pool lock, by the owner after it got the lock or by the holder that retires the
+  handed-off slot (then later than the real exit by at most the time to the next
+  acquisition): the streamer's rule "`t_exit <= hist_start` means the exit preceded the
+  connection" (1.7) needs an exit stamped in a hold after the one that read
+  `hist_start` to carry a later time (likewise the attach samples `t_create` under the
+  lock, after any wait, for the rule "`t_create >= hist_start` means started after the
+  history snapshot"). Sequence and why it is enough: owner's last record / `seq` →
+  closed-list push of its chunk → hand-off fields → release push ⟶ (acquire exchange in
+  the next holder's hook) → closed-list drain (sees that chunk: it was pushed before) →
+  `Exited` mark under the lock. So every pool-lock holder sees exactly what it saw with
+  the owner-side mark: a slot is `Exited` only after the owner's last write and with
+  its last chunk in the tier-0 FIFO (the streamer's exit scan relies on this, 1.7). Until
+  the next acquisition (the service thread acquires at least once per pass, ≤ 16 ms)
+  the slot reads `Active` to lock-free readers (snapshot open zones, `stats().threads`),
+  which were already racy against exits. A slot on the list is never reused (reuse needs
+  `Exited`), so it cannot be pushed twice. At DLL unload the thread-exit hook is removed
+  and exits after `at_exit_handler` return early (`g_process_exiting`) before any of
+  this; entries left on the list are freed with the slots (`release_global`) and never
+  read. In a `fork()` child the next pool-lock acquisition retires inherited entries
+  (their threads do not exist there); the child records nothing.
   Slot reuse (as implemented): never-used slots are taken first; exited slots are
   reused in FIFO order afterwards, and on reuse the old slot's metadata (track id,
   name, tid) moves to a graveyard ring of `4 × max_threads` (min 256) entries so
@@ -315,10 +406,15 @@ Memory model (similar to Perfetto's shared-memory buffer / LTTng sub-buffers):
   slept), and the wake-up itself (the unlocker's wake syscall hands its own CPU to the
   woken thread, preempting the waker). Hence:
   * Application threads never wait for the pool lock on the chunk-switch path (above:
-    lock-free in the common case, `try_lock_until` with a spin budget otherwise). Only
-    the rare application paths thread attach, `set_thread_name` / thread registration,
-    `flush_current_thread` (tests) and `atfork_prepare` use `lock()`: announce as a
-    waiter, pause-spin with `try_lock` for 50 µs, then park.
+    lock-free in the common case, `try_lock_until` with a spin budget otherwise).
+    `set_thread_name` and thread exit spin at most 50 µs (`try_lock_until`) and then
+    degrade (rename: deferred; exit: hand-off; see 1.2), and so does `~Fiber`'s attach
+    (drop with backoff). The thread attach (`register_thread()`, `current_slot()` for
+    tests, and by default the implicit attach at a thread's first event, `Fiber`
+    creation / entry and `new_flow_id`: once per thread), `flush_current_thread` (tests)
+    and `atfork_prepare` use `lock()`: announce as a waiter, pause-spin with `try_lock`
+    for 50 µs, then park. The opt-in `detail::g_attach_never_waits` makes the implicit
+    attach non-parking too (drop with backoff; 1.2 has why it is off by default).
   * **R1**: no thread ever parks in the kernel on the pool lock or a tier mutex in the
     bulk paths. Bulk users (service, snapshot, streamer, track lookups) take a
     `BulkLock` (`lock_bulk()`): while an application thread waits they do not take the
@@ -330,7 +426,7 @@ Memory model (similar to Perfetto's shared-memory buffer / LTTng sub-buffers):
     give way, then spins and sleep-polls), and takes tier mutexes with `polite_lock()`
     (spin, then sleep-poll); application threads only ever `try_lock` tier mutexes.
     Consequence: every unlock by an application thread is a plain atomic release with
-    no wake-up syscall. The remaining app-to-app waits (`lock()` above) are follow-ups.
+    no wake-up syscall, unless an attaching thread is parked in `lock()`.
   * Nobody yields in a loop: on Windows `SwitchToThread` hands the processor to any
     ready (e.g. CPU-bound application) thread for up to a whole quantum.
   * Fair acquisition does not bound hold time: bulk users walk FIFOs and tables in
@@ -366,7 +462,11 @@ Memory model (similar to Perfetto's shared-memory buffer / LTTng sub-buffers):
   above about 11 chunks/ms ≈ 350 MB/s) therefore makes application threads
   self-recycle until the service catches up (svkt_bench, 4 writers at full rate:
   0–620 self-recycles per run, as before this fix; each is a bounded switch, not a
-  drop). Remedies, each a trade-off for the user to decide: a shorter idle period
+  drop). Caveat: these figures and the "now 0" above were measured while
+  `reset_slow_path_stats()` (called by the benchmarks before each run) made the service
+  read an astronomically large chunk rate, pinning the headroom at its cap and the
+  period at 1 ms for ~10 s (fixed: a counter below the service's last reading counts
+  from 0); they need re-measuring. Remedies, each a trade-off for the user to decide: a shorter idle period
   (more idle wake-ups), a larger headroom cap (shorter tier-0 history while bursts are
   seen), or a wake-up from the writer (a syscall on the switch path, see above).
 * **Reentrancy**: a per-thread `in_write` flag (with signal fence) guards record
@@ -460,12 +560,23 @@ are kept for `TierCoverage`). The last tier simply drops its oldest chunk.
   read each tier *k ≥ 1* as one cut, in one hold of tier *k*'s mutex: a barrier for
   in-flight demotions, the FIFO listing plus the demotion chunk's identity, and a
   staleness decision. Copies from tier *k−1* whose source was recycled while tier *k*
-  removed chunks since before the copy are dropped (and un-deduplicated), so their
-  records are taken from tier *k* as it is at the cut. Copied chunks that precede a
+  removed chunks since before the copy, or moved whole past tier *k* (same generation),
+  are dropped (and un-deduplicated), so their records are taken from where they are at
+  the cut. Copied chunks that precede a
   recycled one (out-of-order recycle, failed copy) are **aged**: records that
   qualify for tier *k+1* are kept as tier *k+1* data, the rest are dropped (in the
-  last tier all of them; `Snapshot::records_aged`). Coverage ranges are computed
-  from the chunks finally retained. So no tier has a silent hole. Residual: a tier
+  last tier all of them; `Snapshot::records_aged`). Copies that become tier *k* data
+  before tier *k* is listed (the threads' writing chunks for tier 0; copies aged into
+  tier *k* for *k ≥ 1*) are placed by where their source chunk is at the listing: at its
+  place when listed (aged with the chunks there); kept when it is still in tier *k−1*
+  (newer than everything listed); otherwise its records may sit anywhere in tier *k*.
+  For tier 0 such a writing-chunk copy (its chunk left tier 0 before the listing: recycled,
+  or moved whole into tier 1, while the thread's next chunks may have been demoted, losing
+  their records below tier 1's level, and still newer ones are listed) is aged at once; for
+  *k ≥ 1* such a copy is aged as soon as any listed chunk of tier *k* fails (a copy aged
+  into tier 1 kept there while a tier-1 chunk holding its successors was demoted would let
+  tier 1 claim the records tier 2 discarded). Coverage ranges
+  are computed from the chunks finally retained. So no tier has a silent hole. Residual: a tier
   that turns over completely while the snapshot is still walking it (extreme rates
   only, e.g. ~20 M events/s from one thread through a 768 KiB last tier) can still
   leave a hole.
@@ -541,7 +652,8 @@ One background thread (`svkt-server`); a second worker thread executes saves /
 exports so they never stall streaming.
 
 * Binds TCP (Windows `SO_EXCLUSIVEADDRUSE`; port probing over `port_range`;
-  `port = 0` → ephemeral for tests), multicast announcements every 1 s + registry
+  `port = 0` → ephemeral for tests), multicast announcements every 1 s on the
+  interfaces it listens on (a loopback bind announces on loopback only) + registry
   file (PROTOCOL §7), keeps the free-chunk reserve filled (background demotion),
   records clock samples.
 * Accepts one consumer (busy/replace rules, heartbeat timeout, non-blocking sends
@@ -580,7 +692,12 @@ exports so they never stall streaming.
 * **Exited threads**: once per second (track maintenance; pool-lock batches that end
   early when an application thread waits) the streamer notes threads that exited
   since the connection started and reads their final `seq` (race-free: the owner's
-  last write happens before it marks its slot exited under the pool lock). After the
+  last write happens before its slot is marked exited under the pool lock, by the owner
+  itself or, when the lock was busy at its exit, by the next holder after the
+  release/acquire exit hand-off, 1.2; the slot's last chunk is then in the tier-0 FIFO
+  too). An exit with `t_exit` at or before the time read in the hold that took the
+  history cut preceded the connection (its records are in the history): `t_exit` is
+  sampled in the hold that marks the slot exited, also after a hand-off. After the
   next complete tier-0 walk, the gap between the stream cursor and that final `seq`
   is recovered from the lower tiers or reported as `Dropped`, and only then is
   `TrackEnd` sent, so it follows the thread's last records. If the thread's slot was
@@ -602,6 +719,15 @@ exports so they never stall streaming.
   process), and `accept` backs off on descriptor exhaustion (EMFILE/ENFILE/ENOBUFS).
 * The default save directory is `%TEMP%\svkt` (Windows) or `<TMPDIR or /tmp>/svkt-<euid>`
   (POSIX, created 0700 and refused unless it is a real directory owned by the user).
+* Saves never throw (`svkt::save`, `export_chrome_json`, their C wrappers and SaveRequest):
+  the snapshot and the encoder may allocate up to the pool size, and a `std::bad_alloc`
+  makes the save return failure and removes the file it had created, so no truncated
+  file is left (none counts against the save quota either). Only a file the save itself
+  created is removed: SaveRequest files always (created exclusively), and a public save's
+  path only if it did not exist before (the writer first tries to create it exclusively,
+  then opens an existing path with plain "wb"). A path that existed before (a file to
+  overwrite, a symlink, a device such as `/dev/null`) is never removed; an overwritten
+  file is left truncated, as on a write error.
 * Implementation: `src/client/server.cpp` (listener, connection, save worker
   "svkt-save"), `streamer.cpp` (socket-independent history/live/recovery algorithm,
   documented in `streamer.hpp`), `discovery.cpp`, `net.cpp` (Winsock / BSD sockets,
@@ -663,10 +789,12 @@ exports so they never stall streaming.
   * Invariants and limits for review: (1) a FiberEnd is written at most once per Fiber,
     after `fiber_destroyed` and before the entry is marked Ended with the same t_end;
     (2) no FiberEnd after `shutdown()` (gate 0xFF) or at process exit; (3) `~Fiber` may
-    attach a thread slot (`PoolMutex::lock()`) if the destroying thread has none: a
-    pre-existing hazard for a static Fiber destroyed at DLL detach, where a killed
-    thread may hold the lock; (4) the same-thread guarantee (orphans = 0) is tested
-    deterministically, cross-thread destroy has a skew residual (a record from thread A
+    attach a thread slot if the destroying thread has none; that attach never parks,
+    whatever `g_attach_never_waits` says (at most 50 µs of spinning, then backoff, 1.2),
+    so a static Fiber destroyed at DLL detach while a killed thread holds the pool lock
+    does not hang: its FiberEnd is counted in `fiber_meta_lost`, and later ones on that
+    thread make a single `try_lock` each inside the backoff window; (4) the same-thread
+    guarantee (orphans = 0) is tested deterministically, cross-thread destroy has a skew residual (a record from thread A
     can be emitted before B's FiberEnd is visible; measured 0% unloaded, 1.3% under heavy
     WSL contention); (5) other residuals: FiberEnd lost when there is no slot or chunk
     (`fiber_meta_lost`), and under pool overload also without that counter while older
@@ -687,8 +815,16 @@ exports so they never stall streaming.
 
 * `svkt::coro::TracedPromise<Derived>` mixin — an alias for
   `BasicTracedPromise<Derived, On>` with
-  `On = SVKT_ENABLED && SVKT_MIN_COMPILE_LEVEL <= Normal` (an alias, not a definition,
-  so translation units built with different switches do not violate the ODR). With
+  `On = SVKT_ENABLED && SVKT_MIN_COMPILE_LEVEL <= Normal`. The alias keeps svkt's own
+  classes ODR-clean, but not the user's: a `promise_type` derived from
+  `TracedPromise<promise_type>` has a different base, size and layout in the two
+  settings (`On = true` adds a `Fiber`, a zone state and a name, about 176 bytes), while
+  its name and the inline members of the coroutine type that touch it (awaiters
+  writing a continuation into the promise, `operator co_await`) stay the same. **All
+  translation units that share a TracedPromise-derived type must therefore agree on
+  `SVKT_ENABLED` and on the side of `SVKT_MIN_COMPILE_LEVEL` (≤ Normal or above)**; in
+  practice set both project-wide. Mixing them is an ODR violation that corrupts memory
+  (a stripped TU writing the continuation at the instrumented frame's `Fiber`). With
   `On = false` it only forwards the `svkt_*` hooks: no fiber, nothing recorded,
   `await_transform` passes the operand through, `svkt_fiber()` is unavailable and
   `note_wake(handle)` is a no-op. With `On = true` it holds a `Fiber`; implements
@@ -705,6 +841,10 @@ exports so they never stall streaming.
   inner `await_suspend` throws, re-enter and rethrow.
 * `svkt::FiberScope` (manual enter/leave RAII) keeps the previous-context stack in
   TLS, asserts it is destroyed on the same thread, and must not span `co_await`.
+  Its Fiber may be destroyed inside it (`~Fiber` leaves the fiber, or makes its frame
+  a zombie popped with the frame above): the scope then leaves only if the thread's
+  innermost frame is still its fiber's (compared by track id, `fiber_leave_scope`), so
+  an enclosing fiber stays entered.
 * Entering a fiber pushes a slice on the OS thread (depth = the thread's current
   depth; the thread depth counter is incremented while inside); leaving records
   `FiberSlice{fiber, depth, t_enter, t_leave}` on the thread track.
@@ -751,7 +891,20 @@ Plain C mirroring the API: `svkt_init` (config struct), `svkt_shutdown`,
 (copied/interned once), zone begin/end via a caller-held `svkt_zone_ctx`, runtime
 name/args setters, instant/plot/message/frame/flow, fibers (`svkt_fiber_create`,
 `svkt_fiber_zone_begin`…), `svkt_save`, `svkt_export_chrome_json`,
-`svkt_new_flow_id`. Intended for ctypes/cffi/P-Invoke bindings.
+`svkt_new_flow_id`. All strings are UTF-8, including the paths of `svkt_save` /
+`svkt_export_chrome_json` and `save_directory`.
+
+Only the static library `svkt` is built and the declarations have no export attribute, so
+the C API serves C code (and other code) linked against it. A ctypes / cffi / P-Invoke
+binding needs a shared library, which the build does not provide yet (whether to add one,
+with an export macro and a size-taking `svkt_config_init`, is an open decision). Until
+then a user builds their own: a DLL that links `svkt` and lists the `svkt_*` functions in
+a `.def` file (the `EXPORTS` entries also pull `c_api.obj` out of `svkt.lib`;
+`WINDOWS_EXPORT_ALL_SYMBOLS` alone exports nothing from a static library), or on Linux a
+`.so` linking `svkt` built with `POSITION_INDEPENDENT_CODE` under `-Wl,--whole-archive`.
+`struct_size` lets `svkt_init` accept a smaller (older) `svkt_config`, but
+`svkt_config_init` writes `sizeof(svkt_config)` of the library's header, so a binding must
+use the struct layouts of the same header version.
 
 ---
 

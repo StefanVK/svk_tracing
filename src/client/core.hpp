@@ -26,6 +26,13 @@
 //   Invariant G: a chunk's generation is bumped only under the pool lock (or by its exclusive
 //   owner) before it is pushed onto the free stack, so pin_chunk()'s generation check under the
 //   lock never pins a chunk re-opened since the listing.
+// * Thread exit hand-off (DESIGN 1.2): a thread that exits while the pool lock stays busy for
+//   kAppLockSpinNs pushes its slot onto Global::fl.exit_pending_head (release CAS, push only); the
+//   acquire hook takes the whole list (acquire exchange, drain_exits_locked) BEFORE draining the
+//   closed list, and retires each slot like the owner would have (t_exit sampled then, under the
+//   lock, as the owner does after taking it). So every holder sees a slot Exited only after the
+//   owner's last write (records, seq, its chunk on the closed list and, through the drain that
+//   follows, in the tier-0 FIFO), and with a t_exit later than any earlier hold's now().
 // * Hot path (owner thread, no lock): appends a record at ThreadSlot::write_off inside its
 //   current chunk and publishes it with `committed.store(release)`. Bytes below `committed`
 //   are never modified again until the chunk is recycled.
@@ -121,8 +128,12 @@ inline constexpr uint32_t kMaxMessageBytes = 1024;
 //  * R1: no thread ever parks in the kernel on this lock in lock_bulk() / lock_urgent(), nor on a
 //    tier mutex (polite_lock()): they spin briefly, then sleep-poll (pool_bulk_sleep()). So an
 //    unlock by an application thread is a plain atomic release with no wake-up syscall. Only
-//    lock() (rare application paths: thread attach, set_thread_name, flush_current_thread, fork)
-//    may still park after kAppSpinNs of spinning.
+//    lock() may still park after kAppSpinNs of spinning: the thread attach (explicit:
+//    register_thread, current_slot; and by default the implicit one at a thread's first event,
+//    Fiber creation / entry, new_flow_id), flush_current_thread (tests) and fork. With
+//    g_attach_never_waits the implicit attach uses try_lock_until() instead and drops with backoff;
+//    ~Fiber's attach always does. set_thread_name and thread exit use try_lock_until() and degrade
+//    (deferred rename, exit hand-off; core.cpp).
 //  * Every successful acquisition runs the acquire hook first (Global: drains the closed list into
 //    the tier-0 FIFO), so every holder sees the chunks closed before its acquisition.
 //  * Waiters never yield the CPU in a loop: on Windows std::this_thread::yield() (SwitchToThread)
@@ -148,7 +159,7 @@ public:
     static constexpr uint64_t kBulkCourtesyNs = 100'000;  // lock_bulk() gives way to app waiters this long
     static constexpr uint64_t kBulkSpinNs = 50'000;       // then spins this long, then sleep-polls
 
-    // Rare application paths (attach, thread name, fork, tests): spin, then park.
+    // Rare paths (thread attach unless g_attach_never_waits, fork, tests): spin, then park.
     void lock() noexcept {
         if (m_.try_lock()) return acquired();
         waiters_.fetch_add(1, std::memory_order_relaxed);
@@ -458,7 +469,10 @@ struct alignas(64) ThreadSlot {
     uint32_t last_rec_off = 0;  // offset of the last record in the current chunk
     uint8_t chunk_levels = 0;   // level mask of the current chunk
     uint8_t in_write = 0;       // reentrancy guard
-    Context* cur = nullptr;     // current context (thread ctx or entered fiber)
+    // A set_thread_name() found the pool lock busy: the name (tls_pending_name) is applied at the
+    // owner's next chunk switch or at its exit. Owner only, except after the exit hand-off (below).
+    uint8_t name_pending = 0;
+    Context* cur = nullptr;  // current context (thread ctx or entered fiber)
     uint32_t ctx_sp = 0;
     struct CtxFrame {
         Context* prev;
@@ -493,12 +507,20 @@ struct alignas(64) ThreadSlot {
     uint64_t os_tid = 0;
     // Attach time (pool lock; read atomically by snapshots to clamp coverage of a reused slot).
     std::atomic<uint64_t> t_create{0};
+    // Exit time, always sampled under the pool lock (by the owner after it got the lock, or by the
+    // holder that retires a handed-off slot): Streamer::start relies on that order.
     uint64_t t_exit = 0;
     uint32_t name_version = 0;
     char name[64] = {};
     // Owner only (not metadata): fiber-table slot where the current fiber id block (fiber_next ..
     // fiber_end) starts its next-fit claims (Fiber::create). Cold; fills what was padding.
     uint32_t fiber_slot_base = 0;
+    // ---- exit hand-off (DESIGN 1.2 "Thread exit"): an exiting owner that cannot get the pool lock
+    // within kAppLockSpinNs writes exit_name (if name_pending), then pushes the slot onto
+    // Global::fl.exit_pending_head (release); the next pool-lock holder takes the list (acquire),
+    // stamps t_exit and retires the slot (drain_exits_locked). Nobody else touches these fields.
+    std::atomic<uint32_t> exit_link{kNone};
+    char exit_name[64] = {};
     // ---- thread context ----
     Context ctx;
     OpenEntry open[kOpenStackDepth];
@@ -602,7 +624,12 @@ struct Global {
         // Chunks closed by their writers without the lock (LIFO via ChunkHdr::link); drained into
         // the tier-0 FIFO in push order by every pool-lock acquisition.
         std::atomic<uint32_t> closed_head{kNone};
+        // Slots of threads that exited while the pool lock was busy (Treiber list through
+        // ThreadSlot::exit_link, push only; taken whole by the acquire hook, drain_exits_locked).
+        // Next to closed_head: the hook loads both on every acquisition, from this one line.
+        std::atomic<uint32_t> exit_pending_head{kNone};
     } fl;
+    static_assert(sizeof(FreeLists) == 64, "the lock-free handoff heads share one cache line");
     uint32_t reserve = 0;
     // Extra free chunks the service keeps beyond `reserve` (dynamic, from the peak chunk rate and
     // the service's own wake-up lateness); taken from tier 0's budget. Service writes, relaxed.
@@ -626,6 +653,7 @@ struct Global {
     // Incremented (under the pool lock) whenever a slot becomes reusable: a thread that found the
     // table full retries attaching once this changed (TlsNoSlot).
     std::atomic<uint32_t> slot_epoch{0};
+    // (the exit hand-off list head is fl.exit_pending_head)
 
     // fibers
     FiberEntry* fibers = nullptr;
@@ -717,6 +745,10 @@ void push_free_locked(Global& g, uint32_t idx) noexcept;
 // PoolMutex acquire hook: moves the closed list into the tier-0 FIFO (push order). O(chunks closed
 // since the previous acquisition).
 void drain_closed_locked(Global& g) noexcept;
+// PoolMutex acquire hook, before drain_closed_locked: retires the slots handed off by threads that
+// exited while the lock was busy (Global::fl.exit_pending_head), in hand-off order, with t_exit =
+// now() under the lock. One relaxed load when there are none.
+void drain_exits_locked(Global& g) noexcept;
 void fifo_push_locked(Global& g, uint32_t tier, uint32_t idx) noexcept;
 void fifo_unlink_locked(Global& g, uint32_t tier, uint32_t idx) noexcept;
 // Lock policy for recycling: the service thread blocks on tier mutexes, application threads only
@@ -806,7 +838,9 @@ bool get_loc(const Global& g, uint32_t id, LocEntry& out) noexcept;
 // ---- misc ----
 uint64_t now() noexcept;
 void wake_service(Global& g) noexcept;
-ThreadSlot* current_slot() noexcept;  // attaches the calling thread if needed; nullptr if impossible
+// Attaches the calling thread if needed, waiting for the pool lock like register_thread() (tests,
+// tools; also with g_attach_never_waits set); nullptr if impossible.
+ThreadSlot* current_slot() noexcept;
 // Called by ~Fiber: if the fiber is still entered on the calling thread (e.g. a coroutine whose
 // exception escaped through unhandled_exception() is destroyed), it is left so that the thread
 // never keeps a pointer to the dead context. A fiber entered on another thread cannot be repaired
@@ -845,6 +879,8 @@ struct SlowPathStats {
     uint32_t headroom;            // current dynamic free-chunk headroom
 };
 SlowPathStats slow_path_stats() noexcept;
+// Zeroes the counters above while the service thread runs (it treats a counter below its last
+// reading as restarted from 0, so its chunk-rate estimate is not disturbed).
 void reset_slow_path_stats() noexcept;
 
 // ---- test / internal hooks ----
@@ -867,6 +903,24 @@ enum TrySite : uint32_t {
     TrySiteDiscardFlushDeep = 8
 };
 inline std::atomic<uint32_t> g_try_fail_mask{0};
+// First init(): called once the pool and every table are allocated, before the Global is published.
+// A hook that throws makes init() fail there (as if an allocation had thrown).
+inline std::atomic<void (*)(void* pool, size_t pool_bytes)> g_init_test_hook{nullptr};
+// Opt-in: the implicit thread attach (first event of a thread, Fiber creation / entry, new_flow_id)
+// never waits for a busy pool lock. Read with one relaxed load in the attach slow path only.
+//  * false (default): it waits (PoolMutex::lock(): 50 us of spinning, then it may park), so a
+//    thread's first event is never lost to lock contention.
+//  * true: it spins at most kAppLockSpinNs; if the lock stays busy the event is dropped (counted in
+//    events_dropped_no_chunk, but no seq is consumed: the thread has no track, so no Dropped range
+//    reports it) and the thread backs off like R2 (kAppBackoffMinNs doubling to kAppBackoffMaxNs),
+//    making one single try_lock per event inside the window. Cost (measured): under 16x parallel
+//    test load 40 of 192 runs of the test_api case 'many short-lived threads' lost whole threads
+//    (0 of 192 when waiting); under TSan the test_server case 'slow consumer' lost 12-492 records
+//    per writer that the stream neither delivered nor reported (6 of 6 runs; 0 of 3 when waiting).
+// register_thread() and current_slot() always wait; ~Fiber's attach never waits, whatever the
+// switch (DESIGN 1.8 invariant 3: a static Fiber destroyed at DLL detach must not park on a lock
+// whose holder was killed).
+inline std::atomic<bool> g_attach_never_waits{false};
 
 // Suspends/resumes background tier maintenance (tests use this for deterministic checks).
 void service_pause(bool paused) noexcept;

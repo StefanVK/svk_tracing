@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -171,7 +172,39 @@ void exhaust_free_stack() {
     REQUIRE(g.fl.free_count.load() == 0);
 }
 
+// Waits until the service thread has started `n` more loop iterations.
+void wait_service_passes(uint64_t n) {
+    Global& g = *G();
+    const uint64_t v = g.svc_passes.load();
+    const auto until = Clock::now() + std::chrono::seconds(5);
+    while (g.svc_passes.load() < v + n && Clock::now() < until)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+
 }  // namespace
+
+// First in this file (doctest runs a file's cases in line order): it needs a service thread that has
+// seen only a low chunk rate (its peak-rate memory is ~10 s).
+TEST_CASE("reset_slow_path_stats() under the running service does not read as a huge chunk rate (CONC-2)") {
+    ensure_init();
+    service_pause(false);
+    Global& g = *G();
+    const uint32_t cap = g.nchunks / 16;
+    REQUIRE(cap > 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));  // the idle period backs off to 16 ms
+    std::thread([] { write_switches(1); }).join();                // switch_count > 0 at a low rate
+    wait_service_passes(3);                                       // the service has read it
+    if (slow_path_stats().headroom >= cap) {
+        MESSAGE("headroom already at its cap (earlier activity in this process): skipped");
+        return;
+    }
+    REQUIRE(g.switch_count.load() > 0);
+    reset_slow_path_stats();
+    wait_service_passes(3);
+    // Before the fix the pass after the reset computed 0 - N (unsigned wrap) switches: the peak rate
+    // pinned the headroom at its cap (and the period at 1 ms) for ~10 s.
+    CHECK(slow_path_stats().headroom < cap);
+}
 
 TEST_CASE("chunk switches do not need the pool lock while the free stack is non-empty; close order = FIFO order") {
     ensure_init();
@@ -641,6 +674,332 @@ TEST_CASE("service thread: idle polling backs off, a writer that runs low needs 
     MESSAGE("500 ms writer: " << st.switches << " switches, " << st.self_recycles << " self-recycles, headroom "
                               << st.headroom << ", max switch " << st.max_switch_ns / 1000.0 << " us");
     CHECK(st.switches > 0);
+}
+
+namespace {
+// Slot name, read under the pool lock (as lookup_track does).
+std::string slot_name(Global& g, uint32_t idx) {
+    std::lock_guard<PoolMutex> lk(g.mu);
+    return std::string(g.slots[idx].name);
+}
+
+// Turns the opt-in non-parking implicit attach on for one test case (default: off).
+struct NeverWaitAttach {
+    NeverWaitAttach() { g_attach_never_waits.store(true); }
+    ~NeverWaitAttach() { g_attach_never_waits.store(false); }
+    NeverWaitAttach(const NeverWaitAttach&) = delete;
+    NeverWaitAttach& operator=(const NeverWaitAttach&) = delete;
+};
+}  // namespace
+
+TEST_CASE("by default a thread's first event waits for a busy pool lock and is recorded, not dropped (CA-1)") {
+    ensure_init();
+    service_pause(true);
+    wait_service_pass_done();
+    Global& g = *G();
+    REQUIRE_FALSE(g_attach_never_waits.load());
+    {
+        std::lock_guard<PoolMutex> lk(g.mu);
+    }  // retire pending exits of earlier threads
+    const svkt::Stats s0 = svkt::stats();
+    std::atomic<bool> started{false}, done{false};
+    std::thread w;
+    uint64_t t_held = 0;
+    uint32_t idx = kNone;
+    {
+        LockHolder hold(g, 5000);
+        w = std::thread([&] {
+            started = true;
+            svkt::detail::instant_args(g_locs[3], "first", 1);
+            if (ThreadSlot* t = current_slot()) idx = t->index;  // attached by the event
+            done = true;
+        });
+        while (!started.load()) std::this_thread::yield();
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        CHECK_FALSE(done.load());  // still waiting for the lock (not dropped after a short spin)
+        t_held = svkt::detail::now();
+        hold.release();
+    }
+    w.join();
+    const svkt::Stats s1 = svkt::stats();
+    CHECK(done.load());
+    REQUIRE(idx != kNone);
+    {
+        // t_create is sampled under the lock, after the wait (Streamer::start's t_create rule).
+        std::lock_guard<PoolMutex> lk(g.mu);
+        CHECK(g.slots[idx].t_create.load() > t_held);
+    }
+    CHECK(s1.events_dropped_no_chunk == s0.events_dropped_no_chunk);
+    CHECK(s1.events_written - s0.events_written >= 1);
+    service_pause(false);
+}
+
+TEST_CASE("~Fiber on a thread without a slot never parks on a busy pool lock, also with the waiting default (7)") {
+    ensure_init();
+    service_pause(true);
+    wait_service_pass_done();
+    Global& g = *G();
+    REQUIRE_FALSE(g_attach_never_waits.load());
+    auto f = std::make_unique<svkt::Fiber>("pool-fiber");
+    REQUIRE(svkt::detail::fiber_enter(*f));
+    svkt::detail::instant_args(g_locs[3], "in fiber", 1);  // a record: ~Fiber writes a FiberEnd
+    svkt::detail::fiber_leave();
+    const uint64_t lost0 = g.fiber_meta_lost.load();
+    const uint64_t parks0 = g.mu.parks();
+    const uint32_t threads0 = g.active_threads.load();
+    double destroy_ms = 0;
+    {
+        LockHolder hold(g, 5000);
+        std::thread([&] {
+            const auto t0 = Clock::now();
+            f.reset();  // this thread has no slot: ~Fiber's attach must not wait for the holder
+            destroy_ms = ms_since(t0);
+        }).join();
+        CHECK_FALSE(hold.released());
+        hold.release();
+    }
+    MESSAGE("~Fiber with the pool lock held took " << destroy_ms << " ms");
+    CHECK(destroy_ms < 1000.0);
+    CHECK(g.fiber_meta_lost.load() == lost0 + 1);  // its FiberEnd is counted as lost
+    CHECK(g.mu.parks() == parks0);
+    CHECK(g.active_threads.load() == threads0);
+    service_pause(false);
+}
+
+TEST_CASE("g_attach_never_waits: inside the attach backoff each event tries once; attach right after the release") {
+    ensure_init();
+    service_pause(true);
+    wait_service_pass_done();
+    Global& g = *G();
+    NeverWaitAttach never_wait;
+    {
+        std::lock_guard<PoolMutex> lk(g.mu);
+    }  // retire pending exits of earlier threads
+    const uint32_t threads0 = g.active_threads.load();
+    std::atomic<int> phase{0};
+    bool attached_first = true, attached_second = false;
+    g.mu.lock();
+    std::thread w([&] {
+        svkt::detail::instant_args(g_locs[3], "first", 1);  // spins 50 us, fails: 200 us backoff
+        attached_first = g.active_threads.load() > threads0;
+        phase = 1;
+        while (phase.load() != 2) {
+        }
+        // Inside the backoff window (unless this thread was descheduled for 200 us): one try, which
+        // finds the lock free and attaches. Before: the event was dropped without a try.
+        svkt::detail::instant_args(g_locs[3], "second", 2);
+        attached_second = g.active_threads.load() > threads0;
+    });
+    while (phase.load() != 1) {
+    }
+    g.mu.unlock();
+    phase = 2;
+    w.join();
+    CHECK_FALSE(attached_first);
+    CHECK(attached_second);
+    service_pause(false);
+}
+
+TEST_CASE(
+    "a thread's first event never parks on a busy pool lock: dropped and counted, attach after the release (5a)") {
+    ensure_init();
+    service_pause(true);
+    wait_service_pass_done();
+    Global& g = *G();
+    NeverWaitAttach never_wait;  // opt-in (default: the implicit attach waits)
+    {
+        std::lock_guard<PoolMutex> lk(g.mu);
+    }  // retire pending exits of earlier threads
+    const svkt::Stats s0 = svkt::stats();
+    const uint32_t threads0 = g.active_threads.load();
+    const uint64_t parks0 = g.mu.parks();
+    std::atomic<int> phase{0};
+    double max_us = 0;
+    int during = 0, after = 0;
+    bool attached = false;
+    std::thread w;
+    {
+        LockHolder hold(g, 5000);
+        w = std::thread([&] {
+            for (; during < 50; ++during) {
+                const auto a = Clock::now();
+                svkt::detail::instant_args(g_locs[3], "first", during);
+                max_us = std::max(max_us, std::chrono::duration<double, std::micro>(Clock::now() - a).count());
+                const auto until = Clock::now() + std::chrono::microseconds(20);
+                while (Clock::now() < until) {
+                }
+            }
+            phase = 1;
+            while (phase.load() != 2) std::this_thread::yield();
+            // After the release: attaches once its backoff (<= 2 ms) has expired.
+            const auto t0 = Clock::now();
+            while (!attached && ms_since(t0) < 2000) {
+                svkt::detail::instant_args(g_locs[3], "after", after++);
+                attached = g.active_threads.load() > threads0;
+            }
+            for (int i = 0; i < 10; ++i) svkt::detail::instant_args(g_locs[3], "attached", i);
+            phase = 3;
+            while (phase.load() != 4) std::this_thread::yield();
+        });
+        while (phase.load() != 1) std::this_thread::yield();
+        CHECK(g.active_threads.load() == threads0);  // no slot while the lock was held
+        hold.release();
+    }
+    const svkt::Stats s1 = svkt::stats();
+    phase = 2;
+    while (phase.load() != 3) std::this_thread::yield();
+    const svkt::Stats s2 = svkt::stats();
+    phase = 4;
+    w.join();
+    MESSAGE("50 events during the hold: max " << max_us << " us each; attached after " << after << " more events");
+    CHECK(max_us < 5000.0);  // before: the first event parked until the holder released the lock
+    CHECK(g.mu.parks() == parks0);
+    CHECK(s1.events_dropped_no_chunk - s0.events_dropped_no_chunk == 50);  // every event accounted
+    CHECK(attached);
+    CHECK(s2.events_written - s1.events_written >= 10);
+    service_pause(false);
+}
+
+TEST_CASE("set_thread_name never parks on a busy pool lock: applied at the next chunk switch or at exit (5b)") {
+    ensure_init();
+    service_pause(true);
+    wait_service_pass_done();
+    Global& g = *G();
+    const uint64_t parks0 = g.mu.parks();
+    std::atomic<int> phase{0};
+    uint32_t idx = 0;
+    double rename_us = 0;
+    bool pending_after_rename = false;
+    int switches_needed = 0;
+    std::thread w([&] {
+        ThreadSlot* t = current_slot();
+        idx = t->index;
+        svkt::set_thread_name("rename-a");  // lock free: applied at once
+        phase = 1;
+        while (phase.load() != 2) std::this_thread::yield();
+        const auto a = Clock::now();
+        svkt::set_thread_name("rename-b");  // the lock is held: deferred
+        rename_us = std::chrono::duration<double, std::micro>(Clock::now() - a).count();
+        pending_after_rename = t->name_pending != 0;
+        phase = 3;
+        while (phase.load() != 4) std::this_thread::yield();
+        while (t->name_pending && switches_needed < 1000) {  // applied at a chunk switch (one try each)
+            write_switches(1);
+            ++switches_needed;
+        }
+        phase = 5;
+        while (phase.load() != 6) std::this_thread::yield();
+        svkt::set_thread_name("rename-c");  // deferred again; then the thread exits with the lock free
+        phase = 7;
+        while (phase.load() != 8) std::this_thread::yield();
+    });
+    while (phase.load() != 1) std::this_thread::yield();
+    CHECK(slot_name(g, idx) == "rename-a");
+    uint32_t ver0 = 0;
+    {
+        LockHolder hold(g, 5000);
+        phase = 2;
+        while (phase.load() != 3) std::this_thread::yield();
+        hold.release();
+    }
+    {
+        std::lock_guard<PoolMutex> lk(g.mu);
+        CHECK(std::string(g.slots[idx].name) == "rename-a");  // not applied yet
+        ver0 = g.slots[idx].name_version;
+    }
+    phase = 4;
+    while (phase.load() != 5) std::this_thread::yield();
+    {
+        std::lock_guard<PoolMutex> lk(g.mu);
+        CHECK(std::string(g.slots[idx].name) == "rename-b");
+        CHECK(g.slots[idx].name_version == ver0 + 1);
+    }
+    {
+        LockHolder hold(g, 5000);
+        phase = 6;
+        while (phase.load() != 7) std::this_thread::yield();
+        hold.release();
+    }
+    phase = 8;
+    w.join();
+    {
+        std::lock_guard<PoolMutex> lk(g.mu);
+        CHECK(g.slots[idx].state.load() == SlotState::Exited);
+        CHECK(std::string(g.slots[idx].name) == "rename-c");  // applied by the exit
+    }
+    MESSAGE("deferred rename took " << rename_us << " us, applied after " << switches_needed << " chunk switches");
+    CHECK(pending_after_rename);
+    CHECK(rename_us < 5000.0);  // before: parked until the holder released the lock
+    CHECK(switches_needed >= 1);
+    CHECK(switches_needed < 1000);
+    CHECK(g.mu.parks() == parks0);
+    service_pause(false);
+}
+
+TEST_CASE("a thread exiting while the pool lock is held returns at once; the next acquisition retires its slot (5c)") {
+    ensure_init();
+    service_pause(true);
+    wait_service_pass_done();
+    Global& g = *G();
+    {
+        std::lock_guard<PoolMutex> lk(g.mu);
+    }  // retire pending exits of earlier threads
+    const uint32_t threads0 = g.active_threads.load();
+    std::atomic<int> phase{0};
+    uint32_t idx = 0;
+    uint64_t track = 0, last_seq = 0;
+    double exit_ms = 0;
+    uint32_t epoch0 = 0;
+    uint64_t t_held = 0;
+    std::thread w([&] {
+        ThreadSlot* t = current_slot();  // attach before the hold
+        idx = t->index;
+        track = t->ctx.track.load();
+        for (int i = 0; i < 100; ++i) svkt::detail::instant_args(g_locs[3], "x", i);
+        phase = 1;
+        while (phase.load() != 2) std::this_thread::yield();
+        for (int i = 0; i < 10; ++i) svkt::detail::instant_args(g_locs[3], "y", i);
+        svkt::set_thread_name("exiting-d");  // deferred (lock held): handed off with the slot
+        last_seq = t->seq;
+        phase = 3;
+    });
+    while (phase.load() != 1) std::this_thread::yield();
+    {
+        LockHolder hold(g, 20000);
+        phase = 2;
+        while (phase.load() != 3) std::this_thread::yield();
+        const auto t0 = Clock::now();
+        w.join();
+        exit_ms = ms_since(t0);
+        CHECK_FALSE(hold.released());
+        CHECK(g.slots[idx].state.load() == SlotState::Active);  // handed off, not retired yet
+        epoch0 = g.slot_epoch.load();
+        t_held = svkt::detail::now();  // after the exit, during the hold (CA-2: like Streamer::start)
+        hold.release();
+    }
+    {
+        std::lock_guard<PoolMutex> lk(g.mu);  // the next acquisition retires it
+        const ThreadSlot& s = g.slots[idx];
+        CHECK(s.state.load() == SlotState::Exited);
+        CHECK(s.ctx.track.load() == track);
+        CHECK(s.seq == last_seq);
+        CHECK(s.t_exit != 0);
+        // Sampled by the retiring holder, under the lock: later than any earlier hold's now(), so
+        // the streamer's 't_exit <= hist_start means exited before the connection' holds.
+        CHECK(s.t_exit > t_held);
+        CHECK(std::string(s.name) == "exiting-d");
+        CHECK(g.fl.exit_pending_head.load() == kNone);
+        bool queued = false;
+        for (uint32_t k = 0; k < g.exited_count; ++k) queued |= g.exited_q[(g.exited_head + k) % g.max_threads] == idx;
+        CHECK(queued);  // reusable
+        CHECK(g.slot_epoch.load() == epoch0 + 1);
+    }
+    CHECK(g.active_threads.load() == threads0);
+    CHECK(svkt::stats().threads == threads0);
+    MESSAGE("exit with the pool lock held took " << exit_ms << " ms (join)");
+    CHECK(exit_ms < 1000.0);
+    check_accounting();  // the thread's last chunk reached the tier-0 FIFO
+    service_pause(false);
 }
 
 // Last: shuts the library down and re-initializes it repeatedly.

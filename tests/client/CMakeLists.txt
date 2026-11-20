@@ -11,7 +11,7 @@ function(svkt_client_test name)
 endfunction()
 
 svkt_client_test(svkt_client_unit_tests test_unit.cpp)
-svkt_client_test(svkt_client_api_tests test_api.cpp test_compile_levels.cpp test_disabled.cpp)
+svkt_client_test(svkt_client_api_tests test_api.cpp test_compile_levels.cpp test_disabled.cpp test_macro_patterns.cpp)
 set_source_files_properties(test_compile_levels.cpp PROPERTIES COMPILE_DEFINITIONS "SVKT_MIN_COMPILE_LEVEL=2")
 set_source_files_properties(test_disabled.cpp PROPERTIES COMPILE_DEFINITIONS "SVKT_ENABLED=0")
 svkt_client_test(svkt_client_tier_tests test_tiers.cpp)

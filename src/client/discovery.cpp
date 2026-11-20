@@ -23,6 +23,8 @@ namespace svkt::detail {
 namespace fs = std::filesystem;
 
 namespace {
+constexpr uint64_t kRegistryRetryNs = 250000000ull;  // a failed registry file write is retried after 250 ms
+
 std::mutex g_override_mu;
 std::string g_registry_override;
 bool g_loopback_only = false;
@@ -129,25 +131,40 @@ std::vector<uint8_t> build_announcement(const AnnounceInfo& a) {
     return out;
 }
 
-void Discovery::start(const AnnounceInfo& info, bool multicast) {
+uint32_t announce_interface_for_bind(const std::string& bind_address) noexcept {
+    uint32_t ip = 0;
+    if (bind_address == "0.0.0.0" || !net::parse_ipv4(bind_address, ip) || ip == 0) return 0;
+    return net::is_loopback(ip) ? 0x7F000001u : ip;
+}
+
+void Discovery::start(const AnnounceInfo& info, bool multicast, uint32_t only_iface) {
     stop();
     info_ = info;
+    only_iface_ = only_iface;
+    ifaces_.clear();
     running_ = true;
     path_ = registry_file_path(info.instance_id);
-    write_registry();
+    registry_retry_ns_ = write_registry() ? 0 : clk::monotonic_ns() + kRegistryRetryNs;
     multicast_ = multicast && net::open_multicast_sender(udp_);
     next_announce_ns_ = 0;
     next_iface_refresh_ns_ = 0;
 }
 
 void Discovery::set_busy(bool busy) {
-    if (!running_ || busy == info_.busy) return;
-    info_.busy = busy;
-    write_registry();
-    next_announce_ns_ = 0;  // announce the new state right away
+    if (!running_) return;
+    if (busy != info_.busy) {
+        info_.busy = busy;
+        registry_retry_ns_ = 0;
+        next_announce_ns_ = 0;  // announce the new state right away
+    } else if (registry_retry_ns_ == 0 || clk::monotonic_ns() < registry_retry_ns_) {
+        return;
+    }
+    // A failed write is retried (every kRegistryRetryNs): on Windows the rename fails while a consumer
+    // has the file open for reading, and the file would otherwise keep the old busy state for good.
+    registry_retry_ns_ = write_registry() ? 0 : clk::monotonic_ns() + kRegistryRetryNs;
 }
 
-void Discovery::write_registry() {
+bool Discovery::write_registry() {
     // Written to a temporary name and renamed, so scanners never read a partial file.
     try {
         const std::vector<uint8_t> bytes = build_announcement(info_);
@@ -161,20 +178,22 @@ void Discovery::write_registry() {
             fs::permissions(dir, fs::perms::all | fs::perms::sticky_bit, ec);
 #endif
         }
-        if (!registry_dir_ok(dir)) return;
+        if (!registry_dir_ok(dir)) return false;
         fs::path tmp = final_path;
         tmp += ".tmp";
         if (!write_new_file(tmp, bytes)) {
             fs::remove(tmp, ec);
-            return;
+            return false;
         }
         fs::rename(tmp, final_path, ec);  // replaces a planted final name itself, never its target
         if (ec) {
             fs::remove(tmp, ec);
-            return;
+            return false;
         }
         written_ = bytes;
+        return true;
     } catch (...) {
+        return false;
     }
 }
 
@@ -202,7 +221,11 @@ void Discovery::tick(uint64_t mono_ns) {
             std::lock_guard<std::mutex> lk(g_override_mu);
             loopback_only = g_loopback_only;
         }
-        if (loopback_only) {
+        if (only_iface_ != 0) {
+            // The server listens on one interface only (Config::bind_address): announce there only, never
+            // on the default route (a non-loopback address that is not up makes the send fail: no announcement).
+            ifaces_.assign(1, only_iface_);
+        } else if (loopback_only) {
             ifaces_.assign(1, 0x7F000001u);
         } else {
             try {

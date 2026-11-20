@@ -158,7 +158,8 @@ svkt::export_chrome_json("run.json");                        // Perfetto / chrom
   arrows, transitively, also through coroutine fibers) and highlights them on click.
   [examples/async_pipeline.cpp](examples/async_pipeline.cpp) shows post / callback chains with a
   fan-out, a join and a coroutine hop.
-* **C API** for bindings: [include/svkt/svkt_c.h](include/svkt/svkt_c.h).
+* **C API** for C code linked against the static library: [include/svkt/svkt_c.h](include/svkt/svkt_c.h)
+  (bindings for other languages need a shared library you build yourself; see the header).
 
 ### Python
 

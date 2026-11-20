@@ -15,7 +15,10 @@
 //
 // A chunk recycled between listing and copying loses its records below the next tier's
 // min_level; the chunks of its tier copied before it (older) are then aged in the snapshot the
-// same way, so no tier has a silent hole in the middle of its retained range.
+// same way (so are the copies taken from the tier before whose records may sit in front of it: a
+// thread's writing chunk that left tier 0 before tier 0's FIFO was listed, and copies aged into the
+// tier whose source chunk had already moved into it), so no tier has a silent hole in the middle of
+// its retained range.
 //
 // The result is ordered for emission: oldest tier first (FIFO oldest -> newest, then the
 // tier's demotion chunk), then tier 0, then the threads' current chunks.
@@ -142,6 +145,13 @@ bool take_snapshot(Snapshot& out);
 // fiber table is read (step 3b) and the tier coverage is computed (tests use it to run demotion or
 // fiber churn at exactly that point). nullptr normally.
 inline std::atomic<void (*)()> g_snapshot_test_hook{nullptr};
+// Test hook: called once after the threads' writing chunks were copied and before tier 0's FIFO is
+// listed (tests use it to close and recycle a copied writing chunk at exactly that point).
+inline std::atomic<void (*)()> g_snapshot_writing_test_hook{nullptr};
+// Test hook: called once per tier k after its FIFO was listed (for k >= 1: the cut, see
+// take_snapshot) and its gap_seq read, before the listed chunks (and D(k)) are copied (tests use it
+// to recycle a listed chunk so that its copy fails).
+inline std::atomic<void (*)(uint32_t tier)> g_snapshot_listed_test_hook{nullptr};
 
 // ---------------------------------------------------------------------------------------
 // Building blocks for live streaming (used by take_snapshot as well)

@@ -83,7 +83,9 @@ void Streamer::start(uint64_t caps) {
     {
         BulkLock lk(g_.mu);
         hist_ck_ = g_.close_seq;
-        // Taken in the same lock hold: a thread that exits (t_exit) or attaches later has a later time stamp.
+        // Taken in the same lock hold: a thread that exits (t_exit) or attaches later has a later time stamp
+        // (both are sampled under the pool lock: t_create in attach_slow, t_exit also when the exit was handed
+        // off, drain_exits_locked).
         hist_start_ticks_ = now();
         // The newest tier-0 chunk at this point is where the live passes continue (list_tier0_new); without
         // this anchor the first passes would walk the whole tier-0 FIFO under the pool lock to skip the chunks
@@ -379,10 +381,13 @@ void Streamer::scan_exits() {
                 if (exit_seen_[i] == track) continue;
                 exit_seen_[i] = track;
                 // Exits before the connection: the thread's records were all in the history snapshot (or discarded
-                // before it, which is tier coverage, not stream loss).
+                // before it, which is tier coverage, not stream loss). t_exit is sampled in the hold that marks the
+                // slot Exited, so t_exit <= hist_start_ticks_ means that hold preceded the one in start().
                 if (t.t_exit <= hist_start_ticks_) continue;
-                // t.seq is owner-only state; the owner's last write happened before it took the pool lock to mark
-                // the slot Exited, and a new owner only attaches under the pool lock (resetting state first).
+                // t.seq is owner-only state; the owner's last write happened before the slot was marked Exited
+                // under the pool lock (by the owner, or by a later holder after the release/acquire exit hand-off,
+                // core.cpp drain_exits_locked), and a new owner only attaches under the pool lock (resetting state
+                // first).
                 exit_cand_.push_back(ExitCand{i, track, t.seq & ((1ull << 40) - 1),
                                               t.t_create.load(std::memory_order_relaxed), t.t_exit});
                 if (g_.mu.app_waiting()) {

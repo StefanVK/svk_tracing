@@ -14,9 +14,12 @@
 // pointer: names, keys and strings are copied.
 //
 // Compile-time switches
-//   SVKT_ENABLED=0            all SVKT_* macros compile to nothing (functions remain available)
+//   SVKT_ENABLED=0            all SVKT_* macros compile to no code (functions remain available)
 //   SVKT_MIN_COMPILE_LEVEL=n  macros whose (constant) level is < n compile to nothing
 //                             (0 Detail, 1 Normal, 2 Important, 3 Critical)
+// A compiled-out macro evaluates none of its arguments (a co_await in one is skipped), and variables
+// used only in its arguments still count as used (no unused-variable warnings). See "Macros" below
+// for the rules (one zone macro per line; which arguments are evaluated at run time).
 //
 // Level arguments of the macros must be constant expressions (e.g. svkt::Level::Detail).
 #pragma once
@@ -70,6 +73,9 @@ struct Config {
     // not fit under it. The previous limits are restored if locking fails.
     bool lock_memory = false;
     bool enable_server = true;
+    // IPv4 address the server listens on. Multicast discovery announces only there: on every up
+    // interface for 0.0.0.0, on loopback only for a 127.x.x.x address (the producer is then not
+    // visible on the network), else on that interface only (PROTOCOL 7.1).
     std::string bind_address = "0.0.0.0";
     uint16_t port = 47474;  // tries port..port+port_range-1; 0 = ephemeral
     uint16_t port_range = 16;
@@ -79,7 +85,7 @@ struct Config {
     bool allow_remote_save = true;                // SaveRequest from loopback peers
     bool allow_remote_save_from_network = false;  // SaveRequest from non-loopback peers
     // default: Windows %TEMP%/svkt; POSIX <TMPDIR or /tmp>/svkt-<euid> (created 0700, refused unless it is
-    // a real directory owned by the user). A configured directory is used as-is.
+    // a real directory owned by the user). A configured directory is used as-is. UTF-8 (as save()).
     std::string save_directory;
     uint32_t save_max_files = 50;
     uint64_t save_max_bytes = 2ull << 30;
@@ -89,28 +95,42 @@ struct Config {
 // Initializes the library (allocates and pre-faults the chunk pool, calibrates clocks,
 // starts the background service thread). Returns true on success. Calling init() while
 // already active returns true and ignores the new config. After shutdown(), init()
-// re-activates recording with the existing pool (memory configuration is kept).
+// re-activates recording with the existing pool and takes ONLY min_level from the new
+// config: every other field (memory and tiers, but also enable_server, bind_address, port,
+// enable_discovery and the save settings) keeps the value of the first successful init(),
+// so the server comes back with the first call's network settings (or stays off), and
+// init() still returns true.
 bool init(const Config& cfg = {});
 // Stops recording and the background threads. Memory is never freed, so late events from
-// other threads are safe (they are ignored). Retained data can still be saved.
+// other threads are safe (they are ignored). Retained data can still be saved. A later
+// init() re-activates with the first configuration (see init()).
 void shutdown();
 bool is_active();
 void set_min_level(Level level);
 Level min_level();
-// Names the calling thread (copied, <= 63 bytes). May be called before init().
+// Names the calling thread (copied, <= 63 bytes). May be called before init(). Never waits for a
+// busy internal lock: the new name may then become visible only at the thread's next chunk
+// switch or at its exit.
 void set_thread_name(std::string_view name);
-// Optional: claims the thread-table slot and a chunk for the calling thread now.
+// Optional: claims the thread-table slot and a chunk for the calling thread now (otherwise its
+// first event does). Both wait for a busy internal lock (rarely, once per thread), so the thread
+// is registered when this returns and its first event is not lost to lock contention.
 void register_thread(std::string_view name = {});
 
 // Snapshot of all retained data (all tiers, all threads, open zones, clock log). Runs on the
 // calling thread and may be slow; application threads are never blocked beyond the short
-// per-chunk pin critical sections.
-bool save(const char* path);                // native .svkt (PROTOCOL 8)
-bool export_chrome_json(const char* path);  // Chrome Trace Event JSON (PROTOCOL 9)
-uint64_t new_flow_id();                     // PROTOCOL 5.4
-uint64_t now_ticks();                       // current timestamp in producer ticks
-double ns_per_tick();                       // calibrated tick period
-uint64_t instance_id();                     // random per process run, non-zero
+// per-chunk pin critical sections. Never throw: false also when memory for the copy ran out (a
+// file the call created is then removed again; an existing file it overwrote, a symlink or a
+// device is never removed; after a write error the file stays, possibly incomplete).
+// `path` is UTF-8 on every platform. On Windows, std::filesystem::path::string() is in the ANSI
+// code page and fails or names another file for non-ASCII paths: pass
+// reinterpret_cast<const char*>(p.u8string().c_str()) instead.
+bool save(const char* path) noexcept;                // native .svkt (PROTOCOL 8)
+bool export_chrome_json(const char* path) noexcept;  // Chrome Trace Event JSON (PROTOCOL 9)
+uint64_t new_flow_id();                              // PROTOCOL 5.4
+uint64_t now_ticks();                                // current timestamp in producer ticks
+double ns_per_tick();                                // calibrated tick period
+uint64_t instance_id();                              // random per process run, non-zero
 
 struct Stats {
     uint64_t events_written, events_demoted, events_discarded, events_streamed, events_dropped_stream,
@@ -301,6 +321,9 @@ void flow(const SourceLoc& loc, uint8_t phase, uint64_t flow_id) noexcept;
 // track and restores the previous context.
 bool fiber_enter(Fiber& fiber) noexcept;
 void fiber_leave() noexcept;
+// fiber_leave() only if the calling thread's innermost entered fiber has track fiber_track (used by
+// FiberScope: a Fiber destroyed inside its scope has been left already by ~Fiber).
+void fiber_leave_scope(uint64_t fiber_track) noexcept;
 // Track id of the calling thread's current context (thread or entered fiber); 0 if unknown.
 uint64_t current_track() noexcept;
 
@@ -353,6 +376,10 @@ public:
     ZoneEx& flow_begin(uint64_t id) noexcept { return flow(1, id); }
     ZoneEx& flow_step(uint64_t id) noexcept { return flow(2, id); }
     ZoneEx& flow_end(uint64_t id) noexcept { return flow(3, id); }
+    // Used by SVKT_ZONE_DYN* / SVKT_ZONE_NAMED_DYN / SVKT_ZONE_ARGS, whose expansion ends in
+    // `(z.active() ? z.name(n) : z.self_())`: the name is evaluated only for an active zone, and a
+    // member call can still be chained onto the macro (SVKT_ZONE_ARGS(...).flow_begin(id)).
+    ZoneEx& self_() noexcept { return *this; }
 
 private:
     ZoneEx& flow(uint8_t phase, uint64_t id) noexcept {
@@ -393,27 +420,40 @@ private:
 
 namespace detail {
 
-// No-op stand-in used when a macro is compiled out (SVKT_ENABLED=0 or level stripped).
+// Argument sinks of the SVKT_ENABLED=0 macros. They are only named inside `if constexpr (false)`, a
+// discarded statement: nothing is evaluated, but variables used only for tracing count as used (no
+// unused-variable warning). Not an unevaluated operand (sizeof), which would reject co_await and
+// make clang warn about side effects (-Wunevaluated-expression). Runtime zone names go to a
+// std::string_view parameter like ZoneEx::name, so a braced list such as SVKT_ZONE_DYN({}) compiles
+// in every mode.
+template <class... A>
+constexpr void unused_(const A&...) noexcept {}
+constexpr void unused_name_(std::string_view) noexcept {}
+
+// No-op stand-in used when a macro is compiled out (SVKT_ENABLED=0 or level stripped). The macros
+// declare zone variables [[maybe_unused]]: clang warns about an unused NullZone otherwise.
 class NullZone {
 public:
     template <class... A>
     explicit constexpr NullZone(A&&...) noexcept {}
     constexpr bool active() const noexcept { return false; }
     template <class T>
-    NullZone& name(const T&) noexcept {
+    constexpr NullZone& name(const T&) noexcept {
         return *this;
     }
+    constexpr NullZone& name(std::string_view) noexcept { return *this; }  // braced lists: name({buf})
+    constexpr NullZone& self_() noexcept { return *this; }                 // used by the macros (see ZoneEx::self_)
     template <class K, class T>
-    NullZone& arg(const K&, const T&) noexcept {
+    constexpr NullZone& arg(const K&, const T&) noexcept {
         return *this;
     }
     template <class... KV>
-    NullZone& args(const KV&...) noexcept {
+    constexpr NullZone& args(const KV&...) noexcept {
         return *this;
     }
-    NullZone& flow_begin(uint64_t) noexcept { return *this; }
-    NullZone& flow_step(uint64_t) noexcept { return *this; }
-    NullZone& flow_end(uint64_t) noexcept { return *this; }
+    constexpr NullZone& flow_begin(uint64_t) noexcept { return *this; }
+    constexpr NullZone& flow_step(uint64_t) noexcept { return *this; }
+    constexpr NullZone& flow_end(uint64_t) noexcept { return *this; }
 };
 
 // (a function, so comparing an 8-bit level against 0 does not trigger -Wtype-limits; the
@@ -424,6 +464,15 @@ template <bool On>
 using ZoneSel = std::conditional_t<On, Zone, NullZone>;
 template <bool On>
 using ZoneExSel = std::conditional_t<On, ZoneEx, NullZone>;
+
+// SVKT_FIBER_ZONE*: the fiber expression is evaluated only when the macro is compiled in (the
+// macro passes `On ? fiber_ptr_(fiber) : nullptr`); a stripped zone gets a NullZone(loc, 0).
+inline Fiber* fiber_ptr_(Fiber& f) noexcept { return &f; }
+template <bool On>
+constexpr decltype(auto) fiber_arg_(Fiber* f) noexcept {
+    if constexpr (On) return (*f);
+    else return 0;
+}
 
 inline void instant_args(const SourceLoc& loc) noexcept { instant(loc, nullptr); }
 template <class... KV>
@@ -439,6 +488,35 @@ inline void instant_args(const SourceLoc& loc, const KV&... kv) noexcept {
 
 // ---------------------------------------------------------------------------------------
 // Macros
+//
+// One zone macro per source line. SVKT_ZONE*, SVKT_FUNCTION*, SVKT_ZONE_DYN*, SVKT_ZONE_ARGS and
+// SVKT_FIBER_ZONE declare locals named after __LINE__ (svkt_zone_<line>, svkt_fzone_<line>), so two of
+// them on one line, also in nested blocks or a lambda on that line, or a user macro that expands to
+// two of them, fail to compile ("redefinition") or warn about a hidden local (C4456 / -Wshadow).
+// (__COUNTER__ is not used: in inline functions of headers it would give different names in
+// different translation units.) The macros that are statements (instants, plots, messages, frames,
+// flows) have no such limit.
+//
+// Argument evaluation:
+// - SVKT_ENABLED=0: no argument is evaluated. The arguments are named only in a discarded
+//   `if constexpr (false)` statement, so they are still compiled (a variable declared only under
+//   `#if SVKT_ENABLED` cannot be used in a macro), locals used only in them count as used (no
+//   unused-variable warning), and a co_await / co_yield in an argument compiles but is skipped.
+// - Level stripped (constant level below SVKT_MIN_COMPILE_LEVEL): no argument is evaluated either.
+//   Statement macros become `if constexpr (false)`, zone macros declare a NullZone, and the runtime
+//   name / args / fiber of a zone sit behind a constant-false condition.
+// - Compiled in: the runtime name of SVKT_ZONE_DYN* / SVKT_ZONE_NAMED_DYN and the args of
+//   SVKT_ZONE_ARGS are evaluated only when the zone is active (not filtered by set_min_level(),
+//   library initialized), so an expensive name such as std::format(...) costs nothing in a filtered
+//   zone. Every other argument (the fiber of SVKT_FIBER_ZONE*, instant args, plot values, message
+//   text and format args, flow ids, thread names) is evaluated whenever the macro is compiled in,
+//   like a function argument; the runtime filter is applied inside the call. Calls on a named zone
+//   (z.arg(k, v), z.name(n)) always evaluate their arguments: guard expensive ones with
+//   `if (z.active())`.
+// SVKT_ZONE_DYN*, SVKT_ZONE_NAMED_DYN and SVKT_ZONE_ARGS end in an expression of the zone's type, so
+// a member call can be chained onto them in every mode (SVKT_ZONE_ARGS("step", "id", i).flow_end(f););
+// the other zone macros end in a declaration. A runtime name may be a braced list
+// (SVKT_ZONE_NAMED_DYN(z, {})).
 // ---------------------------------------------------------------------------------------
 #define SVKT_CAT2_(a, b) a##b
 #define SVKT_CAT_(a, b) SVKT_CAT2_(a, b)
@@ -462,11 +540,11 @@ inline void instant_args(const SourceLoc& loc, const KV&... kv) noexcept {
 
 #define SVKT_ZONE_IMPL_(var, name, lvl, color)         \
     SVKT_LOC_(SVKT_CAT_(var, _loc), name, lvl, color); \
-    ::svkt::detail::ZoneSel<SVKT_LEVEL_ON_(lvl)> var { SVKT_CAT_(var, _loc) }
+    [[maybe_unused]] ::svkt::detail::ZoneSel<SVKT_LEVEL_ON_(lvl)> var { SVKT_CAT_(var, _loc) }
 
 #define SVKT_ZONEEX_IMPL_(var, name, lvl)          \
     SVKT_LOC_(SVKT_CAT_(var, _loc), name, lvl, 0); \
-    SVKT_NO_INIT_ ::svkt::detail::ZoneExSel<SVKT_LEVEL_ON_(lvl)> var { SVKT_CAT_(var, _loc) }
+    SVKT_NO_INIT_ [[maybe_unused]] ::svkt::detail::ZoneExSel<SVKT_LEVEL_ON_(lvl)> var { SVKT_CAT_(var, _loc) }
 
 #define SVKT_ZONE(name) SVKT_ZONE_IMPL_(SVKT_UNIQ_(svkt_zone_), name, ::svkt::Level::Normal, 0)
 #define SVKT_ZONE_L(name, lvl) SVKT_ZONE_IMPL_(SVKT_UNIQ_(svkt_zone_), name, lvl, 0)
@@ -474,20 +552,23 @@ inline void instant_args(const SourceLoc& loc, const KV&... kv) noexcept {
 #define SVKT_FUNCTION() SVKT_ZONE_IMPL_(SVKT_UNIQ_(svkt_zone_), __FUNCTION__, ::svkt::Level::Normal, 0)
 #define SVKT_FUNCTION_L(lvl) SVKT_ZONE_IMPL_(SVKT_UNIQ_(svkt_zone_), __FUNCTION__, lvl, 0)
 
+// The name / args are evaluated only if the zone is active (NullZone::active() is constexpr false
+// for a level-stripped zone). The expansion ends in an expression of the zone's type, so a member
+// call can be chained onto the macro, as with the plain `z.name(n)` these macros used to end in.
 #define SVKT_ZONE_DYN(name_sv) SVKT_ZONE_DYN_L(name_sv, ::svkt::Level::Normal)
 #define SVKT_ZONE_DYN_L(name_sv, lvl)                   \
     SVKT_ZONEEX_IMPL_(SVKT_UNIQ_(svkt_zone_), "", lvl); \
-    SVKT_UNIQ_(svkt_zone_).name(name_sv)
+    (SVKT_UNIQ_(svkt_zone_).active() ? SVKT_UNIQ_(svkt_zone_).name(name_sv) : SVKT_UNIQ_(svkt_zone_).self_())
 
 #define SVKT_ZONE_NAMED(var, name) SVKT_ZONEEX_IMPL_(var, name, ::svkt::Level::Normal)
 #define SVKT_ZONE_NAMED_L(var, name, lvl) SVKT_ZONEEX_IMPL_(var, name, lvl)
 #define SVKT_ZONE_NAMED_DYN(var, name_sv)              \
     SVKT_ZONEEX_IMPL_(var, "", ::svkt::Level::Normal); \
-    var.name(name_sv)
+    (var.active() ? var.name(name_sv) : var.self_())
 
 #define SVKT_ZONE_ARGS(name, ...)                                           \
     SVKT_ZONEEX_IMPL_(SVKT_UNIQ_(svkt_zone_), name, ::svkt::Level::Normal); \
-    SVKT_UNIQ_(svkt_zone_).args(__VA_ARGS__)
+    (SVKT_UNIQ_(svkt_zone_).active() ? SVKT_UNIQ_(svkt_zone_).args(__VA_ARGS__) : SVKT_UNIQ_(svkt_zone_).self_())
 
 #define SVKT_INSTANT(name) SVKT_INSTANT_L(name, ::svkt::Level::Normal)
 #define SVKT_INSTANT_L(name, lvl)                             \
@@ -559,65 +640,84 @@ inline void instant_args(const SourceLoc& loc, const KV&... kv) noexcept {
 
 #define SVKT_THREAD_NAME(name) ::svkt::set_thread_name(name)
 
-#define SVKT_FIBER_ZONE(fiber, name)                                                         \
-    SVKT_LOC_(SVKT_CAT_(SVKT_UNIQ_(svkt_fzone_), _loc), name, ::svkt::Level::Normal, 0);     \
-    ::svkt::detail::ZoneSel<SVKT_LEVEL_ON_(::svkt::Level::Normal)> SVKT_UNIQ_(svkt_fzone_) { \
-        SVKT_CAT_(SVKT_UNIQ_(svkt_fzone_), _loc), fiber                                      \
+// The fiber expression is evaluated only when the zone is compiled in (see detail::fiber_arg_).
+#define SVKT_FIBER_ARG_(fiber)                                         \
+    ::svkt::detail::fiber_arg_<SVKT_LEVEL_ON_(::svkt::Level::Normal)>( \
+        SVKT_LEVEL_ON_(::svkt::Level::Normal) ? ::svkt::detail::fiber_ptr_(fiber) : nullptr)
+#define SVKT_FIBER_ZONE(fiber, name)                                                                          \
+    SVKT_LOC_(SVKT_CAT_(SVKT_UNIQ_(svkt_fzone_), _loc), name, ::svkt::Level::Normal, 0);                      \
+    [[maybe_unused]] ::svkt::detail::ZoneSel<SVKT_LEVEL_ON_(::svkt::Level::Normal)> SVKT_UNIQ_(svkt_fzone_) { \
+        SVKT_CAT_(SVKT_UNIQ_(svkt_fzone_), _loc), SVKT_FIBER_ARG_(fiber)                                      \
     }
-#define SVKT_FIBER_ZONE_NAMED(var, fiber, name)                      \
-    SVKT_LOC_(SVKT_CAT_(var, _loc), name, ::svkt::Level::Normal, 0); \
-    SVKT_NO_INIT_ ::svkt::detail::ZoneExSel<SVKT_LEVEL_ON_(::svkt::Level::Normal)> var { SVKT_CAT_(var, _loc), fiber }
+#define SVKT_FIBER_ZONE_NAMED(var, fiber, name)                                                           \
+    SVKT_LOC_(SVKT_CAT_(var, _loc), name, ::svkt::Level::Normal, 0);                                      \
+    SVKT_NO_INIT_ [[maybe_unused]] ::svkt::detail::ZoneExSel<SVKT_LEVEL_ON_(::svkt::Level::Normal)> var { \
+        SVKT_CAT_(var, _loc), SVKT_FIBER_ARG_(fiber)                                                      \
+    }
 
 #else  // !SVKT_ENABLED
 
-#define SVKT_ZONE(name)
-#define SVKT_ZONE_L(name, lvl)
-#define SVKT_ZONE_C(name, lvl, color)
+// Every argument is named only inside `if constexpr (false)` (a discarded statement, see
+// detail::unused_): nothing is evaluated, locals used only in tracing macros count as used, and
+// co_await / co_yield in an argument still compile (the await is skipped, as at the macro's other
+// arguments). SVKT_ZONE_DYN* / SVKT_ZONE_NAMED_DYN / SVKT_ZONE_ARGS end in a NullZone expression,
+// so a chained member call compiles here too.
+#define SVKT_DISCARD_(...)                        \
+    do {                                          \
+        if constexpr (false) {                    \
+            ::svkt::detail::unused_(__VA_ARGS__); \
+        }                                         \
+    } while (0)
+#define SVKT_DISCARD2_(first, ...)                \
+    do {                                          \
+        if constexpr (false) {                    \
+            ::svkt::detail::unused_(first);       \
+            ::svkt::detail::unused_(__VA_ARGS__); \
+        }                                         \
+    } while (0)
+
+#define SVKT_ZONE(name) SVKT_DISCARD_(name)
+#define SVKT_ZONE_L(name, lvl) SVKT_DISCARD_(name, lvl)
+#define SVKT_ZONE_C(name, lvl, color) SVKT_DISCARD_(name, lvl, color)
 #define SVKT_FUNCTION()
-#define SVKT_FUNCTION_L(lvl)
-#define SVKT_ZONE_DYN(name_sv)
-#define SVKT_ZONE_DYN_L(name_sv, lvl)
-#define SVKT_ZONE_NAMED(var, name) ::svkt::detail::NullZone var
-#define SVKT_ZONE_NAMED_L(var, name, lvl) ::svkt::detail::NullZone var
-#define SVKT_ZONE_NAMED_DYN(var, name_sv) ::svkt::detail::NullZone var
-#define SVKT_ZONE_ARGS(name, ...)
-#define SVKT_INSTANT(name) \
-    do {                   \
-    } while (0)
-#define SVKT_INSTANT_L(name, lvl) \
-    do {                          \
-    } while (0)
-#define SVKT_INSTANT_ARGS(name, ...) \
-    do {                             \
-    } while (0)
-#define SVKT_PLOT(name, value) \
-    do {                       \
-    } while (0)
-#define SVKT_PLOT_DYN(name_sv, value) \
-    do {                              \
-    } while (0)
-#define SVKT_MESSAGE(lvl, text) \
-    do {                        \
-    } while (0)
-#define SVKT_MESSAGEF(lvl, ...) \
-    do {                        \
-    } while (0)
-#define SVKT_FRAME(name) \
-    do {                 \
-    } while (0)
-#define SVKT_FLOW_BEGIN(id) \
-    do {                    \
-    } while (0)
-#define SVKT_FLOW_STEP(id) \
-    do {                   \
-    } while (0)
-#define SVKT_FLOW_END(id) \
-    do {                  \
-    } while (0)
-#define SVKT_THREAD_NAME(name) \
-    do {                       \
-    } while (0)
-#define SVKT_FIBER_ZONE(fiber, name)
-#define SVKT_FIBER_ZONE_NAMED(var, fiber, name) ::svkt::detail::NullZone var
+#define SVKT_FUNCTION_L(lvl) SVKT_DISCARD_(lvl)
+#define SVKT_ZONE_DYN(name_sv) SVKT_ZONE_DYN_L(name_sv, ::svkt::Level::Normal)
+#define SVKT_ZONE_DYN_L(name_sv, lvl)          \
+    if constexpr (false) {                     \
+        ::svkt::detail::unused_name_(name_sv); \
+        ::svkt::detail::unused_(lvl);          \
+    } else ::svkt::detail::NullZone{}.self_()
+#define SVKT_ZONE_NAMED(var, name) \
+    SVKT_DISCARD_(name);           \
+    [[maybe_unused]] ::svkt::detail::NullZone var
+#define SVKT_ZONE_NAMED_L(var, name, lvl) \
+    SVKT_DISCARD_(name, lvl);             \
+    [[maybe_unused]] ::svkt::detail::NullZone var
+#define SVKT_ZONE_NAMED_DYN(var, name_sv)          \
+    [[maybe_unused]] ::svkt::detail::NullZone var; \
+    if constexpr (false) {                         \
+        ::svkt::detail::unused_name_(name_sv);     \
+    } else var.self_()
+#define SVKT_ZONE_ARGS(name, ...)             \
+    if constexpr (false) {                    \
+        ::svkt::detail::unused_(name);        \
+        ::svkt::detail::unused_(__VA_ARGS__); \
+    } else ::svkt::detail::NullZone{}.self_()
+#define SVKT_INSTANT(name) SVKT_DISCARD_(name)
+#define SVKT_INSTANT_L(name, lvl) SVKT_DISCARD_(name, lvl)
+#define SVKT_INSTANT_ARGS(name, ...) SVKT_DISCARD2_(name, __VA_ARGS__)
+#define SVKT_PLOT(name, value) SVKT_DISCARD_(name, value)
+#define SVKT_PLOT_DYN(name_sv, value) SVKT_DISCARD_(name_sv, value)
+#define SVKT_MESSAGE(lvl, text) SVKT_DISCARD_(lvl, text)
+#define SVKT_MESSAGEF(lvl, ...) SVKT_DISCARD_(lvl, __VA_ARGS__)
+#define SVKT_FRAME(name) SVKT_DISCARD_(name)
+#define SVKT_FLOW_BEGIN(id) SVKT_DISCARD_(id)
+#define SVKT_FLOW_STEP(id) SVKT_DISCARD_(id)
+#define SVKT_FLOW_END(id) SVKT_DISCARD_(id)
+#define SVKT_THREAD_NAME(name) SVKT_DISCARD_(name)
+#define SVKT_FIBER_ZONE(fiber, name) SVKT_DISCARD_(fiber, name)
+#define SVKT_FIBER_ZONE_NAMED(var, fiber, name) \
+    SVKT_DISCARD_(fiber, name);                 \
+    [[maybe_unused]] ::svkt::detail::NullZone var
 
 #endif  // SVKT_ENABLED

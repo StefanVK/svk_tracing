@@ -10,12 +10,14 @@
 #include "fsutil.hpp"
 #include "json_check.hpp"
 #include "platform.hpp"
+#include "save.hpp"
 #include "server.hpp"
 #include "streamer.hpp"
 #include "svkt_test_consumer.hpp"
 #include "test_common.hpp"
 
 #include <svkt/coro.hpp>
+#include <svkt/svkt_c.h>
 
 #include <algorithm>
 #include <atomic>
@@ -685,6 +687,86 @@ TEST_CASE("SaveRequest: producer-chosen names, exclusive files, rate limit, quot
     wait_disconnected();
 }
 
+TEST_CASE("a save that throws after creating its file returns failure and leaves no file behind") {
+    // std::bad_alloc from the snapshot copy or the encoder (both up to the whole pool) must neither
+    // unwind through svkt::save / the C API into the application nor leave a truncated file (a
+    // SaveRequest's file would count against the save quota).
+    Env& e = env();
+    REQUIRE(e.ok);
+    wait_disconnected();
+    std::error_code ec;
+    fs::remove_all(e.save_dir, ec);
+    const fs::path dir = fs::path(e.dir) / "throwing_saves";
+    fs::create_directories(dir, ec);
+    SVKT_INSTANT("before_throwing_save");
+    sd::g_save_test_hook.store(+[] { throw std::bad_alloc(); });
+    const std::string p_native = (dir / "a.svkt").string(), p_json = (dir / "b.json").string();
+    const std::string p_c_native = (dir / "c.svkt").string(), p_c_json = (dir / "d.json").string();
+    bool ok_native = true, ok_json = true;
+    CHECK_NOTHROW(ok_native = svkt::save(p_native.c_str()));
+    CHECK_NOTHROW(ok_json = svkt::export_chrome_json(p_json.c_str()));
+    CHECK_FALSE(ok_native);
+    CHECK_FALSE(ok_json);
+    int c_native = 1, c_json = 1;
+    CHECK_NOTHROW(c_native = svkt_save(p_c_native.c_str()));
+    CHECK_NOTHROW(c_json = svkt_export_chrome_json(p_c_json.c_str()));
+    CHECK(c_native == 0);
+    CHECK(c_json == 0);
+    for (const std::string& p : {p_native, p_json, p_c_native, p_c_json}) {
+        INFO(p);
+        CHECK_FALSE(fs::exists(p));
+    }
+    // A path that existed before (a file to overwrite; on POSIX also a device such as /dev/null or
+    // a symlink) was not created by the save: it is never removed (CIO-R3).
+    const std::string p_pre_native = (dir / "pre.svkt").string(), p_pre_json = (dir / "pre.json").string();
+    for (const std::string& p : {p_pre_native, p_pre_json}) {
+        std::FILE* f = sd::os::fopen_utf8(p.c_str(), "wb");
+        REQUIRE(f);
+        std::fputs("existing", f);
+        std::fclose(f);
+    }
+    CHECK_FALSE(svkt::save(p_pre_native.c_str()));
+    CHECK_FALSE(svkt::export_chrome_json(p_pre_json.c_str()));
+    CHECK(fs::is_regular_file(p_pre_native));
+    CHECK(fs::is_regular_file(p_pre_json));
+    // SaveRequest (exclusive file in the save directory), both formats.
+    sd::ServerTestHooks h = test_hooks();
+    h.save_min_interval_ms = 0;
+    sd::server_set_test_hooks(h);
+    Consumer a;
+    REQUIRE(connect_history(a));
+    auto response = [&](uint32_t id) -> const ResponseMsg* {
+        a.pump_until(
+            [&](const File& x) {
+                for (const auto& r : x.responses)
+                    if (r.request_id == id) return true;
+                return false;
+            },
+            20000);
+        for (const auto& r : a.f.responses)
+            if (r.request_id == id) return &r;
+        return nullptr;
+    };
+    for (uint32_t id = 21; id <= 22; ++id) {
+        a.save_request(id, static_cast<uint8_t>(id - 21), "throws");
+        const ResponseMsg* r = response(id);
+        REQUIRE(r);
+        INFO(r->message);
+        CHECK(r->status == static_cast<uint8_t>(proto::ResponseStatus::Failed));
+        CHECK(sd::save_directory_usage(e.save_dir).files == 0);
+    }
+    sd::g_save_test_hook.store(nullptr);
+    // Saves work again.
+    REQUIRE(svkt::save(p_native.c_str()));
+    CHECK(fs::exists(p_native));
+    sd::server_set_test_hooks(test_hooks());
+    a.bye();
+    a.pump_for(200);
+    wait_disconnected();
+    CHECK_FALSE(svkt::stats().client_connected);
+    fs::remove_all(dir, ec);
+}
+
 TEST_CASE("slow consumer: Dropped with exact accounting, demoted records recovered") {
     REQUIRE(env().ok);
     Consumer a;
@@ -851,6 +933,34 @@ TEST_CASE("discovery: registry file announces port, pid, instance and busy state
     a.bye();
     a.pump_for(200);
     wait_disconnected();
+}
+
+TEST_CASE("discovery: multicast announcements go out only on the interface the server is bound to") {
+    // A producer restricted to loopback (bind_address 127.0.0.1) must not announce itself (host
+    // name, process, pid, port, machine id) on the network; one bound to one NIC only there.
+    CHECK(sd::announce_interface_for_bind("0.0.0.0") == 0u);
+    CHECK(sd::announce_interface_for_bind("") == 0u);
+    CHECK(sd::announce_interface_for_bind("127.0.0.1") == 0x7F000001u);
+    CHECK(sd::announce_interface_for_bind("127.4.5.6") == 0x7F000001u);
+    CHECK(sd::announce_interface_for_bind("192.0.2.17") == 0xC0000211u);
+    REQUIRE(env().ok);
+    sd::AnnounceInfo info;
+    info.tcp_port = 1;
+    info.pid = sd::os::process_id();
+    info.instance_id = 0x5EED00000000B1D0ull;  // not this process's: its own registry file is untouched
+    info.process_name = "svkt_server_test_bind";
+    // 192.0.2.17 (TEST-NET-1) is on no interface: selecting it fails, so nothing is sent at all (in
+    // particular not through the default route).
+    for (const char* bind : {"127.0.0.1", "192.0.2.17"}) {
+        INFO(bind);
+        sd::Discovery d;
+        d.start(info, true, sd::announce_interface_for_bind(bind));
+        REQUIRE(d.running());
+        d.tick(1);
+        CHECK(d.interfaces() == std::vector<uint32_t>{sd::announce_interface_for_bind(bind)});
+        d.stop();
+        CHECK_FALSE(fs::exists(sd::registry_file_path(info.instance_id)));
+    }
 }
 
 TEST_CASE("a consumer that floods Pings without reading cannot grow the producer's output buffer") {

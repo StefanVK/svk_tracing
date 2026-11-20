@@ -3,6 +3,7 @@
 #include "clock.hpp"
 #include "core.hpp"
 #include "encoder.hpp"
+#include "fsutil.hpp"
 #include "platform.hpp"
 #include "snapshot.hpp"
 
@@ -12,6 +13,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <system_error>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -37,9 +40,13 @@ struct OpenKeyHash {
 class FileOut {
 public:
     // exclusive: create the file, fail if it exists ("x": O_EXCL / CREATE_NEW, never follows a
-    // planted symlink). *created is set once the file was opened (caller may remove it on failure).
-    FileOut(const char* path, bool exclusive, bool* created) : f_(os::fopen_utf8(path, exclusive ? "wbx" : "wb")) {
+    // planted symlink). Otherwise a new file is created the same way, and an existing path (a file
+    // to overwrite, a symlink, a device such as /dev/null) is opened with plain "wb". *created is
+    // set only when this call created a new regular file ("x" succeeded): only such a file may be
+    // removed again on failure, never a path that existed before.
+    FileOut(const char* path, bool exclusive, bool* created) : f_(os::fopen_utf8(path, "wbx")) {
         if (created) *created = f_ != nullptr;
+        if (!f_ && !exclusive) f_ = os::fopen_utf8(path, "wb");
     }
     ~FileOut() {
         if (f_) std::fclose(f_);
@@ -74,10 +81,11 @@ void for_each_open_group(const std::vector<OpenZoneInfo>& v, Fn&& fn) {
     }
 }
 
-}  // namespace
+void save_test_hook() {
+    if (void (*hook)() = g_save_test_hook.load(std::memory_order_acquire)) hook();
+}
 
-bool save_native(const char* path, bool exclusive, bool* created) {
-    if (created) *created = false;
+bool save_native_impl(const char* path, bool exclusive, bool* created) {
     Global* g = G();
     if (!g || !path) return false;
     Snapshot snap;
@@ -85,6 +93,7 @@ bool save_native(const char* path, bool exclusive, bool* created) {
 
     FileOut f(path, exclusive, created);
     if (!f.ok()) return false;
+    save_test_hook();
     std::vector<uint8_t> hdr;
     proto::write_file_header(hdr);
     f.write(hdr.data(), hdr.size());
@@ -129,6 +138,33 @@ bool save_native(const char* path, bool exclusive, bool* created) {
     enc.history_end();
     drain();
     return f.close();
+}
+
+// Removes the file a save created and could not finish because of an exception (~FileOut has
+// closed it during the unwind). Only for a file FileOut created itself (*created): a path that
+// existed before (overwritten, a symlink, a device) is left in place.
+void remove_partial(const char* path) noexcept {
+    try {
+        std::error_code ec;
+        std::filesystem::remove(fsu::from_utf8(path), ec);
+    } catch (...) {
+    }
+}
+
+}  // namespace
+
+bool save_native(const char* path, bool exclusive, bool* created) noexcept {
+    bool made = false;
+    if (created) *created = false;
+    try {
+        const bool ok = save_native_impl(path, exclusive, &made);
+        if (created) *created = made;
+        return ok;
+    } catch (...) {
+        if (made) remove_partial(path);
+        if (created) *created = made;
+        return false;
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -327,10 +363,7 @@ void write_arg_value(JsonOut& j, const rec::Item& a) {
     }
 }
 
-}  // namespace
-
-bool save_chrome_json(const char* path, bool exclusive, bool* created) {
-    if (created) *created = false;
+bool save_chrome_json_impl(const char* path, bool exclusive, bool* created) {
     Global* g = G();
     if (!g || !path) return false;
     Snapshot snap;
@@ -364,6 +397,7 @@ bool save_chrome_json(const char* path, bool exclusive, bool* created) {
 
     FileOut f(path, exclusive, created);
     if (!f.ok()) return false;
+    save_test_hook();
     JsonOut j(f);
     j.raw("{\"traceEvents\":[\n");
     bool first = true;
@@ -570,9 +604,25 @@ bool save_chrome_json(const char* path, bool exclusive, bool* created) {
     return f.close();
 }
 
+}  // namespace
+
+bool save_chrome_json(const char* path, bool exclusive, bool* created) noexcept {
+    bool made = false;
+    if (created) *created = false;
+    try {
+        const bool ok = save_chrome_json_impl(path, exclusive, &made);
+        if (created) *created = made;
+        return ok;
+    } catch (...) {
+        if (made) remove_partial(path);
+        if (created) *created = made;
+        return false;
+    }
+}
+
 }  // namespace svkt::detail
 
 namespace svkt {
-bool save(const char* path) { return detail::save_native(path); }
-bool export_chrome_json(const char* path) { return detail::save_chrome_json(path); }
+bool save(const char* path) noexcept { return detail::save_native(path); }
+bool export_chrome_json(const char* path) noexcept { return detail::save_chrome_json(path); }
 }  // namespace svkt

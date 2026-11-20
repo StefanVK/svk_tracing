@@ -333,23 +333,36 @@ public:
     }
 
 private:
+    // As examples/coroutines.cpp: each step notes the wake-up inside its FiberScope (only for a next
+    // step that enters the fiber: on_close() records without entering, so a wake-up noted for it
+    // would never be consumed) and posts the next step after leaving the fiber (posted inside the
+    // scope, a preempted poster would still hold the fiber when the next step starts on another
+    // pool thread: that step would not enter and record on the pool thread's track).
     void on_connected() {
-        svkt::FiberScope scope(fiber_);
-        SVKT_ZONE("handshake");
-        busy_us(3);
+        {
+            svkt::FiberScope scope(fiber_);
+            SVKT_ZONE("handshake");
+            busy_us(3);
+            svkt::coro::note_wake(fiber_);
+        }
         next([self = shared_from_this()] { self->on_data(); }, 2000);
     }
     void on_data() {
-        svkt::FiberScope scope(fiber_);
-        SVKT_ZONE_NAMED(z, "read message");
-        z.arg("message", messages_);
-        busy_us(2);
-        if (++messages_ < 4) next([self = shared_from_this()] { self->on_data(); }, 3000);
+        bool more = false;
+        {
+            svkt::FiberScope scope(fiber_);
+            SVKT_ZONE_NAMED(z, "read message");
+            z.arg("message", messages_);
+            busy_us(2);
+            more = ++messages_ < 4;
+            if (more) svkt::coro::note_wake(fiber_);
+        }
+        if (more) next([self = shared_from_this()] { self->on_data(); }, 3000);
         else next([self = shared_from_this()] { self->on_close(); }, 1000);
     }
     void on_close() { SVKT_FIBER_ZONE(fiber_, "close"); }
+    // Runs fn on a pool thread after delay_us. Call it outside the FiberScope (see above).
     void next(std::function<void()> fn, int delay_us) {
-        svkt::coro::note_wake(fiber_);
         s_.post_after(std::chrono::microseconds(delay_us),
                       [this, fn = std::move(fn)]() mutable { s_.post(std::move(fn)); });
     }

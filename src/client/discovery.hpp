@@ -30,25 +30,37 @@ std::string registry_file_path(uint64_t instance_id);
 // announcements are restricted to the loopback interface.
 void set_discovery_overrides(const std::string& registry_dir, bool multicast_loopback_only);
 
+// The interface multicast announcements are restricted to for a server bound to bind_address
+// (Config::bind_address, already validated): 0 = every up interface (0.0.0.0 or ""), 127.0.0.1 for
+// any loopback address, else that address (the interface the server listens on). Host byte order.
+uint32_t announce_interface_for_bind(const std::string& bind_address) noexcept;
+
 class Discovery {
 public:
-    // Writes the registry file and opens the multicast socket (if multicast is true).
-    void start(const AnnounceInfo& info, bool multicast);
-    // Rewrites the registry file when the busy state changed.
+    // Writes the registry file and opens the multicast socket (if multicast is true). only_iface
+    // (host byte order, see announce_interface_for_bind): announce on that interface only; 0 = on
+    // every up interface.
+    void start(const AnnounceInfo& info, bool multicast, uint32_t only_iface = 0);
+    // Rewrites the registry file when the busy state changed, or when an earlier write failed (called
+    // on every server loop iteration: retries are rate-limited).
     void set_busy(bool busy);
-    // Sends the announcement on every interface if at least 1 s passed since the last one.
+    // Sends the announcement on every interface (or the one of start()) if at least 1 s passed since
+    // the last one.
     void tick(uint64_t mono_ns);
     // Deletes the registry file (unless another instance rewrote it meanwhile) and closes the socket.
     void stop();
     bool running() const { return running_; }
     const std::string& registry_path() const { return path_; }
+    // Interfaces the last announcement went out on (empty: default route). For tests.
+    const std::vector<uint32_t>& interfaces() const { return ifaces_; }
 
 private:
-    void write_registry();
+    bool write_registry();
     void announce();
 
     bool running_ = false;
     bool multicast_ = false;
+    uint32_t only_iface_ = 0;
     AnnounceInfo info_;
     std::string path_;
     std::vector<uint8_t> written_;  // content of the registry file as last written by this instance
@@ -56,6 +68,7 @@ private:
     std::vector<uint32_t> ifaces_;
     uint64_t next_announce_ns_ = 0;
     uint64_t next_iface_refresh_ns_ = 0;
+    uint64_t registry_retry_ns_ = 0;  // != 0: the last registry write failed, retry from then on
 };
 
 }  // namespace svkt::detail

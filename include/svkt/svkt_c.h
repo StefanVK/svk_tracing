@@ -1,4 +1,12 @@
-/* SVKT — C API (DESIGN 1.10), for C code and ctypes / cffi / P-Invoke bindings.
+/* SVKT — C API (DESIGN 1.10), for C code linked against the static svkt library.
+ *
+ * Only a static library is built, and these declarations carry no export attribute, so ctypes / cffi /
+ * P-Invoke cannot load them as they are. To use them from another language today, build your own shared
+ * library that links svkt and exports the svkt_* functions: on Windows list them in a .def file (EXPORTS
+ * also pulls c_api.obj out of svkt.lib; WINDOWS_EXPORT_ALL_SYMBOLS alone exports nothing from a static
+ * library); on Linux build svkt with POSITION_INDEPENDENT_CODE and link it with -Wl,--whole-archive.
+ * Build the binding's struct layouts (svkt_config, svkt_zone_ctx, svkt_args) from this header of the
+ * same version: svkt_config_init() writes sizeof(svkt_config) bytes.
  *
  * Mirrors the C++ API (svkt.hpp). Source locations are registered once with svkt_loc_register()
  * (strings copied) and referenced by their id; zones use a caller-held svkt_zone_ctx (stack or
@@ -68,8 +76,8 @@ typedef struct svkt_config {
     int32_t use_tsc;
     int32_t allow_remote_save;
     int32_t allow_remote_save_from_network;
-    const char*
-        save_directory; /* NULL or "" = %TEMP%\svkt (Windows), <TMPDIR or /tmp>/svkt-<euid> (POSIX, private 0700) */
+    /* UTF-8; NULL or "" = %TEMP%\svkt (Windows), <TMPDIR or /tmp>/svkt-<euid> (POSIX, private 0700) */
+    const char* save_directory;
     uint32_t save_max_files;
     uint64_t save_max_bytes;
     uint8_t min_level;
@@ -156,6 +164,8 @@ void svkt_fiber_leave(void);
 void svkt_fiber_note_wake(svkt_fiber* f);
 
 /* ---- snapshots, ids, time ---- */
+/* path: UTF-8 on every platform (on Windows not the ANSI code page; convert wide paths with
+ * WideCharToMultiByte(CP_UTF8, ...)). 1 on success, 0 on failure. */
 int svkt_save(const char* path);
 int svkt_export_chrome_json(const char* path);
 uint64_t svkt_new_flow_id(void);

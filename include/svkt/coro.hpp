@@ -36,6 +36,11 @@
 //    only forwards the svkt_* hooks (no fiber, nothing recorded; svkt_fiber() does not exist,
 //    note_wake(handle) is a no-op). FiberScope, like Fiber and Zone, is explicit API and stays
 //    functional (guard it yourself, or use SVKT_FIBER_ZONE, if it must vanish too).
+//    The two settings give YOUR promise_type a different base and layout under the same name, so
+//    every translation unit that uses a TracedPromise-derived type (typically a Task<T> in a shared
+//    header) must agree on SVKT_ENABLED and on the side of SVKT_MIN_COMPILE_LEVEL (<= 1 or > 1):
+//    set them project-wide. Mixing them violates the ODR and corrupts memory (an awaiter compiled
+//    in a stripped TU writes the continuation where the instrumented frame keeps its Fiber).
 //
 //  * svkt::coro::note_wake(fiber_or_handle) — executors call it when posting a coroutine for
 //    resumption (before handing the handle to another thread): it records a flow begin in the
@@ -85,16 +90,18 @@ extern SourceLoc g_coro_lifetime_loc;
 // Manual enter/leave of a fiber on the current thread (see the header comment).
 // The layout and the stores do not depend on NDEBUG (only the assert does), so translation units
 // compiled with and without NDEBUG can share this inline class.
+// The Fiber may be destroyed inside the scope (~Fiber leaves it): the scope then leaves nothing,
+// so an enclosing entered fiber stays entered.
 class FiberScope {
 public:
     explicit FiberScope(Fiber& fiber) noexcept
-        : entered_(detail::fiber_enter(fiber)), thread_(std::this_thread::get_id()) {
+        : entered_(detail::fiber_enter(fiber)), thread_(std::this_thread::get_id()), track_(fiber.track_id()) {
         if (entered_) detail::fiber_resumed(fiber);
     }
     ~FiberScope() {
         assert(thread_ == std::this_thread::get_id() &&
                "svkt::FiberScope destroyed on another thread (spanned a co_await?)");
-        if (entered_) detail::fiber_leave();
+        if (entered_) detail::fiber_leave_scope(track_);
     }
     FiberScope(const FiberScope&) = delete;
     FiberScope& operator=(const FiberScope&) = delete;
@@ -105,6 +112,7 @@ public:
 private:
     bool entered_;
     std::thread::id thread_;
+    uint64_t track_;  // the fiber's (a destroyed Fiber cannot be asked any more)
 };
 
 namespace coro {
@@ -393,8 +401,9 @@ private:
 };
 
 // Whether TracedPromise instruments coroutines in this translation unit (see the header comment).
-// Selected through an alias declaration (not a definition), so translation units built with
-// different switches use different specializations instead of conflicting definitions of one class.
+// Selected through an alias declaration, so svkt's own classes are never defined differently in
+// two translation units. A promise_type derived from TracedPromise is: all translation units that
+// share such a type must use the same setting (header comment).
 #define SVKT_CORO_ON_ \
     ((SVKT_ENABLED) != 0 && ::svkt::detail::level_ge(static_cast<int>(::svkt::Level::Normal), SVKT_MIN_COMPILE_LEVEL))
 

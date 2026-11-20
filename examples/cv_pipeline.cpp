@@ -143,9 +143,13 @@ void camera_main(int cam, Queue<Image>& work) {
             img.acquired = Clock::now();
             {
                 SVKT_ZONE_NAMED(e, "enqueue");
+                // Begin the flow only once the hand-off succeeded: a dropped image would leave an
+                // arrow that ends nowhere. (Zone payloads are written at zone end, so recording the
+                // begin after the push is fine.)
                 img.flow = svkt::new_flow_id();
-                e.flow_begin(img.flow);
-                if (!work.try_push(img)) {
+                if (work.try_push(img)) {
+                    e.flow_begin(img.flow);
+                } else {
                     SVKT_MESSAGEF(svkt::Level::Important, "camera %d: processing queue full, image %llu dropped", cam,
                                   static_cast<unsigned long long>(img.id));
                 }

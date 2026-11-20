@@ -250,7 +250,8 @@ bool Server::start(Global& g) {
         a.host_name = g.host_name;
         a.clock_domain = g.clock_domain;
         try {
-            disc_.start(a, true);
+            // Announced only where the server listens (PROTOCOL 7.1): a loopback bind stays off the network.
+            disc_.start(a, true, announce_interface_for_bind(g.cfg.bind_address));
         } catch (...) {
         }
     }

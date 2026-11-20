@@ -29,7 +29,13 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <sys/mman.h>
+
+#include <cerrno>
 #endif
+
+#include <new>
 
 using namespace svkt::detail;
 namespace rec = svkt::detail::rec;
@@ -368,6 +374,42 @@ TEST_CASE("API before init is safe") {
     CHECK_FALSE(svkt::save("never_written.svkt"));
     svkt::Stats st = svkt::stats();
     CHECK(st.events_written == 0);
+}
+
+namespace {
+// True if [p, p + one page) is no longer mapped.
+bool pages_released(void* p) {
+#if defined(_WIN32)
+    MEMORY_BASIC_INFORMATION mbi{};
+    return VirtualQuery(p, &mbi, sizeof mbi) == sizeof mbi && mbi.State == MEM_FREE;
+#else
+    unsigned char v = 0;
+    return mincore(p, 4096, &v) != 0 && errno == ENOMEM;
+#endif
+}
+void* g_failed_pool = nullptr;
+}  // namespace
+
+TEST_CASE("a failed first init() frees the pool and tables it allocated; a retry does not leak another (LC-6)") {
+    // (The library is still uninitialized afterwards: init() fails before publishing anything.)
+    REQUIRE(G() == nullptr);
+    g_init_test_hook.store(+[](void* pool, size_t) {
+        g_failed_pool = pool;
+        throw std::bad_alloc();  // like a table allocation that throws after the pool was allocated
+    });
+    svkt::Config c;
+    c.enable_server = false;
+    c.enable_discovery = false;
+    c.tiers = {{16u << 20, svkt::Level::Detail}};
+    for (int i = 0; i < 3; ++i) {
+        g_failed_pool = nullptr;
+        CHECK_FALSE(svkt::init(c));
+        REQUIRE(g_failed_pool != nullptr);
+        CHECK(G() == nullptr);
+        CHECK_FALSE(svkt::is_active());
+        CHECK(pages_released(g_failed_pool));  // before the fix the pool stayed committed for good
+    }
+    g_init_test_hook.store(nullptr);
 }
 
 TEST_CASE("PoolMutex: mutual exclusion between application (lock) and bulk (lock_bulk) users") {

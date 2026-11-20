@@ -926,6 +926,58 @@ void bury_locked(Global& g, ThreadSlot& s) noexcept {
     if (g.grave_count < g.grave_cap) ++g.grave_count;
 }
 
+// Renames slot t to `name` (pool lock held: lookup_track and bury_locked read the name under it).
+void apply_name_locked(ThreadSlot& t, const char (&name)[64]) noexcept {
+    std::memcpy(t.name, name, sizeof t.name);
+    t.name[63] = '\0';
+    ++t.name_version;
+    t.name_pending = 0;
+}
+
+// Marks the slot of a thread that has exited Exited and queues it for reuse (pool lock held). The
+// owner's last write (records, seq, the closed-list push of its chunk) happens before this: either
+// the owner itself runs it, or it handed the slot off with a release push that the caller's drain
+// took with an acquire exchange (Streamer::scan_exits relies on it).
+void retire_slot_locked(Global& g, ThreadSlot& t, uint64_t t_exit) noexcept {
+    t.t_exit = t_exit;
+    t.state.store(SlotState::Exited, std::memory_order_relaxed);
+    g.exited_q[(g.exited_head + g.exited_count) % g.max_threads] = t.index;
+    ++g.exited_count;
+    g.slot_epoch.fetch_add(1, std::memory_order_relaxed);
+    g.active_threads.fetch_sub(1, std::memory_order_relaxed);
+}
+
+}  // namespace
+
+void drain_exits_locked(Global& g) noexcept {
+    if (g.fl.exit_pending_head.load(std::memory_order_relaxed) == kNone) return;
+    // Acquire: pairs with the release CAS of every push taken here (pushes continue each other's
+    // release sequence), so the exiting owners' writes (exit_name, records, seq) are visible.
+    uint32_t h = g.fl.exit_pending_head.exchange(kNone, std::memory_order_acquire);
+    // The exit time is sampled here, under the lock, not by the owner before its hand-off: so a
+    // slot retired after an earlier hold (Streamer::start reads hist_ck_ and hist_start_ticks_ in
+    // one hold) has a t_exit above that hold's now(), and one retired before it had its last chunk
+    // drained before it. Later than the real exit by at most the time to the next acquisition.
+    const uint64_t t_exit = now();
+    uint32_t fifo = kNone;  // reversed: hand-off order (slot reuse order follows exit order)
+    while (h != kNone) {
+        ThreadSlot& s = g.slots[h];
+        const uint32_t nx = s.exit_link.load(std::memory_order_relaxed);
+        s.exit_link.store(fifo, std::memory_order_relaxed);
+        fifo = h;
+        h = nx;
+    }
+    while (fifo != kNone) {
+        ThreadSlot& s = g.slots[fifo];
+        fifo = s.exit_link.load(std::memory_order_relaxed);
+        s.exit_link.store(kNone, std::memory_order_relaxed);
+        if (s.name_pending) apply_name_locked(s, s.exit_name);
+        retire_slot_locked(g, s, t_exit);
+    }
+}
+
+namespace {
+
 void on_thread_exit(void* v) {
     ThreadSlot* t = static_cast<ThreadSlot*>(v);
     if (!t) return;
@@ -951,27 +1003,45 @@ void on_thread_exit(void* v) {
     }
     t->cur = &t->ctx;
     if (g_process_exiting.load(std::memory_order_acquire)) return;
-    // Lock-free (TlsDead is set: a recording signal handler cannot re-enter it): the chunk is closed
-    // even if the bounded wait below gives up.
+    // Lock-free (TlsDead is set: a recording signal handler cannot re-enter it).
     close_writing(*g, t);
-    // Bounded wait for the pool lock: during process teardown another thread may have been
-    // killed while holding it; never hang the exit path.
-    std::unique_lock<PoolMutex> lk(g->mu, std::defer_lock);
-    for (int i = 0; !lk.try_lock(); ++i) {
-        if (i > 200000) return;
-        std::this_thread::yield();
+    // Never waits for a busy pool lock (its holder may be descheduled, or during process teardown
+    // killed while holding it): a bounded spin, then the slot is handed off to the next pool-lock
+    // holder (drain_exits_locked), which retires it exactly as below.
+    if (g->mu.try_lock_until(clk::monotonic_ns() + kAppLockSpinNs)) {
+        std::lock_guard<PoolMutex> lk(g->mu, std::adopt_lock);
+        if (t->name_pending) apply_name_locked(*t, tls_pending_name);
+        retire_slot_locked(*g, *t, now());  // t_exit sampled under the lock (Streamer::start)
+        return;
     }
-    t->t_exit = now();
-    t->state.store(SlotState::Exited, std::memory_order_relaxed);
-    g->exited_q[(g->exited_head + g->exited_count) % g->max_threads] = t->index;
-    ++g->exited_count;
-    g->slot_epoch.fetch_add(1, std::memory_order_relaxed);
-    g->active_threads.fetch_sub(1, std::memory_order_relaxed);
+    if (t->name_pending) std::memcpy(t->exit_name, tls_pending_name, sizeof t->exit_name);
+    // Release: everything this thread wrote happens before the drainer's acquire exchange.
+    uint32_t h = g->fl.exit_pending_head.load(std::memory_order_relaxed);
+    do {
+        t->exit_link.store(h, std::memory_order_relaxed);
+    } while (!g->fl.exit_pending_head.compare_exchange_weak(h, t->index, std::memory_order_release,
+                                                            std::memory_order_relaxed));
 }
+
+// How an attach waits for the pool lock.
+//  * Implicit: the first event of a thread, Fiber creation / entry, new_flow_id. Waits like Park
+//    by default; with detail::g_attach_never_waits set it behaves like NoPark.
+//  * Park: explicit setup calls (register_thread, current_slot). PoolMutex::lock(), so the thread
+//    has its slot afterwards.
+//  * NoPark: ~Fiber (emit_fiber_end), whatever the switch: a static Fiber destroyed at DLL detach
+//    must not park on a lock whose holder was killed (DESIGN 1.8 invariant 3).
+enum class AttachWait : uint8_t { Implicit, Park, NoPark };
 
 // count_drop: the caller is about to record an event, which is lost if no slot is obtained
 // (counted in dropped_no_slot, reported as events_dropped_no_chunk).
-ThreadSlot* attach_slow(bool count_drop) noexcept {
+// A non-parking attach spins at most kAppLockSpinNs for the lock. If that fails the attach fails
+// (the caller's event is counted as lost; no seq is consumed, the thread has no track yet) and the
+// thread backs off like rule R2 (tls_app: the thread has no slot, so no chunk switch uses it):
+// until the backoff expires each attempt makes one single try_lock (no spin), so the thread
+// attaches as soon as the lock is free again; the backoff doubles per consecutive failed spin
+// (kAppBackoffMinNs .. kAppBackoffMaxNs). So a descheduled (or, at process exit, killed) lock
+// holder never blocks such an attach.
+ThreadSlot* attach_slow(bool count_drop, AttachWait wait) noexcept {
     if (tls.state == TlsNoSlot) {
         // The table was full when this thread first recorded. Every event is counted as lost, and
         // attaching is retried (one pool-lock acquisition) only once a slot was released since.
@@ -986,7 +1056,19 @@ ThreadSlot* attach_slow(bool count_drop) noexcept {
     if (tls.state != TlsUninit) return nullptr;
     Global* g = G();
     if (!g || g_gate.load(std::memory_order_relaxed) == 0xFF) return nullptr;
+    const bool park = wait == AttachWait::Park ||
+                      (wait == AttachWait::Implicit && !g_attach_never_waits.load(std::memory_order_relaxed));
     tls.state = TlsAttaching;  // reentrant instrumentation (signal handler) during attach is dropped
+    if (!park && tls_app.backoff_until != 0 && clk::monotonic_ns() < tls_app.backoff_until) {
+        // Inside the backoff window: one try, no spin. The lock is released again at once (the
+        // thread name is read below without it), and the attach then spins as usual.
+        if (!g->mu.try_lock()) {
+            tls.state = TlsUninit;
+            if (count_drop) g->dropped_no_slot.fetch_add(1, std::memory_order_relaxed);
+            return nullptr;
+        }
+        g->mu.unlock();
+    }
 
     char name[64];
     if (tls_pending_name[0]) {
@@ -997,11 +1079,25 @@ ThreadSlot* attach_slow(bool count_drop) noexcept {
     }
     const uint64_t tid = os::thread_id();
     if (!name[0]) std::snprintf(name, sizeof name, "thread %llu", static_cast<unsigned long long>(tid));
-    const uint64_t t_now = now();
 
+    if (park) {
+        g->mu.lock();
+    } else if (!g->mu.try_lock_until(clk::monotonic_ns() + kAppLockSpinNs)) {
+        const uint64_t b = std::clamp<uint64_t>(tls_app.backoff * 2, kAppBackoffMinNs, kAppBackoffMaxNs);
+        tls_app.backoff = b;
+        tls_app.backoff_until = clk::monotonic_ns() + b;
+        tls.state = TlsUninit;
+        if (count_drop) g->dropped_no_slot.fetch_add(1, std::memory_order_relaxed);
+        return nullptr;
+    }
+    tls_app.backoff = 0;
+    tls_app.backoff_until = 0;
+    // Sampled under the lock, like t_exit: Streamer::start's rule "t_create >= hist_start_ticks_
+    // means started after the history snapshot" needs it (a waiting attach may span that hold).
+    const uint64_t t_now = now();
     ThreadSlot* t = nullptr;
     {
-        std::lock_guard<PoolMutex> lk(g->mu);
+        std::lock_guard<PoolMutex> lk(g->mu, std::adopt_lock);
         uint32_t idx = kNone;
         if (g->next_unused < g->max_threads) {
             idx = g->next_unused++;
@@ -1022,6 +1118,7 @@ ThreadSlot* attach_slow(bool count_drop) noexcept {
         const uint64_t track = make_thread_track(idx, t->generation);
         t->seq = 0;
         t->in_write = 0;
+        t->name_pending = 0;
         t->ctx_sp = 0;
         t->cur = &t->ctx;
         ctx_reset(&t->ctx, track);
@@ -1060,13 +1157,13 @@ ThreadSlot* attach_slow(bool count_drop) noexcept {
 SVKT_HOT_INLINE ThreadSlot* slot_or_attach() noexcept {
     ThreadSlot* t = tls.slot;
     if (t) return t;
-    return attach_slow(true);
+    return attach_slow(true, AttachWait::Implicit);
 }
-// For everything else (fiber creation/enter, register_thread, ...).
+// For everything else (fiber creation/enter, ...).
 inline ThreadSlot* slot_or_attach_quiet() noexcept {
     ThreadSlot* t = tls.slot;
     if (t) return t;
-    return attach_slow(false);
+    return attach_slow(false, AttachWait::Implicit);
 }
 
 // Chunk handoff (lock-free in the common case, see switch_chunk_impl). Called inside the
@@ -1076,6 +1173,10 @@ SVKT_NOINLINE bool switch_chunk(Global& g, ThreadSlot* t) noexcept {
     if (t->exit_hook_lost.load(std::memory_order_relaxed)) {
         t->exit_hook_lost.store(false, std::memory_order_relaxed);
         os::arm_thread_exit_hook(t);  // re-register the exit notification on the current fiber
+    }
+    if (t->name_pending && g.mu.try_lock()) {  // a deferred set_thread_name (one try, no spin)
+        std::lock_guard<PoolMutex> lk(g.mu, std::adopt_lock);
+        apply_name_locked(*t, tls_pending_name);
     }
     const uint64_t t0 = now();
     const bool ok = switch_chunk_impl(g, t);
@@ -1324,7 +1425,10 @@ SVKT_HOT_INLINE void end_common(ZoneState& z, const uint8_t* pl, uint32_t pl_len
 
 }  // namespace
 
-ThreadSlot* current_slot() noexcept { return slot_or_attach_quiet(); }
+ThreadSlot* current_slot() noexcept {
+    ThreadSlot* t = tls.slot;
+    return t ? t : attach_slow(false, AttachWait::Park);  // explicit (tests, tools), like register_thread
+}
 
 // ---------------------------------------------------------------------------------------
 // Hot-path entry points
@@ -1567,8 +1671,10 @@ void emit_fiber_end(Global& g, Context* c, uint32_t entry, uint64_t track, uint6
     const uint8_t seen = c->levels_seen.load(std::memory_order_relaxed);
     // inactive, fork child, after shutdown() / at_exit_handler: nothing is recorded
     if (!seen || g_gate.load(std::memory_order_relaxed) == 0xFF) return;
-    // (may attach a slot for a thread that only destroys fibers, like Fiber::create)
-    ThreadSlot* t = slot_or_attach_quiet();
+    // (may attach a slot for a thread that only destroys fibers, like Fiber::create; never parks,
+    // whatever g_attach_never_waits says: DESIGN 1.8 invariant 3)
+    ThreadSlot* t = tls.slot;
+    if (!t) t = attach_slow(false, AttachWait::NoPark);
     if (!t) {
         g.fiber_meta_lost.fetch_add(1, std::memory_order_relaxed);
         return;
@@ -1776,6 +1882,18 @@ void fiber_leave() noexcept {
         emit(t, proto::Rec::FiberSlice, proto::kLevelNormal, 0, clamp_depth(zombies[i].depth), 0, 0, zb, 24, nullptr,
              0);
     }
+}
+
+// FiberScope's leave: only if the innermost frame is still the scope's fiber. A Fiber destroyed
+// while entered (inside its scope) was already left by ~Fiber (fiber_destroyed: an ordinary leave,
+// or a zombie popped with the frame above it), and the top frame then belongs to an enclosing
+// fiber that must stay entered. Compared by track: a table Context is reused by later fibers.
+void fiber_leave_scope(uint64_t fiber_track) noexcept {
+    ThreadSlot* t = tls.slot;
+    if (!t || t->ctx_sp == 0) return;
+    const ThreadSlot::CtxFrame& f = t->ctx_stack[t->ctx_sp - 1];
+    if (f.fiber == nullptr || f.fiber_track != fiber_track) return;
+    fiber_leave();
 }
 
 void fiber_destroyed(Context* c) noexcept {
@@ -2040,7 +2158,10 @@ void service_main(Global* g) {
         late_ms.add(m0, m0 > intended ? static_cast<double>(m0 - intended) / 1e6 : 0.0);
         const bool need = g->svc_need.exchange(false, std::memory_order_relaxed);
         const uint64_t sw = g->switch_count.load(std::memory_order_relaxed);
-        const uint64_t dsw = sw - last_switches;
+        // reset_slow_path_stats() (benchmarks, tests) may have zeroed the counter since the last
+        // pass: count from 0 then, instead of an unsigned wrap that would read as an astronomical
+        // rate and pin the headroom at its cap and the period at 1 ms for the ~10 s peak memory.
+        const uint64_t dsw = sw >= last_switches ? sw - last_switches : sw;
         last_switches = sw;
         const uint64_t el = m0 > last_wake ? m0 - last_wake : 1;
         last_wake = m0;
@@ -2138,16 +2259,9 @@ bool stop_service(Global* g, int timeout_ms) {
     return false;
 }
 
-#if defined(_WIN32)
-// Frees everything init() allocated (see at_exit_handler). Nothing may use g afterwards.
-void release_global(Global* g) noexcept {
-    g_global.store(nullptr, std::memory_order_release);
-    // The calling thread runs the rest of the module's teardown (static destructors, later atexit
-    // entries), which may still end zones or destroy fibers and coroutine frames: it must not use
-    // its slot (freed below) any more. Every entry point then finds no slot and no Global, and
-    // TlsDead keeps it from attaching again.
-    tls.slot = nullptr;
-    tls.state = TlsDead;
+// Frees the pool, the tables and g itself (any of them may still be null). Only for a Global that
+// no other thread can reach: never published (a failed first init()), or released (below).
+void free_global(Global* g) noexcept {
     os::free_pages(g->pool, g->pool_bytes);
     delete[] g->chunks;
     delete[] g->slots;
@@ -2158,6 +2272,19 @@ void release_global(Global* g) noexcept {
     delete[] g->locs.entries;
     delete[] g->locs.arena;
     delete g;
+}
+
+#if defined(_WIN32)
+// Frees everything init() allocated (see at_exit_handler). Nothing may use g afterwards.
+void release_global(Global* g) noexcept {
+    g_global.store(nullptr, std::memory_order_release);
+    // The calling thread runs the rest of the module's teardown (static destructors, later atexit
+    // entries), which may still end zones or destroy fibers and coroutine frames: it must not use
+    // its slot (freed below) any more. Every entry point then finds no slot and no Global, and
+    // TlsDead keeps it from attaching again.
+    tls.slot = nullptr;
+    tls.state = TlsDead;
+    free_global(g);
 }
 #endif
 
@@ -2344,12 +2471,18 @@ bool init(const Config& cfg_in) {
             g->tiers[k].min_level = static_cast<uint8_t>(cfg.tiers[k].min_level);
             total += b;
         }
-        if (total >= 0xFFFFFFF0ull) return false;
+        if (total >= 0xFFFFFFF0ull) {
+            free_global(g);  // never published: no other thread can hold it
+            return false;
+        }
         g->nchunks = static_cast<uint32_t>(total);
         g->reserve = cfg.reserve_chunks;
         g->pool_bytes = static_cast<size_t>(total) * cfg.chunk_size;
         g->pool = static_cast<uint8_t*>(os::alloc_pages(g->pool_bytes));
-        if (!g->pool) return false;
+        if (!g->pool) {
+            free_global(g);
+            return false;
+        }
         std::memset(g->pool, 0, g->pool_bytes);  // write-touch every page now (no faults later)
         if (cfg.lock_memory) g->memory_locked = os::lock_pages(g->pool, g->pool_bytes);
 
@@ -2359,7 +2492,16 @@ bool init(const Config& cfg_in) {
             g->chunks[i].link.store(i + 1 < g->nchunks ? i + 1 : kNone, std::memory_order_relaxed);
         g->fl.free_head.store(0, std::memory_order_relaxed);
         g->fl.free_count.store(g->nchunks, std::memory_order_relaxed);
-        g->mu.set_acquire_hook([](void* p) noexcept { drain_closed_locked(*static_cast<Global*>(p)); }, g);
+        g->mu.set_acquire_hook(
+            [](void* p) noexcept {
+                Global& gg = *static_cast<Global*>(p);
+                // Exits first: their acquire makes each handed-off thread's closed-list push (made
+                // before its hand-off) visible to the closed-list drain that follows, so a holder
+                // never sees a slot Exited whose last chunk is not yet in the tier-0 FIFO.
+                drain_exits_locked(gg);
+                drain_closed_locked(gg);
+            },
+            g);
 
         g->max_threads = cfg.max_threads;
         g->slots = new ThreadSlot[g->max_threads];
@@ -2390,8 +2532,13 @@ bool init(const Config& cfg_in) {
         g->locs.entries = new LocEntry[g->locs.cap];
         g->locs.arena_cap = 4u << 20;
         g->locs.arena = new char[g->locs.arena_cap];
+        if (void (*hook)(void*, size_t) = g_init_test_hook.load(std::memory_order_acquire))
+            hook(g->pool, g->pool_bytes);
     } catch (...) {
-        return false;  // g leaked deliberately (never destroyed)
+        // Not published yet (g_global is stored below): no other thread can hold g, so the pool
+        // (write-touched, possibly locked) and the tables are freed and a retry does not leak them.
+        free_global(g);
+        return false;
     }
 
     // Clocks
@@ -2466,22 +2613,30 @@ void set_thread_name(std::string_view name) {
     ThreadSlot* t = tls.slot;
     Global* g = G();
     if (t && g) {
-        std::lock_guard<PoolMutex> lk(g->mu);
-        std::memcpy(t->name, buf, sizeof buf);
-        ++t->name_version;
+        // Never parks: if the pool lock stays busy for kAppLockSpinNs, the rename is deferred to
+        // this thread's next chunk switch or its exit (tls_pending_name holds the newest name).
+        if (g->mu.try_lock_until(clk::monotonic_ns() + kAppLockSpinNs)) {
+            std::lock_guard<PoolMutex> lk(g->mu, std::adopt_lock);
+            apply_name_locked(*t, tls_pending_name);
+        } else {
+            t->name_pending = 1;
+        }
     }
 }
 
 void register_thread(std::string_view name) {
     if (!name.empty()) set_thread_name(name);
-    (void)slot_or_attach_quiet();
+    // An explicit setup call: always waits for the pool lock (lock()), also with
+    // g_attach_never_waits set, so the thread has its slot afterwards.
+    if (!tls.slot) (void)attach_slow(false, AttachWait::Park);
 }
 
 uint64_t new_flow_id() {
     static std::atomic<uint64_t> fallback{0};
     uint64_t counter;
     ThreadSlot* t = tls.slot;
-    if (!t && tls.state == TlsUninit && G() && g_gate.load(std::memory_order_relaxed) != 0xFF) t = attach_slow(false);
+    if (!t && tls.state == TlsUninit && G() && g_gate.load(std::memory_order_relaxed) != 0xFF)
+        t = attach_slow(false, AttachWait::Implicit);
     if (t) {
         counter = (static_cast<uint64_t>(t->index) << 40) | ((++t->flow_local) & ((1ull << 40) - 1));
     } else {

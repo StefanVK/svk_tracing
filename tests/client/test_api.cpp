@@ -958,6 +958,89 @@ TEST_CASE("a fiber destroyed while entered on this thread is left (innermost, be
     CHECK(s_below->t1 >= s_live->t1);
 }
 
+TEST_CASE("a FiberScope whose Fiber is destroyed inside it leaves the enclosing fiber entered") {
+    // ~Fiber leaves a fiber entered on this thread; the scope's own leave must then not pop the
+    // enclosing fiber's frame (its zones would land on the thread track and its ownership be released
+    // while its scope still believes it is entered).
+    ensure_init();
+    svkt::register_thread("scope-dead-fiber-main");
+    const uint64_t main_track = svkt::detail::current_track();
+    REQUIRE(main_track != 0);
+    svkt::Fiber outer("scope outer");
+    const uint64_t outer_track = outer.track_id();
+    uint64_t inner_track = 0;
+    {
+        svkt::FiberScope so(outer);
+        REQUIRE(so.entered());
+        {
+            // innermost: ~Fiber does an ordinary leave
+            auto inner = std::make_unique<svkt::Fiber>("scope inner, destroyed inside");
+            inner_track = inner->track_id();
+            svkt::FiberScope s(*inner);
+            REQUIRE(s.entered());
+            CHECK(svkt::detail::current_track() == inner_track);
+            {
+                SVKT_ZONE("in_scope_inner");
+            }
+            inner.reset();
+            CHECK(svkt::detail::current_track() == outer_track);
+        }
+        CHECK(svkt::detail::current_track() == outer_track);
+        {
+            SVKT_ZONE("after_scope_inner");
+        }
+        bool other = true;  // still owned by this thread
+        std::thread([&] {
+            other = svkt::detail::fiber_enter(outer);
+            if (other) svkt::detail::fiber_leave();
+        }).join();
+        CHECK_FALSE(other);
+        {
+            // below another entered fiber: a zombie frame, popped with the frame above it
+            auto below = std::make_unique<svkt::Fiber>("scope below, destroyed inside");
+            svkt::FiberScope sb(*below);
+            REQUIRE(sb.entered());
+            {
+                svkt::Fiber above("scope above");
+                svkt::FiberScope sa(above);
+                REQUIRE(sa.entered());
+                below.reset();
+                CHECK(svkt::detail::current_track() == above.track_id());
+            }
+            CHECK(svkt::detail::current_track() == outer_track);
+        }
+        CHECK(svkt::detail::current_track() == outer_track);
+        {
+            SVKT_ZONE("after_scope_below");
+        }
+    }
+    CHECK(svkt::detail::current_track() == main_track);
+    {
+        SVKT_ZONE("after_scope_outer");
+    }
+    File f = save_and_load("scope_dead_fiber.svkt");
+    check_clean(f);
+    auto in = zones_named(f, "in_scope_inner");
+    auto a1 = zones_named(f, "after_scope_inner");
+    auto a2 = zones_named(f, "after_scope_below");
+    auto a3 = zones_named(f, "after_scope_outer");
+    REQUIRE(in.size() == 1);
+    REQUIRE(a1.size() == 1);
+    REQUIRE(a2.size() == 1);
+    REQUIRE(a3.size() == 1);
+    CHECK(in[0]->track == inner_track);
+    CHECK(a1[0]->track == outer_track);
+    CHECK(a2[0]->track == outer_track);
+    CHECK(a3[0]->track == main_track);
+    // one slice of the outer fiber, spanning both inner scopes
+    std::vector<const Slice*> slices;
+    for (const auto& s : f.slices)
+        if (s.fiber == outer_track) slices.push_back(&s);
+    REQUIRE(slices.size() == 1);
+    CHECK(slices[0]->t0 <= a1[0]->t0);
+    CHECK(slices[0]->t1 >= a2[0]->t1);
+}
+
 #if defined(_WIN32)
 namespace {
 LPVOID g_wf_primary = nullptr;

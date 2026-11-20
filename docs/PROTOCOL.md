@@ -359,7 +359,13 @@ tracks carry `FiberSlice` records for the intervals they executed each fiber.
 
 Producers (if enabled) send an announcement every second to IPv4 multicast
 group **239.255.47.73**, UDP port **47473**, TTL 1, `IP_MULTICAST_LOOP` on, on
-every up interface (`IP_MULTICAST_IF`):
+every up interface the producer listens on (`IP_MULTICAST_IF`): all of them for
+a server bound to 0.0.0.0, only the loopback interface (127.0.0.1) for a
+loopback bind address, only that interface for any other specific address
+(nothing is sent if that interface cannot be selected, never on the default
+route; a listener on a specific IPv6 address, possible in the Python client, is
+not announced here). A producer restricted to loopback is thus not announced on
+the network (local consumers still find it here and through the registry, 7.2).
 
 ```
 "SVKTANN1" (8 bytes) · u16 protocol_version · u16 tcp_port · u32 pid ·
