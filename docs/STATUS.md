@@ -1,32 +1,397 @@
-# SVKT status after review round 5
+# SVKT status (updated 2026-11-20)
 
-Written at the end of round 5 (round 5 was cut short; committed
-as 487615b). Toolchain update 2026-11-15: see section 8. Related zones (viewer feature,
-branch `related-flows`, 2026-11-16): section 9. Fiber groups in the viewer (2026-11-16):
-section 10. Arrange tracks by flow (2026-11-17): section 11. Wall-clock date and time (2026-11-17):
-section 12. Track filter by name (2026-11-17): section 13. Hide idle tracks (2026-11-17): section 14.
-Focus on arranged tracks (2026-11-17): section 15. Read this first in a new session.
+State: `master` is at ac11088 (2026-11-19, CI green). The branch `polish-2026-11-19` holds review
+round 6 (a review of every component, a fix round, an adversarial re-review and a second fix
+round), uncommitted when this was written. Everything described as "fixed" in the change log of
+2026-11-20 is in that working tree. Evidence levels are stated per fact: "verified" names the
+platform and the tree; anything not named was not run.
 
-## 1. What exists
+Map: **Verification of the final tree** (filled in after the last runs) / 1 open items /
+2 open decisions for the user / 3 how to run things / 4 what exists and review history /
+5 baselines (benchmarks, sanitizers, stress, with dates) / 6 change log, newest first /
+7 possible follow-ups (viewer). Numbers of open items and decisions are cited from other files
+(`ci.yml`, the soak skill): keep them stable; a closed entry stays as a one-line entry.
 
-* `src/client` (`svkt`): C++20 instrumentation library: shared chunk pool with 3 tiers
-  (demotion by level), lock-free chunk handoff, streaming server (TCP, loopback by default),
-  snapshots/saves (`.svkt`, Chrome JSON), fibers/coroutines (`svkt/coro.hpp`), C API.
+## Verification of the final tree
+
+Final tree = ac11088 plus the uncommitted working tree of `polish-2026-11-19` after both fix rounds
+(79 files), 2026-11-20:
+
+* Windows 11, MSVC 19.52 (VS 2026), Release, full tree in `build/vs2026`: 0 warnings outside
+  `_deps`; ctest 26/26 (serial); Python 3.11: 117 tests OK (5 skipped). clang-format 22 reports
+  nothing to change in the touched C/C++ files.
+* Docker (Ubuntu 24.04, g++ 13.3, Python 3.12), `docker/ci.sh` on the working tree: build
+  warning-clean, ctest 25/25, Python 117 tests OK (2 skipped), viewer selftest PASS, benchmark
+  ran, `CI OK`.
+* WSL Ubuntu 22.04, g++-11 Release, `taskset -c 0-3 svkt_stress --seconds=20 --hook`: 5 of 5 runs
+  `fails=0` (1026-1619 holes per run before round 6; 57 / 0 / 0 after the first fix round).
+* `svkt_bench --quick`, Windows, 3 runs on the idle machine, after the CONC-2 fix (item 15): static
+  zone 22.5-22.8 ns, named zone + 2 args 37.8-39.7 ns, dyn-named zone + 2 args 46.3-47.9 ns;
+  4 writers with background demotion p99.99 419 / 839 / 719 ns, 0 events > 1 ms; with a
+  concurrent save p99.99 1.2 / 1.4 / 1.1 us, 0 events > 1 ms. The self-recycle column is no
+  longer always 0 (0-636 per 3904 chunk switches in the latency runs, max switch 0.8-26 us;
+  8-thread throughput: 0 / 0 / 739 dropped events, accounted): this is the adaptive headroom the
+  benchmark could not show before the fix. One Docker run: self-recycled 311 / 854 / 0.
+* Sanitizers: run on the tree after the FIRST fix round only (WSL, TSan g++-12 with
+  `setarch x86_64 -R`, ASan + UBSan g++-11): client ctest and `svkt_stress --seconds=60`, 0
+  reports with a frame in `src/` or `include/` (harness-only LSan report in `pure_writer`). The
+  one TSan failure of that tree (`slow consumer: Dropped with exact accounting`, 4 of 4) was
+  caused by the non-parking attach and passed 3 of 3 under TSan with the second-round core
+  patch. **Not rerun on the final tree:** the full TSan / ASan suites.
+* Not verified at all: the hosted GitHub Actions run (nothing is pushed; the `ci.yml` edits are
+  only parsed), the soak (`tests/soak` compile-checked only), VS 2022, the viewer changes by
+  hand (headless tests and screenshots only), `svkt_stress` on Windows with the final merged
+  tree (the snapshot fixer's own tree: 9 of 10 runs clean, 1 run with 4 holes, item 10).
+
+## 1. Open items
+
+1. **Round-5 concurrency verification: partly done.** Done in round 6 (2026-11-19/20): an
+   adversarial read of the chunk pool, the recording path and the attach / exit code, and a
+   re-review of the fixes. No defect in the lock-free hand-off, memory orders, lock policy or
+   writer-side accounting; the defects found were in the snapshot (item 10) and the attach path.
+   Not done: an adversarial review of `streamer.cpp` and the fiber-metadata code, and the
+   contention re-soak (`tests/soak`, 4 constrained CPUs + hogs, 20+ min) of the chunk switch
+   and fiber-metadata code. Results of the two 16-minute `svkt_stress` runs of round 5 (TSan and
+   ASan, 12 writers + 3 mixed + 4 fiber workers, 100-chunk pool; the logs were in
+   `build/r5-verify-concurrency`, which may be deleted, see decision 22): 0 ThreadSanitizer
+   warnings, 0 ASan/UBSan reports in the library, the only LSan report is the harness' own
+   vector in `pure_writer` (`stress.cpp`); the silent-hole check of item 10 failed in both (TSan
+   1 hole, ASan about 13.6k).
+2. closed 2026-11-20: the coroutines example fix (2026-11-17) is confirmed on the hosted Linux
+   runner (7 consecutive green runs with `svkt_example_coroutines_flows` in the set), and the
+   same post-inside-the-`FiberScope` pattern in `tests/soak/fm_soak.cpp` / `soak_app.cpp`
+   (`LegacyConnection`) is fixed the same way. Compile-checked only: not soak-run.
+3. **R5-HP-2 residual: burst-after-idle self-recycles.** Writers never wake the polled service,
+   so the first poll can come up to 16 ms after a burst starts. The threshold is lower than the
+   old "~11 chunks/ms": that figure assumes the headroom is at its cap (pool/16). The peak
+   memory is 10 s, so after more than 10 s of low rate the headroom target is 0 and the free
+   stack sits at the reserve (16 chunks): bursts above about 1 chunk/ms (~32 MB/s) self-recycle
+   for their first 16 ms. Options: a longer peak memory (ten 60 s buckets), a larger default
+   reserve, a shorter idle poll cap (16 -> 4 ms). The earlier measurements were biased by the
+   CONC-2 bug (item 15). Needs decision 2 / 4.
+4. R2 residual: single tries in the backoff window do not register as waiters, so a bulk user
+   making a long run of short holds can win most of them. A time-bounded "app in backoff" hint
+   for `lock_bulk` is proposed, unimplemented; it needs clear-on-success and measurement with
+   `svkt_switch_latency --hold-ms 50 --hogs 4 --cpus 4` after item 15.
+5. Thread attach / rename / exit under the pool lock (DESIGN 1.2, 1.3). **5a not closed in the
+   default configuration:** the first event of a thread, Fiber create / enter and `new_flow_id`
+   still wait with `PoolMutex::lock()` (the HEAD behaviour). A non-parking attach exists as an
+   internal opt-in switch (`detail::g_attach_never_waits`); it was made non-default because
+   under 16x parallel load whole short-lived threads were lost (test_api 'many short-lived
+   threads': 40 of 192 runs) and because records were lost without a Dropped range under TSan
+   (see decision 10). `register_thread` / `current_slot` always wait. closed 2026-11-20: **5b**
+   (`set_thread_name` spins at most 50 us, then defers the rename to the next chunk switch or the
+   thread's exit) and **5c** (thread exit spins at most 50 us, then hands the slot to the next
+   pool-lock holder through a lock-free list; the 200000x yield loop and the give-up path that
+   leaked the slot are gone). Remaining `lock()` users: thread attach (as above),
+   `flush_current_thread` (tests), `atfork_prepare`. After a hand-off, lock-free readers
+   (`stats().threads`, snapshot open zones) see the slot Active until the next pool-lock
+   acquisition (the service takes one per pass, <= 16 ms).
+6. closed 2026-11-20: `BlockSeries` (instants, messages, frame marks, counter samples) now carries
+   the ingest epoch in former padding (sizes unchanged, `static_assert`s): tolerance dedupe only
+   across epochs, exact copies dropped in any epoch (as for flows). Messages and frame marks keep
+   16 bits of the epoch.
+7. Producer may lose a FiberEnd (no slot / no chunk: `fiber_meta_lost`; under pool overload also
+   mid-demotion or with a younger tier's dropped chunk, DESIGN 1.8 residual 5); cross-thread
+   fiber destruction has a small skew residual (0% idle, ~1.3% under heavy WSL contention). The
+   fibermeta CI flake (`same_thread_orphans` 1-2 per run on the hosted Windows runner) was
+   fixed in d95554b by relaxing the test's accounting after overload losses: a test change, not
+   a library change. closed 2026-11-20: a static `Fiber` destroyed at DLL detach no longer
+   takes `PoolMutex::lock()` (`~Fiber` attaches without ever parking, counts `fiber_meta_lost`),
+   covered by a `test_pool` test; a real DLL-detach scenario with a killed lock holder is still
+   untested.
+8. One tracer per DLL/process image (separate copies of the library in two DLLs are not
+   supported); Windows concurrent-save tail latency (a save while the app runs shows in the
+   p99.9 of the writer threads on the same cores). Unchanged.
+9. macOS untested; no native-Linux hardware numbers (every Linux number so far is from the WSL2
+   VM). GitHub Actions (ubuntu-24.04, g++ 13, Ninja) runs the non-integration tests on every
+   push; the Docker image (Ubuntu 24.04, g++ 13.3, CMake 3.28, Python 3.12) runs `docker/ci.sh`.
+10. **Stress harness "silent holes": root cause found and mostly fixed; a residual remains.**
+    Not a harness problem: `take_snapshot` over-claimed `TierCoverage`. Fixed 2026-11-20 in three
+    steps (DESIGN 1.5): (a) CONC-1: the copies of the threads' writing chunks (taken before tier 0
+    is listed) are aged like tier-0 FIFO copies; (b) CIO-R1: those copies are placed by where
+    their source chunk is at the listing (recycled, or moved whole into tier 1 with an unchanged
+    generation), read under the pool lock; (c) a copy aged into tier k >= 1 is aged again when a
+    tier-k copy fails (before, only the tier's own FIFO copies were); copies whose source moved
+    whole past tier k are marked stale like recycled ones (reasoning only, no dedicated test).
+    Regression tests in `test_tiers.cpp` (3 cases, each fails without its fix: 8, 25 and 39
+    over-claims). Evidence: Windows `svkt_stress --seconds=10 --hook` holes=0 in 3 of 3 runs
+    (about 500 before) after step (a); after (b) + (c) 9 of 10 runs clean and 1 run with 4 holes
+    (level-1 records inside tier-1 coverage, both neighbours from the tier-2 demotion-chunk copy,
+    `tier_order_inversions=3`), not root-caused. WSL, merged tree before (b) + (c):
+    `--seconds=20 --hook` 57 / 0 / 0 holes in 3 runs (1026-1619 per run before step (a)); the
+    pattern of the 57 is the one fixed in (c); WSL on the final tree: 5 of 5 runs `fails=0`. Also
+    unexplained and only seen in old WSL logs without `--hook`: about 20% of the old FAIL lines
+    had the unaccounted seq always one before the next chunk's first record (possibly the
+    harness' drop log). `fiber_orphans` 4-5 per run in the cross-thread fiber test is the
+    documented skew residual (item 7). Repro: `svkt_stress --seconds=10 --hook` (tests/stress);
+    see decision 26.
+11. closed 2026-11-20: the Python client has no chunk pool and so no `events_dropped_no_chunk`
+    counterpart: by design and documented in `python/README.md` ("Shared tiers"); its losses are
+    `events_dropped_stream` / Dropped messages and tier discarded / aged_out / `TierCoverage`.
+12. **g++ 13 latency observations (Docker, 2026-11-15), partly answered.** Answered 2026-11-20:
+    g++ 13.3 does not need `-fno-tree-slp-vectorize` (5 interleaved runs, 'named zone + 2 args'
+    min 47.5 ns without vs 47.2 ns with the flag; the line is simply about 47 ns at its best and
+    noisy); the `VERSION_LESS 12` gate stays. Still unexplained, not reproduced reliably: (a) the
+    R2 test "chunk switch never waits for a descheduled pool-lock holder" failed once in 3 full
+    container runs (one emit of 8.76 ms against the 5 ms gate; 30 isolated reruns passed) and
+    once in 2026-11-17's container run (10.7 ms); it has not failed in the hosted-runner runs;
+    (b) `svkt_switch_latency --seconds 20 --hold-ms 50 --hogs 4 --cpus 4 --oncpu`: in the
+    container the worst > 1 ms event had 2.3-8.1 ms on-CPU in 4 of 5 runs, on WSL (g++-11, same
+    VM, back to back) 28 us, 59 us and 1.35 ms in 3 runs; inside a Hyper-V VM on-CPU time can
+    include host preemption (steal time reads 0), so native Linux or a profiler is needed;
+    (c) both environments showed 54-99 events > 1 ms per 20 s run against <= 2 at the round-5
+    baseline (a noisier host does not explain (b)).
+13. **Client clock mapper precision.** `clk::Mapper::to_ns` (`src/client/clock.cpp`) computes
+    `double(t) - double(a.ticks)` after an integer base, so raw TSC values above 2^53 (about 34
+    days at 3 GHz) lose precision before the subtraction. The reader (`ClockMap`) was fixed to
+    keep the base in integers (RD-3); Python is exact. Not fixed.
+14. **Reader: live spans ignore the stream level (RD-4, deferred).** A live span counts as full
+    detail even when the viewer set a stream level through `SetStreamLevel`, so a later
+    connection's `TierCoverage` for that time is discarded. Plan (all in `src/reader`): the
+    connection records the applied level (`ConnectionStatus::stream_level`), `Stream::live_spans_`
+    carries a level, `on_tier_coverage` keeps pieces inside a filtered span with
+    `min_level = min(piece.min_level, L)`; test with a manual source and a test-only level
+    setter. See decision 20.
+15. **Benchmark numbers need re-measuring.** `reset_slow_path_stats()` underflowed the service's
+    switch-rate reading (CONC-2, fixed 2026-11-20), pinning the headroom at pool/16 and the poll
+    at 1 ms for about 10 s after every reset. Every benchmark that calls the reset (`svkt_bench`,
+    `svkt_switch_latency`, stress throughput and drain-cost harnesses, `test_pool`) ran that
+    way, so the self-recycle figures (R5-HP-2 "1500-2650 -> 0", item 3's "0-620 per run") and
+    the README / DESIGN numbers derived from them are biased. The README performance numbers are
+    also from MSVC 19.38 / g++-11 and not re-measured since 2026-11-15 (the dev compiler is now
+    MSVC 19.52); DESIGN 1.3 carries a caveat. Needs an idle machine.
+16. `CounterSeries` whole-series `min_` / `max_` is recomputed after an eviction only when some
+    block is dirty, so the y-range can still include evicted extremes (wider range, not wrong
+    data). Older than round 6; the per-block summaries were fixed (RD-5).
+17. **CI and test coverage gaps.** CI covers MSVC and g++ only: the macro header was checked with
+    clang 14/15/18 and g++ 11/12/13 by hand (WSL / Docker), not in CI. CI does not run the
+    minimum Python version (`requires-python >= 3.8`; Linux CI is 3.12; Python 3.8 was run only
+    locally on Windows, 3.10 was not run in the second fix round). `viewer_selftest` is excluded
+    on the hosted Windows runner (no OpenGL; whether Mesa llvmpipe would work there is
+    untested). Hosted-run effects of the 2026-11-20 `ci.yml` edits (item 18) are unconfirmed.
+18. **Small leftovers** (each a few minutes): the `ci.yml` header still says the Windows ctest
+    step takes "about 3 min" (about 5 min, the job 10-13 min); the Dockerfile installs `clang`,
+    `python3-pip`, `mesa-utils` that nothing uses, and the CI Linux job installs three Wayland
+    packages although GLFW is built X11-only (try dropping them); the README Linux apt list is
+    shorter than the CI list and untested; the viewer help row 'F / L / G / Z / Esc' says "clear"
+    where Esc clears both the range and the selection; README line 412 (roadmap) still says
+    "more client languages on top of the C API" (see decision 16); the one library `fprintf` to
+    stderr (`server.cpp`, "streaming server not started: ...") is undocumented; a fixture
+    `.svkt` under `tests/` would be dropped by `.dockerignore` (add `!tests/**/fixtures/*.svkt`);
+    `.vscode/` is not in `.gitignore` on purpose.
+19. **Not verified on the final tree** (see "Verification of the final tree" for what ran):
+    the full TSan / ASan suites after the second fix round, the soak, the hosted GitHub Actions
+    run, and by hand in the viewer:
+    clicking a name in the related list, Z / toolbar / View menu with follow live in a live
+    session, the ruler at the deepest zoom-out with a wall-clock axis, tooltips, a live session
+    with the user's real trace. Unidentified wall-time or single-assertion failures seen once
+    under parallel load, not repeated: test_unit 'ServiceTimer: sub-millisecond waits' (430
+    ms against a 120 ms gate), one `svkt_client_pool_tests` run in 38, one `svkt_viewer_tests` run
+    in 16.
+
+## 2. Open decisions for the user
+
+Defaults to confirm or change. Each line: what is done now /
+the alternative.
+
+1. **Overload behaviour: drop vs wait.** A producer that cannot get trace memory within ~50-100
+   us drops the event (accounted: seq gap, `events_dropped_no_chunk`, `Dropped` ranges) and backs
+   off 0.2-2 ms, instead of ever waiting for another thread; ~16% drops during a 200 ms
+   lock-holder stall in the harness (0.0005-0.01% at saturation). "Never lose, sometimes
+   stall": the spin budget and the backoff are the knobs. The thread-attach path is the one
+   exception, see decision 10.
+2. **Defaults for pool/tier sizes**: tiers 64/16/8 MiB, a reserve of 16 chunks plus a dynamic
+   headroom capped at pool/16 taken from tier 0. Too small for a 4-camera high-rate system?
+   The headroom cap and the 10 s peak memory drive open item 3.
+3. **Fiber-metadata retention**: names / parents / ends are stored in trace memory as a
+   FiberEnd record per fiber that recorded anything (64 B per fiber per tier with data;
+   ~2-3% / 7% / 11-16% of tiers 0/1/2 at 3100 fibers/s, 5.5% / 20% of tiers 0/1 for tiny
+   coroutines; +6 ns per fiber without records, +35-50 ns with); `max_fibers` (4096) bounds only
+   alive fibers. Accept, or make FiberEnd optional / sampled?
+4. **Service thread is polled, never woken** (1-16 ms adaptive, 62 idle passes/s): no syscall on
+   the app path, ~0.6% of a core idle, and open item 3.
+5. **API shape**: macros (`SVKT_ZONE...`), `svkt::Fiber` / `FiberScope` / `coro::TracedPromise`,
+   levels, `Config` fields, C API. No change was made for this; decide after trying it in your
+   application. Round 6 raised the macro-semantics questions of decisions 23 and 24.
+6. **Coroutine-name retention**: fibers keep names only while a record (or the table) holds
+   them; a fiber whose only data aged out of all tiers disappears (by design).
+7. **Python parity**: the Python client is a reference / secondary implementation; do you
+   need production-grade performance? Parity bugs found in round 6 are fixed (fiber zone
+   ownership, Chrome export args, flows before `init`, fork). See also decision 18.
+8. **GCC < 12 workaround**: `core.cpp` is compiled with `-fno-tree-slp-vectorize` only for GCC
+   < 12 (a 10 ns regression there); measured 2026-11-20 on g++ 13.3 that the flag gives
+   nothing. Confirm the gate.
+9. **Network exposure**: `Config::bind_address` defaults to `0.0.0.0` (all interfaces), the
+   stream is unauthenticated, multicast discovery is on by default (`enable_discovery`).
+   `SaveRequest` is accepted from loopback peers (`allow_remote_save`). Production machines
+   probably want `127.0.0.1` or an explicit interface by default: unchanged, confirm. Round 6
+   added decisions 13 and 14 around it.
+10. **Non-parking thread attach as a public option (CA-1).** Default now: the first event waits
+    for the pool lock (HEAD behaviour, nothing dropped). The opt-in internal switch
+    `detail::g_attach_never_waits` (50 us spin, drop counted in `events_dropped_no_chunk` with no
+    seq, backoff 0.2-2 ms, plus one `try_lock` per event inside the backoff window) is not
+    exposed. Alternative: make it a `Config` field for applications that prefer a dropped event
+    to a rare wait at a thread's first event; measured cost when on: whole short-lived threads
+    lost under load and records lost without a Dropped range. With the switch on, the OS thread
+    name is never read under the pool lock (two acquisitions: a free-lock probe, then the normal
+    path); a cached name in TLS (64 more bytes per thread) is the alternative. Internal choices
+    to confirm: `current_slot()` keeps the parking attach (tests rely on it); an exit hand-off
+    spins 50 us (not 1 ms) before handing off; `ThreadSlot` grew about 80 bytes; a failed
+    implicit attach consumes no seq; a Fiber created inside a backoff window gets parent 0.
+11. **Exit / create time stamps.** `t_exit` and `t_create` are always sampled under the pool
+    lock, so the streamer's comparison with `hist_start_ticks_` is exact. Consequence: the
+    `t_exit` of a handed-off exit is the retire time, at most about one service pass after the
+    real exit, shown as the track's end. Alternative: stamp at the real exit and compare close
+    sequences instead of times (more code in the streamer).
+12. **VIEW-5: Hide idle tracks keeps only the selected zone's row.** The selection's track used to
+    keep every depth row it ever used; now it is compacted to the view and keeps the selected
+    zone's row (and the rows above it, or its overflow rows), also in the arranged section.
+    Alternative: revert (the pieces are listed in the 2026-11-20 change-log entry's viewer line).
+13. **Discovery follows `bind_address` (LC-1, PY-R1).** A loopback bind announces on 127.0.0.1
+    only, a specific address on that interface only (nothing is sent if it cannot be selected,
+    never the default route), `0.0.0.0` on every up interface as before; the Python client does
+    the same (a specific IPv6 bind gets only the registry file); an unparsable address means all
+    interfaces. Decision: confirm, and decide on the default address (decision 9).
+14. **Handshake snapshot rate limit (LC-5, deferred).** Every handshake takes a full-pool
+    snapshot synchronously on the server thread with no rate limit: a peer can keep it copying.
+    Alternative: limit snapshots per peer / per second. Part of decision 9.
+15. **TracedPromise layout padding (API-1).** All TUs sharing a `TracedPromise`-derived type must
+    agree on `SVKT_ENABLED` and on the side of `SVKT_MIN_COMPILE_LEVEL` (documented; the user's
+    `promise_type` changes base and layout, about 176 bytes). Alternative: pad the compiled-out
+    `TracedPromiseOff` to the size and alignment of `TracedPromiseBase` (+176 bytes per coroutine
+    frame in compiled-out TUs, with a two-TU test).
+16. **Shared C library target (API-5).** Only a static library exists; `svkt_c.h`, DESIGN 1.10
+    and the README now say so and describe a self-built DLL (`.def`) / `.so`
+    (`--whole-archive`, untested recipe). Alternative: an opt-in shared target with an export
+    macro and a size-taking `svkt_config_init`.
+17. **Install / export rules (API-6, not done).** No `install()` or `find_package(svkt)`;
+    include directories are not install-ready. Needed for use as an SDK rather than as a
+    subdirectory (`tests/integration/embed`).
+18. **Python 3.8 support vs `requires-python >= 3.10` (PY-1, PY-R2, PY-R3).** Now: `>= 3.8` is
+    kept and Windows 3.8 / 3.9 report the system-wide clock (a constant QPC offset measured at
+    import, error at most about 200 ns, 0 or one QPC period in practice: not exact); the client
+    sends `ClockSync` every 100 ms there, retention 600 samples; if the offset cannot be
+    measured `clock_domain_id` is `''`. Alternative: raise to `>= 3.10` (3.8 / 3.9 are end of
+    life; the offset code becomes dead weight) or add a Windows 3.8 job to CI. A reader-side
+    shortcut treating a constant tick-to-monotonic offset as exact was not done. Also open:
+    `flow_step(None)` / `flow_end(None)` silently record nothing (alternative: `TypeError`).
+19. **`init()` after `shutdown()` (LC-4).** Only `min_level` of the new `Config` is applied;
+    server, port, bind address, discovery and save settings keep the values of the first
+    successful `init()` (documented in `svkt.hpp`). Alternative: apply the network and save
+    fields (copy into a new `Server`) or warn on stderr.
+20. **RD-4: stream level in live spans** (open item 14). Needs a choice when a level change takes
+    effect on the stream-local timeline; the plan is in the item.
+21. **Re-measure benchmarks** (open item 15) on an idle machine, and then update the README and
+    DESIGN numbers and `tests/stress/README.md` / `tests/soak/README.md` baselines.
+22. **Clean up old build directories and merged branches.** `build/` held 3.0 GB (46 scratch
+    dirs, 348 loose logs; keep `vs2026` and any `polish-*`); the repo root holds untracked
+    `session.svkt` and `test_*.svkt` files (about 38 MB), `out/` (267 MB) and a 776 MB
+    `build_RelWithDebInfo_...` directory; `.claude/worktrees/` is now ignored (not deleted:
+    another session may hold it). Local branches already merged into `master`: `related-flows`,
+    `viewer-find-sort`, `viewer-find-live`, `wall-clock-time`, `github-ci`,
+    `fix-coroutines-example-flows`, `fibermeta-overload-orphans`. Deleting is yours to do; the
+    round-5 sanitizer numbers are now in open item 1 and section 5.
+23. **SVKT_ENABLED=0 macros name their arguments** (in a discarded `if constexpr (false)`
+    statement, so nothing is evaluated and `co_await` / `co_yield` in arguments compile). Cost:
+    a variable declared only under `#if SVKT_ENABLED` and used in a macro outside that block no
+    longer compiles disabled (no such pattern in the repo; before round 6 this gave unused-
+    variable warnings, C4189 at `/W4`). Alternative: an opt-out switch (for example
+    `SVKT_DISABLED_DROP_ARGS=1`, "expand to nothing"). Also: a zone macro at namespace scope,
+    `if (c) SVKT_ZONE_NAMED_DYN(z, n);` unbraced and two `SVKT_ZONE_ARGS` on one line, which
+    compiled only when disabled at HEAD and were never valid enabled, still do not compile.
+    Chaining onto `SVKT_ZONE_DYN*` / `SVKT_ZONE_NAMED_DYN` / `SVKT_ZONE_ARGS` now works in every
+    mode (members `self_()` and a non-template `NullZone::name(std::string_view)` were added).
+    With `SVKT_ENABLED=0`, a function with internal linkage used only in macros needs
+    `[[maybe_unused]]` on clang (documented).
+24. **Runtime-filtered non-zone macros still evaluate their arguments** (`SVKT_INSTANT_ARGS`,
+    `SVKT_PLOT*`, `SVKT_MESSAGE*`, `SVKT_FLOW_*` when compiled in but filtered at run time or
+    before `init()`). Skipping needs an inline runtime gate in the public header (exposing the
+    internal `g_gate` atomic) or one more out-of-line call per event. Documented in the header
+    and DESIGN 1.1 instead. Zone names and args are evaluated only for an active zone.
+25. **Save semantics (LC-2, CIO-R3).** `svkt::save` / `export_chrome_json` are now `noexcept`;
+    an exception returns failure and removes only a file this save created (the writer tries
+    exclusive creation first; a pre-existing file, a symlink or `/dev/null` is never removed).
+    A public save that throws after overwriting an existing file leaves it truncated (as a write
+    error always did). Alternative: write to a temp file and rename on success (changes
+    behaviour for symlinks, devices, permissions). The registry-file rewrite retry interval is
+    250 ms.
+26. **Does the residual stress hole block the merge?** One Windows run in 10 still had 4 holes
+    (open item 10), and WSL was not rerun. Also accepted by default: conservative ageing at tier
+    k >= 1 (a copy aged into tier k whose source was recycled is aged again on any failed tier-k
+    copy; under overload a few more records are dropped than strictly necessary, counted in
+    `records_aged`, never claimed).
+27. **Reader / CLI choices (RD-2, RD-3, CLI-1, CLI-2, OPEN-6).** Saved clock logs are thinned at
+    100 us of realtime-offset change (the brief said about 1 ms); a stream with one clock sample
+    shows "unsynchronised" after save and reload, as the original did; the reader floors the
+    delta instead of truncating (negative extrapolated times may be 1 ns lower); `svkt capture`
+    creates the file only when data arrives and leaves an existing file unchanged when nothing
+    is received (exit 1; no `.part` and rename); `--help` / `-h` is recognised anywhere after the
+    command (a file literally named `--help` cannot be passed; usage goes to stdout); messages
+    and frame marks keep 16 epoch bits. Reader tests now use temp names with non-ASCII
+    characters on every machine (so every machine covers a non-ASCII `%TEMP%`).
+28. **Viewer choices (VIEW-3, VIEW-4, VIEW-6).** A name click in the related list reveals the
+    zone without selecting it and does not re-centre a zone already fully in view; the wall-clock
+    ruler's largest step is 10^5 days and it skips overlapping labels; "1 hidden" / "1 idle" in
+    the fibers header are left as they are (adjectives); the flow panel's "go" buttons still only
+    centre the time axis.
+29. **CI choices.** Master pushes are no longer cancelled by later pushes (only pull requests
+    supersede each other); a test that fails on any attempt gets a `::warning::` annotation,
+    also when it fails its rerun (the job fails then anyway). `--repeat until-pass:2` remains.
+    Confirm, or limit the retry to the wall-time-gate tests.
+
+## 3. How to run things
+
+* Default build and tests: README (`cmake -S . -B build/x`, `ctest --test-dir build/x -C
+  Release`); `CLAUDE.md` has the project commands. Windows: `-G "Visual Studio 18 2026" -A x64`
+  needs CMake 4.x (verified with 4.5; 3.23 does not know the generator). The standing build is
+  `build/vs2026`. `-DSVKT_ONLY="src/client;tests/client"` builds only the listed components.
+  ctest has 26 tests on Windows, 25 on Linux (README); run it serially.
+* Linux CI script: `docker/ci.sh` (`BUILD=...` chooses the directory). In a container, from the
+  repo root: `docker build -t svkt-linux -f docker/Dockerfile .` then `docker run --rm
+  svkt-linux` (~5 min; `.dockerignore` is an allowlist: add new top-level source directories).
+  Docker Desktop runs inside the same WSL2 VM as the Ubuntu distro: never run latency
+  benchmarks in WSL and Docker at the same time.
+* GitHub Actions: `.github/workflows/ci.yml`, on push to `master`, pull requests and manual
+  dispatch. Linux (ubuntu-24.04, g++, Ninja) and Windows (windows-latest, MSVC): full Release
+  build, fails on warnings outside `_deps`, `ctest -LE integration` (19 tests each; serial; a
+  failed test executable is rerun once for the wall-time gates), Python tests. Integration
+  tests and the benchmark run only in `docker/ci.sh`. Excluded: `viewer_selftest` on Windows.
+  History: run 44187652950 (2026-11-17) failed on Windows in the reader backpressure test
+  (`test_connection.cpp:309`, fixed in 0f2bccc) and in `viewer_selftest` (excluded since);
+  fibermeta (`test_fibermeta.cpp:652`) failed its first attempt in runs 44254716270 and
+  44376723083 (green only through the rerun) and twice in 44384909165 (2026-11-18), fixed by
+  d95554b; the test takes 82-124 s on the hosted Windows runner (the slowest); two master runs
+  were cancelled by quick follow-up pushes (fixed in the uncommitted `ci.yml`: cancel only on pull
+  requests); since d95554b every run is green (7 green Linux runs in a row at ac11088).
+* Soak: `tests/soak/README.md` (CV simulation with consumer chaos; fiber ground-truth soak:
+  `fm_soak <seconds> <prefix>`, then `analyze_truth.py <prefix>`). Stress, sanitizers, hot path,
+  throughput: `tests/stress/README.md`. Lock latency under contention: `svkt_switch_latency
+  --hold-ms 50 --hogs 4 --cpus 4`, `svkt_bench --quick` (see open item 15).
+* Python: `cd python && python -m unittest discover -s tests`.
+* WSL: builds go in the WSL home (`~/...`), not `/mnt/d`. TSan needs g++-12 AND gcc-12, and on
+  this WSL kernel (`vm.mmap_rnd_bits=32`) every TSan binary aborts with "unexpected memory
+  mapping" unless started under `setarch x86_64 -R` (the sanitize skill does not say so).
+* Disk: D: was filled to 0 bytes by builds in round 4: build under `build/` and delete
+  scratch directories afterwards.
+
+## 4. What exists and review history
+
+* `src/client` (`svkt`): C++20 instrumentation library: shared chunk pool with 3 tiers (demotion
+  by level), lock-free chunk hand-off, streaming server (TCP; `bind_address` defaults to `0.0.0.0`, decision 9),
+  snapshots / saves (`.svkt`, Chrome JSON), fibers / coroutines (`svkt/coro.hpp`), C API (static
+  library only).
 * `src/reader` (`svkt_reader`), `tools/cli` (`svkt` CLI), `viewer` (Dear ImGui timeline).
 * `python/svkt`: pure-Python client with the same wire protocol.
-* Contract: `docs/DESIGN.md` (design and rationale), `docs/PROTOCOL.md` (normative wire
-  format), `README.md` (usage and measured performance).
-* Platforms: Windows 11 (MSVC 2026 19.52 with CMake 4.5 as the primary build, MSVC 2022
-  19.38 earlier; /W4 /permissive-, warning-clean) and Linux via WSL2 Ubuntu 22.04 (g++-11
-  and g++-12, -Wall -Wextra -Wpedantic, warning-clean), plus the Docker image (Ubuntu 24.04,
-  g++ 13.3, CMake 3.28, Python 3.12; `docker/ci.sh` passes in a real container since
-  2026-11-15, section 8). macOS and native Linux hardware untested.
-* Harnesses kept in the repo, opt-in and out of CI: `tests/soak/` (CV-application soak
-  with ground truth, driver and validators) and `tests/stress/` (concurrency stress for
-  sanitizers, hot-path and throughput harnesses). Latency: `bench/switch_latency.cpp`
-  (`svkt_switch_latency`) and `bench/bench.cpp` (`svkt_bench`).
-
-## 2. Review history
+* Contract: `docs/DESIGN.md` (design and rationale), `docs/PROTOCOL.md` (normative wire format),
+  `README.md` (usage and measured performance).
+* Platforms: Windows 11 (MSVC 2026 19.52 with CMake 4.5 primary, MSVC 2022 19.38 earlier;
+  `/W4 /permissive-`, warning-clean), Linux via WSL2 Ubuntu 22.04 (g++-11 and g++-12,
+  `-Wall -Wextra -Wpedantic`), the Docker image and the hosted CI (g++ 13). macOS and native
+  Linux hardware untested.
+* Harnesses kept in the repo, opt-in and out of CI: `tests/soak/` (CV-application soak with
+  ground truth, driver and validators), `tests/stress/` (concurrency stress for sanitizers,
+  hot-path and throughput harnesses). Latency: `bench/switch_latency.cpp`, `bench/bench.cpp`.
 
 | round | commit | scope / notable criticals |
 |---|---|---|
@@ -34,185 +399,33 @@ Focus on arranged tracks (2026-11-17): section 15. Read this first in a new sess
 | 1 | f4eadd2 | 45 confirmed defects fixed. Criticals: unbounded per-connection output buffer; Python self-drain stalling app threads 10-110 ms |
 | 2 | f7319c1 | 32 findings: sanitizer, fuzzing, concurrency audit, new-user review |
 | 3 | c440e48 | 43 findings: latency, Windows-native, viewer robustness. Criticals: `PoolMutex::lock()` parking = ms stalls on app threads; FLS index never freed (crash on DLL unload) |
-| 4 | 821682b | lock policy (R1 bulk users never park), DLL-teardown use-after-free, hot path, soak findings |
-| 5 | 487615b | see below |
+| 4 | 821682b | lock policy (bulk users never park), DLL-teardown use-after-free, hot path, soak findings |
+| 5 | 487615b | lock-free chunk hand-off, bounded self-recycle, polled service, fiber-metadata retention (FiberEnd), consumer and Python hardening. Cut short by the maintainer: adversarial verification and the 20-minute re-soak were not done (open item 1) |
+| 6 | uncommitted (`polish-2026-11-19`) | 58 findings in 7 areas (core switch 2, core lifecycle 6, reader / CLI 7, viewer 6, Python 5, API / examples 8, docs / CI / hygiene 24), a fix round, an adversarial re-review of the merged fixes (6 reviewers: 5 "ship after fixes", reader "ship") and a second fix round for every re-review finding |
 
-Round 5 (cut short; planned adversarial verification and a 20-minute re-soak NOT done):
+Round 6, notable findings: CONC-1 (library bug: the snapshot never aged writing-chunk copies, the
+root cause of most stress "silent holes"); CONC-2 (`reset_slow_path_stats()` underflow biased the
+benchmarks); LC-1 (discovery ignored `bind_address`); LC-2 (save paths let exceptions escape
+across the C boundary and left truncated files); LC-3 (a `FiberScope` outliving its Fiber popped
+the enclosing fiber); LC-6 (a failed first `init()` leaked the pool); API-1 (`TracedPromise` is
+not ODR-safe across TUs with different switches); API-2 (stripped dyn macros evaluated their
+arguments); PY-1 (Windows + Python 3.8 / 3.9 reported a process-relative clock); PY-2 (a fiber
+zone ended by another task was treated as owned); RD-1 (a loaded `.svkt` file stayed open, so
+saving over it failed on Windows); VIEW-1 (Z / zoom to range was undone by auto-fit or follow
+live). The re-review found that several first-round fixes introduced new problems: the
+non-parking attach lost whole threads under load (CA-1) and the TSan "slow consumer" failure
+traced back to it; the snapshot fix left two more over-claim paths (CIO-R1 and the aged-copy
+path of item 10); a loopback bind announced on the network from Python (CIO-R2, PY-R1); the
+macro rework broke chaining, `co_await` in disabled macros and braced names (API-R1 to R5). All
+are addressed in the second fix round.
 
-* Client latency: lock-free chunk handoff (ABA-tagged Treiber free stack + closed list),
-  bounded self-recycle (R2: 50 us spin, accounted drop + 0.2-2 ms backoff, single try inside
-  the backoff), polled service thread with lateness-aware period and dynamic headroom,
-  snapshot without waiting (pending-recycle registry). Switch p50 0.1-0.6 us. Fixed in
-  closing: R5-HP-1 (backoff dropped events after the lock was already free; mean drop at 8
-  writers 0.048% -> 0.0005% WSL), R5-HP-2 (service period ignored lateness: sustained
-  self-recycles 1500-2650 -> 0), R5-DIFF-CORE-1 (g++-11 SLP vectorizer regression),
-  R5-DIFF-CORE-2 (snapshot waited 20 ms for in-flight recycles), R5-DIFF-CORE-3 (snapshot
-  allocator header).
-* Fiber metadata: FiberEnd record (names, parents and ends travel with the data), dense
-  next-fit fiber table, tri-state reads, slot rule for TrackEnd. 15 criticals/majors from
-  the design critique fixed (unbounded create scan, track-id overflow, lost level bit, ...).
-* Consumer: TrackEnd t=0 = ended at unknown time (reader, save, viewer tooltip); ingest
-  epochs for flow de-duplication; `data_generation` bump at source end; budget parsing
-  hardening (CLI, viewer).
-* Python: async-exception-safe tracer locks (`run`/`try_run` + repair), O(1) ended-track
-  scan hold (< 0.3 ms vs 12-32 ms before).
+## 5. Baselines
 
-## 3. Test and sanitizer status (end of round 5)
+Benchmark numbers below are from before the CONC-2 fix and before the dev compiler changed (open
+item 15); read them as a baseline of order of magnitude, and re-measure on an idle machine.
 
-See section 7 (final verification log) for the numbers of the last run.
-
-## 4. Open items
-
-1. **Round-5 verification not done**: the adversarial concurrency review and a contention
-   re-soak (`tests/soak`, 4 constrained CPUs + hogs, 20+ min) of the new chunk switch and
-   fiber-metadata code. Two 16-minute `svkt_stress` runs (TSan and ASan, 12 writers + 3 mixed +
-   4 fiber workers, 100-chunk pool) finished after the round stopped: **0 ThreadSanitizer
-   warnings, 0 ASan/UBSan reports in the library** (the only LSan report is the harness' own
-   vector in `pure_writer`, stress.cpp:188). Both runs hit the silent-hole check of open item
-   10 (TSan run: 1 hole; ASan run: ~13.6k). Logs: `build/r5-verify-concurrency/tsan-long.log`,
-   `asan-long.log`.
-2. **Fixed 2026-11-17 (bug in the example, not in the library):** `svkt_example_coroutines_flows`
-   was flaky under CPU load ("waker flows dangling on 'legacy conn' fibers"). The legacy
-   connection steps in `examples/coroutines.cpp` scheduled the next step while still inside
-   their `FiberScope`. A preemption between the post and the end of the scope (longer than the
-   250-400 us step delay) let another pool thread start the next step while the first thread
-   still owned the fiber: `fiber_enter` correctly refused (`Context::owner` held), the step
-   recorded on the thread track, and its `note_wake()` replaced the pending flow id, so the
-   earlier arrow never ended. Now every step notes the wake-up inside the scope, leaves the
-   fiber, then posts. Verified: a 1 ms sleep after the post reproduced the failure on Windows
-   and no longer does; WSL (g++-11, 12 CPUs + 24 busy-loop hogs) HEAD example 10 of 10 failed
-   (1-11 dangling), fixed example 0 of 10. The rule is documented in `svkt/coro.hpp` and
-   DESIGN 1.8. The test is back in the Linux job of `.github/workflows/ci.yml` (not yet
-   confirmed on the hosted runner). Left as is: `tests/soak/fm_soak.cpp` and
-   `tests/soak/soak_app.cpp` have the same post-inside-the-scope pattern in their
-   `LegacyConnection` (their step delays are 1-3 ms, so it takes a longer preemption; their
-   validators do not check waker flows).
-3. R5-HP-2 residual: **burst-after-idle** self-recycles above ~11 chunks/ms (~350 MB/s) at
-   the defaults, because writers never wake the polled service. Options: shorter idle poll
-   period, larger headroom cap than pool/16, or a writer wake-up (syscall on the switch
-   path). Needs your decision (section 5).
-4. R2 residual: single tries in the backoff window do not register as waiters, so a bulk
-   user making a long run of short holds can win most of them (a time-bounded "app in
-   backoff" hint for `lock_bulk` is proposed, unimplemented).
-5. Follow-ups from the design (DESIGN 1.3): `attach_slow` should use `try_lock_until` with
-   backoff instead of `lock()`; `set_thread_name` should defer under `try_lock`;
-   `on_thread_exit`'s 200000x yield loop should become `try_lock_until(1 ms)` + a lock-free
-   list of exited slots. (App threads can still park in these rare paths.)
-6. `BlockSeries` (instants/messages/frames/counters) still tolerance-dedupes across ingests
-   of one session (flows were fixed with epochs). Fix: epoch in the item padding.
-7. Producer may lose a FiberEnd (no slot / no chunk: `fiber_meta_lost`; under pool overload
-   also mid-demotion or with a younger tier's dropped chunk, see DESIGN 1.8 residual 5), cross-thread
-   fiber destruction has a small skew residual (0% idle, ~1.3% under heavy WSL contention);
-   a static `Fiber` destroyed at DLL detach may take `PoolMutex::lock()` (hazard if a killed
-   thread holds it).
-8. One tracer per DLL/process image (separate copies of the library in two DLLs are not
-   supported); Windows concurrent-save tail latency (a save while the app runs shows in the
-   p99.9 of the writer threads on the same cores).
-9. Docker image/CI script: passes in a real container since 2026-11-15 (section 8). macOS
-   untested; no native-Linux hardware numbers (every Linux number so far is from the WSL2 VM).
-10. **Triage the stress harness failures** (section 7): either the harness' accounting is
-    too strict for records aged out of the last tier / skipped by a failed snapshot copy
-    ("snapshot missed N aged M" in the FAIL lines), or `TierCoverage` over-claims under
-    extreme overload (a gap of thousands of seqs inside a claimed tier-0 range, e.g.
-    `writer 10000d seq 4303 ... neighbours 4302 and 8367`). Repro: `svkt_stress --seconds=10
-    --hook` (tests/stress). **Not a round-5 regression:** the round-5 verifier ran the same
-    harness against the round-4 library (821682b) and it shows the same failures (40-s runs:
-    71-551 holes at HEAD vs 72-764 with the round-5 tree; logs `*-head.log` vs `*-rel.log` in
-    `build/r5-verify-concurrency/`). With a realistic pool (772 chunks) one run was clean and
-    one had 57 holes. The ctest `test_tiers` no-silent-holes test passes because it uses a
-    gentler setup. Also `fiber_orphans` 4-5 per run in the cross-thread fiber test (the
-    documented skew residual).
-11. Python client has no chunk pool, so no counterpart to `events_dropped_no_chunk`
-    semantics; documented in python/README.md.
-12. **Unexplained latency observations with g++ 13 (Docker image), 2026-11-15** (details in
-    section 8). Not reproduced reliably; not investigated further:
-    * The R2 test case in `svkt_client_pool_tests` ("chunk switch never waits for a
-      descheduled pool-lock holder") failed once in 3 full container ctest runs: one emit of
-      8.76 ms wall time against the 5 ms gate. 30 isolated reruns in the container passed
-      (max emit 54-413 us). The gate measures wall time, so preemption counts.
-    * `svkt_switch_latency --seconds 20 --hold-ms 50 --hogs 4 --cpus 4 --oncpu`: in the
-      container the worst > 1 ms event had 2.3-8.1 ms *on-CPU* in 4 of 5 runs; on WSL
-      (g++-11, same commit, same VM, run back to back) 28 us, 59 us and 1.35 ms in 3 runs.
-      Inside a Hyper-V VM on-CPU time can include host preemption (steal time reads 0), so
-      this needs native Linux or a profiler to settle.
-    * Both environments now show 54-99 events > 1 ms per 20 s run, against <= 2 in the
-      round-5 baseline (tests/stress/README.md): the host was noisier than at baseline time,
-      and the on-CPU numbers above are the part that does not fit that explanation.
-    * `svkt_bench --quick` named zone + 2 args 47.7 ns with g++ 13.3 (one run) against
-      34-37 ns with g++-11/12. Same range as the g++-11 SLP-vectorizer regression
-      (R5-DIFF-CORE-1), whose workaround (`-fno-tree-slp-vectorize`) only applies to GCC < 12:
-      check whether g++ 13 needs it too.
-
-## 5. Open decisions for the user
-
-Please confirm or change them.
-
-1. **Overload behaviour: drop vs wait.** A producer that cannot get trace memory within
-   ~50-100 us drops the event (accounted: seq gap, `events_dropped_no_chunk`, `Dropped`
-   ranges) and backs off 0.2-2 ms, instead of ever waiting for another thread. Reduces
-   worst-case app latency from tens of ms to tens of us at the cost of ~16% drops during a
-   200 ms-long lock-holder stall in the harness (0.0005-0.01% at saturation). If you prefer
-   "never lose, sometimes stall", the spin budget and the backoff are the knobs.
-2. **Defaults for pool/tier sizes**: tiers 64/16/8 MiB (and the reserve of 16 chunks plus
-   a dynamic headroom capped at pool/16 taken from tier 0). Too small for a 4-camera
-   high-rate system? The headroom cap drives the burst-after-idle behaviour (open item 3).
-3. **Fiber-metadata retention design**: names/parents/ends are stored in trace memory as a
-   FiberEnd record per fiber that recorded anything, instead of the earlier "table only"
-   design. Memory cost: 64 B per fiber per tier with data; ~2-3% / 7% / 11-16% of tiers
-   0/1/2 at 3100 fibers/s, 5.5% / 20% of tiers 0/1 for tiny coroutines (~24% of the fiber
-   data). Per-fiber cost +6 ns without records, +35-50 ns with. `max_fibers` (default 4096)
-   now bounds only alive fibers. Accept, or make FiberEnd optional / sampled?
-4. **Service thread is polled, never woken** (1-16 ms adaptive, 62 idle passes/s): saves a
-   syscall on the app path but costs ~0.6% of a core idle and the burst limitation above.
-5. **API shape**: macros (`SVKT_ZONE...`), `svkt::Fiber` / `FiberScope` / `coro::TracedPromise`,
-   levels (Normal/Important/...), `Config` fields, C API. No change was made in round 5;
-   decide after you try it in your application.
-6. **Coroutine-name retention**: fibers keep names only if a record (or the table) still
-   holds them; a fiber whose only data aged out of all tiers disappears (by design).
-7. **Python parity**: the Python client is a reference/secondary implementation; do you
-   need production-grade performance there?
-8. **GCC < 12 workaround**: `core.cpp` is compiled with `-fno-tree-slp-vectorize` (per-file
-   flag) to avoid a 10 ns regression; acceptable?
-9. **Network exposure**: `Config::bind_address` defaults to `0.0.0.0` (all interfaces),
-   the stream is unauthenticated, and multicast discovery is on by default
-   (`enable_discovery = true`). `SaveRequest` is accepted from loopback peers
-   (`allow_remote_save`), not from the network. For a production machine you probably
-   want `bind_address = "127.0.0.1"` or an explicit interface by default: confirm.
-
-## 6. How to run things
-
-* Default build and tests: see README (`cmake -S . -B build/x`, `ctest --test-dir build/x -C Release`).
-  Windows: `-G "Visual Studio 18 2026" -A x64` needs a CMake 4.x that knows this generator
-  (verified with 4.5; 3.23 does not have it).
-  Linux CI script: `docker/ci.sh` (`BUILD=...` to choose the directory). In a container, from
-  the repo root: `docker build -t svkt-linux -f docker/Dockerfile .` then `docker run --rm
-  svkt-linux` (~5 min; `.dockerignore` is an allowlist, so the context is only the sources:
-  add new top-level source directories there).
-* GitHub Actions: `.github/workflows/ci.yml`, on push to `master`, pull requests and manual
-  dispatch. Linux (ubuntu-24.04, g++, Ninja) and Windows (windows-latest, MSVC): full Release
-  build, fails on warnings outside `_deps`, `ctest -LE integration` (serial, a failed test
-  executable is rerun once for the wall-time gates), Python tests. The integration tests
-  and the benchmark run only in `docker/ci.sh`. Excluded: `viewer_selftest` on Windows (no
-  OpenGL on the hosted runner).
-* Soak: `tests/soak/README.md` (CV simulation with consumer chaos; fiber ground-truth soak).
-* Stress / sanitizers / hot path / throughput: `tests/stress/README.md`.
-* Lock latency under contention: `svkt_switch_latency --hold-ms 50 --hogs 4 --cpus 4`
-  (bench/), `svkt_bench --quick`.
-* Python: `cd python && python -m unittest discover -s tests`.
-* WSL builds: put them in the WSL home (`~/...`), not `/mnt/d`; TSan needs g++-12 AND gcc-12.
-* Disk: D: was filled to 0 bytes by builds in round 4: build under `build/` and delete
-  scratch directories afterwards.
-
-## 7. Final verification log (end of round 5, uncommitted tree on top of 821682b)
-
-* Windows 11, MSVC 2022 Release, full tree, `/W4 /permissive-`: 0 warnings; ctest 25/25.
-* WSL Ubuntu 22.04, g++-11 Release, full tree: ctest 24/24 (DISPLAY unset; the viewer tests
-  use xvfb); `docker/ci.sh` (BUILD in the WSL home): rc 0 (24/24 ctest, 105 Python tests,
-  viewer selftest PASS, bench ran).
-* TSan (g++-12 + gcc-12, full ctest): 24/24, 0 ThreadSanitizer reports. ASan+UBSan
-  (full ctest, `LIBGL_ALWAYS_SOFTWARE=1`): 24/24, 0 ASan/UBSan/LSan reports.
-* Python suite: Windows py3.11 105 tests OK (4 skipped); WSL py3.10 105 tests OK (1 skipped).
-* `svkt_bench --quick`, 3 runs each (quiet machine):
+`svkt_bench --quick`, 3 runs each, quiet machine, end of round 5 (2026-11-15; Windows MSVC 19.38,
+WSL2 g++-11):
 
 | | Windows (MSVC) | WSL2 (g++-11) |
 |---|---|---|
@@ -224,248 +437,246 @@ Please confirm or change them.
 | + concurrent save: p99.99 | 1.6 / 1.7 / 1.9 us | 2.4 / 1.9 / 2.6 us |
 | 8-thread throughput: dropped events | 575 / 0 / 0 | 0 / 0 / 5218 (accounted) |
 
-* `tests/soak` smoke: `driver.py --minutes 1.5` on Windows: 0 problems, all captures/saves
-  validated. `tests/stress` builds on Windows and WSL without warnings (after one fix).
-* **Stress harness result that is NOT clean** (see open item 10): `svkt_stress` in a Release
-  build reports unaccounted "silent holes" under its extreme-overload default (100-chunk
-  pool, all writers at full speed, 5-10M lost-demotions): Windows `--seconds=10 --hook`
-  104-515 holes per run, WSL `--seconds=20` 1026-1619. The verifier's 16-minute TSan run
-  reported 1 (slow under TSan, so less overload) and its ASan run ended with a
-  harness-side vector leak report (`pure_writer`, stress.cpp:188, 29 MB, harness only).
-  The library tests that check the same property (`test_tiers` no-silent-holes with the
-  loss hook) pass.
+Docker g++ 13.3 (2026-11-15): static zone 20.7 ns, named zone + 2 args 47.7 ns, 4 writers with
+demotion + concurrent save p99.99 2.3 us, 0 events > 1 ms. 2026-11-20 (g++ 13.3, Docker, noisy
+host, 5 interleaved runs, minimum / median ns): static zone 21.9 / 22.3, named zone no args 23.1
+/ 24.7, named zone + 2 args 47.5 / 50.2, dyn-named zone + 2 args 58.2 / 59.3, instant 12.2 /
+12.6; the same with `-fno-tree-slp-vectorize` is within noise (open item 12). MSVC, 10 interleaved
+runs against the pre-round-6 header (API-2 guard): all five single-thread lines within +-1.5 ns,
+no consistent change (dyn-named zone + 2 args 52.0 -> 51.3 ns).
 
-## 8. Toolchain update (2026-11-15)
+Sanitizers:
 
-* Windows dev machine now has Visual Studio 2026 (MSVC 19.52.37029), CMake 4.5, GitHub CLI
-  and a working Docker Desktop (29.9.3). VS 2022 (MSVC 19.38) is still installed.
-* Two fixes were needed for CMake 4: doctest bumped v2.4.11 -> v2.4.12 (older tags declare
-  `cmake_minimum_required(VERSION 3.0)`, which CMake 4 rejects); `tests/reader/cli_smoke.cmake`
-  regex `\[` -> `\\[` (CMake's string escape ate the backslash, CMake 4 rejects the bare `[`).
-* Verified: `-G "Visual Studio 18 2026" -A x64`, Release, full tree: 0 warnings outside
-  `_deps`; ctest 25/25 (`reader_cli_smoke` after the regex fix); Python 105 tests OK (4 skipped).
-* Docker container (first real-container run; Ubuntu 24.04, g++ 13.3, clang 18 installed but
-  unused, CMake 3.28, Python 3.12.3; image from 9817651 plus the test fix below):
-  * Build warning-clean; ctest 24/24 in 2 of 3 runs (the third: R2 timing gate, open item 12);
-    Python 105 tests OK (1 skipped); viewer selftest PASS; `svkt_bench --quick`: static zone
-    20.7 ns, named zone + 2 args 47.7 ns, 4 writers with demotion + concurrent save p99.99
-    2.3 us, 0 events > 1 ms; `CI OK`.
-  * Python 3.12 exposed a test-harness bug: `test_robustness` "one async exception at any
-    bytecode" got no opcode trace events on the first traced call of a code path (Python
-    3.12.3 behaviour; 3.10/3.11 deliver them), took that for "operation finished before
-    bytecode 1" and stopped with 0 injections. Fixed with one non-injecting warm-up run per
-    operation; passes on 3.11 (Windows) and 3.12 (container). Library code unaffected.
-* WSL Ubuntu 22.04 g++-11.4 at 9817651: client + bench build; `svkt_switch_latency` numbers
-  in open item 12. Full WSL ctest not re-run.
-* Not re-verified with the new toolchain: VS 2022 + CMake 4.5, full WSL ctest, sanitizers,
-  soak/stress runs, benchmark numbers in README (MSVC 19.38, g++-11).
+* End of round 5 (2026-11-15, uncommitted tree on top of 821682b): TSan (g++-12 + gcc-12, full
+  ctest) 24/24, 0 reports; ASan + UBSan (full ctest, `LIBGL_ALWAYS_SOFTWARE=1`) 24/24, 0 reports.
+  300 s TSan stress of the free stack and closed list (~1.03e9 pop/push operations): 0 warnings.
+  The two 16-minute runs: open item 1.
+* Round 6, merged tree after the first fix round (2026-11-20, WSL, client + stress only):
+  TSan (g++-12, RelWithDebInfo, under `setarch x86_64 -R`): client ctest 8 of 9, 0 TSan
+  warnings in `src/` or `include/`; `svkt_stress --seconds=60` (4 CPUs) fails=0, holes=0, 0 TSan
+  reports. The failure was `svkt_client_server_tests` 'slow consumer: Dropped with exact
+  accounting ...' (`test_server.cpp:827`, 492 records neither received nor dropped), 4 of 4 runs
+  under TSan; the cause was the non-parking attach (open item 5): after restoring the waiting
+  default it passed 3 of 3 under TSan with 0 warnings, and with the switch forced on it failed 2
+  of 2. ASan + UBSan (g++-11): client ctest 9 of 9, 0 reports; `svkt_stress --seconds=60`
+  fails=0, rc 1 only from one LeakSanitizer report in the harness (`pure_writer`,
+  `stress.cpp:151`, 32.5 MB). Neither run was repeated on the tree after the second fix round
+  apart from the 'slow consumer' case.
 
-## 9. Related zones in the viewer (2026-11-16, branch `related-flows`)
+Stress harness `svkt_stress` (extreme overload by default: 100-chunk pool, all writers at full
+speed, 5-10M lost demotions), "silent holes" (open item 10):
 
-* Feature requested: Chrome-trace-viewer style *preceding / following* zones
-  (DESIGN 4 "Related zones"). `reader::RelatedSearch` (`src/reader/.../related.hpp`) computes
-  the transitive closure over nesting (ancestors precede, descendants follow) and flow arrows;
-  the Selection panel shows "N preceding / M following / all connected", a click outlines the
-  zones, draws their flow chains and lists them in time order. Works through coroutine fibers
-  (waker flows), which Chrome cannot do for async slices. `svkt_viewer --screenshot ...
-  --focus NAME --related prec|fol|all` for checks.
-* New example `examples/async_pipeline.cpp` (post / callback chains in the style of
-  boost::asynchronous: fan-out, callbacks to a servant, a join, a coroutine hop, publish on
-  an io servant) with a smoke test. Join callback of a frame: 3 preceding, 5 following,
-  10 connected (the whole frame).
-* Review: one adversarial review of search + viewer integration. No crash/UB/hang
-  found; fixed: unbounded per-step work (ancestor walk over 16-bit depths, quadratic arrow
-  visit for a zone with many points of one chain, `zone_flows` of a long zone, descendant
-  enumeration), live refresh without cost backoff and for hidden panels, the list cache key
-  (stale order after a selection change), eviction not restarting a search, queued open
-  zones that close mid-search, shortcut flags on malformed nesting, chain build budget order,
-  overflow in the `--related` view fit; tests extended (ingest between steps, an open zone
-  closing mid-search, equal begins in overflow rows, long and truncated chains, a
-  deterministic per-call bound). The new tests caught one more bug in the fix itself
-  (re-skipping charged to the budget: no progress at `run(m, 1)`), fixed.
-* Verified (VS 2026, Release): 0 warnings; ctest 26/26; reader tests 97 cases; viewer
-  selftest PASS (sweep p95 3.2 ms, unchanged); worst case 150000 children with arrows:
-  longest `run(1024)` 1.3 ms. Not verified: Linux / Docker build of this branch, a live
-  session with the panel open (refresh path is only unit-reasoned).
-* Known semantics (documented in DESIGN): a `TracedPromise` wake-up ends in the innermost
-  zone open at resumption (usually the lifetime zone), so "following" a long-lived coroutine
-  includes all its zones; with `FiberScope` alone the wake-up end is unbound and the chain
-  stops; a join links only the callback that triggered it.
-* Follow-up (user request after trying it): the highlights are sticky and combinable.
-  Each of preceding / following / connected toggles independently (own outline color),
-  stays on for the next selection (no scrolling down to re-enable it) and the list merges
-  the highlighted directions with a direction tag; `--related both`. Headless UI test
-  "related-zone highlights stay on across selections".
+* End of round 5: Windows `--seconds=10 --hook` 104-515 holes per run; WSL `--seconds=20`
+  1026-1619; round-5 verifier 40-s runs 71-551 holes at HEAD (821682b) vs 72-764 with the round-5
+  tree (same failures, not a round-5 regression); with a realistic pool (772 chunks) one run was
+  clean and one had 57 holes.
+* Round 6: Windows `--seconds=10 --hook`, snapshot fix step (a): holes=0 in 3 of 3 runs; final
+  snapshot code: 9 of 10 clean, 1 run 4 holes. WSL (merged tree after the first fix round,
+  `--seconds=20 --hook`, g++-11 Release, 4 CPUs): 57 / 0 / 0 holes. WSL was not rerun on the
+  final tree.
 
-## 10. Fiber groups in the viewer (2026-11-16)
+Soak (`tests/soak/README.md`): round-4 `soak_app` 30 min, saves every 180 s (Windows): RSS 102 ->
+108 MB, 0 drops, fiber names 99.97-99.99% named, TrackEnd 99.67-100% (the rest alive); round-5
+`fm_soak` 60 s, 3130 fibers/s, default tiers: named 99.97-99.99% (Windows), 99.9% (WSL), 0
+misattributed, TrackEnd 100% of dead fibers; round-5 smoke `driver.py --minutes 1.5` on Windows:
+0 problems. Not re-run since round 5 (the soak harness sources changed in round 6 and were
+compile-checked only): the first thing to do after real-world use.
 
-* Requested after integrating SVKT into an application: a burst of up to 270
-  concurrently alive coroutines (chains of nested coroutines: load -> fetch -> request ->
-  wait) was unreadable, because fibers were packed into at most 12 (max 64) rows per
-  process and the rest drawn on top of each other. Their fiber names are
-  `__PRETTY_FUNCTION__` cut at 47 bytes (`async::Task<bool> Media::PreviewRenderer::rende`).
-* Now (DESIGN 4 "Timeline"): one group per coroutine function (full name from the depth-0
-  zone when the track name is its cut-off prefix; `fiber_short_name` / `fiber_group_key` in
-  `viewer/src/format.cpp`), a header row per group with an alive-count strip, and expanded
-  groups packed into as many rows as needed (no overlap). Setting "expand fiber groups up to
-  N alive" (default 4) replaces "max fiber rows per process". Fiber labels use the full or the
-  short name instead of the cut-off track name. The synthetic generator names two thirds of
-  its fibers like that (`--fibers N`).
-* Tests: unit test of the name reduction (GCC/MSVC signatures, operators, templates, cut-off
-  names, plain names); headless UI test with 2 x 150 concurrent fibers (collapsed by
-  default, reveal expands one group, every fiber in its own row, all 300 distinct with the
-  threshold raised). Verified (VS 2026, Release): 0 warnings outside `_deps`, ctest -R viewer
-  4/4, screenshots with `--fibers 300`. Not verified: Linux / Docker build, a live session
-  with fiber churn (packing cost with thousands of fibers per group is O(n log n) per re-pack,
-  rate-limited as before), and the user's real trace.
-* Possible follow-ups, not done: "running" share in the strip (needs a fiber -> FiberSlice
-  index; the strip counts alive, not running, fibers); grouping by parent fiber; a compact
-  one-line-per-fiber mode for expanded groups of hundreds; Statistics / Find still group
-  fiber slices by the cut-off track name.
+Test environments, end of round 5: Windows MSVC 2022 Release full tree 0 warnings, ctest 25/25;
+WSL g++-11 Release ctest 24/24 and `docker/ci.sh` rc 0 (105 Python tests, viewer selftest PASS);
+Python 105 tests OK on Windows 3.11 and WSL 3.10. Round 6, merged tree before the second fix round
+(verified on Windows: ctest 26/26 and Python 112 tests; Python 112 OK also on 3.8.10 and 3.10.2
+on Windows and 3.10.12 in WSL for the fork test; Docker CI: build warning-clean outside `_deps`
+and 24 of 25 tests passed, the failure being `reader_cli_smoke`, since fixed, see the change
+log).
 
-## 11. Arrange tracks by flow in the viewer (2026-11-17)
+## 6. Change log, newest first
 
-* Requested: with dozens of threads and hundreds of fibers, following a flow
-  meant a lot of vertical scrolling. "arrange tracks" (Selection panel next to the related
-  buttons, key R, zone context menu, View menu; Shift+R or the section's "clear" undoes it)
-  moves every track holding a zone of the highlighted related directions (preceding +
-  following, turned on, when none is) into a "by flow: NAME" section at the top of the
-  timeline: threads and fibers of any process, ordered by their first related zone, the
-  selection's track at the selection (tinted), so earlier hops sit above it and the next
-  hop right below. DESIGN 4 "Arrange by flow".
-* A snapshot on purpose: later selections and live data do not reorder it (rows would jump
-  under the mouse); arranging again replaces it. Applied when the searches finish; a
-  selection change before that cancels it. Arranged fibers leave a gap in their packed fiber
-  row; hidden processes stay hidden. `svkt_viewer --screenshot ... --focus NAME
-  [--related ...] --arrange`.
-* Tests: headless UI test "arranging related tracks puts them on top in flow order" (thread
-  chain with a fiber hop and unrelated tracks between them: order, arrow anchors, snapshot,
-  cancel, re-arrange, following only, clear). Verified (VS 2026, Release): 0 warnings outside
-  `_deps`, viewer tests 27/27, ctest -R viewer 4/4, screenshots of the async_pipeline example
-  with 16 pool threads (the four tracks of a `detect` chain on top). Not verified: a live
-  session, the user's real trace.
-* Possible follow-ups, not done: hide the unrelated tracks while arranged; keep the arrangement
-  in sync with the selection (an option, at the cost of rows moving); order processes too.
+### 2026-11-20: review round 6, fix rounds 1 and 2 (branch `polish-2026-11-19`, uncommitted)
 
-## 12. Wall-clock date and time (2026-11-17)
+First fix round (merged, verified on Windows and partly on Linux, see section 5):
 
-* Requested: approximate date and time of events. No protocol change: ClockSync
-  samples already carry `realtime_ns` and producers retain them for their history. Reader:
-  `ClockMap::realtime_offset_at` (nearest sample), `Stream::wall_clock_ns`,
-  `TraceModel::timeline_wall_clock_ns`, `svkt/reader/wall_clock.hpp` (formatting, local zone
-  offset). Viewer: Selection panel row "wall clock" (begin, local time, µs; hover: UTC and
-  whose clock); ruler hover shows local time and UTC from the trace's own clock samples (it used
-  the viewer's current clock offset before, wrong after a wall-clock step); right-click on the
-  ruler / View > Time axis / `--time-axis` labels the ruler with the wall clock, local or UTC.
-  `svkt info` prints the wall-clock span. DESIGN 4 "Wall clock".
-* Tests: reader "wall clock: nearest clock sample, wall-clock steps, model fallback" and
-  "wall clock: formatting"; viewer "wall-clock axis: steps on clock boundaries and labels".
-  Verified (VS 2026, Release): 0 warnings outside `_deps`, ctest 26/26, screenshots (local
-  and UTC axis on a generated file, live `--demo`), Docker Linux CI: build warning-clean, 24/25
-  (`svkt_client_pool_tests` "chunk switch never waits..." failed its wall-time gate once, max emit
-  10.7 ms; the case passed 3/3 when rerun alone, max emit < 0.1 ms; client code untouched).
-* Possible follow-ups, not done: wall clock in zone hover tooltips and in the flow / message
-  tables; per-tick wall-clock offsets so a step inside the view bends the ruler; persisting
-  the time-axis choice (the viewer has no settings file yet).
+* **Client core.** CONC-2: the service treats a switch count below its last reading (after
+  `reset_slow_path_stats()`) as counting from 0 (open item 15). LC-6: a failed first `init()`
+  frees the pool and tables (`free_global`, also used on DLL unload; with `lock_memory` on
+  Windows the raised working-set minimum is not lowered again). LC-4: documented that
+  `init()` after `shutdown()` applies only `min_level` (decision 19). Items 5b, 5c and 7: see
+  open items 5 and 7 and DESIGN 1.2 "Thread exit hand-off".
+* **Client IO.** CONC-1 and follow-ups: open item 10. LC-2 / CIO-R3: saves never throw and remove
+  only a file they created. LC-3: `detail::fiber_leave_scope`; `FiberScope` grew 8 bytes and
+  leaves only if its own fiber is the innermost frame. LC-1: discovery follows `bind_address`
+  (decision 13); also, a failed registry-file rewrite (Windows: the rename fails while a
+  consumer reads the `.ann` file) was never retried, so the file could show `busy=1` forever;
+  it is retried at most every 250 ms. API-7: `cv_pipeline` begins its flow only after a
+  successful queue push. Two new test-only hooks (`g_snapshot_listed_test_hook`,
+  `g_save_test_hook`).
+* **Macro header (`svkt.hpp`, `svkt_c.h`).** Every macro family evaluates nothing when compiled
+  out (decision 23); `SVKT_ZONE_DYN*` / `SVKT_ZONE_NAMED_DYN` / `SVKT_ZONE_ARGS` evaluate their
+  name and args only for an active zone and end in `(z.active() ? z.name(n) : z.self_())`;
+  level-stripped `SVKT_FIBER_ZONE*` no longer evaluates its fiber expression; zone variables are
+  `[[maybe_unused]]` (clang). Documented: one zone macro per line (`__LINE__`-based names),
+  which arguments are evaluated at run time (decision 24), UTF-8 save paths, the C API as static
+  library only (decision 16), the ODR rule for `TracedPromise` (decision 15). New test TU
+  `tests/client/test_macro_patterns.cpp` with the shared `macro_patterns.inc` (also included by
+  `test_compile_levels.cpp` and `test_disabled.cpp`): chaining, braced names, coroutines,
+  side-effecting arguments, fiber-argument evaluation, counters per mode. Warning-free with MSVC
+  19.52 `/W4`, g++ 11 / 12 / 13 and clang 14 / 15 / 18 (`-Wall -Wextra -Wpedantic`).
+  README: the C API line now says "for C code linked against the static library; bindings need a
+  self-built shared library" (matches `svkt_c.h` and DESIGN 1.10).
+* **Reader / CLI.** RD-1: a fully read file source closes its file (saving over a loaded file
+  works on Windows). RD-2: `save_svkt` writes the stream's own clock log (identity samples,
+  thinned), no invented samples. RD-3: `ClockMap::to_ns` / `to_ticks` keep the base in integers
+  (1 ns resolution beyond 2^53 ns of uptime). RD-5: counter min / max summaries stay right after
+  evictions. OPEN-6: item 6. CLI-1 / CLI-2: `svkt capture` validates before touching `-o`;
+  count options take whole numbers only; `--help` exits 0; `.SVKT` suffix in any case. Reader
+  tests write their files under the temp directory (`tests/reader/temp_path.hpp`, RAII, per-pid
+  non-ASCII names) and never pass UTF-8 paths to narrow CRT calls. `reader_cli_smoke` magic
+  check: `file(READ ... LIMIT 8)` without `HEX` appends "\n" when the first line runs past 8
+  bytes (and on Windows an 0x1a byte ends the read), so the check passed on Windows by luck and
+  failed on Linux; it now compares hex.
+* **Viewer.** VIEW-1: Z / toolbar / View menu "zoom to range" turns off auto-fit and follow live
+  (new `Timeline::zoom_to_range`; wheel and W/S zoom still keep following; pan, zoom to range /
+  zone and fit all stop it; tooltip and DESIGN 4 say so). VIEW-2 / VIEW-3: revealing a zone makes
+  its hidden process visible; a name click in the related list reveals without selecting. VIEW-4:
+  the wall-clock step no longer overflows `int64`. VIEW-5: decision 12 (to revert: the
+  `keep_selection_row` block in `timeline.cpp`, its two call sites, the thread-loop hunk, the extra
+  `layout_signature` mix, the DESIGN 4 sentence and the test block). VIEW-6: text nits, `--related`
+  without a value reports it.
+* **Python.** PY-1: the Windows 3.8 / 3.9 clock offset (decision 18). PY-2: a fiber zone ended
+  by another task, a loop callback or an abandoned async generator's `aclose()` task is
+  `CROSS_CONTEXT` and no longer resets the owner's depth (one `current_task()` lookup per fiber
+  zone end, about 0.3-0.4 us on a loaded machine). PY-3: Chrome export `FiberSlice` args are only
+  `fiber_track`. PY-4: `flow_begin()` returns a valid id before `init()`. PY-5: a forked child
+  closes its copies of the listener, connection, announcer and epoll fds (verified in WSL).
+* **Docs / CI / hygiene.** README: 26 / 25 tests, CLI flags, `SVKT_BUILD_SOAK` / `STRESS` /
+  `SVKT_ONLY`; DESIGN 3 CLI block matches `usage()`; soak docs: `fm_soak`'s second argument is
+  a file prefix; soak / stress READMEs use VS 2026; `python/README.md` examples start with
+  `cd python`; `ci.yml`: master pushes not cancelled, `::warning::` annotation for tests that
+  needed a rerun (the grep expects ctest's `Test #N: name ... ***Failed` line; confirmed only
+  against a fake log); `.gitignore` covers `.claude/worktrees/`.
 
-## 13. Track filter by name in the viewer (2026-11-17)
+Second fix round (every re-review finding; patches applied after the first merged tree):
 
-* Requested: a dynamic list of known thread and fiber names to toggle, with a
-  filter inside the widget and "toggle all listed" (there can be hundreds of fiber names).
-* Sources panel section "Threads and fibers": every thread name (one entry per name across
-  processes) and fiber group key (the groups of section 10), with track / process counts; a
-  text filter (`a, b` any of, `-c` excludes, case-insensitive), all / threads / fibers, "hidden"
-  (list only hidden names); *show listed*, *hide listed*, *only listed*; a checkbox per name.
-  Right-click on a track label, a fiber group label or a zone hides that name. Toolbar: "N names
-  hidden" + *Show all*. `svkt_viewer --screenshot ... --hide TEXT` (repeatable). DESIGN 4
-  "Track filter".
-* Semantics: hidden names are a set (late tracks of a hidden name are hidden, the set survives
-  a cleared model; new names are shown, also after *only listed*). Hidden tracks are not laid
-  out, so flow arrows and related highlights skip them; revealing a zone on one (Find, related
-  list) un-hides its name.
-* Tests: headless UI test "hiding thread names and fiber groups" (entries and counts, thread
-  name across two processes, fiber groups, the fibers section disappearing, a late track of a
-  hidden name, arrangement, reveal, show all). Verified (VS 2026, Release): 0 warnings outside
-  `_deps`, viewer tests 29/29, ctest -R viewer 4/4, screenshots of synthetic data with `--hide`.
-  Not verified: Linux / Docker build, a live session, the user's real trace, a model with
-  ~100k tracks while a name is hidden (per-layout cost is O(tracks) then).
-* Possible follow-ups, not done (see the reply of 2026-11-17 for the list): persisting the filter
-  (no settings file yet), grouping thread names by pattern (`worker_2`, `worker_4` -> `worker_#`),
-  a zone-name / duration / level filter that dims zones, Statistics and Find restricted to shown
-  tracks. (Hiding idle tracks: section 14; hiding unrelated tracks while arranged: section 15.)
+* **Attach (CA-1..CA-4).** Decision 10: waiting default restored, non-parking attach opt-in.
+  `attach_slow` has three modes: implicit (waits unless the switch is set), park
+  (`register_thread`, `current_slot`) and no-park (`~Fiber` / `emit_fiber_end`, counts
+  `fiber_meta_lost`). Under 16x parallel load 'many short-lived threads' + 'thread table full'
+  failed 0 of 64 runs (40 of 192 with the non-parking default). `t_exit` and `t_create` are
+  sampled under the pool lock (decision 11; before, a `t_create` sampled before a waiting
+  attach could span `Streamer::start`'s hold and break the streamer's baseline rule). The exit
+  hand-off list head moved to `Global::fl` next to `closed_head` (same 64-byte line,
+  `static_assert`; the cache effect was not benchmarked). In a `fork()` child the next pool-lock
+  acquisition retires inherited hand-off entries. New `test_pool` cases for each.
+* **Snapshot (CIO-R1, tier-1 holes).** Open item 10: placement of early copies by source
+  location (batched `src_where()`, up to 256 pieces per pool-lock hold), re-ageing of aged
+  copies, stale marking past tier k. `g_snapshot_listed_test_hook` now takes the tier. New
+  `test_tiers` cases (see item 10). CIO-R3: `FileOut` tries exclusive creation (`wbx`) first and
+  falls back to `wb`; `*created` is set only for the exclusive case.
+* **Macro header (API-R1..R5).** As in the macro bullet above (the second round is what made
+  chaining, `co_await` in disabled macros, fiber-argument evaluation and braced names work).
+  One known and documented exception: decision 23.
+* **Reader (RC-REV-1, LINUX-cli_smoke, VR-1).** As in the reader bullet above. VR-2: the description of
+  Hide idle tracks in this file was corrected (decision 12).
+* **Python (PY-R1..R3).** `announce_interfaces_for_bind` (same rule as the C++
+  `announce_interface_for_bind`; PROTOCOL 7.1 updated); on Windows 3.8 / 3.9 `ClockSync` every
+  100 ms with 60 s retention (PROTOCOL 2.2 names this exception; a live consumer holds Python
+  events back about 100 ms instead of up to 250 ms); the QPC offset documented as bounded, not
+  exact. Tests: `test_discovery.AnnounceInterfaceTests`, the clock cadence test in
+  `test_stream.py`. Python 117 tests OK on Windows 3.11.5 (5 skipped) and 3.8.10 (6 skipped) on
+  the fixer's tree; Linux and 3.10 were not run for this round.
 
-## 14. Hide idle tracks in the viewer (2026-11-17)
+### 2026-11-19
 
-* Requested (Tracy's default): only rows with something in the visible time range.
-  Setting "Hide idle tracks", on by default (toolbar, View menu, H; `--all-tracks` turns it off
-  for screenshots). Threads and fibers with nothing in view are not laid out, depth rows stop at
-  the deepest zone in view, overflow rows only when one has a zone in view, fiber rows / groups
-  only with a fiber alive in view. The selection's track (all its rows) and arranged tracks stay.
-  Process header: "N idle tracks hidden"; fibers header: "N idle". DESIGN 4 "Hide idle tracks".
-* Scroll anchoring (all layout rebuilds): the selection's track when on screen, else the first
-  track / process header at the top, keeps its screen position, so rows appearing or vanishing
-  above the viewport while panning do not move the content.
-* `screen_pos_of` now reports a zone in a depth row that is not laid out as not shown (it
-  returned a position inside the next track before; only reachable with "max depth shown").
-* Tests: headless UI test "hide idle tracks lays out only what is in view, keeping the scroll
-  anchored" (threads in and out of view, depth rows, the selection's track, fiber rows and groups,
-  off, scroll anchoring with 30 tracks vanishing above). Verified (VS 2026, Release): 0 warnings
-  outside `_deps`, viewer tests 30/30 (all existing UI tests pass with the new default), ctest -R
-  viewer 4/4, selftest sweep p95 3.16 ms (3.2 ms before), screenshots on / off.
-* Not verified: Linux / Docker build, a live session, the user's real trace, layout cost while
-  panning with thousands of tracks (rebuilds then follow the view at most every max(100 ms,
-  20 x their cost), so rows lag behind a fast pan).
-* Known: flow arrows into a track with nothing in view are not drawn (as for hidden processes);
-  turn the setting off to follow a long arrow.
+* Viewer: tooltips for the toolbar, menus, status bar, Settings, bottom panels, Selection rows
+  and buttons, flows, Statistics / Find / Messages, the Log, the Sources panel (discovery,
+  address field with a `host:port` hint, live session) and the file dialog; existing control
+  tooltips use `SetItemTooltip` and were checked against the code (ac11088, DESIGN 4
+  "Tooltips"). Docker Linux CI was OK (25/25) for it.
+* Viewer: related zone buttons at the top of the Selection panel (2a99369), the Selection panel
+  adapts to its width with a draggable divider (99b3768).
+* d95554b / PR #3: fibermeta test accounting excuses same-thread orphans after overload losses
+  (open item 7).
 
-## 15. Focus on the arranged tracks in the viewer (2026-11-17)
+### 2026-11-18
 
-* Requested (follow-up 5 of section 13): a mode that shows only the arranged tracks.
-  "only these" in the arranged section's header and next to "arrange tracks" in the Selection
-  panel, View > Only arranged tracks, key O; `--arrange-only` for screenshots. While tracks are
-  arranged, only the section is laid out (no processes); flow arrows between arranged tracks are
-  drawn, arrows to other tracks are not. Sticky: the next arrangement is focused at once.
-  Revealing a zone on a track outside the arrangement (Find, related list) turns it off.
-  DESIGN 4 "Arrange by flow".
-* Tests: headless UI test "focus on the arranged tracks hides everything else" (no effect
-  without an arrangement, the five chain tracks only, arrows, off / on, leaving by reveal,
-  sticky across clear and re-arrange). Verified (VS 2026, Release): 0 warnings outside `_deps`,
-  viewer tests 31/31, ctest -R viewer 4/4, screenshot of synthetic data with `--arrange-only`.
-  Not verified: Linux / Docker build, a live session, the user's real trace.
+* Viewer: every zoom to zone (Selection panel, context menu, double-click, Find) also scrolls
+  the zone's row into view; a reveal from a panel scrolls to the zone's row; a fully visible row
+  never scrolls; the frame that finishes a reveal forces a layout rebuild (with hide idle tracks
+  and a layout > 1 ms the reveal could miss the zone) (2cddb05, d5f7bbe, DESIGN 4 "Reveal").
+* Viewer: smaller, animated mouse wheel zoom (15cce8c); Find results sort by begin or duration
+  (3d45ea3) and search as you type with a 200 ms debounce (fb8c031); PR #2 merged (coroutines
+  example fix).
 
-## 16. Zoom to zone scrolls vertically too (2026-11-18)
+### 2026-11-17
 
-* Requested: Selection > "Zoom to" only zoomed the time axis. Now every zoom to
-  zone (Selection panel, zone context menu, double-click, Find) also scrolls the zone's row into
-  view, and a reveal from a panel scrolls to the zone's row rather than to its track header
-  (a deep zone could stay below the window before). DESIGN 4 "Reveal".
-* Review follow-up: a row that is fully on screen never scrolls (before, the first and the last
-  one or two rows of the view counted as hidden, so a double-click there made the view jump); a
-  row cut off by an edge moves by less than a row. The frame that finishes a reveal forces a
-  layout rebuild: with hide idle tracks and a layout costing more than 1 ms (rate-limited
-  rebuild) the reveal was spent on the rows of an earlier view and could miss the zone.
-* Tests: headless UI tests "zoom to zone scrolls the zone's row into view" (the deepest of 60
-  nested rows under an on-screen header, the last of 40 tracks, back up, no scroll when already
-  visible, the rows at both edges of the view) and "zoom to zone reveals a track that the layout
-  did not show yet" (30000 threads, a zone on a track that is idle in the view before the zoom);
-  both fail without the changes. The second one only exercises the rate limit where that layout
-  takes more than 1 ms (it does on the development machine). Verified (VS 2026, Release): 0
-  warnings outside `_deps`, viewer tests 34/34, ctest -R viewer 4/4. Not verified: Linux /
-  Docker build, by hand in the viewer.
+* Viewer: arrange tracks by flow ("by flow: NAME" section at the top, key R, Shift+R clears;
+  a snapshot on purpose, later selections do not reorder it; DESIGN 4 "Arrange by flow"); focus
+  on the arranged tracks (key O, sticky); track filter by name (Sources panel "Threads and
+  fibers": a text filter with `a, b` any of and `-c` excludes, show / hide / only listed,
+  right-click hides a name; hidden names are a set that survives a cleared model; DESIGN 4
+  "Track filter"); hide idle tracks (on by default, key H; only rows with something in the
+  visible range; scroll anchoring on the selection's track or the first track; a zone in an
+  unlaid depth row reports "not shown"); wall-clock date and time (no protocol change:
+  `ClockMap::realtime_offset_at`, `Stream::wall_clock_ns`, `svkt/reader/wall_clock.hpp`;
+  Selection row, ruler hover, local / UTC ruler axis, `svkt info` prints the span); W/S zoom
+  around the cursor and wheel zoom on the ruler; flow arrows never bend back in time.
+* CI: GitHub Actions added (535a251), reader backpressure test fixed and `viewer_selftest`
+  excluded on Windows (0f2bccc), PR #1.
+* Coroutines example fix (d79fb21): the legacy connection steps scheduled the next step while
+  still inside their `FiberScope`; a preemption longer than the step delay let another pool
+  thread start the next step while the first still owned the fiber (`fiber_enter` refused, the
+  step recorded on the thread track, and its `note_wake()` replaced the pending flow id). Every
+  step now notes the wake-up inside the scope, leaves, then posts (rule in `svkt/coro.hpp` and
+  DESIGN 1.8). WSL with 12 CPUs + 24 busy-loop hogs: HEAD example 10 of 10 failed, fixed 0 of 10.
 
-## 17. Viewer tooltips (2026-11-19)
+### 2026-11-16
 
-* Requested: tooltips wherever they help, and a review of the existing ones.
-  Added to the toolbar, View and File menus, status bar (what each field means), Settings,
-  the bottom panel tabs, Selection rows (begin / end, depth, level, flags, children, self
-  time) and buttons, flows, Statistics / Find / Messages controls and column headers, the
-  Log, the Sources panel (discovery, address field with a `host:port` hint, live session
-  queue / offsets / save / stream level, processes, alignment, offsets) and the file dialog;
-  in the timeline the counter and frame rows and the hide / offset context-menu items.
-  A message cut off by its column shows its full text.
-* Existing control tooltips now use `SetItemTooltip` (short delay, shown on disabled
-  controls too); they and the new ones are checked against the code (e.g. follow live stops
-  on panning, not on zooming). DESIGN 4 "Tooltips".
-* Verified (VS 2026, Release): 0 warnings outside `_deps`, ctest -R viewer 4/4, screenshot of
-  the Selection panel; Docker Linux CI OK (25/25). Not verified: hovering by hand (tooltips
-  need the mouse).
+* Related zones (viewer feature, DESIGN 4 "Related zones"): `reader::RelatedSearch` computes the
+  transitive closure over nesting and flow arrows (also through coroutine fibers, which Chrome
+  cannot do for async slices); preceding / following / all connected toggle independently, are
+  sticky and combinable; example `examples/async_pipeline.cpp` with a smoke test. One adversarial
+  review (no crash / UB / hang; unbounded per-step work and stale list caches fixed). Known
+  semantics: a `TracedPromise` wake-up ends in the innermost zone open at resumption, so
+  "following" a long-lived coroutine includes all its zones; with `FiberScope` alone the wake-up
+  end is unbound and the chain stops; a join links only the callback that triggered it.
+* Fiber groups in the viewer: one group per coroutine function (`fiber_short_name` /
+  `fiber_group_key` in `viewer/src/format.cpp`), a header row with an alive-count strip, expanded
+  groups packed into as many rows as needed; setting "expand fiber groups up to N alive"
+  (default 4). Asked for after a burst of 270 concurrent coroutines was unreadable.
+* Linux container CI passes (2171fc3); fault-injection test fixed for Python 3.12 (see 11-15).
+
+### 2026-11-15
+
+* Rounds 1 to 5 committed (section 4). Toolchain: Visual Studio 2026 (MSVC 19.52.37029), CMake
+  4.5, GitHub CLI, Docker Desktop 29.9.3; VS 2022 (MSVC 19.38) still installed. Two fixes for
+  CMake 4: doctest v2.4.11 -> v2.4.12 (older tags declare `cmake_minimum_required(VERSION
+  3.0)`) and the `cli_smoke.cmake` regex `\[` -> `\\[`. `.clang-format` (clang-format 22) added
+  and all sources reformatted. First real-container run of `docker/ci.sh` (Ubuntu 24.04, g++
+  13.3): warning-clean, 24/24 in 2 of 3 runs (the third: open item 12 gate), Python 105 tests;
+  Python 3.12 exposed a test-harness bug in `test_robustness` "one async exception at any
+  bytecode" (no opcode trace events on the first traced call of a code path; fixed with a
+  non-injecting warm-up run per operation; library code unaffected).
+
+## 7. Possible follow-ups (viewer), not done
+
+* Fiber groups: a "running" share in the alive strip (needs a fiber -> `FiberSlice` index);
+  grouping by parent fiber; a compact one-line-per-fiber mode for expanded groups of hundreds;
+  Statistics / Find still group fiber slices by the cut-off track name; packing cost with
+  thousands of fibers per group is O(n log n) per re-pack (rate-limited).
+* Arrange: hide the unrelated tracks while arranged (partly: "only these"); keep the arrangement
+  in sync with the selection (an option); order processes too.
+* Wall clock: wall clock in zone hover tooltips and in the flow / message tables; per-tick
+  wall-clock offsets so a step inside the view bends the ruler; persisting the time-axis choice.
+* Track filter: persisting the filter (the viewer has no settings file yet); grouping thread names
+  by pattern (`worker_2`, `worker_4` -> `worker_#`); a zone-name / duration / level filter that
+  dims zones; Statistics and Find restricted to shown tracks; layout cost with ~100k tracks while
+  a name is hidden is O(tracks).
+* Hide idle tracks: flow arrows into a track with nothing in view are not drawn (turn the
+  setting off to follow a long arrow); with thousands of tracks rebuilds follow the view at
+  most every max(100 ms, 20 x their cost), so rows lag behind a fast pan. The flow panel's "go"
+  buttons only centre the time axis.
+* Related zones: a live session with the panel open (the refresh path is only unit-reasoned).
+* Hand checks that tests cannot do (mouse): hovering tooltips, the name click in the related list,
+  drag / double-click / hover delay, the user's real trace; viewer features are otherwise covered
+  on Linux by the CI Linux job (viewer tests and selftest under Xvfb) and the Docker run of
+  2026-11-19.

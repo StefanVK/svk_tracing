@@ -40,7 +40,7 @@ In tree (builds the whole tree incl. the CLI; restrict with `SVKT_ONLY`):
     cmake --build build/soak --config Release -j 8
 
 Standalone: `cmake -S tests/soak -B build/soak`. Windows uses
-`-G "Visual Studio 17 2022" -A x64`, WSL/Linux `-G Ninja -DCMAKE_BUILD_TYPE=Release`. On WSL
+`-G "Visual Studio 18 2026" -A x64`, WSL/Linux `-G Ninja -DCMAKE_BUILD_TYPE=Release`. On WSL
 build in the Linux filesystem (`~/...`), not under `/mnt/d`.
 
 ## Run
@@ -64,8 +64,9 @@ Constrained CPUs and CPU hogs (this is what exposed the lock-latency problems; o
 * Windows: `start /affinity F /b ...` or `Start-Process` + `$p.ProcessorAffinity = 0xF`, and
   a few busy-loop processes with the same affinity.
 
-fiber-metadata soak: `fm_soak <seconds> <out-dir> [...]` then
-`python tests/soak/analyze_truth.py <out-dir>` (see the header comment of `fm_soak.cpp`).
+fiber-metadata soak: `fm_soak <seconds> <prefix> [...]` (`<prefix>` is a file name prefix such as `<abs>/build/soak-data/fm`, not a
+directory: it writes `<prefix>.truth`, `<prefix>.saves`, `<prefix>_s1.svkt`) then
+`python tests/soak/analyze_truth.py <prefix>` (see the header comment of `fm_soak.cpp`).
 
 ## What to check
 

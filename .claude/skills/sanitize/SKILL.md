@@ -12,6 +12,7 @@ Run: $ARGUMENTS (default: `tsan tests`). Sanitizer builds run only in WSL2 Ubunt
 - Use g++-12 for BOTH compilers: `-DCMAKE_CXX_COMPILER=g++-12 -DCMAKE_C_COMPILER=gcc-12`. A gcc-11 C compiler pulls in gcc-11's libtsan and produces false positives.
 - `-DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_FLAGS="-fsanitize=thread -g" -DCMAKE_C_FLAGS="-fsanitize=thread -g"`
 - `TSAN_OPTIONS="halt_on_error=0 second_deadlock_stack=1 history_size=4 report_signal_unsafe=0"`
+- If every TSan binary dies at start with `FATAL: ThreadSanitizer: unexpected memory mapping` (WSL kernel with `vm.mmap_rnd_bits=32`, seen 2026-11-20), start them with `setarch x86_64 -R <binary>` (for ctest: `setarch x86_64 -R ctest ...`); no system setting needs to change.
 - Expect exactly 12 `-Wtsan` compile notes (the existing `atomic_thread_fence` seqlock pattern); more is new.
 
 ## ASan + UBSan

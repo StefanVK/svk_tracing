@@ -21,7 +21,7 @@ For the lock-latency scenario (a holder descheduled while holding the pool lock,
     cmake -S . -B build/stress -DSVKT_BUILD_STRESS=ON -DSVKT_ONLY="src/client;tests/stress"   # + -G ... as usual
     cmake --build build/stress --config Release -j 8
 
-(Windows: `-G "Visual Studio 17 2022" -A x64`; WSL: `-G Ninja`, build in `~/`, not `/mnt/d`.)
+(Windows: `-G "Visual Studio 18 2026" -A x64`; WSL: `-G Ninja`, build in `~/`, not `/mnt/d`.)
 Standalone: `cmake -S tests/stress -B build/stress`.
 
 ## Sanitizers (WSL Ubuntu 22.04)

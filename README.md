@@ -61,7 +61,10 @@ ctest --test-dir build --output-on-failure
 
 Binaries land in `build/bin` (`build/bin/Release` with Visual Studio): `svkt_viewer`, `svkt`
 (CLI), `svkt_example_*`, `svkt_bench`. Options: `SVKT_BUILD_{VIEWER,TOOLS,TESTS,EXAMPLES,BENCH}`
-(the tests fetch doctest, the viewer Dear ImGui and GLFW from GitHub at configure time).
+(the tests fetch doctest, the viewer Dear ImGui and GLFW from GitHub at configure time);
+`SVKT_BUILD_SOAK` and `SVKT_BUILD_STRESS` (OFF by default) add the opt-in soak and stress harnesses;
+`-DSVKT_ONLY="src/client;tests/client"` builds only the listed component directories (faster
+for a single component).
 
 Link your application against the static library target `svkt::svkt`:
 
@@ -261,7 +264,7 @@ consumer implements.
 
 ## Tests
 
-`ctest` runs 22 suites on Windows, 21 on Linux (≈ 2 min): library unit/API/tier/no-allocation/server/coroutine/C-API
+`ctest` runs 26 tests on Windows, 25 on Linux (≈ 2 min): library unit/API/tier/no-allocation/server/coroutine/C-API
 tests, a plugin-DLL unload/process-exit test (Windows), reader tests (incl. fuzzing and brute-force LOD checks), viewer unit tests and a GL
 self-test, example smoke tests, and the end-to-end integration scenarios in
 [tests/integration](tests/integration):

@@ -7,7 +7,8 @@
 # The full Linux run including the integration tests, the viewer selftest and the benchmark stays in docker/ci.sh.
 #
 # Some client tests gate on wall time; a shared runner can miss a gate once (docs/STATUS.md open item 12), so a
-# failed test executable is rerun once (--repeat until-pass:2). The log still shows the first failure.
+# failed test executable is rerun once (--repeat until-pass:2). The log still shows the first failure, and each
+# test that needed a rerun is also reported as a ::warning:: annotation in the run summary.
 #
 # Excluded:
 #   - Windows: viewer_selftest needs an OpenGL context, the hosted runner has none (it runs on Linux under Xvfb).
@@ -24,7 +25,8 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # Pull request pushes supersede each other; every master push runs to the end (a verdict for each commit).
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   linux:
@@ -59,9 +61,16 @@ jobs:
 
       - name: Unit tests (ctest, without integration)
         # Without a DISPLAY the viewer tests start xvfb-run themselves.
-        run: >-
-          env -u DISPLAY ctest --test-dir "$BUILD" -LE integration
-          --output-on-failure --timeout 600 --no-tests=error --repeat until-pass:2
+        run: |
+          set -o pipefail
+          status=0
+          env -u DISPLAY ctest --test-dir "$BUILD" -LE integration \
+            --output-on-failure --timeout 600 --no-tests=error --repeat until-pass:2 2>&1 | tee "$BUILD/ctest.log" || status=$?
+          # A test that failed on an attempt (even if a rerun passed) shows up in the run summary.
+          grep -E 'Test +#[0-9]+: .*\*\*\*(Failed|Timeout|Exception)' "$BUILD/ctest.log" \
+            | sed -E 's/.*Test +#[0-9]+: ([^ ]+).*/\1/' | sort -u \
+            | while read -r t; do echo "::warning title=Test failed on an attempt::$t failed at least once (--repeat until-pass:2 reruns it)"; done || true
+          exit $status
 
       - name: Python client tests
         working-directory: python
@@ -98,9 +107,16 @@ jobs:
           fi
 
       - name: Unit tests (ctest, without integration)
-        run: >-
-          ctest --test-dir "$BUILD" -C Release -LE integration -E "^viewer_selftest$"
-          --output-on-failure --timeout 600 --no-tests=error --repeat until-pass:2
+        run: |
+          set -o pipefail
+          status=0
+          ctest --test-dir "$BUILD" -C Release -LE integration -E "^viewer_selftest$" \
+            --output-on-failure --timeout 600 --no-tests=error --repeat until-pass:2 2>&1 | tee "$BUILD/ctest.log" || status=$?
+          # A test that failed on an attempt (even if a rerun passed) shows up in the run summary.
+          grep -E 'Test +#[0-9]+: .*\*\*\*(Failed|Timeout|Exception)' "$BUILD/ctest.log" \
+            | sed -E 's/.*Test +#[0-9]+: ([^ ]+).*/\1/' | sort -u \
+            | while read -r t; do echo "::warning title=Test failed on an attempt::$t failed at least once (--repeat until-pass:2 reruns it)"; done || true
+          exit $status
 
       - name: Python client tests
         working-directory: python

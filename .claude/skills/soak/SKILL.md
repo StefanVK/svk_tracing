@@ -32,7 +32,7 @@ Always kill the hogs afterwards, also on failure.
 - soak: absolute paths are required (the driver changes directory):
   `python tests/soak/driver.py --bin <abs>/build/soak/bin/Release --cli <abs>/build/soak/bin/Release/svkt.exe --repo <abs repo> --data <abs>/build/soak-data --minutes <N>`
   then `python tests/soak/analyze.py <abs>/build/soak-data/<soak_app json report>`.
-- fm: `fm_soak <seconds> <abs out-dir>` then `python tests/soak/analyze_truth.py <out-dir>`.
+- fm: `fm_soak <seconds> <abs prefix>` (a file name prefix such as `<abs>/build/soak-data/fm`, not a directory) then `python tests/soak/analyze_truth.py <abs prefix>`.
 - stress: `svkt_stress --seconds=<N>` (add `--hook` to reproduce STATUS open item 10).
 
 ## Judge
