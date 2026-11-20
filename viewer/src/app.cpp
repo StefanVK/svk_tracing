@@ -586,6 +586,8 @@ void App::update_jobs() {
         }
     }
     if (stats_.running() && stats_.advance(model_, 3.0)) stats_sort_dirty_ = true;
+    if (!stats_.running()) stats_busy_ns_ = 0;
+    else if (stats_busy_ns_ == 0) stats_busy_ns_ = now;
     if (find_pending_ && now - find_edit_ns_ >= kFindDebounceNs) start_find();
     if (find_.running()) find_.advance(model_, 3.0);
     if (msgs_visible_ || msgs_.building()) {

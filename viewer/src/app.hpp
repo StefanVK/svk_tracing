@@ -146,6 +146,8 @@ private:
     MessageIndex msgs_;
     StatsJob::Params stats_desired_;
     uint64_t stats_desired_ns_ = 0, stats_started_ns_ = 0;
+    // Since when stats_ has been running without a break (0 = idle): restarts while running don't reset it.
+    uint64_t stats_busy_ns_ = 0;
     uint32_t stats_stable_frames_ = 0;               // frames the requested parameters stayed unchanged (debounce)
     int stats_range_mode_ = 0;                       // 0 visible, 1 selection, 2 whole trace
     int stats_scope_ = -1;                           // -1 all processes, else stream index

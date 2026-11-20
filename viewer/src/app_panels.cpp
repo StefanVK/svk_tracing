@@ -593,14 +593,21 @@ void App::draw_stats_panel() {
         ImGui::SameLine();
         ImGui::TextDisabled("(no range selected: right-drag in the timeline; using the visible range)");
     }
-    if (stats_.running()) {
+    // Summary line. Always laid out at frame height (the progress bar's height) so the table below and the text don't
+    // move when the bar comes and goes. The bar goes after the text, and only once a run has lasted a while: most runs
+    // (live data restarts one every second) finish within a few frames and would only flash it.
+    ImGui::AlignTextToFramePadding();
+    const bool show_progress = stats_busy_ns_ != 0 && monotonic_ns() - stats_busy_ns_ >= 300000000ull;
+    auto progress_bar = [&] {
+        if (!show_progress) return;
+        ImGui::SameLine();
         char buf[64];
         std::snprintf(buf, sizeof(buf), "computing... %.0f%%", stats_.progress() * 100);
         ImGui::ProgressBar(float(stats_.progress()), ImVec2(fs * 12, 0), buf);
-        ImGui::SameLine();
-    }
+    };
     if (!stats_.has_results()) {
-        ImGui::TextDisabled("no results yet");
+        ImGui::TextDisabled(stats_.running() ? "computing..." : "no results yet");
+        progress_bar();
         return;
     }
     const auto& res = stats_.results();
@@ -610,6 +617,7 @@ void App::draw_stats_panel() {
     ImGui::TextDisabled("%s zones, %zu names over %s  (%.1f ms)", format_count(stats_.zones_in_results()).c_str(),
                         res.size(), whole ? "the whole trace" : format_duration(span).c_str(),
                         stats_.last_duration_ms());
+    progress_bar();
     // Sorting.
     const std::string filter = to_lower_ascii(stats_filter_);
     if (ImGui::BeginTable("##stats", 7,
