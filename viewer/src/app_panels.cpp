@@ -57,6 +57,19 @@ void time_tooltip(bool hovered, const Timeline& tl, uint32_t stream, int64_t t_t
     else ImGui::SetTooltip("%s", wall.c_str());
 }
 
+// A panel item that stands for a zone (the last item submitted; it needs an ID, e.g. a Selectable): while hovered the
+// zone is marked in the timeline, a double-click shows it there without changing the selection, a right-click opens
+// the zone menu (show, select, zoom, ...). Returns whether it is hovered.
+constexpr const char* kZoneLinkHint = "Double-click: show it in the timeline (the selection stays). Right-click: menu.";
+// `toward`: a zone the view should lean towards (Timeline::reveal), e.g. the neighbouring point of a flow.
+bool zone_link(Timeline& tl, const ZoneRef& ref, const ZoneRef& toward = {}) {
+    if (!ImGui::IsItemHovered()) return false;
+    tl.hover_zone(ref);
+    if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) tl.reveal(ref, toward);
+    if (ImGui::IsMouseReleased(ImGuiMouseButton_Right)) tl.open_zone_menu(ref);
+    return true;
+}
+
 }  // namespace
 
 void App::draw_bottom_panel() {
@@ -138,9 +151,31 @@ void App::draw_selection_panel() {
         std::clamp(sel_left_w_ > 0 ? sel_left_w_ : std::round(std::max(fs * 26, avail_w * 0.45f)), min_left, max_left);
     float left_w = shown_left_w;
     ImGui::BeginChild("##sel_left", ImVec2(left_w, 0));
-    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(col32(mix_rgb(model_.zone_color(zc), 0xffffff, 0.3f))), "%.*s",
-                       int(name.size()), name.data());
-    full_text_tooltip(name);
+    {
+        // The name, as a link to the zone (double-click brings the selection back into view). A selectable as wide as
+        // the name (or the panel): item_cut_off cannot tell that it clips its label, so the width is compared here.
+        const float name_w = ImGui::CalcTextSize(name.data(), name.data() + name.size()).x;
+        const float avail = ImGui::GetContentRegionAvail().x;
+        // (Drawn over an unlabeled selectable: a name may contain "##", which ImGui would take for an ID suffix.)
+        const ImVec2 text_pos = ImGui::GetCursorScreenPos();
+        ImGui::Selectable("##sel_name", false, ImGuiSelectableFlags_AllowDoubleClick,
+                          ImVec2(std::min(name_w, avail), fs));
+        const ImVec2 n1 = ImGui::GetItemRectMax();
+        const ImVec4 clip(text_pos.x, text_pos.y, n1.x, n1.y);
+        ImGui::GetWindowDrawList()->AddText(nullptr, 0.0f, text_pos,
+                                            col32(mix_rgb(model_.zone_color(zc), 0xffffff, 0.3f)), name.data(),
+                                            name.data() + name.size(), 0.0f, &clip);
+        zone_link(tl, ref);
+        if (ImGui::BeginItemTooltip()) {
+            if (name_w > avail) {
+                ImGui::PushTextWrapPos(fs * 50);
+                ImGui::TextUnformatted(name.data(), name.data() + name.size());
+                ImGui::PopTextWrapPos();
+            }
+            ImGui::TextUnformatted(kZoneLinkHint);
+            ImGui::EndTooltip();
+        }
+    }
     draw_related_bar(ref);  // at the top: used often, and the details below can be long
     if (ImGui::BeginTable("##props", 2, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg)) {
         // A tooltip, when given, explains the row: shown over its name and its value. A value the panel cuts off
@@ -312,15 +347,28 @@ void App::draw_selection_panel() {
         ImGui::TextDisabled("Flows");
         ImGui::SetItemTooltip(
             "Flows link zones across threads and processes (the arrows in the timeline),\n"
-            "e.g. a request handed from one thread to another. Every point of each flow, in order.");
+            "e.g. a request handed from one thread to another. Every point of each flow, in order.\n"
+            "Hover a flow or a point to mark it in the timeline; double-click a point to show it there,\n"
+            "right-click it for the zone menu.");
+        static constexpr const char* kTimeHint = "Double-click: show this time in the timeline.";
         for (size_t fi = 0; fi < flows.size() && fi < 32 && fi < sel_chains_.chains.size(); ++fi) {
             ImGui::PushID(static_cast<int>(fi));
             const auto& chain = sel_chains_.chains[fi];
             const uint32_t fc = hash_color(flows[fi], 0.55, 1.0);
-            const bool flow_open = ImGui::TreeNodeEx("##flow", ImGuiTreeNodeFlags_DefaultOpen,
-                                                     "flow 0x%016" PRIx64 " (%zu points)", flows[fi], chain.size());
-            ImGui::SetItemTooltip("The flow's id and its points: begin, steps, end.%s",
-                                  chain.size() > 200 ? " The first 200 are listed." : "");
+            // Opened and closed on its arrow only: a double-click on the label shows the flow, and must not also
+            // toggle the node twice.
+            const bool flow_open =
+                ImGui::TreeNodeEx("##flow", ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_OpenOnArrow,
+                                  "flow 0x%016" PRIx64 " (%zu points)", flows[fi], chain.size());
+            ImGui::SetItemTooltip(
+                "The flow's id and its points: begin, steps, end.%s\n"
+                "Double-click: show the whole flow in the timeline (the selection stays).",
+                chain.size() > 200 ? " The first 200 are listed." : "");
+            if (ImGui::IsItemHovered()) {
+                tl.hover_flow(flows[fi]);
+                if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && !ImGui::IsItemToggledOpen())
+                    tl.reveal_flow(flows[fi]);
+            }
             if (flow_open) {
                 if (ImGui::BeginTable("##pts", 4, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg)) {
                     for (size_t k = 0; k < chain.size() && k < 200; ++k) {
@@ -328,11 +376,41 @@ void App::draw_selection_panel() {
                         ImGui::PushID(static_cast<int>(k));
                         ImGui::TableNextRow();
                         ImGui::TableNextColumn();
+                        // The phase is a selectable over the whole row: a link to the point's zone (zone_link), or
+                        // to its time when it has none.
                         static const char* ph[] = {"?", "begin", "step", "end"};
-                        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(col32(fc)), "%s",
-                                           ph[rp.phase <= 3 ? rp.phase : 0]);
+                        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(col32(fc)));
+                        ImGui::Selectable(ph[rp.phase <= 3 ? rp.phase : 0], false,
+                                          ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowDoubleClick);
+                        ImGui::PopStyleColor();
+                        bool row_hovered = false;
+                        if (rp.bound) {
+                            // The view leans in the flow's direction: towards the next point's zone (the previous
+                            // one for the end point, or when no later point has a zone). Hovered row only.
+                            ZoneRef toward;
+                            if (ImGui::IsItemHovered()) {
+                                const ptrdiff_t n = ptrdiff_t(chain.size()), kk = ptrdiff_t(k);
+                                auto find_bound = [&](ptrdiff_t dir) {
+                                    for (ptrdiff_t j = kk + dir; j >= 0 && j < n && !toward.valid(); j += dir)
+                                        if (chain[size_t(j)].bound && !(chain[size_t(j)].zone == rp.zone))
+                                            toward = chain[size_t(j)].zone;
+                                };
+                                if (rp.phase != 3) find_bound(+1);
+                                if (!toward.valid()) find_bound(-1);
+                                if (!toward.valid()) find_bound(+1);
+                            }
+                            row_hovered = zone_link(tl, rp.zone, toward);
+                        } else if (ImGui::IsItemHovered()) {
+                            row_hovered = true;
+                            if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+                                tl.center_on(rp.t_timeline, true);
+                                tl.flash_time(rp.t_timeline);
+                            }
+                        }
+                        const char* const hint = rp.bound ? kZoneLinkHint : kTimeHint;
+                        ImGui::SetItemTooltip("%s", hint);
                         ImGui::TableNextColumn();
-                        text_tip(nullptr, "%s / %s", model_.stream(rp.stream).info.process_name.c_str(),
+                        text_tip(hint, "%s / %s", model_.stream(rp.stream).info.process_name.c_str(),
                                  tl.track_label(rp.track).c_str());
                         ImGui::TableNextColumn();
                         ImGui::TextDisabled("%s", format_axis_time(sat_sub(rp.t_timeline, tl.origin()), 1000).c_str());
@@ -342,22 +420,24 @@ void App::draw_selection_panel() {
                         if (rp.bound) {
                             const Zone* bz = model_.resolve(rp.zone);
                             const std::string_view bn = bz ? model_.zone_name(*bz) : std::string_view("?");
-                            const bool self = rp.zone == ref;
-                            if (ImGui::SmallButton(self ? "(this zone)" : "go")) {
-                                if (!self) tl.select(rp.zone, true);
-                            }
-                            if (!self) ImGui::SetItemTooltip("Select the zone at this point of the flow.");
-                            ImGui::SameLine();
                             ImGui::TextUnformatted(bn.data(), bn.data() + bn.size());
-                            full_text_tooltip(bn);
+                            full_text_tooltip(bn, kZoneLinkHint);
+                            if (rp.zone == ref) {
+                                ImGui::SameLine();
+                                ImGui::TextDisabled("(this zone)");
+                                ImGui::SetItemTooltip("The selected zone.");
+                            }
                         } else {
-                            if (ImGui::SmallButton("go")) tl.center_on(rp.t_timeline, true);
-                            ImGui::SetItemTooltip("Center the timeline on this point.");
-                            ImGui::SameLine();
                             ImGui::TextDisabled("zone not retained");
                             ImGui::SetItemTooltip(
                                 "No zone found for this point: it belongs to an instant event, or its zone\n"
-                                "was not recorded, was dropped or was evicted. Only the point's time is known.");
+                                "was not recorded, was dropped or was evicted. Only the point's time is known.\n%s",
+                                kTimeHint);
+                        }
+                        if (row_hovered) {
+                            tl.hover_flow(flows[fi]);
+                            if (rp.bound) tl.hover_zone(rp.zone);
+                            else tl.hover_time(rp.t_timeline);
                         }
                         ImGui::PopID();
                     }
@@ -571,8 +651,11 @@ void App::draw_related_list(const ZoneRef& ref) {
             ImGui::SetItemTooltip("Select it and inspect it here (this list then follows the new selection).");
             ImGui::TableNextColumn();
             if (ImGui::Selectable(c.name.c_str(), false, ImGuiSelectableFlags_None, ImVec2(0, 0))) tl.reveal(row.ref);
-            ImGui::SetItemTooltip("%s\n%s\nClick: show it in the timeline (keeps this list). Select: inspect it.",
-                                  c.name.c_str(), c.track.c_str());
+            zone_link(tl, row.ref);
+            ImGui::SetItemTooltip(
+                "%s\n%s\nClick: show it in the timeline (keeps this list). Select: inspect it.\n"
+                "Right-click: menu.",
+                c.name.c_str(), c.track.c_str());
             ImGui::TableNextColumn();
             ImGui::TextDisabled("%s", c.track.c_str());
             ImGui::SetItemTooltip("%s", c.track.c_str());
@@ -1030,6 +1113,7 @@ void App::draw_find_panel() {
                     timeline_.select(h.ref, true);
                     timeline_.zoom_to_zone(h.ref, true);
                 }
+                zone_link(timeline_, h.ref);  // (hover mark and menu; a click already selects and zooms)
                 // The row is one item (the selectable spans it): the wall clock shows over the Begin column only
                 // (below the whole time, if that is cut off); the other cells show their whole text when cut off.
                 const bool begin_hovered =

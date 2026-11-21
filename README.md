@@ -206,7 +206,11 @@ select a range (statistics), double-click = zoom to a zone, Ctrl+drag on a proce
 shift its time offset, *Follow live*, *All flows in view*. Drag the divider right of the track
 names to make room for long names (double-click resets it); a wave in front of a name marks a
 thread, a square pulse a fiber. *Find* (Ctrl+F) searches zone names and, with *args*, argument
-keys and values (`camera=left`). The Selection panel counts
+keys and values (`camera=left`). In the bottom panels every name that stands for a zone (flow
+points, related zones, Find results, the selected zone's name) marks that zone in the timeline while
+hovered; double-click shows it there without changing the selection, right-click opens the zone menu.
+Double-click a flow's header in Selection > Flows to bring both its ends into view. The selection
+and what is under the mouse pulse (*View > Animate highlights* turns that off). The Selection panel counts
 the zones preceding / following the selected one (through nesting and flow arrows) and
 highlights them; *arrange tracks* (R) moves their threads and fibers to the top of the
 timeline in flow order, and *only these* (O) hides everything else while they are arranged. *Threads and fibers* in the Sources panel lists every thread name

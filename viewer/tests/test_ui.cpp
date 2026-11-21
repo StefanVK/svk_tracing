@@ -381,6 +381,7 @@ namespace {
 
 namespace P = svkt::proto;
 using svkt::test::Builder;
+using svkt::test::Flows;
 
 Builder r3_stream(uint64_t instance = 5) {
     Builder b;
@@ -1633,6 +1634,113 @@ TEST_CASE("headless UI: revealing a zone shows its hidden process; reveal withou
     CHECK(tl.selected() == za);
     CHECK(tl.stream_visible(1));
     CHECK(on_screen(zfib));
+    CHECK(draw_data_finite());
+}
+
+TEST_CASE("headless UI: showing a flow brings both its ends into view without selecting") {
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    app.show_sources_panel(false);
+    // 80 threads with a zone each at [1000, 2000]. Flow k (1..50) goes from that zone of thread 20 to a zone of thread
+    // 20 + k at [50000, 51000]: the test picks the flow whose ends are a bit less than a view height apart, which
+    // only fit together when the scroll takes both rows into account (not just the first).
+    constexpr uint64_t kThreads = 80, kFrom = 20, kFlows = 50;
+    auto flow_id = [](uint64_t k) { return P::make_flow_id(1, 100 + k); };
+    {
+        Builder b = r3_stream(5);
+        for (uint64_t i = 0; i < kThreads; ++i) {
+            char name[8];
+            std::snprintf(name, sizeof(name), "a%02u", unsigned(i));
+            b.track(2 + i, P::TrackKind::Thread, name, 2 + i);
+        }
+        Flows begins;
+        for (uint64_t k = 1; k <= kFlows; ++k) begins.push_back({1, flow_id(k)});
+        for (uint64_t i = 0; i < kThreads; ++i) {
+            b.begin_events(2 + i);
+            b.zone(1, 0, 1, 0, 1000, 2000, i == kFrom ? begins : Flows{});
+            if (i > kFrom && i <= kFrom + kFlows) b.zone(1, 0, 1, 0, 50000, 51000, {{3, flow_id(i - kFrom)}});
+            b.end_events();
+        }
+        r3_feed(app, b);
+    }
+    TraceModel& m = app.model();
+    Timeline& tl = app.timeline();
+    tl.set_auto_fit(false);
+    tl.settings.hide_idle_tracks = false;
+    auto ref_on = [&](uint64_t id, int64_t t) {
+        const Track* tr = m.find_track(0, id);
+        REQUIRE(tr);
+        const ZoneRef r = m.zone_at(tr->index, t, 0);
+        REQUIRE(r.valid());
+        return r;
+    };
+    auto on_screen = [&](const ZoneRef& r) {
+        ImVec2 p;
+        return tl.screen_pos_of(r, p) && p.y >= tl.tracks_view_top() && p.y <= tl.tracks_view_bottom();
+    };
+    auto settle = [&] {
+        for (int i = 0; i < 3 || (tl.animating() && i < 400); ++i) frame(app);
+    };
+    const ZoneRef z0 = ref_on(2, 1500), zb = ref_on(2 + kFrom, 1500);
+    const Stream& s = m.stream(0);
+    tl.select(z0, false);
+    tl.zoom_to(s.to_timeline(900), s.to_timeline(2100), false);
+    settle();
+    REQUIRE(on_screen(z0));
+    REQUIRE_FALSE(on_screen(zb));  // (the tracks do not fit: the flows' rows are below the view)
+    // The selection on screen keeps the highlight animation going (the window redraws at a modest rate), unless it
+    // is turned off.
+    CHECK(tl.highlight_animating());
+    tl.settings.animate_highlights = false;
+    frame(app);
+    CHECK_FALSE(tl.highlight_animating());
+    tl.settings.animate_highlights = true;
+    frame(app);
+    // Row pitch and view height (laid-out rows have a position also when scrolled out of view).
+    ImVec2 p0, p1;
+    REQUIRE(tl.screen_pos_of(zb, p0));
+    REQUIRE(tl.screen_pos_of(ref_on(3 + kFrom, 1500), p1));
+    const float pitch = p1.y - p0.y, view_h = tl.tracks_view_bottom() - tl.tracks_view_top();
+    REQUIRE(pitch > 0);
+    const uint64_t k = uint64_t(0.85f * view_h / pitch);
+    INFO("pitch " << pitch << ", view " << view_h << ", flow " << k);
+    REQUIRE(k >= 2);
+    REQUIRE(k <= kFlows);
+    const ZoneRef ze = ref_on(2 + kFrom + k, 50500);
+    REQUIRE_FALSE(on_screen(ze));
+
+    tl.reveal_flow(flow_id(k));
+    settle();
+    CHECK(tl.selected() == z0);
+    CHECK(tl.view_begin() <= s.to_timeline(1000));
+    CHECK(tl.view_end() >= s.to_timeline(50000));
+    CHECK(on_screen(zb));
+    CHECK(on_screen(ze));
+    CHECK(tl.flashing());  // the flow is shown emphasized for a moment
+
+    // Ends too far apart for one view: the revealed zone's row goes near the edge away from the other end, so that
+    // the view shows more of the flow's direction (down from the begin, up from the end).
+    const ZoneRef zfar = ref_on(2 + kFrom + kFlows, 50500);
+    auto view_share = [&](const ZoneRef& r) {  // 0 = top of the view, 1 = bottom
+        ImVec2 p;
+        REQUIRE(tl.screen_pos_of(r, p));
+        return (p.y - tl.tracks_view_top()) / (tl.tracks_view_bottom() - tl.tracks_view_top());
+    };
+    tl.reveal(zb, zfar);
+    settle();
+    REQUIRE(on_screen(zb));
+    CHECK(view_share(zb) < 0.3f);
+    tl.reveal(zfar, zb);
+    settle();
+    REQUIRE(on_screen(zfar));
+    CHECK(view_share(zfar) > 0.7f);
+    tl.reveal_flow(flow_id(kFlows));
+    settle();
+    REQUIRE(on_screen(zb));
+    CHECK(view_share(zb) < 0.3f);
+    CHECK(tl.selected() == z0);
     CHECK(draw_data_finite());
 }
 

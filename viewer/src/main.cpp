@@ -807,7 +807,8 @@ int main(int argc, char** argv) {
             rc = run_screenshot(window, app, o);
         } else {
             while (!glfwWindowShouldClose(window) && !app.quit_requested()) {
-                if (!app.needs_redraw()) glfwWaitEventsTimeout(0.25);
+                // Idle: wait for input; an animated highlight in view wakes it ~30 times a second.
+                if (!app.needs_redraw()) glfwWaitEventsTimeout(app.timeline().highlight_animating() ? 1.0 / 30 : 0.25);
                 if (g_rescale) {
                     g_rescale = false;
                     float sx = 1, sy = 1;

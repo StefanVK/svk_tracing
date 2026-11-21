@@ -1363,6 +1363,42 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   tracks) and the anchor above would otherwise carry the zone off screen. The frame that
   finishes a reveal forces a layout rebuild, so that it works on the rows of the final
   view even when the layout is expensive and otherwise rebuilt at a limited rate.
+  A reveal ends with a ring closing in on the zone (1.2 s), so the eye finds where the
+  view went. **Showing a flow** (double-click a flow's header in Selection > Flows) moves
+  the time axis to all of its points (zooming out only if they do not fit) and scrolls so
+  that the rows of its first and last zone are both on screen when they fit; the flow is
+  drawn emphasized for the same 1.2 s. A reveal can be given a second zone to lean
+  towards (`Timeline::reveal(ref, toward)`; showing a flow uses its last zone, a flow point
+  its neighbour in the flow's direction: the next point's zone, the previous one for the
+  end): both rows are shown when they fit, else the zone's row goes to 15 % from the edge
+  away from the other, so that most of the view shows the direction the flow goes.
+  **Zone links in panels**: every panel item that stands for one zone (a flow point row,
+  a related-zone name, a Find row, the selected zone's name at the top of the Selection
+  panel) marks that zone in the timeline while hovered (white outline), shows it on
+  double-click (a reveal: the selection stays) and opens the timeline's zone menu on
+  right-click, with "Show in timeline" on top (its "Select" then also reveals). Hovering
+  a flow, or one of its points, in Selection > Flows draws that flow emphasized (thicker,
+  brighter, on top) and the selection's other flows as normal ones; a point not bound to
+  a zone marks its time with a line. The same emphasis follows the mouse in the timeline
+  over a flow's point (dot or arrow head). Panels run after the timeline in a frame, so
+  their hover shows one frame later.
+  **Selection mark**: drawn in its own pass after zones, flows and related outlines, so a
+  sub-pixel zone or one merged into a block of small zones still shows it (at least 7 px
+  wide): a yellow outline between a dark halo and a dark inner line (visible on zones of
+  any colour), plus faint lines at its begin and end over the whole track area. With
+  *View > Animate highlights* (on by default) the selection, a hovered zone and the
+  emphasized flow (hovered in the Flows panel or at a point in the timeline, or just
+  shown) keep pulsing on a 1 s wave from a dark colour through their own colour to near
+  white: the selection dark amber -> yellow -> white, hovered zones steel blue -> light grey
+  -> white, the flow from its colour dimmed to a third to near white while its width swells
+  from about 2.5 to 5 px (flow colours are light already, so brightness alone hardly shows
+  on them). All of them follow one wave, in step (a separate hue cycle for the flow was
+  tried and looked restless). Everything else
+  highlighted (the selection's and a hovered zone's flows, related zones) stays steady, so
+  only what is selected or under the mouse draws the eye. An idle window then redraws at ~30 Hz instead of
+  waiting for input (0.25 s), and only while such a highlight was on screen in the last
+  frame. With the animation off the colours stay at their middle and a new selection
+  pulses fast for 1.6 s instead.
 * **Track filter** (Sources panel "Threads and fibers"; right-click a track label, a
   fiber group label or a zone): hundreds of fiber groups and dozens of threads are
   shown or hidden *by name*: thread and custom tracks by their label (one entry covers

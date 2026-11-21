@@ -25,6 +25,15 @@ constexpr ImU32 kDimText = IM_COL32(150, 150, 160, 255);
 constexpr ImU32 kSelCol = IM_COL32(255, 214, 0, 255);
 constexpr ImU32 kFiberCol = IM_COL32(170, 200, 240, 255);  // fiber names and the fiber icon
 
+// A colour on the highlight wave (Timeline::glow_): g = 0 is `lo`, 0.5 the colour itself, 1 close to white. `lo`
+// defaults to the colour dimmed to a third; a different hue there makes the wave change hue as well.
+uint32_t pulse_rgb(uint32_t rgb, float g, uint32_t lo = ~0u) {
+    if (lo == ~0u) lo = scale_rgb(rgb, 0.35f);
+    return g < 0.5f ? mix_rgb(lo, rgb, 2.0f * g) : mix_rgb(rgb, 0xffffff, 1.7f * (g - 0.5f));
+}
+constexpr uint32_t kSelLo = 0x8a4a00;    // selection: dark amber -> yellow -> white
+constexpr uint32_t kHoverLo = 0x2f6cb0;  // hovered zones: steel blue -> light grey -> white
+
 bool in_rect(const ImVec2& p, float x0, float y0, float x1, float y1) {
     return p.x >= x0 && p.x < x1 && p.y >= y0 && p.y < y1;
 }
@@ -58,6 +67,14 @@ void Timeline::draw(const ImVec2& size) {
     selection_changed_ = false;
     hover_ = Hover{};
     stats_ = DrawStats{};
+    // Highlight animation: one brightness wave (0 -> 1 -> 0 every kGlowPeriodNs) that everything selected or hovered
+    // follows in step.
+    glow_ = 0.5f;  // (steady, when animation is off: the colours themselves)
+    if (settings.animate_highlights) {
+        constexpr double kTwoPi = 6.283185307179586;
+        glow_ = float(0.5 - 0.5 * std::cos(kTwoPi * double(t_begin % kGlowPeriodNs) / double(kGlowPeriodNs)));
+    }
+    animated_ = false;
     ensure_groups();
     update_origin();
 
@@ -173,19 +190,23 @@ void Timeline::draw(const ImVec2& size) {
     if (reveal_.valid()) {
         const uint32_t rt = reveal_.track;
         // The user asked to go there: show its process and its name again.
-        if (rt < m_.tracks().size()) {
-            const uint32_t si = m_.track(rt).stream;
-            if (si < groups_.size() && !groups_[si].visible) {
-                groups_[si].visible = true;
+        auto show_track = [&](uint32_t track) {
+            if (track < m_.tracks().size()) {
+                const uint32_t si = m_.track(track).stream;
+                if (si < groups_.size() && !groups_[si].visible) {
+                    groups_[si].visible = true;
+                    build_layout();
+                }
+            }
+            if (unhide_track(track)) build_layout();
+            if (focus_active() && !is_arranged(track)) {  // and leave the focus on the arrangement
+                set_arrange_focus(false);
                 build_layout();
             }
-        }
-        if (unhide_track(rt)) build_layout();
-        if (focus_active() && !is_arranged(rt)) {  // and leave the focus on the arrangement
-            set_arrange_focus(false);
-            build_layout();
-        }
-        for (int k = 0; k < 2 && expand_fiber_group_of(rt); ++k) build_layout();
+            for (int k = 0; k < 2 && expand_fiber_group_of(track); ++k) build_layout();
+        };
+        show_track(rt);
+        if (reveal_also_.valid()) show_track(reveal_also_.track);
         TrackGeom rg;
         if (geom_of(rt, rg)) {
             const float half = lane_h_ * 0.5f;
@@ -203,13 +224,29 @@ void Timeline::draw(const ImVec2& size) {
                 // view (less than a row).
                 s = std::min(y - half, std::max(scroll, y + half - child_h));
             }
+            // A second row to show "toward" (the other end of a flow): both rows in view when they fit, with a
+            // margin (nothing moves when both already are); else the zone's row near the edge away from the other
+            // row, so that most of the view shows the direction the flow goes.
+            float y2 = 0, y1 = 0;
+            if (reveal_also_.valid() && zone_row_y(reveal_, y1) && zone_row_y(reveal_also_, y2) && y1 != y2) {
+                const float lo = std::min(y1, y2) - half, hi = std::max(y1, y2) + half;
+                if (hi - lo <= child_h) {
+                    const float m = std::min(lane_h_, (child_h - (hi - lo)) * 0.5f);
+                    if (lo - m < scroll) s = lo - m;
+                    else if (hi + m > scroll + child_h) s = hi + m - child_h;
+                    else s = scroll;
+                } else {
+                    constexpr float kEdge = 0.15f;  // share of the view left on the zone's far side
+                    s = y2 > y1 ? y1 - half - child_h * kEdge : y1 + half - child_h * (1.0f - kEdge);
+                }
+            }
             if (std::fabs(s - scroll) >= 1.0f) {  // (ImGui keeps whole pixels)
                 scroll = std::clamp(s, 0.0f, std::max(0.0f, content_h_ - child_h));
                 ImGui::SetScrollY(scroll);
             }
         }
         // While a zoom animation runs, rows come and go (hide_idle_tracks): keep the zone in view until it ends.
-        if (!animating_) reveal_ = {};
+        if (!animating_) reveal_ = reveal_also_ = {};
     }
     content_top_screen_ = wpos.y - scroll;
     view_y0_ = scroll;
@@ -284,6 +321,7 @@ void Timeline::draw(const ImVec2& size) {
     }
     draw_flows(dl, content_top_screen_);
     draw_related(dl, content_top_screen_);  // after draw_flows: it resets the per-frame chain build budget
+    draw_selection(dl, content_top_screen_, clip_y0, clip_y1);
     // Cursor line.
     if (mouse_x_ >= area_x0_ && mouse_x_ < area_x1)
         dl->AddLine(ImVec2(mouse_x_, clip_y0), ImVec2(mouse_x_, clip_y1), IM_COL32(255, 255, 255, 60));
@@ -310,7 +348,8 @@ void Timeline::draw(const ImVec2& size) {
         ImGui::OpenPopup("##zone_ctx");
         open_ctx_ = false;
     }
-    if (ImGui::BeginPopup("##zone_ctx")) {
+    zone_menu_open_ = ImGui::BeginPopup("##zone_ctx");
+    if (zone_menu_open_) {
         const Zone* z = m_.resolve(ctx_ref_);
         if (!z) {
             ImGui::TextDisabled("zone no longer available");
@@ -318,7 +357,11 @@ void Timeline::draw(const ImVec2& size) {
             std::string name(m_.zone_name(*z));
             ImGui::TextUnformatted(name.c_str());
             ImGui::Separator();
-            if (ImGui::MenuItem("Select")) select(ctx_ref_, false);
+            if (ctx_from_panel_) {
+                if (ImGui::MenuItem("Show in timeline")) reveal(ctx_ref_);
+                ImGui::SetItemTooltip("Bring it into view; the selection stays (also: double-click).");
+            }
+            if (ImGui::MenuItem("Select")) select(ctx_ref_, ctx_from_panel_);
             if (ImGui::MenuItem("Zoom to zone")) zoom_to_zone(ctx_ref_, true);
             if (ImGui::MenuItem("Set range to zone")) {
                 const Stream& s = m_.stream(m_.track(ctx_ref_.track).stream);
@@ -1198,9 +1241,8 @@ void Timeline::draw_zone_box(ImDrawList* dl, const Zone& z, uint32_t track, int3
         }
         ++stats_.labels;
     }
-    // Selection / hover.
+    // Hover (the selection is marked by draw_selection, on top of everything).
     const bool sel = selected_.track == track && selected_.lane == lane_id && selected_.begin == z.begin;
-    if (sel) dl->AddRect(ImVec2(xa - 1, y0 - 1), ImVec2(xb + 1, y1 + 1), kSelCol, 0, 0, 2.0f);
     if (in_rect(ImVec2(mouse_x_, mouse_y_), xa, y0, std::max(xb, xa + 2), y1 + 1)) {
         hover_ = Hover{};
         hover_.kind = Hover::Kind::Zone;
@@ -1209,7 +1251,10 @@ void Timeline::draw_zone_box(ImDrawList* dl, const Zone& z, uint32_t track, int3
         hover_.track = track;
         hover_.stream = m_.track(track).stream;
         hover_.open = open_zone;
-        if (!sel) dl->AddRect(ImVec2(xa, y0), ImVec2(xb, y1), IM_COL32(255, 255, 255, 200));
+        if (!sel) {
+            dl->AddRect(ImVec2(xa, y0), ImVec2(xb, y1), col32(pulse_rgb(0xd8d8d8, glow_, kHoverLo), 235));
+            animated_ = true;
+        }
     }
 }
 
@@ -1672,13 +1717,22 @@ const Timeline::ChainCache* Timeline::chain_of(uint64_t id, uint64_t now) {
     return c;
 }
 
-void Timeline::draw_flow_chain(ImDrawList* dl, uint64_t id, float content_top, bool highlight) {
+void Timeline::draw_flow_chain(ImDrawList* dl, uint64_t id, float content_top, bool highlight, bool emphasis) {
     const ChainCache* cc = chain_of(id, monotonic_ns());
     if (!cc || cc->pts.empty()) return;
     const std::vector<ChainPoint>& chain = cc->pts;
-    const uint32_t rgb = hash_color(id, 0.55, 1.0);
+    // Only the emphasized flow (hovered in a panel or at a point in the timeline, or just shown) animates, in step
+    // with the selection: its colour on the full brightness wave, and its width swelling with it (flow colours are
+    // light already: brightness alone hardly shows on them). The other highlighted flows (the selection's or a
+    // hovered zone's) stay steady.
+    uint32_t rgb = hash_color(id, 0.55, 1.0);
+    float th = highlight ? 2.2f : 1.2f;
+    if (emphasis) {
+        rgb = pulse_rgb(rgb, glow_);
+        th = settings.animate_highlights ? 2.6f + 2.6f * glow_ : 3.5f;
+    }
     const ImU32 col = col32(rgb, highlight ? 255 : 150);
-    const float th = highlight ? 2.2f : 1.2f;
+    const float view_top = content_top + view_y0_, view_bottom = content_top + view_y1_;
     struct P {
         float x, y;
         bool ok, bound;
@@ -1698,7 +1752,8 @@ void Timeline::draw_flow_chain(ImDrawList* dl, uint64_t id, float content_top, b
             const float xa = x_of(sat_add(p.zb, off));
             const float xb = p.ze == kTimeMax ? x_of(m_.timeline_now()) : x_of(sat_add(p.ze, off));
             const float hy = lane_h_ * 0.5f;
-            dl->AddRect(ImVec2(xa - 1, q.y - hy), ImVec2(std::max(xb, xa + 2) + 1, q.y + hy), col, 0, 0, 1.5f);
+            dl->AddRect(ImVec2(xa - 1, q.y - hy), ImVec2(std::max(xb, xa + 2) + 1, q.y + hy), col, 0, 0,
+                        emphasis ? 2.0f : 1.5f);
         }
     }
     for (size_t i = 0; i + 1 < pts.size(); ++i) {
@@ -1715,8 +1770,12 @@ void Timeline::draw_flow_chain(ImDrawList* dl, uint64_t id, float content_top, b
         const float hx = std::copysign(hs + (adx / 3.0f - hs) * steep, dx), hy = dy * steep / 3.0f;
         dl->AddBezierCubic(ImVec2(a.x, a.y), ImVec2(a.x + hx, a.y + hy), ImVec2(b.x - hx, b.y - hy), ImVec2(b.x, b.y),
                            col, th);
+        // An emphasized link on screen keeps the window redrawing for the highlight animation.
+        if (emphasis && std::max(a.x, b.x) >= area_x0_ && std::min(a.x, b.x) <= area_x0_ + area_w_ &&
+            std::max(a.y, b.y) >= view_top && std::min(a.y, b.y) <= view_bottom)
+            animated_ = true;
         // Arrow head pointing into the target along the curve's end tangent.
-        const float s = highlight ? 7.0f : 5.0f;
+        const float s = emphasis ? 9.0f : highlight ? 7.0f : 5.0f;
         const float tl = std::sqrt(hx * hx + hy * hy);
         const float ux = tl > 1e-3f ? hx / tl : 1.0f, uy = tl > 1e-3f ? hy / tl : 0.0f;
         const float bx = b.x - ux * s, by = b.y - uy * s, w = s * 0.6f;
@@ -1724,9 +1783,15 @@ void Timeline::draw_flow_chain(ImDrawList* dl, uint64_t id, float content_top, b
                               col);
         ++stats_.flows;
     }
+    constexpr float kHitR = 7.0f;  // a point (dot or arrow head) under the mouse emphasizes its flow next frame
     for (const P& p : pts) {
         if (!p.ok) continue;
-        if (p.bound) dl->AddCircleFilled(ImVec2(p.x, p.y), highlight ? 3.0f : 2.0f, col);
+        const float dx = p.x - mouse_x_, dy = p.y - mouse_y_;
+        if (dx * dx + dy * dy <= kHitR * kHitR) {
+            arrow_hover_ = id;
+            arrow_hover_set_ = true;
+        }
+        if (p.bound) dl->AddCircleFilled(ImVec2(p.x, p.y), emphasis ? 4.0f : highlight ? 3.0f : 2.0f, col);
         else dl->AddCircle(ImVec2(p.x, p.y), 4.0f, col, 0, 1.5f);  // "zone not retained"
     }
 }
@@ -1762,10 +1827,110 @@ void Timeline::draw_related(ImDrawList* dl, float content_top) {
     }
 }
 
+void Timeline::draw_selection(ImDrawList* dl, float content_top, float clip_y0, float clip_y1) {
+    // Screen span of a zone (at least kMinW wide, so that the mark of a sub-pixel zone, or of one merged into a
+    // block of small zones, stays visible) and the box of its row; false for the box when its row is not laid out.
+    constexpr float kMinW = 7;
+    auto span = [&](const ZoneRef& ref, float& xa, float& xb) {
+        if (!ref.valid() || ref.track >= m_.tracks().size()) return false;
+        const Zone* z = m_.resolve(ref);
+        if (!z) return false;
+        const Stream& s = m_.stream(m_.track(ref.track).stream);
+        xa = x_of(s.to_timeline(z->begin));
+        xb = std::max(x_of(z->end == kTimeMax ? stream_now(s) : s.to_timeline(z->end)), xa + 1);
+        return true;
+    };
+    auto box = [&](const ZoneRef& ref, ImVec2& a, ImVec2& b) {
+        float xa = 0, xb = 0, y = 0;
+        if (!span(ref, xa, xb) || !zone_row_y(ref, y)) return false;
+        if (xb - xa < kMinW) {
+            const float c = (xa + xb) * 0.5f;
+            xa = c - kMinW * 0.5f;
+            xb = c + kMinW * 0.5f;
+        }
+        y += content_top;
+        a = ImVec2(xa - 1, y - lane_h_ * 0.5f);
+        b = ImVec2(xb + 1, y + lane_h_ * 0.5f);
+        return true;
+    };
+    auto grow = [](const ImVec2& p, float d) { return ImVec2(p.x + d, p.y + d); };
+    // Only a mark on screen keeps the window redrawing for the highlight animation.
+    auto on_screen = [&](const ImVec2& a, const ImVec2& b) {
+        return b.x >= area_x0_ && a.x <= area_x0_ + area_w_ && b.y >= clip_y0 && a.y <= clip_y1;
+    };
+    // Selection: faint guide lines at its begin and end over the whole height (to find it when its row is scrolled
+    // away, and to line it up with other tracks), then a yellow outline between a dark halo and a dark inner line, so
+    // that it stands out on zones of any colour.
+    float sa = 0, sb = 0;
+    if (span(selected_, sa, sb)) {
+        const ImU32 guide = (kSelCol & ~IM_COL32_A_MASK) | IM_COL32(0, 0, 0, 70);
+        dl->AddLine(ImVec2(sa, clip_y0), ImVec2(sa, clip_y1), guide);
+        if (sb - sa >= 2) dl->AddLine(ImVec2(sb, clip_y0), ImVec2(sb, clip_y1), guide);
+        ImVec2 a, b;
+        if (box(selected_, a, b)) {
+            // On the highlight wave (amber -> yellow -> white). Without the animation, a new selection pulses fast
+            // for a moment (three cycles) to catch the eye.
+            float w = glow_;
+            const uint64_t pnow = monotonic_ns();
+            if (!settings.animate_highlights && sel_pulse_until_ns_ > pnow) {
+                const double left = double(sel_pulse_until_ns_ - pnow) / double(kSelPulseNs);  // 1 -> 0
+                w = float(0.5 + 0.5 * std::sin(left * 3.0 * 6.283185307179586));  // starts and ends on yellow
+            }
+            const ImU32 col = col32(pulse_rgb(0xffd600, w, kSelLo));
+            animated_ = animated_ || on_screen(a, b);
+            dl->AddRect(grow(a, -2.0f), grow(b, 2.0f), IM_COL32(0, 0, 0, 230), 0, 0, 2.5f);
+            dl->AddRect(a, b, col, 0, 0, 2.5f);
+            if (b.x - a.x > 8) dl->AddRect(grow(a, 2.0f), grow(b, -2.0f), IM_COL32(0, 0, 0, 150));
+        }
+    }
+    // A zone hovered in a panel: outlined in white; a time (a flow point without a zone): a line.
+    if (panel_mark_ == PanelMark::None && ctx_from_panel_ && zone_menu_open_) {  // its menu is open
+        panel_mark_ = PanelMark::Zone;
+        panel_zone_ = ctx_ref_;
+    }
+    if (panel_mark_ == PanelMark::Zone) {
+        ImVec2 a, b;
+        if (box(panel_zone_, a, b)) {
+            // On the selection: outside its outline and halo, which stay as they are.
+            const float d = panel_zone_ == selected_ ? 4.5f : 0.0f;
+            dl->AddRect(grow(a, -1.5f - d), grow(b, 1.5f + d), IM_COL32(0, 0, 0, 200), 0, 0, 2.0f);
+            dl->AddRect(grow(a, 0.5f - d), grow(b, -0.5f + d), col32(pulse_rgb(0xe8e8e8, glow_, kHoverLo), 245), 0, 0,
+                        2.0f);
+            animated_ = animated_ || on_screen(a, b);
+        }
+    } else if (panel_mark_ == PanelMark::Time) {
+        const float x = x_of(panel_t_);
+        dl->AddLine(ImVec2(x, clip_y0), ImVec2(x, clip_y1), IM_COL32(255, 255, 255, 140), 1.5f);
+    }
+    panel_mark_ = PanelMark::None;
+    // After a reveal: a ring closing in on the zone and fading.
+    const uint64_t now = monotonic_ns();
+    if (flash_ref_until_ns_ > now) {
+        ImVec2 a, b;
+        if (box(flash_ref_, a, b)) {
+            const float f = float(double(flash_ref_until_ns_ - now) / double(kRevealFlashNs));  // 1 -> 0
+            const float d = 3.0f + 22.0f * f * f;
+            const int alpha = int(255.0f * std::min(1.0f, f * 2.5f));
+            dl->AddRect(grow(a, -d), grow(b, d), IM_COL32(255, 255, 255, alpha), 4.0f, 0, 2.0f);
+        }
+    } else {
+        flash_ref_ = {};
+    }
+}
+
 void Timeline::draw_flows(ImDrawList* dl, float content_top) {
     std::vector<uint64_t> hl;
     if (hover_.kind == Hover::Kind::Zone) hl = flows_of(hover_.ref);
     if (hl.empty() && selected_.valid()) hl = flows_of(selected_);
+    // A flow hovered in a panel: drawn emphasized, on top; the zone's other flows go back to normal meanwhile.
+    // So does a flow whose point is under the mouse in the timeline (found while drawing the last frame), and a flow
+    // just shown by reveal_flow, for a moment.
+    const bool flash_flow = flash_flow_until_ns_ > monotonic_ns();
+    const bool arrow = arrow_hover_set_ && mouse_x_ > -1e8f;
+    const bool pf_set = panel_flow_set_ || arrow || flash_flow;
+    const uint64_t pf = panel_flow_set_ ? panel_flow_ : arrow ? arrow_hover_ : flash_flow_;
+    panel_flow_set_ = arrow_hover_set_ = false;
+    if (pf_set && std::find(hl.begin(), hl.end(), pf) == hl.end()) hl.push_back(pf);
     // Chain cache upkeep: invalidated by eviction / clear, refreshed (rate-limited) on alignment changes and live data.
     if (m_.flow_generation() != chain_gen_) {
         chain_gen_ = m_.flow_generation();
@@ -1824,7 +1989,9 @@ void Timeline::draw_flows(ImDrawList* dl, float content_top) {
         for (uint64_t id : ids)
             if (std::find(hl.begin(), hl.end(), id) == hl.end()) draw_flow_chain(dl, id, content_top, false);
     }
-    for (size_t i = 0; i < hl.size() && i < 64; ++i) draw_flow_chain(dl, hl[i], content_top, true);
+    for (size_t i = 0; i < hl.size() && i < 64; ++i)
+        if (!pf_set || hl[i] != pf) draw_flow_chain(dl, hl[i], content_top, !pf_set);
+    if (pf_set) draw_flow_chain(dl, pf, content_top, true, true);
 }
 
 // ---------------------------------------------------------------------------------------------------------------

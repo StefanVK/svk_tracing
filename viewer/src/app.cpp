@@ -182,7 +182,9 @@ void App::find(const std::string& query) {
 }
 
 bool App::needs_redraw() const {
-    if (timeline_.animating() || timeline_.follow_live || last_ingest_.pending || timeline_.related_busy()) return true;
+    if (timeline_.animating() || timeline_.flashing() || timeline_.follow_live || last_ingest_.pending ||
+        timeline_.related_busy())
+        return true;
     if (stats_.running() || find_.running() || find_pending_ || msgs_.building() || pending_save_frames_ > 0)
         return true;
     for (const auto& s : synths_)
@@ -399,6 +401,10 @@ void App::draw_menu_bar() {
         ImGui::SetItemTooltip("Put the arranged tracks back into their processes.");
         if (ImGui::MenuItem("Only arranged tracks", "O", tl.arrange_focus())) tl.set_arrange_focus(!tl.arrange_focus());
         ImGui::SetItemTooltip("While tracks are arranged, hide everything else.");
+        ImGui::MenuItem("Animate highlights", nullptr, &tl.settings.animate_highlights);
+        ImGui::SetItemTooltip(
+            "The selection, the hovered zone and the hovered flow pulse in brightness.\n"
+            "Off: they stay steady and the viewer redraws only on input and new data.");
         ImGui::MenuItem("Fiber slices on threads", nullptr, &tl.settings.show_fiber_slices);
         ImGui::SetItemTooltip("On thread tracks, show which fiber (coroutine) the thread was running, and when.");
         ImGui::MenuItem("Hide idle tracks", "H", &tl.settings.hide_idle_tracks);

@@ -137,7 +137,10 @@ Final tree = the working tree after both fix rounds (79 files), committed unchan
     noisy); the `VERSION_LESS 12` gate stays. Still unexplained, not reproduced reliably: (a) the
     R2 test "chunk switch never waits for a descheduled pool-lock holder" failed once in 3 full
     container runs (one emit of 8.76 ms against the 5 ms gate; 30 isolated reruns passed) and
-    once in 2026-11-17's container run (10.7 ms); it has not failed in the hosted-runner runs;
+    once in 2026-11-17's container run (10.7 ms), and in 2026-11-21's g++ container runs: 6.30 ms
+    in one, and an `svkt_client_pool_tests` failure whose output was not kept in another, both
+    while the host was compiling (2 of 3 g++ runs; the clang runs of the same trees passed); it
+    has not failed in the hosted-runner runs;
     (b) `svkt_switch_latency --seconds 20 --hold-ms 50 --hogs 4 --cpus 4 --oncpu`: in the
     container the worst > 1 ms event had 2.3-8.1 ms on-CPU in 4 of 5 runs, on WSL (g++-11, same
     VM, back to back) 28 us, 59 us and 1.35 ms in 3 runs; inside a Hyper-V VM on-CPU time can
@@ -505,6 +508,51 @@ log).
 
 ## 6. Change log, newest first
 
+### 2026-11-21: viewer, selection mark, zone links in panels, highlight animation
+
+* **Selection mark** drawn in its own pass on top of everything (`Timeline::draw_selection`):
+  a yellow outline between a dark halo and a dark inner line, at least 7 px wide, so it also
+  shows on sub-pixel zones and on zones merged into a block (it was drawn inside the zone box
+  before, and disappeared with it); faint guide lines at the zone's begin and end over the whole
+  track area. DESIGN 4 "Selection mark".
+* **Highlight animation** (*View > Animate highlights*, on by default): the selection, the
+  hovered zone (timeline or panel) pulse on a 1 s wave from a dark colour through their own to
+  near white, changing hue (selection amber -> yellow -> white, hovered zones steel blue -> grey
+  -> white); the hovered (emphasized) flow on the same wave, its width swelling with it. All in
+  step. The selection's other flows and related zones stay steady. An idle window redraws at ~30 Hz only
+  while such a highlight was on screen in the last frame (`Timeline::highlight_animating`,
+  `main.cpp`), else as before (input, new data, 0.25 s). Off: steady colours, and a new
+  selection pulses fast for 1.6 s.
+* **Zone links in panels** (`zone_link` in `app_panels.cpp`): flow point rows, related-zone
+  names, Find rows and the selected zone's name mark the zone in the timeline while hovered,
+  show it on double-click without selecting (`Timeline::reveal`, which now ends with a ring
+  closing in on the zone) and open the timeline's zone menu on right-click, with "Show in
+  timeline" on top (`Timeline::open_zone_menu`). Find keeps its single click (select + zoom).
+* **Flows** (Selection panel): hovering a flow or a point emphasizes that flow in the timeline
+  (others of the selection drawn normally) and marks the point's zone, or its time when it has
+  none; double-click on a flow's header shows the whole flow (`Timeline::reveal_flow`: the time
+  range of all points, and the rows of its first and last zone when both fit on screen). A
+  double-click on a point leans towards its neighbour in the flow's direction
+  (`Timeline::reveal(ref, toward)`): both rows when they fit, else the zone's row near the edge
+  away from the other (15 %), so the view shows more of where the flow goes. The
+  node opens on its arrow only. The "go" / "(this zone)" buttons are gone (the selected zone's
+  row says "(this zone)" in plain text). In the timeline, the mouse over a flow's dot or arrow
+  head emphasizes that flow too.
+* Test: `headless UI: showing a flow brings both its ends into view without selecting`
+  (`test_ui.cpp`; picks a flow whose ends are 0.85 view heights apart, which fails when only the
+  first row is taken into account: checked by disabling the second row; then, for ends too far
+  apart, that the revealed row sits in the third of the view away from the other end, both
+  ways), and that the 30 Hz animation redraw stops when the animation is off.
+* Verified on the working tree, one background job run after the last edit (only its summary
+  lines were kept): Docker, `docker/ci.sh` with g++ 13 and with clang 18, one run each: ctest
+  25/25, `CI OK` (the script fails on a warning outside `_deps`); Windows 11, MSVC 19.52, full
+  build in `build/vs2026`, ctest 26/26. The warnings of that Windows build were not read;
+  `timeline.cpp` recompiled later the same day without one.
+* Not verified: by hand (double-click, right-click menu, how the pulse and the 30 Hz idle redraw
+  look and cost on the maintainer's machine, the timeline's flow-point hover). Screenshots could not
+  show the emphasized flow: in the synthetic data the selected zones' flows lead to tracks that
+  are not laid out in the focused view.
+
 ### 2026-11-21: viewer, Find in arguments, label column splitter, thread / fiber icons
 
 * **Find searches arguments too** (option *args* in the Find tab, on by default): a zone is also
@@ -856,11 +904,11 @@ Second fix round (every re-review finding; patches applied after the first merge
   a name is hidden is O(tracks).
 * Hide idle tracks: flow arrows into a track with nothing in view are not drawn (turn the
   setting off to follow a long arrow); with thousands of tracks rebuilds follow the view at
-  most every max(100 ms, 20 x their cost), so rows lag behind a fast pan. The flow panel's "go"
-  buttons only centre the time axis.
+  most every max(100 ms, 20 x their cost), so rows lag behind a fast pan.
 * Related zones: a live session with the panel open (the refresh path is only unit-reasoned).
 * Hand checks that tests cannot do (mouse): hovering tooltips (a resting mouse can be
-  screenshotted: `--screenshot ... --mouse X,Y`), the name click in the related list,
+  screenshotted: `--screenshot ... --mouse X,Y`), the name click in the related list, the
+  zone links' double-click and right-click menu, how the highlight animation feels,
   drag / double-click / hover delay, the user's real trace; viewer features are otherwise covered
   on Linux by the CI Linux job (viewer tests and selftest under Xvfb) and the Docker run of
   2026-11-19.

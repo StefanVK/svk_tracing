@@ -44,6 +44,9 @@ struct TimelineSettings {
     // depth rows below the deepest zone in view are dropped. The selection's track and arranged tracks stay.
     bool hide_idle_tracks = true;
     bool all_flows_in_view = false;
+    // The selection, the hovered zone and the hovered flow pulse in brightness (redraws ~30 times a second while
+    // something highlighted is in view).
+    bool animate_highlights = true;
     // Fiber groups with at most this many fibers alive at once start expanded (the user's choice per group wins).
     uint32_t fiber_group_auto_open = 4;
     uint32_t max_flows_in_view = 400;
@@ -137,8 +140,42 @@ public:
     void select(const reader::ZoneRef& ref, bool reveal);
     // Shows a zone in the timeline without selecting it (as select() with reveal): brings it into the time range,
     // shows its process and its name again if they are hidden, leaves the focus on an arrangement that does not hold
-    // its track, expands its fiber group and scrolls to its row (draw() does the layout part).
-    void reveal(const reader::ZoneRef& ref);
+    // its track, expands its fiber group and scrolls to its row (draw() does the layout part). The zone is then marked
+    // briefly (a ring closing in on it), so the eye finds where the view went.
+    // `toward` (optional, e.g. the next zone of a flow): a second row to show as well when both fit on screen; when
+    // they do not, the zone's row goes near the edge of the view away from it, so that the view shows more of the
+    // direction towards it.
+    void reveal(const reader::ZoneRef& ref, const reader::ZoneRef& toward = {});
+    // Shows a flow: the time range of all its points (zoomed out only if needed) and, when they fit on screen, the
+    // rows of its first and last zone (as reveal(first, last)); the flow is drawn emphasized for a moment.
+    void reveal_flow(uint64_t id);
+    // Panel hover, for this frame: a panel item under the mouse that stands for a flow, a zone or a time (a flow point
+    // not bound to a zone). The next draw() shows that flow emphasized over the others and marks the zone (a white
+    // outline) or the time (a line).
+    void hover_flow(uint64_t id) {
+        panel_flow_ = id;
+        panel_flow_set_ = true;
+    }
+    void hover_zone(const reader::ZoneRef& ref) {
+        panel_zone_ = ref;
+        panel_mark_ = PanelMark::Zone;
+    }
+    void hover_time(int64_t t_timeline) {
+        panel_t_ = t_timeline;
+        panel_mark_ = PanelMark::Time;
+    }
+    // Opens the zone menu (as a right-click on the zone in the timeline does) for a panel item that stands for a
+    // zone, with "Show in timeline" on top; "Select" there also brings the zone into view.
+    void open_zone_menu(const reader::ZoneRef& ref) {
+        ctx_ref_ = ref;
+        ctx_from_panel_ = true;
+        open_ctx_ = true;
+    }
+    // A reveal mark, a new selection's pulse or a flashed time is fading out (the window must keep redrawing).
+    bool flashing() const;
+    // Something highlighted was drawn in the last frame and animates (settings.animate_highlights): the window
+    // should keep redrawing at a modest rate.
+    bool highlight_animating() const { return settings.animate_highlights && animated_; }
     void clear_selection() { selected_ = {}; }
     // Related zones of the selection (reader::RelatedSearch: preceding / following / connected through nesting and
     // flow arrows). A search starts on request (the Selection panel requests the counts it shows) and runs
@@ -417,8 +454,10 @@ private:
     void draw_track_shading(ImDrawList* dl, uint32_t track, float y0, float y1);
     void draw_flows(ImDrawList* dl, float content_top);
     void draw_related(ImDrawList* dl, float content_top);
+    // Selection mark (on top of zones, flows and related outlines), the reveal mark and the panel-hovered flow point.
+    void draw_selection(ImDrawList* dl, float content_top, float clip_y0, float clip_y1);
     void sync_related();  // a new selection stops the searches (the highlighted directions restart)
-    void draw_flow_chain(ImDrawList* dl, uint64_t id, float content_top, bool highlight);
+    void draw_flow_chain(ImDrawList* dl, uint64_t id, float content_top, bool highlight, bool emphasis = false);
     void draw_zone_box(ImDrawList* dl, const reader::Zone& z, uint32_t track, int32_t lane_id, float xa, float xb,
                        float y, bool open_zone);
     void draw_tooltip();
@@ -479,11 +518,37 @@ private:
     bool selection_changed_ = false;
     reader::ZoneRef ctx_ref_;  // zone of the open context menu
     bool open_ctx_ = false;
+    bool ctx_from_panel_ = false;  // opened by open_zone_menu
+    bool zone_menu_open_ = false;  // in the last frame
     std::string find_request_;
     bool range_valid_ = false;
     int64_t range_t0_ = 0, range_t1_ = 0;
     int64_t flash_t_ = 0;
     uint64_t flash_until_ns_ = 0;
+    static constexpr uint64_t kRevealFlashNs = 1200000000ull;
+    // With the highlight animation off, a new selection pulses fast for a moment instead.
+    static constexpr uint64_t kSelPulseNs = 1600000000ull;
+    uint64_t sel_pulse_until_ns_ = 0;
+    // Highlight animation (settings.animate_highlights): brightness 0..1 of this frame, and whether anything that
+    // uses it was drawn.
+    static constexpr uint64_t kGlowPeriodNs = 1000000000ull;
+    float glow_ = 0.5f;
+    bool animated_ = false;
+    // Flow whose point (dot or arrow head) is under the mouse in the timeline: found while drawing the chains,
+    // emphasized in the next frame.
+    uint64_t arrow_hover_ = 0;
+    bool arrow_hover_set_ = false;
+    reader::ZoneRef flash_ref_;  // zone marked after a reveal, until flash_ref_until_ns_
+    uint64_t flash_ref_until_ns_ = 0;
+    uint64_t flash_flow_ = 0;  // flow emphasized after reveal_flow, until flash_flow_until_ns_
+    uint64_t flash_flow_until_ns_ = 0;
+    // Panel hover (hover_flow / hover_zone / hover_time): set by a panel, used and reset by the next draw().
+    enum class PanelMark : uint8_t { None, Zone, Time };
+    uint64_t panel_flow_ = 0;
+    bool panel_flow_set_ = false;
+    PanelMark panel_mark_ = PanelMark::None;
+    reader::ZoneRef panel_zone_;
+    int64_t panel_t_ = 0;
 
     Hover hover_;
     DrawStats stats_;
@@ -503,6 +568,7 @@ private:
     // Zone to scroll into view (select with reveal, zoom_to_zone): draw() shows its track and scrolls to its row, and
     // keeps doing so while a zoom animation runs (rows come and go with hide_idle_tracks).
     reader::ZoneRef reveal_;
+    reader::ZoneRef reveal_also_;  // reveal(ref, toward) / reveal_flow: the row to show with reveal_ or to lean towards
     struct FlowCacheEntry {
         reader::ZoneRef ref;
         size_t points_seen = 0;  // flow_points().size() covered by ids (newer points are checked incrementally)

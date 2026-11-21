@@ -336,6 +336,7 @@ void Timeline::zoom_to_zone(const ZoneRef& ref, bool animate) {
     user_navigated_ = true;
     follow_live = false;
     zoom_to(sat_sub(b, pad), sat_add(e, pad), animate);
+    reveal_also_ = {};
     reveal_ = ref;  // (draw() scrolls its row into view)
 }
 
@@ -413,16 +414,20 @@ void Timeline::step_animation() {
 }
 
 void Timeline::select(const ZoneRef& ref, bool reveal) {
+    if (!(ref == selected_)) sel_pulse_until_ns_ = monotonic_ns() + kSelPulseNs;
     selected_ = ref;
     selection_changed_ = true;
     if (reveal) this->reveal(ref);
 }
 
-void Timeline::reveal(const ZoneRef& ref) {
+void Timeline::reveal(const ZoneRef& ref, const ZoneRef& toward) {
     if (!ref.valid() || ref.track >= m_.tracks().size()) return;
+    reveal_also_ = toward;
     reveal_ = ref;  // (draw() shows its process / name, expands its fiber group and scrolls to its row)
     const Zone* z = m_.resolve(ref);
     if (!z) return;
+    flash_ref_ = ref;
+    flash_ref_until_ns_ = monotonic_ns() + kRevealFlashNs;
     const Stream& s = m_.stream(m_.track(ref.track).stream);
     const int64_t b = s.to_timeline(z->begin);
     const int64_t e = z->end == kTimeMax ? stream_now(s) : s.to_timeline(z->end);
@@ -430,6 +435,36 @@ void Timeline::reveal(const ZoneRef& ref) {
     const int64_t span = sat_sub(v1, v0);
     if (sat_sub(e, b) > span) zoom_to_zone(ref, true);
     else if (b < v0 || e > v1) center_on(mid_point(b, e), true);
+}
+
+void Timeline::reveal_flow(uint64_t id) {
+    const std::vector<ResolvedFlowPoint> chain = m_.flow_chain(id, kMaxChainPoints);
+    if (chain.empty()) return;
+    int64_t t0 = chain.front().t_timeline, t1 = t0;
+    ZoneRef first, last;
+    for (const ResolvedFlowPoint& p : chain) {
+        t0 = std::min(t0, p.t_timeline);
+        t1 = std::max(t1, p.t_timeline);
+        if (p.bound) {
+            if (!first.valid()) first = p.zone;
+            last = p.zone;
+        }
+    }
+    // Time: all points in view, with a margin; zoomed out only as far as needed, else just moved.
+    const int64_t pad = std::max<int64_t>(20, sat_sub(t1, t0) / 8);
+    const int64_t a = sat_sub(t0, pad), b = sat_add(t1, pad);
+    if (sat_sub(b, a) > sat_sub(view_end(), start_)) {
+        user_navigated_ = true;
+        follow_live = false;
+        zoom_to(a, b, true);
+    } else if (a < start_ || b > view_end()) {
+        center_on(mid_point(t0, t1), true);
+    }
+    // Rows: the first and the last bound zone (draw() scrolls to show both when they fit, else the first).
+    reveal_ = first.valid() ? first : last;
+    reveal_also_ = last == first ? ZoneRef{} : last;
+    flash_flow_ = id;
+    flash_flow_until_ns_ = monotonic_ns() + kRevealFlashNs;
 }
 
 bool Timeline::screen_pos_of(const ZoneRef& ref, ImVec2& out) const {
@@ -602,6 +637,7 @@ void Timeline::apply_arrangement() {
     arranged_from_ = sel;
     ++arrange_serial_;
     layout_dirty_ = true;
+    reveal_also_ = {};
     reveal_ = sel;  // its rows moved: scroll the selection back into view
 }
 
@@ -681,6 +717,12 @@ std::string Timeline::wall_clock_tip(uint32_t stream, int64_t t_timeline, int fr
     std::string out = "wall clock (approx.)\n  ";
     if (const int32_t tz = local_utc_offset_s(wall); tz != 0) out += format_wall_clock(wall, tz, frac_digits) + "\n  ";
     return out + format_wall_clock(wall, 0, frac_digits) + "\n(" + whose + ")";
+}
+
+bool Timeline::flashing() const {
+    const uint64_t now = monotonic_ns();
+    return flash_until_ns_ > now || flash_ref_until_ns_ > now || sel_pulse_until_ns_ > now ||
+           flash_flow_until_ns_ > now;
 }
 
 void Timeline::flash_time(int64_t t) {
@@ -1386,6 +1428,7 @@ void Timeline::handle_input(const ImVec2& amin, const ImVec2& amax, bool hovered
             }
         } else if (drag_button_ == 1 && hover_.kind == Hover::Kind::Zone) {
             ctx_ref_ = hover_.ref;
+            ctx_from_panel_ = false;
             open_ctx_ = true;
         } else if (drag_button_ == 1) {
             range_valid_ = false;
