@@ -429,8 +429,8 @@ void App::draw_sources_panel() {
                 ImGui::SameLine();
                 if (ImGui::SmallButton("down")) timeline_.move_stream(si, +1);
                 ImGui::SetItemTooltip("Move this process down in the timeline.");
-                ImGui::SameLine();
                 if (s.alignment.method == proto::AlignMethod::Manual) {
+                    ImGui::SameLine();
                     if (ImGui::SmallButton("auto alignment")) model_.reset_alignment(si);
                     ImGui::SetItemTooltip("Drop the fixed offset from the file and align this process automatically.");
                 }
