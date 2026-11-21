@@ -82,11 +82,13 @@ inside your tree, `set(SVKT_BUILD_TOOLS ON)` / `set(SVKT_BUILD_VIEWER ON)` befor
 A Linux container that builds everything and runs all tests (C++, integration, Python,
 viewer self-test under Xvfb): `docker build -t svkt-linux -f docker/Dockerfile .` then
 `docker run --rm svkt-linux` (script: [docker/ci.sh](docker/ci.sh); Ubuntu 24.04 with g++ 13,
-about 5 minutes).
+about 5 minutes). The same run with clang 18:
+`docker run --rm -e CC=clang-18 -e CXX=clang++-18 svkt-linux`.
 
 GitHub Actions ([.github/workflows/ci.yml](.github/workflows/ci.yml)) builds the full tree on
-Linux (g++, Ninja) and Windows (MSVC) for every push to `master` and every pull request, fails
-on compiler warnings, and runs ctest without the `integration` label plus the Python tests.
+Linux (g++ and clang 18, Ninja) and Windows (MSVC) for every push to `master` and every pull
+request, fails on compiler warnings, and runs ctest without the `integration` label plus the
+Python tests.
 
 ### Instrument a C++ application
 

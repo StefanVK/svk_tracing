@@ -9,7 +9,9 @@
 #
 # Usage (from the repo root):   docker/ci.sh            or inside the container: docker run --rm svkt-linux
 # Environment: BUILD (build dir, default build/linux-ci), JOBS (parallel build jobs, default nproc),
-#              CTEST_ARGS (extra ctest arguments), SKIP_BENCH=1 to skip the benchmark.
+#              CTEST_ARGS (extra ctest arguments), SKIP_BENCH=1 to skip the benchmark,
+#              CC / CXX (compiler, read by CMake when BUILD is first configured; default: the system g++).
+# clang 18:    docker run --rm -e CC=clang-18 -e CXX=clang++-18 svkt-linux
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -18,6 +20,7 @@ JOBS=${JOBS:-$(nproc)}
 section() { printf '\n==== %s ====\n' "$*"; }
 
 section "configure"
+"${CXX:-c++}" --version | sed -n 1p   # sed reads to the end: no SIGPIPE under pipefail
 cmake -S . -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release
 
 section "build"

@@ -192,8 +192,6 @@ void spin_us(int us) {
     }
 }
 
-std::atomic<uint64_t> g_bad_track{0};
-
 Task child(Pool& pool) {
     SVKT_ZONE("child_work");
     spin_us(5);
@@ -1053,8 +1051,8 @@ TEST_CASE("coroutine sites: fiber and lifetime zone named after the coroutine fu
     ensure_init();
     const bool sites = sitetest::sites_supported();
     MESSAGE("std::source_location in get_return_object() names the coroutine: " << sites);
-#if defined(_MSC_VER) || (defined(__GNUC__) && !defined(__clang__))
-    CHECK(sites);  // MSVC 19.3x / 19.5x and g++ 11+ do
+#if defined(_MSC_VER) || (defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && __clang_major__ >= 18)
+    CHECK(sites);  // MSVC 19.3x / 19.5x, g++ 11+ and clang 18 do (clang 15 does not; 16 and 17 not measured)
 #endif
     uint64_t ta = 0, ta2 = 0, tm = 0, tr = 0, tp = 0;
     {
@@ -1119,7 +1117,8 @@ TEST_CASE("coroutine sites: fiber and lifetime zone named after the coroutine fu
     // file and line where the compiler reports them
     const std::string file = f.str(la.file);
     MESSAGE("site of sitetest::alpha: '" << file << "' line " << la.line);
-#if (defined(__GNUC__) && !defined(__clang__)) || (defined(_MSC_VER) && _MSC_VER >= 1952)
+#if (defined(__GNUC__) && !defined(__clang__)) || (defined(_MSC_VER) && _MSC_VER >= 1952) || \
+    (defined(__clang__) && __clang_major__ >= 18)
     CHECK_FALSE(file.empty());
 #endif
     if (!file.empty()) {

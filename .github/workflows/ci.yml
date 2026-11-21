@@ -1,4 +1,5 @@
 # Build check + quick tests on every push to master and every pull request.
+#   - Linux with g++ and with clang 18 (one job each), Windows with MSVC.
 #   - Full tree (libraries, CLI, viewer, examples, bench, tests), Release, warning-clean (outside _deps).
 #   - ctest without the "integration" label (client, reader, viewer unit tests, example smoke tests;
 #     ~3 min on hosted runners),
@@ -30,11 +31,20 @@ concurrency:
 
 jobs:
   linux:
-    name: Linux (g++, Ninja)
+    name: Linux (${{ matrix.name }}, Ninja)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    strategy:
+      fail-fast: false   # a failure with one compiler does not hide the other's verdict
+      matrix:
+        include:
+          - { name: "g++", cc: gcc, cxx: g++, packages: "" }
+          # clang with the system libstdc++ (g++ 13's), not libc++
+          - { name: "clang 18", cc: clang-18, cxx: clang++-18, packages: clang-18 }
     env:
       BUILD: build/ci
+      CC: ${{ matrix.cc }}
+      CXX: ${{ matrix.cxx }}
       LIBGL_ALWAYS_SOFTWARE: 1   # software GL (llvmpipe) for the headless viewer tests under Xvfb
     steps:
       - uses: actions/checkout@v5
@@ -42,14 +52,17 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          sudo apt-get install -y --no-install-recommends ${{ matrix.packages }} \
             ninja-build pkg-config \
             libgl-dev libgl1-mesa-dev libglu1-mesa-dev libxrandr-dev libxinerama-dev \
             libxcursor-dev libxi-dev libxkbcommon-dev libwayland-dev wayland-protocols \
             xvfb xauth libgl1-mesa-dri
 
       - name: Configure
-        run: cmake -S . -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release
+        # CMake takes the compiler from CC / CXX (job env).
+        run: |
+          "$CXX" --version
+          cmake -S . -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release
 
       - name: Build (fails on warnings outside _deps)
         run: |
@@ -73,6 +86,7 @@ jobs:
           exit $status
 
       - name: Python client tests
+        if: matrix.name == 'g++'   # pure Python: nothing in it depends on the C++ compiler
         working-directory: python
         env:
           PYTHONDONTWRITEBYTECODE: 1

@@ -25,7 +25,7 @@ cd python && python -m unittest discover -s tests       # one module: python -m 
 - Tests bind 127.0.0.1 ports with short heartbeat deadlines: don't run ctest in parallel (`-j`).
 - Integration tests return 77 for "skipped".
 - Builds must stay warning-clean (`/W4 /permissive-`, `-Wall -Wextra -Wpedantic`); `docker/ci.sh` fails on any warning outside `_deps`.
-- Full Linux CI from Windows: `docker build -t svkt-linux -f docker/Dockerfile .` then `docker run --rm svkt-linux` (~5 min, Ubuntu 24.04 / g++ 13 / Python 3.12). `.dockerignore` is an allowlist: a new top-level source directory must be added to it.
+- Full Linux CI from Windows: `docker build -t svkt-linux -f docker/Dockerfile .` then `docker run --rm svkt-linux` (~5 min, Ubuntu 24.04 / g++ 13 / Python 3.12); the same with clang 18: `docker run --rm -e CC=clang-18 -e CXX=clang++-18 svkt-linux`. Run both after a C++ change: each compiler reports warnings the other does not. `.dockerignore` is an allowlist: a new top-level source directory must be added to it.
 - Timing gates in the client tests measure wall time, so a loaded or virtualized machine can fail them once; rerun the single test case (`-tc="<name>"`) before calling it a regression, and record repeat failures in STATUS.md.
 - Soak, stress and sanitizer harnesses are opt-in (`SVKT_BUILD_SOAK`, `SVKT_BUILD_STRESS`): use `/soak` and `/sanitize`.
 - Exclude `build*/`, `out/`, `.vs/`, `.cache/` from searches: they hold thousands of third-party and scratch files.

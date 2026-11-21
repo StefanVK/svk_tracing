@@ -1522,9 +1522,10 @@ void message(const SourceLoc& loc, std::string_view text) noexcept {
 void messagef(const SourceLoc& loc, const char* fmt, ...) noexcept {
     if (!level_on(static_cast<uint8_t>(loc.level))) return;
     char buf[kMaxMessageBytes + 1];
+    if (!fmt) fmt = "";  // a null format records an empty message
     va_list ap;
     va_start(ap, fmt);
-    int n = std::vsnprintf(buf, sizeof buf, fmt ? fmt : "", ap);
+    int n = std::vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);
     if (n < 0) return;
     bool truncated = static_cast<size_t>(n) > kMaxMessageBytes;

@@ -105,8 +105,9 @@ Final tree = the working tree after both fix rounds (79 files), committed unchan
    supported); Windows concurrent-save tail latency (a save while the app runs shows in the
    p99.9 of the writer threads on the same cores). Unchanged.
 9. macOS untested; no native-Linux hardware numbers (every Linux number so far is from the WSL2
-   VM). GitHub Actions (ubuntu-24.04, g++ 13, Ninja) runs the non-integration tests on every
-   push; the Docker image (Ubuntu 24.04, g++ 13.3, CMake 3.28, Python 3.12) runs `docker/ci.sh`.
+   VM). GitHub Actions (ubuntu-24.04, Ninja, one job with g++ 13 and one with clang 18) runs the
+   non-integration tests on every push; the Docker image (Ubuntu 24.04, g++ 13.3, clang 18.1,
+   CMake 3.28, Python 3.12) runs `docker/ci.sh` with either compiler.
 10. **Stress harness "silent holes": root cause found and mostly fixed; a residual remains.**
     Not a harness problem: `take_snapshot` over-claimed `TierCoverage`. Fixed 2026-11-20 in three
     steps (DESIGN 1.5): (a) CONC-1: the copies of the threads' writing chunks (taken before tier 0
@@ -165,15 +166,17 @@ Final tree = the working tree after both fix rounds (79 files), committed unchan
 16. `CounterSeries` whole-series `min_` / `max_` is recomputed after an eviction only when some
     block is dirty, so the y-range can still include evicted extremes (wider range, not wrong
     data). Older than round 6; the per-block summaries were fixed (RD-5).
-17. **CI and test coverage gaps.** CI covers MSVC and g++ only: the macro header was checked with
-    clang 14/15/18 and g++ 11/12/13 by hand (WSL / Docker), not in CI. CI does not run the
+17. **CI and test coverage gaps.** CI covers MSVC, g++ 13 and, since 2026-11-21, clang 18 (with
+    libstdc++; the hosted clang job has not run yet, see the change log). Not in CI: clang with
+    libc++, clang 14/15 and g++ 11/12 (the macro header was checked with clang 14/15/18 and g++
+    11/12/13 by hand, WSL / Docker), and sanitizer builds with clang. CI does not run the
     minimum Python version (`requires-python >= 3.8`; Linux CI is 3.12; Python 3.8 was run only
     locally on Windows, 3.10 was not run in the second fix round). `viewer_selftest` is excluded
     on the hosted Windows runner (no OpenGL; whether Mesa llvmpipe would work there is
     untested). Hosted-run effects of the 2026-11-20 `ci.yml` edits (item 18) are unconfirmed.
 18. **Small leftovers** (each a few minutes): the `ci.yml` header still says the Windows ctest
-    step takes "about 3 min" (about 5 min, the job 10-13 min); the Dockerfile installs `clang`,
-    `python3-pip`, `mesa-utils` that nothing uses, and the CI Linux job installs three Wayland
+    step takes "about 3 min" (about 5 min, the job 10-13 min); the Dockerfile installs
+    `python3-pip`, `mesa-utils` that nothing uses, and the CI Linux jobs install three Wayland
     packages although GLFW is built X11-only (try dropping them); the README Linux apt list is
     shorter than the CI list and untested; the viewer help row 'F / L / G / Z / Esc' says "clear"
     where Esc clears both the range and the selection; README line 412 (roadmap) still says
@@ -356,13 +359,17 @@ the alternative.
 * Linux CI script: `docker/ci.sh` (`BUILD=...` chooses the directory). In a container, from the
   repo root: `docker build -t svkt-linux -f docker/Dockerfile .` then `docker run --rm
   svkt-linux` (~5 min; `.dockerignore` is an allowlist: add new top-level source directories).
+  That run uses g++ 13; clang 18: `docker run --rm -e CC=clang-18 -e CXX=clang++-18 svkt-linux`
+  (the script passes `CC` / `CXX` on to CMake and prints the compiler version first).
   Docker Desktop runs inside the same WSL2 VM as the Ubuntu distro: never run latency
   benchmarks in WSL and Docker at the same time.
 * GitHub Actions: `.github/workflows/ci.yml`, on push to `master`, pull requests and manual
-  dispatch. Linux (ubuntu-24.04, g++, Ninja) and Windows (windows-latest, MSVC): full Release
-  build, fails on warnings outside `_deps`, `ctest -LE integration` (19 tests each; serial; a
-  failed test executable is rerun once for the wall-time gates), Python tests. Integration
-  tests and the benchmark run only in `docker/ci.sh`. Excluded: `viewer_selftest` on Windows.
+  dispatch. Linux (ubuntu-24.04, Ninja; a matrix with one job for g++ and one for clang 18,
+  `fail-fast` off) and Windows (windows-latest, MSVC): full Release build, fails on warnings
+  outside `_deps`, `ctest -LE integration` (19 tests each; serial; a failed test executable is
+  rerun once for the wall-time gates), Python tests (not in the clang job: nothing in them
+  depends on the C++ compiler). Integration tests and the benchmark run only in
+  `docker/ci.sh`. Excluded: `viewer_selftest` on Windows.
   History: run 44187652950 (2026-11-17) failed on Windows in the reader backpressure test
   (`test_connection.cpp:309`, fixed in 0f2bccc) and in `viewer_selftest` (excluded since);
   fibermeta (`test_fibermeta.cpp:652`) failed its first attempt in runs 44254716270 and
@@ -393,8 +400,8 @@ the alternative.
   `README.md` (usage and measured performance).
 * Platforms: Windows 11 (MSVC 2026 19.52 with CMake 4.5 primary, MSVC 2022 19.38 earlier;
   `/W4 /permissive-`, warning-clean), Linux via WSL2 Ubuntu 22.04 (g++-11 and g++-12,
-  `-Wall -Wextra -Wpedantic`), the Docker image and the hosted CI (g++ 13). macOS and native
-  Linux hardware untested.
+  `-Wall -Wextra -Wpedantic`), the Docker image and the hosted CI (g++ 13 and clang 18, both
+  with libstdc++ 13). macOS and native Linux hardware untested.
 * Harnesses kept in the repo, opt-in and out of CI: `tests/soak/` (CV-application soak with
   ground truth, driver and validators), `tests/stress/` (concurrency stress for sanitizers,
   hot-path and throughput harnesses). Latency: `bench/switch_latency.cpp`, `bench/bench.cpp`.
@@ -497,6 +504,33 @@ and 24 of 25 tests passed, the failure being `reader_cli_smoke`, since fixed, se
 log).
 
 ## 6. Change log, newest first
+
+### 2026-11-21: clang 18 in the test environments
+
+* **Docker:** the image installs `clang-18` (before: `clang`, unused); `docker/ci.sh` passes
+  `CC` / `CXX` on to CMake and prints the compiler version, so
+  `docker run --rm -e CC=clang-18 -e CXX=clang++-18 svkt-linux` is the full Linux run with
+  clang 18.1.3 (libstdc++ 13). The default run is still g++ 13.
+* **GitHub Actions:** the Linux job is a matrix: "Linux (g++, Ninja)" (name unchanged) and
+  "Linux (clang 18, Ninja)", `fail-fast` off; the Python tests run only in the g++ job.
+* **The first clang 18 build of the full tree was not warning-clean** (3 warnings that g++ 13
+  and MSVC do not give), fixed: `messagef` passed `fmt ? fmt : ""` to `vsnprintf`
+  (`-Wformat-zero-length`; a null format still records an empty message), an unused private
+  field in `examples/coroutines.cpp`, an unused global in `test_coro.cpp`. No test failed.
+* `test_coro.cpp` "coroutine sites" now also requires the function name, file and line with
+  clang >= 18 (before: asserted for MSVC and g++ only, so clang would have fallen back
+  silently); clang 18 reports all three, as the probe had measured.
+* Verified on the working tree: Docker image rebuilt, `docker/ci.sh` with g++ 13.3 and with
+  clang 18.1.3, one run each: warning-clean, ctest 25/25, Python 117 tests OK (2 skipped),
+  viewer selftest PASS, `CI OK`. Windows, MSVC 19.52, `build/vs2026`: the three changed files
+  recompiled with 0 warnings, ctest 26/26.
+* `svkt_bench --quick` from those two runs (one run each, same container image, back to back,
+  informational): static zone 21.7 ns (g++) / 21.2 ns (clang), named zone + 2 args 45.8 / 31.0
+  ns, dyn-named zone + 2 args 51.9 / 36.7 ns. Not followed up: whether g++ 13's 15 ns on the
+  zones with args is the payload encoding (compare open item 12).
+* Not verified: the hosted clang 18 job (runs with the first push; the runner image is expected
+  to have clang 18, and the job also installs the `clang-18` package); clang with libc++;
+  sanitizers with clang.
 
 ### 2026-11-21: coroutines, per-function names and creation / await flows for `TracedPromise`
 

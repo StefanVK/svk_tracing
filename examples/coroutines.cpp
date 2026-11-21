@@ -294,7 +294,7 @@ Spawn run_request(Scheduler& s, int id) {
 // ---------------------------------------------------------------------------------------
 class LegacyConnection : public std::enable_shared_from_this<LegacyConnection> {
 public:
-    LegacyConnection(Scheduler& s, int id) : s_(s), id_(id), fiber_(name_for(id)) {}
+    LegacyConnection(Scheduler& s, int id) : s_(s), fiber_(name_for(id)) {}
     static void start(Scheduler& s, int id) {
         auto c = std::make_shared<LegacyConnection>(s, id);
         svkt::coro::note_wake(c->fiber_);
@@ -348,7 +348,6 @@ private:
     }
 
     Scheduler& s_;
-    int id_;
     svkt::Fiber fiber_;
     int messages_ = 0;
 };
