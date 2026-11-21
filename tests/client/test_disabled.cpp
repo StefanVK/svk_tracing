@@ -122,6 +122,9 @@ TEST_CASE("SVKT_ENABLED=0: macros evaluate none of their arguments") {
         SVKT_FLOW_BEGIN(disabled_counted_value());
         SVKT_FLOW_STEP(disabled_counted_value());
         SVKT_FLOW_END(disabled_counted_value());
+        SVKT_FLOW_BEGIN_N("post", disabled_counted_value());
+        SVKT_FLOW_STEP_N("hop", disabled_counted_value());
+        SVKT_FLOW_END_N("run", disabled_counted_value());
         SVKT_THREAD_NAME(disabled_counted_name().data());
         SVKT_FIBER_ZONE(fib, disabled_counted_name());
         // statement macros stay single statements in an unbraced if / else

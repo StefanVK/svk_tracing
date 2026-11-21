@@ -62,13 +62,14 @@ public:
         }
         cv_.notify_one();
     }
-    // co_await pool.schedule(): continue on a thread of this pool. note_wake() draws the arrow from the poster.
+    // co_await pool.schedule(): continue on a thread of this pool. SVKT_NOTE_WAKE draws the arrow from the poster
+    // and names the point "post" (svkt::coro::note_wake(h) does the same with the name "wake").
     struct Schedule {
         Pool* p;
         bool await_ready() const noexcept { return false; }
         template <class P>
         void await_suspend(std::coroutine_handle<P> h) {
-            if constexpr (std::is_base_of_v<svkt::coro::TracedPromiseBase, P>) svkt::coro::note_wake(h);
+            if constexpr (std::is_base_of_v<svkt::coro::TracedPromiseBase, P>) SVKT_NOTE_WAKE(h, "post");
             p->post([h] { h.resume(); });
         }
         void await_resume() const noexcept {}

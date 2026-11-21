@@ -377,6 +377,14 @@ the alternative.
     Flow records per traced coroutine (+50-55 ns of about 295 ns, `fm_cost`) and three per
     `co_await` of a traced coroutine whose awaiter has `svkt_awaited()`; `svkt_flow_create` /
     `svkt_flow_await` switch them off per promise type.
+31. **Names of the flow-label macros, and the flow interface as a whole, before publishing.**
+    `SVKT_FLOW_BEGIN_N` / `SVKT_FLOW_STEP_N` / `SVKT_FLOW_END_N` and `SVKT_NOTE_WAKE` were added
+    2026-11-21 under names nobody is happy with (user: "I don't have a better idea about the
+    names. Maybe we can discuss that again at a later time. Maybe we want to rework that
+    interface once more before I publish this."). The suffixes in use elsewhere are taken:
+    `_NAMED` names the variable (`SVKT_ZONE_NAMED`), `_L` gives the level. To look at together:
+    whether the name should be an argument of the plain macros instead, a named `note_wake` in
+    the C API, and `svkt::coro::note_wake` (function) next to `SVKT_NOTE_WAKE` (macro).
 
 ## 3. How to run things
 
@@ -535,6 +543,31 @@ and 24 of 25 tests passed, the failure being `reader_cli_smoke`, since fixed, se
 log).
 
 ## 6. Change log, newest first
+
+### 2026-11-21: flow point names of an application's own (`SVKT_FLOW_*_N`, `SVKT_NOTE_WAKE`)
+
+* Requested: can an application label its own flow points, e.g. "post" where a task is
+  handed to another scheduler? From C++ it could not: `SVKT_FLOW_*` record a location without a
+  name and `note_wake()` is always `wake` (the C API and Python could: a location of its own,
+  `name=`).
+* **Client API (C++):** `SVKT_FLOW_BEGIN_N("post", id)`, `SVKT_FLOW_STEP_N`, `SVKT_FLOW_END_N`
+  (the flow macros with a name for the point) and `SVKT_NOTE_WAKE(fiber_or_handle, "post")`
+  (`note_wake()` with a name instead of `wake`; it calls the new overloads
+  `note_wake(x, const SourceLoc&)`). Compiled out like the other macros. No cost per event: the
+  name is in the static location. `examples/async_pipeline.cpp` uses
+  `SVKT_NOTE_WAKE(h, "post")` in its pool. The macro names are provisional (open decision 31).
+  Not done: a named `note_wake` in the C API.
+* Tests: `TracedPromise flows: creation, await ...` (`SVKT_NOTE_WAKE` on a handle),
+  `FiberScope ... note_wake` (on a `Fiber`), `test_api` (`SVKT_FLOW_*_N`: the names given), the
+  compiled-out variants in `test_disabled`, `test_compile_levels` and the `TracedPromise
+  compiled out` case.
+* Verified on the final tree (this entry and the two below): Windows (MSVC 19.52) full build
+  warning-clean, ctest 26/26 serial; Docker `docker/ci.sh` with g++ 13, g++ 14 and clang 18:
+  each warning-clean, ctest 25/25, Python 117 OK (2 skipped), selftest PASS, `CI OK` (the image
+  was built before a three-line comment was added to `coro.hpp`; Windows was rebuilt after it).
+  Python 3.11 on Windows, 117 tests OK (5 skipped), ran before these macros were added (no
+  Python file changed). A trace of `svkt_example_async_pipeline` has 77 `post` points. Not
+  checked: by hand in the viewer.
 
 ### 2026-11-21: flow point names (create / await / suspend / wake / done / resume)
 

@@ -63,6 +63,9 @@ TEST_CASE("SVKT_MIN_COMPILE_LEVEL: stripped macros evaluate none of their argume
         SVKT_FLOW_BEGIN(level_counted_value());
         SVKT_FLOW_STEP(level_counted_value());
         SVKT_FLOW_END(level_counted_value());
+        SVKT_FLOW_BEGIN_N("post", level_counted_value());
+        SVKT_FLOW_STEP_N("hop", level_counted_value());
+        SVKT_FLOW_END_N("run", level_counted_value());
         // statement macros stay single statements in an unbraced if / else
         if (i == 1) SVKT_PLOT("p_if", level_counted_value());
         else SVKT_MESSAGEF(::svkt::Level::Normal, "%d", level_counted_value());
@@ -87,6 +90,7 @@ TEST_CASE("SVKT_MIN_COMPILE_LEVEL: locals used only in stripped macros are used 
     SVKT_INSTANT_ARGS("ia", "fps", fps);
     SVKT_PLOT("p", fps);
     SVKT_FLOW_BEGIN(fid);
+    SVKT_FLOW_END_N("run", fid);
     SVKT_MESSAGEF(lvl, "%d", frame);
     CHECK(seed == 3);
 }

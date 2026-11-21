@@ -551,7 +551,7 @@ TEST_CASE("FiberScope, explicit fiber zones, concurrent entrant, note_wake") {
     REQUIRE(fiber.track_id() != 0);
     {
         SVKT_ZONE("poster_zone");
-        svkt::coro::note_wake(fiber);
+        SVKT_NOTE_WAKE(fiber, "hand over");  // (the Fiber& overload; plain note_wake(): the TracedPromise tests)
     }
     std::atomic<bool> a_in{false}, b_done{false};
     Latch release;
@@ -610,6 +610,9 @@ TEST_CASE("FiberScope, explicit fiber zones, concurrent entrant, note_wake") {
     bool pair = false;
     for (const auto& kv : ends) pair = pair || (kv.second.first == main_track && kv.second.second == fiber.track_id());
     CHECK(pair);
+    bool named = false;  // SVKT_NOTE_WAKE: the begin carries the name given there
+    for (const auto& fl : f.flows) named = named || (fl.phase == 1 && f.str(fl.name_id) == "hand over");
+    CHECK(named);
 }
 
 namespace {
@@ -850,6 +853,7 @@ TEST_CASE("TracedPromise compiled out (SVKT_ENABLED=0 / SVKT_MIN_COMPILE_LEVEL >
     {
         OffGen g = off_gen(3, &track);
         svkt::coro::note_wake(g.h);                                    // no-op
+        SVKT_NOTE_WAKE(g.h, "post");                                   // no-op
         g.h.promise().svkt_set_site(std::source_location::current());  // no-op
         while (g.next()) {
             got.push_back(g.h.promise().value);
@@ -1235,7 +1239,7 @@ TEST_CASE("TracedPromise flows: creation, await through the awaited coroutine's 
             svkt::register_thread("flow waker");
             waker_track = svkt::detail::current_track();
             SVKT_ZONE("cw_wake");
-            svkt::coro::note_wake(lazy->get());
+            SVKT_NOTE_WAKE(lazy->get(), "post");  // note_wake() with the application's own name for the point
         }).join();
         lazy->start();
     }
@@ -1308,7 +1312,7 @@ TEST_CASE("TracedPromise flows: creation, await through the awaited coroutine's 
     CHECK(name(child_woken->begin) == "wake");
     CHECK(name(child_woken->end) == "resume");
     CHECK(name(lazy_created->begin) == "create");
-    CHECK(name(lazy_created->steps[0]) == "wake");
+    CHECK(name(lazy_created->steps[0]) == "post");          // SVKT_NOTE_WAKE
     for (const auto& fl : f.flows) CHECK(fl.name_id != 0);  // (only the coroutine support records flows here)
 }
 

@@ -627,16 +627,22 @@ inline void instant_args(const SourceLoc& loc, const KV&... kv) noexcept {
         }                                                                  \
     } while (0)
 
-#define SVKT_FLOW_IMPL_(phase, id)                                   \
-    do {                                                             \
-        if constexpr (SVKT_LEVEL_ON_(::svkt::Level::Normal)) {       \
-            SVKT_LOC_(svkt_flow_loc_, "", ::svkt::Level::Normal, 0); \
-            ::svkt::detail::flow(svkt_flow_loc_, phase, (id));       \
-        }                                                            \
+#define SVKT_FLOW_IMPL_(name, phase, id)                               \
+    do {                                                               \
+        if constexpr (SVKT_LEVEL_ON_(::svkt::Level::Normal)) {         \
+            SVKT_LOC_(svkt_flow_loc_, name, ::svkt::Level::Normal, 0); \
+            ::svkt::detail::flow(svkt_flow_loc_, phase, (id));         \
+        }                                                              \
     } while (0)
-#define SVKT_FLOW_BEGIN(id) SVKT_FLOW_IMPL_(1, id)
-#define SVKT_FLOW_STEP(id) SVKT_FLOW_IMPL_(2, id)
-#define SVKT_FLOW_END(id) SVKT_FLOW_IMPL_(3, id)
+#define SVKT_FLOW_BEGIN(id) SVKT_FLOW_IMPL_("", 1, id)
+#define SVKT_FLOW_STEP(id) SVKT_FLOW_IMPL_("", 2, id)
+#define SVKT_FLOW_END(id) SVKT_FLOW_IMPL_("", 3, id)
+// The same with a name for the point (a string literal: what happens here, e.g. "post" where a task is handed to
+// another scheduler). Viewers show it next to the point; it costs nothing per event (the name belongs to the
+// static source location). The names of these three macros are provisional.
+#define SVKT_FLOW_BEGIN_N(name, id) SVKT_FLOW_IMPL_(name, 1, id)
+#define SVKT_FLOW_STEP_N(name, id) SVKT_FLOW_IMPL_(name, 2, id)
+#define SVKT_FLOW_END_N(name, id) SVKT_FLOW_IMPL_(name, 3, id)
 
 #define SVKT_THREAD_NAME(name) ::svkt::set_thread_name(name)
 
@@ -714,6 +720,9 @@ inline void instant_args(const SourceLoc& loc, const KV&... kv) noexcept {
 #define SVKT_FLOW_BEGIN(id) SVKT_DISCARD_(id)
 #define SVKT_FLOW_STEP(id) SVKT_DISCARD_(id)
 #define SVKT_FLOW_END(id) SVKT_DISCARD_(id)
+#define SVKT_FLOW_BEGIN_N(name, id) SVKT_DISCARD_(name, id)
+#define SVKT_FLOW_STEP_N(name, id) SVKT_DISCARD_(name, id)
+#define SVKT_FLOW_END_N(name, id) SVKT_DISCARD_(name, id)
 #define SVKT_THREAD_NAME(name) SVKT_DISCARD_(name)
 #define SVKT_FIBER_ZONE(fiber, name) SVKT_DISCARD_(fiber, name)
 #define SVKT_FIBER_ZONE_NAMED(var, fiber, name) \

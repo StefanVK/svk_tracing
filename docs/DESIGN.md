@@ -163,6 +163,7 @@ next to the macros instead.
 | `SVKT_MESSAGE(level, "text")`, `SVKT_MESSAGEF(level, fmt, ...)` | log message; text ≤ 1 KiB (1024 bytes; `MESSAGEF` formats into a stack buffer of that size), longer text is cut on a UTF-8 code point boundary and flagged `TRUNCATED` |
 | `SVKT_FRAME("camera0")` | frame boundary on a named frame set |
 | `SVKT_FLOW_BEGIN(id)`, `SVKT_FLOW_STEP(id)`, `SVKT_FLOW_END(id)` | standalone flow point bound to the innermost zone of the current context |
+| `SVKT_FLOW_BEGIN_N("post", id)`, `SVKT_FLOW_STEP_N("name", id)`, `SVKT_FLOW_END_N("name", id)` | the same with a name for the point (a literal; shown next to the point). Names of the macros provisional |
 | `SVKT_THREAD_NAME("name")` | name the current thread |
 | `SVKT_FIBER_ZONE(fiber, "name")`, `SVKT_FIBER_ZONE_NAMED(var, fiber, "name")` | zone recorded on an explicit fiber track (coroutines; see 1.8) |
 
@@ -942,6 +943,14 @@ exports so they never stall streaming.
   as before). Without it a chain of three points on two tracks does not say whether a
   thread created, woke or completed the coroutine; that had to be guessed from timing.
   `SVKT_FLOW_*` locations have an empty name and send none.
+  An application names its own points the same way, with a location of its own:
+  `SVKT_FLOW_BEGIN_N("post", id)` / `_STEP_N` / `_END_N` for flows drawn by hand, and
+  `SVKT_NOTE_WAKE(fiber_or_handle, "post")` for `note_wake()` (a macro because the
+  static location has to live at the call site; `note_wake(x, const SourceLoc&)` is
+  what it calls). Cost per event: none beyond the flow point (the name is in the
+  static location; the wire gets one string per name and connection). The macro
+  names are provisional (STATUS, open decisions); the C API has no named `note_wake`
+  (`svkt_flow` with a location of its own is named already), Python has `name=`.
 * **Coroutine sites** (`svkt_set_site(std::source_location)`): one promise type usually
   serves every coroutine function of an application (`Task<T>`), so a static
   `svkt_name` names them all alike. A defaulted `std::source_location` argument of

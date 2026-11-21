@@ -233,6 +233,11 @@ TEST_CASE("instants, counters, messages, frames and standalone flows") {
         SVKT_FLOW_END(fid);
     }
     SVKT_FLOW_STEP(fid);  // no zone open: depth = innermost marker
+    // Named points: the application says what each one is.
+    const uint64_t fid_named = svkt::new_flow_id();
+    SVKT_FLOW_BEGIN_N("post", fid_named);
+    SVKT_FLOW_STEP_N("hop", fid_named);
+    if (fid_named != 0) SVKT_FLOW_END_N("run", fid_named);  // a single statement in an unbraced if
     File f = save_and_load("events.svkt");
     check_clean(f);
     auto parent = zones_named(f, "ev_parent");
@@ -303,6 +308,10 @@ TEST_CASE("instants, counters, messages, frames and standalone flows") {
     CHECK(fl[1]->phase == 3);
     CHECK(fl[2]->phase == 2);
     for (const FlowRec* x : fl) CHECK(x->name_id == 0);  // SVKT_FLOW_*: a location without a name, so no name
+    std::vector<std::string> named;
+    for (const auto& x : f.flows)
+        if (x.id == fid_named) named.push_back(std::to_string(x.phase) + ":" + f.str(x.name_id));
+    CHECK(named == std::vector<std::string>{"1:post", "2:hop", "3:run"});
     CHECK(fl[2]->depth == proto::kFlowDepthInnermost);
 }
 

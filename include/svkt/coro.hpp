@@ -108,6 +108,9 @@
 //    poster is still inside its scope does not enter (FiberScope::entered() == false): it records
 //    on that thread's track and the pending wake-up is not consumed. TracedPromise already works
 //    this way (leave protocol below).
+//    The point is named "wake" in viewers. SVKT_NOTE_WAKE(fiber_or_handle, "post") (end of this
+//    header) is the same call with a name of the application's own, e.g. "post" for a hand-over
+//    to another scheduler.
 //
 // Leave protocol of the wrappers (normative, DESIGN 1.8): in await_suspend the fiber is left
 // first (FiberSlice recorded, the thread's previous context restored, ownership released), then
@@ -138,6 +141,8 @@ namespace detail {
 // as the fiber's pending flow. If the fiber already has a pending flow, a step of that flow is
 // recorded instead and it stays pending.
 void fiber_note_wake(Fiber& fiber) noexcept;
+// The same, the point recorded at `loc` (its name is the point's name instead of "wake"): SVKT_NOTE_WAKE.
+void fiber_note_wake(Fiber& fiber, const SourceLoc& loc) noexcept;
 // Called right after a successful fiber_enter(): records the flow end of the pending flow.
 void fiber_resumed(Fiber& fiber) noexcept;
 // TracedPromise flows. fiber_flow_begin() records a flow begin in the calling context's innermost
@@ -199,6 +204,8 @@ struct rename {
 };
 
 inline void note_wake(Fiber& fiber) noexcept { svkt::detail::fiber_note_wake(fiber); }
+// With the source location of the point (what SVKT_NOTE_WAKE passes).
+inline void note_wake(Fiber& fiber, const SourceLoc& loc) noexcept { svkt::detail::fiber_note_wake(fiber, loc); }
 
 namespace detail {
 
@@ -349,6 +356,14 @@ inline void note_wake(std::coroutine_handle<P> h) noexcept {
 template <class P>
     requires std::is_base_of_v<TracedPromiseOff, P>
 inline void note_wake(std::coroutine_handle<P>) noexcept {}
+template <class P>
+    requires std::is_base_of_v<TracedPromiseBase, P>
+inline void note_wake(std::coroutine_handle<P> h, const SourceLoc& loc) noexcept {
+    svkt::detail::fiber_note_wake(static_cast<TracedPromiseBase&>(h.promise()).svkt_fiber(), loc);
+}
+template <class P>
+    requires std::is_base_of_v<TracedPromiseOff, P>
+inline void note_wake(std::coroutine_handle<P>, const SourceLoc&) noexcept {}
 
 namespace detail {
 
@@ -588,3 +603,19 @@ using TracedPromise = BasicTracedPromise<Derived, SVKT_CORO_ON_>;
 
 }  // namespace coro
 }  // namespace svkt
+
+// SVKT_NOTE_WAKE(fiber_or_handle, "post"): svkt::coro::note_wake() with a name for the point (a string literal)
+// instead of "wake": what the hand-over is, e.g. "post" where a coroutine is given to another scheduler. Viewers
+// show the name next to the point. Compiled out like the other macros (SVKT_ENABLED=0, SVKT_MIN_COMPILE_LEVEL above
+// Normal: the arguments are not evaluated). The macro's name is provisional.
+#if SVKT_ENABLED
+#define SVKT_NOTE_WAKE(target, name)                                   \
+    do {                                                               \
+        if constexpr (SVKT_LEVEL_ON_(::svkt::Level::Normal)) {         \
+            SVKT_LOC_(svkt_wake_loc_, name, ::svkt::Level::Normal, 0); \
+            ::svkt::coro::note_wake((target), svkt_wake_loc_);         \
+        }                                                              \
+    } while (0)
+#else
+#define SVKT_NOTE_WAKE(target, name) SVKT_DISCARD_(target, name)
+#endif

@@ -156,7 +156,8 @@ svkt::export_chrome_json("run.json");                        // Perfetto / chrom
   coroutine gets its own fiber track automatically, with arrows from the zone that created
   it, from a `co_await` through the awaited coroutine's completion back to the resumption
   (the awaiter names the awaited coroutine with `svkt_awaited()`), and from the thread that
-  woke it (`svkt::coro::note_wake`). With one promise type for many coroutine functions
+  woke it (`svkt::coro::note_wake`, or `SVKT_NOTE_WAKE(handle, "post")` to name that point yourself;
+  `SVKT_FLOW_BEGIN_N("post", id)` does the same for flows drawn by hand). With one promise type for many coroutine functions
   (`Task<T>`), `svkt_set_site(std::source_location)` names each coroutine after its
   function (a lambda as `fn::<lambda:LINE>` with g++ and clang). See [include/svkt/coro.hpp](include/svkt/coro.hpp) and
   [examples/coroutines.cpp](examples/coroutines.cpp).

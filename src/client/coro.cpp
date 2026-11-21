@@ -54,10 +54,12 @@ uint64_t flow_into(Context* c, const SourceLoc& loc) noexcept {
 
 }  // namespace
 
-void fiber_note_wake(Fiber& fiber) noexcept {
+void fiber_note_wake(Fiber& fiber) noexcept { fiber_note_wake(fiber, g_wake_loc); }
+
+void fiber_note_wake(Fiber& fiber, const SourceLoc& loc) noexcept {
     Context* c = fiber.context();
     if (!c || !flows_on()) return;
-    flow_into(c, g_wake_loc);
+    flow_into(c, loc);
 }
 
 void fiber_resumed(Fiber& fiber) noexcept {
