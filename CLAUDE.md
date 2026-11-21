@@ -16,7 +16,7 @@ ctest --test-dir build/<name> -C Release --output-on-failure        # ~2 min, ru
 ctest --test-dir build/<name> -C Release -R <test> --output-on-failure
 
 # Python client tests (pure stdlib)
-cd python && python -m unittest discover -s tests       # one module: python -m unittest tests.test_tiers
+cd python && python -m unittest discover -s tests       # one module: ... discover -s tests -p "test_tiers.py"; one test: ... -k <part of its name>
 ```
 
 - Build into a subdirectory of `build/` and delete scratch build dirs afterwards: build trees are large.
