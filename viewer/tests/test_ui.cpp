@@ -987,6 +987,27 @@ TEST_CASE("headless UI: a fiber slice and its fiber's zones mark each other") {
     frame(app, &p);
     CHECK(tl.stats().fiber_marks == 1);
     CHECK(tl.highlight_animating());
+    // ... and its fiber's row label (from the next frame on: labels are drawn before the hover is known).
+    CHECK(tl.linked_fiber() == fb->index);
+    // Nothing hovered: the selection decides; a thread zone links no fiber, a selected slice its fiber.
+    frame(app, &away);
+    frame(app, &away);
+    CHECK(tl.linked_fiber() == kNone);
+    marks_for(slice1);
+    CHECK(tl.linked_fiber() == fb->index);
+    // Go to fiber / Go to thread slice (the zone menu, the Selection panel): from a slice to the fiber's outermost
+    // zone in it, from a fiber zone to the slice it began in (the inner zone in the first one, the outer zone,
+    // open across the suspension, also in the first).
+    CHECK(tl.select_fiber_of_slice(slice2));
+    CHECK(tl.selected() == outer);
+    CHECK_FALSE(tl.select_fiber_of_slice(work));
+    CHECK(m.fiber_slice_at(fb->index, m.resolve(inner)->begin) == slice1);
+    CHECK(m.fiber_slice_at(fb->index, m.resolve(outer)->begin) == slice1);
+    // The Selection panel of a fiber zone names the thread that ran it ("ran on").
+    tl.select(inner, false);
+    frame(app, &away);
+    frame(app, &away);
+    CHECK(draw_data_finite());
     // Slices hidden on the threads: a fiber zone has nothing drawn to mark.
     tl.settings.show_fiber_slices = false;
     CHECK(marks_for(outer) == std::pair<uint32_t, uint32_t>(0, 0));

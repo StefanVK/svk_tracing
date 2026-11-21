@@ -165,6 +165,11 @@ public:
         panel_flow_ = id;
         panel_flow_set_ = true;
     }
+    // Selects (and reveals) the fiber's own outermost zone in the middle of a fiber slice; false if there is none.
+    bool select_fiber_of_slice(const reader::ZoneRef& slice);
+    // Fiber track whose row label is marked in this frame (a hovered slice's fiber, else the selected slice's), or
+    // reader::kNone.
+    uint32_t linked_fiber() const { return link_fiber_; }
     void hover_zone(const reader::ZoneRef& ref) {
         panel_zone_ = ref;
         panel_mark_ = PanelMark::Zone;
@@ -498,6 +503,11 @@ private:
     };
     static constexpr size_t kMaxDrawnSlices = 8192;
     std::vector<DrawnSlice> slices_drawn_;
+    // The fiber whose row label is marked (draw_row_label), chosen at the start of a frame from the slice hovered in
+    // the last frame (timeline or panel), else the selected slice; its slice's colour.
+    uint32_t link_fiber_ = reader::kNone;
+    uint32_t link_rgb_ = 0;
+    reader::ZoneRef hover_slice_prev_;  // slice hovered in the timeline in the last frame
     void draw_flow_labels(ImDrawList* dl);
     void draw_zone_box(ImDrawList* dl, const reader::Zone& z, uint32_t track, int32_t lane_id, float xa, float xb,
                        float y, bool open_zone);

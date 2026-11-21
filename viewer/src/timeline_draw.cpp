@@ -69,6 +69,18 @@ void Timeline::draw(const ImVec2& size) {
     ++frame_;
     if (frame_ == 0) frame_ = 1;
     selection_changed_ = false;
+    // The fiber whose row label is marked: a slice hovered in the last frame (labels are drawn before this frame's
+    // hover is known), in the timeline or a panel, else the selected slice.
+    hover_slice_prev_ =
+        hover_.kind == Hover::Kind::Zone && (hover_.zone.flags & zflags::FiberSlice) ? hover_.ref : ZoneRef{};
+    link_fiber_ = kNone;
+    for (const ZoneRef& r : {hover_slice_prev_, panel_mark_ == PanelMark::Zone ? panel_zone_ : ZoneRef{}, selected_}) {
+        const Zone* z = r.valid() ? m_.resolve(r) : nullptr;
+        if (!z || !(z->flags & zflags::FiberSlice) || z->loc >= m_.tracks().size()) continue;
+        link_fiber_ = z->loc;
+        link_rgb_ = m_.zone_color(*z);
+        break;
+    }
     hover_ = Hover{};
     stats_ = DrawStats{};
     slices_drawn_.clear();
@@ -369,6 +381,19 @@ void Timeline::draw(const ImVec2& size) {
                 ImGui::SetItemTooltip("Bring it into view; the selection stays (also: double-click).");
             }
             if (ImGui::MenuItem("Select")) select(ctx_ref_, ctx_from_panel_);
+            // Between a fiber slice and its fiber's zones (Go to fiber is also a button in the Selection panel).
+            if (z->flags & zflags::FiberSlice) {
+                if (ImGui::MenuItem("Go to fiber")) select_fiber_of_slice(ctx_ref_);
+                ImGui::SetItemTooltip("Select the fiber's own outermost zone in this slice, on the fiber's track.");
+            } else if (ctx_ref_.track < m_.tracks().size() && !m_.track(ctx_ref_.track).fiber_slices().empty()) {
+                const ZoneRef sr = m_.fiber_slice_at(ctx_ref_.track, z->begin);
+                if (ImGui::MenuItem("Go to thread slice", nullptr, false, sr.valid())) select(sr, true);
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip | ImGuiHoveredFlags_AllowWhenDisabled))
+                    ImGui::SetTooltip(sr.valid()
+                                          ? "Select the slice in which a thread ran this fiber when the zone began."
+                                          : "No slice of a thread running this fiber at the zone's begin is "
+                                            "retained.");
+            }
             if (ImGui::MenuItem("Zoom to zone")) zoom_to_zone(ctx_ref_, true);
             if (ImGui::MenuItem("Set range to zone")) {
                 const Stream& s = m_.stream(m_.track(ctx_ref_.track).stream);
@@ -615,6 +640,15 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
         return label_split_state_ == 0 && ImGui::IsWindowHovered() && mp.x >= x0 && mp.x < x0 + w && mp.y >= y &&
                mp.y < y + r.h;
     };
+    // The label of the row holding the linked fiber (linked_fiber): a tint in its slice's colour and a bar on the
+    // highlight wave, under the text.
+    const auto link = link_fiber_ != kNone ? g.fiber_life.find(link_fiber_) : g.fiber_life.end();
+    const bool linked = link != g.fiber_life.end();
+    auto link_mark = [&] {
+        dl->AddRectFilled(ImVec2(x0, y), ImVec2(x0 + w, y + r.h), col32(link_rgb_, 55));
+        dl->AddRectFilled(ImVec2(x0, y), ImVec2(x0 + 3, y + r.h), col32(pulse_rgb(link_rgb_, glow_)));
+        animated_ = true;
+    };
     const float ty = r.type == RowType::ProcHeader ? y + 3 : y + (r.h - fs) * 0.5f;
     switch (r.type) {
         case RowType::ArrangeHeader: {
@@ -749,6 +783,7 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
             const Track& t = m_.track(r.track);
             const bool open = !track_collapsed_[r.track];
             std::string name = track_label(r.track);
+            if (r.track == link_fiber_) link_mark();  // a fiber in the arranged section
             if (r.lane == 1) {  // arranged section: process color, process name when there are several
                 if (r.track == arranged_from_.track)
                     dl->AddRectFilled(ImVec2(x0, y), ImVec2(x0 + w, y + r.h), IM_COL32(110, 95, 170, 90));
@@ -844,6 +879,7 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
             break;
         }
         case RowType::FiberHeader: {
+            if (linked && g.fibers_collapsed && !is_arranged(link_fiber_)) link_mark();
             draw_arrow_icon(dl, x0 + fs * 0.7f, y + r.h * 0.5f, fs * 0.55f, !g.fibers_collapsed, kDimText);
             size_t hidden = 0, idle = 0;
             for (const GroupState::FiberGroup& fg : g.fiber_groups) {
@@ -871,6 +907,7 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
         case RowType::FiberGroup: {
             if (r.track >= g.fiber_groups.size()) break;
             const GroupState::FiberGroup& fg = g.fiber_groups[r.track];
+            if (linked && !fg.layout_open && link->second.group == r.track && !is_arranged(link_fiber_)) link_mark();
             const float ind = fs * 0.9f;
             draw_arrow_icon(dl, x0 + ind + fs * 0.6f, y + r.h * 0.5f, fs * 0.5f, fg.layout_open, kDimText);
             char cnt[32];
@@ -944,6 +981,12 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
                     shown = ti;
                     group = it->second.group;
                 }
+            }
+            // The linked fiber's row: marked, and named after it.
+            if (linked && link->second.row == r.track && !is_arranged(link_fiber_)) {
+                link_mark();
+                shown = link_fiber_;
+                group = link->second.group;
             }
             std::string label = shown == kNone ? std::string() : fiber_label(shown);
             if (group < g.fiber_groups.size() && label == g.fiber_groups[group].key) label.clear();

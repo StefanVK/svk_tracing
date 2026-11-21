@@ -1271,6 +1271,16 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   flow), for at most 16 slices per zone. Only slices drawn individually in this frame are
   marked (collected by `draw_zone_box`, at most 8192): no search, and a slice merged into a
   block of sub-pixel zones or hidden with "Fiber slices on threads" is not marked.
+  The label of the row holding that fiber is marked too (tint in the slice's colour, a bar
+  on the highlight wave; `Timeline::linked_fiber`): its packed fiber row (then named after
+  it), its collapsed group, the collapsed fibers section, or its header in the arranged
+  section. The fiber is chosen at the start of a frame (labels are drawn before the frame's
+  hover is known): a slice hovered in the last frame, in the timeline or a panel, else the
+  selected slice. Going between them: a slice's menu has "Go to fiber" (also a button in
+  the Selection panel: the fiber's outermost zone in the middle of the slice), a fiber
+  zone's menu "Go to thread slice", and its Selection panel a "ran on" row naming that
+  thread as a zone link; both use the slice the zone began in (`fiber_slice_at`, so also
+  off screen).
   **Label column**: the track
   names left of the timeline area. A small pictogram in front of a name says what the
   track is (`draw_track_icon`, `timeline_util.hpp`; drawn with lines, the font has no

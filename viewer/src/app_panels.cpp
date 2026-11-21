@@ -330,6 +330,25 @@ void App::draw_selection_panel() {
         }
         row("process", s.display_name());
         row("track", tl.track_label(ref.track) + (t.is_fiber() ? " (fiber)" : ""));
+        // A fiber's zone: the thread that ran the fiber when it began, as a link to that fiber slice.
+        if (!fiber && !t.fiber_slices().empty()) {
+            static constexpr const char* kRanOnTip =
+                "The thread that ran this fiber when the zone began (its fiber slice).";
+            const ZoneRef sr = model_.fiber_slice_at(ref.track, zc.begin);
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::TextDisabled("ran on");
+            ImGui::SetItemTooltip("%s", kRanOnTip);
+            ImGui::TableNextColumn();
+            if (sr.valid()) {
+                const std::string tn = tl.track_label(sr.track);
+                ImGui::Selectable((tn + "##ran_on").c_str(), false, ImGuiSelectableFlags_AllowDoubleClick,
+                                  ImVec2(ImGui::CalcTextSize(tn.c_str()).x, 0));
+                if (zone_link(tl, sr)) ImGui::SetItemTooltip("%s\n%s", kRanOnTip, kZoneLinkHint);
+            } else {
+                ImGui::TextDisabled("(slice not retained)");
+            }
+        }
         const bool overflow = ref.lane < 0 && !open;
         row("depth", std::to_string(zc.depth) + (overflow ? " (overflow row)" : ""),
             overflow ? "Nesting level on its track (0 = outermost).\nShown in the overflow row: it overlapped a "
@@ -399,11 +418,7 @@ void App::draw_selection_panel() {
     ImGui::SetItemTooltip("Search for its name in the Find tab (all processes).");
     if (fiber) {
         ImGui::SameLine();
-        if (ImGui::Button("Go to fiber")) {
-            const Track& ft = model_.track(zc.loc);
-            const ZoneRef fr = ft.lanes().empty() ? ZoneRef{} : model_.zone_at(zc.loc, zc.begin + zc.duration() / 2, 0);
-            if (fr.valid()) tl.select(fr, true);
-        }
+        if (ImGui::Button("Go to fiber")) tl.select_fiber_of_slice(ref);
         ImGui::SetItemTooltip("Select the fiber's own outermost zone at this time, on the fiber's track.");
     }
     draw_related_list(ref);

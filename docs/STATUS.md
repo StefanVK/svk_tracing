@@ -546,6 +546,17 @@ log).
 
 ## 6. Change log, newest first
 
+### 2026-11-21: viewer, fiber row label marked; going between a slice and its fiber
+
+* Requested (follow-ups of the slice ↔ fiber marks): the row label of the fiber of a
+  hovered (else selected) slice is marked in the slice's colour: its packed row (then named
+  after it), collapsed group, collapsed fibers section or arranged header. The zone menu has
+  "Go to fiber" on slices and "Go to thread slice" on fiber zones; the Selection panel of a
+  fiber zone has a "ran on" row linking to the slice it began in (the slice index finds it off
+  screen). DESIGN 4 "Slice ↔ fiber marks". Checked by screenshot (hovered slice, "ran on" row);
+  the menu entries are not checked visually (no screenshot route opens a menu): the actions
+  they call are in the test `a fiber slice and its fiber's zones mark each other`.
+
 ### 2026-11-21: reader, fiber slice index; related zones cross between threads and fibers
 
 * Requested (after the slice ↔ fiber marks): the related search links a thread and
@@ -1220,10 +1231,9 @@ Second fix round (every re-review finding; patches applied after the first merge
 
 ## 7. Possible follow-ups (viewer), not done
 
-* Slice ↔ fiber marks (2026-11-21, items discussed with the user, not done yet): the fiber's
-  row label marked while one of its slices is hovered; a "show thread slice" entry in a fiber
-  zone's menu (`TraceModel::fiber_slice_at` now finds it off screen too); marking slices merged
-  into a sub-pixel block (the slice index can find them).
+* Slice ↔ fiber marks: marking slices merged into a sub-pixel block (the slice index can find
+  them); with a zone open across several slices, links to its later slices too (only the one it
+  began in is linked from the menu and the "ran on" row).
 * Fiber groups: a "running" share in the alive strip (the fiber -> slice index exists now:
   `Track::fiber_slices`);
   grouping by parent fiber; a compact one-line-per-fiber mode for expanded groups of hundreds;

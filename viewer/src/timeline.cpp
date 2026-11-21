@@ -479,6 +479,16 @@ bool Timeline::screen_pos_of(const ZoneRef& ref, ImVec2& out) const {
     return true;
 }
 
+bool Timeline::select_fiber_of_slice(const ZoneRef& slice) {
+    const Zone* z = m_.resolve(slice);
+    if (!z || !(z->flags & zflags::FiberSlice) || z->loc >= m_.tracks().size()) return false;
+    const ZoneRef fr =
+        m_.track(z->loc).lanes().empty() ? ZoneRef{} : m_.zone_at(z->loc, z->begin + z->duration() / 2, 0);
+    if (!fr.valid()) return false;
+    select(fr, true);
+    return true;
+}
+
 bool Timeline::zone_row_y(const ZoneRef& ref, float& y) const {
     const Zone* z = m_.resolve(ref);
     TrackGeom g;
