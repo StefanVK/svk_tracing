@@ -21,6 +21,8 @@
 #include <deque>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace svkt::viewer {
@@ -69,6 +71,11 @@ public:
     void show_sources_panel(bool v) { show_sources_ = v; }
     void find(const std::string& query);
     const StatsJob& stats_job() const { return stats_; }
+    // Whole-trace statistics per name (all processes, full durations, no fiber slices) for the distribution in the
+    // tooltip of a zone name in Selection and Find. Computed in the background while tooltips ask for it (the first
+    // time, and again after the data changed, at most every 2 s); null until computed or for an unknown name.
+    const StatsRow* whole_trace_stats(std::string_view name);
+    const StatsJob& name_stats_job() const { return name_stats_; }
     const FindJob& find_job() const { return find_; }
     const MessageIndex& message_index() const { return msgs_; }
     void log(std::string line);
@@ -116,6 +123,8 @@ private:
     void draw_related_bar(const reader::ZoneRef& ref);
     void draw_related_list(const reader::ZoneRef& ref);
     void draw_stats_panel();
+    // Part of a zone's tooltip: the whole-trace distribution of its name, this_ns (>= 0) marked as "this zone".
+    void name_distribution_tooltip(std::string_view name, int64_t this_ns);
     void draw_messages_panel();
     void draw_find_panel();
     void start_find();  // searches for find_query_ with the current options now
@@ -158,6 +167,9 @@ private:
     std::vector<uint32_t> stats_order_;  // sorted indices into stats_.results()
     bool stats_sort_dirty_ = true;
     bool stats_visible_ = false;
+    StatsJob name_stats_;                                         // see whole_trace_stats()
+    std::unordered_map<std::string, uint32_t> name_stats_index_;  // name -> row of name_stats_.results()
+    uint64_t name_stats_wanted_ns_ = 0, name_stats_started_ns_ = 0;
     char find_query_[256] = "";
     bool find_exact_ = false, find_fibers_ = false, find_args_ = true;
     bool find_hidden_ = false;  // also search processes hidden in the timeline

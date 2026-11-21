@@ -5,6 +5,7 @@
 #include <doctest/doctest.h>
 
 #include "format.hpp"
+#include "histogram_plot.hpp"
 #include "jobs.hpp"
 #include "png.hpp"
 #include "prefs.hpp"
@@ -412,8 +413,84 @@ TEST_CASE("incremental statistics match the model's range_statistics") {
                 as_map(L.m.range_statistics(r.a == kTimeMin ? kTimeMin : r.a, r.b == kTimeMax ? kTimeMax : r.b, so2));
             const auto got = as_map(job.results());
             CHECK(got == ref);
+            // The same distributions (percentiles), bucket for bucket.
+            std::map<std::string, const DurationHistogram*> ref_hist;
+            const auto ref_rows =
+                L.m.range_statistics(r.a == kTimeMin ? kTimeMin : r.a, r.b == kTimeMax ? kTimeMax : r.b, so2);
+            for (const auto& row : ref_rows) ref_hist[row.name] = &row.hist;
+            for (const StatsRow& row : job.results()) {
+                const auto it = ref_hist.find(row.name == "<unnamed>" ? std::string() : row.name);
+                REQUIRE(it != ref_hist.end());
+                CHECK(row.hist == *it->second);
+                CHECK(row.hist.count() == row.count);
+                CHECK(row.hist.min_value() == row.min_ns);
+                CHECK(row.hist.max_value() == row.max_ns);
+            }
         }
     }
+}
+
+TEST_CASE("duration histogram on a log axis: bins keep the counts, ticks are round") {
+    DurationHistogram h;
+    LogBins lb = log_bins(h, 50);
+    CHECK(lb.counts.size() == 50);
+    CHECK(lb.max_count() == 0);
+    // Log-uniform from 1 us to 10 ms, plus one outlier at 1 s: spread smoothly, the outlier in the last bin.
+    for (int i = 0; i < 40000; ++i) h.add(int64_t(std::pow(10.0, 3.0 + 4.0 * (i + 0.5) / 40000)));
+    h.add(1000000000);
+    lb = log_bins(h, 100);
+    double sum = 0;
+    for (double c : lb.counts) {
+        CHECK(c >= 0);
+        sum += c;
+    }
+    CHECK(sum == doctest::Approx(double(h.count())).epsilon(1e-9));
+    CHECK(lb.x0 == doctest::Approx(std::log2(double(h.min_value()))));
+    CHECK(lb.x1 == doctest::Approx(std::log2(1e9 + 1)));
+    CHECK(lb.counts.back() == doctest::Approx(1.0));
+    // No sawtooth from the buckets' uneven widths on a log axis: neighbouring bins of the log-uniform part are
+    // within 25 % of each other (one bucket per bin would differ by up to 2x between the ends of a power of two).
+    const int b0 = int((std::log2(2e3) - lb.x0) / (lb.x1 - lb.x0) * 100),
+              b1 = int((std::log2(5e6) - lb.x0) / (lb.x1 - lb.x0) * 100);
+    for (int i = b0; i < b1; ++i)
+        CHECK(lb.counts[size_t(i + 1)] == doctest::Approx(lb.counts[size_t(i)]).epsilon(0.25));
+    // A single value: one bar in the middle of an axis one power of two wide, whose bins are no narrower than a
+    // bucket (at most 1 / log2(17/16) = 11.4 per power of two).
+    for (int n : {6, 7, 200}) {
+        DurationHistogram one;
+        one.add(1000, 5);
+        lb = log_bins(one, n);
+        CHECK(lb.x1 - lb.x0 == doctest::Approx(1.0));
+        CHECK(lb.counts.size() == size_t(std::min(n, 11)));
+        CHECK(lb.counts[lb.counts.size() / 2] == doctest::Approx(5.0));
+    }
+    // Few zones: one bar per occupied bucket, none split over two bins, none outside the axis.
+    DurationHistogram few;
+    for (int64_t d : {101000, 104000, 117000, 131000}) few.add(d);
+    lb = log_bins(few, 200);
+    CHECK(lb.counts.size() <= 12);
+    size_t bars = 0;
+    double few_sum = 0;
+    for (double c : lb.counts) {
+        CHECK((c == 0 || c == 1 || c == 2));
+        bars += c > 0;
+        few_sum += c;
+    }
+    CHECK(few_sum == 4);
+    CHECK(bars >= 3);
+    CHECK(bars <= 4);
+    // Ticks: powers of ten over wide axes, 1-2-5 over narrow ones.
+    const auto wide = log_ticks(std::log2(500.0), std::log2(2e7));
+    REQUIRE(wide.size() == 5);
+    CHECK(wide.front() == doctest::Approx(1e3));
+    CHECK(wide.back() == doctest::Approx(1e7));
+    const auto narrow = log_ticks(std::log2(150.0), std::log2(600.0));
+    REQUIRE(narrow.size() == 2);
+    CHECK(narrow[0] == doctest::Approx(200.0));
+    CHECK(narrow[1] == doctest::Approx(500.0));
+    CHECK(format_tick(1e3) == "1 \xC2\xB5s");
+    CHECK(format_tick(2e7) == "20 ms");
+    CHECK(format_tick(500) == "500 ns");
 }
 
 TEST_CASE("find job and message index") {

@@ -167,6 +167,20 @@ TEST_CASE("headless UI: load, sweep, hover, select, panels") {
     app.find("decode");
     for (int i = 0; i < 400 && app.find_job().running(); ++i) frame(app);
     CHECK(app.find_job().total_matches() > 0);
+    // Whole-trace statistics of a name (the Find / Selection name tooltips): computed on request, then served.
+    CHECK(app.whole_trace_stats("decode") == nullptr);
+    for (int i = 0; i < 400 && app.whole_trace_stats("decode") == nullptr; ++i) frame(app);
+    {
+        const StatsRow* r = app.whole_trace_stats("decode");
+        REQUIRE(r != nullptr);
+        uint64_t expect = 0;
+        for (const auto& s : app.model().range_statistics(kTimeMin, kTimeMax))
+            if (s.name == "decode") expect = s.count;
+        CHECK(r->count == expect);
+        CHECK(r->hist.count() == expect);
+        CHECK(app.whole_trace_stats("no such name") == nullptr);
+        CHECK_FALSE(app.name_stats_job().running());
+    }
     app.show_tab(App::Tab::Messages);
     for (int i = 0; i < 100; ++i) frame(app);
     CHECK(app.message_index().rows().size() > 0);

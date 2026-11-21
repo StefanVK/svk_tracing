@@ -63,6 +63,7 @@ add_library(svkt_viewer_lib STATIC
   src/app_sources.cpp
   src/file_dialog.cpp
   src/format.cpp
+  src/histogram_plot.cpp
   src/jobs.cpp
   src/png.cpp
   src/prefs.cpp

@@ -2,6 +2,7 @@
 #include "app.hpp"
 
 #include "format.hpp"
+#include "histogram_plot.hpp"
 #include "timeline_util.hpp"
 
 #include <imgui.h>
@@ -12,6 +13,7 @@
 #include <cmath>
 #include <cstdio>
 #include <initializer_list>
+#include <iterator>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -86,6 +88,104 @@ bool zone_link(Timeline& tl, const ZoneRef& ref, const ZoneRef& toward = {}) {
     if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) tl.reveal(ref, toward);
     if (ImGui::IsMouseReleased(ImGuiMouseButton_Right)) tl.open_zone_menu(ref);
     return true;
+}
+
+// The percentile columns of the Statistics table (in order) and the markers of the distribution tooltip.
+struct StatsPercentile {
+    double q;
+    const char* label;
+    bool shown;    // column shown by default (the others: right-click a header)
+    ImU32 marker;  // its line in the distribution tooltip (also named above the plot)
+    const char* tip;
+};
+constexpr StatsPercentile kStatsPercentiles[] = {
+    {0.5, "p50", true, IM_COL32(110, 190, 255, 255),
+     "Median: half of the durations are at most this long (about 3 % precise).\n"
+     "Right-click a header to show or hide columns."},
+    {0.95, "p95", false, IM_COL32(190, 150, 255, 255),
+     "95 % of the durations are at most this long (about 3 % precise).\n"
+     "\xE2\x80\x94: fewer than 20 zones. Right-click a header to show or hide columns."},
+    {0.99, "p99", true, IM_COL32(255, 105, 105, 255),
+     "99 % of the durations are at most this long (about 3 % precise).\n"
+     "\xE2\x80\x94: fewer than 100 zones. Right-click a header to show or hide columns."},
+    {0.999, "p99.9", false, IM_COL32(255, 150, 220, 255),
+     "99.9 % of the durations are at most this long (about 3 % precise).\n"
+     "\xE2\x80\x94: fewer than 1000 zones. Right-click a header to show or hide columns."},
+};
+
+// Whether the q-quantile of `count` durations says more than the longest one: at least one zone lies above its rank.
+bool stats_percentile_known(double q, uint64_t count) {
+    return count > 0 && (q <= 0.5 || double(count) * (1.0 - q) >= 1.0 - 1e-9);
+}
+
+// A filled square the height of a text line's glyphs, as a color key.
+void color_swatch(ImU32 col) {
+    const float s = std::round(ImGui::GetFontSize() * 0.7f), lh = ImGui::GetTextLineHeight();
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const float y = std::round(p.y + (lh - s) / 2);
+    ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(p.x, y), ImVec2(p.x + s, y + s), col);
+    ImGui::Dummy(ImVec2(s, lh));
+}
+
+constexpr ImU32 kThisZoneMarker = IM_COL32(240, 240, 240, 255);
+constexpr float kDistributionWidthEm = 24;
+
+// The distribution of a name's durations over a log time axis, with the percentiles and a color key (in a tooltip).
+// this_ns >= 0: the duration of one zone of that name (Find, Selection), marked "this zone".
+void distribution_body(const StatsRow& r, int64_t this_ns = -1) {
+    const float fs = ImGui::GetFontSize();
+    ImGui::TextDisabled("%s zones  \xC2\xB7  min %s  \xC2\xB7  mean %s  \xC2\xB7  max %s",
+                        format_count(r.count).c_str(), format_duration(r.min_ns).c_str(),
+                        format_duration(int64_t(std::llround(r.mean_ns()))).c_str(), format_duration(r.max_ns).c_str());
+    // Marker names left out where they would overlap, in this order: this zone, p50, p99, p95, p99.9.
+    std::vector<HistogramMarker> markers;
+    if (this_ns >= 0) markers.push_back({this_ns, kThisZoneMarker, "this zone"});
+    static constexpr size_t kOrder[] = {0, 2, 1, 3};
+    for (size_t i : kOrder) {
+        const StatsPercentile& pc = kStatsPercentiles[i];
+        if (stats_percentile_known(pc.q, r.count)) markers.push_back({r.hist.quantile(pc.q), pc.marker, pc.label});
+    }
+    draw_duration_histogram(r.hist, std::round(fs * kDistributionWidthEm), std::round(fs * 6), markers);
+    bool first = true;
+    for (const StatsPercentile& pc : kStatsPercentiles) {
+        if (!first) ImGui::SameLine(0, fs);
+        first = false;
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(pc.marker), "%s", pc.label);
+        ImGui::SameLine();
+        if (stats_percentile_known(pc.q, r.count))
+            ImGui::TextUnformatted(format_duration(r.hist.quantile(pc.q)).c_str());
+        else ImGui::TextDisabled("\xE2\x80\x94");
+    }
+    if (this_ns >= 0) {
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kThisZoneMarker), "this zone");
+        ImGui::SameLine();
+        ImGui::TextUnformatted(format_duration(this_ns).c_str());
+        // Its rank: the share of zones of this name at most as long (from the buckets: about, near its bucket).
+        uint64_t below = 0;
+        const uint32_t tb = reader::DurationHistogram::bucket_of(uint64_t(this_ns));
+        for (uint32_t b = r.hist.first_bucket(); b < r.hist.end_bucket() && b <= tb; ++b) below += r.hist.at(b);
+        if (r.count > 0) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("(longer than about %.1f %% of them)",
+                                100.0 * double(below - std::min<uint64_t>(below, r.hist.at(tb))) / double(r.count));
+        }
+    }
+    color_swatch(histogram_solid_color());
+    ImGui::SameLine();
+    ImGui::TextDisabled("zones per duration");
+    ImGui::SameLine(0, fs);
+    color_swatch(histogram_pale_color());
+    ImGui::SameLine();
+    ImGui::TextDisabled("the same on a log scale");
+}
+
+// Tooltip of a Statistics row.
+void stats_distribution_tooltip(const StatsRow& r) {
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + std::round(ImGui::GetFontSize() * kDistributionWidthEm));
+    ImGui::TextUnformatted(r.name.c_str());
+    ImGui::PopTextWrapPos();
+    distribution_body(r);
+    ImGui::TextDisabled("Click to list these zones in the Find tab.");
 }
 
 }  // namespace
@@ -191,6 +291,7 @@ void App::draw_selection_panel() {
                 ImGui::PopTextWrapPos();
             }
             ImGui::TextUnformatted(kZoneLinkHint);
+            if (!fiber) name_distribution_tooltip(name, open ? -1 : zc.duration());
             ImGui::EndTooltip();
         }
     }
@@ -800,25 +901,35 @@ void App::draw_stats_panel() {
     progress_bar();
     // Sorting.
     const std::string filter = to_lower_ascii(stats_filter_);
-    if (ImGui::BeginTable("##stats", 7,
+    // Columns: 0 name, 1 count, 2 total, 3 mean, 4 min, 5..8 percentiles (kStatsPercentiles), 9 max, 10 percent.
+    constexpr int kFirstPct = 5, kMaxCol = kFirstPct + int(std::size(kStatsPercentiles));
+    if (ImGui::BeginTable("##stats", kMaxCol + 2,
                           ImGuiTableFlags_Sortable | ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg |
-                              ImGuiTableFlags_Resizable | ImGuiTableFlags_BordersInnerV |
+                              ImGuiTableFlags_Resizable | ImGuiTableFlags_Hideable | ImGuiTableFlags_BordersInnerV |
                               ImGuiTableFlags_SizingStretchProp)) {
         ImGui::TableSetupScrollFreeze(0, 1);
-        ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch, 3.0f);
+        ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch | ImGuiTableColumnFlags_NoHide, 3.0f);
         ImGui::TableSetupColumn("Count", ImGuiTableColumnFlags_PreferSortDescending);
         ImGui::TableSetupColumn("Total",
                                 ImGuiTableColumnFlags_DefaultSort | ImGuiTableColumnFlags_PreferSortDescending);
         ImGui::TableSetupColumn("Mean", ImGuiTableColumnFlags_PreferSortDescending);
         ImGui::TableSetupColumn("Min", ImGuiTableColumnFlags_PreferSortDescending);
+        for (const StatsPercentile& pc : kStatsPercentiles)
+            ImGui::TableSetupColumn(pc.label, ImGuiTableColumnFlags_PreferSortDescending |
+                                                  (pc.shown ? 0 : ImGuiTableColumnFlags_DefaultHide));
         ImGui::TableSetupColumn("Max", ImGuiTableColumnFlags_PreferSortDescending);
         ImGui::TableSetupColumn(whole ? "% of total" : "% of range", ImGuiTableColumnFlags_PreferSortDescending);
-        headers_row({"Zone name. Click a row to list its zones in the Find tab.", "Number of zones with this name.",
-                     "Sum of their durations. Nested zones of the same name count each time.", "Average duration.",
-                     "Shortest zone.", "Longest zone.",
-                     whole ? "Share of the sum of all totals (nested zones count in every level)."
-                           : "Total divided by the length of the range. Above 100 % when the zones\n"
-                             "run in parallel on several threads (or nest within each other)."});
+        static_assert(std::size(kStatsPercentiles) == 4);
+        headers_row(
+            {"Zone name. Click a row to list its zones in the Find tab; hover it for the distribution of\n"
+             "durations. Right-click a header to show or hide columns (p95, p99.9, ...).",
+             "Number of zones with this name.",
+             "Sum of their durations. Nested zones of the same name count each time.", "Average duration.",
+             "Shortest zone.", kStatsPercentiles[0].tip, kStatsPercentiles[1].tip, kStatsPercentiles[2].tip,
+             kStatsPercentiles[3].tip, "Longest zone.",
+             whole ? "Share of the sum of all totals (nested zones count in every level)."
+                   : "Total divided by the length of the range. Above 100 % when the zones\n"
+                     "run in parallel on several threads (or nest within each other)."});
         ImGuiTableSortSpecs* specs = ImGui::TableGetSortSpecs();
         if (specs && specs->SpecsDirty) {
             stats_sort_dirty_ = true;
@@ -830,12 +941,17 @@ void App::draw_stats_panel() {
             if (specs && specs->SpecsCount > 0) {
                 const ImGuiTableColumnSortSpecs& sp = specs->Specs[0];
                 const bool asc = sp.SortDirection == ImGuiSortDirection_Ascending;
+                const int col = sp.ColumnIndex;
                 auto key = [&](const StatsRow& r) -> double {
-                    switch (sp.ColumnIndex) {
+                    if (col >= kFirstPct && col < kMaxCol) {  // a percentile; none (too few zones) sorts lowest
+                        const double q = kStatsPercentiles[size_t(col - kFirstPct)].q;
+                        return stats_percentile_known(q, r.count) ? double(r.hist.quantile(q)) : -1.0;
+                    }
+                    switch (col) {
                         case 1: return double(r.count);
                         case 3: return r.mean_ns();
                         case 4: return double(r.min_ns);
-                        case 5: return double(r.max_ns);
+                        case kMaxCol: return double(r.max_ns);
                         default: return double(r.total_ns);
                     }
                 };
@@ -863,7 +979,10 @@ void App::draw_stats_panel() {
                 ImGui::TableNextColumn();
                 ImGui::PushID(k);
                 if (ImGui::Selectable(r.name.c_str(), false, ImGuiSelectableFlags_SpanAllColumns)) find(r.name);
-                ImGui::SetItemTooltip("%s\nClick to list these zones in the Find tab.", r.name.c_str());
+                if (ImGui::BeginItemTooltip()) {
+                    stats_distribution_tooltip(r);
+                    ImGui::EndTooltip();
+                }
                 ImGui::PopID();
                 // A number its column cuts off shows whole in a tooltip (in place of the row's).
                 auto cell = [](const std::string& v) {
@@ -875,6 +994,17 @@ void App::draw_stats_panel() {
                 cell(format_duration(r.total_ns));
                 cell(format_duration(int64_t(std::llround(r.mean_ns()))));
                 cell(format_duration(r.min_ns));
+                for (const StatsPercentile& pc : kStatsPercentiles) {
+                    if (!ImGui::TableNextColumn()) continue;  // hidden column
+                    if (!stats_percentile_known(pc.q, r.count)) {
+                        ImGui::TextDisabled("\xE2\x80\x94");
+                        ImGui::SetItemTooltip("Too few zones: the %s would be the longest one.", pc.label);
+                        continue;
+                    }
+                    const std::string v = format_duration(r.hist.quantile(pc.q));
+                    ImGui::TextUnformatted(v.c_str());
+                    full_text_tooltip(v);
+                }
                 cell(format_duration(r.max_ns));
                 ImGui::TableNextColumn();
                 const double denom = whole ? double(grand_total) : double(span);
@@ -883,6 +1013,27 @@ void App::draw_stats_panel() {
         }
         ImGui::EndTable();
     }
+}
+
+const StatsRow* App::whole_trace_stats(std::string_view name) {
+    name_stats_wanted_ns_ = monotonic_ns();
+    if (!name_stats_.has_results()) return nullptr;
+    const auto it = name_stats_index_.find(name.empty() ? std::string("<unnamed>") : std::string(name));
+    return it == name_stats_index_.end() ? nullptr : &name_stats_.results()[it->second];
+}
+
+void App::name_distribution_tooltip(std::string_view name, int64_t this_ns) {
+    const StatsRow* r = whole_trace_stats(name);
+    ImGui::Separator();
+    if (!r) {
+        if (name_stats_.running() || !name_stats_.has_results())
+            ImGui::TextDisabled("Durations of this name over the whole trace: computing... %.0f %%",
+                                name_stats_.progress() * 100);
+        else ImGui::TextDisabled("No zone with this name in the whole-trace statistics yet.");
+        return;
+    }
+    ImGui::TextDisabled("All zones with this name (whole trace, all processes):");
+    distribution_body(*r, this_ns);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1199,8 +1350,9 @@ void App::draw_find_panel() {
                 zone_link(timeline_, h.ref);  // (hover mark and menu; a click already selects and zooms)
                 // The row is one item (the selectable spans it): the wall clock shows over the Begin column only
                 // (below the whole time, if that is cut off); the other cells show their whole text when cut off.
-                const bool begin_hovered =
-                    ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip) && ImGui::TableGetHoveredColumn() == 1;
+                const bool row_hovered = ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip);
+                const bool begin_hovered = row_hovered && ImGui::TableGetHoveredColumn() == 1;
+                const bool name_hovered = row_hovered && ImGui::TableGetHoveredColumn() == 3;
                 ImGui::PopID();
                 ImGui::TableNextColumn();
                 const std::string begin = format_timestamp(sat_sub(h.begin_tl, timeline_.origin()));
@@ -1217,7 +1369,18 @@ void App::draw_find_panel() {
                     const Zone* z = model_.resolve(h.ref);
                     const std::string_view n = z ? model_.zone_name(*z) : model_.str(h.name);
                     ImGui::TextUnformatted(n.data(), n.data() + n.size());
-                    full_text_tooltip(n);
+                    // The whole name and the whole-trace distribution of the name (not for fiber slices: the
+                    // statistics leave them out).
+                    if (name_hovered && !(z && (z->flags & zflags::FiberSlice))) {
+                        ImGui::BeginTooltip();
+                        ImGui::PushTextWrapPos(ImGui::GetFontSize() * 50);
+                        ImGui::TextUnformatted(n.data(), n.data() + n.size());
+                        ImGui::PopTextWrapPos();
+                        name_distribution_tooltip(n, h.duration);
+                        ImGui::EndTooltip();
+                    } else {
+                        full_text_tooltip(n);
+                    }
                     ImGui::TableNextColumn();
                     const Track& t = model_.track(h.ref.track);
                     if (z && z->payload) {

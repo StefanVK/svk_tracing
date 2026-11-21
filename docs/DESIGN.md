@@ -1509,7 +1509,31 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   selection panel (details left, arguments and flows right; the divider between them
   is draggable, double-click resets it to follow the panel width; like the divider
   above the bottom panel it is marked by a thin line, `splitter_line`); statistics per
-  name over visible/selected range with filter;
+  name over visible/selected range with filter, with percentile columns p50 / p95 /
+  p99 / p99.9 (p95 and p99.9 hidden by default; right-click a header to show or hide
+  columns; not persisted, like the panel's other options; "—" when there are fewer
+  zones than 1 / (1 − q), where the percentile would be the maximum) and, as the
+  tooltip of a name, the distribution of its durations (`histogram_plot.cpp`). Its
+  time axis is logarithmic: durations of one name span orders of magnitude, and on a
+  linear axis the main peak would be squeezed into the first pixels by the tail. The
+  reader's buckets are linear within each power of two, so on a log axis they are
+  unevenly wide (up to 2x); drawn one bar per bucket they would show a sawtooth, so
+  each bucket's count is spread over equal-width display bins in proportion to the
+  overlap (`log_bins`). No bin is narrower than a bucket (a narrow distribution gets
+  fewer, wider bars; finer bins would show one zone as a plateau over several), and
+  below 100 zones each bucket goes wholly into the bin of its midpoint, so a zone is
+  one bar, never split over two. Each bin has two bars: a pale one with
+  log(1 + count) height, which keeps a single outlier zone visible, behind a solid one
+  with linear height, which shows the true proportions (the log bar is never lower, so
+  the solid one never hides it). Lines mark the four percentiles, each in its own
+  color and named above the plot (names that would overlap are left out), so they
+  need not be told apart by color; ticks are powers of ten (1-2-5 on narrow axes).
+  The same distribution, over the whole trace, is in the tooltip of a zone's name in
+  Selection and in a Find row (the name column), with that zone's duration marked
+  "this zone" and its approximate rank. It comes from a second `StatsJob`
+  (`App::whole_trace_stats`: all processes, full durations, no fiber slices) that runs
+  only while such a tooltip asks for it: once, then again when the data changed, at
+  most every 2 s; the tooltip says "computing..." until it is done;
   message log with filter and click-to-jump; find zone by name (searches 200 ms after
   the last edit of the query or at once on Enter / a changed option; the scan runs
   3 ms per frame, so a restart per keystroke never stalls the UI; results sortable by

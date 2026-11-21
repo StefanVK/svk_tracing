@@ -85,6 +85,7 @@ bool StatsJob::advance(const TraceModel& m, double budget_ms) {
         a.total = sat_add(a.total, d);
         a.mn = std::min(a.mn, d);
         a.mx = std::max(a.mx, d);
+        a.hist.add(d);
     };
     const bool finished = scan_.run(m, budget, [&](uint32_t ti, int32_t, const Zone& z) {
         const bool fiber = (z.flags & zflags::FiberSlice) != 0;
@@ -108,6 +109,7 @@ bool StatsJob::advance(const TraceModel& m, double budget_ms) {
         dst.total = sat_add(dst.total, a.total);
         dst.mn = std::min(dst.mn, a.mn);
         dst.mx = std::max(dst.mx, a.mx);
+        dst.hist.merge(a.hist);
     };
     for (auto& [id, a] : by_id_) merge_into(merged[std::string(m.str(id))], a);
     for (auto& [name, a] : by_text_) merge_into(merged[name], a);
@@ -120,6 +122,7 @@ bool StatsJob::advance(const TraceModel& m, double budget_ms) {
         r.total_ns = a.total;
         r.min_ns = a.count ? a.mn : 0;
         r.max_ns = a.mx;
+        r.hist = std::move(a.hist);
         results_.push_back(std::move(r));
     }
     std::sort(results_.begin(), results_.end(), [](const StatsRow& a, const StatsRow& b) {

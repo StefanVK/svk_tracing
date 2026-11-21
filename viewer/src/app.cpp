@@ -187,6 +187,7 @@ bool App::needs_redraw() const {
         return true;
     if (stats_.running() || find_.running() || find_pending_ || msgs_.building() || pending_save_frames_ > 0)
         return true;
+    if (name_stats_.running() || (name_stats_wanted_ns_ != 0 && !name_stats_.has_results())) return true;
     for (const auto& s : synths_)
         if (!s.finished) return true;
     for (const auto& si : model_.sources())
@@ -600,6 +601,22 @@ void App::update_jobs() {
         }
     }
     if (stats_.running() && stats_.advance(model_, 3.0)) stats_sort_dirty_ = true;
+    // Whole-trace statistics for the name tooltips (whole_trace_stats): only while one asked in the last second.
+    if (name_stats_wanted_ns_ != 0 && now - name_stats_wanted_ns_ < 1000000000ull && !name_stats_.running()) {
+        const bool stale = name_stats_.has_results() && stats_data_version(model_) != name_stats_.data_version();
+        if (!name_stats_.has_results() || (stale && now - name_stats_started_ns_ >= 2000000000ull)) {
+            StatsJob::Params p;
+            p.t0 = kTimeMin;
+            p.t1 = kTimeMax;
+            name_stats_.start(model_, p);
+            name_stats_started_ns_ = now;
+        }
+    }
+    if (name_stats_.running() && name_stats_.advance(model_, 3.0)) {
+        name_stats_index_.clear();
+        const auto& res = name_stats_.results();
+        for (uint32_t i = 0; i < res.size(); ++i) name_stats_index_.emplace(res[i].name, i);
+    }
     if (!stats_.running()) stats_busy_ns_ = 0;
     else if (stats_busy_ns_ == 0) stats_busy_ns_ = now;
     if (find_pending_ && now - find_edit_ns_ >= kFindDebounceNs) start_find();

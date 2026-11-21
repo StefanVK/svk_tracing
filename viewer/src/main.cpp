@@ -697,7 +697,7 @@ int run_screenshot(GLFWwindow* window, App& app, const Options& o) {
         render_frame(window, app, have_mouse ? &mouse : nullptr, &target, o.width, o.height);
         // Keep rendering while background jobs (statistics, messages) are still running, up to a bound.
         if (i >= 8 && !resting() && !app.stats_job().running() && !app.find_job().running() &&
-            !app.message_index().building() && !tl.animating() && !tl.related_busy())
+            !app.name_stats_job().running() && !app.message_index().building() && !tl.animating() && !tl.related_busy())
             break;
     }
     std::vector<uint8_t> px;

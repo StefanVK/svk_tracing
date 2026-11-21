@@ -60,6 +60,7 @@ struct StatsRow {
     std::string name;
     uint64_t count = 0;
     int64_t total_ns = 0, min_ns = 0, max_ns = 0;
+    reader::DurationHistogram hist;  // the same durations: percentiles and the distribution tooltip
     double mean_ns() const { return count ? double(total_ns) / double(count) : 0.0; }
 };
 
@@ -94,6 +95,7 @@ private:
     struct Acc {
         uint64_t count = 0;
         int64_t total = 0, mn = reader::kTimeMax, mx = 0;
+        reader::DurationHistogram hist;
     };
     Params params_, result_params_;
     ZoneScan scan_;

@@ -546,6 +546,36 @@ log).
 
 ## 6. Change log, newest first
 
+### 2026-11-21: viewer, percentile columns and duration distributions
+
+* Requested: the Statistics table showed only mean / min / max, which hide whether a
+  zone is slow sometimes or always, and whether its durations form two groups. `StatsJob` keeps
+  a `DurationHistogram` per name (`StatsRow::hist`, as the reader's range statistics). Columns
+  p50, p95, p99, p99.9 between Min and Max (p95 and p99.9 hidden by default: right-click a header
+  to show or hide columns; not persisted). "—" when there are too few zones for the percentile
+  to differ from the maximum. Sortable; "—" sorts lowest. DESIGN 4 "Details".
+* Hovering a name shows the distribution (`histogram_plot.cpp`): log time axis, a pale
+  log(1 + count) bar behind a solid linear-count bar per bin (the two scales in one plot, as the
+  user suggested), a line per percentile in its own color and named above the plot (the user
+  could not tell the first, dim p95 label from the background), the four values and a color key.
+* Requested: few zones looked interpolated (4 zones, many bars): a bucket was spread over
+  every bin it covers, and on a narrow axis that is many. Bins are now never narrower than a
+  bucket, and below 100 zones a bucket goes wholly into one bin.
+* Requested: the same whole-trace distribution in the tooltip of a zone name in Selection
+  and in Find (name column), with the zone's own duration marked and its approximate rank. A second
+  `StatsJob` computes whole-trace statistics while such tooltips ask (`App::whole_trace_stats`;
+  again after data changes, at most every 2 s). The screenshot driver waits for it too.
+* Tests: `incremental statistics match the model's range_statistics` compares the histograms
+  bucket for bucket; `duration histogram on a log axis` (bins keep the counts, no sawtooth, a
+  single value is one bar, few zones are whole bars, ticks); the headless UI test asks
+  `whole_trace_stats` for a name until it is computed and compares it with `range_statistics`.
+* Verified: Windows (MSVC 19.52) full tree without warnings outside `_deps`, ctest 26/26;
+  screenshots of the columns and of the three tooltips (`--tab statistics`, `--find tile_17`,
+  `--focus --tab selection`, each with `--mouse`). Linux (Docker): g++ 13, g++ 14 and clang 18
+  `CI OK`, 25/25, no warnings, before the tooltip follow-ups; after them g++ 13 with
+  `CTEST_ARGS="-R viewer"`, 4/4, viewer selftest passed. Not checked by hand: the right-click
+  column menu (no screenshot option opens it).
+
 ### 2026-11-21: reader, duration histogram and percentiles in range statistics
 
 * For percentiles and duration distributions in the viewer: `range_statistics` keeps a log-bucketed
@@ -1182,6 +1212,10 @@ Second fix round (every re-review finding; patches applied after the first merge
   setting off to follow a long arrow); with thousands of tracks rebuilds follow the view at
   most every max(100 ms, 20 x their cost), so rows lag behind a fast pan.
 * Related zones: a live session with the panel open (the refresh path is only unit-reasoned).
+* Statistics: persisting the shown percentile columns (and the panel's other options); clicking a
+  bar of the distribution to list the zones of that duration in Find (a tooltip cannot be
+  clicked: needs a pinned view); percentiles in the `svkt` CLI (it uses `range_statistics` only
+  in `info --bench`).
 * Hand checks that tests cannot do (mouse): hovering tooltips (a resting mouse can be
   screenshotted: `--screenshot ... --mouse X,Y`), the name click in the related list, the
   zone links' double-click and right-click menu, how the highlight animation feels,
