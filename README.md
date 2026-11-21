@@ -150,8 +150,12 @@ svkt::export_chrome_json("run.json");                        // Perfetto / chrom
   objects such as `svkt::Fiber`, `svkt::FiberScope`, `svkt::Zone` and the functions stay
   functional).
 * **Coroutines**: derive your promise from `svkt::coro::TracedPromise<P>` and every
-  coroutine gets its own fiber track automatically, including arrows from the thread that
-  woke it (`svkt::coro::note_wake`); see [include/svkt/coro.hpp](include/svkt/coro.hpp) and
+  coroutine gets its own fiber track automatically, with arrows from the zone that created
+  it, from a `co_await` through the awaited coroutine's completion back to the resumption
+  (the awaiter names the awaited coroutine with `svkt_awaited()`), and from the thread that
+  woke it (`svkt::coro::note_wake`). With one promise type for many coroutine functions
+  (`Task<T>`), `svkt_set_site(std::source_location)` names each coroutine after its
+  function. See [include/svkt/coro.hpp](include/svkt/coro.hpp) and
   [examples/coroutines.cpp](examples/coroutines.cpp).
 * **Across processes**: pass the flow id in your own IPC message; `flow_begin` in one
   process and `flow_step`/`flow_end` in another become one arrow chain

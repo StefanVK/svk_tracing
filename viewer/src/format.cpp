@@ -1,5 +1,6 @@
 #include "format.hpp"
 
+#include <svkt/func_name.hpp>
 #include <svkt/reader/wall_clock.hpp>
 
 #include <algorithm>
@@ -328,65 +329,10 @@ bool ident_char(char c) {
     return std::isalnum(u) || c == '_' || (u & 0x80);  // (UTF-8 continuation / lead bytes: part of a name)
 }
 
-bool is_operator_at(std::string_view s, size_t i) {
-    return s.compare(i, 8, "operator") == 0 && (i == 0 || !ident_char(s[i - 1])) &&
-           (i + 8 >= s.size() || !ident_char(s[i + 8]));
-}
-
-// Last token outside template brackets (the space in "operator ()" does not split).
-size_t last_token_start(std::string_view s) {
-    int angle = 0;
-    size_t start = 0;
-    for (size_t i = 0; i < s.size(); ++i) {
-        const char c = s[i];
-        if (c == '<') ++angle;
-        else if (c == '>' && angle > 0) --angle;
-        else if (c == ' ' && angle == 0 && !(i >= 8 && s.compare(i - 8, 8, "operator") == 0)) start = i + 1;
-    }
-    return start;
-}
-
 }  // namespace
 
-std::string fiber_short_name(std::string_view s) {
-    // The parameter list: the first '(' outside template brackets that directly follows a name ("f(", "f<T>(",
-    // "operator()(", "operator<("). A plain name such as "conn (retry)" has none.
-    int angle = 0;
-    size_t paren = std::string_view::npos;
-    for (size_t i = 0; i < s.size(); ++i) {
-        if (is_operator_at(s, i)) {
-            // operator<, operator(), operator-> ...: the symbol belongs to the name.
-            i += 8;
-            while (i < s.size() && s[i] == ' ') ++i;
-            if (s.compare(i, 2, "()") == 0) i += 2;
-            while (i < s.size() && std::string_view("<>=!+-*/%&|^~[],").find(s[i]) != std::string_view::npos) ++i;
-            if (i < s.size() && s[i] == '(' && angle == 0) {
-                paren = i;
-                break;
-            }
-            --i;
-            continue;
-        }
-        const char c = s[i];
-        if (c == '<') ++angle;
-        else if (c == '>' && angle > 0) --angle;
-        else if (c == '(' && angle == 0) {
-            if (i > 0 && (ident_char(s[i - 1]) || s[i - 1] == '>')) paren = i;
-            break;
-        }
-    }
-    std::string_view head = paren == std::string_view::npos ? s : s.substr(0, paren);
-    const size_t start = last_token_start(head);
-    std::string_view tok = head.substr(start);
-    while (!tok.empty() && (tok.front() == '*' || tok.front() == '&')) tok.remove_prefix(1);
-    if (paren == std::string_view::npos) {
-        // Not a signature, unless one was cut off ("async::Task<bool> Media::PreviewRenderer::rende"): a return type
-        // followed by a qualified name.
-        if (start == 0 || tok.find("::") == std::string_view::npos) return std::string(s);
-    }
-    if (tok.empty()) return std::string(s);
-    return std::string(tok);
-}
+// (shared with the client, which names coroutine fibers the same way: svkt/func_name.hpp)
+std::string fiber_short_name(std::string_view s) { return std::string(svkt::short_function_name(s)); }
 
 std::string fiber_group_key(std::string_view name) {
     const std::string s = fiber_short_name(name);

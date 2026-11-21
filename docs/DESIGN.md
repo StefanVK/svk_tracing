@@ -27,8 +27,9 @@ CMakeLists.txt              top-level; options SVKT_BUILD_{VIEWER,TOOLS,TESTS,EX
 docs/PROTOCOL.md            normative wire/file format
 docs/DESIGN.md              this file
 src/common/svkt/protocol.hpp  wire constants + Writer/Reader + flow id fn (shared, header-only)
+src/common/svkt/func_name.hpp short function name of a signature (client coroutine names, viewer fiber groups)
 include/svkt/svkt.hpp       public C++ instrumentation API (macros + classes)
-include/svkt/cora.hpp       C++20 coroutine helpers (fiber tracks)
+include/svkt/coro.hpp       C++20 coroutine helpers (fiber tracks)
 include/svkt/svkt_c.h       C API for bindings
 src/client/                 instrumentation library (static library target: svkt, alias svkt::svkt)
 src/reader/                 decoding, connections, discovery, trace model, Chrome export (svkt_reader)
@@ -818,7 +819,8 @@ exports so they never stall streaming.
   `On = SVKT_ENABLED && SVKT_MIN_COMPILE_LEVEL <= Normal`. The alias keeps svkt's own
   classes ODR-clean, but not the user's: a `promise_type` derived from
   `TracedPromise<promise_type>` has a different base, size and layout in the two
-  settings (`On = true` adds a `Fiber`, a zone state and a name, about 176 bytes), while
+  settings (`On = true` adds a `Fiber`, a zone state, a name, the site pointer and a
+  flow id, 192 bytes), while
   its name and the inline members of the coroutine type that touch it (awaiters
   writing a continuation into the promise, `operator co_await`) stay the same. **All
   translation units that share a TracedPromise-derived type must therefore agree on
@@ -827,12 +829,15 @@ exports so they never stall streaming.
   (a stripped TU writing the continuation at the instrumented frame's `Fiber`). With
   `On = false` it only forwards the `svkt_*` hooks: no fiber, nothing recorded,
   `await_transform` passes the operand through, `svkt_fiber()` is unavailable and
-  `note_wake(handle)` is a no-op. With `On = true` it holds a `Fiber`; implements
+  `note_wake(handle)` and `svkt_set_site()` are no-ops. With `On = true` it holds a `Fiber`; implements
   `await_transform` (wraps **every** awaited expression), and wraps the awaiters of
   `initial_suspend`, `yield_value` and `final_suspend`, so the fiber is entered on
   every resumption and left at every suspension. While entered, ordinary
   `SVKT_ZONE`s inside the coroutine (and synchronous callees) record on the fiber.
-* Leave protocol in the wrapper's `await_suspend` (normative): (1) record the
+* Leave protocol in the wrapper's `await_suspend` (normative): (0) begin a flow that
+  starts at this suspension point (await / suspension flows below), while still inside
+  the fiber; it stays pending until the next entry, also when (2) throws or does not
+  suspend; (1) record the
   FiberSlice end / suspend time, restore the thread's previous context from the
   **TLS context stack**, release fiber ownership, copy anything needed into locals;
   (2) only then call the inner `await_suspend(h)` and return its result unchanged;
@@ -848,26 +853,116 @@ exports so they never stall streaming.
 * Entering a fiber pushes a slice on the OS thread (depth = the thread's current
   depth; the thread depth counter is incremented while inside); leaving records
   `FiberSlice{fiber, depth, t_enter, t_leave}` on the thread track.
+* **The pending flow.** A fiber has at most one flow on its way into its next
+  **entry** (`Context::wake_flow`, 0 = none). Three things put a point on it:
+  `note_wake()`, the construction of a `TracedPromise` (creation flow) and a
+  suspension point of a `TracedPromise` coroutine (await and suspension flows), all
+  below, and all through one function (`flow_into`, `coro.cpp`): load the slot
+  (acquire); if it is empty, take a new id and claim the slot with a compare-exchange
+  (release on success), then record a flow **begin** in the caller's current zone; if
+  it is not empty, or the claim was lost, record a **step** of the flow that is
+  there. So whoever comes first begins the flow and everybody else joins it, in any
+  interleaving (two wakers; a waker and the coroutine suspending): no begin is left
+  without an end because another one replaced it. The id is published before the begin
+  is recorded; the entry that ends the flow cannot come in between in a correct use,
+  because the caller is inside the fiber, or has not handed the coroutine to anyone
+  yet (its creator; a poster before it posts). The next entry of the fiber (a
+  `FiberScope`, or a `TracedPromise` resumption) takes the id (`exchange`, after a
+  plain load so that an entry without a pending flow costs no RMW) and records the
+  flow end on the fiber, bound to its innermost open zone. Flows are Normal: while the
+  runtime level is above it, or the library is inactive, nothing is stored and no id
+  is taken.
 * Waker flows: `svkt::coro::note_wake(Fiber&)` — executors call it when posting a
-  coroutine handle; it records a flow begin in the poster's current zone and stores
-  the id in the fiber; the next **entry** of the fiber (a `FiberScope`, or a
-  `TracedPromise` resumption) consumes it and records the matching flow end on the
-  fiber. Recording with `SVKT_FIBER_ZONE` without entering the fiber does not consume
-  it, so call `note_wake()` only for a continuation that will enter the fiber;
+  coroutine handle. With no flow pending it begins one (arrow waker → wakee). With a
+  flow pending it records a step of that flow in the poster's current zone and
+  leaves it pending, so the waker joins the arrow that is already on its way
+  (creator → waker → first slice, `co_await` → waker → resumption, or
+  waker → second waker → wakee). An entry that takes the flow between the load and
+  the step leaves a step recorded after the end; consumers order a chain by phase
+  first (PROTOCOL 5.4). A `note_wake()` made while the coroutine is still running
+  (its handle was handed out before the `co_await`) stays pending, and the next
+  suspension point of a `TracedPromise` with await or suspension flows becomes a
+  step of it.
+  Recording with `SVKT_FIBER_ZONE` without entering the fiber does not consume the
+  flow, so call `note_wake()` only for a continuation that will enter the fiber;
   otherwise the arrow stays open until a later entry, or forever
   (`examples/coroutines.cpp`, checked by `svkt_example_coroutines_flows`).
   With `FiberScope` the poster must leave the fiber before the continuation can run:
   `note_wake()` inside the scope, end the scope, then post. A fiber is entered on one
   thread at a time (`Context::owner`), so a continuation started by another thread
   while the poster is still inside its scope fails to enter: it records on that
-  thread's track, does not consume the wake-up, and its own `note_wake()` replaces the
-  pending id (the earlier arrow never ends). A preemption between the post and the end
-  of the scope is enough. `TracedPromise` cannot hit this (leave protocol, step 1).
+  thread's track and does not consume the wake-up (its own `note_wake()` becomes a step
+  of the pending flow, which ends at the next real entry). A preemption between the
+  post and the end of the scope is enough. `TracedPromise` cannot hit this (leave
+  protocol, step 1).
+* **Flows of `TracedPromise`** (asked for by an application whose generic task type
+  drew them by hand; each can be switched per promise type with a
+  `static constexpr bool`):
+  * *Creation* (`svkt_flow_create`, default on): the promise constructor runs in the
+    creator's context, so it begins a flow there (the zone in which the coroutine was
+    created) and leaves it pending; it ends at the coroutine's first slice, in its
+    lifetime zone. A coroutine that is destroyed without ever running leaves a begin
+    without an end.
+  * *Await* (`svkt_flow_await`, default on), "A waits for B": if the awaiter of a
+    `co_await` in A has a member `svkt_awaited()` returning B's typed
+    `std::coroutine_handle` (B's promise traced), the awaiter wrapper begins a flow at
+    the `co_await` (step 0 of the leave protocol: on A's fiber, before A is left),
+    leaves it pending in A and stores the id in B's promise (`done_flow_`, an atomic:
+    B may complete on another thread). B's `final_suspend` wrapper records a step in
+    B's lifetime zone before ending it; A's resumption ends the flow. Result:
+    `co_await` in A → B's completion → A's resumption. B holds only the id, never a
+    pointer to A. If B completed before the id was stored, or is destroyed without
+    completing, the step is missing and the arrow goes from the `co_await` to the
+    resumption. When A continues (in the wrapper's `await_resume`, or after an inner
+    `await_suspend` that threw), the wrapper calls the hook again and takes the id
+    out of B's promise if it is still there (load, compare, store), so that a B which
+    completes after A stopped waiting (inner `await_suspend` returned false, a timeout
+    or `when_any` resumed A) adds no step to a flow that already ended. B's frame must
+    therefore be alive at both calls, as it is for an awaiter that reads B's result in
+    `await_resume`; a coroutine that destroys itself on completion must not be named
+    by the hook. Left as they are: A destroyed while waiting (begin and B's step, no
+    end), and two coroutines awaiting the same B (the last one registered gets the
+    step). The hook is needed because the mixin cannot see through a type-erased
+    continuation handle; without it nothing is recorded for that `co_await`.
+  * *Suspension* (`svkt_flow_suspend`, default off): the same begin at every other
+    suspension point (`co_await` of an event, a timer, the scheduler; `co_yield`).
+    Off by default because without a `note_wake()` from the resumer the arrow only
+    connects two points of the same fiber track, at the price of two records per
+    suspension.
+  Cost: a flow is one Flow record per point (begin, end, each step) and one
+  `new_flow_id()`; the measured per-coroutine numbers are in `tests/stress/README.md`
+  (`fm_cost`).
+* **Coroutine sites** (`svkt_set_site(std::source_location)`): one promise type usually
+  serves every coroutine function of an application (`Task<T>`), so a static
+  `svkt_name` names them all alike. A defaulted `std::source_location` argument of
+  `get_return_object()` is evaluated in the coroutine function; passing it to
+  `svkt_set_site()` names the fiber and the lifetime zone with the short function name
+  (`svkt::short_function_name`, `src/common/svkt/func_name.hpp`, the function the
+  viewer groups fibers with) and gives the lifetime zone a location of its own: the
+  full signature as `function`, and file and line where the compiler reports them.
+  Measured: g++ 11 and clang 18 report function, file and line; MSVC 19.52 the same in
+  `get_return_object()` but only the function in a promise constructor's default
+  argument; MSVC 19.38 only the function; clang 15 nothing (the call then changes
+  nothing). The line is the function's closing brace (g++, MSVC) or its name (clang).
+  Sites live in a fixed insert-only table in static storage (`coro.cpp`: 4096 entries
+  filled in order plus an 8192-slot index of `atomic<uint16_t>`, open addressing): a
+  lookup is lock-free (hash of the function-name address and the line, acquire load of
+  the index slot, entries immutable once published), the first coroutine of a function
+  takes the location table's mutex, registers the location (strings copied, like the
+  first use of any `SourceLoc`) and publishes the entry with a release store. Keyed by
+  the addresses of the `source_location` strings and the line, which are never
+  dereferenced after the entry was made (a module may be unloaded). No entry is made
+  while the library is inactive; a full table leaves further coroutines with
+  `svkt_name` (a flag set under the mutex keeps them off the mutex afterwards). The
+  fiber name is the short name cut to the 47 bytes of a fiber name;
+  `short_function_name` accepts a lambda marker that this cut truncates, so the viewer
+  shortening the name again leaves it as it is.
 * Example: a small thread-pool scheduler + task type hopping threads, plus an
   example using explicit fibers with a foreign-style task type.
 * As implemented, `TracedPromise` also records one **lifetime zone** per coroutine
-  (depth 0 on its fiber track, named after the fiber), so zones inside the
-  coroutine sit at depth ≥ 1 and waker-flow ends always have a zone to bind to.
+  (depth 0 on its fiber track, named after the fiber; its location is the coroutine's
+  site, or one shared location without a site), so zones inside the
+  coroutine sit at depth ≥ 1 and flow ends always have a zone to bind to.
 * Destroying a `Fiber` that is still entered on the calling thread leaves it (also
   below other entered fibers; the slices still nest). Destroying it while it is
   entered on another thread is a usage error. `TracedPromise`: if
@@ -876,8 +971,7 @@ exports so they never stall streaming.
   lifetime zone ends at destruction. A coroutine destroyed while suspended likewise
   ends its lifetime zone at destruction.
   Because of the leave protocol, a `note_wake()` made by an executor *inside*
-  `await_suspend` binds its flow begin to the thread's current zone. The pending
-  waker flow id lives in `Context::wake_flow`.
+  `await_suspend` binds its flow point to the thread's current zone.
 
 ### 1.9 Counters, statistics, flow ids
 
@@ -1181,10 +1275,14 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   Connected only while highlighted; searches run for at most 2 ms per frame, restart on eviction
   (`flow_generation`), and on live data a finished search is re-run in the background
   at most every max(1 s, 50 x its cost) and swapped in when done.
-  Semantics to know: a waker flow of a `TracedPromise` coroutine ends in the innermost
-  zone open at resumption, usually the coroutine's lifetime zone, so "following" a
-  long-lived coroutine includes all of its zones (open a zone that spans the
-  `co_await` to narrow it). With `FiberScope` alone the wake-up end is recorded at
+  Semantics to know: a flow into a `TracedPromise` coroutine (waker, creation, await)
+  ends in the innermost zone open at that entry, usually the coroutine's lifetime zone,
+  so "following" a long-lived coroutine includes all of its zones (open a zone that
+  spans the `co_await` to narrow it). A creation flow makes every coroutine created
+  in a zone follow that zone. An await flow begins and ends in the same zone of the
+  awaiting coroutine (the one open across the `co_await`) with the awaited coroutine's
+  lifetime zone in between, so the awaited coroutine both follows and precedes that
+  zone. With `FiberScope` alone the wake-up end is recorded at
   entry, before any zone on the fiber, so it is unbound and the chain stops there.
   A join (the second of two callbacks starting the next step) links only the callback
   that did it; record a flow from the other branch to show both.

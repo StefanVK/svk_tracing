@@ -1,4 +1,4 @@
-# SVKT status (updated 2026-11-20)
+# SVKT status (updated 2026-11-21)
 
 State: review round 6 (a review of every component, a fix round, an adversarial re-review and
 a second fix round) is on `master` (75a252e..1b7b4af, 2026-11-20); the hosted CI run on 1b7b4af
@@ -259,8 +259,8 @@ the alternative.
     Alternative: limit snapshots per peer / per second. Part of decision 9.
 15. **TracedPromise layout padding (API-1).** All TUs sharing a `TracedPromise`-derived type must
     agree on `SVKT_ENABLED` and on the side of `SVKT_MIN_COMPILE_LEVEL` (documented; the user's
-    `promise_type` changes base and layout, about 176 bytes). Alternative: pad the compiled-out
-    `TracedPromiseOff` to the size and alignment of `TracedPromiseBase` (+176 bytes per coroutine
+    `promise_type` changes base and layout, 192 bytes). Alternative: pad the compiled-out
+    `TracedPromiseOff` to the size and alignment of `TracedPromiseBase` (+192 bytes per coroutine
     frame in compiled-out TUs, with a two-TU test).
 16. **Shared C library target (API-5).** Only a static library exists; `svkt_c.h`, DESIGN 1.10
     and the README now say so and describe a self-built DLL (`.def`) / `.so`
@@ -340,6 +340,11 @@ the alternative.
     supersede each other); a test that fails on any attempt gets a `::warning::` annotation,
     also when it fails its rerun (the job fails then anyway). `--repeat until-pass:2` remains.
     Confirm, or limit the retry to the wall-time-gate tests.
+30. decided 2026-11-21 (user: "on by default seems good for now"): the creation and await flows
+    of `TracedPromise` stay on by default, suspension flows off. Cost for reference: two more
+    Flow records per traced coroutine (+50-55 ns of about 295 ns, `fm_cost`) and three per
+    `co_await` of a traced coroutine whose awaiter has `svkt_awaited()`; `svkt_flow_create` /
+    `svkt_flow_await` switch them off per promise type.
 
 ## 3. How to run things
 
@@ -492,6 +497,62 @@ and 24 of 25 tests passed, the failure being `reader_cli_smoke`, since fixed, se
 log).
 
 ## 6. Change log, newest first
+
+### 2026-11-21: coroutines, per-function names and creation / await flows for `TracedPromise`
+
+Asked for by an application whose generic task type (one promise type for every coroutine
+function) traces coroutines by hand because `TracedPromise` named them all alike and drew only
+waker arrows.
+
+* **Sites.** `svkt_set_site(std::source_location)`, called from `get_return_object()` with a
+  defaulted argument, names the fiber and the lifetime zone after the coroutine function and
+  gives the lifetime zone the function's signature, file and line (`coro.hpp`, DESIGN 1.8
+  "Coroutine sites"; fixed lock-free site table in `coro.cpp`). What the compilers report was
+  measured with a probe, not assumed: g++ 11 and clang 18 function + file + line, MSVC 19.52 the
+  same in `get_return_object()` but only the function in a constructor default argument, MSVC
+  19.38 only the function, clang 15 nothing (the call then changes nothing).
+* **Flows.** Creation (creator's zone → first slice, default on) and await (`co_await` → the
+  awaited coroutine's completion → resumption, default on, needs `svkt_awaited()` on the
+  awaiter); suspension flows at every other suspension point are opt-in. Switches:
+  `svkt_flow_create` / `svkt_flow_await` / `svkt_flow_suspend` (decision 30).
+* **`note_wake()` changed:** with a flow already pending in the fiber it records a step of that
+  flow instead of beginning a new one (before: it replaced the pending id, and the earlier arrow
+  never ended), and the pending slot is claimed with a compare-exchange, so two concurrent first
+  notes make one flow. It records nothing, and takes no flow id, while the runtime level is above
+  Normal. This also applies to plain `Fiber` / `FiberScope` users and the C API.
+* One independent adversarial read of the change (a separate reviewer, reading only): no memory
+  safety or data race finding. Fixed from it: an await id left in the awaited coroutine after the
+  waiter continued (a later completion added a step to an ended flow), a flow begin overwriting a
+  wake-up noted while the coroutine was still running, a lambda name cut at 47 bytes losing its
+  marker in the viewer, the full site table taking the mutex on every further creation, flow ids
+  taken while the level filters flows. Left as documented limits (DESIGN 1.8): a waiter destroyed
+  while waiting leaves begin + step without an end; two waiters of one coroutine share one step;
+  `short_function_name` misnames conversion operators and `decltype(auto)` return types (as the
+  viewer did before).
+* `fiber_short_name` moved from the viewer to `src/common/svkt/func_name.hpp`
+  (`svkt::short_function_name`, shared with the client). New in it: leading unnamed-namespace
+  qualifiers are dropped (all three compilers' spellings), and a g++ / clang lambda keeps its
+  marker instead of being named like the function around it. This changes viewer labels and
+  fiber groups of existing traces with such names.
+* `TracedPromiseBase` grew from 176 to 192 bytes (site pointer, flow id of a waiting coroutine).
+* Example and tests: `examples/coroutines.cpp` uses both (fibers are now `db_lookup` instead of
+  `task`), `check_coroutines_flows.py` requires creation and await flows; `test_coro.cpp` has three
+  new cases (sites; creation / await / creator → waker → first slice; suspension flows and the
+  switches) and the first case now counts every flow kind exactly.
+* Verified on the working tree: Windows 11, MSVC 19.52, Release, full tree in `build/vs2026`: 0
+  warnings outside `_deps`, ctest 26/26 (serial). Docker (Ubuntu 24.04, g++ 13), `docker/ci.sh`:
+  warning-clean, ctest 25/25, Python 117 tests OK (2 skipped), viewer selftest PASS, `CI OK`
+  (the first Docker run failed one new assertion that expected the return type's template name
+  in the signature; g++ prints the alias; the test was wrong, not the library). VS 2022 (MSVC
+  19.38), `src/client` + `tests/client` only: warning-clean, `svkt_client_coro_tests` 10/10 (no
+  file and line there, as measured). clang-format 22: nothing to change in the touched
+  C/C++ files. One viewer screenshot of the example's trace (`--focus query --related all`): the
+  creation and await arrows and the per-function fiber names show as intended. `fm_cost` numbers:
+  `tests/stress/README.md`.
+* Not verified: sanitizers (TSan / ASan) and the soak with the new flows; clang (the site test
+  falls back when the compiler reports no location, but no clang build ran); the viewer by hand.
+* Not done: nothing for the Python client (asyncio tasks get no creation or await flows); the
+  soak apps still use `svkt_name` only.
 
 ### 2026-11-20: viewer, whole text of anything cut off in a tooltip
 

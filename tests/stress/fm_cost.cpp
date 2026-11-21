@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <string>
 #include <memory>
+#include <source_location>
 #include <vector>
 #if defined(_WIN32)
 #include <windows.h>
@@ -23,19 +24,43 @@
 using Clock = std::chrono::steady_clock;
 
 namespace {
-struct Sync {
+// Flow: the creation flow (TracedPromise default). Site: named after the coroutine function (svkt_set_site).
+template <bool Flow, bool Site>
+struct SyncT {
     struct promise_type : svkt::coro::TracedPromise<promise_type> {
         static constexpr const char* svkt_name = "sync task";
-        Sync get_return_object() { return Sync{std::coroutine_handle<promise_type>::from_promise(*this)}; }
+        static constexpr bool svkt_flow_create = Flow;
+        SyncT get_return_object(std::source_location loc = std::source_location::current()) {
+            if constexpr (Site) this->svkt_set_site(loc);
+            else (void)loc;
+            return SyncT{std::coroutine_handle<promise_type>::from_promise(*this)};
+        }
         void return_void() noexcept {}
         void unhandled_exception() noexcept { std::terminate(); }
     };
     std::coroutine_handle<promise_type> h;
-    ~Sync() {
+    ~SyncT() {
         if (h) h.destroy();
     }
 };
-Sync sync_task() {
+using Sync = SyncT<true, false>;
+// Not inlined: a coroutine that is created, run and destroyed inside one function may get its frame
+// allocation elided, and MSVC did that for two of the three variants only (about 50 ns apart), which made
+// them incomparable. Real coroutines that suspend across threads always allocate their frame.
+#if defined(_MSC_VER)
+#define FM_NOINLINE __declspec(noinline)
+#else
+#define FM_NOINLINE __attribute__((noinline))
+#endif
+FM_NOINLINE Sync sync_task() {
+    SVKT_ZONE("inner");
+    co_return;
+}
+FM_NOINLINE SyncT<false, false> sync_task_no_flow() {
+    SVKT_ZONE("inner");
+    co_return;
+}
+FM_NOINLINE SyncT<true, true> sync_task_site() {
     SVKT_ZONE("inner");
     co_return;
 }
@@ -95,6 +120,23 @@ int main(int argc, char** argv) {
         Sync s = sync_task();
         s.h.resume();
     });
+    measure("  without the creation flow", iters, reps, [](uint64_t) {
+        auto s = sync_task_no_flow();
+        s.h.resume();
+    });
+    measure("  named by svkt_set_site()", iters, reps, [](uint64_t) {
+        auto s = sync_task_site();
+        s.h.resume();
+    });
+    {
+        const std::source_location here = std::source_location::current();
+        const svkt::detail::CoroSite* sink = nullptr;
+        measure("    site lookup alone", iters * 5, reps,
+                [&](uint64_t) { sink = svkt::detail::coro_site(here.function_name(), here.file_name(), here.line()); });
+        svkt::Fiber f("renamed");
+        measure("    Fiber::set_name alone", iters * 5, reps,
+                [&](uint64_t) { f.set_name(sink ? sink->name : "none"); });
+    }
     {
         std::vector<std::unique_ptr<svkt::Fiber>> ring(3000);
         for (auto& f : ring) f = std::make_unique<svkt::Fiber>("ring");

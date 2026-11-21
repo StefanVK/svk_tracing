@@ -60,7 +60,8 @@ std::vector<uint32_t> pack_intervals(const std::vector<Interval>& in, uint32_t m
 // Short name of a fiber for labels: for a C++ function signature (__PRETTY_FUNCTION__ / __FUNCSIG__ style, also when
 // cut off) the qualified function name without return type, calling convention and parameters
 // ("async::Task<bool> Net::Gateway::fetchJson(std::string)" -> "Net::Gateway::fetchJson"); any other
-// name unchanged ("conn 17").
+// name unchanged ("conn 17"). Same function as the client uses to name TracedPromise coroutines
+// (svkt::short_function_name).
 std::string fiber_short_name(std::string_view name);
 // Grouping key of a fiber: its short name with numeric ids replaced by '#' ("conn 17" / "conn 0x1f" -> "conn #"), so
 // that fibers running the same coroutine function or doing the same kind of work share a group.

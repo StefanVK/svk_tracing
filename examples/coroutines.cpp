@@ -1,9 +1,11 @@
 // coroutines: C++20 coroutines traced with SVKT (DESIGN 1.8).
 //
 // Part 1 — automatic mode: a small thread-pool scheduler and a Task<T> type whose promise derives
-// from svkt::coro::TracedPromise. Every coroutine gets its own fiber track; ordinary SVKT_ZONEs
-// inside it land on that track no matter which pool thread resumes it, the pool threads show
-// FiberSlices, and note_wake() draws waker -> wakee arrows.
+// from svkt::coro::TracedPromise. Every coroutine gets its own fiber track, named after its
+// coroutine function; ordinary SVKT_ZONEs inside it land on that track no matter which pool thread
+// resumes it, and the pool threads show FiberSlices. Arrows: from the zone that created a coroutine
+// to its first slice, from a co_await of a Task through that task's completion to the resumption,
+// and waker -> wakee where the scheduler calls note_wake().
 //
 // Part 2 — explicit fibers with a "foreign" (callback-based) task type you cannot change: each
 // connection object owns an svkt::Fiber; its steps run on pool threads inside an
@@ -31,6 +33,7 @@
 #include <mutex>
 #include <optional>
 #include <random>
+#include <source_location>
 #include <thread>
 #include <vector>
 
@@ -180,10 +183,15 @@ template <class T>
 class Task {
 public:
     struct promise_type : svkt::coro::TracedPromise<promise_type>, TaskResult<T> {
-        static constexpr const char* svkt_name = "task";
+        static constexpr const char* svkt_name = "task";  // (where the compiler reports no location)
         std::coroutine_handle<> continuation;
         std::exception_ptr ex;
-        Task get_return_object() { return Task(std::coroutine_handle<promise_type>::from_promise(*this)); }
+        // One promise type serves every coroutine function, so each coroutine is named after its function: the
+        // defaulted argument is evaluated in the coroutine ("db_lookup", "handle_request").
+        Task get_return_object(std::source_location loc = std::source_location::current()) {
+            this->svkt_set_site(loc);
+            return Task(std::coroutine_handle<promise_type>::from_promise(*this));
+        }
         void unhandled_exception() noexcept { ex = std::current_exception(); }
         struct Final {
             bool await_ready() const noexcept { return false; }
@@ -213,6 +221,8 @@ public:
                 if (h.promise().ex) std::rethrow_exception(h.promise().ex);
                 return h.promise().take();
             }
+            // Names the awaited coroutine: the mixin then draws co_await -> its completion -> resumption.
+            handle svkt_awaited() const noexcept { return h; }
         };
         return A{h_};
     }

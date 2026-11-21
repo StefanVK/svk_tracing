@@ -334,7 +334,8 @@ struct Context {
     std::atomic<uint64_t> track{0};
     OpenEntry* open = nullptr;
     uint32_t open_cap = 0;
-    // Fibers: flow id of a pending wake-up (coro::note_wake), consumed by the next resumption.
+    // Fibers: the pending flow, ended by the next entry (0 = none). Begun by coro::note_wake() or by a
+    // TracedPromise (creation, await, suspension: coro.cpp); a note_wake() while it is pending adds a step.
     std::atomic<uint64_t> wake_flow{0};
 };
 
@@ -833,6 +834,9 @@ inline uint64_t fiber_track_id(uint64_t track) noexcept { return (track >> kFibe
 // (never 0 once initialized; the overflow loc when the table is full), 0 before init().
 uint32_t register_loc(const char* name, const char* function, const char* file, uint32_t line, uint32_t color,
                       uint8_t level) noexcept;
+// The same for a caller that holds g.locs.mu (coro.cpp: a coroutine site and its location are made together).
+uint32_t register_loc_nolock(Global& g, const char* name, const char* function, const char* file, uint32_t line,
+                             uint32_t color, uint8_t level) noexcept;
 bool get_loc(const Global& g, uint32_t id, LocEntry& out) noexcept;
 
 // ---- misc ----

@@ -16,9 +16,13 @@
 #include <exception>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
+#include <source_location>
 #include <stdexcept>
+#include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace svkt_test;
@@ -140,6 +144,7 @@ public:
             void await_resume() const {
                 if (h.promise().ex) std::rethrow_exception(h.promise().ex);
             }
+            handle svkt_awaited() const noexcept { return h; }  // await flow through the child's completion
         };
         return A{h_};
     }
@@ -226,6 +231,42 @@ std::vector<const Zone*> zones_named(const File& f, const std::string& n) {
 bool is_fiber(const File& f, uint64_t track) {
     auto it = f.tracks.find(track);
     return it != f.tracks.end() && it->second.kind == static_cast<uint8_t>(proto::TrackKind::Fiber);
+}
+
+// The points of one flow id (standalone Flow records).
+struct FlowChain {
+    const FlowRec* begin = nullptr;
+    const FlowRec* end = nullptr;
+    std::vector<const FlowRec*> steps;
+    int begins = 0, ends = 0;
+};
+std::map<uint64_t, FlowChain> flow_chains(const File& f) {
+    std::map<uint64_t, FlowChain> m;
+    for (const auto& fl : f.flows) {
+        FlowChain& c = m[fl.id];
+        if (fl.phase == 1) {
+            c.begin = &fl;
+            ++c.begins;
+        } else if (fl.phase == 3) {
+            c.end = &fl;
+            ++c.ends;
+        } else {
+            c.steps.push_back(&fl);
+        }
+    }
+    return m;
+}
+
+// The zone on `track` at `depth` whose interval contains t (what a flow point binds to).
+const Zone* zone_at(const File& f, uint64_t track, uint16_t depth, uint64_t t) {
+    for (const auto& z : f.zones)
+        if (z.track == track && z.depth == depth && z.t0 <= t && t <= z.t1) return &z;
+    return nullptr;
+}
+// Name of the zone a flow point is bound to ("" if none).
+std::string bound_zone(const File& f, const FlowRec* p) {
+    const Zone* z = p ? zone_at(f, p->track, p->depth, p->t) : nullptr;
+    return z ? f.name_of(*z) : std::string();
 }
 
 // ---------------------------------------------------------------------------------------
@@ -381,20 +422,39 @@ TEST_CASE("traced coroutines hop threads: zones on fiber tracks, slices, waker f
             CHECK(s.depth == 1);
         }
     CHECK(worker_slices > 0);
-    // waker flows: begin on the poster (thread), end on the resumed fiber
-    std::map<uint64_t, std::pair<int, int>> flows;
-    for (const auto& fl : f.flows) {
-        if (fl.phase == 1) {
-            ++flows[fl.id].first;
-            CHECK_FALSE(is_fiber(f, fl.track));
-        } else if (fl.phase == 3) {
-            ++flows[fl.id].second;
-            CHECK(is_fiber(f, fl.track));
+    // Flows. Every flow ends on a fiber (at an entry). Begun on a thread: the waker flows (poster -> resumed
+    // fiber, one per hop of a hopper and one for its child) and the creation flows of the hoppers (main thread ->
+    // first slice). Begun on a hopper's fiber: the creation flow of its child and its await flow, which has a
+    // step on the child's fiber (the child's completion).
+    const auto chains = flow_chains(f);
+    size_t from_thread = 0, child_created = 0, awaited = 0;
+    for (const auto& kv : chains) {
+        const FlowChain& c = kv.second;
+        if (c.begin) CHECK(c.end);  // everything completed: no arrow without an end
+        if (!c.begin || !c.end) continue;
+        CHECK(is_fiber(f, c.end->track));
+        if (!is_fiber(f, c.begin->track)) {
+            ++from_thread;
+            CHECK(c.steps.empty());
+        } else if (c.steps.empty()) {
+            // child created inside the hopper
+            CHECK(hopper_tracks.count(c.begin->track) == 1);
+            CHECK(f.tracks.at(c.end->track).parent == c.begin->track);
+            ++child_created;
+        } else {
+            // hopper awaits its child: co_await -> child's completion -> hopper's resumption
+            REQUIRE(c.steps.size() == 1);
+            CHECK(hopper_tracks.count(c.begin->track) == 1);
+            CHECK(c.end->track == c.begin->track);
+            CHECK(f.tracks.at(c.steps[0]->track).parent == c.begin->track);
+            CHECK(c.begin->t <= c.steps[0]->t);
+            CHECK(c.steps[0]->t <= c.end->t);
+            ++awaited;
         }
     }
-    size_t matched = 0;
-    for (const auto& kv : flows) matched += kv.second.first == 1 && kv.second.second == 1;
-    CHECK(matched >= static_cast<size_t>(kTasks * kHops));
+    CHECK(from_thread == static_cast<size_t>(kTasks * (kHops + 1) + kTasks + kTasks));
+    CHECK(child_created == static_cast<size_t>(kTasks));
+    CHECK(awaited == static_cast<size_t>(kTasks));
 }
 
 TEST_CASE("inline resumption, await_suspend returning false or throwing, ready and lvalue awaiters") {
@@ -791,7 +851,8 @@ TEST_CASE("TracedPromise compiled out (SVKT_ENABLED=0 / SVKT_MIN_COMPILE_LEVEL >
     std::vector<int> got;
     {
         OffGen g = off_gen(3, &track);
-        svkt::coro::note_wake(g.h);  // no-op
+        svkt::coro::note_wake(g.h);                                    // no-op
+        g.h.promise().svkt_set_site(std::source_location::current());  // no-op
         while (g.next()) {
             got.push_back(g.h.promise().value);
             CHECK(svkt::stats().fibers == s0.fibers);
@@ -805,4 +866,473 @@ TEST_CASE("TracedPromise compiled out (SVKT_ENABLED=0 / SVKT_MIN_COMPILE_LEVEL >
     CHECK(svkt::detail::current_slot()->fiber_next == fiber_ids0);  // no fiber id taken
     CHECK(s1.fibers == s0.fibers);
     CHECK(s1.events_written - s0.events_written == 3);  // only the 3 ordinary zones
+}
+
+// ---------------------------------------------------------------------------------------
+// Coroutine sites (svkt_set_site) and the flows of TracedPromise (creation, await, suspension)
+// ---------------------------------------------------------------------------------------
+// A named namespace: the coroutine functions below are recognised by their qualified names.
+namespace sitetest {
+
+struct Defaults {
+    static constexpr bool site = true, create = true, await = true, suspend = false;
+};
+struct NoSite : Defaults {
+    static constexpr bool site = false;
+};
+struct NoFlows : Defaults {
+    static constexpr bool create = false, await = false;
+};
+struct SuspendFlows : Defaults {
+    static constexpr bool suspend = true;
+};
+
+// One promise type for every coroutine function, like a generic task type of an application: the coroutine's
+// source location names its fiber, and the awaiter names the coroutine it waits for.
+template <class O>
+class FTask {
+public:
+    struct promise_type : TracedPromise<promise_type> {
+        static constexpr const char* svkt_name = "ftask";
+        static constexpr bool svkt_flow_create = O::create;
+        static constexpr bool svkt_flow_await = O::await;
+        static constexpr bool svkt_flow_suspend = O::suspend;
+        std::coroutine_handle<> continuation;
+        FTask get_return_object(std::source_location loc = std::source_location::current()) {
+            if constexpr (O::site) this->svkt_set_site(loc);
+            else (void)loc;
+            return FTask(std::coroutine_handle<promise_type>::from_promise(*this));
+        }
+        void return_void() noexcept {}
+        void unhandled_exception() noexcept { std::terminate(); }
+        struct Final {
+            bool await_ready() const noexcept { return false; }
+            std::coroutine_handle<> await_suspend(std::coroutine_handle<promise_type> h) noexcept {
+                auto c = h.promise().continuation;
+                return c ? c : std::noop_coroutine();
+            }
+            void await_resume() const noexcept {}
+        };
+        Final svkt_final_suspend() noexcept { return {}; }
+    };
+    using handle = std::coroutine_handle<promise_type>;
+    explicit FTask(handle h) : h_(h) {}
+    FTask(FTask&& o) noexcept : h_(std::exchange(o.h_, {})) {}
+    FTask& operator=(FTask&&) = delete;
+    ~FTask() {
+        if (h_) h_.destroy();
+    }
+    auto operator co_await() && noexcept {
+        struct A {
+            handle h;
+            bool await_ready() const noexcept { return !h || h.done(); }
+            std::coroutine_handle<> await_suspend(std::coroutine_handle<> c) noexcept {
+                h.promise().continuation = c;
+                return h;
+            }
+            void await_resume() const noexcept {}
+            handle svkt_awaited() const noexcept { return h; }
+        };
+        return A{h_};
+    }
+    handle get() const { return h_; }
+    void start() { h_.resume(); }
+
+private:
+    handle h_;
+};
+
+using T = FTask<Defaults>;
+
+// Whether this compiler evaluates a defaulted std::source_location argument of get_return_object() in the
+// coroutine (coro.hpp lists what was measured). Where it does not, svkt_set_site() changes nothing.
+struct Probe {
+    struct promise_type {
+        const char* fn = "";
+        Probe get_return_object(std::source_location loc = std::source_location::current()) {
+            return Probe{loc.function_name()};
+        }
+        std::suspend_never initial_suspend() noexcept { return {}; }
+        std::suspend_never final_suspend() noexcept { return {}; }
+        void return_void() noexcept {}
+        void unhandled_exception() noexcept { std::terminate(); }
+    };
+    std::string fn;
+};
+Probe probe_coro() { co_return; }
+bool sites_supported() { return probe_coro().fn.find("probe_coro") != std::string::npos; }
+
+T alpha(uint64_t* track) {
+    *track = svkt::detail::current_track();
+    co_return;
+}
+struct Owner {
+    T member(uint64_t* track, int) {
+        *track = svkt::detail::current_track();
+        co_return;
+    }
+};
+T renamed(uint64_t* track) {
+    co_await svkt::coro::rename{"renamed 7"};
+    *track = svkt::detail::current_track();
+}
+FTask<NoSite> plain(uint64_t* track) {
+    *track = svkt::detail::current_track();
+    co_return;
+}
+
+T flow_child(Pool& pool, uint64_t* track) {
+    *track = svkt::detail::current_track();
+    SVKT_ZONE("fc_work");
+    co_await pool.schedule();
+}
+T flow_parent(Pool& pool, uint64_t* track, uint64_t* child_track, std::atomic<bool>* done) {
+    *track = svkt::detail::current_track();
+    std::optional<T> child;
+    {
+        SVKT_ZONE("fp_create");
+        child.emplace(flow_child(pool, child_track));
+    }
+    {
+        SVKT_ZONE("fp_await");
+        co_await std::move(*child);
+    }
+    done->store(true);
+}
+
+FTask<SuspendFlows> waits_twice(Event& e, uint64_t* track) {
+    *track = svkt::detail::current_track();
+    SVKT_ZONE("sw_zone");
+    co_await e;
+    co_await e;
+}
+
+// A wake-up noted while the coroutine is still running (the handle was known before the co_await).
+FTask<SuspendFlows> noted_early(Event& e, uint64_t* track, FTask<SuspendFlows>::handle* self) {
+    *track = svkt::detail::current_track();
+    SVKT_ZONE("ne_zone");
+    svkt::coro::note_wake(*self);
+    co_await e;
+}
+
+// Names the coroutine it waits for but never suspends (await_suspend returns false).
+struct Peek {
+    T::handle h;
+    bool await_ready() const noexcept { return false; }
+    bool await_suspend(std::coroutine_handle<>) const noexcept { return false; }
+    void await_resume() const noexcept {}
+    T::handle svkt_awaited() const noexcept { return h; }
+};
+T peeker(T::handle other, uint64_t* track) {
+    *track = svkt::detail::current_track();
+    SVKT_ZONE("pk_zone");
+    co_await Peek{other};
+}
+
+FTask<NoFlows> quiet_child() { co_return; }
+FTask<NoFlows> quiet_parent(uint64_t* track) {
+    *track = svkt::detail::current_track();
+    SVKT_ZONE("quiet_zone");
+    co_await quiet_child();
+}
+
+}  // namespace sitetest
+
+namespace {
+const Zone* lifetime_zone(const File& f, uint64_t track) {
+    for (const auto& z : f.zones)
+        if (z.track == track && z.depth == 0) return &z;
+    return nullptr;
+}
+bool ends_with(const std::string& s, const std::string& tail) {
+    return s.size() >= tail.size() && s.compare(s.size() - tail.size(), tail.size(), tail) == 0;
+}
+}  // namespace
+
+TEST_CASE("coroutine sites: fiber and lifetime zone named after the coroutine function") {
+    ensure_init();
+    const bool sites = sitetest::sites_supported();
+    MESSAGE("std::source_location in get_return_object() names the coroutine: " << sites);
+#if defined(_MSC_VER) || (defined(__GNUC__) && !defined(__clang__))
+    CHECK(sites);  // MSVC 19.3x / 19.5x and g++ 11+ do
+#endif
+    uint64_t ta = 0, ta2 = 0, tm = 0, tr = 0, tp = 0;
+    {
+        auto a = sitetest::alpha(&ta);
+        a.start();
+        auto a2 = sitetest::alpha(&ta2);
+        a2.start();
+        sitetest::Owner owner;
+        auto m = owner.member(&tm, 3);
+        m.start();
+        auto r = sitetest::renamed(&tr);
+        r.start();
+        auto p = sitetest::plain(&tp);
+        p.start();
+        CHECK(a.get().done());
+        CHECK(p.get().done());
+    }
+    File f = save_and_load("coro_site.svkt");
+    for (const auto& e : f.errors) FAIL_CHECK(e);
+    CHECK(f.undefined_refs == 0);
+    for (uint64_t t : {ta, ta2, tm, tr, tp}) REQUIRE(is_fiber(f, t));
+    const Zone* za = lifetime_zone(f, ta);
+    const Zone* za2 = lifetime_zone(f, ta2);
+    const Zone* zm = lifetime_zone(f, tm);
+    const Zone* zr = lifetime_zone(f, tr);
+    const Zone* zp = lifetime_zone(f, tp);
+    REQUIRE(za);
+    REQUIRE(za2);
+    REQUIRE(zm);
+    REQUIRE(zr);
+    REQUIRE(zp);
+    // without a site: the promise type's name, the shared location
+    CHECK(f.tracks.at(tp).name == "ftask");
+    CHECK(f.name_of(*zp) == "ftask");
+    CHECK(f.loc_name(zp->loc) == "coroutine");
+    if (!sites) {
+        // svkt_set_site() changed nothing
+        CHECK(f.tracks.at(ta).name == "ftask");
+        CHECK(za->loc == zp->loc);
+        return;
+    }
+    // track and lifetime zone: the short function name; the zone's location: the signature
+    CHECK(f.tracks.at(ta).name == "sitetest::alpha");
+    CHECK(f.tracks.at(ta2).name == "sitetest::alpha");
+    CHECK(f.tracks.at(tm).name == "sitetest::Owner::member");
+    CHECK(f.name_of(*za) == "sitetest::alpha");
+    CHECK(za->name_id == 0);  // from the location, no runtime name
+    CHECK(f.name_of(*zm) == "sitetest::Owner::member");
+    REQUIRE(f.locs.count(za->loc) == 1);
+    REQUIRE(f.locs.count(zm->loc) == 1);
+    const LocDef& la = f.locs.at(za->loc);
+    const LocDef& lm = f.locs.at(zm->loc);
+    CHECK(f.str(la.function).find("sitetest::alpha(") != std::string::npos);
+    // the whole signature: a return type comes first (g++ spells it with the alias, "sitetest::T")
+    CHECK(f.str(la.function).rfind("sitetest::alpha", 0) != 0);
+    CHECK(f.str(lm.function).find("sitetest::Owner::member(") != std::string::npos);
+    CHECK(la.level == static_cast<uint8_t>(svkt::Level::Normal));
+    // one location per coroutine function
+    CHECK(za2->loc == za->loc);
+    CHECK(zm->loc != za->loc);
+    CHECK(zp->loc != za->loc);
+    // file and line where the compiler reports them
+    const std::string file = f.str(la.file);
+    MESSAGE("site of sitetest::alpha: '" << file << "' line " << la.line);
+#if (defined(__GNUC__) && !defined(__clang__)) || (defined(_MSC_VER) && _MSC_VER >= 1952)
+    CHECK_FALSE(file.empty());
+#endif
+    if (!file.empty()) {
+        CHECK(ends_with(file, "test_coro.cpp"));
+        CHECK(la.line > 0);
+        CHECK(lm.line > la.line);  // Owner::member is defined below alpha
+    }
+    // a runtime rename wins for the names; the location stays the function's
+    CHECK(f.tracks.at(tr).name == "renamed 7");
+    CHECK(f.name_of(*zr) == "renamed 7");
+    CHECK(f.str(f.locs.at(zr->loc).function).find("sitetest::renamed(") != std::string::npos);
+}
+
+TEST_CASE("TracedPromise flows: creation, await through the awaited coroutine's completion") {
+    ensure_init();
+    svkt::register_thread("flow main");
+    const uint64_t main_track = svkt::detail::current_track();
+    uint64_t parent_track = 0, child_track = 0;
+    std::atomic<bool> done{false};
+    std::optional<sitetest::T> parent;
+    {
+        Pool pool(2);
+        {
+            SVKT_ZONE("flow_spawn");
+            parent.emplace(sitetest::flow_parent(pool, &parent_track, &child_track, &done));
+        }
+        {
+            SVKT_ZONE("flow_start");
+            parent->start();  // runs until the child hops to the pool
+        }
+        for (int i = 0; i < 2000 && !done; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        REQUIRE(done.load());
+    }  // pool threads joined: the parent is at its final suspend point
+    parent.reset();
+    // creator -> waker -> first slice: a lazy coroutine created here, noted by another thread, started here
+    uint64_t lazy_track = 0, waker_track = 0;
+    {
+        std::optional<sitetest::T> lazy;
+        {
+            SVKT_ZONE("cw_create");
+            lazy.emplace(sitetest::alpha(&lazy_track));
+        }
+        std::thread([&] {
+            svkt::register_thread("flow waker");
+            waker_track = svkt::detail::current_track();
+            SVKT_ZONE("cw_wake");
+            svkt::coro::note_wake(lazy->get());
+        }).join();
+        lazy->start();
+    }
+    File f = save_and_load("coro_flows.svkt");
+    for (const auto& e : f.errors) FAIL_CHECK(e);
+    REQUIRE(is_fiber(f, parent_track));
+    REQUIRE(is_fiber(f, child_track));
+    REQUIRE(is_fiber(f, lazy_track));
+    CHECK(f.tracks.at(child_track).parent == parent_track);
+
+    const FlowChain* parent_created = nullptr;
+    const FlowChain* child_created = nullptr;
+    const FlowChain* awaited = nullptr;
+    const FlowChain* child_woken = nullptr;
+    const FlowChain* lazy_created = nullptr;
+    const auto chains = flow_chains(f);
+    for (const auto& kv : chains) {
+        const FlowChain& c = kv.second;
+        if (!c.begin || !c.end) continue;
+        CHECK(c.begins == 1);
+        CHECK(c.ends == 1);
+        if (c.end->track == parent_track && c.begin->track == main_track) parent_created = &c;
+        else if (c.end->track == parent_track && c.begin->track == parent_track) awaited = &c;
+        else if (c.end->track == child_track && c.begin->track == parent_track) child_created = &c;
+        else if (c.end->track == child_track) child_woken = &c;
+        else if (c.end->track == lazy_track) lazy_created = &c;
+    }
+    // the parent: created in "flow_spawn" on the main thread, first slice in its lifetime zone
+    REQUIRE(parent_created);
+    CHECK(parent_created->steps.empty());
+    CHECK(bound_zone(f, parent_created->begin) == "flow_spawn");
+    CHECK(parent_created->end->depth == 0);
+    CHECK(zone_at(f, parent_track, 0, parent_created->end->t) == lifetime_zone(f, parent_track));
+    // the child: created by the parent in "fp_create"
+    REQUIRE(child_created);
+    CHECK(child_created->steps.empty());
+    CHECK(bound_zone(f, child_created->begin) == "fp_create");
+    CHECK(child_created->end->depth == 0);
+    // the await: co_await in "fp_await" -> the child's completion (in its lifetime zone) -> the resumption, in
+    // "fp_await" again
+    REQUIRE(awaited);
+    REQUIRE(awaited->steps.size() == 1);
+    CHECK(bound_zone(f, awaited->begin) == "fp_await");
+    CHECK(awaited->steps[0]->track == child_track);
+    CHECK(awaited->steps[0]->depth == 0);
+    CHECK(zone_at(f, child_track, 0, awaited->steps[0]->t) == lifetime_zone(f, child_track));
+    CHECK(bound_zone(f, awaited->end) == "fp_await");
+    CHECK(awaited->begin->t <= awaited->steps[0]->t);
+    CHECK(awaited->steps[0]->t <= awaited->end->t);
+    // the child's hop: an arrow of its own from the posting thread (no flow was pending in the child)
+    REQUIRE(child_woken);
+    CHECK_FALSE(is_fiber(f, child_woken->begin->track));
+    CHECK(child_woken->steps.empty());
+    // creator -> waker -> first slice
+    REQUIRE(lazy_created);
+    CHECK(lazy_created->begin->track == main_track);
+    CHECK(bound_zone(f, lazy_created->begin) == "cw_create");
+    REQUIRE(lazy_created->steps.size() == 1);
+    CHECK(lazy_created->steps[0]->track == waker_track);
+    CHECK(bound_zone(f, lazy_created->steps[0]) == "cw_wake");
+    CHECK(lazy_created->end->depth == 0);
+}
+
+TEST_CASE("TracedPromise flows: suspension flows (opt-in) and the switches") {
+    ensure_init();
+    svkt::register_thread("flow main 2");
+    const uint64_t main_track = svkt::detail::current_track();
+    Event ev;
+    uint64_t waits_track = 0, quiet_track = 0;
+    {
+        auto w = sitetest::waits_twice(ev, &waits_track);
+        w.start();  // suspends at the first co_await
+        REQUIRE(ev.waiter);
+        std::exchange(ev.waiter, {}).resume();  // resumed without a note: the arrow stays on the fiber
+        REQUIRE(ev.waiter);
+        {
+            SVKT_ZONE("sw_wake");
+            svkt::coro::note_wake(w.get());  // the waker becomes a step
+        }
+        std::exchange(ev.waiter, {}).resume();
+        CHECK(w.get().done());
+    }
+    {
+        SVKT_ZONE("quiet_all");
+        auto q = sitetest::quiet_parent(&quiet_track);
+        q.start();
+        CHECK(q.get().done());
+    }
+    // a wake-up noted before the coroutine suspends: the suspension joins that flow instead of beginning one
+    uint64_t early_track = 0;
+    {
+        Event ev2;
+        sitetest::FTask<sitetest::SuspendFlows>::handle self;
+        auto n = sitetest::noted_early(ev2, &early_track, &self);
+        self = n.get();
+        n.start();
+        REQUIRE(ev2.waiter);
+        std::exchange(ev2.waiter, {}).resume();
+        CHECK(n.get().done());
+    }
+    // a wait that is over before the awaited coroutine completes: its completion is no step of the flow
+    uint64_t peeker_track = 0, peeked_track = 0;
+    {
+        auto other = sitetest::alpha(&peeked_track);
+        auto p = sitetest::peeker(other.get(), &peeker_track);
+        p.start();  // co_await Peek: begins the await flow, does not suspend
+        CHECK(p.get().done());
+        other.start();  // completes afterwards
+        CHECK(other.get().done());
+    }
+    File f = save_and_load("coro_flows2.svkt");
+    for (const auto& e : f.errors) FAIL_CHECK(e);
+    REQUIRE(is_fiber(f, waits_track));
+    REQUIRE(is_fiber(f, quiet_track));
+    REQUIRE(is_fiber(f, early_track));
+    REQUIRE(is_fiber(f, peeker_track));
+    REQUIRE(is_fiber(f, peeked_track));
+    size_t early = 0, peeks = 0;
+    for (const auto& kv : flow_chains(f)) {
+        const FlowChain& c = kv.second;
+        for (const FlowRec* s : c.steps) CHECK(s->track != peeked_track);  // no "done" step of the peeked coroutine
+        if (!c.begin) continue;
+        if (c.begin->track == early_track) {
+            // begun by the note inside the coroutine, a step at the suspension point, ended by the resumption
+            ++early;
+            CHECK(c.begins == 1);
+            REQUIRE(c.steps.size() == 1);
+            CHECK(c.steps[0]->track == early_track);
+            CHECK(bound_zone(f, c.steps[0]) == "ne_zone");
+            REQUIRE(c.end);
+            CHECK(c.end->track == early_track);
+        } else if (c.begin->track == peeker_track) {
+            ++peeks;
+            CHECK(bound_zone(f, c.begin) == "pk_zone");
+            CHECK(c.steps.empty());
+            REQUIRE(c.end);
+            CHECK(bound_zone(f, c.end) == "pk_zone");
+        }
+    }
+    CHECK(early == 1);
+    CHECK(peeks == 1);
+    size_t plain = 0, with_waker = 0;
+    for (const auto& kv : flow_chains(f)) {
+        const FlowChain& c = kv.second;
+        if (!c.begin || c.begin->track != waits_track) continue;
+        REQUIRE(c.end);
+        CHECK(c.end->track == waits_track);
+        CHECK(bound_zone(f, c.begin) == "sw_zone");
+        CHECK(bound_zone(f, c.end) == "sw_zone");
+        CHECK(c.begin->t <= c.end->t);
+        if (c.steps.empty()) {
+            ++plain;
+        } else {
+            REQUIRE(c.steps.size() == 1);
+            CHECK(c.steps[0]->track == main_track);
+            CHECK(bound_zone(f, c.steps[0]) == "sw_wake");
+            ++with_waker;
+        }
+    }
+    CHECK(plain == 1);
+    CHECK(with_waker == 1);
+    // svkt_flow_create = false, svkt_flow_await = false: a parent awaiting its child records no flow at all
+    const Zone* all = nullptr;
+    for (const auto& z : f.zones)
+        if (f.name_of(z) == "quiet_all") all = &z;
+    REQUIRE(all);
+    REQUIRE(zones_named(f, "quiet_zone").size() == 1);
+    for (const auto& fl : f.flows) CHECK_FALSE((fl.t >= all->t0 && fl.t <= all->t1));
 }

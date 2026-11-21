@@ -63,6 +63,14 @@ and `ERROR: LeakSanitizer` in the log.
 * `fm_cost` (per fiber): create+destroy without records 39 ns; +1 fiber zone ~95-110 ns
   (includes the FiberEnd record); TracedPromise ~200-230 ns; full table 23 ns; nearly full
   ~1.1-1.6 us.
+  2026-11-21 (Windows, MSVC 19.52, pinned, idle, 3 runs of 7 x 2e6): the TracedPromise
+  coroutines are no longer inlined into the loop, because MSVC elided the frame allocation of
+  some variants only (about 50 ns), so these numbers include the frame allocation and are not
+  comparable with the line above: without the creation flow 291-300 ns (the code as it was
+  before: 225-231 ns with the allocation elided), with the creation flow (default) 343-351 ns
+  (+50-55 ns: one flow id, two Flow records), also named by `svkt_set_site()` 370-383 ns
+  (+25-30 ns: site lookup 6 ns, fiber rename 17 ns). An await flow costs about as much as a
+  creation flow plus one record (not measured separately).
 * `svkt_switch_latency` (in-tree): 4 writers, holder takes the pool lock 50 ms every 200 ms:
   HEAD (round 4) max event 63.7 ms, 74 events > 1 ms; round 5 max 0.7-5 ms, <= 2 events
   > 1 ms, on-CPU time of the worst event 11 us (the rest is OS preemption), at the price of

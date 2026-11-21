@@ -167,6 +167,17 @@ TEST_CASE("fiber names: short name and group key") {
     CHECK(fiber_short_name("bool Foo::operator<(const Foo&) const") == "Foo::operator<");
     CHECK(fiber_short_name("Task<void> run()") == "run");
     CHECK(fiber_short_name("Task<int>* ns::make(int)") == "ns::make");
+    // Lambdas: MSVC numbers them, g++ appends a marker to the function around them (kept, so that the lambda is not
+    // named like that function).
+    CHECK(fiber_short_name("struct Task __cdecl main::<lambda_1>::operator ()(int) const") ==
+          "main::<lambda_1>::operator ()");
+    CHECK(fiber_short_name("Net::Session::run(int)::<lambda(std::vector<int>)>") ==
+          "Net::Session::run(int)::<lambda(std::vector<int>)>");
+    CHECK(fiber_short_name("Task<void> run()::<lambda()>::<lambda(int)>") == "run()::<lambda()>::<lambda(int)>");
+    // A short name is left alone (the client names TracedPromise coroutines with it).
+    for (const char* n : {"Net::GatewayClient::fetchJson", "ns::f<std::vector<int> >", "Foo::operator()",
+                          "main::<lambda_1>::operator ()", "run()::<lambda()>::<lambda(int)>"})
+        CHECK(fiber_short_name(n) == n);
     // Cut off by the producer's 47-byte fiber name limit: a return type and a qualified name are still recognised.
     CHECK(fiber_short_name("async::Task<bool> Media::PreviewRenderer::rende") == "Media::PreviewRenderer::rende");
     CHECK(fiber_short_name("async::Task<std::vector<std::pair<int, std::str") ==
