@@ -157,7 +157,7 @@ svkt::export_chrome_json("run.json");                        // Perfetto / chrom
   (the awaiter names the awaited coroutine with `svkt_awaited()`), and from the thread that
   woke it (`svkt::coro::note_wake`). With one promise type for many coroutine functions
   (`Task<T>`), `svkt_set_site(std::source_location)` names each coroutine after its
-  function. See [include/svkt/coro.hpp](include/svkt/coro.hpp) and
+  function (a lambda as `fn::<lambda:LINE>` with g++ and clang). See [include/svkt/coro.hpp](include/svkt/coro.hpp) and
   [examples/coroutines.cpp](examples/coroutines.cpp).
 * **Across processes**: pass the flow id in your own IPC message; `flow_begin` in one
   process and `flow_step`/`flow_end` in another become one arrow chain

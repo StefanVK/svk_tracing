@@ -196,6 +196,17 @@ Final tree = the working tree after both fix rounds (79 files), committed unchan
     under parallel load, not repeated: test_unit 'ServiceTimer: sub-millisecond waits' (430
     ms against a 120 ms gate), one `svkt_client_pool_tests` run in 38, one `svkt_viewer_tests` run
     in 16.
+20. **g++ 13.3 does not compile the `svkt_set_site()` pattern at `-O0`** (found 2026-11-21, not
+    caused by a change of ours: the compiler rejects the pattern itself). A
+    `get_return_object(std::source_location loc = std::source_location::current())` on a promise,
+    as `coro.hpp` documents it, fails with `cc1plus: error: taking address of an immediate
+    function 'static consteval std::source_location std::source_location::current(...)'` (no
+    line given) for every coroutine of that promise type. Measured with a 15-line file including
+    only `svkt/coro.hpp`: g++ 13.3.0 (Ubuntu 24.04) fails at `-O0` and compiles at `-Og`, `-O1`,
+    `-O2`; g++ 11.4 and 12.3 (Ubuntu 22.04) and clang 18.1.3 compile at `-O0`. Not measured:
+    g++ 14 and later, whether a GCC bug report exists, a workaround. CI did not see it because
+    every Linux build is Release. Until solved: an application built with g++ 13 at `-O0` has to
+    use `-Og` or leave `svkt_set_site()` out of that build.
 
 ## 2. Open decisions for the user
 
@@ -507,6 +518,65 @@ and 24 of 25 tests passed, the failure being `reader_cli_smoke`, since fixed, se
 log).
 
 ## 6. Change log, newest first
+
+### 2026-11-21: coroutine names, whole name on the lifetime zone, lambdas as `fn::<lambda:LINE>`
+
+Found by the application that ported its generic task type to `TracedPromise` sites: about 45 of
+114 coroutine names in one of its traces got worse than with its own naming. Two causes, both in
+svkt.
+
+* **Names longer than 47 bytes.** The fiber name and the lifetime zone's name were both the short
+  function name cut to the 47 bytes of a fiber-table entry, so two functions of one class that
+  share those bytes had the same name everywhere and formed one fiber group in the viewer. The
+  lifetime zone's location is now registered under the whole name (up to 255 bytes, once per
+  coroutine function); the fiber keeps the first 47 bytes. The viewer already took a fiber's name
+  from its lifetime zone when the track name is the beginning of it (made for applications that
+  name the zone themselves), so it needed no change for this. No protocol change, no larger
+  fiber table, nothing added per coroutine. The `svkt` CLI and the Chrome JSON export still show
+  the 47-byte track name.
+* **Lambdas** (`svkt::coroutine_name` in `func_name.hpp`, DESIGN 1.8 "Coroutine sites"). With g++
+  and clang a lambda coroutine is now named `fn::<lambda:LINE>` after the function around it.
+  Before, the compiler's text was kept: it repeats that function's parameter list in front of
+  the lambda's part (so the part that matters was cut off first, and the viewer then named the
+  lambda like the function), clang prints the same text for every lambda of a function, and g++
+  puts a mangled coroutine-frame name into a generic lambda's. The line is the lambda's first
+  (clang) or last (g++) line. MSVC's text stays (`fn::<lambda_1>::operator ()`): it has no
+  parameter list and numbers the lambdas, and its lines are not usable (none with 19.38; in a
+  function template 19.52 reports the template's first line for the function and its lambdas).
+  The viewer's fiber group key keeps the line (it replaces other standalone numbers with `#`),
+  so each lambda is a group.
+* What each compiler prints was measured with a probe (plain, member, call operator, template,
+  unnamed namespace; lambdas in each, nested, generic, mutable, at namespace scope): the texts
+  are the `static_assert`s in `func_name.hpp`. A function that takes a lambda or is instantiated
+  with one is not taken for a lambda (marker only outside brackets).
+* **This changes names in new traces** of g++ / clang producers that use `svkt_set_site()`:
+  lambda coroutines, and the lifetime zone of any function with a short name over 47 bytes.
+  Existing traces show as before.
+* Limits: two lambdas on one line of one function share a name; nested lambdas are named after
+  the outermost function (the line tells them apart); names an application sets itself from
+  `__PRETTY_FUNCTION__` (no `svkt_set_site()`) keep the compiler's spelling, because the viewer
+  has no line for them; a runtime rename (`co_await rename{...}`) is still cut to 47 bytes in
+  the zone too.
+* Tests: `test_coro.cpp` "coroutine sites" has two member coroutines sharing 52 bytes (zone names
+  whole and different, track names the same 47 bytes) and two lambdas with the same parameters in
+  one function (names by line with g++ / clang, MSVC's numbering otherwise);
+  `test_viewer.cpp` the group key and that the viewer leaves such a name alone.
+* Verified on the working tree (which also held the viewer change of the entry below, committed
+  just before): Windows 11, MSVC 19.52, `build/vs2026`: the changed objects rebuilt with 0 warnings
+  outside `_deps`, `svkt_client_coro_tests` 10/10, `svkt_viewer_tests` 41/41. Docker image
+  rebuilt, `docker/ci.sh` with g++ 13.3 and with clang 18.1.3, one run each, machine otherwise
+  idle: warning-clean, ctest 25/25, Python 117 tests OK (2 skipped), viewer selftest PASS, `CI
+  OK`. VS 2022 (MSVC 19.38), `src/client` + `tests/client` only: no warning outside `_deps`,
+  `svkt_client_coro_tests` 10/10 (no line there: MSVC's lambda names). The names of the probe's
+  coroutines printed with g++ 13 and clang 18 through `svkt::coroutine_name`: as intended
+  (`app::outer::<lambda:35>` / `<lambda:33>` for the same lambda). clang-format 22: nothing to
+  change.
+* Not verified: the full Windows ctest (only the two test executables that the change touches
+  ran), sanitizers, a viewer screenshot of a trace with such names (the viewer side is the
+  existing headless test of names from the lifetime zone plus the new group-key test), the
+  application's own trace.
+* Found on the way, open item 20: g++ 13.3 rejects the documented `svkt_set_site()` pattern at
+  `-O0`.
 
 ### 2026-11-21: viewer, selection mark, zone links in panels, highlight animation
 

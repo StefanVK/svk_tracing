@@ -196,6 +196,15 @@ TEST_CASE("fiber names: short name and group key") {
     CHECK(fiber_group_key("Foo::bar2(int)") == "Foo::bar2");
     CHECK(fiber_group_key("") == "(unnamed)");
     CHECK(fiber_group_key("17") == "#");
+
+    // The client's name of a lambda coroutine (g++, clang: svkt::coroutine_name) is left alone, and its line is not
+    // an id: two lambdas of one function are two groups.
+    for (const char* n : {"Net::Session::run::<lambda:31>", "Foo::operator()::<lambda:58>", "<lambda:7>"}) {
+        CHECK(fiber_short_name(n) == n);
+        CHECK(fiber_group_key(n) == n);
+    }
+    CHECK(fiber_group_key("Net::Session::run::<lambda:31>") != fiber_group_key("Net::Session::run::<lambda:34>"));
+    CHECK(fiber_group_key("conn 17 <lambda:31>") == "conn # <lambda:31>");
 }
 
 TEST_CASE("PNG encoder produces a valid stored-deflate PNG") {

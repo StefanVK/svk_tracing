@@ -953,10 +953,32 @@ exports so they never stall streaming.
   the addresses of the `source_location` strings and the line, which are never
   dereferenced after the entry was made (a module may be unloaded). No entry is made
   while the library is inactive; a full table leaves further coroutines with
-  `svkt_name` (a flag set under the mutex keeps them off the mutex afterwards). The
-  fiber name is the short name cut to the 47 bytes of a fiber name;
-  `short_function_name` accepts a lambda marker that this cut truncates, so the viewer
-  shortening the name again leaves it as it is.
+  `svkt_name` (a flag set under the mutex keeps them off the mutex afterwards).
+  **Name length.** The lifetime zone's location is registered under the whole name
+  (up to 255 bytes; made once per function on a 256-byte stack buffer); the fiber
+  gets its first 47 bytes, the size of a fiber-table entry's name. A consumer that
+  finds a fiber's name to be the beginning of its lifetime zone's name takes the
+  zone's (the viewer does, section 4 "Timeline"), so two functions that share their
+  first 47 bytes are still told apart without a larger fiber table. Consumers that
+  read only track names (`svkt` CLI, Chrome JSON) show the 47 bytes.
+  `short_function_name` accepts a lambda marker that the cut truncates, so the viewer
+  shortening a cut name again leaves it as it is.
+  **Lambdas** (`svkt::coroutine_name`, same header): a lambda coroutine as g++ or
+  clang report it is named `fn::<lambda:LINE>` after the function around it
+  (`<lambda:LINE>` at global scope) when the compiler reports a line. Their own text
+  repeats that function's parameter list in front of the lambda's part, so the part
+  that matters was the first to be cut off; clang prints the same text for every
+  lambda of a function (`f(int)::(anonymous class)::operator()(int) const`), and g++
+  for a generic lambda puts the mangled name of a coroutine frame into it. The line is
+  the lambda's first (clang) or last (g++) line; nested lambdas are named after the
+  outermost function, and two lambdas on one line share a name. MSVC's text is kept:
+  it has no parameter list and numbers the lambdas of a function
+  (`fn::<lambda_1>::operator ()`), and its lines are not usable for this (none before
+  19.5x; inside a function template the template's first line for the function and
+  every lambda in it). A lambda marker counts only outside every bracket: a function
+  that takes a lambda or is instantiated with one (g++ `[with F = main()::<lambda()>]`)
+  is not a lambda. Texts measured with g++ 13, clang 18, MSVC 19.38 and 19.52 are
+  the `static_assert`s in `func_name.hpp`.
 * Example: a small thread-pool scheduler + task type hopping threads, plus an
   example using explicit fibers with a foreign-style task type.
 * As implemented, `TracedPromise` also records one **lifetime zone** per coroutine
@@ -1199,7 +1221,9 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   the track name is a cut-off prefix of it: producers keep 47 bytes, coroutine
   wrappers name the lifetime zone in full) reduced to the qualified function name
   (return type, calling convention and parameters of a `__PRETTY_FUNCTION__` /
-  `__FUNCSIG__` dropped) with numeric ids replaced by `#` (`conn 17` → `conn #`).
+  `__FUNCSIG__` dropped) with numeric ids replaced by `#` (`conn 17` → `conn #`; not
+  the line in the client's name of a lambda coroutine, `fn::<lambda:31>`: each lambda
+  of a function is a group of its own).
   Each group is a header row with a strip of how many of its fibers are alive over
   time (maximum per pixel column); expanded, its fibers are packed by interval
   coloring of their lifetimes into as many rows as needed, so concurrent fibers never

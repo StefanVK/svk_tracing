@@ -42,10 +42,17 @@
 //    The fiber track and the lifetime zone are then named with the short function name
 //    ("Net::Gateway::fetch": svkt::short_function_name in <svkt/func_name.hpp>, the function the
 //    viewer shortens fiber names with), and the lifetime zone carries the full
-//    signature and, where the compiler reports them, file and line. What compilers report (measured):
+//    signature and, where the compiler reports them, file and line. The zone has the whole name;
+//    the fiber track its first 47 bytes (the viewer shows and groups by the zone's name then).
+//    A lambda coroutine is named after the function around it and its line, "fn::<lambda:31>",
+//    by g++ and clang (the lambda's first line with clang, its last with g++; their own text
+//    repeats the parameter list of fn, and clang's is the same for every lambda in fn), and
+//    "fn::<lambda_1>::operator ()" by MSVC, which numbers them. What compilers report (measured):
 //    g++ 11 and clang 18 function, file and line; MSVC 19.5x the same in get_return_object() but
 //    only the function in a promise constructor's default argument; MSVC 19.3x only the function;
-//    clang 15 nothing (the call is ignored and svkt_name stays). The line is the one the compiler
+//    clang 15 nothing (the call is ignored and svkt_name stays). g++ 13.3 rejects the defaulted
+//    argument at -O0 ("taking address of an immediate function"; -Og and higher, g++ 11 / 12 and
+//    clang 18 compile it: docs/STATUS.md open item 20). The line is the one the compiler
 //    assigns to the implicit call: the function's closing brace (g++, MSVC) or its name (clang).
 //    The location must not be captured in a base class or an implicit constructor: it then names
 //    the promise type. Sites are kept in a fixed table (4096 coroutine functions per process;

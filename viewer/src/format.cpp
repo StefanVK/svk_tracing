@@ -340,7 +340,10 @@ std::string fiber_group_key(std::string_view name) {
     out.reserve(s.size());
     for (size_t i = 0; i < s.size();) {
         const auto u = static_cast<unsigned char>(s[i]);
-        if (std::isdigit(u) && (i == 0 || !ident_char(s[i - 1]))) {
+        // (not the line in "fn::<lambda:31>", the client's name of a lambda coroutine: it tells the lambdas of a
+        // function apart)
+        const bool lambda_line = i >= 8 && s.compare(i - 8, 8, "<lambda:") == 0;
+        if (std::isdigit(u) && (i == 0 || !ident_char(s[i - 1])) && !lambda_line) {
             // A number that is a token of its own (decimal, or 0x hex): an id.
             size_t j = i;
             if (s[i] == '0' && i + 1 < s.size() && (s[i + 1] == 'x' || s[i + 1] == 'X')) {

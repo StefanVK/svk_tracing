@@ -153,12 +153,15 @@ const CoroSite* coro_site(const char* function, const char* file, uint32_t line)
         return nullptr;
     }
     SiteEntry& e = g_sites[g_site_count];
-    const std::string_view name = short_function_name(function);
-    const size_t n = utf8_fit(name, sizeof(e.site.name) - 1);
-    std::memcpy(e.site.name, name.data(), n);
+    // The lifetime zone is named in full (a location name has room); the fiber gets the first 47 bytes, and a
+    // consumer that finds the fiber's name to be the beginning of the zone's takes the zone's (DESIGN 1.8).
+    char full[256];
+    const size_t len = coroutine_name(function, line, full, sizeof(full) - 1);
+    full[len] = '\0';
+    const size_t n = utf8_fit(std::string_view(full, len), sizeof(e.site.name) - 1);
+    std::memcpy(e.site.name, full, n);
     e.site.name[n] = '\0';
-    const uint32_t id =
-        register_loc_nolock(*g, e.site.name, function, file, line, 0, static_cast<uint8_t>(Level::Normal));
+    const uint32_t id = register_loc_nolock(*g, full, function, file, line, 0, static_cast<uint8_t>(Level::Normal));
     // The id is preset, so the location is never registered through these pointers.
     e.site.loc.name = e.site.name;
     e.site.loc.function = "";

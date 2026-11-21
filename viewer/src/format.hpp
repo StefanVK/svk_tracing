@@ -64,7 +64,8 @@ std::vector<uint32_t> pack_intervals(const std::vector<Interval>& in, uint32_t m
 // (svkt::short_function_name).
 std::string fiber_short_name(std::string_view name);
 // Grouping key of a fiber: its short name with numeric ids replaced by '#' ("conn 17" / "conn 0x1f" -> "conn #"), so
-// that fibers running the same coroutine function or doing the same kind of work share a group.
+// that fibers running the same coroutine function or doing the same kind of work share a group. The line in the
+// client's name of a lambda coroutine ("fn::<lambda:31>") stays: each lambda of a function is a group.
 std::string fiber_group_key(std::string_view name);
 
 }  // namespace svkt::viewer

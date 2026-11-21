@@ -978,6 +978,30 @@ FTask<NoSite> plain(uint64_t* track) {
     *track = svkt::detail::current_track();
     co_return;
 }
+// Two coroutine functions whose qualified names share more than the 47 bytes of a fiber name.
+struct PreviewLibrarySource {
+    T loadFramesWithImagesInChannels(uint64_t* track) {
+        *track = svkt::detail::current_track();
+        co_return;
+    }
+    T loadFramesWithImagesForExport(uint64_t* track) {
+        *track = svkt::detail::current_track();
+        co_return;
+    }
+};
+// Two lambda coroutines of one function with the same parameters (clang prints the same text for both, g++ too
+// but for the line). Nothing is captured: the closure objects are gone before the coroutines run.
+std::pair<T, T> lambdas(uint64_t* first, uint64_t* second) {
+    auto a = [](uint64_t* track) -> T {
+        *track = svkt::detail::current_track();
+        co_return;
+    };
+    auto b = [](uint64_t* track) -> T {
+        *track = svkt::detail::current_track();
+        co_return;
+    };
+    return {a(first), b(second)};
+}
 
 T flow_child(Pool& pool, uint64_t* track) {
     *track = svkt::detail::current_track();
@@ -1054,8 +1078,16 @@ TEST_CASE("coroutine sites: fiber and lifetime zone named after the coroutine fu
 #if defined(_MSC_VER) || (defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && __clang_major__ >= 18)
     CHECK(sites);  // MSVC 19.3x / 19.5x, g++ 11+ and clang 18 do (clang 15 does not; 16 and 17 not measured)
 #endif
-    uint64_t ta = 0, ta2 = 0, tm = 0, tr = 0, tp = 0;
+    uint64_t ta = 0, ta2 = 0, tm = 0, tr = 0, tp = 0, tc = 0, te = 0, tl1 = 0, tl2 = 0;
     {
+        sitetest::PreviewLibrarySource source;
+        auto c = source.loadFramesWithImagesInChannels(&tc);
+        c.start();
+        auto e = source.loadFramesWithImagesForExport(&te);
+        e.start();
+        auto [l1, l2] = sitetest::lambdas(&tl1, &tl2);
+        l1.start();
+        l2.start();
         auto a = sitetest::alpha(&ta);
         a.start();
         auto a2 = sitetest::alpha(&ta2);
@@ -1073,7 +1105,7 @@ TEST_CASE("coroutine sites: fiber and lifetime zone named after the coroutine fu
     File f = save_and_load("coro_site.svkt");
     for (const auto& e : f.errors) FAIL_CHECK(e);
     CHECK(f.undefined_refs == 0);
-    for (uint64_t t : {ta, ta2, tm, tr, tp}) REQUIRE(is_fiber(f, t));
+    for (uint64_t t : {ta, ta2, tm, tr, tp, tc, te, tl1, tl2}) REQUIRE(is_fiber(f, t));
     const Zone* za = lifetime_zone(f, ta);
     const Zone* za2 = lifetime_zone(f, ta2);
     const Zone* zm = lifetime_zone(f, tm);
@@ -1130,6 +1162,44 @@ TEST_CASE("coroutine sites: fiber and lifetime zone named after the coroutine fu
     CHECK(f.tracks.at(tr).name == "renamed 7");
     CHECK(f.name_of(*zr) == "renamed 7");
     CHECK(f.str(f.locs.at(zr->loc).function).find("sitetest::renamed(") != std::string::npos);
+
+    // A name longer than a fiber name: the lifetime zone has all of it, the fiber its first 47 bytes. Two functions
+    // that share those bytes are told apart by their zones (the viewer names and groups fibers by them).
+    const Zone* zc = lifetime_zone(f, tc);
+    const Zone* ze = lifetime_zone(f, te);
+    REQUIRE(zc);
+    REQUIRE(ze);
+    const std::string in_channels = "sitetest::PreviewLibrarySource::loadFramesWithImagesInChannels";
+    const std::string for_export = "sitetest::PreviewLibrarySource::loadFramesWithImagesForExport";
+    CHECK(f.name_of(*zc) == in_channels);
+    CHECK(f.name_of(*ze) == for_export);
+    CHECK(zc->name_id == 0);
+    CHECK(zc->loc != ze->loc);
+    CHECK(f.tracks.at(tc).name == in_channels.substr(0, 47));
+    CHECK(f.tracks.at(te).name == f.tracks.at(tc).name);
+
+    // Lambdas. g++ and clang: named after the function around them and their line, without its parameter list
+    // (svkt::coroutine_name); MSVC numbers them itself.
+    const Zone* zl1 = lifetime_zone(f, tl1);
+    const Zone* zl2 = lifetime_zone(f, tl2);
+    REQUIRE(zl1);
+    REQUIRE(zl2);
+    const std::string n1 = f.name_of(*zl1), n2 = f.name_of(*zl2);
+    const uint32_t line1 = f.locs.at(zl1->loc).line, line2 = f.locs.at(zl2->loc).line;
+    MESSAGE("lambda coroutines: '" << n1 << "' line " << line1 << ", '" << n2 << "' line " << line2);
+    MESSAGE("  reported as: " << f.str(f.locs.at(zl1->loc).function));
+    CHECK(f.tracks.at(tl1).name == n1);
+    CHECK(f.tracks.at(tl2).name == n2);
+#if defined(_MSC_VER) && !defined(__clang__)
+    CHECK(n1 == "sitetest::lambdas::<lambda_1>::operator ()");
+    CHECK(n2 == "sitetest::lambdas::<lambda_2>::operator ()");
+#else
+    if (line1 > 0) {
+        CHECK(line1 != line2);
+        CHECK(n1 == "sitetest::lambdas::<lambda:" + std::to_string(line1) + ">");
+        CHECK(n2 == "sitetest::lambdas::<lambda:" + std::to_string(line2) + ">");
+    }
+#endif
 }
 
 TEST_CASE("TracedPromise flows: creation, await through the awaited coroutine's completion") {
