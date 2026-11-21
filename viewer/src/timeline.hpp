@@ -221,6 +221,8 @@ public:
     // Process metrics the tracing library records ("sys.*" counters, Config::metrics_interval_ms): shown under
     // their own header below the application's counters.
     static bool is_system_counter(std::string_view name) { return name.substr(0, 4) == "sys."; }
+    // What a process metric measures (for tooltips); nullptr for a name the viewer does not know.
+    static const char* system_counter_help(std::string_view name);
     bool related_busy() const;  // also while an arrangement waits for its searches
     // Advances the related searches (draw() calls it; tools may call it to finish them) and applies a pending
     // arrangement whose searches are done.

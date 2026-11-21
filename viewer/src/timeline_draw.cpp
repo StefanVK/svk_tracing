@@ -1035,8 +1035,18 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
             std::snprintf(buf, sizeof(buf), "%s .. %s", format_value(c.min_value()).c_str(),
                           format_value(c.max_value()).c_str());
             text_at(dl, x0 + fs * 1.5f, y + 3 + fs, kDimText, buf);
-            if (row_hovered())
-                ImGui::SetTooltip("%.*s\nlowest .. highest value: %s", int(cname.size()), cname.data(), buf);
+            if (row_hovered()) {
+                ImGui::BeginTooltip();
+                ImGui::TextUnformatted(cname.data(), cname.data() + cname.size());
+                if (const char* help = system_counter_help(cname)) {
+                    ImGui::PushTextWrapPos(fs * 32);
+                    ImGui::TextUnformatted(help);
+                    ImGui::PopTextWrapPos();
+                }
+                ImGui::TextDisabled("lowest .. highest value in the trace: %s", buf);
+                ImGui::TextDisabled("the plot runs from 0 to the highest value");
+                ImGui::EndTooltip();
+            }
             break;
         }
         case RowType::Lanes:  // expanded into Lane rows by draw()
@@ -1497,6 +1507,61 @@ void Timeline::draw_fiber_group(ImDrawList* dl, const Row& r, float y) {
     }
 }
 
+const char* Timeline::system_counter_help(std::string_view name) {
+    // Names as src/client/metrics.cpp records them (Windows and Linux sets).
+    struct Help {
+        std::string_view name;
+        const char* text;
+    };
+    static constexpr Help kHelp[] = {
+        {"sys.mem.working_set MiB",
+         "Working set: physical memory (RAM) the process has mapped, shared pages (DLLs, mapped files) included. "
+         "Drops when Windows trims the working set, also when the process frees nothing."},
+        {"sys.mem.private MiB",
+         "Private bytes (commit charge): memory committed for the process alone (heap, stacks, private "
+         "allocations), in RAM or in the page file. Steady growth hints at a leak."},
+        {"sys.mem.rss MiB",
+         "Resident set size: physical memory (RAM) the process has mapped, file-backed pages (executable, "
+         "libraries, mapped files) and shared memory included."},
+        {"sys.mem.anon MiB",
+         "Anonymous resident memory: heap, stacks and other private allocations held in RAM (resident minus "
+         "file-backed and shared pages). Steady growth hints at a leak."},
+        {"sys.cpu %",
+         "CPU time of all threads of the process (user + kernel) per wall time, averaged over the interval ending "
+         "at the sample: 100 = one core busy, 400 = four cores. Windows counts CPU time in clock-tick steps "
+         "(15.6 ms per thread), so short intervals read coarse."},
+        {"sys.cpu.kernel %",
+         "The part of sys.cpu spent in the kernel on behalf of the process: system calls, page faults, I/O. "
+         "100 = one core."},
+        {"sys.page_faults /s",
+         "Page faults per second, soft / minor (page already in RAM, only mapped in) and hard / major (read from "
+         "disk). Bursts follow memory touched for the first time, e.g. after large allocations."},
+        {"sys.page_faults.major /s",
+         "Major page faults per second: the page had to be read from disk (swap or a mapped file). Each one waits "
+         "for I/O; sustained values mean memory pressure or cold file mappings."},
+        {"sys.ctx_switches.voluntary /s",
+         "Voluntary context switches per second over all threads: a thread blocked (lock, condition variable, "
+         "I/O, sleep) and gave up the CPU."},
+        {"sys.ctx_switches.involuntary /s",
+         "Involuntary context switches per second over all threads: the scheduler preempted a running thread "
+         "(time slice used up, or a higher-priority thread became ready). High values: more runnable threads "
+         "than free cores."},
+        {"sys.threads", "Number of threads of the process."},
+        {"sys.handles",
+         "Open kernel handles of the process: files, events, mutexes, threads, registry keys, sockets ... Steady "
+         "growth hints at a handle leak."},
+        {"sys.io.read MiB/s",
+         "Bytes read per second. Windows: file, device and network I/O. Linux: all read() style calls, sockets "
+         "and pipes included, also when served from the page cache (not only disk reads)."},
+        {"sys.io.write MiB/s",
+         "Bytes written per second. Windows: file, device and network I/O. Linux: all write() style calls, "
+         "sockets and pipes included, also when they only reach the page cache (not only disk writes)."},
+    };
+    for (const Help& h : kHelp)
+        if (h.name == name) return h.text;
+    return nullptr;
+}
+
 void Timeline::draw_counter(ImDrawList* dl, const Row& r, float y) {
     const Stream& s = m_.stream(r.stream);
     const CounterSeries& c = s.counters()[r.track];
@@ -1517,22 +1582,22 @@ void Timeline::draw_counter(ImDrawList* dl, const Row& r, float y) {
     const float x1 = area_x0_ + area_w_;
     dl->AddLine(ImVec2(area_x0_, y + r.h - 1), ImVec2(x1, y + r.h - 1), IM_COL32(255, 255, 255, 14));
     if (bs.empty()) return;
-    // Scale over the finite values in view: a single +-inf (log(0)) or NaN sample must not blank or flatten the
-    // plot. Non-finite values are drawn at the edges (NaN at the bottom); the scale math cannot overflow even for
+    // Fixed scale from 0 to the highest value of the whole series (lowest, if below 0), not just the part in view:
+    // panning and zooming must not rescale the plot. The values in view are folded in too (samples not summarized
+    // yet). Only finite values count: a single +-inf (log(0)) or NaN sample must not blank or flatten the plot.
+    // Non-finite values are drawn at the edges (NaN at the bottom); the scale math cannot overflow even for
     // extremes like +-1.7e308.
-    double vmin = std::numeric_limits<double>::infinity(), vmax = -std::numeric_limits<double>::infinity();
+    double vmin = 0, vmax = 0;
+    auto fold = [&](double v) {
+        if (!std::isfinite(v)) return;
+        vmin = std::min(vmin, v);
+        vmax = std::max(vmax, v);
+    };
+    fold(c.min_value());
+    fold(c.max_value());
     for (const B& b : bs)
-        for (double v : {b.mn, b.mx, b.first, b.last})
-            if (std::isfinite(v)) {
-                vmin = std::min(vmin, v);
-                vmax = std::max(vmax, v);
-            }
-    if (!(vmin <= vmax)) vmin = vmax = 0;  // nothing finite in view
-    if (!(vmax > vmin)) {
-        const double pad = std::max(1e-9, std::fabs(vmax) * 0.1 + (vmax == 0 ? 1 : 0));
-        vmin = std::max(-std::numeric_limits<double>::max(), vmin - pad);
-        vmax = std::min(std::numeric_limits<double>::max(), vmax + pad);
-    }
+        for (double v : {b.mn, b.mx, b.first, b.last}) fold(v);
+    if (!(vmax > vmin)) vmax = 1;  // all zero (or nothing finite)
     const double half_span = vmax * 0.5 - vmin * 0.5;
     const float py0 = y + 4, py1 = y + r.h - 4;
     auto vy = [&](double v) {
@@ -2331,6 +2396,12 @@ void Timeline::draw_tooltip() {
                 ImGui::TextDisabled("%s samples here: min %s, max %s", format_count(h.count).c_str(),
                                     format_value(h.v_min).c_str(), format_value(h.v_max).c_str());
             ImGui::TextDisabled("at %s", format_axis_time(sat_sub(h.t1, origin_), 1000).c_str());
+            if (const char* help = system_counter_help(m_.str(c.name))) {
+                ImGui::Separator();
+                ImGui::PushTextWrapPos(ImGui::GetFontSize() * 32);
+                ImGui::TextUnformatted(help);
+                ImGui::PopTextWrapPos();
+            }
             break;
         }
         case Hover::Kind::Frame: {

@@ -1194,16 +1194,21 @@ void CounterSeries::update_summary() {
         }
         block_mm_[b] = bm;
     }
-    have_minmax_ = !blocks.empty();
-    if (have_minmax_) {
-        min_ = block_mm_[0].mn;
-        max_ = block_mm_[0].mx;
-        for (const MinMax& m : block_mm_) {
-            min_ = std::fmin(min_, m.mn);
-            max_ = std::fmax(max_, m.mx);
-        }
-    }
+    // Samples are only ever added (eviction folds a block in before dropping it): the blocks before `from` are in
+    // min_ / max_ already.
+    for (size_t b = from; b < blocks.size(); ++b) fold_minmax(block_mm_[b].mn, block_mm_[b].mx);
     samples_.clear_dirty();
+}
+
+void CounterSeries::fold_minmax(double mn, double mx) {
+    if (!have_minmax_) {
+        min_ = mn;
+        max_ = mx;
+        have_minmax_ = true;
+        return;
+    }
+    min_ = std::fmin(min_, mn);
+    max_ = std::fmax(max_, mx);
 }
 
 void CounterSeries::range_minmax(uint64_t i, uint64_t j, double& mn, double& mx) const {

@@ -272,6 +272,8 @@ public:
     uint32_t name = 0;   // global string id
     uint32_t track = 0;  // global index of the track that first reported it (samples carry their own track)
     const BlockSeries<CounterSample>& samples() const { return samples_; }
+    // Lowest / highest value of every sample ingested so far, evicted ones included (so a plot scaled by them keeps
+    // its scale when memory runs short). NaN samples are ignored; 0 / 0 while there are none.
     double min_value() const { return min_; }
     double max_value() const { return max_; }
     // LOD iteration over [t0, t1] (local ns) in buckets of bucket_ns: f(int64_t t_from, int64_t t_to, double min,
@@ -286,6 +288,7 @@ private:
         double mn, mx;
     };
     void update_summary();
+    void fold_minmax(double mn, double mx);                                   // into min_ / max_
     void range_minmax(uint64_t i, uint64_t j, double& mn, double& mx) const;  // over [i, j)
     BlockSeries<CounterSample, 4096> samples_;
     std::vector<MinMax> block_mm_;               // level 2

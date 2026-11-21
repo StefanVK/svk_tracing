@@ -1,4 +1,4 @@
-# SVKT status (updated 2026-11-21)
+# SVKT status (updated 2026-11-22)
 
 State: review round 6 (a review of every component, a fix round, an adversarial re-review and
 a second fix round) is on `master` (75a252e..1b7b4af, 2026-11-20); the hosted CI run on 1b7b4af
@@ -168,9 +168,8 @@ Final tree = the working tree after both fix rounds (79 files), committed unchan
     the README / DESIGN numbers derived from them are biased. The README performance numbers are
     also from MSVC 19.38 / g++-11 and not re-measured since 2026-11-15 (the dev compiler is now
     MSVC 19.52); DESIGN 1.3 carries a caveat. Needs an idle machine.
-16. `CounterSeries` whole-series `min_` / `max_` is recomputed after an eviction only when some
-    block is dirty, so the y-range can still include evicted extremes (wider range, not wrong
-    data). Older than round 6; the per-block summaries were fixed (RD-5).
+16. closed 2026-11-22: `CounterSeries` `min_value()` / `max_value()` now include evicted samples
+    on purpose (the viewer's fixed 0-based plot scale), no longer depending on dirty blocks.
 17. **CI and test coverage gaps.** CI covers MSVC, g++ 13 and, since 2026-11-21, g++ 14 and
     clang 18 (clang with libstdc++: the newest one installed, which is libstdc++ 14 in the Docker
     image since g++ 14 is in it, so clang 18 with libstdc++ 13 is no longer run anywhere; the
@@ -553,6 +552,23 @@ and 24 of 25 tests passed, the failure being `reader_cli_smoke`, since fixed, se
 log).
 
 ## 6. Change log, newest first
+
+### 2026-11-22: counter plots on a fixed 0-based scale; help texts for the process metrics
+
+* Requested: counter plots run from 0 to the highest value of the series in the whole
+  trace (from the lowest, if below 0) instead of rescaling to the values in view. Values in
+  view that are not summarized yet are folded in; an all-zero series gets 0 .. 1.
+* Reader: `CounterSeries::min_value()` / `max_value()` keep the samples ever ingested,
+  evicted ones included: summaries fold new blocks in, eviction folds the dropped block's
+  samples in first (also when its summary is stale inside a history). Closes item 16.
+* Viewer: every `sys.*` metric has a help text (what it measures, Windows / Linux
+  differences) in the tooltip of its label and of its plot.
+* Tests: reader `hardening: counter min / max keep the values of evicted samples` (summarized
+  and unsummarized evicted block); viewer: every metric name of both OS sets has a help text.
+* Verification: Windows, MSVC 19.52, `build/vs2026`: warning-free, ctest 27/27. Docker
+  (`docker/ci.sh`) with g++ 13, g++ 14 and clang 18: warning-free, ctest 26/26, Python 117 OK,
+  `CI OK` each. Checked by screenshot on a recorded trace (one-off build with the metrics
+  expanded): same scale zoomed out and in; label and plot tooltips.
 
 ### 2026-11-21: process metrics (`sys.*` counters), on by default
 

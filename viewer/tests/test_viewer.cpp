@@ -879,6 +879,20 @@ TEST_CASE("message rows resolve to their own message after late messages shift p
     CHECK(mi.rows().size() == 4000);
 }
 
+TEST_CASE("process metrics: every sys.* counter the library records has a tooltip help text") {
+    // The Windows and Linux sets of src/client/metrics.cpp.
+    for (const char* name :
+         {"sys.mem.working_set MiB", "sys.mem.private MiB", "sys.mem.rss MiB", "sys.mem.anon MiB", "sys.cpu %",
+          "sys.cpu.kernel %", "sys.page_faults /s", "sys.page_faults.major /s", "sys.ctx_switches.voluntary /s",
+          "sys.ctx_switches.involuntary /s", "sys.threads", "sys.handles", "sys.io.read MiB/s", "sys.io.write MiB/s"}) {
+        INFO(name);
+        CHECK(Timeline::is_system_counter(name));
+        CHECK(Timeline::system_counter_help(name) != nullptr);
+    }
+    CHECK(Timeline::system_counter_help("sys.unknown") == nullptr);
+    CHECK(Timeline::system_counter_help("queue depth") == nullptr);
+}
+
 TEST_CASE("statistics data version follows process time offsets") {
     Loaded L;
     SynthOptions so;

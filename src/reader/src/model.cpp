@@ -984,7 +984,8 @@ size_t TraceModel::evict_to(size_t target) {
             before = cs.samples_.memory_bytes();
             // The summaries drop their front entry in step with the block; pop_front_block() shifts the dirty mark
             // likewise, so blocks that received samples since the last update_summary() (inside a history) are
-            // still recomputed.
+            // still recomputed. min_value() / max_value() keep the evicted samples (their summary may be stale).
+            for (const CounterSample& smp : cs.samples_.blocks().front()) cs.fold_minmax(smp.v, smp.v);
             cs.samples_.pop_front_block();
             if (!cs.block_mm_.empty()) cs.block_mm_.erase(cs.block_mm_.begin());
             if (!cs.group_mm_.empty()) cs.group_mm_.erase(cs.group_mm_.begin());

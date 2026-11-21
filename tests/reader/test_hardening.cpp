@@ -409,6 +409,43 @@ TEST_CASE("hardening: counter min / max summaries stay right when blocks are evi
     }
 }
 
+TEST_CASE("hardening: counter min / max keep the values of evicted samples") {
+    // The viewer scales a counter plot by them: eviction must not shrink the scale. Variant 1: the evicted block is
+    // still unsummarized (inside a history) when it goes.
+    constexpr uint64_t kBlock = BlockSeries<CounterSample, 4096>::kBlockItems;
+    for (int variant = 0; variant < 2; ++variant) {
+        INFO("variant " << variant);
+        TraceModel m;
+        const SourceId src = m.add_manual_source("test");
+        auto feed = [&](const Builder& b) {
+            m.feed(src, 0, b.out.data(), b.out.size());
+            m.ingest(IngestBudget{1e9, ~0ull});
+        };
+        uint64_t t = 2000;
+        Builder b1 = preamble();
+        if (variant == 1) b1.history_begin();
+        b1.begin_events(100);
+        for (uint64_t i = 0; i < 3 * kBlock; ++i, t += 10)
+            b1.counter(4, t, i == 7 ? 500.0 : i == 9 ? -20.0 : double(i % 5));
+        b1.end_events();
+        feed(b1);
+        m.evict_to(0);
+        const CounterSeries& cs = m.stream(0).counters()[0];
+        REQUIRE(cs.samples().blocks().size() == 1);
+        REQUIRE(cs.samples().blocks().front().front().t > 2000 + 9 * 10);  // the extremes are gone
+        Builder b2;
+        b2.begin_events(100);
+        b2.counter(4, t, 3.0);
+        b2.end_events();
+        if (variant == 1) b2.history_end();
+        feed(b2);
+        m.end_manual_source(src);
+        m.ingest_all();
+        CHECK(cs.min_value() == -20.0);
+        CHECK(cs.max_value() == 500.0);
+    }
+}
+
 TEST_CASE("hardening: equal counter samples of different threads are not duplicates") {
     Builder b = preamble();
     // Thread 200 reports first; thread 100's sample 300 ns earlier with the same value arrives late.

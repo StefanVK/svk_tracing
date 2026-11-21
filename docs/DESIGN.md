@@ -1160,8 +1160,12 @@ Used by the viewer and CLI; no GUI dependency.
   * FiberSlices stored as zones in the OS-thread track's lanes (with fiber link).
   * instants, messages, frames: chunked arrays; counters: per series with a
     min/max/count summary pyramid (blocks of 64 and 4096 samples) for LOD; summaries
-    ignore NaN samples (`fmin`/`fmax`), and the viewer scales plots to the finite
-    values in view, clamping non-finite ones to the plot edges. A counter
+    ignore NaN samples (`fmin`/`fmax`). The series' `min_value()` / `max_value()`
+    cover every sample ingested, evicted ones included (eviction folds a block in
+    before dropping it). The viewer scales each plot from 0 to the series' highest
+    finite value (from its lowest, if below 0), fixed over the whole trace, so
+    panning and zooming never rescale it; non-finite values are clamped to the
+    plot edges. A counter
     sample is `{t, value, track}` (the global index of the recording track), so
     per-thread samples of one counter name stay apart (also through save/reload and
     in the Chrome export). Re-sent duplicates (reconnect, demotion) of instants,
