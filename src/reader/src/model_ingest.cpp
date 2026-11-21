@@ -339,6 +339,13 @@ void TraceModel::Session::on_fiber_slice(uint64_t track_id, const FiberSliceRec&
     ++S().events_;
     if (st) ++st->events;
     m.add_zone(tt, z, in_history);
+    // The fiber's slice index (merged by flush_track of the fiber track when it arrives out of order).
+    Track& fib = m.track_mut(fiber);
+    fib.slice_index_.push(FiberSliceEntry{z.begin, z.end, thread_index, z.depth, 0});
+    if (!fib.slice_index_.pending.empty() && !fib.dirty_) {
+        fib.dirty_ = true;
+        m.dirty_tracks_.push_back(fib.index);
+    }
 }
 
 void TraceModel::Session::on_open_zone(uint64_t track_id, const OpenZoneRec& r) {
@@ -985,6 +992,7 @@ bool TraceModel::flush_track(Track& t, uint64_t deadline_ns) {
     for (const Instant& i : idups) release_payload(s, i.payload);
     s.dups_ += idups.size();
     t.flow_index_.flush(0);
+    t.slice_index_.flush(0);
     merge_dropped_pending(t);
     // Open zones whose completed Zone has been merged meanwhile are no longer open. open_ is sorted by depth, so only
     // its prefix with a depth lane can match; compact in one pass (an erase per match would be quadratic).

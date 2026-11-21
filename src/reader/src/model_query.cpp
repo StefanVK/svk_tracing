@@ -27,6 +27,39 @@ const Zone* TraceModel::resolve(const ZoneRef& r) const {
     return l ? l->find_begin(r.begin) : nullptr;
 }
 
+ZoneRef TraceModel::fiber_slice_ref(uint32_t fiber, const FiberSliceEntry& e) const {
+    if (e.thread >= tracks_.size()) return {};
+    const Track& tr = *tracks_[e.thread];
+    auto is_slice = [&](const Zone* z) { return z && (z->flags & zflags::FiberSlice) && z->loc == fiber; };
+    if (e.depth < tr.lanes_.size()) {
+        const ZoneLane& l = tr.lanes_[e.depth];
+        if (const Zone* z = l.find_begin(e.t, ~0u, fiber); is_slice(z))
+            return ZoneRef{e.thread, int32_t(e.depth), z->begin};
+        // A re-sent copy merged with this one may have kept a begin a few ns off (dedupe tolerance).
+        if (const Zone* z = l.find_containing(e.t); is_slice(z) && z->depth == e.depth)
+            return ZoneRef{e.thread, int32_t(e.depth), z->begin};
+    }
+    // Overlapping a neighbour at its depth (or deeper than the model's limit): an overflow row.
+    for (size_t i = 0; i < tr.overflow_.size(); ++i)
+        if (const Zone* z = tr.overflow_[i].find_begin(e.t, ~0u, fiber); is_slice(z) && z->depth == e.depth)
+            return ZoneRef{e.thread, -1 - int32_t(i), z->begin};
+    return {};
+}
+
+ZoneRef TraceModel::fiber_slice_at(uint32_t fiber, int64_t t) const {
+    if (fiber >= tracks_.size()) return {};
+    const auto& ix = tracks_[fiber]->slice_index_;
+    // The last slices beginning at or before t (a fiber's slices do not overlap; a few more for re-sent copies and
+    // evicted ones).
+    uint64_t i = ix.lower_bound_index(sat_add(t, 1));
+    for (int k = 0; k < 8 && i > 0; ++k) {
+        const FiberSliceEntry& e = ix[--i];
+        if (e.end < t) continue;
+        if (const ZoneRef r = fiber_slice_ref(fiber, e); r.valid()) return r;
+    }
+    return {};
+}
+
 ZoneRef TraceModel::zone_at(uint32_t track, int64_t t, uint16_t depth) const {
     ZoneRef out;
     if (track >= tracks_.size()) return out;

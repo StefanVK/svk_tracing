@@ -1,15 +1,21 @@
 // SVKT reader: zones related to a zone through nesting and flow arrows (DESIGN 4 "Related zones").
 //
-// Like the "preceding / following events" of Chrome's trace viewer, over two kinds of edges:
+// Like the "preceding / following events" of Chrome's trace viewer, over three kinds of edges:
 //   nesting: a zone's ancestors on its track precede it; its descendants follow it.
+//   slices:  nesting across tracks where a thread ran a fiber. A zone on a fiber track is preceded by the fiber
+//            slice (on the thread that ran the fiber) in which it began; a slice is followed by the zones of its
+//            fiber that begin in it. (A zone open across a suspension lies in several slices; only the one it began
+//            in is its parent: the later ones are reached through its resume flows, where the producer records them.)
 //   flows:   in a flow chain (TraceModel::flow_chain order), the previous point's zone precedes, the next point's zone
 //            follows. Points without a zone (recorded outside any zone, bound to an instant, or their zone is not
 //            retained) are skipped, so the chain stays connected; those between a reached zone and its neighbour
 //            (or the chain's end) on the side searched are reported as points(): where the flow passes a track
 //            without a zone.
 // Preceding follows only "precedes" edges from the start zone, Following only "follows" edges; Connected follows
-// both kinds from every zone it reaches (that includes the siblings of the start zone's ancestors, and so on).
-// Fibers are tracks like any other: waker flows (svkt::coro::note_wake) link a poster to the resumed coroutine.
+// both kinds from every zone it reaches (that includes the siblings of the start zone's ancestors, and so on),
+// except above a slice it reached from its fiber: there it takes the slice's ancestors on the thread (where the fiber
+// ran, in which work item) but not their other descendants. Otherwise one coroutine would connect to everything its
+// worker threads ran, and through them to every other coroutine of the pool.
 #pragma once
 
 #include <svkt/reader/model.hpp>
@@ -78,6 +84,9 @@ private:
         // that zone, the descendants of a descendant are descendants of it (and so are the zones between them).
         // Only granted where nesting is well-formed (depth lanes, full containment).
         bool anc_covered = false, desc_covered = false;
+        // Connected: reached upward from a fiber through its slice. Its ancestors are added without their
+        // descendants (desc_covered) and pass this on.
+        bool up_only = false;
     };
     struct RefHash {
         size_t operator()(const ZoneRef& r) const {
@@ -99,8 +108,9 @@ private:
         std::vector<uint8_t> umark;
     };
     static constexpr uint8_t kBefore = 1, kAfter = 2;
-    // The zone being expanded, phase by phase.
-    enum class Phase : uint8_t { Ancestors, FlowPoints, Arrows, Descendants };
+    // The zone being expanded, phase by phase. SliceParent: the slice a fiber zone began in (precedes);
+    // SliceChildren: the fiber zones beginning in a slice (follow), scanned like Descendants on the fiber's track.
+    enum class Phase : uint8_t { Ancestors, SliceParent, FlowPoints, Arrows, Descendants, SliceChildren };
     struct Current {
         bool active = false;
         Node n;
@@ -113,6 +123,7 @@ private:
         std::vector<uint64_t> ids;
         size_t id_i = 0;  // Arrows: next flow id
         // Descendants: [0, A) depth lanes depth + 1 + li; [A, A + overflow rows): overflow rows; then open zones.
+        // SliceChildren: the same over the fiber track, from depth lane 0.
         size_t li = 0;
         bool lane_started = false;
         int64_t resume_begin = 0;
@@ -121,13 +132,16 @@ private:
 
     // Returns false when the zone limit is reached (the search stops).
     bool add(const TraceModel& m, const ZoneRef& r, bool anc_covered, bool desc_covered);
-    bool add_zone(const ZoneRef& r, const Zone& z, bool anc_covered, bool desc_covered);
+    bool add_zone(const ZoneRef& r, const Zone& z, bool anc_covered, bool desc_covered, bool up_only = false);
     const Zone* resolve(const TraceModel& m, ZoneRef& r, uint16_t depth) const;
     void start_node(const TraceModel& m, const Node& n);
     size_t step(const TraceModel& m, size_t budget);  // advances cur_; returns the work done (>= 1)
     size_t ancestors(const TraceModel& m);
     size_t flow_points(const TraceModel& m, size_t budget);
     size_t arrows(const TraceModel& m, size_t budget);
+    size_t slice_parent(const TraceModel& m);
+    // Descendants of the current zone on its track, or (Phase::SliceChildren) the zones of a slice's fiber that begin
+    // in the slice.
     size_t descendants(const TraceModel& m, size_t budget);
     Chain& chain(const TraceModel& m, uint64_t id, bool* fresh);
     size_t zoneless(Chain& ch, uint64_t id, uint32_t k, uint8_t side);

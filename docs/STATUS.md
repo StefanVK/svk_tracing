@@ -546,6 +546,21 @@ log).
 
 ## 6. Change log, newest first
 
+### 2026-11-21: reader, fiber slice index; related zones cross between threads and fibers
+
+* Requested (after the slice ↔ fiber marks): the related search links a thread and
+  the fibers it ran. A zone on a fiber is preceded by the slice it began in, a slice is
+  followed by the fiber zones beginning in it; Connected takes the thread zones above a
+  slice it reached from the fiber without their other contents (the user agreed to that
+  restriction: otherwise a coroutine connects to the whole thread pool). DESIGN 4
+  "Related zones".
+* New per-fiber slice index in the model (`Track::fiber_slices`, `fiber_slice_at`,
+  `fiber_slice_ref`): 24 B per slice, resolved lazily, pruned after eviction. Also the base
+  for the "running share" and "show thread slice" follow-ups (section 7).
+* Tests: `a fiber's slice index finds the slice running it at a time` (late data, eviction)
+  and `fiber slices nest the fiber's zones across tracks` (all three directions, the
+  Connected restriction, resumable in single steps) in `test_related.cpp`.
+
 ### 2026-11-21: viewer, fiber slices and their fiber's zones mark each other
 
 * Requested: a `fiber: X` slice on a thread and the zones on fiber X's track belong
@@ -1205,13 +1220,12 @@ Second fix round (every re-review finding; patches applied after the first merge
 
 ## 7. Possible follow-ups (viewer), not done
 
-* Slice ↔ fiber marks (2026-11-21, items discussed with the user, not done yet): the
-  slice ↔ fiber edge in the related search (a slice contains its fiber's zones during it:
-  Preceding / Following / Connected would cross between thread and fiber; Connected then
-  reaches every slice of the fiber); the fiber's row label marked while one of its slices is
-  hovered; a "show thread slice" entry in a fiber zone's menu (needs a lookup per thread track,
-  the marks only use the slices drawn on screen); marking slices merged into a sub-pixel block.
-* Fiber groups: a "running" share in the alive strip (needs a fiber -> `FiberSlice` index);
+* Slice ↔ fiber marks (2026-11-21, items discussed with the user, not done yet): the fiber's
+  row label marked while one of its slices is hovered; a "show thread slice" entry in a fiber
+  zone's menu (`TraceModel::fiber_slice_at` now finds it off screen too); marking slices merged
+  into a sub-pixel block (the slice index can find them).
+* Fiber groups: a "running" share in the alive strip (the fiber -> slice index exists now:
+  `Track::fiber_slices`);
   grouping by parent fiber; a compact one-line-per-fiber mode for expanded groups of hundreds;
   Statistics / Find still group fiber slices by the cut-off track name; packing cost with
   thousands of fibers per group is O(n log n) per re-pack (rate-limited).

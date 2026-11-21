@@ -48,7 +48,7 @@ bool RelatedSearch::run(const TraceModel& m, size_t max_work) {
     return done();
 }
 
-bool RelatedSearch::add_zone(const ZoneRef& r, const Zone& z, bool anc_covered, bool desc_covered) {
+bool RelatedSearch::add_zone(const ZoneRef& r, const Zone& z, bool anc_covered, bool desc_covered, bool up_only) {
     if (full_) return false;
     if (seen_.count(r)) return true;
     if (zones_.size() >= max_zones_) {
@@ -56,7 +56,7 @@ bool RelatedSearch::add_zone(const ZoneRef& r, const Zone& z, bool anc_covered, 
         return false;
     }
     seen_.insert(r);
-    queue_.push_back(Node{r, z.depth, anc_covered, desc_covered});
+    queue_.push_back(Node{r, z.depth, anc_covered, desc_covered, up_only});
     zones_.push_back(RelatedZone{r, z.end, z.depth});
     return true;
 }
@@ -189,12 +189,23 @@ size_t RelatedSearch::step(const TraceModel& m, size_t budget) {
     switch (cur_.phase) {
         case Phase::Ancestors:
             if (prec && !cur_.n.anc_covered) work = ancestors(m);
+            cur_.phase = Phase::SliceParent;
+            break;
+        case Phase::SliceParent:
+            // Not covered by an ancestor on the fiber: that one may have begun in another slice.
+            if (prec) work = slice_parent(m);
             cur_.phase = Phase::FlowPoints;
             break;
         case Phase::FlowPoints: work = flow_points(m, budget); break;
         case Phase::Arrows: work = arrows(m, budget); break;
         case Phase::Descendants:
-            if (fol && !cur_.n.desc_covered) work = descendants(m, budget);
+            if (fol && !cur_.n.desc_covered) work = descendants(m, budget);  // continues with SliceChildren
+            else cur_.phase = Phase::SliceChildren;
+            break;
+        case Phase::SliceChildren:
+            // Not covered by a scan on the thread: the slice's children are on its fiber's track.
+            if (fol && (cur_.z.flags & zflags::FiberSlice) && cur_.z.loc < m.tracks().size())
+                work = descendants(m, budget);
             else cur_.active = false;
             break;
     }
@@ -211,6 +222,8 @@ size_t RelatedSearch::ancestors(const TraceModel& m) {
     const int64_t tb = c.z.begin;
     const size_t zd = c.z.depth;
     const size_t L = std::min(zd, t.lanes().size());
+    // Above a slice reached from its fiber (Connected): the ancestors without their other descendants.
+    const bool up = c.n.up_only;
     size_t work = 1;
     std::vector<uint8_t> found(L, 0);
     for (size_t d = 0; d < L; ++d) {
@@ -220,7 +233,7 @@ size_t RelatedSearch::ancestors(const TraceModel& m) {
         found[d] = 1;
         // An ancestor that contains this zone entirely has its own ancestors among these; its descendants are not
         // covered (siblings of this zone).
-        if (!add_zone(ZoneRef{ti, int32_t(d), a->begin}, *a, a->end >= c.z.end, false)) return work;
+        if (!add_zone(ZoneRef{ti, int32_t(d), a->begin}, *a, a->end >= c.z.end, up, up)) return work;
     }
     struct Best {
         ZoneRef ref;
@@ -236,16 +249,27 @@ size_t RelatedSearch::ancestors(const TraceModel& m) {
         });
     }
     for (const auto& [d, b] : best)
-        if (!add_zone(b.ref, *b.z, false, false)) return work;
+        if (!add_zone(b.ref, *b.z, false, up, up)) return work;
     std::unordered_set<uint32_t> open_found;
     for (const Zone& o : t.open_zones()) {
         ++work;
         if (o.depth >= zd || o.begin > tb || (o.depth < L && found[o.depth]) || best.count(o.depth) ||
             !open_found.insert(o.depth).second)
             continue;
-        if (!add_zone(ZoneRef{ti, ZoneRef::kOpenLane, o.begin}, o, false, false)) return work;
+        if (!add_zone(ZoneRef{ti, ZoneRef::kOpenLane, o.begin}, o, false, up, up)) return work;
     }
     return work;
+}
+
+// The slice in which a fiber zone began (the fiber's slice index). In Connected it is reached upward: see up_only.
+size_t RelatedSearch::slice_parent(const TraceModel& m) {
+    const Current& c = cur_;
+    const uint32_t ti = c.n.ref.track;
+    if (m.track(ti).fiber_slices().empty()) return 1;  // no fiber, or no slice retained
+    const ZoneRef s = m.fiber_slice_at(ti, c.z.begin);
+    if (!s.valid()) return 2;
+    if (const Zone* z = m.resolve(s)) add_zone(s, *z, false, false, dir_ == RelatedDirection::Connected);
+    return 2;
 }
 
 // The zone's flow ids (as TraceModel::zone_flows: its own flows block plus the standalone points inside it that
@@ -350,15 +374,28 @@ size_t RelatedSearch::descendants(const TraceModel& m, size_t budget) {
     // Everything nested in a descendant is a descendant too, and the ancestors of a descendant in a depth lane are
     // the scanned zone, its ancestors (looked up when wanted) and zones between them, which are descendants as
     // well: both are covered. Overflow rows (CROSS_CONTEXT, overlapping input) get no such shortcut.
+    // A slice's children: every zone of its fiber that begins in it, at any depth. One that also ends in it has
+    // its own descendants inside the slice, so in this scan (covered); one that outlives it does not.
     Current& sc = cur_;
-    const uint32_t ti = sc.n.ref.track;
+    const bool kids = sc.phase == Phase::SliceChildren;
+    const uint32_t ti = kids ? sc.z.loc : sc.n.ref.track;
     const Track& t = m.track(ti);
     const int64_t zb = sc.z.begin, ze = sc.z.end;
     const uint16_t zd = sc.z.depth;
+    // The end of a scan: the descendants go on with the slice's children (step decides whether there are any).
+    auto finish = [&] {
+        if (kids) {
+            sc.active = false;
+        } else {
+            sc.phase = Phase::SliceChildren;
+            sc.li = 0;
+            sc.lane_started = false;
+        }
+    };
     size_t work = 0, skipped = 0;
     while (work < budget) {
         const size_t nl = t.lanes().size(), no = t.overflow_lanes().size();
-        const size_t first = size_t(zd) + 1;
+        const size_t first = kids ? 0 : size_t(zd) + 1;
         const size_t A = nl > first ? nl - first : 0;
         const ZoneLane* lane = nullptr;
         int32_t lane_id = 0;
@@ -369,16 +406,28 @@ size_t RelatedSearch::descendants(const TraceModel& m, size_t budget) {
             lane = &t.overflow_lanes()[sc.li - A];
             lane_id = -1 - int32_t(sc.li - A);
         } else {
-            // Open zones (few), then done. Only an open zone has open descendants.
-            if (ze == kTimeMax) {
+            // Open zones (few), then done. Only an open zone has open descendants; a slice (always closed) can hold
+            // the begin of a fiber zone that is still open.
+            if (kids) {
+                for (const Zone& o : t.open_zones()) {
+                    ++work;
+                    if (o.begin >= zb && o.begin <= ze &&
+                        !add_zone(ZoneRef{ti, ZoneRef::kOpenLane, o.begin}, o, false, false)) {
+                        sc.active = false;
+                        return work + skipped;
+                    }
+                }
+            } else if (ze == kTimeMax) {
                 for (const Zone& o : t.open_zones()) {
                     ++work;
                     if (o.depth > zd && o.begin >= zb &&
-                        !add_zone(ZoneRef{ti, ZoneRef::kOpenLane, o.begin}, o, false, true))
-                        break;
+                        !add_zone(ZoneRef{ti, ZoneRef::kOpenLane, o.begin}, o, false, true)) {
+                        sc.active = false;
+                        return work + skipped;
+                    }
                 }
             }
-            sc.active = false;
+            finish();
             return work + skipped;
         }
         if (!sc.lane_started) {
@@ -411,8 +460,14 @@ size_t RelatedSearch::descendants(const TraceModel& m, size_t budget) {
                 sc.resume_begin = z.begin;
                 sc.resume_skip = 1;
             }
-            if (z.depth <= zd || z.end > ze) continue;
-            if (!add_zone(ZoneRef{ti, lane_id, z.begin}, z, lane_id >= 0, true)) {
+            bool added = true;
+            if (kids) {
+                added = add_zone(ZoneRef{ti, lane_id, z.begin}, z, false, lane_id >= 0 && z.end <= ze);
+            } else {
+                if (z.depth <= zd || z.end > ze) continue;
+                added = add_zone(ZoneRef{ti, lane_id, z.begin}, z, lane_id >= 0, true);
+            }
+            if (!added) {
                 sc.active = false;
                 return work + skipped;
             }

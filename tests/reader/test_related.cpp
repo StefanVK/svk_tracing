@@ -152,6 +152,122 @@ TEST_CASE("related: unbound points are skipped, fibers take part, cycles termina
     }
 }
 
+namespace {
+
+// Fiber 900 runs in two slices: on worker inside R1, then on main inside L. Its lifetime zone stays open across the
+// suspension; a runs in the first slice, q in the second. Fiber 901 runs once on worker, inside R1 as well.
+// worker: R1 [1000,2000] > slice(900) [1100,1300], slice(901) [1400,1500]
+// main:   L  [3000,4000] > slice(900) [3100,3300]
+// 900:    life [1100,3300] > a [1150,1250], q [3150,3250]
+// 901:    o [1400,1500]
+Builder fibers() {
+    Builder b = rel_preamble();
+    b.track(901, P::TrackKind::Fiber, "other", 0, 200);
+    b.begin_events(200);
+    b.fiber_slice(900, 1, 1100, 1300);
+    b.fiber_slice(901, 1, 1400, 1500);
+    b.zone(1, 0, 1, 0, 1000, 2000);
+    b.end_events();
+    b.begin_events(100);
+    b.fiber_slice(900, 1, 3100, 3300);
+    b.zone(1, 0, 1, 0, 3000, 4000);
+    b.end_events();
+    b.begin_events(900);
+    b.zone(1, 1, 1, 0, 1150, 1250);
+    b.zone(1, 1, 1, 0, 3150, 3250);
+    b.zone(1, 0, 1, 0, 1100, 3300);
+    b.end_events();
+    b.begin_events(901);
+    b.zone(1, 0, 1, 0, 1400, 1500);
+    b.end_events();
+    return b;
+}
+
+}  // namespace
+
+TEST_CASE("related: a fiber's slice index finds the slice running it at a time") {
+    TraceModel m;
+    ingest(m, fibers());
+    const uint32_t main = T(m, 100), worker = T(m, 200), coro = T(m, 900), other = T(m, 901);
+    CHECK(m.track(coro).fiber_slices().size() == 2);
+    CHECK(m.track(other).fiber_slices().size() == 1);
+    CHECK(m.track(worker).fiber_slices().empty());
+    CHECK(m.fiber_slice_at(coro, 1100) == ZoneRef{worker, 1, 1100});
+    CHECK(m.fiber_slice_at(coro, 1300) == ZoneRef{worker, 1, 1100});
+    CHECK(m.fiber_slice_at(coro, 3200) == ZoneRef{main, 1, 3100});
+    CHECK_FALSE(m.fiber_slice_at(coro, 2000).valid());  // suspended
+    CHECK_FALSE(m.fiber_slice_at(coro, 1050).valid());
+    CHECK_FALSE(m.fiber_slice_at(other, 1200).valid());  // another fiber's slice
+    CHECK_FALSE(m.fiber_slice_at(worker, 1200).valid());
+    CHECK_FALSE(m.fiber_slice_at(12345, 1200).valid());
+
+    // Slices arriving out of order (a late chunk) are merged into the index.
+    Builder late = rel_preamble();  // (same producer instance: the same stream)
+    late.begin_events(200);
+    late.fiber_slice(900, 0, 500, 600);
+    late.end_events();
+    {
+        SourceId s = m.add_manual_source("late");
+        m.feed(s, 0, late.out.data(), late.out.size());
+        m.end_manual_source(s);
+        m.ingest_all();
+    }
+    CHECK(m.track(coro).fiber_slices().size() == 3);
+    CHECK(m.fiber_slice_at(coro, 550) == ZoneRef{worker, 0, 500});
+
+    // Evicting the threads' data leaves index entries that no longer resolve: pruned, never resolved.
+    Builder end = rel_preamble();
+    end.track_end(100, 5000);
+    end.track_end(200, 5000);
+    {
+        SourceId s = m.add_manual_source("end");
+        m.feed(s, 0, end.out.data(), end.out.size());
+        m.end_manual_source(s);
+        m.ingest_all();
+    }
+    m.evict_to(0);
+    CHECK_FALSE(m.resolve(ZoneRef{worker, 1, 1100}));
+    CHECK_FALSE(m.fiber_slice_at(coro, 1200).valid());
+    CHECK(m.track(coro).fiber_slices().empty());
+    CHECK(m.track(other).fiber_slices().empty());
+}
+
+TEST_CASE("related: fiber slices nest the fiber's zones across tracks") {
+    TraceModel m;
+    ingest(m, fibers());
+    const uint32_t main = T(m, 100), worker = T(m, 200), coro = T(m, 900);
+    const ZoneRef R1{worker, 0, 1000}, slice2{main, 1, 3100}, q{coro, 1, 3150};
+    REQUIRE(m.resolve(R1));
+    REQUIRE(m.resolve(slice2));
+    REQUIRE(m.resolve(q));
+
+    // q began in the second slice (on main, in L); its fiber parent, the lifetime zone, in the first (on worker,
+    // in R1).
+    CHECK(names(m, related_zones(m, q, RelatedDirection::Preceding)) ==
+          S({"900:1100", "100:3100", "100:3000", "200:1100", "200:1000"}));
+    // What R1 ran: both slices and the zones beginning in them, and the lifetime zone's later child q.
+    CHECK(names(m, related_zones(m, R1, RelatedDirection::Following)) ==
+          S({"200:1100", "200:1400", "900:1100", "900:1150", "900:3150", "901:1400"}));
+    // A slice is followed by the zones that begin in it only (not the lifetime zone that began earlier).
+    CHECK(names(m, related_zones(m, slice2, RelatedDirection::Following)) == S({"900:3150"}));
+
+    // Connected from q: the coroutine, where it ran and in which work items, but not what else those ran (the
+    // other fiber's slice in R1).
+    CHECK(names(m, related_zones(m, q, RelatedDirection::Connected)) ==
+          S({"900:1100", "900:1150", "100:3100", "100:3000", "200:1100", "200:1000"}));
+    // Connected from R1 itself expands its contents as before, the other fiber included.
+    CHECK(names(m, related_zones(m, R1, RelatedDirection::Connected)) ==
+          S({"200:1100", "200:1400", "900:1100", "900:1150", "900:3150", "901:1400", "100:3100", "100:3000"}));
+
+    // Resumable in single steps with the same result.
+    RelatedSearch s;
+    s.reset(m, q, RelatedDirection::Connected);
+    int calls = 0;
+    while (!s.run(m, 1)) ++calls;
+    CHECK(calls > 6);
+    CHECK(names(m, s.zones()) == names(m, related_zones(m, q, RelatedDirection::Connected)));
+}
+
 TEST_CASE("related: points without a zone are reported on the side searched") {
     // worker: Z [1000,2000] (end F1; begin F2, end F2), Y [5000,6000] (end F3; begin F4)
     // main:   F1 begin at 900 outside any zone (what started Z); F2 step at 1500 (Z passes main and comes back);

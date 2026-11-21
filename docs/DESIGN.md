@@ -1340,9 +1340,28 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   (or the chain's end) on the side searched, each once (marks per chain and side, so a
   zone recording many points of one chain does not read the same stretch per point);
   their flows count as traversed. They are not zones (not counted, not listed), but
-  they are where the arrows end. Preceding / Following follow only their own edge kind from the start
-  zone; Connected follows both from every zone it reaches. Fibers are tracks like any
-  other, so waker flows carry the chain into and out of coroutines.
+  they are where the arrows end. A third edge is **nesting across tracks through fiber
+  slices**: a zone on a fiber track is preceded by the slice (on the thread that ran the
+  fiber) in which it began, and a slice is followed by the zones of its fiber that begin
+  in it, at any depth. A zone open across a suspension lies in several slices but has
+  only the one it began in as its parent (its later slices are reached through its resume
+  flows where the producer records them). So Preceding of a coroutine's zone shows which
+  thread ran it inside which work item, and Following of a worker's task shows the
+  coroutine work it ran. Preceding / Following follow only their own edge kind from the
+  start zone; Connected follows both from every zone it reaches, with one restriction:
+  above a slice it reached from its fiber, it adds the slice's ancestors on the thread
+  without their other descendants (`Node::up_only`, passed on to their ancestors).
+  Otherwise one coroutine would connect, through the loop zones of its worker threads,
+  to everything the pool ran and to every other coroutine; flows of those ancestors are
+  still followed. Both slice lookups are exempt from the nesting shortcuts below: an
+  ancestor on the fiber may have begun in another slice, and a slice reached as a
+  thread zone's descendant still needs its fiber's zones. The slice of a fiber zone comes
+  from the fiber's **slice index** (`Track::fiber_slices`, `TraceModel::fiber_slice_at`,
+  O(log n)): a `BlockSeries` of {begin, end, thread track, depth} per fiber track (24 B per
+  slice), filled at ingest next to the slice zone and merged with the track's other data;
+  entries are resolved against the thread's lanes when read, so an evicted slice or a
+  re-sent copy merged with another is skipped, and after an eviction front blocks whose
+  slices are all gone are dropped (`prune_slice_index`).
   Cost: the search is resumable and work-bounded (about one unit per zone examined,
   ancestor looked up, flow point read or chain point visited). Each phase of
   expanding one zone resumes: the scan of its flow points (instead of

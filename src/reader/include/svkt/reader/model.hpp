@@ -11,7 +11,8 @@
 //                  files of the same instance merge into the same Stream). Each has its own ClockMap, Alignment,
 //                  user offset, messages, frame sets, counters.
 //     tracks()   : all tracks of all streams (global index). Track = OS thread / fiber / custom track with
-//                  per-depth ZoneLanes, overflow lanes, open zones, instants, TierCoverage and Dropped ranges.
+//                  per-depth ZoneLanes, overflow lanes, open zones, instants, TierCoverage and Dropped ranges;
+//                  fiber tracks also index the slices in which threads ran them.
 //     strings    : one global interned string table (ids are model-global; text lookups via str()).
 //     locs       : global source-location table (interned by content, so reconnects map to the same index).
 //     flows      : flat flow-point array + id -> chain index; binding to zones is resolved lazily at query time.
@@ -134,6 +135,21 @@ struct FlowIndexEntry {
 };
 static_assert(sizeof(FlowIndexEntry) == 16);
 inline uint64_t series_key_hash(const FlowIndexEntry& x) { return series_hash_mix(0, x.point); }
+// A fiber slice in its fiber's slice index (Track::fiber_slices): the slice itself is a zone on the thread track
+// that ran the fiber (zflags::FiberSlice). The index is not updated when that zone is evicted or merged with a
+// re-sent copy: resolve entries with TraceModel::fiber_slice_ref.
+struct FiberSliceEntry {
+    int64_t t = 0;          // slice begin (local ns)
+    int64_t end = 0;        // slice end (local ns)
+    uint32_t thread = 0;    // global index of the thread track
+    uint16_t depth = 0;     // the slice's depth on the thread
+    uint16_t reserved = 0;  // (padding)
+    bool operator==(const FiberSliceEntry&) const = default;
+};
+static_assert(sizeof(FiberSliceEntry) == 24);
+inline uint64_t series_key_hash(const FiberSliceEntry& x) {
+    return series_hash_mix(series_hash_mix(uint64_t(x.thread) << 16 | x.depth, uint64_t(x.end)), 0);
+}
 
 class Track {
 public:
@@ -160,6 +176,8 @@ public:
     const std::vector<Zone>& open_zones() const { return open_; }
     const BlockSeries<Instant>& instants() const { return instants_; }
     const BlockSeries<FlowIndexEntry>& flow_points() const { return flow_index_; }
+    // Fiber tracks: the slices in which threads ran this fiber, by begin (entries may be stale: see FiberSliceEntry).
+    const BlockSeries<FiberSliceEntry>& fiber_slices() const { return slice_index_; }
     const std::vector<TierRange>& tier_coverage() const { return tiers_; }
     // Sorted by t_from; ranges with known ends are disjoint (overlapping / adjacent reports are merged). A range
     // with both ends unknown is kept as one entry (kTimeMin, kTimeMax) at the front.
@@ -184,6 +202,7 @@ private:
     std::vector<uint64_t> open_raw_;  // raw tick begin of each open zone (exact supersede matching)
     BlockSeries<Instant> instants_;
     BlockSeries<FlowIndexEntry> flow_index_;
+    BlockSeries<FiberSliceEntry> slice_index_;
     std::vector<TierRange> tiers_;
     std::vector<DroppedRange> dropped_;
     std::vector<DroppedRange> dropped_pending_;  // reported out of time order: merged by flush_track (sort + merge)
@@ -558,6 +577,12 @@ public:
     const ZoneLane* lane(uint32_t track, int32_t lane) const;
     // Innermost zone containing local time t on a track (searching depth lanes, then open zones).
     ZoneRef zone_at(uint32_t track, int64_t t_local, uint16_t depth = proto::kFlowDepthInnermost) const;
+    // The slice zone an entry of fiber track `fiber`'s slice index stands for, on its thread track; invalid when that
+    // zone is no longer retained (evicted) or not merged yet.
+    ZoneRef fiber_slice_ref(uint32_t fiber, const FiberSliceEntry& e) const;
+    // The retained slice of fiber track `fiber` that contains local time t (a fiber runs on one thread at a time),
+    // else an invalid ref. O(log slices).
+    ZoneRef fiber_slice_at(uint32_t fiber, int64_t t_local) const;
 
     // ---- flows ----
     const std::vector<FlowPointData>& flow_points() const { return flows_; }
@@ -639,6 +664,8 @@ private:
     void finish_source(Source& src, IngestStats* st = nullptr);
     void enforce_budget();
     void compact_flows();
+    // Drops the front blocks of fiber slice indices whose slices are all evicted (after an eviction).
+    void prune_slice_index();
     bool flow_point_retained(const FlowPointData& f) const;
     const Zone* find_zone_for_flow(const FlowPointData& fp, ZoneRef* ref) const;
 

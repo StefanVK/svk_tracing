@@ -809,7 +809,7 @@ size_t TraceModel::memory_usage() const {
         b += sizeof(Track) + t.name.capacity();
         for (const auto& l : t.lanes_) b += sizeof(ZoneLane) + l.memory_bytes();
         for (const auto& l : t.overflow_) b += sizeof(ZoneLane) + l.memory_bytes();
-        b += t.instants_.memory_bytes() + t.flow_index_.memory_bytes();
+        b += t.instants_.memory_bytes() + t.flow_index_.memory_bytes() + t.slice_index_.memory_bytes();
         b += (t.open_.capacity() + t.overflow_pending_.capacity()) * sizeof(Zone);
         b += t.tiers_.capacity() * sizeof(TierRange) +
              (t.dropped_.capacity() + t.dropped_pending_.capacity()) * sizeof(DroppedRange);
@@ -1000,6 +1000,7 @@ size_t TraceModel::evict_to(size_t target) {
     if (evicted_any) {
         ++data_generation_;
         compact_flows();
+        prune_slice_index();
         char buf[160];
         size_t now = memory_usage();
         std::snprintf(buf, sizeof(buf), "memory budget: evicted %zu KiB (now %zu MiB)",
@@ -1068,6 +1069,24 @@ void TraceModel::compact_flows() {
         tracks_[f.track]->flow_index_.push(FlowIndexEntry{f.t, idx, kept_epoch[k]});
     }
     for (auto& tp : tracks_) tp->flow_index_.flush(0);
+}
+
+// Index entries are not removed with their slice zone: front blocks whose slices are all gone are dropped here. A
+// block with one retained slice stays whole (slices of several threads interleave, and threads are evicted at their
+// own pace), so an index can hold up to a block of stale entries more than needed; lookups skip them.
+void TraceModel::prune_slice_index() {
+    for (auto& tp : tracks_) {
+        Track& t = *tp;
+        auto& ix = t.slice_index_;
+        // Retained for sure from the thread's eviction horizon on, and while the thread has unmerged data.
+        auto retained = [&](const FiberSliceEntry& e) {
+            if (e.thread >= tracks_.size()) return false;
+            const Track& th = *tracks_[e.thread];
+            return e.t >= th.evicted_before_ || th.dirty_ || fiber_slice_ref(t.index, e).valid();
+        };
+        while (!ix.blocks().empty() && std::none_of(ix.blocks().front().begin(), ix.blocks().front().end(), retained))
+            ix.pop_front_block();
+    }
 }
 
 uint64_t TraceModel::total_zones() const {
