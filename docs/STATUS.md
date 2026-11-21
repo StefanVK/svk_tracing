@@ -105,9 +105,9 @@ Final tree = the working tree after both fix rounds (79 files), committed unchan
    supported); Windows concurrent-save tail latency (a save while the app runs shows in the
    p99.9 of the writer threads on the same cores). Unchanged.
 9. macOS untested; no native-Linux hardware numbers (every Linux number so far is from the WSL2
-   VM). GitHub Actions (ubuntu-24.04, Ninja, one job with g++ 13 and one with clang 18) runs the
-   non-integration tests on every push; the Docker image (Ubuntu 24.04, g++ 13.3, clang 18.1,
-   CMake 3.28, Python 3.12) runs `docker/ci.sh` with either compiler.
+   VM). GitHub Actions (ubuntu-24.04, Ninja, one job each with g++ 13, g++ 14 and clang 18) runs
+   the non-integration tests on every push; the Docker image (Ubuntu 24.04, g++ 13.3, g++ 14.2,
+   clang 18.1, CMake 3.28, Python 3.12) runs `docker/ci.sh` with any of the three.
 10. **Stress harness "silent holes": root cause found and mostly fixed; a residual remains.**
     Not a harness problem: `take_snapshot` over-claimed `TierCoverage`. Fixed 2026-11-20 in three
     steps (DESIGN 1.5): (a) CONC-1: the copies of the threads' writing chunks (taken before tier 0
@@ -169,8 +169,10 @@ Final tree = the working tree after both fix rounds (79 files), committed unchan
 16. `CounterSeries` whole-series `min_` / `max_` is recomputed after an eviction only when some
     block is dirty, so the y-range can still include evicted extremes (wider range, not wrong
     data). Older than round 6; the per-block summaries were fixed (RD-5).
-17. **CI and test coverage gaps.** CI covers MSVC, g++ 13 and, since 2026-11-21, clang 18 (with
-    libstdc++; the hosted clang job has not run yet, see the change log). Not in CI: clang with
+17. **CI and test coverage gaps.** CI covers MSVC, g++ 13 and, since 2026-11-21, g++ 14 and
+    clang 18 (clang with libstdc++: the newest one installed, which is libstdc++ 14 in the Docker
+    image since g++ 14 is in it, so clang 18 with libstdc++ 13 is no longer run anywhere; the
+    hosted g++ 14 job has not run yet, see the change log). Not in CI: clang with
     libc++, clang 14/15 and g++ 11/12 (the macro header was checked with clang 14/15/18 and g++
     11/12/13 by hand, WSL / Docker), and sanitizer builds with clang. CI does not run the
     minimum Python version (`requires-python >= 3.8`; Linux CI is 3.12; Python 3.8 was run only
@@ -203,8 +205,10 @@ Final tree = the working tree after both fix rounds (79 files), committed unchan
     function 'static consteval std::source_location std::source_location::current(...)'` (no
     line given) for every coroutine of that promise type. Measured with a 15-line file including
     only `svkt/coro.hpp`: g++ 13.3.0 (Ubuntu 24.04) fails at `-O0` and compiles at `-Og`, `-O1`,
-    `-O2`; g++ 11.4 and 12.3 (Ubuntu 22.04) and clang 18.1.3 compile at `-O0`. Not measured:
-    g++ 14 and later, whether a GCC bug report exists, a workaround. CI did not see it because
+    `-O2`; g++ 11.4 and 12.3 (Ubuntu 22.04), g++ 14.2.0 (Ubuntu 24.04, measured 2026-11-21 with
+    the same kind of file at `-O0`, `-Og`, `-O1`, `-O2`) and clang 18.1.3 compile at `-O0`. So
+    of the versions measured only 13.3 is affected. Not measured: other 13.x releases, g++ 15
+    and later, whether a GCC bug report exists, a workaround. CI did not see it because
     every Linux build is Release. Until solved: an application built with g++ 13 at `-O0` has to
     use `-Og` or leave `svkt_set_site()` out of that build.
 
@@ -373,15 +377,17 @@ the alternative.
 * Linux CI script: `docker/ci.sh` (`BUILD=...` chooses the directory). In a container, from the
   repo root: `docker build -t svkt-linux -f docker/Dockerfile .` then `docker run --rm
   svkt-linux` (~5 min; `.dockerignore` is an allowlist: add new top-level source directories).
-  That run uses g++ 13; clang 18: `docker run --rm -e CC=clang-18 -e CXX=clang++-18 svkt-linux`
-  (the script passes `CC` / `CXX` on to CMake and prints the compiler version first).
+  That run uses g++ 13; g++ 14: `docker run --rm -e CC=gcc-14 -e CXX=g++-14 svkt-linux`;
+  clang 18: `docker run --rm -e CC=clang-18 -e CXX=clang++-18 svkt-linux`
+  (the script passes `CC` / `CXX` on to CMake and prints the compiler version first, and for
+  clang the GCC installation whose libstdc++ it uses: `/usr/lib/gcc/x86_64-linux-gnu/14`).
   Docker Desktop runs inside the same WSL2 VM as the Ubuntu distro: never run latency
   benchmarks in WSL and Docker at the same time.
 * GitHub Actions: `.github/workflows/ci.yml`, on push to `master`, pull requests and manual
-  dispatch. Linux (ubuntu-24.04, Ninja; a matrix with one job for g++ and one for clang 18,
+  dispatch. Linux (ubuntu-24.04, Ninja; a matrix with one job each for g++, g++ 14 and clang 18,
   `fail-fast` off) and Windows (windows-latest, MSVC): full Release build, fails on warnings
   outside `_deps`, `ctest -LE integration` (19 tests each; serial; a failed test executable is
-  rerun once for the wall-time gates), Python tests (not in the clang job: nothing in them
+  rerun once for the wall-time gates), Python tests (only in the g++ job: nothing in them
   depends on the C++ compiler). Integration tests and the benchmark run only in
   `docker/ci.sh`. Excluded: `viewer_selftest` on Windows.
   History: run 44187652950 (2026-11-17) failed on Windows in the reader backpressure test
@@ -414,8 +420,8 @@ the alternative.
   `README.md` (usage and measured performance).
 * Platforms: Windows 11 (MSVC 2026 19.52 with CMake 4.5 primary, MSVC 2022 19.38 earlier;
   `/W4 /permissive-`, warning-clean), Linux via WSL2 Ubuntu 22.04 (g++-11 and g++-12,
-  `-Wall -Wextra -Wpedantic`), the Docker image and the hosted CI (g++ 13 and clang 18, both
-  with libstdc++ 13). macOS and native Linux hardware untested.
+  `-Wall -Wextra -Wpedantic`), the Docker image and the hosted CI (g++ 13, g++ 14 and clang 18;
+  clang with the newest libstdc++ installed, 14 in the Docker image). macOS and native Linux hardware untested.
 * Harnesses kept in the repo, opt-in and out of CI: `tests/soak/` (CV-application soak with
   ground truth, driver and validators), `tests/stress/` (concurrency stress for sanitizers,
   hot-path and throughput harnesses). Latency: `bench/switch_latency.cpp`, `bench/bench.cpp`.
@@ -519,6 +525,35 @@ log).
 
 ## 6. Change log, newest first
 
+### 2026-11-21: g++ 14 in the test environments
+
+* **Docker:** the image installs `g++-14` (14.2.0, with libstdc++ 14) next to the default g++
+  13.3; `docker run --rm -e CC=gcc-14 -e CXX=g++-14 svkt-linux` is the full Linux run with it.
+  The default run is still g++ 13.
+* **Side effect on the clang run, measured:** clang selects the newest GCC installation, so in
+  the rebuilt image clang 18 builds against libstdc++ 14 (before: 13). `docker/ci.sh` and the
+  hosted Configure step now print clang's "Selected GCC installation" line. clang 18 with
+  libstdc++ 13 is no longer run anywhere (not pinned with `--gcc-install-dir`: the newest
+  libstdc++ is what a user with both compilers installed gets).
+* **GitHub Actions:** a third Linux matrix job, "Linux (g++ 14, Ninja)" (`gcc-14` / `g++-14`,
+  installs the `g++-14` package); the Python tests still run only in the "g++" job.
+* **The first g++ 14 build of the full tree had one warning** that g++ 13, clang 18 and MSVC do
+  not give: `-Wfree-nonheap-object` inside `std::vector` for `viewer/src/png.cpp`, where
+  `z.push_back(0x78)` directly followed `z.reserve(...)` (`-O3`; the code was correct, the
+  warning is about a reallocation path that cannot be taken there). Changed: the two zlib
+  header bytes are appended with one `insert`. No other file warned.
+* **Open item 20 measured with g++ 14.2:** the `svkt_set_site()` pattern compiles at `-O0`,
+  `-Og`, `-O1`, `-O2` (g++ 13.3 fails at `-O0` in the same image, as before). The `coro.hpp`
+  comment lists g++ 14.
+* Verified on the working tree: Docker image rebuilt, `docker/ci.sh` with g++ 14.2, clang 18.1.3
+  (libstdc++ 14) and g++ 13.3, one run each, the three side by side: warning-clean, ctest
+  25/25, Python 117 tests OK (2 skipped), viewer selftest PASS, `CI OK`. Windows, MSVC 19.52,
+  `build/vs2026`, at the same time: `png.cpp` and the dependents of `coro.hpp` recompiled with 0
+  warnings, ctest 26/26 (includes the PNG encoder test in `svkt_viewer_tests`). The benchmark
+  lines of those runs are not recorded: the runs overlapped.
+* Not verified: the hosted g++ 14 job (runs with the first push; the job installs `g++-14`),
+  which libstdc++ the hosted clang job selects (its Configure step prints it from the next run
+  on); the Python tests on Windows (no Python change).
 ### 2026-11-21: coroutine names, whole name on the lifetime zone, lambdas as `fn::<lambda:LINE>`
 
 Found by the application that ported its generic task type to `TracedPromise` sites: about 45 of

@@ -51,8 +51,8 @@
 //    g++ 11 and clang 18 function, file and line; MSVC 19.5x the same in get_return_object() but
 //    only the function in a promise constructor's default argument; MSVC 19.3x only the function;
 //    clang 15 nothing (the call is ignored and svkt_name stays). g++ 13.3 rejects the defaulted
-//    argument at -O0 ("taking address of an immediate function"; -Og and higher, g++ 11 / 12 and
-//    clang 18 compile it: docs/STATUS.md open item 20). The line is the one the compiler
+//    argument at -O0 ("taking address of an immediate function"; -Og and higher, g++ 11 / 12 / 14
+//    and clang 18 compile it: docs/STATUS.md open item 20). The line is the one the compiler
 //    assigns to the implicit call: the function's closing brace (g++, MSVC) or its name (clang).
 //    The location must not be captured in a base class or an implicit constructor: it then names
 //    the promise type. Sites are kept in a fixed table (4096 coroutine functions per process;

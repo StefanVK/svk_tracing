@@ -81,8 +81,10 @@ std::vector<uint8_t> encode_png(int width, int height, int channels, const uint8
     // zlib stream with stored (uncompressed) deflate blocks of at most 65535 bytes.
     std::vector<uint8_t> z;
     z.reserve(raw.size() + raw.size() / 65535 * 5 + 16);
-    z.push_back(0x78);  // CMF: deflate, 32K window
-    z.push_back(0x01);  // FLG: (0x7801 % 31 == 0), no dictionary, fastest
+    // CMF: deflate, 32K window; FLG: (0x7801 % 31 == 0), no dictionary, fastest. One insert, not two push_back:
+    // for a push_back right after reserve() g++ 14.2 reports -Wfree-nonheap-object in std::vector at -O3.
+    static const uint8_t zlib_header[2] = {0x78, 0x01};
+    z.insert(z.end(), zlib_header, zlib_header + 2);
     size_t pos = 0;
     do {
         const size_t n = std::min<size_t>(65535, raw.size() - pos);

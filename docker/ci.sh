@@ -11,7 +11,9 @@
 # Environment: BUILD (build dir, default build/linux-ci), JOBS (parallel build jobs, default nproc),
 #              CTEST_ARGS (extra ctest arguments), SKIP_BENCH=1 to skip the benchmark,
 #              CC / CXX (compiler, read by CMake when BUILD is first configured; default: the system g++).
-# clang 18:    docker run --rm -e CC=clang-18 -e CXX=clang++-18 svkt-linux
+# g++ 14:      docker run --rm -e CC=gcc-14 -e CXX=g++-14 svkt-linux
+# clang 18:    docker run --rm -e CC=clang-18 -e CXX=clang++-18 svkt-linux   (builds against the newest libstdc++
+#              installed, 14 in the image, not the default g++'s: the "Selected GCC installation" line below)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -21,6 +23,7 @@ section() { printf '\n==== %s ====\n' "$*"; }
 
 section "configure"
 "${CXX:-c++}" --version | sed -n 1p   # sed reads to the end: no SIGPIPE under pipefail
+"${CXX:-c++}" -v -x c++ -E /dev/null -o /dev/null 2>&1 | grep "Selected GCC installation" || true   # clang only
 cmake -S . -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release
 
 section "build"

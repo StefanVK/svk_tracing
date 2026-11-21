@@ -1,5 +1,5 @@
 # Build check + quick tests on every push to master and every pull request.
-#   - Linux with g++ and with clang 18 (one job each), Windows with MSVC.
+#   - Linux with g++ (the runner's default, 13), g++ 14 and clang 18 (one job each), Windows with MSVC.
 #   - Full tree (libraries, CLI, viewer, examples, bench, tests), Release, warning-clean (outside _deps).
 #   - ctest without the "integration" label (client, reader, viewer unit tests, example smoke tests;
 #     ~3 min on hosted runners),
@@ -39,7 +39,8 @@ jobs:
       matrix:
         include:
           - { name: "g++", cc: gcc, cxx: g++, packages: "" }
-          # clang with the system libstdc++ (g++ 13's), not libc++
+          - { name: "g++ 14", cc: gcc-14, cxx: g++-14, packages: g++-14 }
+          # clang with libstdc++, not libc++: the newest one installed (the Configure step prints which)
           - { name: "clang 18", cc: clang-18, cxx: clang++-18, packages: clang-18 }
     env:
       BUILD: build/ci
@@ -62,6 +63,7 @@ jobs:
         # CMake takes the compiler from CC / CXX (job env).
         run: |
           "$CXX" --version
+          "$CXX" -v -x c++ -E /dev/null -o /dev/null 2>&1 | grep "Selected GCC installation" || true   # clang only
           cmake -S . -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release
 
       - name: Build (fails on warnings outside _deps)
