@@ -119,6 +119,8 @@ private:
     void draw_messages_panel();
     void draw_find_panel();
     void start_find();  // searches for find_query_ with the current options now
+    // The processes Find skips: the hidden ones (sorted), none while find_hidden_ is on.
+    std::vector<uint32_t> find_skip_streams() const;
     void draw_log_panel();
     void draw_dialogs();
     void do_pending_save();
@@ -158,6 +160,7 @@ private:
     bool stats_visible_ = false;
     char find_query_[256] = "";
     bool find_exact_ = false, find_fibers_ = false, find_args_ = true;
+    bool find_hidden_ = false;  // also search processes hidden in the timeline
     bool focus_find_ = false;
     bool find_pending_ = false;  // query edited: search once it has been unchanged for kFindDebounceNs
     uint64_t find_edit_ns_ = 0;  // time of the last query edit

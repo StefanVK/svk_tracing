@@ -488,6 +488,39 @@ TEST_CASE("find job and message index") {
     for (const auto& r : mi.rows()) CHECK(L.m.stream(r.stream).messages()[r.index].level >= 2);
 }
 
+TEST_CASE("find job skips the given processes") {
+    Loaded L;
+    SynthOptions so;
+    so.zones = 30000;
+    so.streams = 3;
+    load_synth(L, so);
+    REQUIRE(L.m.streams().size() == 3);
+    auto run = [&](FindJob& fj, std::vector<uint32_t> skip) {
+        fj.start(L.m, "infer", true, false, FindJob::Keep::Earliest, false, std::move(skip));
+        while (!fj.advance(L.m, 0.0)) {
+        }
+    };
+    // Matches per process, all processes searched.
+    FindJob all;
+    run(all, {});
+    std::vector<uint64_t> per_stream(3, 0);
+    for (const FindHit& h : all.hits()) ++per_stream[L.m.track(h.ref.track).stream];
+    REQUIRE(all.total_matches() == all.hits().size());  // (not truncated: the counts below are complete)
+    for (uint64_t n : per_stream) CHECK(n > 0);
+    // Process 1 skipped: only matches of 0 and 2, and all of them.
+    FindJob fj;
+    run(fj, {1});
+    CHECK(fj.skip_streams() == std::vector<uint32_t>{1});
+    CHECK(fj.total_matches() == per_stream[0] + per_stream[2]);
+    for (const FindHit& h : fj.hits()) CHECK(L.m.track(h.ref.track).stream != 1);
+    // Every process skipped: finished at once, no matches.
+    fj.start(L.m, "infer", true, false, FindJob::Keep::Earliest, false, {0, 1, 2});
+    CHECK_FALSE(fj.running());
+    CHECK(fj.has_results());
+    CHECK(fj.total_matches() == 0);
+    CHECK(fj.hits().empty());
+}
+
 TEST_CASE("find job keeps the first matches of the sort order when the list is truncated") {
     Loaded L;
     SynthOptions so;

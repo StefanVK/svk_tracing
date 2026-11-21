@@ -546,6 +546,21 @@ log).
 
 ## 6. Change log, newest first
 
+### 2026-11-21: viewer, Find searches the shown processes only
+
+* Requested: Find listed zones of processes they had hidden. Now hidden processes are
+  left out (`FindJob::start` takes `skip_streams`; `App::find_skip_streams`), the summary line
+  says "N hidden processes not searched", and hiding or showing a process searches again with
+  the same query and options (`App::update_jobs`). New option *hidden processes* (off by
+  default, not persisted) searches them too. Names hidden by the track filter are still
+  searched. DESIGN 4 "Details".
+* Test: `find job skips the given processes` (`test_viewer.cpp`: per-process counts add up,
+  no hit from a skipped process, all skipped finishes at once with no matches).
+* Verified: Windows (MSVC 19.52) viewer and tests build without warnings outside `_deps`,
+  ctest `-R viewer` 4/4; screenshot of the Find row with the new checkbox (`--find infer`).
+  Not checked: the re-search on hiding a process in an interactive run (no screenshot option
+  hides a process; reasoned only).
+
 ### 2026-11-21: viewer settings persist; flow point names over the selection and on a hovered flow
 
 * Requested: the names next to flow points (suspend, resume, ...) were hidden under the
@@ -1131,7 +1146,8 @@ Second fix round (every re-review finding; patches applied after the first merge
 * Track filter: persisting the filter and the label column width (the settings file holds the
   View settings only); grouping thread names
   by pattern (`worker_2`, `worker_4` -> `worker_#`); a zone-name / duration / level filter that
-  dims zones; Statistics and Find restricted to shown tracks; layout cost with ~100k tracks while
+  dims zones; Statistics restricted to shown processes, Statistics and Find to shown track
+  names (Find skips hidden processes only); unloading a process for the session; layout cost with ~100k tracks while
   a name is hidden is O(tracks).
 * Hide idle tracks: flow arrows into a track with nothing in view are not drawn (turn the
   setting off to follow a long arrow); with thousands of tracks rebuilds follow the view at

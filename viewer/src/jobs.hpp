@@ -129,9 +129,10 @@ public:
     // Which kMaxHits matches the list keeps when there are more: the first ones of the display sort order, so a
     // sorted list always starts with the true first matches of that order.
     enum class Keep : uint8_t { Earliest, Latest, Shortest, Longest };
-    // include_args: a zone also matches when one of its arguments does (arg_matches).
+    // include_args: a zone also matches when one of its arguments does (arg_matches). skip_streams: processes not
+    // searched (sorted stream indices; the viewer passes the hidden ones unless asked to search them too).
     void start(const reader::TraceModel& m, const std::string& query, bool exact, bool include_fiber_slices,
-               Keep keep = Keep::Earliest, bool include_args = false);
+               Keep keep = Keep::Earliest, bool include_args = false, std::vector<uint32_t> skip_streams = {});
     bool advance(const reader::TraceModel& m, double budget_ms);
     void clear();
     bool running() const { return running_; }
@@ -142,6 +143,7 @@ public:
     bool fiber_slices() const { return fibers_; }
     bool args() const { return args_; }
     Keep keep() const { return keep_; }
+    const std::vector<uint32_t>& skip_streams() const { return skip_streams_; }
     // An argument that matches the query of the running / last search (whatever include_args was).
     bool arg_matches(const reader::Arg& a) const { return viewer::arg_matches(a, needle_, exact_); }
     // Sorted by begin once finished; beyond kMaxHits matches only the first kMaxHits by keep() are kept.
@@ -158,6 +160,7 @@ public:
 private:
     bool name_matches(const reader::TraceModel& m, uint32_t id);
     std::string query_, needle_;
+    std::vector<uint32_t> skip_streams_;
     bool exact_ = false, fibers_ = false, args_ = false;
     Keep keep_ = Keep::Earliest;
     ZoneScan scan_;

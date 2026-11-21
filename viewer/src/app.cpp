@@ -603,6 +603,11 @@ void App::update_jobs() {
     if (!stats_.running()) stats_busy_ns_ = 0;
     else if (stats_busy_ns_ == 0) stats_busy_ns_ = now;
     if (find_pending_ && now - find_edit_ns_ >= kFindDebounceNs) start_find();
+    // A process hidden or shown since the search: search again over the processes now shown (same query and
+    // options; an unsubmitted edit of the query field stays pending).
+    else if (!find_.query().empty() && !find_hidden_ && find_.skip_streams() != find_skip_streams())
+        find_.start(model_, find_.query(), find_.exact(), find_.fiber_slices(), find_.keep(), find_.args(),
+                    find_skip_streams());
     if (find_.running()) find_.advance(model_, 3.0);
     if (msgs_visible_ || msgs_.building()) {
         msgs_.set_filter(msg_filter_, static_cast<uint8_t>(msg_level_));

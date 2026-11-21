@@ -1502,6 +1502,12 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   begin or duration; beyond 50000 matches the list keeps the first 50000 of the current
   sort order, so a sorted list always starts with the true earliest / latest / shortest /
   longest matches; changing the sort of a truncated list searches again).
+  Find searches the shown processes only: hidden ones (View > Processes, the Sources
+  checkbox) are left out of the scan's track list (`FindJob::start`, `skip_streams`), the
+  summary line says how many, and hiding or showing a process searches again with the same
+  query (`App::update_jobs`). Option *hidden processes* (off) searches them too; selecting
+  such a match shows its process again (`Timeline::reveal`). Names hidden by the track
+  filter are still searched.
   **Find in arguments** (option *args*, on by default): a zone whose name does not match
   is also found when one of its arguments does (`arg_matches`, `jobs.cpp`): the query is
   part of the key, of the value as the panels show it (`format_arg_value`: numbers as

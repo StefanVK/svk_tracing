@@ -957,7 +957,15 @@ void App::draw_messages_panel() {
 // ---------------------------------------------------------------------------------------------------------------
 void App::start_find() {
     find_pending_ = false;
-    find_.start(model_, find_query_, find_exact_, find_fibers_, find_keep_, find_args_);
+    find_.start(model_, find_query_, find_exact_, find_fibers_, find_keep_, find_args_, find_skip_streams());
+}
+
+std::vector<uint32_t> App::find_skip_streams() const {
+    std::vector<uint32_t> skip;
+    if (find_hidden_) return skip;
+    for (uint32_t si = 0; si < model_.streams().size(); ++si)
+        if (!timeline_.stream_visible(si)) skip.push_back(si);
+    return skip;
 }
 
 namespace {
@@ -1028,6 +1036,11 @@ void App::draw_find_panel() {
     ImGui::SameLine();
     search_now |= ImGui::Checkbox("fiber slices", &find_fibers_);
     ImGui::SetItemTooltip("Also find fiber slices: the spans in which a thread ran a fiber, named after the fiber.");
+    ImGui::SameLine();
+    search_now |= ImGui::Checkbox("hidden processes", &find_hidden_);
+    ImGui::SetItemTooltip(
+        "Also search the processes hidden in the timeline (View > Processes, or the checkbox in Sources).\n"
+        "Selecting a match there shows its process again.");
     if (search_now) start_find();
     const auto& hits = find_.hits();
     // Prev / next relative to the selection (or the view centre).
@@ -1062,10 +1075,10 @@ void App::draw_find_panel() {
         return;
     }
     if (!find_.has_results() || find_.query().empty()) {
-        ImGui::TextDisabled(find_args_ ? "Search zone names and arguments across all processes (case-insensitive). "
-                                         "Click Begin or Duration to sort the results."
-                                       : "Search zone names across all processes (case-insensitive). "
-                                         "Click Begin or Duration to sort the results.");
+        ImGui::TextDisabled(
+            "Search zone names%s across all %sprocesses (case-insensitive). "
+            "Click Begin or Duration to sort the results.",
+            find_args_ ? " and arguments" : "", find_hidden_ ? "" : "shown ");
         return;
     }
     char trunc[64] = "";
@@ -1078,11 +1091,15 @@ void App::draw_find_panel() {
     std::string by_arg;
     if (find_.args() && find_.matches_by_arg() > 0)
         by_arg = " (" + format_count(find_.matches_by_arg()) + " by argument)";
+    // (Hidden processes left out of the search.)
+    char skipped[64] = "";
+    if (const size_t n = find_.skip_streams().size())
+        std::snprintf(skipped, sizeof(skipped), "  (%zu hidden process%s not searched)", n, n == 1 ? "" : "es");
     text_disabled_tip(
-        nullptr, "'%s': %s matches%s, total %s, mean %s, min %s, max %s%s", find_.query().c_str(),
+        nullptr, "'%s': %s matches%s, total %s, mean %s, min %s, max %s%s%s", find_.query().c_str(),
         format_count(find_.total_matches()).c_str(), by_arg.c_str(), format_duration(find_.total_ns()).c_str(),
         format_duration(find_.total_matches() ? find_.total_ns() / int64_t(find_.total_matches()) : 0).c_str(),
-        format_duration(find_.min_ns()).c_str(), format_duration(find_.max_ns()).c_str(), trunc);
+        format_duration(find_.min_ns()).c_str(), format_duration(find_.max_ns()).c_str(), trunc, skipped);
     if (ImGui::BeginTable("##hits", 6,
                           ImGuiTableFlags_Sortable | ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg |
                               ImGuiTableFlags_Resizable | ImGuiTableFlags_BordersInnerV)) {
@@ -1117,7 +1134,8 @@ void App::draw_find_panel() {
         // A truncated list holds only the first kMaxHits of the order it was searched with: search again for the
         // first ones of the new order.
         if (find_.truncated() && find_.keep() != find_keep_) {
-            find_.start(model_, find_.query(), find_.exact(), find_.fiber_slices(), find_keep_, find_.args());
+            find_.start(model_, find_.query(), find_.exact(), find_.fiber_slices(), find_keep_, find_.args(),
+                        find_.skip_streams());
             ImGui::EndTable();
             return;
         }

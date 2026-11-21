@@ -187,8 +187,9 @@ void FindJob::clear() {
 }
 
 void FindJob::start(const TraceModel& m, const std::string& query, bool exact, bool include_fiber_slices, Keep keep,
-                    bool include_args) {
+                    bool include_args, std::vector<uint32_t> skip_streams) {
     query_ = query;
+    skip_streams_ = std::move(skip_streams);
     needle_ = to_lower_ascii(query);
     exact_ = exact;
     fibers_ = include_fiber_slices;
@@ -201,7 +202,20 @@ void FindJob::start(const TraceModel& m, const std::string& query, bool exact, b
     total_ns_ = 0;
     min_ns_ = kTimeMax;
     max_ns_ = 0;
-    scan_.reset(m, {}, ZoneScan::Range{});
+    std::vector<uint32_t> tracks;  // (empty = all)
+    if (!skip_streams_.empty()) {
+        for (uint32_t ti = 0; ti < m.tracks().size(); ++ti)
+            if (!std::binary_search(skip_streams_.begin(), skip_streams_.end(), m.track(ti).stream))
+                tracks.push_back(ti);
+        if (tracks.empty()) {  // every process skipped: nothing to search
+            min_ns_ = 0;
+            running_ = false;
+            has_results_ = true;
+            ++generation_;
+            return;
+        }
+    }
+    scan_.reset(m, tracks, ZoneScan::Range{});
     running_ = !query.empty();
     has_results_ = query.empty();
     ++generation_;
