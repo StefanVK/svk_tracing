@@ -932,6 +932,16 @@ exports so they never stall streaming.
   Cost: a flow is one Flow record per point (begin, end, each step) and one
   `new_flow_id()`; the measured per-coroutine numbers are in `tests/stress/README.md`
   (`fm_cost`).
+* **Point names.** Every flow point of the coroutine support is recorded with a source
+  location of its own, named after what the point is: `create` (promise constructor),
+  `await` / `suspend` (a suspension point), `wake` (`note_wake()`), `done` (the awaited
+  coroutine completed) and `resume` (an entry that ends the flow). A Flow record has
+  no location on the wire, only a name (PROTOCOL 5.4), so the encoder sends the
+  location's name there (`WireEncoder::flow_name`, one string id per location and
+  connection; nothing changes on the recording path, the record holds the location id
+  as before). Without it a chain of three points on two tracks does not say whether a
+  thread created, woke or completed the coroutine; that had to be guessed from timing.
+  `SVKT_FLOW_*` locations have an empty name and send none.
 * **Coroutine sites** (`svkt_set_site(std::source_location)`): one promise type usually
   serves every coroutine function of an application (`Task<T>`), so a static
   `svkt_name` names them all alike. A defaulted `std::source_location` argument of
@@ -1332,6 +1342,17 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   entry, before any zone on the fiber, so it is unbound and the chain stops there.
   A join (the second of two callbacks starting the next step) links only the callback
   that did it; record a flow from the other branch to show both.
+* **Flow point names** (View menu, N; off by default): a flow point recorded with a name
+  (PROTOCOL 5.4; the coroutine support's `create`, `await`, `suspend`, `wake`, `done`,
+  `resume`) shows it in the Selection panel's Flows list, in a column after the phase
+  (tooltip: what the coroutine names mean), and, when switched on, next to the point in
+  the timeline for every flow drawn: small text in the flow's colour on a dark plate,
+  above the point for a begin or step and below it for an end (the end of one flow
+  and the begin of the next are often a few pixels apart in one zone). Points on
+  screen only; no placement beyond that, so labels of points at the same place
+  overlap. A point without a zone says why in the list: "outside any zone" (a
+  standalone point: no zone was open on the track, or it is not retained), "zone not
+  retained" (recorded in a zone's flows block) or "instant".
 * **Arrange by flow** (R, Shift+R clears; Selection panel, zone context menu, View
   menu): with dozens of threads and hundreds of fibers a chain's tracks are far apart.
   Arranging moves every track holding a zone of the highlighted related directions

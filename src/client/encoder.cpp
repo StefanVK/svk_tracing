@@ -20,6 +20,7 @@ void WireEncoder::reset() {
     // ids are never reused within a connection; a new connection may restart them
     next_string_ = 1;
     loc_sent_.clear();
+    loc_flow_name_.clear();
     tracks_.clear();
     std::vector<SnapFiber>().swap(snap_meta_);
     std::string().swap(snap_names_);
@@ -93,6 +94,22 @@ uint32_t WireEncoder::ensure_loc(uint32_t loc) {
     end_msg(tok);
     loc_sent_[loc] = 1;
     return loc;
+}
+
+// A Flow record has no loc on the wire, only a name (PROTOCOL 5.1): the name of the point's source location, which
+// says what the point is ("create", "await", "wake", ... from svkt/coro.hpp; SVKT_FLOW_* locations have none). The
+// string id is looked up once per loc and connection; ids are never reused within a connection, so it stays valid
+// when the intern table forgets the string.
+uint32_t WireEncoder::flow_name(uint32_t loc) {
+    if (loc == 0) return 0;
+    if (loc < loc_flow_name_.size() && loc_flow_name_[loc]) {
+        return loc_flow_name_[loc] == kNoFlowName ? 0 : loc_flow_name_[loc];
+    }
+    if (loc >= loc_flow_name_.size()) loc_flow_name_.resize(static_cast<size_t>(loc) + 256, 0);
+    LocEntry e;
+    const uint32_t id = get_loc(g_, loc, e) && e.name && *e.name ? intern(e.name) : 0;
+    loc_flow_name_[loc] = id ? id : kNoFlowName;
+    return id;
 }
 
 void WireEncoder::send_track_def(uint64_t track, const TrackInfo& info) {
@@ -550,6 +567,7 @@ void WireEncoder::encode_record(std::vector<uint8_t>& buf, const rec::View& v) {
             break;
         }
         case Rec::Flow: {
+            if (name_id == 0) name_id = flow_name(v.loc);
             size_t tok = w.begin_record(Rec::Flow);
             w.u8(v.phase);
             w.u8(v.level);
@@ -622,7 +640,7 @@ size_t WireEncoder::encode_fast(uint8_t* d0, const rec::View& v) {
             d = put<uint16_t>(d, flags);
             d = put<uint16_t>(d, v.depth);
             d = put<uint64_t>(d, v.flow_id);
-            d = put<uint32_t>(d, 0);
+            d = put<uint32_t>(d, flow_name(v.loc));
             d = put<uint64_t>(d, v.t0);
             break;
         case Rec::FiberSlice:

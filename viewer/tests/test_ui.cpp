@@ -1463,6 +1463,65 @@ TEST_CASE("headless UI: arranging keeps the tracks a flow passes outside any zon
     CHECK(draw_data_finite());
 }
 
+TEST_CASE("headless UI: flow point names next to the points (N) and in the Flows list") {
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    // main [1000, 2000] begins F in its flows block (no name); w2 records a "wake" step outside any zone; the flow
+    // ends as "resume" in w3 [3000, 4000]. G has two named points that the selection does not touch.
+    const uint64_t F = P::make_flow_id(1, 91), G = P::make_flow_id(1, 92);
+    Builder b = r3_stream();
+    b.str(10, "wake");
+    b.str(11, "resume");
+    for (uint64_t t : {2, 3}) b.track(t, P::TrackKind::Thread, "w" + std::to_string(t), t);
+    b.begin_events(1);
+    b.zone(1, 0, 1, 0, 1000, 2000, {{1, F}});
+    b.end_events();
+    b.begin_events(2);
+    b.flow(2, F, 2500, P::kFlowDepthInnermost, 10);
+    b.zone(1, 0, 1, 0, 6000, 7000);
+    b.flow(1, G, 6100, P::kFlowDepthInnermost, 10);
+    b.flow(3, G, 6900, P::kFlowDepthInnermost, 11);
+    b.end_events();
+    b.begin_events(3);
+    b.zone(1, 0, 1, 0, 3000, 4000);
+    b.flow(3, F, 3500, P::kFlowDepthInnermost, 11);
+    b.end_events();
+    r3_feed(app, b);
+    for (int i = 0; i < 3; ++i) frame(app);
+    TraceModel& m = app.model();
+    Timeline& tl = app.timeline();
+    const std::vector<ResolvedFlowPoint> chain = m.flow_chain(F);
+    REQUIRE(chain.size() == 3);
+    CHECK(chain[0].name == 0);
+    CHECK(m.str(chain[1].name) == "wake");
+    CHECK_FALSE(chain[1].bound);
+    CHECK(m.str(chain[2].name) == "resume");
+    const Track* tm = m.find_track(0, 1);
+    REQUIRE(tm);
+    const ZoneRef zmain = m.zone_at(tm->index, 1500, 0);
+    REQUIRE(zmain.valid());
+    tl.fit_all(false);
+    tl.select(zmain, false);
+    app.show_tab(App::Tab::Selection);  // the Flows list draws the names too
+    for (int i = 0; i < 5; ++i) frame(app);
+    REQUIRE(tl.stats().flows == 2);  // the selection's flow
+    CHECK(tl.stats().flow_labels == 0);
+    // On: the two named points of the selection's flow; with all flows in view, G's two as well.
+    key(app, ImGuiKey_N);
+    for (int i = 0; i < 3; ++i) frame(app);
+    CHECK(tl.settings.flow_labels);
+    CHECK(tl.stats().flow_labels == 2);
+    tl.settings.all_flows_in_view = true;
+    for (int i = 0; i < 3; ++i) frame(app);
+    CHECK(tl.stats().flow_labels == 4);
+    key(app, ImGuiKey_N);
+    for (int i = 0; i < 3; ++i) frame(app);
+    CHECK(tl.stats().flow_labels == 0);
+    CHECK(draw_data_finite());
+}
+
 TEST_CASE("headless UI: the names that change the timeline when toggled (filter_relevance)") {
     Headless h;
     AppOptions ao;

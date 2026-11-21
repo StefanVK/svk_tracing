@@ -258,7 +258,7 @@ sequence number on the wire (a future protocol version).
 | 3 | Counter | `u8 level` · `u16 flags` · `u32 loc_id` · `u32 name_id` · `u64 t` · `f64 value` |
 | 4 | Message | `u8 level` · `u16 flags` · `u32 loc_id` · `u32 color` · `u64 t` · `str text` |
 | 5 | Frame | `u8 level` · `u16 flags` · `u32 loc_id` · `u32 name_id` · `u64 t` — boundary on the named frame set (e.g. one camera image) |
-| 6 | Flow | `u8 phase` (1 begin, 2 step, 3 end) · `u8 level` · `u16 flags` · `u16 depth` (0xFFFF = innermost) · `u64 flow_id` · `u32 name_id` · `u64 t` — a flow point not attached to a zone record |
+| 6 | Flow | `u8 phase` (1 begin, 2 step, 3 end) · `u8 level` · `u16 flags` · `u16 depth` (0xFFFF = innermost) · `u64 flow_id` · `u32 name_id` (0 = none; the point's name, see 5.4) · `u64 t` — a flow point not attached to a zone record |
 | 7 | FiberSlice | `u64 fiber_track` · `u16 depth` · `u64 t_begin` · `u64 t_end` — on an OS-thread track: this thread executed `fiber_track` during the interval, at `depth` in the thread's zone stack. It has no level field: producers and consumers treat it as Normal (tier demotion, SetStreamLevel) |
 | 8 | OpenZone | `u8 level` · `u16 depth` · `u32 loc_id` · `u32 name_id` · `u64 t_begin` — a zone still running when this was sent. Superseded by a later Zone with the same (track, depth, t_begin), or by a newer OpenZone set for the track |
 
@@ -328,7 +328,17 @@ Binding: a flow in a zone's flows block binds to that zone. A standalone Flow
 record binds to the zone on the same track at `depth` (or the innermost zone if
 0xFFFF) whose interval contains `t`, including OpenZones; consumers bind lazily
 at query time and never cache failed bindings. If no zone is found the point is
-drawn on its own ("zone not retained") — never silently re-attached to a parent.
+drawn on its own — never silently re-attached to a parent. (No zone was open when
+it was recorded, or that zone is not retained; the two cannot be told apart.)
+
+A standalone Flow record MAY carry a name (`name_id`): a label of that point (what
+it is), not of the chain; points of one chain usually have different names. Points
+in a flows block have none. The C++ client sends the name of the point's source
+location when it has one: the `SVKT_FLOW_*` macros give none, the coroutine support
+(`svkt/coro.hpp`) names its points `create`, `await`, `suspend`, `wake`, `done` and
+`resume` (DESIGN 1.8), a C location (`svkt_flow`) its own name. The Python client
+sends the `name` argument of `flow_begin` / `flow_step` / `flow_end`. Consumers show
+the name next to the point; the Chrome mapping puts it into `args.name` (section 9).
 
 `flow_id` is a u64. Clients generate ids with the normative function
 

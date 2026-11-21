@@ -57,6 +57,7 @@ struct Options {
     float scale = 0;
     uint32_t streams = 3, threads = 8, fibers = 6;
     bool flows = false;
+    bool flow_labels = false;       // --flow-names: the name of each flow point next to it
     unsigned related = 0;           // --related: highlighted directions of the focused zone (bit 1 << RelatedDirection)
     bool arrange = false;           // --arrange: arrange the tracks of its related zones at the top
     std::vector<std::string> hide;  // --hide: hide thread names / fiber groups containing this text
@@ -96,6 +97,7 @@ void usage() {
         "     --mouse X,Y            rest the mouse at this pixel (instead of on the --focus zone), long enough\n"
         "                            for the tooltip there to show\n"
         "     --flows               enable 'all flows in view'\n"
+        "     --flow-names          enable 'flow point names'\n"
         "     --related prec|fol|both|all  with --focus: highlight its preceding / following / both / connected\n"
         "                            zones and fit the view to them\n"
         "     --arrange              with --focus: arrange the tracks of its related zones (the --related\n"
@@ -162,6 +164,7 @@ bool parse_args(int argc, char** argv, Options& o) {
         else if (a == "--show") o.show = true;
         else if (a == "--demo") o.demo = true;
         else if (a == "--flows") o.flows = true;
+        else if (a == "--flow-names") o.flow_labels = true;
         else if (a == "--arrange") o.arrange = true;
         else if (a == "--all-tracks") o.all_tracks = true;
         else if (a == "--arrange-only") o.arrange = o.arrange_only = true;
@@ -559,6 +562,7 @@ int run_screenshot(GLFWwindow* window, App& app, const Options& o) {
         render_frame(window, app, nullptr, nullptr, o.width, o.height);
     if (!live) tl.set_auto_fit(false);
     tl.settings.all_flows_in_view = o.flows;
+    tl.settings.flow_labels = o.flow_labels;
     if (o.all_tracks) tl.settings.hide_idle_tracks = false;
     if (!o.hide.empty()) {
         size_t n = 0;

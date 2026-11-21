@@ -332,6 +332,7 @@ void App::handle_shortcuts() {
     }
     if (ImGui::IsKeyPressed(ImGuiKey_L, false)) tl.follow_live = !tl.follow_live;
     if (ImGui::IsKeyPressed(ImGuiKey_G, false)) tl.settings.all_flows_in_view = !tl.settings.all_flows_in_view;
+    if (ImGui::IsKeyPressed(ImGuiKey_N, false)) tl.settings.flow_labels = !tl.settings.flow_labels;
     if (ImGui::IsKeyPressed(ImGuiKey_H, false)) tl.settings.hide_idle_tracks = !tl.settings.hide_idle_tracks;
     if (ImGui::IsKeyPressed(ImGuiKey_O, false)) tl.set_arrange_focus(!tl.arrange_focus());
     if (ImGui::IsKeyPressed(ImGuiKey_R, false)) {
@@ -392,6 +393,10 @@ void App::draw_menu_bar() {
         ImGui::Separator();
         ImGui::MenuItem("All flows in view", "G", &tl.settings.all_flows_in_view);
         ImGui::SetItemTooltip("%s", kAllFlowsHelp);
+        ImGui::MenuItem("Flow point names", "N", &tl.settings.flow_labels);
+        ImGui::SetItemTooltip(
+            "Write next to each flow point what it is (N): for coroutines 'create', 'await', 'suspend',\n"
+            "'wake', 'done' and 'resume'. For every flow arrow drawn; points recorded without a name get none.");
         if (ImGui::MenuItem("Arrange related tracks", "R", false, tl.selected().valid())) tl.arrange_related();
         ImGui::SetItemTooltip(tl.selected().valid()
                                   ? "Move the threads and fibers of the selected zone's related zones to the top."

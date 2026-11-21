@@ -302,6 +302,7 @@ TEST_CASE("instants, counters, messages, frames and standalone flows") {
     CHECK(fl[0]->depth == parent[0]->depth);  // bound to the innermost open zone
     CHECK(fl[1]->phase == 3);
     CHECK(fl[2]->phase == 2);
+    for (const FlowRec* x : fl) CHECK(x->name_id == 0);  // SVKT_FLOW_*: a location without a name, so no name
     CHECK(fl[2]->depth == proto::kFlowDepthInnermost);
 }
 

@@ -1297,6 +1297,19 @@ TEST_CASE("TracedPromise flows: creation, await through the awaited coroutine's 
     CHECK(lazy_created->steps[0]->track == waker_track);
     CHECK(bound_zone(f, lazy_created->steps[0]) == "cw_wake");
     CHECK(lazy_created->end->depth == 0);
+    // Every point says what it is: the Flow record's name is the name of its source location (PROTOCOL 5.1).
+    auto name = [&](const FlowRec* r) { return f.str(r->name_id); };
+    CHECK(name(parent_created->begin) == "create");
+    CHECK(name(parent_created->end) == "resume");
+    CHECK(name(child_created->begin) == "create");
+    CHECK(name(awaited->begin) == "await");
+    CHECK(name(awaited->steps[0]) == "done");
+    CHECK(name(awaited->end) == "resume");
+    CHECK(name(child_woken->begin) == "wake");
+    CHECK(name(child_woken->end) == "resume");
+    CHECK(name(lazy_created->begin) == "create");
+    CHECK(name(lazy_created->steps[0]) == "wake");
+    for (const auto& fl : f.flows) CHECK(fl.name_id != 0);  // (only the coroutine support records flows here)
 }
 
 TEST_CASE("TracedPromise flows: suspension flows (opt-in) and the switches") {
@@ -1385,6 +1398,8 @@ TEST_CASE("TracedPromise flows: suspension flows (opt-in) and the switches") {
         CHECK(c.end->track == waits_track);
         CHECK(bound_zone(f, c.begin) == "sw_zone");
         CHECK(bound_zone(f, c.end) == "sw_zone");
+        CHECK(f.str(c.begin->name_id) == "suspend");
+        CHECK(f.str(c.end->name_id) == "resume");
         CHECK(c.begin->t <= c.end->t);
         if (c.steps.empty()) {
             ++plain;

@@ -127,6 +127,7 @@ private:
     void end_msg(size_t token);
     uint32_t intern(std::string_view s);
     uint32_t ensure_loc(uint32_t loc);
+    uint32_t flow_name(uint32_t loc);
     void send_track_def(uint64_t track, const TrackInfo& info);
     void encode_record(std::vector<uint8_t>& buf, const rec::View& v);
     size_t encode_fast(uint8_t* dst, const rec::View& v);
@@ -141,6 +142,10 @@ private:
     size_t string_bytes_ = 0;
     uint32_t next_string_ = 1;
     std::vector<uint8_t> loc_sent_;  // indexed by loc id: 0 = not sent, 1 = sent, 2 = unknown
+    // Indexed by loc id: the string id of the loc's name for Flow records (flow_name); 0 = not looked up yet,
+    // kNoFlowName = the loc has no name.
+    static constexpr uint32_t kNoFlowName = 0xFFFFFFFFu;
+    std::vector<uint32_t> loc_flow_name_;
     std::unordered_map<uint64_t, TrackInfo> tracks_;
     // Snapshot mode (preload_fibers): one entry per fiber track, sorted by track; names in snap_names_.
     struct SnapFiber {

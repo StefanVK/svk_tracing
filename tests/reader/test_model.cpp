@@ -262,6 +262,7 @@ TEST_CASE("model: fiber slices live in the thread's lanes and link to the fiber 
 TEST_CASE("model: flows bind lazily (zone-bound, innermost, explicit depth, open zone, unbound)") {
     Builder b = preamble();
     const uint64_t F1 = P::make_flow_id(1, 1), F2 = P::make_flow_id(1, 2), F3 = P::make_flow_id(1, 3);
+    b.str(77, "wake");
     b.begin_events(100);
     b.zone(1, 1, 2, 0, 1100, 1200, {{1, F1}});  // begin, bound to this zone
     b.zone(1, 0, 1, 0, 1000, 2000);
@@ -270,9 +271,9 @@ TEST_CASE("model: flows bind lazily (zone-bound, innermost, explicit depth, open
     b.zone(1, 2, 3, 0, 5200, 5300);
     b.zone(1, 1, 2, 0, 5100, 5900);
     b.zone(1, 0, 1, 0, 5000, 6000);
-    b.flow(3, F1, 5250);     // end: innermost -> depth-2 leaf
-    b.flow(2, F1, 5150, 0);  // step: explicit depth 0
-    b.flow(1, F2, 7000);     // outside any zone -> unbound
+    b.flow(3, F1, 5250);                              // end: innermost -> depth-2 leaf
+    b.flow(2, F1, 5150, 0);                           // step: explicit depth 0
+    b.flow(1, F2, 7000, P::kFlowDepthInnermost, 77);  // outside any zone -> unbound; named "wake"
     b.open_zone(1, 0, 1, 0, 8000);
     b.end_events();
     b.begin_events(200);
@@ -294,6 +295,13 @@ TEST_CASE("model: flows bind lazily (zone-bound, innermost, explicit depth, open
     auto c2 = m.flow_chain(F2);
     REQUIRE(c2.size() == 1);
     CHECK_FALSE(c2[0].bound);
+    // What a point is: its name (standalone Flow records only) and how it was recorded.
+    CHECK(m.str(c2[0].name) == "wake");
+    CHECK(c2[0].source == 0);
+    CHECK(chain[0].source == 1);  // in a zone's flows block: no name
+    CHECK(chain[0].name == 0);
+    CHECK(chain[2].source == 0);
+    CHECK(chain[2].name == 0);
     auto c3 = m.flow_chain(F3);
     REQUIRE(c3.size() == 1);
     CHECK(c3[0].zone.lane == ZoneRef::kOpenLane);

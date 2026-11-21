@@ -60,6 +60,24 @@ void time_tooltip(bool hovered, const Timeline& tl, uint32_t stream, int64_t t_t
 // A panel item that stands for a zone (the last item submitted; it needs an ID, e.g. a Selectable): while hovered the
 // zone is marked in the timeline, a double-click shows it there without changing the selection, a right-click opens
 // the zone menu (show, select, zoom, ...). Returns whether it is hovered.
+// What the flow point names of the C++ coroutine support (svkt/coro.hpp) mean; null for any other name.
+const char* flow_point_help(std::string_view name) {
+    static constexpr struct {
+        std::string_view name;
+        const char* help;
+    } kHelp[] = {
+        {"create", "svkt coroutines: the coroutine was created here."},
+        {"await", "svkt coroutines: co_await of another coroutine; this one suspends until that one is done."},
+        {"suspend", "svkt coroutines: the coroutine suspends here (co_await of something else, co_yield)."},
+        {"wake", "svkt coroutines: note_wake(), the coroutine was handed over for resumption here."},
+        {"done", "svkt coroutines: the awaited coroutine completed here."},
+        {"resume", "svkt coroutines: the coroutine was entered here (first run or resumption)."},
+    };
+    for (const auto& h : kHelp)
+        if (h.name == name) return h.help;
+    return nullptr;
+}
+
 constexpr const char* kZoneLinkHint = "Double-click: show it in the timeline (the selection stays). Right-click: menu.";
 // `toward`: a zone the view should lean towards (Timeline::reveal), e.g. the neighbouring point of a flow.
 bool zone_link(Timeline& tl, const ZoneRef& ref, const ZoneRef& toward = {}) {
@@ -370,7 +388,7 @@ void App::draw_selection_panel() {
                     tl.reveal_flow(flows[fi]);
             }
             if (flow_open) {
-                if (ImGui::BeginTable("##pts", 4, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg)) {
+                if (ImGui::BeginTable("##pts", 5, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg)) {
                     for (size_t k = 0; k < chain.size() && k < 200; ++k) {
                         const ResolvedFlowPoint& rp = chain[k];
                         ImGui::PushID(static_cast<int>(k));
@@ -410,6 +428,15 @@ void App::draw_selection_panel() {
                         const char* const hint = rp.bound ? kZoneLinkHint : kTimeHint;
                         ImGui::SetItemTooltip("%s", hint);
                         ImGui::TableNextColumn();
+                        // What the point is: the name it was recorded with (none: an empty cell).
+                        if (rp.name) {
+                            const std::string_view pn = model_.str(rp.name);
+                            ImGui::TextDisabled("%.*s", static_cast<int>(pn.size()), pn.data());
+                            const char* const what = flow_point_help(pn);
+                            ImGui::SetItemTooltip("The name this point was recorded with.%s%s\n%s", what ? "\n" : "",
+                                                  what ? what : "", hint);
+                        }
+                        ImGui::TableNextColumn();
                         text_tip(hint, "%s / %s", model_.stream(rp.stream).info.process_name.c_str(),
                                  tl.track_label(rp.track).c_str());
                         ImGui::TableNextColumn();
@@ -427,11 +454,22 @@ void App::draw_selection_panel() {
                                 ImGui::TextDisabled("(this zone)");
                                 ImGui::SetItemTooltip("The selected zone.");
                             }
-                        } else {
+                        } else if (rp.source == 1) {
                             ImGui::TextDisabled("zone not retained");
                             ImGui::SetItemTooltip(
-                                "No zone found for this point: it belongs to an instant event, or its zone\n"
-                                "was not recorded, was dropped or was evicted. Only the point's time is known.\n%s",
+                                "This point was recorded in a zone that is not in the trace any more (dropped\n"
+                                "or evicted). Only the point's time is known.\n%s",
+                                kTimeHint);
+                        } else if (rp.source == 2) {
+                            ImGui::TextDisabled("instant");
+                            ImGui::SetItemTooltip("This point belongs to an instant event, not to a zone.\n%s",
+                                                  kTimeHint);
+                        } else {
+                            ImGui::TextDisabled("outside any zone");
+                            ImGui::SetItemTooltip(
+                                "No zone was open on this track when the point was recorded (e.g. an event loop\n"
+                                "that starts or resumes a coroutine), or that zone is not in the trace any more.\n"
+                                "Put a zone around the code that records it to give the arrow a zone to end in.\n%s",
                                 kTimeHint);
                         }
                         if (row_hovered) {

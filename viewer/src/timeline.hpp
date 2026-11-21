@@ -44,6 +44,9 @@ struct TimelineSettings {
     // depth rows below the deepest zone in view are dropped. The selection's track and arranged tracks stay.
     bool hide_idle_tracks = true;
     bool all_flows_in_view = false;
+    // The name of each flow point (what it is: "create", "await", "wake", ...) next to the point, for every flow
+    // drawn. Points without a name (in a zone's flows block, SVKT_FLOW_*) get none.
+    bool flow_labels = false;
     // The selection, the hovered zone and the hovered flow pulse in brightness (redraws ~30 times a second while
     // something highlighted is in view).
     bool animate_highlights = true;
@@ -89,9 +92,10 @@ struct DrawStats {
     uint32_t rows_drawn = 0;
     uint32_t items = 0;  // zone rects (individual + merged runs)
     uint32_t merged = 0;
-    uint32_t labels = 0;  // zone names drawn
-    uint32_t flows = 0;   // flow arrows
-    double ms = 0;        // CPU time spent in Timeline::draw
+    uint32_t labels = 0;       // zone names drawn
+    uint32_t flows = 0;        // flow arrows
+    uint32_t flow_labels = 0;  // flow point names drawn (settings.flow_labels)
+    double ms = 0;             // CPU time spent in Timeline::draw
 };
 
 class Timeline {
@@ -590,6 +594,8 @@ private:
         int32_t lane = 0;    // ZoneRef::lane of the bound zone (overflow rows are < 0)
         uint16_t depth = 0;  // depth to draw at (innermost for unbound points)
         bool bound = false;
+        uint8_t phase = 0;  // proto::FlowPhase
+        uint32_t name = 0;  // the point's name (TraceModel::str), 0 = none
     };
     struct ChainCache {
         std::vector<ChainPoint> pts;  // the first kMaxChainPoints of the chain order

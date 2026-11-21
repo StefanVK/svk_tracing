@@ -210,7 +210,8 @@ thread, a square pulse a fiber. *Find* (Ctrl+F) searches zone names and, with *a
 keys and values (`camera=left`). In the bottom panels every name that stands for a zone (flow
 points, related zones, Find results, the selected zone's name) marks that zone in the timeline while
 hovered; double-click shows it there without changing the selection, right-click opens the zone menu.
-Double-click a flow's header in Selection > Flows to bring both its ends into view. The selection
+Double-click a flow's header in Selection > Flows to bring both its ends into view. Flow points recorded with a name
+(coroutines: create, await, suspend, wake, done, resume) show it there, and with *View > Flow point names* (N) next to the points in the timeline. The selection
 and what is under the mouse pulse (*View > Animate highlights* turns that off). The Selection panel counts
 the zones preceding / following the selected one (through nesting and flow arrows) and
 highlights them; *arrange tracks* (R) moves their threads and fibers to the top of the

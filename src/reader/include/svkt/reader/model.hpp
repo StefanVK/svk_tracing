@@ -408,6 +408,10 @@ struct ResolvedFlowPoint {
     uint32_t point = kNone;  // index into flow points
     uint64_t flow_id = 0;
     uint8_t phase = 0;
+    // How the point was recorded (FlowPointData::bound): 0 a standalone Flow record, 1 in a zone's flows block,
+    // 2 in an instant's. With bound == false: 0 no zone contains it, 1 its zone is not retained, 2 no zone.
+    uint8_t source = 0;
+    uint32_t name = 0;  // the point's name (TraceModel::str), 0 = none: what the point is ("create", "wake", ...)
     uint32_t track = 0;
     uint32_t stream = 0;
     int64_t t_local = 0;

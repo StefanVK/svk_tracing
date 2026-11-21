@@ -536,6 +536,39 @@ log).
 
 ## 6. Change log, newest first
 
+### 2026-11-21: flow point names (create / await / suspend / wake / done / resume)
+
+* Why: in the trace of the entry below, what the two points on `main` were (the creation of the
+  coroutine; a `note_wake()` before its resumption) had to be worked out from timing. The
+  coroutine support records each point with a source location named after what it is, but a
+  Flow record has no location on the wire, only `name_id`, and the C++ encoder sent 0 there (the
+  Python client has always sent its `name` argument).
+* **Client (C++):** `WireEncoder::flow_name` sends the name of the point's source location as the
+  Flow record's `name_id` (both encoder paths; one string id per location and connection).
+  Nothing changes on the recording path or in the wire format; no `minor_revision` bump.
+  `SVKT_FLOW_*` locations have no name and send none; a C location (`svkt_loc_register` +
+  `svkt_flow`) sends its own. Traces recorded before this have no names.
+* **Reader:** `ResolvedFlowPoint::name` and `::source` (standalone record / zone's flows block /
+  instant's). The model, the session save and the Chrome export (`args.name`) already carried
+  the name.
+* **Viewer:** Selection > Flows has a column with the name (tooltip: what the coroutine names
+  mean); *View > Flow point names* (N, `--flow-names` for screenshots) writes it next to every
+  flow point drawn in the timeline (begin / step above the point, end below; no other placement,
+  labels at the same place overlap). A point without a zone now reads "outside any zone",
+  "zone not retained" or "instant" by how it was recorded, instead of "zone not retained" for
+  all three.
+* PROTOCOL 5.4 (the name is a label of the point, who sends what; "no zone open" and "zone not
+  retained" cannot be told apart for a standalone point), DESIGN 1.8 "Point names" and 4 "Flow
+  point names", README.
+* Tests: `TracedPromise flows: creation, await ...` and `... suspension flows ...` (names of
+  every point), `test_api` (`SVKT_FLOW_*`: none), reader `model: flows bind lazily` (name and
+  source), `headless UI: flow point names next to the points (N) and in the Flows list`.
+* Verified on Windows and with g++ 13, g++ 14 and clang 18 in Docker (all `CI OK`) as it stood
+  before the change that followed on the same day, and again with it. Screenshots of a trace of
+  `svkt_example_coroutines` recorded with the new client (list and timeline labels) and of the
+  older trace (no names, "outside any zone"). Not checked: by hand with the mouse, the look of
+  overlapping labels in a dense trace, a live session.
+
 ### 2026-11-21: viewer, arranging keeps the tracks a flow passes outside any zone
 
 * Seen in a trace of a real application: a coroutine's lifetime zone had two flows with points on

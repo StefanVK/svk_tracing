@@ -118,6 +118,8 @@ ResolvedFlowPoint TraceModel::resolve_flow_point(uint32_t point) const {
     out.point = point;
     out.flow_id = fp.flow_id;
     out.phase = fp.phase;
+    out.source = fp.bound;
+    out.name = fp.name;
     out.track = fp.track;
     out.stream = t.stream;
     out.t_local = fp.t;

@@ -1706,6 +1706,8 @@ const Timeline::ChainCache* Timeline::chain_of(uint64_t id, uint64_t now) {
         q.lane = p.bound ? p.zone.lane : 0;
         q.depth = p.bound ? p.depth : proto::kFlowDepthInnermost;
         q.bound = p.bound;
+        q.phase = p.phase;
+        q.name = p.name;
         c->pts.push_back(q);
     }
     c->size_seen = size;
@@ -1736,6 +1738,8 @@ void Timeline::draw_flow_chain(ImDrawList* dl, uint64_t id, float content_top, b
     struct P {
         float x, y;
         bool ok, bound;
+        uint8_t phase;
+        uint32_t name;
     };
     std::vector<P> pts;
     pts.reserve(std::min<size_t>(chain.size(), 1000));
@@ -1747,6 +1751,8 @@ void Timeline::draw_flow_chain(ImDrawList* dl, uint64_t id, float content_top, b
         q.ok = row_y_for(p.track, int(p.depth), p.lane, content_top, q.y);
         q.x = x_of(sat_add(p.t, off));
         q.bound = p.bound;
+        q.phase = p.phase;
+        q.name = p.name;
         pts.push_back(q);
         if (highlight && q.ok && p.bound) {
             const float xa = x_of(sat_add(p.zb, off));
@@ -1792,7 +1798,26 @@ void Timeline::draw_flow_chain(ImDrawList* dl, uint64_t id, float content_top, b
             arrow_hover_set_ = true;
         }
         if (p.bound) dl->AddCircleFilled(ImVec2(p.x, p.y), emphasis ? 4.0f : highlight ? 3.0f : 2.0f, col);
-        else dl->AddCircle(ImVec2(p.x, p.y), 4.0f, col, 0, 1.5f);  // "zone not retained"
+        else dl->AddCircle(ImVec2(p.x, p.y), 4.0f, col, 0, 1.5f);  // no zone at this point
+    }
+    // Flow labels: the name of each point on a dark plate, in the flow's colour. A begin or step has it above the
+    // point, an end below: the end of one flow and the begin of the next are often a few pixels apart in one zone
+    // ("resume" of a coroutine, then "await").
+    if (settings.flow_labels) {
+        ImFont* font = ImGui::GetFont();
+        const float fs = std::round(ImGui::GetFontSize() * 0.85f);
+        const ImU32 plate = IM_COL32(16, 18, 24, highlight ? 225 : 170);
+        for (const P& p : pts) {
+            if (!p.ok || !p.name) continue;
+            if (p.x < area_x0_ || p.x > area_x0_ + area_w_ || p.y < view_top || p.y > view_bottom) continue;
+            const std::string_view s = m_.str(p.name);
+            if (s.empty()) continue;
+            const ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, s.data(), s.data() + s.size());
+            const float tx = p.x + 6, ty = p.phase == uint8_t(proto::FlowPhase::End) ? p.y + 4 : p.y - 4 - ts.y;
+            dl->AddRectFilled(ImVec2(tx - 3, ty - 1), ImVec2(tx + ts.x + 3, ty + ts.y + 1), plate, 3.0f);
+            dl->AddText(font, fs, ImVec2(tx, ty), col, s.data(), s.data() + s.size());
+            ++stats_.flow_labels;
+        }
     }
 }
 
