@@ -86,6 +86,8 @@ struct Config {
     uint32_t save_max_files = 50;
     uint64_t save_max_bytes = 2ull << 30;
     Level    min_level = Level::Detail;       // runtime recording filter
+    uint32_t metrics_interval_ms = 100;       // process metrics ("sys.*" counters, 1.11); 0 = off
+    uint32_t metrics_important_ms = 1000;     // one sample this often at Important (long-term tier)
 };
 
 bool init(const Config& cfg = {});
@@ -1041,6 +1043,63 @@ a `.def` file (the `EXPORTS` entries also pull `c_api.obj` out of `svkt.lib`;
 `svkt_config_init` writes `sizeof(svkt_config)` of the library's header, so a binding must
 use the struct layouts of the same header version.
 
+### 1.11 Process metrics (src/client/metrics.cpp)
+
+On by default (`metrics_interval_ms = 100`, 0 = off). A library thread `svkt-metrics` samples
+process-wide OS counters and records them as ordinary counter records named `sys.*`, through
+the same path as `SVKT_PLOT` on an application thread: no wire or file format change, and the
+reader, viewer, saves and Chrome export handle them as they handle any counter.
+
+Why a thread of its own: the reads are syscalls, so they cannot run on application threads,
+and the service thread never records (`TlsDead`: a recording thread may park on the pool lock
+at attach, which the service must never do, 1.2). The metrics thread is an ordinary recording
+thread: one thread-table slot, at most one partly filled chunk, its track named `svkt-metrics`
+(counted in `stats().threads`; it has no zones, so the viewer hides its track). It starts
+after the service in `init()` and stops with it (`stop_lib_threads`: both are told to stop
+before waiting for either); the service and metrics threads share the start / stop / atexit /
+fork handling (`LibThread`). `metrics_interval_ms` is clamped to 10 ms .. 1 h. The test
+config turns it off (it would change the thread and event counts other tests check);
+`tests/client/test_metrics.cpp` covers it.
+
+Metrics: the cheapest calls with the most information per platform, not a common set.
+
+| Windows | Linux | Kind |
+|---------|-------|------|
+| `sys.mem.working_set MiB` (GetProcessMemoryInfo) | `sys.mem.rss MiB` (/proc/self/statm) | gauge |
+| `sys.mem.private MiB` (commit charge) | `sys.mem.anon MiB` (resident anonymous = resident − shared) | gauge |
+| `sys.cpu %`, `sys.cpu.kernel %` (GetProcessTimes) | the same (getrusage) | rate, 100 = one core |
+| `sys.page_faults /s` (soft + hard) | `sys.page_faults /s`, `sys.page_faults.major /s` | rate |
+| — | `sys.ctx_switches.voluntary /s`, `sys.ctx_switches.involuntary /s` (getrusage) | rate |
+| `sys.handles` (GetProcessHandleCount) | `sys.threads` (/proc/self/stat) | gauge |
+| `sys.io.read MiB/s`, `sys.io.write MiB/s` (GetProcessIoCounters: file, device, network) | the same (/proc/self/io rchar / wchar: all read / write calls, sockets and pipes included) | rate |
+
+Cost per sample: Windows 4 calls, Linux `getrusage` plus 3 `pread`s of /proc files kept open
+(a file that cannot be opened leaves its metrics out), all on the metrics thread; nothing on
+application threads (not measured separately). Left out because they are not cheap: the thread
+count on Windows (a system-wide snapshot), the open file descriptors on Linux (a directory
+scan), per-thread CPU. Caveats: the resident set includes the chunk pool (it is pre-touched,
+`chunks_total × chunk_size`); Windows advances CPU times in clock-interrupt steps (15.6 ms
+per thread by default), so one 100 ms window of one busy thread reads 78..109 %.
+
+Levels and retention: a counter record is 32 B (16 B header + time + value). At the default
+intervals Windows writes 85 records/s (8 metrics × 10 samples + 5 rate averages, 2.7 KB/s)
+and Linux 118 (3.8 KB/s): kept at Important, that would fill the 8 MiB long-term tier in under
+an hour. So most samples are recorded at Detail (tier 0 only) and one about every
+`metrics_important_ms` (due after `metrics_important_ms` − half an interval, so timer jitter
+never skips one; 0 = none) at Important, which the long-term tier keeps: 8 records/s on
+Windows (0.9 MB/h), 11 on Linux (1.3 MB/h), so the metrics alone fill the default long-term
+tier in 6-9 hours of an otherwise quiet process. A gauge sample is
+recorded once, at the one or the other level. A rate is the increase over the window that
+ends at the sample divided by its length (the viewer's step plot therefore draws it one
+interval late); an important sample records, first, the rate averaged since the previous
+important sample at Important, then the interval rate at Detail with a later timestamp, so
+the plot follows the interval rates while tier 0 holds them and the one-second averages once
+only the long-term tier does (one record when both windows are the same). Each metric has
+two source locations (Detail, Important) with the same name, which the reader merges into
+one series. A total that goes backwards (a 32-bit count that wrapped) skips that rate.
+
+Python client: not implemented (STATUS follow-ups).
+
 ---
 
 ## 2. Reader library (`svkt_reader`)
@@ -1245,7 +1304,9 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   becomes a process group), save session (all streams + StreamAlignment → one .svkt).
 * **Timeline**: shared time axis (consumer monotonic). Process groups stacked
   vertically (collapsible, reorderable), each with frame-set rows, thread tracks,
-  fiber tracks, counter plots. **Fibers** are grouped by coroutine function: the key
+  fiber tracks, counter plots (the application's counters, then the `sys.*` process
+  metrics of 1.11 under their own header "process metrics (n)", collapsed at first).
+  **Fibers** are grouped by coroutine function: the key
   is the fiber's full name (the track name, or the name of its first depth-0 zone when
   the track name is a cut-off prefix of it: producers keep 47 bytes, coroutine
   wrappers name the lifetime zone in full) reduced to the qualified function name

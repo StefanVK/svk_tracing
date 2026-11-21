@@ -13,6 +13,7 @@ add_library(svkt STATIC
   discovery.cpp    # multicast announcements + registry file
   server.cpp       # svkt-server / svkt-save threads (server_hook.hpp)
   coro.cpp         # fiber wake flows for include/svkt/coro.hpp
+  metrics.cpp      # process metrics thread ("sys.*" counters)
   c_api.cpp        # include/svkt/svkt_c.h
 )
 add_library(svkt::svkt ALIAS svkt)

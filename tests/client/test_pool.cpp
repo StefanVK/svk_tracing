@@ -88,7 +88,7 @@ void wait_service_pass_done() {
     Global& g = *G();
     const uint64_t v = g.svc_passes.load();
     const auto until = Clock::now() + std::chrono::seconds(5);
-    while (g.svc_running.load() && g.svc_passes.load() < v + 2 && Clock::now() < until)
+    while (g.svc.running.load() && g.svc_passes.load() < v + 2 && Clock::now() < until)
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
 }
 
@@ -1015,7 +1015,7 @@ TEST_CASE("shutdown / init cycles: the service stops promptly every time, no bus
         const auto t0 = Clock::now();
         svkt::shutdown();
         worst_ms = std::max(worst_ms, ms_since(t0));
-        CHECK_FALSE(g.svc_running.load());
+        CHECK_FALSE(g.svc.running.load());
         REQUIRE(svkt::init(pool_config()));
         svkt::detail::instant_args(g_locs[3], "cycle", i);
     }

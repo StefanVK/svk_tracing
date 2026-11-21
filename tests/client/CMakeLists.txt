@@ -21,6 +21,7 @@ svkt_client_test(svkt_client_noalloc_tests test_noalloc.cpp)
 svkt_client_test(svkt_client_server_tests test_server.cpp)
 set_tests_properties(svkt_client_server_tests PROPERTIES TIMEOUT 600)
 svkt_client_test(svkt_client_coro_tests test_coro.cpp)
+svkt_client_test(svkt_client_metrics_tests test_metrics.cpp)
 # C API: the scenario is compiled as C (test_c_api.c); the C++ driver decodes its output.
 svkt_client_test(svkt_client_c_api_tests test_c_api_main.cpp test_c_api.c)
 if(MSVC)

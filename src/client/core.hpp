@@ -598,6 +598,19 @@ struct TierState {
     std::mutex mu;  // serializes writers of the demotion chunk
 };
 
+// A library thread that polls on its own timer and is told to stop with a flag (the service and the
+// metrics thread). Started under init_mutex(); stopped by shutdown() and the atexit handler, of which
+// exactly one joins or detaches it (lib_thread_stop). Part of Global, so never destroyed in an
+// executable.
+struct LibThread {
+    std::thread th;
+    std::mutex mu;
+    bool stop = false;       // mu
+    os::ServiceTimer timer;  // closed only with Global (release_global)
+    std::atomic<bool> running{false};
+    std::atomic<bool> stop_claimed{false};  // one caller of lib_thread_stop() joins/detaches
+};
+
 struct Global {
     Config cfg;  // immutable after init(), except min_level (written under the init mutex only)
     // cfg.min_level as read by svkt::min_level() without the init mutex.
@@ -707,18 +720,14 @@ struct Global {
     clk::ClockLog clock_log;
 
     // service thread
-    std::thread service;
-    std::mutex svc_mu;
-    std::condition_variable svc_cv;
-    bool svc_stop = false;  // svc_mu
+    LibThread svc;
     // Set by writers when the free stack runs low (no syscall: writers never wake the service, it
     // polls with an adaptive period on os::ServiceTimer).
     std::atomic<bool> svc_need{false};
-    os::ServiceTimer svc_timer;  // closed only with Global (release_global)
-    std::atomic<bool> svc_running{false};
-    std::atomic<uint64_t> svc_passes{0};        // service loop iterations (diagnostics / tests)
-    std::atomic<bool> svc_paused{false};        // tests: suspend background demotion
-    std::atomic<bool> svc_stop_claimed{false};  // one caller of stop_service() joins/detaches
+    std::atomic<uint64_t> svc_passes{0};  // service loop iterations (diagnostics / tests)
+    std::atomic<bool> svc_paused{false};  // tests: suspend background demotion
+    // process metrics thread (metrics.cpp; DESIGN 1.11): records like an application thread
+    LibThread metrics;
     std::atomic<bool> server_started{false};
 };
 
@@ -925,6 +934,12 @@ inline std::atomic<void (*)(void* pool, size_t pool_bytes)> g_init_test_hook{nul
 // switch (DESIGN 1.8 invariant 3: a static Fiber destroyed at DLL detach must not park on a lock
 // whose holder was killed).
 inline std::atomic<bool> g_attach_never_waits{false};
+
+// Library-thread side of LibThread: waits about `us` microseconds on its timer, then returns false if
+// the thread was told to stop (it then clears `running` and must return).
+bool lib_thread_wait(LibThread& lt, uint32_t us) noexcept;
+// Body of the process metrics thread (metrics.cpp).
+void metrics_main(Global* g);
 
 // Suspends/resumes background tier maintenance (tests use this for deterministic checks).
 void service_pause(bool paused) noexcept;

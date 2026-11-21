@@ -1,0 +1,163 @@
+// Process metrics thread (DESIGN 1.11): "sys.*" counters, their levels, and the thread's lifecycle.
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <doctest/doctest.h>
+
+#include "core.hpp"
+#include "test_common.hpp"
+
+#include <svkt/svkt.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <map>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+using namespace svkt_test;
+using Clock = std::chrono::steady_clock;
+
+namespace {
+
+svkt::Config metrics_config() {
+    svkt::Config c = test_config();
+    c.metrics_interval_ms = 20;
+    c.metrics_important_ms = 100;
+    return c;
+}
+
+void ensure_init() {
+    static bool done = svkt::init(metrics_config());
+    REQUIRE(done);
+}
+
+struct Series {
+    std::vector<const Counter*> all, important;
+    double max = -1e300;
+};
+
+std::map<std::string, Series> sys_series(const File& f) {
+    std::map<std::string, Series> m;
+    for (const Counter& c : f.counters) {
+        const std::string n = f.loc_name(c.loc);
+        if (n.rfind("sys.", 0) != 0) continue;
+        Series& s = m[n];
+        s.all.push_back(&c);
+        if (c.level == static_cast<uint8_t>(svkt::Level::Important)) s.important.push_back(&c);
+        s.max = std::max(s.max, c.value);
+    }
+    return m;
+}
+
+double ms_since(Clock::time_point t0) { return std::chrono::duration<double, std::milli>(Clock::now() - t0).count(); }
+
+}  // namespace
+
+TEST_CASE("process metrics: sys.* counters on the metrics thread, Detail with an Important one per period") {
+    ensure_init();
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    // Busy CPU on this thread, then 64 MiB more resident memory.
+    const auto t0 = Clock::now();
+    volatile uint64_t x = 1;
+    while (ms_since(t0) < 250) x = x * 6364136223846793005ull + 1;
+    // Through a volatile pointer: clang removes an allocation whose stores are never read.
+    std::unique_ptr<char[]> mem(new char[64u << 20]);
+    volatile char* touch = mem.get();
+    for (size_t i = 0; i < (64u << 20); i += 4096) touch[i] = static_cast<char>(i);
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+
+    const File f = save_and_load("metrics.svkt");
+    REQUIRE(f.errors.empty());
+    const auto m = sys_series(f);
+#if defined(_WIN32)
+    const char* mem_name = "sys.mem.working_set MiB";
+    const std::vector<std::string> names = {"sys.mem.working_set MiB", "sys.mem.private MiB", "sys.cpu %",
+                                            "sys.cpu.kernel %",        "sys.page_faults /s",  "sys.handles",
+                                            "sys.io.read MiB/s",       "sys.io.write MiB/s"};
+#else
+    const char* mem_name = "sys.mem.rss MiB";
+    const std::vector<std::string> names = {"sys.mem.rss MiB",
+                                            "sys.mem.anon MiB",
+                                            "sys.cpu %",
+                                            "sys.cpu.kernel %",
+                                            "sys.page_faults /s",
+                                            "sys.page_faults.major /s",
+                                            "sys.ctx_switches.voluntary /s",
+                                            "sys.ctx_switches.involuntary /s",
+                                            "sys.threads",
+                                            "sys.io.read MiB/s",
+                                            "sys.io.write MiB/s"};
+#endif
+    for (const std::string& n : names) {
+        CAPTURE(n);
+        auto it = m.find(n);
+        REQUIRE(it != m.end());
+        const Series& s = it->second;
+        // ~650 ms at 20 ms: about 32 samples, an Important one every 100 ms (rates: an extra record).
+        CHECK(s.all.size() >= 15);
+        CHECK(s.important.size() >= 4);
+        CHECK(s.important.size() * 2 <= s.all.size());
+        for (const Counter* c : s.all) {
+            CHECK(c->value >= 0);
+            CHECK(f.track_name(c->track) == "svkt-metrics");
+        }
+        for (size_t i = 1; i < s.all.size(); ++i) CHECK(s.all[i]->t >= s.all[i - 1]->t);
+    }
+    // The touched 64 MiB show up (the pool and everything else were resident before the first sample).
+    const Series& mem_s = m.at(mem_name);
+    CAPTURE(mem_s.all.front()->value);
+    CAPTURE(mem_s.max);
+    CHECK(mem_s.max - mem_s.all.front()->value >= 48.0);
+    // One core busy for 250 ms: some 20 ms window reads well above half a core (Windows counts CPU
+    // time in 15.6 ms steps, so single windows read 0 or ~78 %).
+    CHECK(m.at("sys.cpu %").max >= 50.0);
+#if !defined(_WIN32)
+    CHECK(m.at("sys.threads").max >= 3);  // main, service, metrics
+#endif
+    CHECK(x != 0);
+}
+
+// Last: the metrics thread stops with shutdown() and comes back with init(), without leaking slots or handles.
+TEST_CASE("shutdown / init cycles: the metrics thread stops promptly and keeps one thread slot") {
+    ensure_init();
+    svkt::detail::Global& g = *svkt::detail::G();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    const uint32_t threads0 = svkt::stats().threads;
+#if defined(_WIN32)
+    DWORD h0 = 0, h1 = 0;
+    GetProcessHandleCount(GetCurrentProcess(), &h0);
+#endif
+    double worst_ms = 0;
+    for (int i = 0; i < 10; ++i) {
+        const auto t0 = Clock::now();
+        svkt::shutdown();
+        worst_ms = std::max(worst_ms, ms_since(t0));
+        CHECK_FALSE(g.metrics.running.load());
+        REQUIRE(svkt::init(metrics_config()));
+        CHECK(g.metrics.running.load());
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+    MESSAGE("slowest shutdown: " << worst_ms << " ms");
+    CHECK(worst_ms < 50.0);
+    // The exited metrics threads released their slots (the hand-off may complete at the next pool
+    // lock acquisition: give it a moment).
+    const auto until = Clock::now() + std::chrono::seconds(2);
+    while (svkt::stats().threads != threads0 && Clock::now() < until)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(svkt::stats().threads == threads0);
+#if defined(_WIN32)
+    GetProcessHandleCount(GetCurrentProcess(), &h1);
+    CHECK(h1 <= h0 + 4);
+#endif
+}

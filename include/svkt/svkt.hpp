@@ -90,6 +90,13 @@ struct Config {
     uint32_t save_max_files = 50;
     uint64_t save_max_bytes = 2ull << 30;
     Level min_level = Level::Detail;  // runtime recording filter
+    // Process metrics: a library thread ("svkt-metrics") samples the process' memory, CPU time, page
+    // faults, I/O and more (the set differs per OS) every metrics_interval_ms (10 ms .. 1 h; 0 = off)
+    // and records them as counters named "sys.*". Samples are recorded at Level::Detail, except one
+    // every metrics_important_ms (0 = none), which is recorded at Level::Important so the long-term
+    // tier keeps it; its rates (CPU %, faults/s, ...) are averaged since the previous such sample.
+    uint32_t metrics_interval_ms = 100;
+    uint32_t metrics_important_ms = 1000;
 };
 
 // Initializes the library (allocates and pre-faults the chunk pool, calibrates clocks,

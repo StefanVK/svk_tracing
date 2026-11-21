@@ -218,6 +218,9 @@ public:
     unsigned related_mask() const { return related_mask_; }
     // Outline color of a direction (0xRRGGBB): preceding cyan, following orange, connected violet.
     static uint32_t related_rgb(reader::RelatedDirection d);
+    // Process metrics the tracing library records ("sys.*" counters, Config::metrics_interval_ms): shown under
+    // their own header below the application's counters.
+    static bool is_system_counter(std::string_view name) { return name.substr(0, 4) == "sys."; }
     bool related_busy() const;  // also while an arrangement waits for its searches
     // Advances the related searches (draw() calls it; tools may call it to finish them) and applies a pending
     // arrangement whose searches are done.
@@ -334,6 +337,7 @@ private:
         bool collapsed = false;
         bool fibers_collapsed = false;
         bool counters_collapsed = false;
+        bool sys_counters_collapsed = true;  // the "sys.*" process metrics (own header, collapsed at first)
         // Track classification of the stream (thread/custom vs fiber), maintained incrementally (tracks are only
         // appended) with a periodic full re-check (a late TrackDef can change a track's kind). Keeps the per-frame
         // layout independent of the number of fiber tracks.

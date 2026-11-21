@@ -1009,15 +1009,22 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
             break;
         }
         case RowType::CounterHeader: {
-            draw_arrow_icon(dl, x0 + fs * 0.7f, y + r.h * 0.5f, fs * 0.55f, !g.counters_collapsed, kDimText);
+            const bool sys = r.track != 0;
+            bool& collapsed = sys ? g.sys_counters_collapsed : g.counters_collapsed;
+            size_t n = 0;
+            for (const CounterSeries& c : s.counters()) n += is_system_counter(m_.str(c.name)) == sys ? 1 : 0;
+            draw_arrow_icon(dl, x0 + fs * 0.7f, y + r.h * 0.5f, fs * 0.55f, !collapsed, kDimText);
             char buf[64];
-            std::snprintf(buf, sizeof(buf), "counters (%zu)", s.counters().size());
+            std::snprintf(buf, sizeof(buf), sys ? "process metrics (%zu)" : "counters (%zu)", n);
             text_at(dl, x0 + fs * 1.5f, ty, IM_COL32(170, 230, 170, 255), buf);
-            if (button("ctr", r.stream, r.h)) g.counters_collapsed = !g.counters_collapsed;
+            if (button(sys ? "sysctr" : "ctr", r.stream, r.h)) collapsed = !collapsed;
             if (ImGui::IsItemHovered())
-                ImGui::SetTooltip(
-                    "Counters: numeric values the process recorded over time, one plot each.\n"
-                    "Hover a plot for its values; click here to collapse / expand.");
+                ImGui::SetTooltip(sys ? "Process metrics: memory, CPU time, page faults, I/O and more, sampled by the\n"
+                                        "tracing library (\"sys.*\" counters; the set depends on the OS).\n"
+                                        "Rates are averages over the interval that ends at the sample.\n"
+                                        "Hover a plot for its values; click here to collapse / expand."
+                                      : "Counters: numeric values the process recorded over time, one plot each.\n"
+                                        "Hover a plot for its values; click here to collapse / expand.");
             break;
         }
         case RowType::Counter: {

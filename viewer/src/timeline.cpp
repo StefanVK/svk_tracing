@@ -1082,7 +1082,7 @@ uint64_t Timeline::layout_signature() const {
         if (si >= groups_.size()) continue;
         const GroupState& g = groups_[si];
         mix(uint64_t(g.visible) | uint64_t(g.collapsed) << 1 | uint64_t(g.fibers_collapsed) << 2 |
-            uint64_t(g.counters_collapsed) << 3);
+            uint64_t(g.counters_collapsed) << 3 | uint64_t(g.sys_counters_collapsed) << 4);
     }
     mix(uint64_t(settings.show_empty_tracks) | uint64_t(settings.max_depth_shown) << 1 |
         uint64_t(settings.fiber_group_auto_open) << 33);
@@ -1331,15 +1331,18 @@ void Timeline::build_layout() {
                 }
             }
         }
-        // Counter plots.
-        if (!s.counters().empty()) {
-            rows_.push_back(Row{RowType::CounterHeader, y, header_h_, si, 0, 0, 0});
+        // Counter plots: the application's, then the process metrics (header row track 0 / 1).
+        for (uint32_t sys = 0; sys < 2; ++sys) {
+            bool any = false;
+            for (const CounterSeries& c : s.counters()) any = any || is_system_counter(m_.str(c.name)) == (sys != 0);
+            if (!any) continue;
+            rows_.push_back(Row{RowType::CounterHeader, y, header_h_, si, sys, 0, 0});
             y += header_h_;
-            if (!g.counters_collapsed) {
-                for (uint32_t i = 0; i < s.counters().size(); ++i) {
-                    rows_.push_back(Row{RowType::Counter, y, counter_h_, si, i, 0, 0});
-                    y += counter_h_;
-                }
+            if (sys ? g.sys_counters_collapsed : g.counters_collapsed) continue;
+            for (uint32_t i = 0; i < s.counters().size(); ++i) {
+                if (is_system_counter(m_.str(s.counters()[i].name)) != (sys != 0)) continue;
+                rows_.push_back(Row{RowType::Counter, y, counter_h_, si, i, 0, 0});
+                y += counter_h_;
             }
         }
         y += gap;

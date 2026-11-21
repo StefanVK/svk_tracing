@@ -2135,7 +2135,7 @@ void service_main(Global* g) {
     os::raise_current_thread_priority();
     // The service thread never records events; mark it so accidental instrumentation is a no-op.
     tls.state = TlsDead;
-    tls_sleeper = &g->svc_timer;  // lock polling (pool_bulk_sleep) on the high-resolution timer
+    tls_sleeper = &g->svc.timer;  // lock polling (pool_bulk_sleep) on the high-resolution timer
     uint64_t next_clock = clk::monotonic_ns() + clk::ClockLog::kPeriodNs;
     // Writers never wake this thread (see wake_service): it polls every kSvcActivePollUs while
     // chunks are used fast, backing off to kSvcIdlePollUs when idle.
@@ -2146,14 +2146,7 @@ void service_main(Global* g) {
     DecayingMax late_ms;    // wake-up lateness
     for (;;) {
         const uint64_t intended = clk::monotonic_ns() + static_cast<uint64_t>(period_us) * 1000u;
-        g->svc_timer.wait_us(period_us);
-        {
-            std::lock_guard<std::mutex> lk(g->svc_mu);
-            if (g->svc_stop) {
-                g->svc_running.store(false, std::memory_order_release);
-                break;
-            }
-        }
+        if (!lib_thread_wait(g->svc, period_us)) break;
         g->svc_passes.fetch_add(1, std::memory_order_relaxed);
         const uint64_t m0 = clk::monotonic_ns();
         late_ms.add(m0, m0 > intended ? static_cast<double>(m0 - intended) / 1e6 : 0.0);
@@ -2204,60 +2197,86 @@ void service_main(Global* g) {
 }
 
 // Caller holds init_mutex().
-bool start_service(Global* g) {
-    if (g->service.joinable()) return true;  // still running (a concurrent stop gave up waiting)
+bool lib_thread_start(LibThread& lt, void (*body)(Global*), Global* g) {
+    if (lt.th.joinable()) return true;  // still running (a concurrent stop gave up waiting)
     {
-        std::lock_guard<std::mutex> lk(g->svc_mu);
-        g->svc_stop = false;
-        g->svc_timer.reset();
-        // A previous service thread was detached by a stop that timed out and has not seen
-        // svc_stop yet (it clears svc_running under svc_mu when it does): it simply continues.
-        if (g->svc_running.load(std::memory_order_acquire)) {
-            g->svc_stop_claimed.store(false, std::memory_order_release);
+        std::lock_guard<std::mutex> lk(lt.mu);
+        lt.stop = false;
+        lt.timer.reset();
+        // A previous thread was detached by a stop that timed out and has not seen `stop` yet (it
+        // clears `running` under `mu` when it does): it simply continues.
+        if (lt.running.load(std::memory_order_acquire)) {
+            lt.stop_claimed.store(false, std::memory_order_release);
             return true;
         }
     }
-    g->svc_running.store(true, std::memory_order_release);
+    lt.running.store(true, std::memory_order_release);
     try {
-        g->service = std::thread(service_main, g);
+        lt.th = std::thread(body, g);
     } catch (...) {
-        g->svc_running.store(false);
+        lt.running.store(false);
         return false;
     }
-    g->svc_stop_claimed.store(false, std::memory_order_release);
+    lt.stop_claimed.store(false, std::memory_order_release);
     return true;
 }
 
-// Called by shutdown() (under init_mutex()) and by the atexit handler (without it: another thread
-// may hold it forever during process teardown). Exactly one caller joins or detaches the thread.
-// Returns true if the service thread is known to be finished afterwards.
-bool stop_service(Global* g, int timeout_ms) {
-    if (g->svc_stop_claimed.exchange(true, std::memory_order_acq_rel))
-        return !g->service.joinable() && !g->svc_running.load();
-    const bool joinable = g->service.joinable();
-    if (!joinable && !g->svc_running.load(std::memory_order_acquire)) return true;
-    // Windows, library in a DLL, process exit: ExitProcess terminated the thread before the atexit
-    // handlers run (it may even have held svc_mu): nothing to wait for or notify.
-    bool gone = joinable && os::thread_terminated(g->service);
-    if (!gone) {
-        {
-            std::lock_guard<std::mutex> lk(g->svc_mu);
-            g->svc_stop = true;
+bool start_service(Global* g) { return lib_thread_start(g->svc, service_main, g); }
+
+// Caller holds init_mutex(). Started after the recording gate opened (its first sample is recorded),
+// after the service thread. A failure to start leaves the process without metrics (not an init error).
+void start_metrics(Global* g) {
+    if (g->cfg.metrics_interval_ms != 0) (void)lib_thread_start(g->metrics, metrics_main, g);
+}
+
+// Stops the service and metrics threads. Called by shutdown() (under init_mutex()) and by the atexit
+// handler (without it: another thread may hold it forever during process teardown). Exactly one
+// caller joins or detaches each thread. Both are told to stop before waiting for either (a wait step
+// is a 15.6 ms timer tick on Windows). The recording gate is closed already, so the metrics thread
+// records nothing more and needs no service. Returns true if both are known to be finished.
+bool stop_lib_threads(Global* g, int timeout_ms) {
+    struct Stop {
+        LibThread* lt;
+        bool mine = false, joinable = false, gone = false;
+    } st[2] = {{&g->metrics}, {&g->svc}};
+    bool ok = true;
+    for (Stop& s : st) {
+        LibThread& lt = *s.lt;
+        if (lt.stop_claimed.exchange(true, std::memory_order_acq_rel)) {
+            ok = ok && !lt.th.joinable() && !lt.running.load();
+            continue;
         }
-        g->svc_timer.interrupt();
+        s.joinable = lt.th.joinable();
+        if (!s.joinable && !lt.running.load(std::memory_order_acquire)) continue;
+        s.mine = true;
+        // Windows, library in a DLL, process exit: ExitProcess terminated the thread before the atexit
+        // handlers run (it may even have held `mu`): nothing to wait for or notify.
+        s.gone = s.joinable && os::thread_terminated(lt.th);
+        if (!s.gone) {
+            {
+                std::lock_guard<std::mutex> lk(lt.mu);
+                lt.stop = true;
+            }
+            lt.timer.interrupt();
+        }
     }
+    auto waiting = [&](Stop& s) { return s.mine && !s.gone && s.lt->running.load(std::memory_order_acquire); };
     // Bounded wait (atexit inside a DLL must not join under the loader lock indefinitely).
     const uint64_t deadline = clk::monotonic_ns() + static_cast<uint64_t>(timeout_ms) * 1000000ull;
-    while (!gone && g->svc_running.load(std::memory_order_acquire) && clk::monotonic_ns() < deadline) {
+    while ((waiting(st[0]) || waiting(st[1])) && clk::monotonic_ns() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        gone = joinable && os::thread_terminated(g->service);
+        for (Stop& s : st) s.gone = s.gone || (s.mine && s.joinable && os::thread_terminated(s.lt->th));
     }
-    if (gone || !g->svc_running.load(std::memory_order_acquire)) {
-        if (joinable) g->service.join();
-        return true;
+    for (Stop& s : st) {
+        if (!s.mine) continue;
+        if (s.gone || !s.lt->running.load(std::memory_order_acquire)) {
+            if (s.joinable) s.lt->th.join();
+        } else {
+            if (s.joinable) s.lt->th.detach();
+            ok = false;
+        }
     }
-    if (joinable) g->service.detach();
-    return false;
+    return ok;
 }
 
 // Frees the pool, the tables and g itself (any of them may still be null). Only for a Global that
@@ -2302,7 +2321,7 @@ void at_exit_handler() {
     if (!g) return;
     g_gate.store(0xFF, std::memory_order_relaxed);
     if (g->server_started.exchange(false)) server_stop();
-    const bool service_joined = stop_service(g, 500);
+    const bool threads_joined = stop_lib_threads(g, 500);
 #if defined(_WIN32)
     // Windows DLL: this runs at FreeLibrary (no library thread can run then: std::thread pins the
     // module while its threads live) or at process exit after the OS terminated all other threads.
@@ -2312,9 +2331,9 @@ void at_exit_handler() {
     // handlers of a shared object also run at exit() while other threads still record.)
     // server_release() frees the server instances first, and only if none of their threads can
     // still run (they use g).
-    if (in_module && service_joined && server_release()) release_global(g);
+    if (in_module && threads_joined && server_release()) release_global(g);
 #else
-    (void)service_joined;
+    (void)threads_joined;
 #endif
 }
 
@@ -2328,14 +2347,16 @@ uint8_t gate_for(const Global& g, Level l) { return std::max<uint8_t>(static_cas
 std::atomic<bool> g_forked_child{false};
 
 #if !defined(_WIN32)
-// Lock order: init mutex, tier mutexes (increasing), loc table, service mutex, clock log, pool.
+// Lock order: init mutex, tier mutexes (increasing), loc table, service mutex, metrics mutex, clock
+// log, pool.
 void atfork_prepare() noexcept {
     init_mutex().lock();
     Global* g = G();
     if (!g) return;
     for (uint32_t k = 0; k < g->ntiers; ++k) g->tiers[k].mu.lock();
     g->locs.mu.lock();
-    g->svc_mu.lock();
+    g->svc.mu.lock();
+    g->metrics.mu.lock();
     g->clock_log.fork_mutex().lock();
     g->mu.lock();
 }
@@ -2344,7 +2365,8 @@ void atfork_release() noexcept {
     if (g) {
         g->mu.unlock();
         g->clock_log.fork_mutex().unlock();
-        g->svc_mu.unlock();
+        g->metrics.mu.unlock();
+        g->svc.mu.unlock();
         g->locs.mu.unlock();
         for (uint32_t k = g->ntiers; k-- > 0;) g->tiers[k].mu.unlock();
     }
@@ -2357,16 +2379,26 @@ void atfork_child() noexcept {
         g->mu.reset_waiters_after_fork();
         g_forked_child.store(true, std::memory_order_relaxed);
         g_gate.store(0xFF, std::memory_order_relaxed);
-        // The service and server threads do not exist here: never join or stop them.
+        // The service, metrics and server threads do not exist here: never join or stop them.
         g->server_started.store(false, std::memory_order_relaxed);
-        g->svc_stop_claimed.store(true, std::memory_order_relaxed);
-        g->svc_running.store(false, std::memory_order_relaxed);
+        for (LibThread* lt : {&g->svc, &g->metrics}) {
+            lt->stop_claimed.store(true, std::memory_order_relaxed);
+            lt->running.store(false, std::memory_order_relaxed);
+        }
     }
     atfork_release();
 }
 #endif
 
 }  // namespace
+
+bool lib_thread_wait(LibThread& lt, uint32_t us) noexcept {
+    lt.timer.wait_us(us);
+    std::lock_guard<std::mutex> lk(lt.mu);
+    if (!lt.stop) return true;
+    lt.running.store(false, std::memory_order_release);
+    return false;
+}
 
 SlowPathStats slow_path_stats() noexcept {
     SlowPathStats st{};
@@ -2441,6 +2473,7 @@ bool init(const Config& cfg_in) {
         g->min_level_pub.store(static_cast<uint8_t>(cfg_in.min_level), std::memory_order_relaxed);
         if (!start_service(g)) return false;
         g_gate.store(gate_for(*g, g->cfg.min_level), std::memory_order_release);
+        start_metrics(g);
         if (g->cfg.enable_server && server_start(*g)) g->server_started.store(true);
         return true;
     }
@@ -2454,6 +2487,8 @@ bool init(const Config& cfg_in) {
     cfg.max_threads = std::clamp<uint32_t>(cfg.max_threads, 1u, kMaxThreadsLimit - 1);
     cfg.max_fibers = std::clamp<uint32_t>(cfg.max_fibers, 1u, kFiberNoSlot - 1);  // slot kFiberNoSlot = no entry
     cfg.reserve_chunks = std::max<uint32_t>(cfg.reserve_chunks, 2u);
+    if (cfg.metrics_interval_ms != 0)
+        cfg.metrics_interval_ms = std::clamp<uint32_t>(cfg.metrics_interval_ms, 10u, 3600000u);
     if (cfg.process_name.empty()) cfg.process_name = os::executable_name();
 
     g = new (std::nothrow) Global;
@@ -2578,6 +2613,7 @@ bool init(const Config& cfg_in) {
     }
     if (!start_service(g)) return false;
     g_gate.store(gate_for(*g, cfg.min_level), std::memory_order_release);
+    start_metrics(g);
     if (cfg.enable_server && server_start(*g)) g->server_started.store(true);
     return true;
 }
@@ -2588,7 +2624,7 @@ void shutdown() {
     if (!g) return;
     g_gate.store(0xFF, std::memory_order_release);
     if (g->server_started.exchange(false)) server_stop();
-    stop_service(g, 5000);
+    stop_lib_threads(g, 5000);
 }
 
 bool is_active() { return G() != nullptr && g_gate.load(std::memory_order_relaxed) != 0xFF; }

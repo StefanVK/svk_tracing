@@ -22,13 +22,15 @@ inline std::string temp_path(const std::string& name) {
     return (dir / name).string();
 }
 
-// Config for tests: no networking, no discovery.
+// Config for tests: no networking, no discovery, no process metrics (their thread and samples would
+// change the thread and event counts the tests check; test_metrics.cpp covers them).
 inline svkt::Config test_config() {
     svkt::Config c;
     c.enable_server = false;
     c.enable_discovery = false;
     c.port = 0;
     c.bind_address = "127.0.0.1";
+    c.metrics_interval_ms = 0;
     return c;
 }
 

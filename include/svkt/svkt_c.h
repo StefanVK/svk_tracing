@@ -81,6 +81,8 @@ typedef struct svkt_config {
     uint32_t save_max_files;
     uint64_t save_max_bytes;
     uint8_t min_level;
+    uint32_t metrics_interval_ms;  /* process metrics ("sys.*" counters); 0 = off */
+    uint32_t metrics_important_ms; /* one sample this often at SVKT_LEVEL_IMPORTANT; 0 = none */
 } svkt_config;
 
 typedef struct svkt_stats {

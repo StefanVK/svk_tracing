@@ -171,6 +171,10 @@ svkt::export_chrome_json("run.json");                        // Perfetto / chrom
   fan-out, a join and a coroutine hop.
 * **C API** for C code linked against the static library: [include/svkt/svkt_c.h](include/svkt/svkt_c.h)
   (bindings for other languages need a shared library you build yourself; see the header).
+* **Process metrics** come for free: a library thread records memory, CPU time, page faults,
+  I/O and (per OS) handles or threads and context switches as `sys.*` counters every 100 ms,
+  one per second of them for the long-term tier (`Config::metrics_interval_ms`, 0 = off;
+  [DESIGN 1.11](docs/DESIGN.md)). The viewer shows them under "process metrics".
 
 ### Python
 

@@ -387,6 +387,14 @@ the alternative.
     `_NAMED` names the variable (`SVKT_ZONE_NAMED`), `_L` gives the level. To look at together:
     whether the name should be an argument of the plain macros instead, a named `note_wake` in
     the C API, and `svkt::coro::note_wake` (function) next to `SVKT_NOTE_WAKE` (macro).
+32. decided 2026-11-21 (user: "Default on. All the easily available metrics we get at virtually
+    no additional cost should be included in the first step. The set of metrics does not need to
+    be the same on windows and linux."): process metrics (DESIGN 1.11) are on by default.
+    Chosen without asking, open to change: 100 ms samples at Detail with one per second at
+    Important; the `sys.` name prefix with the unit in the name (`sys.mem.rss MiB`, `sys.cpu %`);
+    the viewer's "process metrics" header starts collapsed. Not done: the Python client (Linux
+    via /proc and `resource.getrusage`, Windows needs ctypes), the library's own counters as
+    plots (dropped events per second, pool size next to the resident set).
 
 ## 3. How to run things
 
@@ -545,6 +553,29 @@ and 24 of 25 tests passed, the failure being `reader_cli_smoke`, since fixed, se
 log).
 
 ## 6. Change log, newest first
+
+### 2026-11-21: process metrics (`sys.*` counters), on by default
+
+* Requested (decision 32): a library thread `svkt-metrics` records process memory, CPU
+  time, page faults, I/O and, per OS, handles or threads and context switches as counters
+  every `Config::metrics_interval_ms` (100 ms; 0 = off), one per `metrics_important_ms`
+  (1 s) at Important for the long-term tier. Also in the C API (`svkt_config`). DESIGN 1.11.
+* The service thread's start / stop / fork handling is now shared with the metrics thread
+  (`LibThread`, `stop_lib_threads`). Both are told to stop before waiting for either:
+  stopping them one after the other made `shutdown()` take two Windows timer ticks (32 ms
+  instead of 16 ms in the shutdown / init cycle tests).
+* Viewer: the `sys.*` counters get their own header "process metrics (n)" below the
+  application's counters, collapsed at first. Checked by screenshot (collapsed, and expanded
+  in a one-off build).
+* Tests: `test_config()` turns metrics off; new `svkt_client_metrics_tests`
+  (`test_metrics.cpp`): every metric of the platform present on the `svkt-metrics` track,
+  Important samples, 64 MiB touched show in the resident set, a busy core shows in `sys.cpu %`;
+  shutdown / init cycles stop the thread within one timer tick and release its slot. The DLL
+  exit test runs with metrics on (default config).
+* Verification: Windows, MSVC 19.52, `build/vs2026`: warning-free, ctest 27/27. Docker
+  (`docker/ci.sh`) with g++ 13, g++ 14 and clang 18: warning-free, ctest 26/26, Python 117 OK,
+  `CI OK` each. The first clang run failed the resident-set check: clang removed the test's
+  64 MiB buffer whose stores were never read (now written through a `volatile` pointer).
 
 ### 2026-11-21: viewer, fiber row label marked; going between a slice and its fiber
 
