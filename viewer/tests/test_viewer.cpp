@@ -533,6 +533,121 @@ TEST_CASE("find job keeps the first matches of the sort order when the list is t
     }
 }
 
+TEST_CASE("find job matches zone arguments: key, value and key=value") {
+    namespace P = svkt::proto;
+    using svkt::test::Builder;
+    using svkt::test::TestArg;
+    TraceModel m;
+    const SourceId src = m.add_manual_source("args");
+    Builder b;
+    b.hello(7, 1.0, "find-args-domain");
+    b.clock(0, 0, 1700000000000000000ull);
+    b.str(1, "grab");
+    b.str(2, "Camera");
+    b.str(3, "exposure_us");
+    b.str(4, "left");
+    b.str(5, "score");
+    b.str(6, "left_join");
+    b.loc(1, 1, 0, 0, 10, 0, 1);
+    b.loc(2, 6, 0, 0, 11, 0, 1);
+    b.track(1, P::TrackKind::Thread, "main", 1);
+    // Zone i lasts 1000 + i ns (its identity below).
+    b.begin_events(1);
+    b.zone(1, 0, 1, 0, 10000, 11000, {}, {TestArg::Id(2, 4), TestArg::I(3, 1500)});      // Camera=left (string id)
+    b.zone(1, 0, 1, 0, 20000, 21001, {}, {TestArg::S(2, "Right"), TestArg::I(3, -20)});  // Camera=Right (inline)
+    b.zone(1, 0, 1, 0, 30000, 31002, {}, {TestArg::F(5, 0.25), TestArg::B(2, true)});
+    b.zone(1, 0, 1, 0, 40000, 41003, {{1, 42}});  // a payload with a flow and no arguments
+    b.zone(1, 0, 2, 0, 50000, 51004);             // named "left_join", no payload
+    b.end_events();
+    m.feed(src, 0, b.out.data(), b.out.size());
+    m.end_manual_source(src);
+    m.ingest_all();
+    REQUIRE(m.total_zones() == 5);
+
+    FindJob fj;
+    // The zones found (by index), in time order; `by_arg` receives those found through an argument.
+    auto find = [&](const char* query, bool exact, bool args, std::vector<int>* by_arg = nullptr) {
+        fj.start(m, query, exact, false, FindJob::Keep::Earliest, args);
+        while (!fj.advance(m, 0.0)) {
+        }
+        std::vector<int> out;
+        uint64_t n_by_arg = 0;
+        for (const FindHit& h : fj.hits()) {
+            out.push_back(int(h.duration - 1000));
+            if (h.by_arg) {
+                ++n_by_arg;
+                if (by_arg) by_arg->push_back(int(h.duration - 1000));
+            }
+        }
+        CHECK(fj.total_matches() == out.size());
+        CHECK(fj.matches_by_arg() == n_by_arg);
+        CHECK(fj.args() == args);
+        return out;
+    };
+    using V = std::vector<int>;
+    // Names only: as before.
+    CHECK(find("left", false, false) == V{4});
+    CHECK(find("grab", false, false) == V{0, 1, 2, 3});
+    // With arguments: the value of a string-id argument; a zone found by its name is not "by argument".
+    V by_arg;
+    CHECK(find("left", false, true, &by_arg) == V{0, 4});
+    CHECK(by_arg == V{0});
+    by_arg.clear();
+    CHECK(find("grab", false, true, &by_arg) == V{0, 1, 2, 3});
+    CHECK(by_arg.empty());
+    // Keys, inline strings, numbers and booleans as the panels show them; case-insensitive.
+    CHECK(find("camera", false, true) == V{0, 1, 2});
+    CHECK(find("RIGHT", false, true) == V{1});
+    CHECK(find("1500", false, true) == V{0});
+    CHECK(find("-20", false, true) == V{1});
+    CHECK(find("0.25", false, true) == V{2});
+    CHECK(find("true", false, true) == V{2});
+    // key=value: the query spans the '='.
+    CHECK(find("camera=ri", false, true) == V{1});
+    CHECK(find("a=l", false, true) == V{0});
+    CHECK(find("exposure_us=-20", false, true) == V{1});
+    CHECK(find("camera=left_join", false, true).empty());
+    // Exact: the whole key, value or key=value.
+    CHECK(find("LEFT", true, true) == V{0});
+    CHECK(find("camera=right", true, true) == V{1});
+    CHECK(find("score=0.25", true, true) == V{2});
+    CHECK(find("camera=ri", true, true).empty());
+    CHECK(find("exposure", true, true).empty());
+    CHECK(find("exposure_us", true, true) == V{0, 1});
+
+    // arg_matches on its own: keys and values holding a '='.
+    Arg a;
+    a.key = "k=v";
+    a.type = P::ArgType::StrInline;
+    a.s = "x=y";
+    CHECK(arg_matches(a, "k=v=x=y", true));
+    CHECK_FALSE(arg_matches(a, "k=v=x", true));
+    CHECK(arg_matches(a, "v=x", false));
+    CHECK(arg_matches(a, "=", false));
+    CHECK_FALSE(arg_matches(a, "y=x", false));
+
+    // for_each_arg: recorded order, stops when asked, nothing for a payload without arguments.
+    const Track& t = m.track(0);
+    std::vector<std::string> seen;
+    int calls = 0;
+    for (const ZoneLane& lane : t.lanes()) {
+        for (ZoneLane::Pos p = lane.first_visible(kTimeMin); lane.valid(p); lane.next(p)) {
+            const Zone& z = lane.at(p);
+            m.for_each_arg(t.stream, z.payload, [&](const Arg& x) {
+                seen.push_back(std::string(x.key) + "=" + format_arg_value(x));
+                return true;
+            });
+            m.for_each_arg(t.stream, z.payload, [&](const Arg&) {
+                ++calls;
+                return false;
+            });
+        }
+    }
+    CHECK(seen == std::vector<std::string>{"Camera=left", "exposure_us=1500", "Camera=Right", "exposure_us=-20",
+                                           "score=0.25", "Camera=true"});
+    CHECK(calls == 3);
+}
+
 TEST_CASE("timeline flow cache follows live flow points incrementally") {
     namespace P = svkt::proto;
     using svkt::test::Builder;

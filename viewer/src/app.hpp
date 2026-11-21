@@ -157,7 +157,7 @@ private:
     bool stats_sort_dirty_ = true;
     bool stats_visible_ = false;
     char find_query_[256] = "";
-    bool find_exact_ = false, find_fibers_ = false;
+    bool find_exact_ = false, find_fibers_ = false, find_args_ = true;
     bool focus_find_ = false;
     bool find_pending_ = false;  // query edited: search once it has been unchanged for kFindDebounceNs
     uint64_t find_edit_ns_ = 0;  // time of the last query edit

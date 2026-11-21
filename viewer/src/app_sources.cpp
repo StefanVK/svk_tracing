@@ -605,7 +605,9 @@ void App::draw_track_filter() {
                 if (e.processes > 1) std::snprintf(cnt, sizeof(cnt), "x%u / %u proc", e.tracks, e.processes);
                 else std::snprintf(cnt, sizeof(cnt), "x%u", e.tracks);
                 const float cw = ImGui::CalcTextSize(cnt).x;
-                const float name_w = std::max(fs, w - cw - fs * 0.8f);
+                // (The icon tells thread names from fiber groups, as in the timeline's labels.)
+                const float icon_w = track_icon_advance();
+                const float name_w = std::max(fs, w - icon_w - cw - fs * 0.8f);
                 const ImU32 col = e.hidden  ? ImGui::GetColorU32(ImGuiCol_TextDisabled)
                                   : e.fiber ? ImGui::GetColorU32(ImVec4(170 / 255.f, 200 / 255.f, 240 / 255.f, 1))
                                             : ImGui::GetColorU32(ImGuiCol_Text);
@@ -616,9 +618,12 @@ void App::draw_track_filter() {
                             : e.name;
                 ImDrawList* dl = ImGui::GetWindowDrawList();
                 const float ty = p.y + ImGui::GetStyle().FramePadding.y;
+                draw_track_icon(dl, p.x, ty, e.fiber ? TrackIcon::Fiber : TrackIcon::Thread,
+                                e.fiber && !e.hidden ? col : ImGui::GetColorU32(ImGuiCol_TextDisabled));
+                const float nx = p.x + icon_w;
                 ImGui::PushStyleColor(ImGuiCol_Text, col);
-                ImGui::RenderTextEllipsis(dl, ImVec2(p.x, ty), ImVec2(p.x + name_w, ty + fs), p.x + name_w,
-                                          p.x + name_w, shown.data(), shown.data() + shown.size(), nullptr);
+                ImGui::RenderTextEllipsis(dl, ImVec2(nx, ty), ImVec2(nx + name_w, ty + fs), nx + name_w, nx + name_w,
+                                          shown.data(), shown.data() + shown.size(), nullptr);
                 ImGui::PopStyleColor();
                 dl->AddText(ImVec2(p.x + w - cw, ty), ImGui::GetColorU32(ImGuiCol_TextDisabled), cnt);
                 if (ImGui::InvisibleButton("##row", ImVec2(w, ImGui::GetFrameHeight())))

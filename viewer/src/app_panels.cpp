@@ -266,11 +266,7 @@ void App::draw_selection_panel() {
         sel_left_w_ = 0;  // back to the default split
     if (!sel_split_active && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
         ImGui::SetTooltip("Drag to resize, double-click to reset.");
-    {
-        const ImVec2 lo = ImGui::GetItemRectMin(), hi = ImGui::GetItemRectMax();
-        const float x = std::floor((lo.x + hi.x) * 0.5f) + 0.5f;
-        ImGui::GetWindowDrawList()->AddLine(ImVec2(x, lo.y), ImVec2(x, hi.y), ImGui::GetColorU32(ImGuiCol_Separator));
-    }
+    splitter_line(true);
     ImGui::SameLine(0, gap);
     ImGui::BeginChild("##sel_right", ImVec2(0, 0));
     // Args.
@@ -840,8 +836,41 @@ void App::draw_messages_panel() {
 // ---------------------------------------------------------------------------------------------------------------
 void App::start_find() {
     find_pending_ = false;
-    find_.start(model_, find_query_, find_exact_, find_fibers_, find_keep_);
+    find_.start(model_, find_query_, find_exact_, find_fibers_, find_keep_, find_args_);
 }
+
+namespace {
+
+// The arguments of a zone as "key=value, key=value" for the Find table, those matching the query first (when the
+// search covers arguments). Bounded: a zone can carry 255 arguments with long strings.
+std::string find_args_text(const TraceModel& m, uint32_t stream, const Zone& z, const FindJob& fj) {
+    constexpr size_t kMaxBytes = 2000;
+    std::string out;
+    if (!z.payload) return out;
+    bool more = false;
+    auto add = [&](const Arg& a) {
+        if (out.size() >= kMaxBytes) {
+            more = true;
+            return false;
+        }
+        if (!out.empty()) out += ", ";
+        out.append(a.key.data(), a.key.size());
+        out += '=';
+        out += format_arg_value(a);
+        return true;
+    };
+    const bool sorted = fj.args();
+    if (sorted) m.for_each_arg(stream, z.payload, [&](const Arg& a) { return !fj.arg_matches(a) || add(a); });
+    m.for_each_arg(stream, z.payload, [&](const Arg& a) { return (sorted && fj.arg_matches(a)) || add(a); });
+    if (out.size() > kMaxBytes) {
+        out.resize(utf8_prefix_bytes(out, kMaxBytes));  // (cut between characters)
+        more = true;
+    }
+    if (more) out += " ...";
+    return out;
+}
+
+}  // namespace
 
 void App::draw_find_panel() {
     const float fs = ImGui::GetFontSize();
@@ -850,20 +879,31 @@ void App::draw_find_panel() {
         focus_find_ = false;
     }
     ImGui::SetNextItemWidth(fs * 16);
-    const bool enter = ImGui::InputTextWithHint("##find", "zone name (substring)", find_query_, sizeof(find_query_),
-                                                ImGuiInputTextFlags_EnterReturnsTrue);
+    const bool enter =
+        ImGui::InputTextWithHint("##find", find_args_ ? "zone name or argument" : "zone name (substring)", find_query_,
+                                 sizeof(find_query_), ImGuiInputTextFlags_EnterReturnsTrue);
     // Search as you type once the query has been unchanged for a moment (update_jobs); Enter / Find search now.
     if (ImGui::IsItemEdited()) {
         find_pending_ = true;
         find_edit_ns_ = monotonic_ns();
     }
-    ImGui::SetItemTooltip("Part of a zone name, case-insensitive (Ctrl+F). Searches as you type.");
+    ImGui::SetItemTooltip(find_args_
+                              ? "Part of a zone name, or of an argument's key or value, case-insensitive (Ctrl+F).\n"
+                                "key=value finds an argument with that value, e.g. camera=left. Searches as you type."
+                              : "Part of a zone name, case-insensitive (Ctrl+F). Searches as you type.");
     ImGui::SameLine();
     bool search_now = ImGui::Button("Find") || enter;
     ImGui::SetItemTooltip("Search now (Enter).");
     ImGui::SameLine();
     search_now |= ImGui::Checkbox("exact", &find_exact_);
-    ImGui::SetItemTooltip("Match the whole name (still case-insensitive), not a part of it.");
+    ImGui::SetItemTooltip(
+        "Match the whole name (or an argument's whole key, value or key=value), not a part of it.\n"
+        "Still case-insensitive.");
+    ImGui::SameLine();
+    search_now |= ImGui::Checkbox("args", &find_args_);
+    ImGui::SetItemTooltip(
+        "Also find zones by their arguments: the key / value pairs recorded with a zone\n"
+        "(a key, a value as the Arguments column shows it, or key=value).");
     ImGui::SameLine();
     search_now |= ImGui::Checkbox("fiber slices", &find_fibers_);
     ImGui::SetItemTooltip("Also find fiber slices: the spans in which a thread ran a fiber, named after the fiber.");
@@ -901,8 +941,10 @@ void App::draw_find_panel() {
         return;
     }
     if (!find_.has_results() || find_.query().empty()) {
-        ImGui::TextDisabled(
-            "Search zone names across all processes (case-insensitive). Click Begin or Duration to sort the results.");
+        ImGui::TextDisabled(find_args_ ? "Search zone names and arguments across all processes (case-insensitive). "
+                                         "Click Begin or Duration to sort the results."
+                                       : "Search zone names across all processes (case-insensitive). "
+                                         "Click Begin or Duration to sort the results.");
         return;
     }
     char trunc[64] = "";
@@ -911,12 +953,16 @@ void App::draw_find_panel() {
         std::snprintf(trunc, sizeof(trunc), "  (list shows the %s %s)", format_count(hits.size()).c_str(),
                       kKept[size_t(find_.keep())]);
     }
+    // (How many of the matches are zones found through an argument, when the search covered arguments.)
+    std::string by_arg;
+    if (find_.args() && find_.matches_by_arg() > 0)
+        by_arg = " (" + format_count(find_.matches_by_arg()) + " by argument)";
     text_disabled_tip(
-        nullptr, "'%s': %s matches, total %s, mean %s, min %s, max %s%s", find_.query().c_str(),
-        format_count(find_.total_matches()).c_str(), format_duration(find_.total_ns()).c_str(),
+        nullptr, "'%s': %s matches%s, total %s, mean %s, min %s, max %s%s", find_.query().c_str(),
+        format_count(find_.total_matches()).c_str(), by_arg.c_str(), format_duration(find_.total_ns()).c_str(),
         format_duration(find_.total_matches() ? find_.total_ns() / int64_t(find_.total_matches()) : 0).c_str(),
         format_duration(find_.min_ns()).c_str(), format_duration(find_.max_ns()).c_str(), trunc);
-    if (ImGui::BeginTable("##hits", 5,
+    if (ImGui::BeginTable("##hits", 6,
                           ImGuiTableFlags_Sortable | ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg |
                               ImGuiTableFlags_Resizable | ImGuiTableFlags_BordersInnerV)) {
         ImGui::TableSetupScrollFreeze(0, 1);
@@ -925,11 +971,15 @@ void App::draw_find_panel() {
         ImGui::TableSetupColumn("Duration",
                                 ImGuiTableColumnFlags_WidthFixed | ImGuiTableColumnFlags_PreferSortDescending, fs * 6);
         ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch | ImGuiTableColumnFlags_NoSort);
+        ImGui::TableSetupColumn("Arguments", ImGuiTableColumnFlags_WidthStretch | ImGuiTableColumnFlags_NoSort);
         ImGui::TableSetupColumn("Process / track", ImGuiTableColumnFlags_WidthStretch | ImGuiTableColumnFlags_NoSort);
         headers_row({"Click a row to select the zone and zoom to it.",
                      "Time from the origin (hover a time for its wall clock).\n"
                      "Click to sort by time (again: latest first).",
-                     "Click to sort by duration (again: shortest first).", nullptr, nullptr});
+                     "Click to sort by duration (again: shortest first).", nullptr,
+                     "The zone's arguments (key=value), those matching the search first.\n"
+                     "Dimmed: the zone was found by its name.",
+                     nullptr});
         // hits are sorted by begin; the display order is an index sorted by the header's sort spec (stable, so
         // equal durations stay in time order).
         ImGuiTableSortSpecs* specs = ImGui::TableGetSortSpecs();
@@ -946,7 +996,7 @@ void App::draw_find_panel() {
         // A truncated list holds only the first kMaxHits of the order it was searched with: search again for the
         // first ones of the new order.
         if (find_.truncated() && find_.keep() != find_keep_) {
-            find_.start(model_, find_.query(), find_.exact(), find_.fiber_slices(), find_keep_);
+            find_.start(model_, find_.query(), find_.exact(), find_.fiber_slices(), find_keep_, find_.args());
             ImGui::EndTable();
             return;
         }
@@ -1003,9 +1053,19 @@ void App::draw_find_panel() {
                     full_text_tooltip(n);
                     ImGui::TableNextColumn();
                     const Track& t = model_.track(h.ref.track);
+                    if (z && z->payload) {
+                        // Found by an argument: as bright as the name; otherwise they are context only.
+                        const std::string args = find_args_text(model_, t.stream, *z, find_);
+                        if (!h.by_arg) ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetColorU32(ImGuiCol_TextDisabled));
+                        ImGui::TextUnformatted(args.data(), args.data() + args.size());
+                        if (!h.by_arg) ImGui::PopStyleColor();
+                        full_text_tooltip(args);
+                    }
+                    ImGui::TableNextColumn();
                     text_disabled_tip(nullptr, "%s / %s", model_.stream(t.stream).info.process_name.c_str(),
                                       timeline_.track_label(h.ref.track).c_str());
                 } else {
+                    ImGui::TableNextColumn();
                     ImGui::TableNextColumn();
                 }
             }

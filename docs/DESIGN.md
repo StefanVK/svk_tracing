@@ -1207,7 +1207,21 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   bounded, overlapping rows). Groups whose peak is at most a setting (default 4)
   start expanded; a click on the header or strip toggles one, and revealing a fiber's
   zone (Go to fiber, Find, related list) expands its group. Labels of fiber rows and
-  fiber slices on threads use the short function name. Zoom (wheel and W/S around cursor; a wheel notch is
+  fiber slices on threads use the short function name. **Label column**: the track
+  names left of the timeline area. A small pictogram in front of a name says what the
+  track is (`draw_track_icon`, `timeline_util.hpp`; drawn with lines, the font has no
+  icons): a wave for a thread, a square pulse for a fiber or fiber group (it runs in
+  slices), an outlined square for a custom track; the same icons mark thread names and
+  fiber groups in the Sources panel's "Threads and fibers" list. They matter most where
+  both kinds mix: the arranged section and that list. The divider between the column
+  and the area is a splitter (drag: 8 font sizes to half of the timeline; double-click:
+  the default 230 px): one invisible button over the ruler corner and one inside the
+  scrolling tracks child, submitted *before* the row labels, because ImGui gives the
+  hover to the first item under the mouse and the label buttons span the column; its
+  rectangle is taken out of the child's content size again (it sits at the visible
+  part, so the content could otherwise never shrink below the scroll position). The
+  width follows the mouse from where the divider was grabbed, not the mouse movement,
+  so it does not drift at a limit. Not persisted (no settings file yet). Zoom (wheel and W/S around cursor; a wheel notch is
   a 0.85x span step animated over ~125 ms, notches during it compound onto its target), pan (drag),
   range select (measurement + range statistics; "Zoom to range", Z, zooms onto it),
   "follow live", double-click to zoom to zone, per-process time offset adjustment.
@@ -1377,7 +1391,8 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   every max(500 ms, 20 × its cost), and only while the panel is open.
 * **Details**: hover tooltip (name, duration, track, level, args, flows, file:line);
   selection panel (details left, arguments and flows right; the divider between them
-  is draggable, double-click resets it to follow the panel width); statistics per
+  is draggable, double-click resets it to follow the panel width; like the divider
+  above the bottom panel it is marked by a thin line, `splitter_line`); statistics per
   name over visible/selected range with filter;
   message log with filter and click-to-jump; find zone by name (searches 200 ms after
   the last edit of the query or at once on Enter / a changed option; the scan runs
@@ -1385,6 +1400,17 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   begin or duration; beyond 50000 matches the list keeps the first 50000 of the current
   sort order, so a sorted list always starts with the true earliest / latest / shortest /
   longest matches; changing the sort of a truncated list searches again).
+  **Find in arguments** (option *args*, on by default): a zone whose name does not match
+  is also found when one of its arguments does (`arg_matches`, `jobs.cpp`): the query is
+  part of the key, of the value as the panels show it (`format_arg_value`: numbers as
+  printed, booleans `true` / `false`), or of `key=value` (`camera=left`; the query's
+  left part must end the key and its right part start the value); with *exact* it must
+  equal one of the three. Case-insensitive like names. The summary line says how many
+  matches were found by an argument, and the table has an *Arguments* column
+  (`key=value, ...`, the matching ones first; dimmed when the zone was found by its
+  name). Cost: only zones with a payload whose name did not match are decoded, with
+  `TraceModel::for_each_arg`, which walks the payload without allocating (strings are
+  compared in place; a number is formatted). Instants and messages are not searched.
 * **Tooltips**: every control that is not self-explanatory says what it does when the
   mouse rests on it (`ImGui::SetItemTooltip`: a short delay, so moving across the
   toolbar shows nothing, and it also works on disabled controls, which then say why they
@@ -1431,7 +1457,8 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   failure. `--open file.svkt`, `--connect host:port` command-line options.
   `--screenshot out.png` renders offscreen (FBO) after loading and writes a PNG
   (`--focus NAME` selects and hovers a zone, `--mouse X,Y` rests the mouse at a pixel
-  until the tooltip there shows, `--flows`, `--view A:B`, `--tab`,
+  until the tooltip there shows, `--flows`, `--view A:B`, `--tab`, `--find TEXT` runs
+  a search in the Find tab, `--label-width W` sets the label column's width,
   `--related prec|fol|both|all` highlights the focused zone's related zones and fits
   the view to them, `--arrange` arranges their tracks, `--time-axis local` labels the
   ruler with the wall clock).

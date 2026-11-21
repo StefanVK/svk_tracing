@@ -33,6 +33,72 @@ inline void splitter(const char* id, bool vertical, float thickness, float lengt
     }
 }
 
+// A thin line along the middle of the last item (a splitter), so that the divider shows where it can be dragged
+// while the mouse is elsewhere.
+inline void splitter_line(bool vertical) {
+    const ImVec2 lo = ImGui::GetItemRectMin(), hi = ImGui::GetItemRectMax();
+    const ImU32 col = ImGui::GetColorU32(ImGuiCol_Separator);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    if (vertical) {
+        const float x = std::floor((lo.x + hi.x) * 0.5f) + 0.5f;
+        dl->AddLine(ImVec2(x, lo.y), ImVec2(x, hi.y), col);
+    } else {
+        const float y = std::floor((lo.y + hi.y) * 0.5f) + 0.5f;
+        dl->AddLine(ImVec2(lo.x, y), ImVec2(hi.x, y), col);
+    }
+}
+
+// What a track is, for the small pictogram in front of thread names and fiber groups.
+enum class TrackIcon : uint8_t { Thread, Fiber, Custom };
+
+inline TrackIcon track_icon_of(const reader::Track& t) {
+    return t.is_fiber() ? TrackIcon::Fiber : t.kind == proto::TrackKind::Thread ? TrackIcon::Thread : TrackIcon::Custom;
+}
+
+// Width a track icon takes in a row of text (the icon and the gap to the text after it).
+inline float track_icon_advance() { return std::round(ImGui::GetFontSize() * 1.15f); }
+
+// The pictogram of a track kind, in a box of one font size at (x, y) = top left of the text line it belongs to:
+//   thread: a wavy strand (one unbroken run);
+//   fiber:  a stepped line, one pulse of a square wave (a fiber runs in slices: suspended and resumed);
+//   custom: a small outlined square (a track the program defines itself).
+inline void draw_track_icon(ImDrawList* dl, float x, float y, TrackIcon kind, ImU32 col) {
+    const float fs = ImGui::GetFontSize();
+    const float w = std::round(fs * 0.85f);
+    const float cy = std::floor(y + fs * 0.5f) + 0.5f;
+    const float thick = std::max(1.0f, std::round(fs / 9.0f));
+    switch (kind) {
+        case TrackIcon::Thread: {
+            // One and a half periods of a sine wave.
+            const float amp = fs * 0.2f;
+            constexpr int kSteps = 18;
+            ImVec2 pts[kSteps + 1];
+            for (int i = 0; i <= kSteps; ++i) {
+                const float u = float(i) / float(kSteps);
+                pts[i] = ImVec2(x + u * w, cy - amp * std::sin(u * 3.0f * 3.14159265f));
+            }
+            dl->AddPolyline(pts, kSteps + 1, col, ImDrawFlags_None, thick);
+            break;
+        }
+        case TrackIcon::Fiber: {
+            // One pulse of a square wave: low, high, low (on whole pixels: the lines are axis-parallel).
+            const float dy = std::max(2.0f, std::round(fs * 0.2f));
+            const float xa = std::floor(x) + 0.5f, xb = xa + std::round(w * 0.3f), xc = xa + std::round(w * 0.7f);
+            const float xd = xa + w - 1.0f, lo = cy + dy, hi = cy - dy;
+            const ImVec2 pts[] = {ImVec2(xa, lo), ImVec2(xb, lo), ImVec2(xb, hi),
+                                  ImVec2(xc, hi), ImVec2(xc, lo), ImVec2(xd, lo)};
+            dl->AddPolyline(pts, 6, col, ImDrawFlags_None, thick);
+            break;
+        }
+        case TrackIcon::Custom: {
+            const float h = std::round(fs * 0.5f);
+            const float x0 = std::round(x + (w - h) * 0.5f) + 0.5f, y0 = std::round(cy - h * 0.5f) + 0.5f;
+            dl->AddRect(ImVec2(x0, y0), ImVec2(x0 + h, y0 + h), col, 0.0f, ImDrawFlags_None, thick);
+            break;
+        }
+    }
+}
+
 // ---- whole text of a cut-off item ---------------------------------------------------------------------------------
 
 // Whether the last item is cut off at its left or right edge by the clip rectangle it was drawn in (its window's, or

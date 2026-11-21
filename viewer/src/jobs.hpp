@@ -108,7 +108,7 @@ private:
 };
 
 // ---------------------------------------------------------------------------------------------------------------
-// Find zones by name
+// Find zones by name or argument
 // ---------------------------------------------------------------------------------------------------------------
 struct FindHit {
     reader::ZoneRef ref;
@@ -116,7 +116,12 @@ struct FindHit {
     int64_t duration = 0;
     uint32_t name = 0;  // canonical string id (0 for fiber slices: see track)
     uint16_t depth = 0;
+    bool by_arg = false;  // the name does not match: one of its arguments does
 };
+
+// Whether an argument matches a find query (lower case): the query is part of its key, of its value as the panels
+// show it (format_arg_value), or of "key=value"; exact: it equals one of the three. Case-insensitive.
+bool arg_matches(const reader::Arg& a, std::string_view needle_lower, bool exact);
 
 class FindJob {
 public:
@@ -124,8 +129,9 @@ public:
     // Which kMaxHits matches the list keeps when there are more: the first ones of the display sort order, so a
     // sorted list always starts with the true first matches of that order.
     enum class Keep : uint8_t { Earliest, Latest, Shortest, Longest };
+    // include_args: a zone also matches when one of its arguments does (arg_matches).
     void start(const reader::TraceModel& m, const std::string& query, bool exact, bool include_fiber_slices,
-               Keep keep = Keep::Earliest);
+               Keep keep = Keep::Earliest, bool include_args = false);
     bool advance(const reader::TraceModel& m, double budget_ms);
     void clear();
     bool running() const { return running_; }
@@ -134,10 +140,14 @@ public:
     const std::string& query() const { return query_; }
     bool exact() const { return exact_; }
     bool fiber_slices() const { return fibers_; }
+    bool args() const { return args_; }
     Keep keep() const { return keep_; }
+    // An argument that matches the query of the running / last search (whatever include_args was).
+    bool arg_matches(const reader::Arg& a) const { return viewer::arg_matches(a, needle_, exact_); }
     // Sorted by begin once finished; beyond kMaxHits matches only the first kMaxHits by keep() are kept.
     const std::vector<FindHit>& hits() const { return hits_; }
     uint64_t total_matches() const { return total_; }
+    uint64_t matches_by_arg() const { return by_arg_; }  // of them: matched by an argument, not by the name
     int64_t total_ns() const { return total_ns_; }
     int64_t min_ns() const { return min_ns_; }
     int64_t max_ns() const { return max_ns_; }
@@ -148,12 +158,12 @@ public:
 private:
     bool name_matches(const reader::TraceModel& m, uint32_t id);
     std::string query_, needle_;
-    bool exact_ = false, fibers_ = false;
+    bool exact_ = false, fibers_ = false, args_ = false;
     Keep keep_ = Keep::Earliest;
     ZoneScan scan_;
     std::vector<int8_t> match_;  // per string id: -1 unknown, 0 no, 1 yes
     std::vector<FindHit> hits_;
-    uint64_t total_ = 0;
+    uint64_t total_ = 0, by_arg_ = 0;
     int64_t total_ns_ = 0, min_ns_ = 0, max_ns_ = 0;
     uint64_t generation_ = 0;
     bool running_ = false, has_results_ = false;

@@ -117,6 +117,13 @@ public:
     int64_t view_end() const;
     double ns_per_px() const { return npp_; }
     float area_width() const { return area_w_; }
+    // The label column (track names, left of the timeline area): its width, and the screen x where the area begins.
+    // The divider between them is a splitter: drag to resize, double-click for kDefaultLabelWidth. draw() keeps the
+    // width between 8 font sizes and half of the timeline.
+    static constexpr float kDefaultLabelWidth = 230.0f;
+    float label_width() const { return label_w_; }
+    void set_label_width(float w) { label_w_ = w; }
+    float area_left() const { return area_x0_; }
     // Where keyboard zoom anchors (pixels from area left): the mouse while it is over the timeline, else the center.
     float zoom_anchor_x() const { return zoom_anchor_x_; }
     bool user_navigated() const { return user_navigated_; }
@@ -393,6 +400,11 @@ private:
     void draw_ruler(ImDrawList* dl, const ImVec2& p0, float w, float h);
     void draw_overview(ImDrawList* dl, const ImVec2& p0, float w, float h);
     void draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, float w);
+    // The part of the label column's splitter in the current window: an invisible button over the last
+    // kLabelSplitW pixels of the column (x0: its left edge), from screen y over height h. Returns 0, 1 (hovered) or
+    // 2 (dragged); the caller draws the divider.
+    static constexpr float kLabelSplitW = 5.0f;
+    int label_splitter(const char* id, float x0, float y, float h);
     void draw_row_content(ImDrawList* dl, const Row& r, float y);
     void draw_proc_header(ImDrawList* dl, const Row& r, float y);
     void draw_frame_set(ImDrawList* dl, const Row& r, float y);
@@ -476,7 +488,10 @@ private:
     Hover hover_;
     DrawStats stats_;
     float mouse_x_ = -1, mouse_y_ = -1;
-    float label_w_ = 230.0f;
+    float label_w_ = kDefaultLabelWidth;
+    // Label column splitter: one button over the ruler corner, one in the tracks child (label_splitter).
+    float label_grab_ = 0;       // mouse x minus the divider's x when the drag began
+    int label_split_state_ = 0;  // 1 hovered, 2 dragged (row labels under it show no tooltip meanwhile)
     // Narrowest glyph advance of the current font (fit_text), recomputed when the font changes.
     float min_glyph_w_ = 1.0f;
     const void* glyph_key_ = nullptr;

@@ -5,6 +5,7 @@
 #include <svkt/reader/platform.hpp>
 
 #include <algorithm>
+#include <cctype>
 
 namespace svkt::viewer {
 
@@ -137,24 +138,66 @@ bool StatsJob::advance(const TraceModel& m, double budget_ms) {
 // ---------------------------------------------------------------------------------------------------------------
 // FindJob
 // ---------------------------------------------------------------------------------------------------------------
+namespace {
+
+// text == needle_lower, ignoring the case of text (as icontains does).
+bool iequals(std::string_view text, std::string_view needle_lower) {
+    if (text.size() != needle_lower.size()) return false;
+    for (size_t i = 0; i < text.size(); ++i)
+        if (static_cast<char>(std::tolower(static_cast<unsigned char>(text[i]))) != needle_lower[i]) return false;
+    return true;
+}
+
+}  // namespace
+
+bool arg_matches(const Arg& a, std::string_view needle, bool exact) {
+    // Strings are compared in place; only a number is formatted (as the panels show it).
+    std::string number;
+    std::string_view value = a.s;
+    if (a.type != proto::ArgType::StrInline && a.type != proto::ArgType::StrId) {
+        number = format_arg_value(a);
+        value = number;
+    }
+    const std::string_view key = a.key;
+    if (exact) {
+        if (iequals(key, needle) || iequals(value, needle)) return true;
+        return needle.size() == key.size() + 1 + value.size() && needle[key.size()] == '=' &&
+               iequals(key, needle.substr(0, key.size())) && iequals(value, needle.substr(key.size() + 1));
+    }
+    if (icontains(key, needle) || icontains(value, needle)) return true;
+    // "key=value": the query spans the '=', so its left part ends the key and its right part starts the value. Keys
+    // and values may hold a '=' themselves: every '=' of the query is tried.
+    for (size_t eq = needle.find('='); eq != std::string_view::npos; eq = needle.find('=', eq + 1)) {
+        const std::string_view left = needle.substr(0, eq), right = needle.substr(eq + 1);
+        if (left.size() <= key.size() && right.size() <= value.size() &&
+            iequals(key.substr(key.size() - left.size()), left) && iequals(value.substr(0, right.size()), right))
+            return true;
+    }
+    return false;
+}
+
 void FindJob::clear() {
     running_ = false;
     has_results_ = false;
     hits_.clear();
     total_ = 0;
+    by_arg_ = 0;
     query_.clear();
     ++generation_;
 }
 
-void FindJob::start(const TraceModel& m, const std::string& query, bool exact, bool include_fiber_slices, Keep keep) {
+void FindJob::start(const TraceModel& m, const std::string& query, bool exact, bool include_fiber_slices, Keep keep,
+                    bool include_args) {
     query_ = query;
     needle_ = to_lower_ascii(query);
     exact_ = exact;
     fibers_ = include_fiber_slices;
+    args_ = include_args;
     keep_ = keep;
     match_.assign(m.strings().size(), int8_t(-1));
     hits_.clear();
     total_ = 0;
+    by_arg_ = 0;
     total_ns_ = 0;
     min_ns_ = kTimeMax;
     max_ns_ = 0;
@@ -191,27 +234,40 @@ bool FindJob::advance(const TraceModel& m, double budget_ms) {
     const bool finished = scan_.run(m, budget, [&](uint32_t ti, int32_t lane, const Zone& z) {
         const bool fiber = (z.flags & zflags::FiberSlice) != 0;
         uint32_t nid = 0;
+        bool by_name = false;
         if (fiber) {
             if (!fibers_) return;
             if (z.name) {
                 nid = m.strings().canonical(z.name);
-                if (!name_matches(m, nid)) return;
+                by_name = name_matches(m, nid);
             } else {
                 std::string_view n = m.zone_name(z);
-                if (exact_ ? to_lower_ascii(n) != needle_ : !icontains(n, needle_)) return;
+                by_name = exact_ ? iequals(n, needle_) : icontains(n, needle_);
             }
         } else {
             nid = m.zone_name_id(z);
-            if (!name_matches(m, nid)) return;
+            by_name = name_matches(m, nid);
+        }
+        const Track& t = m.track(ti);
+        if (!by_name) {
+            // Its arguments (most zones have none: payload 0).
+            if (!args_ || !z.payload) return;
+            bool found = false;
+            m.for_each_arg(t.stream, z.payload, [&](const Arg& a) {
+                found = viewer::arg_matches(a, needle_, exact_);
+                return !found;
+            });
+            if (!found) return;
+            ++by_arg_;
         }
         ++total_;
         const int64_t d = z.duration();
         total_ns_ = sat_add(total_ns_, d);
         min_ns_ = std::min(min_ns_, d);
         max_ns_ = std::max(max_ns_, d);
-        const Track& t = m.track(ti);
         const Stream& s = m.stream(t.stream);
         FindHit h;
+        h.by_arg = !by_name;
         h.ref = ZoneRef{ti, lane, z.begin};
         h.begin_tl = s.to_timeline(z.begin);
         h.end_tl = s.to_timeline(z.end);

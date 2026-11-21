@@ -1668,3 +1668,79 @@ TEST_CASE("headless UI: wall-clock tooltip text of a time (Timeline::wall_clock_
     CHECK(other.find("(clock of " + m.stream(0).display_name() + ": ") != std::string::npos);
     CHECK(other.find(" UTC\n") != std::string::npos);
 }
+
+TEST_CASE("headless UI: the label column's splitter resizes the track names") {
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    SynthOptions so;
+    so.zones = 20000;
+    app.add_synthetic(so);
+    load(app);
+    Timeline& tl = app.timeline();
+    for (int i = 0; i < 3; ++i) frame(app);
+    tl.set_auto_fit(false);
+    const float w0 = tl.label_width();
+    CHECK(w0 == Timeline::kDefaultLabelWidth);
+    const float left = tl.area_left() - w0;  // left edge of the label column
+    const int64_t view0 = tl.view_begin();
+    const double npp0 = tl.ns_per_px();
+
+    // Press on the divider at height y, move by dx in steps, release.
+    auto drag = [&](float y, float dx) {
+        const ImVec2 a(tl.area_left() - 2, y);
+        frame(app, &a);
+        frame(app, &a, 0, false);
+        for (int i = 1; i <= 5; ++i) {
+            const ImVec2 p(a.x + dx * float(i) / 5.0f, y);
+            frame(app, &p);
+        }
+        const ImVec2 b(a.x + dx, y);
+        frame(app, &b, 0, true);
+        frame(app, &b);
+    };
+    // In the tracks: the column follows the mouse, although the label buttons of the rows lie under the divider.
+    const float y_tracks = tl.tracks_view_top() + 60;
+    drag(y_tracks, 100);
+    CHECK(tl.label_width() == doctest::Approx(w0 + 100));
+    CHECK(tl.area_left() == doctest::Approx(left + w0 + 100));
+    // Nothing else reacted: no pan (the drag ended over the timeline area), no selection, no collapsed process.
+    CHECK(tl.view_begin() == view0);
+    CHECK(tl.ns_per_px() == npp0);
+    CHECK_FALSE(tl.selected().valid());
+    // Over the ruler corner (above the tracks) too.
+    drag(tl.tracks_view_top() - 12, -40);
+    CHECK(tl.label_width() == doctest::Approx(w0 + 60));
+    // Limits: 8 font sizes, half of the timeline. The width follows the mouse back from beyond a limit without
+    // an offset.
+    const float fs = ImGui::GetFontSize();
+    drag(y_tracks, -2000);
+    CHECK(tl.label_width() == doctest::Approx(fs * 8));
+    {
+        const ImVec2 a(tl.area_left() - 2, y_tracks), beyond(a.x + 3000, y_tracks), back(a.x + 50, y_tracks);
+        frame(app, &a);
+        frame(app, &a, 0, false);
+        frame(app, &beyond);
+        frame(app, &beyond);
+        CHECK(tl.label_width() > fs * 8 + 200);
+        CHECK(tl.area_width() >= 50);
+        frame(app, &back);
+        frame(app, &back, 0, true);
+        frame(app, &back);
+        CHECK(tl.label_width() == doctest::Approx(fs * 8 + 50));
+    }
+    // A double-click on the divider restores the default width, and the button held after it does not drag.
+    {
+        const ImVec2 a(tl.area_left() - 2, y_tracks), moved(a.x + 30, y_tracks);
+        frame(app, &a);
+        frame(app, &a, 0, false);
+        frame(app, &a, 0, true);
+        frame(app, &a, 0, false);
+        frame(app, &moved);
+        frame(app, &moved, 0, true);
+        frame(app, &moved);
+        CHECK(tl.label_width() == Timeline::kDefaultLabelWidth);
+    }
+    CHECK(tl.view_begin() == view0);
+}

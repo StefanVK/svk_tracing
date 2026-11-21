@@ -276,6 +276,9 @@ void App::frame() {
         }
         if (show_bottom_) {
             splitter("##split_bottom", false, split, ra.x, &bottom_h_, fs * 5, ra.y - fs * 8, true);
+            splitter_line(false);
+            if (!ImGui::IsItemActive() && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
+                ImGui::SetTooltip("Drag to resize the panel below.");
             ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(6, 4));
             ImGui::BeginChild("##bottom", ImVec2(0, 0), ImGuiChildFlags_AlwaysUseWindowPadding);
             draw_bottom_panel();

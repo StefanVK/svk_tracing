@@ -518,6 +518,10 @@ public:
     // 0xRRGGBB: the source location's color, else a stable hash of the name.
     uint32_t zone_color(const Zone& z) const;
     Payload payload(uint32_t stream, uint32_t ref) const;
+    // The arguments of a payload in recorded order, without allocating (scans over many zones): f(const Arg&) returns
+    // false to stop. The Arg and its string views are valid during the call only.
+    template <class F>
+    void for_each_arg(uint32_t stream, uint32_t ref, F&& f) const;
     std::string_view message_text(uint32_t stream, const LogMessage& m) const;
 
     // ---- timeline ----
@@ -660,6 +664,39 @@ private:
     uint64_t lanes_total_ = 0;
     uint64_t lane_zones_ = 0;
 };
+
+// ---------------------------------------------------------------------------------------------------------------
+// TraceModel::for_each_arg
+// ---------------------------------------------------------------------------------------------------------------
+template <class F>
+void TraceModel::for_each_arg(uint32_t stream, uint32_t ref, F&& f) const {
+    if (stream >= streams_.size()) return;
+    size_t n = 0;
+    const uint8_t* p = payload_ptr(*streams_[stream], ref, &n);
+    if (!p) return;
+    proto::Reader r(p, n);
+    const uint8_t nf = r.u8();
+    for (unsigned i = 0; i < nf && r.ok(); ++i) {  // the flows block: (phase, flow id) each
+        r.u8();
+        r.u64();
+    }
+    const uint8_t na = r.u8();
+    for (unsigned i = 0; i < na && r.ok(); ++i) {
+        Arg a;
+        a.key = strings_.text(r.u32());
+        a.type = static_cast<proto::ArgType>(r.u8());
+        switch (a.type) {
+            case proto::ArgType::I64: a.i = r.i64(); break;
+            case proto::ArgType::U64: a.u = r.u64(); break;
+            case proto::ArgType::F64: a.f = r.f64(); break;
+            case proto::ArgType::Bool: a.b = r.u8() != 0; break;
+            case proto::ArgType::StrInline: a.s = r.str(); break;
+            case proto::ArgType::StrId: a.s = strings_.text(r.u32()); break;
+            default: return;
+        }
+        if (!r.ok() || !f(static_cast<const Arg&>(a))) return;
+    }
+}
 
 // ---------------------------------------------------------------------------------------------------------------
 // CounterSeries::for_each_lod

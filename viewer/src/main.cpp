@@ -49,6 +49,8 @@ struct Options {
     float mouse_x = 0, mouse_y = 0;  // --mouse: where the mouse rests in a screenshot
     bool have_mouse = false;
     std::string tab;
+    std::string find;       // --find: search for this in the Find tab
+    float label_width = 0;  // --label-width: width of the timeline's label column (0: default)
     bool discovery = true, multicast = true;
     double ingest_budget_ms = 6.0;
     uint64_t memory_budget_bytes = 0;  // 0 = unlimited
@@ -89,6 +91,8 @@ void usage() {
         "     --view A:B             view fractions of the whole range (e.g. 0.4:0.41)\n"
         "     --focus [NAME]         zoom to a zone (with args) whose name contains NAME, select and hover it\n"
         "     --tab NAME             bottom panel tab: selection|statistics|messages|find|log\n"
+        "     --find TEXT            search for TEXT (zone names and arguments) and show the Find tab\n"
+        "     --label-width W        width of the track name column in pixels\n"
         "     --mouse X,Y            rest the mouse at this pixel (instead of on the --focus zone), long enough\n"
         "                            for the tooltip there to show\n"
         "     --flows               enable 'all flows in view'\n"
@@ -219,6 +223,13 @@ bool parse_args(int argc, char** argv, Options& o) {
             const char* v = next("--tab");
             if (!v) return false;
             o.tab = v;
+        } else if (a == "--find") {
+            const char* v = next("--find");
+            if (!v) return false;
+            o.find = v;
+        } else if (a == "--label-width") {
+            if (!num(u)) return false;
+            o.label_width = static_cast<float>(std::min<uint64_t>(u, 8192));
         } else if (a == "--ingest-budget-ms") {
             const char* v = next(a.c_str());
             if (!v) return false;
@@ -651,6 +662,8 @@ int run_screenshot(GLFWwindow* window, App& app, const Options& o) {
         else if (t == "log") app.show_tab(App::Tab::Log);
         else app.show_tab(App::Tab::Selection);
     }
+    if (!o.find.empty()) app.find(o.find);  // (shows the Find tab; the loop below waits for the search)
+    if (o.label_width > 0) tl.set_label_width(o.label_width);
     gl::Offscreen target;
     if (!target.create(o.width, o.height)) {
         std::fprintf(stderr, "screenshot: cannot create an offscreen framebuffer\n");
@@ -667,8 +680,8 @@ int run_screenshot(GLFWwindow* window, App& app, const Options& o) {
         if (!o.have_mouse && focus.valid() && tl.screen_pos_of(focus, mouse)) have_mouse = true;
         render_frame(window, app, have_mouse ? &mouse : nullptr, &target, o.width, o.height);
         // Keep rendering while background jobs (statistics, messages) are still running, up to a bound.
-        if (i >= 8 && !resting() && !app.stats_job().running() && !app.message_index().building() && !tl.animating() &&
-            !tl.related_busy())
+        if (i >= 8 && !resting() && !app.stats_job().running() && !app.find_job().running() &&
+            !app.message_index().building() && !tl.animating() && !tl.related_busy())
             break;
     }
     std::vector<uint8_t> px;

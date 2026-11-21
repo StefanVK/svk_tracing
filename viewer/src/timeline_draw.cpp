@@ -23,6 +23,7 @@ namespace {
 constexpr ImU32 kTextCol = IM_COL32(230, 230, 230, 255);
 constexpr ImU32 kDimText = IM_COL32(150, 150, 160, 255);
 constexpr ImU32 kSelCol = IM_COL32(255, 214, 0, 255);
+constexpr ImU32 kFiberCol = IM_COL32(170, 200, 240, 255);  // fiber names and the fiber icon
 
 bool in_rect(const ImVec2& p, float x0, float y0, float x1, float y1) {
     return p.x >= x0 && p.x < x1 && p.y >= y0 && p.y < y1;
@@ -81,8 +82,10 @@ void Timeline::draw(const ImVec2& size) {
 
     const ImVec2 p0 = ImGui::GetCursorScreenPos();
     const float scrollbar = style.ScrollbarSize;
-    area_x0_ = p0.x + label_w_;
-    area_w_ = std::max(50.0f, size.x - label_w_ - scrollbar);
+    // (The splitter may change label_w_ during the frame: this frame is drawn with label_w throughout.)
+    const float label_w = label_w_;
+    area_x0_ = p0.x + label_w;
+    area_w_ = std::max(50.0f, size.x - label_w - scrollbar);
 
     const bool have_data = m_.timeline_first() <= m_.timeline_last();
     step_animation();
@@ -126,6 +129,19 @@ void Timeline::draw(const ImVec2& size) {
     }
     draw_ruler(wdl, ImVec2(area_x0_, p0.y), area_w_, ruler_h);
     draw_overview(wdl, ImVec2(area_x0_, p0.y + ruler_h), area_w_, ov_h);
+    // Label column splitter: the divider between the labels and the timeline area, over the corner here and over
+    // the tracks below. Highlighted over its whole height while either part is hovered or dragged (this part knows
+    // the other's state of the last frame).
+    auto draw_divider = [&](ImDrawList* d, float y0, float y1, int state) {
+        if (state > 0)
+            d->AddRectFilled(ImVec2(area_x0_ - kLabelSplitW, y0), ImVec2(area_x0_, y1),
+                             IM_COL32(90, 130, 200, state > 1 ? 200 : 120));
+        else
+            d->AddLine(ImVec2(area_x0_ - 0.5f, y0), ImVec2(area_x0_ - 0.5f, y1),
+                       ImGui::GetColorU32(ImGuiCol_Separator));
+    };
+    const int corner_split = label_splitter("##label_split_top", p0.x, p0.y, ruler_h + ov_h);
+    draw_divider(wdl, p0.y, p0.y + ruler_h + ov_h, std::max(corner_split, label_split_state_));
 
     // ---- tracks (scrolling child) ----
     ImGui::SetCursorScreenPos(ImVec2(p0.x, p0.y + ruler_h + ov_h));
@@ -203,7 +219,11 @@ void Timeline::draw(const ImVec2& size) {
     const float area_x1 = area_x0_ + area_w_;
     // Hit tests of timeline content only count while the mouse is really over the (unobstructed) timeline area;
     // zones extending left of the view would otherwise be "hovered" through the label column.
-    const bool child_hovered = ImGui::IsWindowHovered();
+    // The splitter's button comes before the row labels: the first item under the mouse gets the hover, so the
+    // label buttons it overlaps do not react. While it is dragged nothing else in the timeline is hovered.
+    const int tracks_split = label_splitter("##label_split", wpos.x, clip_y0, child_h);
+    label_split_state_ = std::max(corner_split, tracks_split);
+    const bool child_hovered = ImGui::IsWindowHovered() && corner_split < 2 && tracks_split < 2;
     mouse_x_ = ImGui::GetIO().MousePos.x;
     mouse_y_ = ImGui::GetIO().MousePos.y;
     if (!child_hovered || mouse_x_ < area_x0_ || mouse_x_ >= area_x1 || mouse_y_ < clip_y0 || mouse_y_ >= clip_y1)
@@ -222,7 +242,7 @@ void Timeline::draw(const ImVec2& size) {
         dl->PopClipRect();
         // Label column.
         dl->PushClipRect(ImVec2(wpos.x, clip_y0), ImVec2(area_x0_, clip_y1), true);
-        draw_row_label(dl, r, wpos.x, y, label_w_);
+        draw_row_label(dl, r, wpos.x, y, label_w);
         dl->PopClipRect();
     };
     for (auto it = first; it != rows_.end() && it->y < view_y1_; ++it) {
@@ -275,6 +295,8 @@ void Timeline::draw(const ImVec2& size) {
                               : "Loading...";
         text_at(dl, area_x0_ + 20, wpos.y + 20, kDimText, msg);
     }
+    // (After the rows: over the label backgrounds.)
+    draw_divider(dl, clip_y0, clip_y1, label_split_state_);
 
     handle_input(ImVec2(area_x0_, clip_y0), ImVec2(area_x1, clip_y1), child_hovered);
 
@@ -325,6 +347,28 @@ void Timeline::draw(const ImVec2& size) {
     }
     if (!ImGui::IsPopupOpen("##zone_ctx")) draw_tooltip();
     stats_.ms = double(monotonic_ns() - t_begin) / 1e6;
+}
+
+int Timeline::label_splitter(const char* id, float x0, float y, float h) {
+    // The button is no content: it must not extend the scroll range of the tracks child (it sits at the visible
+    // part, so the content could never shrink below the current scroll position).
+    ImGuiWindow* win = ImGui::GetCurrentWindow();
+    const ImVec2 max_pos = win->DC.CursorMaxPos;
+    ImGui::SetCursorScreenPos(ImVec2(area_x0_ - kLabelSplitW, y));
+    ImGui::InvisibleButton(id, ImVec2(kLabelSplitW, std::max(1.0f, h)));
+    win->DC.CursorMaxPos = max_pos;
+    const ImGuiIO& io = ImGui::GetIO();
+    const bool active = ImGui::IsItemActive(), hovered = ImGui::IsItemHovered();
+    // The width follows the mouse from where the divider was grabbed (not the mouse movement: that would drift
+    // once the width reaches a limit). A double-click resets it, and the button held after it does not drag.
+    if (ImGui::IsItemActivated()) label_grab_ = io.MousePos.x - area_x0_;
+    const bool reset_click = io.MouseClickedLastCount[ImGuiMouseButton_Left] >= 2;
+    if (active && !reset_click) label_w_ = std::round(io.MousePos.x - label_grab_ - x0);
+    if (hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) label_w_ = kDefaultLabelWidth;
+    if (active || hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+    if (!active && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
+        ImGui::SetTooltip("Drag to resize the track names, double-click to reset.");
+    return active ? 2 : hovered ? 1 : 0;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -515,6 +559,12 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
         ImGui::PopID();
         return clicked;
     };
+    // Mouse over the label of a row without a button (not while it is on the column's splitter).
+    auto row_hovered = [&] {
+        const ImVec2 mp = ImGui::GetIO().MousePos;
+        return label_split_state_ == 0 && ImGui::IsWindowHovered() && mp.x >= x0 && mp.x < x0 + w && mp.y >= y &&
+               mp.y < y + r.h;
+    };
     const float ty = r.type == RowType::ProcHeader ? y + 3 : y + (r.h - fs) * 0.5f;
     switch (r.type) {
         case RowType::ArrangeHeader: {
@@ -555,7 +605,7 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
             if (focus_clicked) set_arrange_focus(!arrange_focus_);
             if (clear_clicked) clear_arrangement();
             const ImVec2 mp = ImGui::GetIO().MousePos;
-            if (!focus_hovered && !clear_hovered && ImGui::IsWindowHovered() && mp.x >= x0 &&
+            if (!focus_hovered && !clear_hovered && label_split_state_ == 0 && ImGui::IsWindowHovered() && mp.x >= x0 &&
                 mp.x < x0 + w - cw - fw - 8 && mp.y >= y && mp.y < y + r.h)
                 ImGui::SetTooltip(
                     "%.*s%s"
@@ -636,8 +686,7 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
             std::string label = "frames: ";
             label += fit_text(m_.str(fsx.name), w);
             text_at(dl, x0 + fs * 1.4f, ty, IM_COL32(200, 180, 120, 255), label);
-            const ImVec2 mp = ImGui::GetIO().MousePos;
-            if (ImGui::IsWindowHovered() && mp.x >= x0 && mp.x < x0 + w && mp.y >= y && mp.y < y + r.h) {
+            if (row_hovered()) {
                 const std::string_view n = m_.str(fsx.name);
                 ImGui::SetTooltip(
                     "Frames '%.*s': consecutive intervals the program marks (e.g. one per image processed).\n"
@@ -658,14 +707,17 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
                     name = (s.info.process_name.empty() ? s.display_name() : s.info.process_name) + ": " + name;
             }
             draw_arrow_icon(dl, x0 + fs * 0.7f, y + r.h * 0.5f, fs * 0.55f, open, kDimText);
-            text_at(dl, x0 + fs * 1.5f, ty, kTextCol, name);
+            // What the track is: thread, fiber (in the arranged section) or custom.
+            const float name_x = fs * 1.5f + track_icon_advance();
+            draw_track_icon(dl, x0 + fs * 1.5f, ty, track_icon_of(t), t.is_fiber() ? kFiberCol : kDimText);
+            text_at(dl, x0 + name_x, ty, kTextCol, name);
             std::string cnt = format_count(t.zone_count());
             if (open && settings.max_depth_shown > 0 && t.lanes().size() > settings.max_depth_shown)
                 cnt = "+" + std::to_string(t.lanes().size() - settings.max_depth_shown + t.overflow_lanes().size()) +
                       " rows  " + cnt;
             const float cw = ImGui::CalcTextSize(cnt.c_str()).x;
             const float nw = ImGui::CalcTextSize(name.c_str()).x;
-            if (fs * 1.5f + nw + cw + 12 < w) text_at(dl, x0 + w - cw - 6, ty, kDimText, cnt);
+            if (name_x + nw + cw + 12 < w) text_at(dl, x0 + w - cw - 6, ty, kDimText, cnt);
             if (button("trk", r.track, r.h)) {
                 track_collapsed_[r.track] = open ? 1 : 0;
                 layout_dirty_ = true;
@@ -734,8 +786,7 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
                     std::snprintf(buf, sizeof(buf), rows > 1 ? "overflow (%zu rows)" : "overflow", rows);
                     text_at(dl, x0 + fs * 1.5f, ty, IM_COL32(200, 120, 120, 255), buf);
                 }
-                const ImVec2 mp = ImGui::GetIO().MousePos;
-                if (ImGui::IsWindowHovered() && mp.x >= x0 && mp.x < x0 + w && mp.y >= y && mp.y < y + r.h)
+                if (row_hovered())
                     ImGui::SetTooltip(
                         "Overflow row: zones that overlapped a neighbour at their depth,\nCROSS_CONTEXT zones and "
                         "zones deeper than the model limit.");
@@ -755,7 +806,8 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
             if (hidden) buf += ", " + std::to_string(hidden) + " hidden";
             if (idle) buf += ", " + std::to_string(idle) + " idle";
             buf += ")";
-            text_at(dl, x0 + fs * 1.5f, ty, IM_COL32(160, 200, 255, 255), buf);
+            draw_track_icon(dl, x0 + fs * 1.5f, ty, TrackIcon::Fiber, kFiberCol);
+            text_at(dl, x0 + fs * 1.5f + track_icon_advance(), ty, IM_COL32(160, 200, 255, 255), buf);
             if (button("fib", r.stream, r.h)) g.fibers_collapsed = !g.fibers_collapsed;
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip(
@@ -774,9 +826,10 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
             char cnt[32];
             std::snprintf(cnt, sizeof(cnt), "x%u", fg.fibers);
             const float cw = ImGui::CalcTextSize(cnt).x;
-            const float lx = x0 + ind + fs * 1.4f;
+            draw_track_icon(dl, x0 + ind + fs * 1.4f, ty, TrackIcon::Fiber, kFiberCol);
+            const float lx = x0 + ind + fs * 1.4f + track_icon_advance();
             const float avail = x0 + w - lx - cw - 10;
-            text_at(dl, lx, ty, IM_COL32(170, 200, 240, 255),
+            text_at(dl, lx, ty, kFiberCol,
                     elide_scopes(fg.key.size() <= 256 ? std::string_view(fg.key) : fit_text(fg.key, avail), avail));
             text_at(dl, x0 + w - cw - 6, ty, kDimText, cnt);
             ImGui::PushID(static_cast<int>(r.stream));
@@ -856,9 +909,7 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
                     elide_scopes(label.size() <= 256 ? std::string_view(label) : fit_text(label, avail), avail);
                 text_at(dl, lx, ly, IM_COL32(170, 200, 240, 255), fitted);
                 // A name shortened to fit, or still cut off by the label column: the whole name on hover.
-                const ImVec2 mp = ImGui::GetIO().MousePos;
-                if ((fitted != label || ImGui::CalcTextSize(fitted.c_str()).x > avail) && ImGui::IsWindowHovered() &&
-                    mp.x >= x0 && mp.x < x0 + w && mp.y >= y && mp.y < y + r.h)
+                if ((fitted != label || ImGui::CalcTextSize(fitted.c_str()).x > avail) && row_hovered())
                     ImGui::SetTooltip("%.*s", int(utf8_prefix_bytes(label, 400)), label.c_str());
             }
             if (!more.empty()) text_at(dl, x0 + w - mw + 4, ly, kDimText, more);
@@ -884,8 +935,7 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
             std::snprintf(buf, sizeof(buf), "%s .. %s", format_value(c.min_value()).c_str(),
                           format_value(c.max_value()).c_str());
             text_at(dl, x0 + fs * 1.5f, y + 3 + fs, kDimText, buf);
-            const ImVec2 mp = ImGui::GetIO().MousePos;
-            if (ImGui::IsWindowHovered() && mp.x >= x0 && mp.x < x0 + w && mp.y >= y && mp.y < y + r.h)
+            if (row_hovered())
                 ImGui::SetTooltip("%.*s\nlowest .. highest value: %s", int(cname.size()), cname.data(), buf);
             break;
         }

@@ -505,6 +505,42 @@ log).
 
 ## 6. Change log, newest first
 
+### 2026-11-21: viewer, Find in arguments, label column splitter, thread / fiber icons
+
+* **Find searches arguments too** (option *args* in the Find tab, on by default): a zone is also
+  found by an argument's key, its value as shown, or `key=value` (`camera=left`); *exact* then
+  means the whole key, value or `key=value`. The summary line counts the matches found by an
+  argument, and the table has an *Arguments* column (the matching ones first). Zones found by
+  name are found as before. `TraceModel::for_each_arg` (reader) walks a payload's arguments
+  without allocating; `TraceModel::payload` uses it. DESIGN 4 "Details".
+* **Label column splitter:** the divider between the track names and the timeline area can be
+  dragged (8 font sizes to half of the timeline; double-click: the default 230 px), over the
+  ruler corner and over the tracks. Not persisted.
+* **Icons:** a wave in front of a thread name, a square pulse in front of a fiber, a fiber group
+  and the "fibers" header, an outlined square for a custom track; in the timeline's label column
+  and in the "Threads and fibers" list of the Sources panel. Drawn with lines (the font has no
+  icons). Names have about one font size less room; the splitter makes up for it.
+* **Bottom panel splitter:** a thin line marks the divider above the Selection / Statistics / ...
+  tabs (as the Selection panel's own divider already had), with a tooltip.
+* `--screenshot` got `--find TEXT` (runs a search and shows the Find tab) and `--label-width W`,
+  so the Find table can be checked without a display (it could not before).
+* Tests: `find job matches zone arguments: key, value and key=value` (`test_viewer.cpp`; also
+  `for_each_arg`) and `headless UI: the label column's splitter resizes the track names`
+  (`test_ui.cpp`: drag in the tracks and over the corner, both limits, no drift, double-click,
+  and that nothing else reacts).
+* Verified on the working tree: Windows 11, MSVC 19.52, Release, full tree in `build/vs2026`: 0
+  warnings outside `_deps`, ctest 26/26 (serial). Docker image rebuilt, `docker/ci.sh` with
+  g++ 13 and with clang 18, one run each: warning-clean, ctest 25/25, Python 117 tests OK
+  (2 skipped), viewer selftest PASS, `CI OK`. clang-format 22: nothing to change in the touched
+  C/C++ files. Screenshots of synthetic data (`--synth 200000`): the Find table for
+  `--find camera=cam` and `--find resnet` (a string-id value), the icons in the label column
+  (threads, an arranged section, fiber groups) and in the Sources list, the label divider
+  hovered (`--mouse`) and at `--label-width 300 / 420`, the line above the bottom tabs.
+* Not verified: by hand (how the drag and the double-click feel, the icons at other UI scales
+  than 1.0 and on a real trace), a custom track's icon (the synthetic data has none), the cost
+  of an argument search on a large real trace (zones with arguments are decoded one by one,
+  inside the 3 ms per frame budget).
+
 ### 2026-11-21: clang 18 in the test environments
 
 * **Docker:** the image installs `clang-18` (before: `clang`, unused); `docker/ci.sh` passes
@@ -811,7 +847,10 @@ Second fix round (every re-review finding; patches applied after the first merge
   in sync with the selection (an option); order processes too.
 * Wall clock: wall clock in the timeline's zone hover tooltips; per-tick
   wall-clock offsets so a step inside the view bends the ruler; persisting the time-axis choice.
-* Track filter: persisting the filter (the viewer has no settings file yet); grouping thread names
+* Find: instants and messages by argument (zones only so far); a name-only search from "Find all
+  with this name" while *args* is on (it also lists zones holding the name in an argument).
+* Track filter: persisting the filter and the label column width (the viewer has no settings file
+  yet); grouping thread names
   by pattern (`worker_2`, `worker_4` -> `worker_#`); a zone-name / duration / level filter that
   dims zones; Statistics and Find restricted to shown tracks; layout cost with ~100k tracks while
   a name is hidden is O(tracks).

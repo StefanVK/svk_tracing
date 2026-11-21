@@ -285,22 +285,10 @@ Payload TraceModel::payload(uint32_t stream, uint32_t ref) const {
         uint64_t id = r.u64();
         if (r.ok()) out.flows.emplace_back(ph, id);
     }
-    uint8_t na = r.u8();
-    for (unsigned i = 0; i < na && r.ok(); ++i) {
-        Arg a;
-        a.key = strings_.text(r.u32());
-        a.type = static_cast<proto::ArgType>(r.u8());
-        switch (a.type) {
-            case proto::ArgType::I64: a.i = r.i64(); break;
-            case proto::ArgType::U64: a.u = r.u64(); break;
-            case proto::ArgType::F64: a.f = r.f64(); break;
-            case proto::ArgType::Bool: a.b = r.u8() != 0; break;
-            case proto::ArgType::StrInline: a.s = r.str(); break;
-            case proto::ArgType::StrId: a.s = strings_.text(r.u32()); break;
-            default: return out;
-        }
-        if (r.ok()) out.args.push_back(a);
-    }
+    for_each_arg(stream, ref, [&](const Arg& a) {
+        out.args.push_back(a);
+        return true;
+    });
     return out;
 }
 
