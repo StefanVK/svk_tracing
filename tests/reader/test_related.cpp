@@ -152,6 +152,93 @@ TEST_CASE("related: unbound points are skipped, fibers take part, cycles termina
     }
 }
 
+TEST_CASE("related: points without a zone are reported on the side searched") {
+    // worker: Z [1000,2000] (end F1; begin F2, end F2), Y [5000,6000] (end F3; begin F4)
+    // main:   F1 begin at 900 outside any zone (what started Z); F2 step at 1500 (Z passes main and comes back);
+    //         an instant at 3000 (begin F3: bound to the instant, not to a zone); F4 steps at 7000 and 7100, no end
+    // main:   M [8000,9000], unrelated
+    const uint64_t F7 = P::make_flow_id(1, 7);
+    Builder b = rel_preamble();
+    b.begin_events(100);
+    b.flow(1, F1, 900);
+    b.flow(2, F2, 1500);
+    b.instant(1, 1, 0, 3000, {{1, F3}});
+    b.flow(2, F4, 7000);
+    b.flow(2, F4, 7100);
+    b.zone(1, 0, 1, 0, 8000, 9000, {{1, F7}});
+    b.end_events();
+    b.begin_events(200);
+    b.zone(1, 0, 1, 0, 1000, 2000, {{3, F1}, {1, F2}, {3, F2}});
+    b.zone(1, 0, 1, 0, 5000, 6000, {{3, F3}, {1, F4}});
+    b.end_events();
+    TraceModel m;
+    ingest(m, b);
+    const uint32_t main = T(m, 100), worker = T(m, 200);
+    const ZoneRef Z{worker, 0, 1000}, Y{worker, 0, 5000};
+    REQUIRE(m.resolve(Z));
+    REQUIRE(m.resolve(Y));
+    auto points = [&](const ZoneRef& start, RelatedDirection d, size_t max_zones = RelatedSearch::kDefaultMaxZones) {
+        RelatedSearch s;
+        s.reset(m, start, d, max_zones);
+        while (!s.run(m, 1)) {
+        }
+        CHECK(s.zones().empty());
+        std::vector<std::string> v;
+        for (const RelatedPoint& p : s.points()) {
+            CHECK(p.track == main);
+            v.push_back(std::to_string(p.flow_id == F1   ? 1
+                                       : p.flow_id == F2 ? 2
+                                       : p.flow_id == F3 ? 3
+                                                         : 4) +
+                        "@" + std::to_string(p.t));
+        }
+        std::sort(v.begin(), v.end());
+        std::vector<uint64_t> flows = s.flows();
+        std::sort(flows.begin(), flows.end());
+        return std::make_pair(v, flows);
+    };
+    using Ids = std::vector<uint64_t>;
+    // Z: F1's begin precedes it; F2's step both follows (after its begin) and precedes (before its end) it.
+    CHECK(points(Z, RelatedDirection::Preceding) == std::make_pair(S({"1@900", "2@1500"}), Ids{F1, F2}));
+    CHECK(points(Z, RelatedDirection::Following) == std::make_pair(S({"2@1500"}), Ids{F2}));
+    CHECK(points(Z, RelatedDirection::Connected) == std::make_pair(S({"1@900", "2@1500"}), Ids{F1, F2}));  // once
+    // Y: the instant precedes it; both trailing steps follow it (to the chain's end).
+    CHECK(points(Y, RelatedDirection::Preceding) == std::make_pair(S({"3@3000"}), Ids{F3}));
+    CHECK(points(Y, RelatedDirection::Following) == std::make_pair(S({"4@7000", "4@7100"}), Ids{F4}));
+    // More points than the limit: the rest is dropped and the result says so.
+    {
+        RelatedSearch s;
+        s.reset(m, Y, RelatedDirection::Following, 1);
+        CHECK(s.run(m));
+        CHECK(s.points().size() == 1);
+        CHECK(s.truncated());
+        s.reset(m, Y, RelatedDirection::Following, 2);
+        CHECK(s.run(m));
+        CHECK(s.points().size() == 2);
+        CHECK_FALSE(s.truncated());
+    }
+    // A zone holding many points of a chain, with points outside any zone between them, reports each once.
+    Builder b2 = rel_preamble();
+    b2.begin_events(200);
+    b2.zone(1, 0, 1, 0, 1000, 90000, {{1, F5}});
+    for (uint64_t i = 0; i < 200; ++i) b2.flow(2, F5, 2000 + i * 100);
+    b2.end_events();
+    b2.begin_events(100);
+    for (uint64_t i = 0; i < 200; ++i) b2.flow(2, F5, 2050 + i * 100);
+    b2.end_events();
+    TraceModel m2;
+    ingest(m2, b2);
+    for (RelatedDirection d : {RelatedDirection::Preceding, RelatedDirection::Following, RelatedDirection::Connected}) {
+        RelatedSearch s;
+        s.reset(m2, ZoneRef{T(m2, 200), 0, 1000}, d);
+        CHECK(s.run(m2));
+        CHECK(s.zones().empty());
+        // (Preceding: the last point on main comes after every point of the zone.)
+        CHECK(s.points().size() == (d == RelatedDirection::Preceding ? 199u : 200u));
+        CHECK(s.flows() == Ids{F5});
+    }
+}
+
 TEST_CASE("related: resumable in small steps, bounded by the zone limit") {
     TraceModel m;
     ingest(m, pipeline());
@@ -317,8 +404,7 @@ TEST_CASE("related: equal begins in overflow rows, long chains, truncated chains
     // A parent with 20 CROSS_CONTEXT children that all begin at the same time (overflow rows; resume_skip). Ends
     // 2 us apart: closer ones would be merged as duplicates (1 us tolerance).
     b.begin_events(100);
-    for (int i = 0; i < 20; ++i)
-        b.zone(1, 1, 1, 0, 2000, 4000 + uint64_t(i) * 2000, {}, {}, P::flags::CrossContext);
+    for (int i = 0; i < 20; ++i) b.zone(1, 1, 1, 0, 2000, 4000 + uint64_t(i) * 2000, {}, {}, P::flags::CrossContext);
     b.zone(1, 0, 1, 0, 1000, 50000);
     b.end_events();
     // A flow whose middle zone A records 100 steps of it (a loop): X -> A (100 points) -> Y.

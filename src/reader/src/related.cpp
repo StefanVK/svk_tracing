@@ -16,6 +16,7 @@ void RelatedSearch::reset(const TraceModel& m, const ZoneRef& start, RelatedDire
     cur_ = Current{};
     seen_.clear();
     zones_.clear();
+    points_.clear();
     flows_.clear();
     flow_seen_.clear();
     chains_.clear();
@@ -104,7 +105,7 @@ void RelatedSearch::note_flow(uint64_t id) {
     if (flow_seen_.insert(id).second) flows_.push_back(id);
 }
 
-const RelatedSearch::Chain& RelatedSearch::chain(const TraceModel& m, uint64_t id, bool* fresh) {
+RelatedSearch::Chain& RelatedSearch::chain(const TraceModel& m, uint64_t id, bool* fresh) {
     auto it = chains_.find(id);
     *fresh = it == chains_.end();
     if (!*fresh) return it->second;
@@ -133,7 +134,52 @@ const RelatedSearch::Chain& RelatedSearch::chain(const TraceModel& m, uint64_t i
     if (n > 32)
         for (uint32_t k = 0; k < n; ++k)
             if (c.refs[k].valid()) c.pos[c.refs[k]].push_back(k);
+    // Points without a zone, linked to each other so that zoneless() reads only them.
+    if (std::any_of(c.refs.begin(), c.refs.end(), [](const ZoneRef& r) { return !r.valid(); })) {
+        c.uprev.assign(n, kNone);
+        c.unext.assign(n, kNone);
+        c.utrack.assign(n, kNone);
+        c.ut.assign(n, 0);
+        c.umark.assign(n, 0);
+        last = kNone;
+        for (uint32_t k = 0; k < n; ++k) {
+            c.uprev[k] = last;
+            if (c.refs[k].valid()) continue;
+            c.utrack[k] = pts[k].track;
+            c.ut[k] = pts[k].t_local;
+            last = k;
+        }
+        last = kNone;
+        for (uint32_t k = n; k-- > 0;) {
+            c.unext[k] = last;
+            if (!c.refs[k].valid()) last = k;
+        }
+    }
     return c;
+}
+
+// The points without a zone on one side of point k (a point of the zone being expanded), up to the neighbouring
+// zone's point or the chain's end: the flow passes them on its way to / from this zone. A point already reached from
+// that side ends the walk: the walk that marked it began at a point of this same zone (every zone point between a
+// point and its prev / next belongs to that point's zone) and went on to the same neighbour. So a zone that records
+// many points of one chain does not read the same stretch once per point.
+size_t RelatedSearch::zoneless(Chain& ch, uint64_t id, uint32_t k, uint8_t side) {
+    if (ch.umark.empty()) return 0;
+    const bool before = side == kBefore;
+    const uint32_t stop = before ? ch.prev[k] : ch.next[k];
+    size_t work = 0;
+    for (uint32_t j = before ? ch.uprev[k] : ch.unext[k]; j != kNone; j = before ? ch.uprev[j] : ch.unext[j]) {
+        if (stop != kNone && (before ? j < stop : j > stop)) break;
+        if (ch.umark[j] & side) break;
+        ++work;
+        note_flow(id);
+        if (!ch.umark[j]) {
+            if (points_.size() < max_zones_) points_.push_back(RelatedPoint{id, ch.utrack[j], ch.ut[j]});
+            else truncated_ = true;
+        }
+        ch.umark[j] |= side;
+    }
+    return work;
 }
 
 size_t RelatedSearch::step(const TraceModel& m, size_t budget) {
@@ -257,7 +303,8 @@ size_t RelatedSearch::flow_points(const TraceModel& m, size_t budget) {
     return work + skipped;
 }
 
-// Flow arrows: the nearest bound point (of another zone) before / after each of this zone's points in every chain.
+// Flow arrows: the nearest bound point (of another zone) before / after each of this zone's points in every chain,
+// and the points without a zone on the way there.
 size_t RelatedSearch::arrows(const TraceModel& m, size_t budget) {
     Current& c = cur_;
     const bool prec = dir_ != RelatedDirection::Following;
@@ -267,10 +314,12 @@ size_t RelatedSearch::arrows(const TraceModel& m, size_t budget) {
         if (work >= budget) return work;
         const uint64_t id = c.ids[c.id_i++];
         bool fresh = false;
-        const Chain& ch = chain(m, id, &fresh);
+        Chain& ch = chain(m, id, &fresh);
         work += 1 + (fresh ? ch.refs.size() : 0);
         auto visit = [&](uint32_t k) {
             ++work;
+            if (prec) work += zoneless(ch, id, k, kBefore);
+            if (fol) work += zoneless(ch, id, k, kAfter);
             if (prec && ch.prev[k] != kNone) {
                 note_flow(id);
                 if (!add(m, ch.refs[ch.prev[k]], false, false)) return false;

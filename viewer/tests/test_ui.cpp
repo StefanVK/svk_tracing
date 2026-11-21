@@ -1399,6 +1399,70 @@ TEST_CASE("headless UI: focus on the arranged tracks hides everything else") {
     CHECK(draw_data_finite());
 }
 
+TEST_CASE("headless UI: arranging keeps the tracks a flow passes outside any zone") {
+    // A coroutine started from an event loop: the flow begins on a thread that has no zone open at that moment, and
+    // a later hop passes another thread the same way. Those tracks hold no related zone, but the arrows end there.
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    // w5 (F begins at 900, outside any zone) -> w2 [1000, 2000] -> main (G step at 1500, outside any zone) -> w2.
+    // main and w5 have zones elsewhere, w4 is unrelated.
+    const uint64_t F = P::make_flow_id(1, 81), G = P::make_flow_id(1, 82);
+    Builder b = r3_stream();
+    for (uint64_t t : {2, 4, 5}) b.track(t, P::TrackKind::Thread, "w" + std::to_string(t), t);
+    b.begin_events(1);
+    b.zone(1, 0, 1, 0, 50, 300);
+    b.flow(2, G, 1500);
+    b.end_events();
+    b.begin_events(5);
+    b.flow(1, F, 900);
+    b.zone(1, 0, 1, 0, 5000, 6000);
+    b.end_events();
+    b.begin_events(2);
+    b.zone(1, 0, 1, 0, 1000, 2000, {{3, F}, {1, G}, {3, G}});
+    b.end_events();
+    b.begin_events(4);
+    b.zone(1, 0, 1, 0, 60, 9000);
+    b.end_events();
+    r3_feed(app, b);
+    for (int i = 0; i < 3; ++i) frame(app);
+    TraceModel& m = app.model();
+    Timeline& tl = app.timeline();
+    auto track = [&](uint64_t id) {
+        const Track* tr = m.find_track(0, id);
+        REQUIRE(tr);
+        return tr->index;
+    };
+    const uint32_t tmain = track(1), t2 = track(2), t5 = track(5);
+    const ZoneRef z2 = m.zone_at(t2, 1500, 0);
+    REQUIRE(z2.valid());
+    auto settle = [&] {
+        for (int i = 0; i < 100 && tl.related_busy(); ++i) frame(app);
+        for (int i = 0; i < 5; ++i) frame(app);
+    };
+    auto arranged = [&](unsigned mask) {
+        tl.set_related_mask(mask);
+        tl.arrange_related();
+        settle();
+        return tl.arranged_tracks();
+    };
+    tl.fit_all(false);
+    tl.select(z2, false);
+    tl.set_arrange_focus(true);
+    // In flow order: the point on w5 before the selection, the one on main after its begin.
+    CHECK(arranged(0) == std::vector<uint32_t>{t5, t2, tmain});
+    REQUIRE(tl.focus_active());
+    // Only these: both arrows are still drawn, each with both ends laid out.
+    CHECK(tl.flow_anchors(F).size() == 2);
+    CHECK(tl.flow_anchors(G).size() == 3);
+    // One direction: only the points on that side of the selection.
+    CHECK(arranged(1u << int(RelatedDirection::Preceding)) == std::vector<uint32_t>{t5, t2, tmain});
+    CHECK(arranged(1u << int(RelatedDirection::Following)) == std::vector<uint32_t>{t2, tmain});
+    CHECK(tl.flow_anchors(F).size() == 1);  // (w5 is not laid out now)
+    CHECK(draw_data_finite());
+}
+
 TEST_CASE("headless UI: the names that change the timeline when toggled (filter_relevance)") {
     Headless h;
     AppOptions ao;

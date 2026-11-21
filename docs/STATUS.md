@@ -211,6 +211,17 @@ Final tree = the working tree after both fix rounds (79 files), committed unchan
     and later, whether a GCC bug report exists, a workaround. CI did not see it because
     every Linux build is Release. Until solved: an application built with g++ 13 at `-O0` has to
     use `-Og` or leave `svkt_set_site()` out of that build.
+21. **Python `test_robustness` "one async exception at any bytecode never leaves a lock held" fails
+    now and then under CPU load** (found 2026-11-21 in a Docker CI run next to two others and a
+    Windows ctest; no Python file was changed). The final `assert_lock_clean(tr.lock)` sees the
+    tier lock locked: `lk.locked()` true on the test thread (`test_robustness.py` line 189), or
+    from a second thread (line 194, `[False] != [True]`). Measured in the Linux container (Python
+    3.12), the one test alone: idle 15 of 15 OK; four containers at once, each with 6 busy-loop
+    processes, 15 runs each: 4 of 60 and 2 of 60 failed. Not investigated: whether a thread of
+    the tracer or of an earlier `inject()` step still holds the lock for a moment when the test
+    looks (a test race), or an injected exception leaves it held for good with no owner recorded
+    (a client bug: the per-bytecode `held_by_me()` checks would not see that). Not measured on
+    Windows or on other Python versions.
 
 ## 2. Open decisions for the user
 
@@ -524,6 +535,28 @@ and 24 of 25 tests passed, the failure being `reader_cli_smoke`, since fixed, se
 log).
 
 ## 6. Change log, newest first
+
+### 2026-11-21: viewer, arranging keeps the tracks a flow passes outside any zone
+
+* Seen in a trace of a real application: a coroutine's lifetime zone had two flows with points on
+  the main thread outside any zone (the creation flow began there, another flow passed it between
+  two points of the coroutine). The arrows to `main` were drawn, but *arrange tracks* left `main`
+  out and *only these* hid it with the arrows: the arrangement took only tracks holding a related
+  zone, and `RelatedSearch` skips points without a zone.
+* `reader::RelatedSearch::points()` reports the flow points without a zone that the search passes
+  (recorded outside any zone, bound to an instant, zone not retained): those between a reached
+  zone's point and the neighbouring zone's point or the chain's end, on the side searched; their
+  flows count in `flows()`. At most `max_zones` of them (then `truncated()`). The zone counts and
+  the related list are unchanged. `Timeline::apply_arrangement` adds their tracks, sorted at the
+  point's time.
+* Tests: `related: points without a zone are reported on the side searched` (directions, instant,
+  limit, a zone with 200 points of one chain interleaved with 200 outside any zone),
+  `headless UI: arranging keeps the tracks a flow passes outside any zone` (mutation-checked:
+  fails without the change).
+* Verified: Windows full build warning-clean, ctest 26/26; Docker `docker/ci.sh` with clang 18
+  and g++ 13 `CI OK`, with g++ 14 build and ctest 25/25 OK and one Python test failed (open item
+  21: under parallel load, no Python file changed); a screenshot of that trace with *only
+  these* (`main` on top, both arrows drawn). Not checked: by hand with the mouse.
 
 ### 2026-11-21: g++ 14 in the test environments
 

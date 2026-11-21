@@ -1291,8 +1291,15 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   (`related.hpp`) computes the transitive closure
   over two kinds of edges: nesting on a track (ancestors precede, descendants follow)
   and flow arrows (in `flow_chain` order the previous bound point's zone precedes, the
-  next one follows; points whose zone is not retained are skipped, so the chain stays
-  connected). Preceding / Following follow only their own edge kind from the start
+  next one follows; points without a zone are skipped, so the chain stays
+  connected). A point has no zone when it was recorded outside any zone (a coroutine
+  started from an event loop, a hop through a thread that only posts), is bound to an
+  instant, or its zone is not retained. The search reports those it passes as
+  `points()`: the ones between a reached zone's point and the neighbouring zone's point
+  (or the chain's end) on the side searched, each once (marks per chain and side, so a
+  zone recording many points of one chain does not read the same stretch per point);
+  their flows count as traversed. They are not zones (not counted, not listed), but
+  they are where the arrows end. Preceding / Following follow only their own edge kind from the start
   zone; Connected follows both from every zone it reaches. Fibers are tracks like any
   other, so waker flows carry the chain into and out of coroutines.
   Cost: the search is resumable and work-bounded (about one unit per zone examined,
@@ -1302,14 +1309,15 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   scans resume by time plus a count of entries with that time (positions change when
   the model ingests), and re-skipping is not charged, so every call progresses.
   Ancestors take one lookup per depth lane plus one pass over the overflow rows (wire
-  depths are 16-bit). Not bounded per step: reading one chain (at most 10000 points).
+  depths are 16-bit). Not bounded per step: reading one chain (at most 10000 points,
+  those without a zone once more per side).
   Measured worst case (an outer zone with 150000 children, each with an arrow): about
   1.3 ms per `run(1024)`. Shortcuts: a zone reached as a descendant in a depth lane
   needs no lookups of its own descendants or ancestors, one reached as an ancestor
   that contains the zone entirely none of its ancestors; overflow rows and partial
   containment get no shortcut. A queued open zone that closed meanwhile is found
-  again in its depth lane. Limits: 100000 zones, 10000 points per chain (reported as
-  truncated). Viewer: the Selection panel requests Preceding and Following (counts),
+  again in its depth lane. Limits: 100000 zones, 100000 points without a zone, 10000
+  points per chain (reported as truncated). Viewer: the Selection panel requests Preceding and Following (counts),
   Connected only while highlighted; searches run for at most 2 ms per frame, restart on eviction
   (`flow_generation`), and on live data a finished search is re-run in the background
   at most every max(1 s, 50 x its cost) and swapped in when done.
@@ -1330,7 +1338,10 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   (preceding + following, turned on, when none is) into a section at the top of the
   timeline, from any process, threads and fibers alike, ordered by the timeline time
   of the track's first related zone; the selection's own track sorts at the
-  selection's begin. So the tracks the flow passes before the selection sit above its
+  selection's begin. A track that a related flow only passes at a point without a zone
+  (`RelatedSearch::points()`, e.g. the main thread that started a coroutine from its
+  event loop) is arranged too, sorted at that point: the arrow ends there, and with
+  "only these" it would otherwise vanish together with the track. So the tracks the flow passes before the selection sit above its
   track (tinted) and later hops below it, the next hop adjacent. It is applied once
   the searches are done (cancelled if the selection changes first) and is a snapshot:
   later selections and live data do not reorder it (no rows jumping under the mouse)

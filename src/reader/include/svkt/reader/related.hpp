@@ -3,7 +3,10 @@
 // Like the "preceding / following events" of Chrome's trace viewer, over two kinds of edges:
 //   nesting: a zone's ancestors on its track precede it; its descendants follow it.
 //   flows:   in a flow chain (TraceModel::flow_chain order), the previous point's zone precedes, the next point's zone
-//            follows. Points whose zone is not retained (unbound) are skipped, so the chain stays connected.
+//            follows. Points without a zone (recorded outside any zone, bound to an instant, or their zone is not
+//            retained) are skipped, so the chain stays connected; those between a reached zone and its neighbour
+//            (or the chain's end) on the side searched are reported as points(): where the flow passes a track
+//            without a zone.
 // Preceding follows only "precedes" edges from the start zone, Following only "follows" edges; Connected follows
 // both kinds from every zone it reaches (that includes the siblings of the start zone's ancestors, and so on).
 // Fibers are tracks like any other: waker flows (svkt::coro::note_wake) link a poster to the resumed coroutine.
@@ -27,14 +30,22 @@ struct RelatedZone {
     uint16_t depth = 0;  // the zone's depth
 };
 
+// A point of a traversed flow chain that has no zone.
+struct RelatedPoint {
+    uint64_t flow_id = 0;
+    uint32_t track = kNone;
+    int64_t t = 0;  // local ns
+};
+
 // Resumable search: run() does a bounded amount of work per call, so a UI can spread a large search over several
 // frames. Every phase of expanding one zone resumes: the scan of its flow points, its flow chains (one per step) and
 // the scan of its descendants (it can contain millions). Between calls the model may ingest: ZoneRefs stay valid
 // (a queued open zone that closed meanwhile is found again in its depth lane) and scans resume by time. Restart when
 // TraceModel::flow_generation() changes (eviction, clear) and, for live data, now and then when data_generation()
 // changes (late zones bind more flow points).
-// Per-call costs beyond the budget: reading one flow chain (at most kMaxChainPoints points) and the ancestors of one
-// zone (one lookup per depth lane plus one pass over the overflow rows at its begin).
+// Per-call costs beyond the budget: reading one flow chain (at most kMaxChainPoints points; its points without a
+// zone are read once more per side) and the ancestors of one zone (one lookup per depth lane plus one pass over the
+// overflow rows at its begin).
 class RelatedSearch {
 public:
     static constexpr size_t kDefaultMaxZones = 100000;
@@ -45,11 +56,14 @@ public:
     // point visited); at least one unit per call. Returns done().
     bool run(const TraceModel& m, size_t max_work = ~size_t(0));
     bool done() const { return head_ >= queue_.size() && !cur_.active; }
-    // The zone limit was reached, or a flow chain had more than kMaxChainPoints points: the result is incomplete.
+    // The zone limit was reached, a flow chain had more than kMaxChainPoints points, or more than max_zones points
+    // without a zone were passed: the result is incomplete.
     bool truncated() const { return truncated_; }
     // Zones found so far, excluding the start zone, in discovery order (breadth first).
     const std::vector<RelatedZone>& zones() const { return zones_; }
-    // Flow ids with at least one traversed arrow, in discovery order.
+    // Flow points without a zone passed so far (each once, at most max_zones), in discovery order.
+    const std::vector<RelatedPoint>& points() const { return points_; }
+    // Flow ids with at least one traversed arrow (to a zone or to a point without one), in discovery order.
     const std::vector<uint64_t>& flows() const { return flows_; }
     const ZoneRef& start() const { return start_; }
     RelatedDirection direction() const { return dir_; }
@@ -77,7 +91,14 @@ private:
         // Per point: the nearest bound point before / after it with a different zone (kNone: none).
         std::vector<uint32_t> prev, next;
         std::unordered_map<ZoneRef, std::vector<uint32_t>, RefHash> pos;  // positions per zone (long chains only)
+        // Points without a zone; all empty when the chain has none. Per point: the nearest such point before /
+        // after it (kNone: none), its track and time, and the sides it was already reached from (kBefore, kAfter).
+        std::vector<uint32_t> uprev, unext;
+        std::vector<uint32_t> utrack;
+        std::vector<int64_t> ut;
+        std::vector<uint8_t> umark;
     };
+    static constexpr uint8_t kBefore = 1, kAfter = 2;
     // The zone being expanded, phase by phase.
     enum class Phase : uint8_t { Ancestors, FlowPoints, Arrows, Descendants };
     struct Current {
@@ -108,7 +129,8 @@ private:
     size_t flow_points(const TraceModel& m, size_t budget);
     size_t arrows(const TraceModel& m, size_t budget);
     size_t descendants(const TraceModel& m, size_t budget);
-    const Chain& chain(const TraceModel& m, uint64_t id, bool* fresh);
+    Chain& chain(const TraceModel& m, uint64_t id, bool* fresh);
+    size_t zoneless(Chain& ch, uint64_t id, uint32_t k, uint8_t side);
     void note_flow(uint64_t id);
 
     ZoneRef start_;
@@ -120,6 +142,7 @@ private:
     Current cur_;
     std::unordered_set<ZoneRef, RefHash> seen_;
     std::vector<RelatedZone> zones_;
+    std::vector<RelatedPoint> points_;
     std::vector<uint64_t> flows_;
     std::unordered_set<uint64_t> flow_seen_;
     std::unordered_map<uint64_t, Chain> chains_;  // read once per flow id

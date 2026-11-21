@@ -610,17 +610,21 @@ void Timeline::apply_arrangement() {
     arrange_ref_ = {};
     const auto& tracks = m_.tracks();
     if (sel.track >= tracks.size()) return;
-    // Sort key of a track: timeline time of its first related zone; the selection's own track sits at the selection.
+    // Sort key of a track: timeline time of its first related zone or flow point without a zone (a flow that passes
+    // a thread outside any zone still needs that track to show its arrows); the selection's own track sits at the
+    // selection.
     std::unordered_map<uint32_t, int64_t> first;
-    auto note = [&](const ZoneRef& r) {
-        if (r.track >= tracks.size() || r.track == sel.track) return;
-        const int64_t t = m_.stream(m_.track(r.track).stream).to_timeline(r.begin);
-        auto [it, added] = first.try_emplace(r.track, t);
+    auto note = [&](uint32_t track, int64_t t_local) {
+        if (track >= tracks.size() || track == sel.track) return;
+        const int64_t t = m_.stream(m_.track(track).stream).to_timeline(t_local);
+        auto [it, added] = first.try_emplace(track, t);
         if (!added) it->second = std::min(it->second, t);
     };
-    for (int k = 0; k < 3; ++k)
-        if (arrange_mask_ & (1u << k))
-            for (const RelatedZone& z : related_[k].cur.zones()) note(z.ref);
+    for (int k = 0; k < 3; ++k) {
+        if (!(arrange_mask_ & (1u << k))) continue;
+        for (const RelatedZone& z : related_[k].cur.zones()) note(z.ref.track, z.ref.begin);
+        for (const RelatedPoint& p : related_[k].cur.points()) note(p.track, p.t);
+    }
     first[sel.track] = m_.stream(m_.track(sel.track).stream).to_timeline(sel.begin);
     std::vector<std::pair<int64_t, uint32_t>> order;
     order.reserve(first.size());
