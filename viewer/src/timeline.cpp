@@ -509,16 +509,17 @@ uint32_t Timeline::related_rgb(RelatedDirection d) {
     }
 }
 
-void Timeline::request_related(RelatedDirection d) {
+void Timeline::request_related(RelatedDirection d, size_t max_zones) {
     sync_related();
     RelatedState& s = related_[int(d)];
-    if (s.active || !selected_.valid()) return;
+    if ((s.active && s.max_zones >= max_zones) || !selected_.valid()) return;
     s.active = true;
     s.refreshing = false;
+    s.max_zones = max_zones;
     s.done_ns = 0;
     s.cost_ns = 0;
     ++s.serial;
-    s.cur.reset(m_, selected_, d);
+    s.cur.reset(m_, selected_, d, max_zones);
 }
 
 bool Timeline::related_busy() const {
@@ -539,7 +540,7 @@ void Timeline::update_related(double budget_ms) {
         if (!s.active) continue;
         // Eviction / clear: chains and zones may be gone, start over now.
         if (s.cur.flow_generation() != m_.flow_generation()) {
-            s.cur.reset(m_, selected_, RelatedDirection(k));
+            s.cur.reset(m_, selected_, RelatedDirection(k), s.max_zones);
             s.refreshing = false;
             s.done_ns = 0;
             s.cost_ns = 0;
@@ -549,7 +550,7 @@ void Timeline::update_related(double budget_ms) {
         // backs off with its measured cost (at most ~2% of the time), and swap it in when done.
         if (s.done_ns && !s.refreshing && s.cur.data_generation() != m_.data_generation() &&
             now - s.done_ns >= std::max<uint64_t>(1000000000ull, s.cost_ns * 50)) {
-            s.next.reset(m_, selected_, RelatedDirection(k));
+            s.next.reset(m_, selected_, RelatedDirection(k), s.max_zones);
             s.refreshing = true;
             s.next_cost_ns = 0;
         }

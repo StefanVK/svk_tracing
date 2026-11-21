@@ -1298,8 +1298,9 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
 * **Related zones** (like Chrome's preceding / following events): the Selection panel
   shows, right under the zone name, how many zones precede, follow or are connected to
   the selected zone (the list of highlighted zones stays below the zone's details). Each
-  of the three buttons toggles a highlight (outlines in its own color: preceding cyan,
-  following orange, connected violet, plus every flow chain involved); any combination
+  of the three checkboxes toggles a highlight (outlines in its own color, shown as a bar
+  next to the box like the process colors: preceding cyan, following orange, connected
+  violet, plus every flow chain involved); any combination
   can be on, and it stays on for later selections, which re-run the highlighted
   searches (also while the panel is hidden). The highlighted zones are listed merged
   in time order, tagged with their direction when several are on. The panel has no
@@ -1336,8 +1337,11 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   that contains the zone entirely none of its ancestors; overflow rows and partial
   containment get no shortcut. A queued open zone that closed meanwhile is found
   again in its depth lane. Limits: 100000 zones, 100000 points without a zone, 10000
-  points per chain (reported as truncated). Viewer: the Selection panel requests Preceding and Following (counts),
-  Connected only while highlighted; searches run for at most 2 ms per frame, restart on eviction
+  points per chain (reported as truncated). Viewer: the Selection panel counts all three
+  directions, up to 1000 zones for one that is not highlighted (">1k": more; Connected often
+  reaches most of the trace through a long-lived outer zone, so a full count for every
+  selection would cost up to 100000 zones of search each time); highlighting one restarts it
+  with the full limit. Searches run for at most 2 ms per frame, restart on eviction
   (`flow_generation`), and on live data a finished search is re-run in the background
   at most every max(1 s, 50 x its cost) and swapped in when done.
   Semantics to know: a flow into a `TracedPromise` coroutine (waker, creation, await)

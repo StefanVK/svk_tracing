@@ -191,12 +191,20 @@ public:
     struct RelatedState {
         reader::RelatedSearch cur, next;
         bool active = false, refreshing = false;
+        size_t max_zones = 0;                    // zone limit of cur / next
         uint64_t done_ns = 0;                    // when cur finished (0: still running)
         uint64_t cost_ns = 0, next_cost_ns = 0;  // time spent in run() for cur / next
         uint64_t serial = 0;                     // changes whenever cur is reset or replaced
+        // cur stopped at its zone limit (more zones exist).
+        bool at_limit() const { return cur.truncated() && cur.zones().size() >= max_zones; }
     };
+    // Zone limit of a search that only counts (a direction that is not highlighted): cheap enough to run for every
+    // selection. Connected in particular often reaches most of the trace (through a long-lived outer zone).
+    static constexpr size_t kRelatedCountLimit = 1000;
     const RelatedState& related(reader::RelatedDirection d) const { return related_[int(d)]; }
-    void request_related(reader::RelatedDirection d);
+    // Starts the search of a direction for the selection unless one with at least this zone limit runs or ran (a
+    // smaller one restarts with the larger limit). Highlighting and arranging use the full limit.
+    void request_related(reader::RelatedDirection d, size_t max_zones = reader::RelatedSearch::kDefaultMaxZones);
     // Highlighted directions (bit 1 << RelatedDirection, any combination). Sticky: kept when the selection changes,
     // and their searches start for every new selection (also while the Selection panel is hidden).
     void set_related_mask(unsigned mask) { related_mask_ = mask & 7u; }

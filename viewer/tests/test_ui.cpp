@@ -675,6 +675,65 @@ TEST_CASE("headless UI: related-zone highlights stay on across selections, sever
     CHECK(draw_data_finite());
 }
 
+TEST_CASE("headless UI: related counts are capped until a direction is highlighted") {
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    TraceModel& m = app.model();
+    const uint64_t F = P::make_flow_id(1, 41), G = P::make_flow_id(1, 42), H = P::make_flow_id(1, 43);
+    Builder b = r3_stream();
+    b.begin_events(1);
+    b.zone(1, 0, 1, 0, 100, 500, {{1, F}});            // A -> B
+    b.zone(1, 0, 1, 0, 1000, 2000, {{3, F}, {1, G}});  // B -> C
+    b.zone(1, 0, 1, 0, 3000, 4000, {{3, G}, {1, H}});  // C -> D
+    b.zone(1, 0, 1, 0, 5000, 6000, {{3, H}});          // D
+    b.end_events();
+    const SourceId src = m.add_manual_source("related-cap");
+    m.feed(src, 0, b.out.data(), b.out.size());
+    m.end_manual_source(src);
+    load(app);
+    REQUIRE(m.tracks().size() == 1);
+    Timeline& tl = app.timeline();
+    auto settle = [&] {
+        for (int i = 0; i < 5; ++i) frame(app);
+    };
+    const ZoneRef A{0, 0, 100}, B{0, 0, 1000};
+    REQUIRE(m.resolve(A));
+    const auto& prec = tl.related(RelatedDirection::Preceding);
+    const auto& fol = tl.related(RelatedDirection::Following);
+    const auto& conn = tl.related(RelatedDirection::Connected);
+
+    // The Selection panel counts all three directions, with the small limit while none is highlighted.
+    tl.set_related_mask(0);
+    tl.select(B, false);
+    settle();
+    for (const Timeline::RelatedState* s : {&prec, &fol, &conn}) {
+        REQUIRE(s->active);
+        CHECK(s->max_zones == Timeline::kRelatedCountLimit);
+        CHECK(s->cur.done());
+        CHECK_FALSE(s->at_limit());
+    }
+    CHECK(conn.cur.zones().size() == 3);  // A, C, D
+
+    // A search that stops at its limit says so; highlighting the direction restarts it with the full limit.
+    app.show_bottom_panel(false);
+    tl.select(A, false);
+    tl.request_related(RelatedDirection::Following, 2);
+    settle();
+    CHECK(fol.max_zones == 2);
+    CHECK(fol.cur.zones().size() == 2);
+    CHECK(fol.at_limit());
+    tl.request_related(RelatedDirection::Following, 1);  // a smaller limit keeps the search
+    CHECK(fol.max_zones == 2);
+    tl.set_related_mask(1u << int(RelatedDirection::Following));
+    settle();
+    CHECK(fol.max_zones == RelatedSearch::kDefaultMaxZones);
+    CHECK(fol.cur.zones().size() == 3);  // B, C, D
+    CHECK_FALSE(fol.at_limit());
+    CHECK(draw_data_finite());
+}
+
 TEST_CASE("headless UI: arranging related tracks puts them on top in flow order") {
     Headless h;
     AppOptions ao;

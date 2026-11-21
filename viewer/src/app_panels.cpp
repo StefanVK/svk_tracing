@@ -490,18 +490,28 @@ void App::draw_selection_panel() {
     ImGui::EndChild();
 }
 
-// Related zones of the selection, like the preceding / following events of Chrome's trace viewer: a button per
-// direction shows the count (updating while the search runs) and toggles the highlight in the timeline; the
-// highlighted directions are listed in time order by draw_related_list, below the zone's details.
+// Related zones of the selection, like the preceding / following events of Chrome's trace viewer: a checkbox per
+// direction shows the count (updating while the search runs) and toggles the highlight in the timeline, with the
+// highlight color as a bar between box and label (like the process colors); the highlighted directions are listed in
+// time order by draw_related_list, below the zone's details. Toggles are checkboxes and actions are buttons, as in
+// the toolbar.
 void App::draw_related_bar(const ZoneRef& ref) {
     Timeline& tl = timeline_;
     static const char* const kLabel[] = {"preceding", "following", "all connected"};
     static const char* const kHelp[] = {"Ancestors, zones with a flow arrow into it, and so on transitively.",
                                         "Descendants, zones its flow arrows lead to, and so on transitively.",
                                         "Everything reachable through nesting and flow arrows in either direction."};
-    // The counts shown here are what starts the searches (Connected only when highlighted).
-    tl.request_related(RelatedDirection::Preceding);
-    tl.request_related(RelatedDirection::Following);
+    const unsigned mask = tl.related_mask();
+    // The counts shown here are what starts the searches: up to kRelatedCountLimit zones for a direction that is not
+    // highlighted (cheap for every selection), the full limit for a highlighted one (its zones are drawn and listed).
+    auto request = [&](int k, bool on) {
+        if (on) tl.request_related(RelatedDirection(k));
+        else tl.request_related(RelatedDirection(k), Timeline::kRelatedCountLimit);
+    };
+    for (int k = 0; k < 3; ++k) request(k, (mask & (1u << k)) != 0);
+    auto limit_text = [](size_t n) {
+        return n % 1000 == 0 ? std::to_string(n / 1000) + "k" : format_count(n);  // "1k", not "1.0k"
+    };
     // The panel can be narrower than the bar (and has no horizontal scrollbar): an item that does not fit on the
     // line starts a new one.
     const ImGuiStyle& style = ImGui::GetStyle();
@@ -514,44 +524,61 @@ void App::draw_related_bar(const ZoneRef& ref) {
     auto button_w = [&](const char* label) {
         return ImGui::CalcTextSize(label, nullptr, true).x + style.FramePadding.x * 2;
     };
+    auto checkbox_w = [&](const char* label) {
+        return ImGui::GetFrameHeight() + style.ItemInnerSpacing.x + ImGui::CalcTextSize(label, nullptr, true).x;
+    };
+    ImGui::AlignTextToFramePadding();  // level with the checkboxes
     ImGui::TextDisabled("Related");
     ImGui::SetItemTooltip(
         "Zones connected to this one through nesting and flow arrows, like the preceding /\n"
         "following events in Chrome's trace viewer.");
-    const unsigned mask = tl.related_mask();
+    // The label starts with spaces that make room for the color bar, so that the label stays part of the checkbox
+    // (clicking it toggles).
+    static constexpr char kGap[] = "   ";
+    const float gap_w = ImGui::CalcTextSize(kGap).x;
     for (int k = 0; k < 3; ++k) {
         const Timeline::RelatedState& rs = tl.related(RelatedDirection(k));
-        std::string label = kLabel[k];
-        if (rs.active && rs.cur.start() == ref)
-            label = format_count(rs.cur.zones().size()) + (rs.cur.truncated() ? "+ " : " ") + label +
-                    (rs.cur.done() ? "" : "...");
-        label += "##rel" + std::to_string(k);
-        place(button_w(label.c_str()));
-        const bool on = (mask & (1u << k)) != 0;
-        if (on) {
-            const uint32_t c = mix_rgb(Timeline::related_rgb(RelatedDirection(k)), 0x000000, 0.45f);
-            ImGui::PushStyleColor(ImGuiCol_Button, ImGui::ColorConvertU32ToFloat4(col32(c)));
+        std::string label = std::string(kGap);
+        if (rs.active && rs.cur.start() == ref) {
+            // ">1k": the search stopped at its zone limit; "12+": at a flow chain or flow point limit.
+            if (rs.at_limit()) label += ">" + limit_text(rs.max_zones) + " ";
+            else label += format_count(rs.cur.zones().size()) + (rs.cur.truncated() ? "+ " : " ");
         }
-        if (ImGui::SmallButton(label.c_str())) tl.set_related_mask(mask ^ (1u << k));
-        if (on) ImGui::PopStyleColor();
+        label += kLabel[k];
+        if (rs.active && rs.cur.start() == ref && !rs.cur.done()) label += "...";
+        label += "##rel" + std::to_string(k);
+        place(checkbox_w(label.c_str()));
+        bool on = (mask & (1u << k)) != 0;
+        if (ImGui::Checkbox(label.c_str(), &on)) {
+            tl.set_related_mask(mask ^ (1u << k));
+            request(k, on);  // the list below already wants the full search this frame
+        }
+        const ImVec2 r0 = ImGui::GetItemRectMin();
+        const float fh = ImGui::GetFrameHeight(), bx = r0.x + fh + style.ItemInnerSpacing.x;
+        const float bw = std::min(4.0f, gap_w * 0.5f), inset = std::max(2.0f, (fh - ImGui::GetFontSize()) * 0.5f);
+        ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(bx, r0.y + inset), ImVec2(bx + bw, r0.y + fh - inset),
+                                                  col32(Timeline::related_rgb(RelatedDirection(k))));
         ImGui::SetItemTooltip(
-            "%s\nThe count updates while the search runs (+: it stopped at its limit).\n"
-            "Click to highlight them in the timeline and list them below; it stays on for the next selections.",
-            kHelp[k]);
+            "%s\nThe count updates while the search runs. Unchecked, it counts up to %s zones (>%s: more);\n"
+            "checked, up to %s (+: a very long flow chain was cut short).\n"
+            "Check to highlight them in the timeline (in this color) and list them below; it stays on\n"
+            "for the next selections.",
+            kHelp[k], limit_text(Timeline::kRelatedCountLimit).c_str(),
+            limit_text(Timeline::kRelatedCountLimit).c_str(), limit_text(RelatedSearch::kDefaultMaxZones).c_str());
     }
     const char* arrange_label = tl.arrange_pending() ? "arranging...##arrange" : "arrange tracks##arrange";
     if (place(ImGui::CalcTextSize("|").x + style.ItemSpacing.x + button_w(arrange_label))) {
         ImGui::TextDisabled("|");  // only between items on the same line
         ImGui::SameLine();
     }
-    if (ImGui::SmallButton(arrange_label)) tl.arrange_related();
+    if (ImGui::Button(arrange_label)) tl.arrange_related();
     ImGui::SetItemTooltip(
         "Move the threads and fibers of the highlighted related zones (preceding + following if none is\n"
         "highlighted) to the top of the timeline, in flow order: earlier hops above this zone's track, later\n"
         "ones below. Stays until cleared or arranged again (R; Shift+R clears).");
     if (!tl.arranged_tracks().empty()) {
         place(button_w("clear##arrange"));
-        if (ImGui::SmallButton("clear##arrange")) tl.clear_arrangement();
+        if (ImGui::Button("clear##arrange")) tl.clear_arrangement();
         ImGui::SetItemTooltip("Put the arranged tracks back into their processes (Shift+R).");
     }
     place(ImGui::GetFrameHeight() + style.ItemInnerSpacing.x +

@@ -546,6 +546,21 @@ log).
 
 ## 6. Change log, newest first
 
+### 2026-11-21: viewer, related directions are checkboxes
+
+* Requested: the colored preceding / following / all connected buttons did not show
+  clearly whether they were on, and sat next to the "only these" checkbox. They are now
+  checkboxes (toggles are checkboxes, actions are buttons, as in the toolbar), with the
+  highlight color as a bar between box and label like the process colors; "arrange tracks"
+  and "clear" are normal-size buttons so the row lines up. DESIGN 4 "Related zones".
+  Checked by screenshot (wide and wrapped) and `svkt_viewer_tests`.
+* Requested: "all connected" had a count only once highlighted. All three directions
+  are now counted for every selection, up to `Timeline::kRelatedCountLimit` (1000) zones
+  while not highlighted (label ">1k" when more exist); highlighting restarts the search with
+  the full limit (100000). `request_related` takes the limit and restarts a smaller one;
+  `RelatedState::at_limit()`. Test: `related counts are capped until a direction is
+  highlighted` (`test_ui.cpp`).
+
 ### 2026-11-21: viewer, Find searches the shown processes only
 
 * Requested: Find listed zones of processes they had hidden. Now hidden processes are
