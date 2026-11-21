@@ -1260,7 +1260,18 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   bounded, overlapping rows). Groups whose peak is at most a setting (default 4)
   start expanded; a click on the header or strip toggles one, and revealing a fiber's
   zone (Go to fiber, Find, related list) expands its group. Labels of fiber rows and
-  fiber slices on threads use the short function name. **Label column**: the track
+  fiber slices on threads use the short function name. **Slice ↔ fiber marks**
+  (`Timeline::draw_fiber_links`): for the selected zone, the zone hovered in the timeline and
+  the one hovered in a panel, a fiber slice marks its time span on its fiber's rows (one row
+  when the group is collapsed), and a fiber zone marks the slices of its fiber where they
+  overlap it (several when it stays open across a suspension: a coroutine's lifetime zone
+  shows every thread it ran on). Marks: white wash, dark halo, outline on the highlight
+  wave from the slice's colour to white; both ends are joined by thin dashed vertical
+  connectors at the overlap's begin and end (time-aligned, no arrow head: an arrow means a
+  flow), for at most 16 slices per zone. Only slices drawn individually in this frame are
+  marked (collected by `draw_zone_box`, at most 8192): no search, and a slice merged into a
+  block of sub-pixel zones or hidden with "Fiber slices on threads" is not marked.
+  **Label column**: the track
   names left of the timeline area. A small pictogram in front of a name says what the
   track is (`draw_track_icon`, `timeline_util.hpp`; drawn with lines, the font has no
   icons): a wave for a thread, a square pulse for a fiber or fiber group (it runs in

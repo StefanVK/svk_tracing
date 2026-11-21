@@ -546,6 +546,19 @@ log).
 
 ## 6. Change log, newest first
 
+### 2026-11-21: viewer, fiber slices and their fiber's zones mark each other
+
+* Requested: a `fiber: X` slice on a thread and the zones on fiber X's track belong
+  together, but only the "Go to fiber" button led from one to the other. For the selected zone,
+  the zone hovered in the timeline and the one hovered in a panel, a slice now marks its time
+  span on the fiber's rows, and a fiber zone marks the slices of its fiber that overlap it;
+  light dashed vertical connectors join both ends (no arrow head: arrows are flows). DESIGN 4
+  "Slice ↔ fiber marks". Built from the slices drawn in the frame (no search). Checked by
+  screenshots of `svkt_example_coroutines` (hover on slices, a fiber zone selected) and test
+  `a fiber slice and its fiber's zones mark each other` (`test_ui.cpp`).
+* `--screenshot`: `--view` with `--focus` now zooms there after selecting the focused zone
+  (before, the focus zoom replaced it).
+
 ### 2026-11-21: viewer, percentile columns and duration distributions
 
 * Requested: the Statistics table showed only mean / min / max, which hide whether a
@@ -1192,6 +1205,12 @@ Second fix round (every re-review finding; patches applied after the first merge
 
 ## 7. Possible follow-ups (viewer), not done
 
+* Slice ↔ fiber marks (2026-11-21, items discussed with the user, not done yet): the
+  slice ↔ fiber edge in the related search (a slice contains its fiber's zones during it:
+  Preceding / Following / Connected would cross between thread and fiber; Connected then
+  reaches every slice of the fiber); the fiber's row label marked while one of its slices is
+  hovered; a "show thread slice" entry in a fiber zone's menu (needs a lookup per thread track,
+  the marks only use the slices drawn on screen); marking slices merged into a sub-pixel block.
 * Fiber groups: a "running" share in the alive strip (needs a fiber -> `FiberSlice` index);
   grouping by parent fiber; a compact one-line-per-fiber mode for expanded groups of hundreds;
   Statistics / Find still group fiber slices by the cut-off track name; packing cost with

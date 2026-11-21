@@ -928,6 +928,72 @@ TEST_CASE("headless UI: concurrent fibers are grouped by function and never shar
     CHECK(draw_data_finite());
 }
 
+TEST_CASE("headless UI: a fiber slice and its fiber's zones mark each other") {
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    // Thread "main" runs fiber "conn" twice (slices at depth 1 inside "work"); on the fiber, "work" stays open across
+    // the suspension (it overlaps both slices) and an inner zone runs in the first slice only.
+    Builder b = r3_stream();
+    b.track(0x1000, P::TrackKind::Fiber, "conn", 0, 1, 5000);
+    b.begin_events(1);
+    b.zone(1, 0, 1, 0, 1000, 100000);
+    b.fiber_slice(0x1000, 1, 10000, 20000);
+    b.fiber_slice(0x1000, 1, 50000, 60000);
+    b.end_events();
+    b.begin_events(0x1000);
+    b.zone(1, 1, 1, 0, 12000, 15000);
+    b.zone(1, 0, 1, 0, 10000, 60000);
+    b.end_events();
+    r3_feed(app, b);
+    TraceModel& m = app.model();
+    Timeline& tl = app.timeline();
+    tl.set_auto_fit(false);
+    tl.settings.hide_idle_tracks = false;
+    const Stream& s = m.stream(0);
+    tl.zoom_to(s.to_timeline(0), s.to_timeline(110000), false);
+    const Track* th = m.find_track(0, 1);
+    const Track* fb = m.find_track(0, 0x1000);
+    REQUIRE(th);
+    REQUIRE(fb);
+    const ZoneRef work = m.zone_at(th->index, 30000, 0), slice1 = m.zone_at(th->index, 15000, 1);
+    const ZoneRef slice2 = m.zone_at(th->index, 55000, 1);
+    const ZoneRef outer = m.zone_at(fb->index, 30000, 0), inner = m.zone_at(fb->index, 13000, 1);
+    REQUIRE(work.valid());
+    REQUIRE(slice1.valid());
+    REQUIRE(slice2.valid());
+    REQUIRE(outer.valid());
+    REQUIRE(inner.valid());
+    REQUIRE((m.resolve(slice1)->flags & zflags::FiberSlice) != 0);
+    const ImVec2 away(5, 5);
+    auto marks_for = [&](const ZoneRef& sel) {
+        tl.select(sel, false);
+        frame(app, &away);
+        frame(app, &away);
+        return std::pair<uint32_t, uint32_t>(tl.stats().fiber_marks, tl.stats().fiber_links);
+    };
+    // A slice: one band on the fiber's rows, joined to the slice.
+    CHECK(marks_for(slice1) == std::pair<uint32_t, uint32_t>(1, 1));
+    // The fiber zone open across the suspension: both slices; the inner zone: only the slice it ran in.
+    CHECK(marks_for(outer) == std::pair<uint32_t, uint32_t>(2, 2));
+    CHECK(marks_for(inner) == std::pair<uint32_t, uint32_t>(1, 1));
+    // A thread zone that is no slice: nothing.
+    CHECK(marks_for(work) == std::pair<uint32_t, uint32_t>(0, 0));
+    // Hovering a slice marks its fiber as well (the selection stays on "work").
+    ImVec2 p;
+    REQUIRE(tl.screen_pos_of(slice2, p));
+    frame(app, &p);
+    frame(app, &p);
+    CHECK(tl.stats().fiber_marks == 1);
+    CHECK(tl.highlight_animating());
+    // Slices hidden on the threads: a fiber zone has nothing drawn to mark.
+    tl.settings.show_fiber_slices = false;
+    CHECK(marks_for(outer) == std::pair<uint32_t, uint32_t>(0, 0));
+    tl.settings.show_fiber_slices = true;
+    CHECK(draw_data_finite());
+}
+
 TEST_CASE("headless UI: hiding thread names and fiber groups") {
     Headless h;
     AppOptions ao;

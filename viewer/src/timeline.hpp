@@ -98,6 +98,8 @@ struct DrawStats {
     uint32_t labels = 0;       // zone names drawn
     uint32_t flows = 0;        // flow arrows
     uint32_t flow_labels = 0;  // flow point names drawn (settings.flow_labels)
+    uint32_t fiber_marks = 0;  // fiber slice <-> fiber marks (draw_fiber_links)
+    uint32_t fiber_links = 0;  // pairs of dashed connectors between them
     double ms = 0;             // CPU time spent in Timeline::draw
 };
 
@@ -469,6 +471,11 @@ private:
     void draw_track_shading(ImDrawList* dl, uint32_t track, float y0, float y1);
     void draw_flows(ImDrawList* dl, float content_top);
     void draw_related(ImDrawList* dl, float content_top);
+    // Marks linking a fiber slice on a thread with the fiber's own track, for the selected and hovered zones: a slice
+    // gets a band over its time span on the fiber's rows; a fiber zone marks the slices of its fiber drawn in this
+    // frame where they overlap it. Light dashed connectors join both ends (time-aligned: no arrow, which would read
+    // as a flow).
+    void draw_fiber_links(ImDrawList* dl, float content_top, float clip_y0, float clip_y1);
     // Selection mark (on top of zones, flows and related outlines), the reveal mark and the panel-hovered flow point.
     void draw_selection(ImDrawList* dl, float content_top, float clip_y0, float clip_y1);
     void sync_related();  // a new selection stops the searches (the highlighted directions restart)
@@ -482,6 +489,15 @@ private:
         bool below, highlight;
     };
     std::vector<FlowLabel> flow_labels_;
+    // Fiber slices drawn in this frame (draw_zone_box), for draw_fiber_links; bounded by kMaxDrawnSlices.
+    struct DrawnSlice {
+        uint32_t fiber;   // the fiber's track index
+        uint32_t rgb;     // the slice's colour
+        int64_t b, e;     // local ns
+        float xa, xb, y;  // screen span and lane top
+    };
+    static constexpr size_t kMaxDrawnSlices = 8192;
+    std::vector<DrawnSlice> slices_drawn_;
     void draw_flow_labels(ImDrawList* dl);
     void draw_zone_box(ImDrawList* dl, const reader::Zone& z, uint32_t track, int32_t lane_id, float xa, float xb,
                        float y, bool open_zone);

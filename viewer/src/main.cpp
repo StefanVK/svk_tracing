@@ -95,7 +95,8 @@ void usage() {
         "     --show                 show the window while testing\n"
         "  --screenshot OUT.png      render one frame after loading and write a PNG\n"
         "     --width W --height H   image size (default 1600x900)\n"
-        "     --view A:B             view fractions of the whole range (e.g. 0.4:0.41)\n"
+        "     --view A:B             view fractions of the whole range (e.g. 0.4:0.41); with --focus: zoom\n"
+        "                            there after selecting the focused zone\n"
         "     --focus [NAME]         zoom to a zone (with args) whose name contains NAME, select and hover it\n"
         "     --tab NAME             bottom panel tab: selection|statistics|messages|find|log\n"
         "     --find TEXT            search for TEXT (zone names and arguments) and show the Find tab\n"
@@ -625,6 +626,10 @@ int run_screenshot(GLFWwindow* window, App& app, const Options& o) {
             // Scroll its track into view, then find where it is drawn.
             tl.select(focus, true);
             tl.zoom_to(h.begin_tl - d * 3 / 2, h.end_tl + d * 3 / 2, false);
+            if (o.view_a >= 0 && last > first) {  // an explicit view wins (the selection stays)
+                const double span = double(last - first);
+                tl.zoom_to(first + int64_t(span * o.view_a), first + int64_t(span * o.view_b), false);
+            }
         } else {
             std::fprintf(stderr, "screenshot: no zone matches --focus '%s'\n", o.focus.c_str());
         }

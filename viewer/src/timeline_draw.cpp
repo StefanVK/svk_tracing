@@ -51,6 +51,10 @@ void dashed_hline(ImDrawList* dl, float x0, float x1, float y, ImU32 col, float 
     for (float x = x0; x < x1; x += dash + gap) dl->AddLine(ImVec2(x, y), ImVec2(std::min(x + dash, x1), y), col);
 }
 
+void dashed_vline(ImDrawList* dl, float x, float y0, float y1, ImU32 col, float dash = 4, float gap = 3) {
+    for (float y = y0; y < y1; y += dash + gap) dl->AddLine(ImVec2(x, y), ImVec2(x, std::min(y + dash, y1)), col);
+}
+
 void text_at(ImDrawList* dl, float x, float y, ImU32 col, std::string_view s) {
     dl->AddText(ImVec2(x, y), col, s.data(), s.data() + s.size());
 }
@@ -67,6 +71,7 @@ void Timeline::draw(const ImVec2& size) {
     selection_changed_ = false;
     hover_ = Hover{};
     stats_ = DrawStats{};
+    slices_drawn_.clear();
     // Highlight animation: one brightness wave (0 -> 1 -> 0 every kGlowPeriodNs) that everything selected or hovered
     // follows in step.
     glow_ = 0.5f;  // (steady, when animation is off: the colours themselves)
@@ -321,6 +326,7 @@ void Timeline::draw(const ImVec2& size) {
     }
     draw_flows(dl, content_top_screen_);
     draw_related(dl, content_top_screen_);  // after draw_flows: it resets the per-frame chain build budget
+    draw_fiber_links(dl, content_top_screen_, clip_y0, clip_y1);
     draw_selection(dl, content_top_screen_, clip_y0, clip_y1);
     draw_flow_labels(dl);  // over the selection mark
     // Cursor line.
@@ -1242,6 +1248,8 @@ void Timeline::draw_zone_box(ImDrawList* dl, const Zone& z, uint32_t track, int3
         }
         ++stats_.labels;
     }
+    if (fiber && !open_zone && slices_drawn_.size() < kMaxDrawnSlices)
+        slices_drawn_.push_back(DrawnSlice{z.loc, rgb, z.begin, z.end, xa, xb, y});
     // Hover (the selection is marked by draw_selection, on top of everything).
     const bool sel = selected_.track == track && selected_.lane == lane_id && selected_.begin == z.begin;
     if (in_rect(ImVec2(mouse_x_, mouse_y_), xa, y0, std::max(xb, xa + 2), y1 + 1)) {
@@ -1864,6 +1872,99 @@ void Timeline::draw_related(ImDrawList* dl, float content_top) {
         }
         for (size_t i = 0; i < s.flows().size() && chains < 128; ++i, ++chains)
             draw_flow_chain(dl, s.flows()[i], content_top, true);
+    }
+}
+
+void Timeline::draw_fiber_links(ImDrawList* dl, float content_top, float clip_y0, float clip_y1) {
+    // Sources: the selection, the zone hovered in the timeline and the zone hovered in a panel.
+    ZoneRef src[3];
+    int n = 0;
+    auto add = [&](const ZoneRef& r) {
+        if (!r.valid() || r.track >= m_.tracks().size()) return;
+        for (int i = 0; i < n; ++i)
+            if (src[i] == r) return;
+        src[n++] = r;
+    };
+    add(selected_);
+    if (hover_.kind == Hover::Kind::Zone) add(hover_.ref);
+    if (panel_mark_ == PanelMark::Zone) add(panel_zone_);
+
+    const float hy = lane_h_ * 0.5f;
+    const float ax0 = area_x0_, ax1 = area_x0_ + area_w_;
+    auto visible = [&](float xa, float xb, float y0, float y1) {
+        return xb >= ax0 && xa <= ax1 && y1 >= clip_y0 && y0 <= clip_y1;
+    };
+    // A marked span: a white wash, a dark halo and an outline on the highlight wave from the slice's colour to white
+    // (readable on zones of any colour, as the selection mark).
+    auto mark = [&](float xa, float xb, float y0, float y1, uint32_t rgb) {
+        if (xb - xa < 3) {
+            const float c = (xa + xb) * 0.5f;
+            xa = c - 1.5f;
+            xb = c + 1.5f;
+        }
+        // (Outside the span: a zone filling it exactly keeps its own border visible inside the mark.)
+        dl->AddRectFilled(ImVec2(xa, y0), ImVec2(xb, y1), IM_COL32(255, 255, 255, 55));
+        dl->AddRect(ImVec2(xa - 3, y0 - 3), ImVec2(xb + 3, y1 + 3), IM_COL32(0, 0, 0, 190), 0, 0, 2.0f);
+        dl->AddRect(ImVec2(xa - 1.5f, y0 - 1.5f), ImVec2(xb + 1.5f, y1 + 1.5f),
+                    col32(pulse_rgb(mix_rgb(rgb, 0xffffff, 0.45f), glow_, rgb)), 0, 0, 2.0f);
+        if (visible(xa, xb, y0, y1)) animated_ = true;
+        ++stats_.fiber_marks;
+    };
+    // Dashed connectors at both ends of a span, between two row bands [a0, a1] and [b0, b1] (screen y).
+    auto connect = [&](float xa, float xb, float a0, float a1, float b0, float b1, uint32_t rgb) {
+        float y0 = a1, y1 = b0;  // a above b
+        if (b1 <= a0) {
+            y0 = b1;
+            y1 = a0;
+        } else if (b0 < a1) {
+            return;  // the rows overlap: nothing to join
+        }
+        const ImU32 c = col32(mix_rgb(rgb, 0xffffff, 0.5f), 170);
+        dashed_vline(dl, xa, y0, y1, c);
+        if (xb - xa >= 3) dashed_vline(dl, xb, y0, y1, c);
+        ++stats_.fiber_links;
+    };
+
+    for (int i = 0; i < n; ++i) {
+        const ZoneRef& ref = src[i];
+        const Zone* zp = m_.resolve(ref);
+        if (!zp) continue;
+        const Zone z = *zp;
+        const Track& t = m_.track(ref.track);
+        const Stream& s = m_.stream(t.stream);
+        const int64_t zb = z.begin, ze = z.end == kTimeMax ? s.to_local(stream_now(s)) : z.end;
+        float zy = 0;  // centre of the source zone's row (its track header when that row is not shown)
+        if (!row_y_for(ref.track, int(z.depth), ref.lane, content_top, zy)) continue;
+
+        if (z.flags & zflags::FiberSlice) {
+            // A slice: its time span on the fiber's rows (one row when the fiber's group is collapsed).
+            const uint32_t f = z.loc;
+            if (f >= m_.tracks().size() || m_.track(f).stream != t.stream) continue;
+            TrackGeom g;
+            if (!geom_of(f, g)) continue;
+            const float fy0 = content_top + (g.collapsed ? g.header_y - hy : g.lanes_y);
+            const float fy1 = g.collapsed ? fy0 + lane_h_ : fy0 + lane_h_ * float(std::max(1u, g.lanes));
+            const float xa = x_of(s.to_timeline(zb)), xb = std::max(x_of(s.to_timeline(ze)), xa + 1);
+            if (xb < ax0 - 2 || xa > ax1 + 2) continue;
+            const uint32_t rgb = m_.zone_color(z);
+            mark(xa, xb, fy0 + 1, fy1 - 1, rgb);
+            connect(xa, xb, zy - hy, zy + hy, fy0, fy1, rgb);
+            continue;
+        }
+        if (!t.is_fiber()) continue;
+        // A fiber zone: the slices of its fiber drawn in this frame, where they overlap it (several when it stays
+        // open across a suspension); connectors only for a few, so a long zone (a coroutine's lifetime) stays readable.
+        constexpr int kMaxConnected = 16;
+        int matches = 0;
+        for (const DrawnSlice& d : slices_drawn_)
+            if (d.fiber == ref.track && d.b < ze && d.e > zb) ++matches;
+        for (const DrawnSlice& d : slices_drawn_) {
+            if (d.fiber != ref.track || d.b >= ze || d.e <= zb) continue;
+            const float xa = std::max(d.xa, x_of(s.to_timeline(std::max(d.b, zb))));
+            const float xb = std::min(d.xb, std::max(x_of(s.to_timeline(std::min(d.e, ze))), xa + 1));
+            mark(xa, xb, d.y + 1, d.y + lane_h_ - 1, d.rgb);
+            if (matches <= kMaxConnected) connect(xa, xb, d.y, d.y + lane_h_, zy - hy, zy + hy, d.rgb);
+        }
     }
 }
 
