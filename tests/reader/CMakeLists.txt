@@ -3,6 +3,7 @@ add_executable(svkt_reader_tests
   test_main.cpp
   test_decoder.cpp
   test_clock_lod.cpp
+  test_histogram.cpp
   test_model.cpp
   test_model_r3.cpp
   test_model_r4.cpp

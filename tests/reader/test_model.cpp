@@ -384,6 +384,10 @@ TEST_CASE("model: range statistics are keyed by name text across streams") {
     CHECK(st[0].total_ns == 4500);
     CHECK(st[0].min_ns == 500);
     CHECK(st[0].max_ns == 3000);
+    CHECK(st[0].hist.count() == 3);  // 500, 1000, 3000 from both streams
+    CHECK(st[0].hist.quantile(0) == 500);
+    CHECK(std::abs(st[0].hist.quantile(0.5) - 1000) <= 1000 / 32);
+    CHECK(st[0].hist.quantile(1) == 3000);
     CHECK(st[1].name == "inner");
     StatsOptions o;
     o.clip = true;

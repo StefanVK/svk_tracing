@@ -1158,7 +1158,17 @@ Used by the viewer and CLI; no GUI dependency.
   * TierCoverage and Dropped ranges per thread (for shading).
   * Per-name statistics computed over a requested time range (visible or
     selected), keyed by name text; a background-friendly incremental global table
-    is a convenience, not authoritative.
+    is a convenience, not authoritative. Besides count / total / min / max each name
+    keeps a `DurationHistogram` (`histogram.hpp`, HDR-histogram style) for
+    percentiles and the distribution: values below 32 ns are exact, above that each
+    power of two is split into 16 equal buckets, so a bucket is at most 1/16 of its
+    values wide and a quantile (the nearest-rank bucket's midpoint, clamped to the
+    exact min / max) is within about 3 %. Adding is a bit scan and an increment,
+    histograms merge by adding counts (the merge by name text), and a name stores
+    only the powers of two its durations span (16 counters each). Storing every
+    duration instead would give exact percentiles at 8 B per zone plus a sort per
+    restart, too much for whole-trace statistics that restart every second while
+    live.
   * Memory budget (configurable): when exceeded during live capture, eviction
     removes the oldest block of a lane or series, lowest level first, then oldest.
     The newest block of a lane stays while its track is alive; tracks that ended

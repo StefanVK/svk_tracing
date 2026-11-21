@@ -24,6 +24,7 @@
 
 #include <svkt/protocol.hpp>
 #include <svkt/reader/clock.hpp>
+#include <svkt/reader/histogram.hpp>
 #include <svkt/reader/series.hpp>
 
 #include <cstdint>
@@ -429,6 +430,7 @@ struct NameStats {
     std::string name;
     uint64_t count = 0;
     int64_t total_ns = 0, min_ns = kTimeMax, max_ns = 0;
+    DurationHistogram hist;  // the same durations, for percentiles (hist.quantile(0.99)) and the distribution
     double mean_ns() const { return count ? double(total_ns) / double(count) : 0.0; }
 };
 struct StatsOptions {

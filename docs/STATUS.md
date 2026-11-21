@@ -546,6 +546,20 @@ log).
 
 ## 6. Change log, newest first
 
+### 2026-11-21: reader, duration histogram and percentiles in range statistics
+
+* For percentiles and duration distributions in the viewer: `range_statistics` keeps a log-bucketed
+  `DurationHistogram` per name (`NameStats::hist`, `src/reader/include/svkt/reader/histogram.hpp`:
+  16 buckets per power of two, quantiles within about 3 %, clamped to the exact min / max).
+  No protocol or file format change; the Python client is not affected. DESIGN 1.9.
+* Tests: `test_histogram.cpp` (bucket layout over the whole int64 range, quantiles against exact
+  nearest-rank percentiles of 200k log-uniform + bimodal values, small counts, merge order);
+  the model's statistics test checks the histogram.
+* Verified: Windows (MSVC 19.52) full tree without warnings outside `_deps`, ctest 26/26; Linux
+  (Docker) g++ 13, g++ 14 and clang 18 `CI OK`, 25/25, no warnings. `range_statistics` over
+  10 M zones (`svkt info --bench`, idle machine, 3 runs each): 216-245 ms with the histogram,
+  218-241 ms without: no measurable cost.
+
 ### 2026-11-21: viewer, related directions are checkboxes
 
 * Requested: the colored preceding / following / all connected buttons did not show

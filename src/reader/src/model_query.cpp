@@ -225,6 +225,7 @@ std::vector<NameStats> TraceModel::range_statistics(int64_t t0, int64_t t1, cons
     struct Acc {
         uint64_t count = 0;
         int64_t total = 0, mn = kTimeMax, mx = 0;
+        DurationHistogram hist;
     };
     std::unordered_map<uint32_t, Acc> by_id;       // canonical string id -> stats
     std::unordered_map<std::string, Acc> by_text;  // fiber slices (named after tracks)
@@ -233,6 +234,7 @@ std::vector<NameStats> TraceModel::range_statistics(int64_t t0, int64_t t1, cons
         a.total = sat_add(a.total, d);
         a.mn = std::min(a.mn, d);
         a.mx = std::max(a.mx, d);
+        a.hist.add(d);
     };
     auto visit_track = [&](const Track& t) {
         const Stream& s = *streams_[t.stream];
@@ -273,6 +275,7 @@ std::vector<NameStats> TraceModel::range_statistics(int64_t t0, int64_t t1, cons
         dst.total = sat_add(dst.total, a.total);
         dst.mn = std::min(dst.mn, a.mn);
         dst.mx = std::max(dst.mx, a.mx);
+        dst.hist.merge(a.hist);
     };
     for (auto& [id, a] : by_id) merge_into(merged[std::string(strings_.text(id))], a);
     for (auto& [name, a] : by_text) merge_into(merged[name], a);
@@ -286,6 +289,7 @@ std::vector<NameStats> TraceModel::range_statistics(int64_t t0, int64_t t1, cons
         ns.total_ns = a.total;
         ns.min_ns = a.mn;
         ns.max_ns = a.mx;
+        ns.hist = std::move(a.hist);
         out.push_back(std::move(ns));
     }
     std::sort(out.begin(), out.end(), [](const NameStats& a, const NameStats& b) {
