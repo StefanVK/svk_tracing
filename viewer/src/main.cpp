@@ -6,9 +6,11 @@
 //                               zoom/pan over the whole range, print frame-time percentiles + ingestion rate, exit 0/1
 //   --screenshot out.png        load (--open / --synth), render a frame offscreen and write a PNG
 #include "app.hpp"
+#include "file_dialog.hpp"
 #include "format.hpp"
 #include "gl_util.hpp"
 #include "png.hpp"
+#include "prefs.hpp"
 #include "synth.hpp"
 
 #include "imgui_impl_glfw.h"
@@ -26,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -63,9 +66,12 @@ struct Options {
     std::vector<std::string> hide;  // --hide: hide thread names / fiber groups containing this text
     bool all_tracks = false;        // --all-tracks: also lay out tracks idle in the view
     bool arrange_only = false;      // --arrange-only: --arrange, then show only the arranged tracks
+    // Given on the command line: override the saved settings for this run.
+    bool have_max_depth = false, have_time_axis = false;
     uint32_t max_depth = 0;
     TimeAxis time_axis = TimeAxis::Relative;
-    double wait_s = -1;  // screenshot: extra seconds to render before capturing (default 3 with live sources)
+    bool settings_file = true;  // --no-settings: neither read nor write the settings file
+    double wait_s = -1;         // screenshot: extra seconds to render before capturing (default 3 with live sources)
 };
 
 void usage() {
@@ -107,7 +113,10 @@ void usage() {
         "     --hide TEXT            hide thread names and fiber groups containing TEXT (repeatable)\n"
         "     --all-tracks           also show tracks with nothing in the view (turns off 'Hide idle tracks')\n"
         "  --max-depth N             show at most N depth rows per track (0 = all)\n"
-        "  --time-axis seconds|local|utc  time ruler: seconds from the origin (default) or wall clock\n");
+        "  --time-axis seconds|local|utc  time ruler: seconds from the origin (default) or wall clock\n"
+        "  --no-settings             neither read nor write the settings file (View menu and View > Settings,\n"
+        "                            saved in %%APPDATA%%\\svkt\\viewer.ini or ~/.config/svkt/viewer.ini;\n"
+        "                            --screenshot and --selftest never use it)\n");
 }
 
 bool parse_u64(const char* s, uint64_t& out) {
@@ -177,7 +186,8 @@ bool parse_args(int argc, char** argv, Options& o) {
                 std::fprintf(stderr, "--related: expected prec, fol, both or all\n");
                 return false;
             }
-        } else if (a == "--no-discovery") o.discovery = false;
+        } else if (a == "--no-settings") o.settings_file = false;
+        else if (a == "--no-discovery") o.discovery = false;
         else if (a == "--no-multicast") o.multicast = false;
         else if (a == "--zones") {
             if (!num(o.zones)) return false;
@@ -259,6 +269,7 @@ bool parse_args(int argc, char** argv, Options& o) {
             const char* v = next("--time-axis");
             if (!v) return false;
             const std::string_view t = v;
+            o.have_time_axis = true;
             if (t == "seconds") o.time_axis = TimeAxis::Relative;
             else if (t == "local") o.time_axis = TimeAxis::LocalTime;
             else if (t == "utc") o.time_axis = TimeAxis::Utc;
@@ -269,6 +280,7 @@ bool parse_args(int argc, char** argv, Options& o) {
         } else if (a == "--max-depth") {
             if (!num(u)) return false;
             o.max_depth = static_cast<uint32_t>(std::min<uint64_t>(u, 4096));
+            o.have_max_depth = true;
         } else if (a == "--scale") {
             const char* v = next("--scale");
             if (!v) return false;
@@ -782,8 +794,24 @@ int main(int argc, char** argv) {
         ao.memory_budget_bytes = o.memory_budget_bytes;
         App app(ao);
         g_app = &app;
-        app.timeline().settings.max_depth_shown = o.max_depth;
-        app.timeline().settings.time_axis = o.time_axis;
+        TimelineSettings& ts = app.timeline().settings;
+        // Saved settings (interactive runs only: screenshots and the self test start from the defaults), then the
+        // command line's for this run.
+        std::unique_ptr<PrefsFile> prefs;
+        if (!automated && o.settings_file) {
+            prefs = std::make_unique<PrefsFile>(default_prefs_path());
+            if (prefs->path().empty()) {
+                app.log("settings: no configuration directory (APPDATA / HOME unset); not saved");
+                prefs.reset();
+            } else if (!prefs->load(ts)) {
+                app.log("settings: cannot read " + FileDialog::to_utf8(prefs->path()) + "; using the defaults");
+            } else {
+                app.log("settings: " + FileDialog::to_utf8(prefs->path()));
+            }
+        }
+        if (o.have_max_depth) ts.max_depth_shown = o.max_depth;
+        if (o.have_time_axis) ts.time_axis = o.time_axis;
+        if (prefs) prefs->start(ts);
         glfwSetDropCallback(window, drop_callback);
         glfwSetWindowContentScaleCallback(window, scale_callback);
         for (const auto& f : o.open) app.open_file(f);
@@ -830,6 +858,15 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 render_frame(window, app, nullptr, nullptr);
+                if (prefs) {
+                    prefs->update(ts, monotonic_ns());
+                    if (std::string err = prefs->take_error(); !err.empty()) app.log("settings: " + err);
+                }
+            }
+            if (prefs) {
+                prefs->flush();
+                if (std::string err = prefs->take_error(); !err.empty())
+                    std::fprintf(stderr, "settings: %s\n", err.c_str());
             }
         }
         g_app = nullptr;

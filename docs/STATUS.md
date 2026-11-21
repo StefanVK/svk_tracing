@@ -139,7 +139,9 @@ Final tree = the working tree after both fix rounds (79 files), committed unchan
     container runs (one emit of 8.76 ms against the 5 ms gate; 30 isolated reruns passed) and
     once in 2026-11-17's container run (10.7 ms), and in 2026-11-21's g++ container runs: 6.30 ms
     in one, and an `svkt_client_pool_tests` failure whose output was not kept in another, both
-    while the host was compiling (2 of 3 g++ runs; the clang runs of the same trees passed); it
+    while the host was compiling (2 of 3 g++ runs; the clang runs of the same trees passed); and
+    7.97 ms in the g++ 13 run of the viewer-settings change (host not compiling; g++ 14 and
+    clang 18 runs right after passed; 5 isolated reruns: max 55-154 us); it
     has not failed in the hosted-runner runs;
     (b) `svkt_switch_latency --seconds 20 --hold-ms 50 --hogs 4 --cpus 4 --oncpu`: in the
     container the worst > 1 ms event had 2.3-8.1 ms on-CPU in 4 of 5 runs, on WSL (g++-11, same
@@ -543,6 +545,31 @@ and 24 of 25 tests passed, the failure being `reader_cli_smoke`, since fixed, se
 log).
 
 ## 6. Change log, newest first
+
+### 2026-11-21: viewer settings persist; flow point names over the selection and on a hovered flow
+
+* Requested: the names next to flow points (suspend, resume, ...) were hidden under the
+  pulsing selection outline; a hovered flow should always show its names; and the *Flow point
+  names* setting (like every View setting) was lost at each start.
+* **Drawing order:** `draw_flow_chain` queues the labels; `draw_flow_labels` draws them after
+  `draw_selection` (over the selection outline, the panel-hover ring and the reveal ring).
+* **Hovered flow:** the emphasized flow (hovered in a panel or at a point, or just shown by
+  double-click) has its names with the setting off, in its steady colour (the low end of the
+  pulse was too dark to read on the plate).
+* **Settings file** (`viewer/src/prefs.cpp`, new): `TimelineSettings` (View toggles, time axis,
+  View > Settings' display values) in `%APPDATA%\svkt\viewer.ini` / `~/.config/svkt/viewer.ini`,
+  read at startup, rewritten at most once a second while settings change and at exit. Only
+  fields changed in the UI are written back (a `--max-depth` / `--time-axis` value is for that
+  run); unknown keys are kept. Screenshot and selftest runs do not use it; `--no-settings`.
+  Not persisted: window size, panels, label column width, track filter, budgets.
+* Tests: `settings file: format, parse, ...` and `settings file: saves what the user changes,
+  ...` in `test_viewer.cpp`; the flow point names UI test checks a hovered flow's names with the
+  setting off.
+* Verified: Windows (MSVC 19.52) viewer warning-clean, `svkt_viewer_tests` 45/45; screenshots
+  of an `svkt_example_coroutines` trace (names over the selection; a hovered flow's names with
+  the setting off). Docker `docker/ci.sh`: g++ 14 and clang 18 `CI OK`; g++ 13 warning-clean,
+  24/25 with the R2 pool timing test failing (7.97 ms, open item 12; 5 isolated reruns pass),
+  its viewer tests passed. Not checked: an interactive run reading and writing the real file.
 
 ### 2026-11-21: flow point names of an application's own (`SVKT_FLOW_*_N`, `SVKT_NOTE_WAKE`)
 
@@ -1098,11 +1125,11 @@ Second fix round (every re-review finding; patches applied after the first merge
 * Arrange: hide the unrelated tracks while arranged (partly: "only these"); keep the arrangement
   in sync with the selection (an option); order processes too.
 * Wall clock: wall clock in the timeline's zone hover tooltips; per-tick
-  wall-clock offsets so a step inside the view bends the ruler; persisting the time-axis choice.
+  wall-clock offsets so a step inside the view bends the ruler.
 * Find: instants and messages by argument (zones only so far); a name-only search from "Find all
   with this name" while *args* is on (it also lists zones holding the name in an argument).
-* Track filter: persisting the filter and the label column width (the viewer has no settings file
-  yet); grouping thread names
+* Track filter: persisting the filter and the label column width (the settings file holds the
+  View settings only); grouping thread names
   by pattern (`worker_2`, `worker_4` -> `worker_#`); a zone-name / duration / level filter that
   dims zones; Statistics and Find restricted to shown tracks; layout cost with ~100k tracks while
   a name is hidden is O(tracks).

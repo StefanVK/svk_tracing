@@ -65,6 +65,7 @@ add_library(svkt_viewer_lib STATIC
   src/format.cpp
   src/jobs.cpp
   src/png.cpp
+  src/prefs.cpp
   src/synth.cpp
   src/timeline.cpp
   src/timeline_draw.cpp

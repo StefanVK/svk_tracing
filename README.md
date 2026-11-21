@@ -212,7 +212,7 @@ keys and values (`camera=left`). In the bottom panels every name that stands for
 points, related zones, Find results, the selected zone's name) marks that zone in the timeline while
 hovered; double-click shows it there without changing the selection, right-click opens the zone menu.
 Double-click a flow's header in Selection > Flows to bring both its ends into view. Flow points recorded with a name
-(coroutines: create, await, suspend, wake, done, resume) show it there, and with *View > Flow point names* (N) next to the points in the timeline. The selection
+(coroutines: create, await, suspend, wake, done, resume) show it there and next to the points of a hovered flow in the timeline (with *View > Flow point names* (N): of every flow drawn). The selection
 and what is under the mouse pulse (*View > Animate highlights* turns that off). The Selection panel counts
 the zones preceding / following the selected one (through nesting and flow arrows) and
 highlights them; *arrange tracks* (R) moves their threads and fibers to the top of the
@@ -227,7 +227,9 @@ the mouse on any time in the bottom panels (flow points, related zones, Messages
 from the producers' clock samples: approximate (as good as that machine's clock), while
 times between events stay exact. The Sources panel shows each
 connection's rate, queue, drops and clock alignment and can ask a producer to save a
-snapshot on its side ("save on producer").
+snapshot on its side ("save on producer"). The View menu's settings and those in *View > Settings*
+(except the budgets) are remembered between runs, in `%APPDATA%\svkt\viewer.ini` (Windows) or
+`~/.config/svkt/viewer.ini`; `--no-settings` starts from the defaults without touching it.
 
 ### Capture, inspect, convert (CLI)
 

@@ -1508,6 +1508,12 @@ TEST_CASE("headless UI: flow point names next to the points (N) and in the Flows
     for (int i = 0; i < 5; ++i) frame(app);
     REQUIRE(tl.stats().flows == 2);  // the selection's flow
     CHECK(tl.stats().flow_labels == 0);
+    // Off, but a flow hovered (here in a panel): its names are drawn, the selection's flow still has none.
+    tl.hover_flow(G);
+    frame(app);
+    CHECK(tl.stats().flow_labels == 2);
+    frame(app);
+    CHECK(tl.stats().flow_labels == 0);
     // On: the two named points of the selection's flow; with all flows in view, G's two as well.
     key(app, ImGuiKey_N);
     for (int i = 0; i < 3; ++i) frame(app);

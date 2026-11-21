@@ -1264,7 +1264,7 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   rectangle is taken out of the child's content size again (it sits at the visible
   part, so the content could otherwise never shrink below the scroll position). The
   width follows the mouse from where the divider was grabbed, not the mouse movement,
-  so it does not drift at a limit. Not persisted (no settings file yet). Zoom (wheel and W/S around cursor; a wheel notch is
+  so it does not drift at a limit. Not persisted (the settings file holds the View settings only). Zoom (wheel and W/S around cursor; a wheel notch is
   a 0.85x span step animated over ~125 ms, notches during it compound onto its target), pan (drag),
   range select (measurement + range statistics; "Zoom to range", Z, zooms onto it),
   "follow live", double-click to zoom to zone, per-process time offset adjustment.
@@ -1355,7 +1355,8 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   (PROTOCOL 5.4; the coroutine support's `create`, `await`, `suspend`, `wake`, `done`,
   `resume`) shows it in the Selection panel's Flows list, in a column after the phase
   (tooltip: what the coroutine names mean), and, when switched on, next to the point in
-  the timeline for every flow drawn: small text in the flow's colour on a dark plate,
+  the timeline for every flow drawn (when off, still for the emphasized flow: hovered in
+  a panel or at a point, or just shown), on top of the selection mark: small text in the flow's colour on a dark plate,
   above the point for a begin or step and below it for an end (the end of one flow
   and the begin of the next are often a few pixels apart in one zone). Points on
   screen only; no placement beyond that, so labels of points at the same place
@@ -1564,6 +1565,19 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   the view to them, `--arrange` arranges their tracks, `--time-axis local` labels the
   ruler with the wall clock).
   `--demo` streams realtime synthetic data. Automated modes never enable discovery.
+* Settings file (`prefs.cpp`): the View menu's toggles (all flows in view, flow point
+  names, hide idle tracks, show empty tracks, fiber slices on threads, animate
+  highlights), the time axis and View > Settings' merge width, fiber-group expansion,
+  max depth and max flows (all of `TimelineSettings`) persist in
+  `%APPDATA%\svkt\viewer.ini` on Windows, `$XDG_CONFIG_HOME/svkt/viewer.ini` or
+  `~/.config/svkt/viewer.ini` elsewhere: `key=value` lines, read at startup, rewritten
+  (temporary file + rename) at most once a second while settings change and at exit.
+  Only the fields changed in the UI are written back, so a command-line value for one
+  run (`--max-depth`, `--time-axis`) is not saved unless changed afterwards; keys this
+  version does not know are kept; malformed values are skipped, numbers clamped.
+  `--screenshot` and `--selftest` neither read nor write it (reproducible output);
+  `--no-settings` turns it off for an interactive run. Not persisted: window size, panel
+  layout, label column width, track filter, ingest and memory budgets.
 * Layout of the code: `svkt_viewer_lib` (all UI logic, no GL/GLFW, unit-tested
   headless with injected input), `svkt_viewer` (GLFW/GL3 shell). Interactive mode
   joins the discovery multicast group on 0.0.0.0:47473 (Windows Firewall may ask

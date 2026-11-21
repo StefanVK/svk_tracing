@@ -322,6 +322,7 @@ void Timeline::draw(const ImVec2& size) {
     draw_flows(dl, content_top_screen_);
     draw_related(dl, content_top_screen_);  // after draw_flows: it resets the per-frame chain build budget
     draw_selection(dl, content_top_screen_, clip_y0, clip_y1);
+    draw_flow_labels(dl);  // over the selection mark
     // Cursor line.
     if (mouse_x_ >= area_x0_ && mouse_x_ < area_x1)
         dl->AddLine(ImVec2(mouse_x_, clip_y0), ImVec2(mouse_x_, clip_y1), IM_COL32(255, 255, 255, 60));
@@ -1727,7 +1728,8 @@ void Timeline::draw_flow_chain(ImDrawList* dl, uint64_t id, float content_top, b
     // with the selection: its colour on the full brightness wave, and its width swelling with it (flow colours are
     // light already: brightness alone hardly shows on them). The other highlighted flows (the selection's or a
     // hovered zone's) stay steady.
-    uint32_t rgb = hash_color(id, 0.55, 1.0);
+    const uint32_t base_rgb = hash_color(id, 0.55, 1.0);
+    uint32_t rgb = base_rgb;
     float th = highlight ? 2.2f : 1.2f;
     if (emphasis) {
         rgb = pulse_rgb(rgb, glow_);
@@ -1800,25 +1802,38 @@ void Timeline::draw_flow_chain(ImDrawList* dl, uint64_t id, float content_top, b
         if (p.bound) dl->AddCircleFilled(ImVec2(p.x, p.y), emphasis ? 4.0f : highlight ? 3.0f : 2.0f, col);
         else dl->AddCircle(ImVec2(p.x, p.y), 4.0f, col, 0, 1.5f);  // no zone at this point
     }
-    // Flow labels: the name of each point on a dark plate, in the flow's colour. A begin or step has it above the
-    // point, an end below: the end of one flow and the begin of the next are often a few pixels apart in one zone
-    // ("resume" of a coroutine, then "await").
-    if (settings.flow_labels) {
-        ImFont* font = ImGui::GetFont();
-        const float fs = std::round(ImGui::GetFontSize() * 0.85f);
-        const ImU32 plate = IM_COL32(16, 18, 24, highlight ? 225 : 170);
+    // Flow labels: queued, drawn by draw_flow_labels on top of the selection mark. The emphasized flow (hovered in a
+    // panel or at a point, or just shown) has them even with the setting off, in its steady colour (the low end of
+    // the pulse is too dark to read on the plate).
+    if (settings.flow_labels || emphasis) {
+        const ImU32 label_col = emphasis ? col32(base_rgb, 255) : col;
         for (const P& p : pts) {
             if (!p.ok || !p.name) continue;
             if (p.x < area_x0_ || p.x > area_x0_ + area_w_ || p.y < view_top || p.y > view_bottom) continue;
-            const std::string_view s = m_.str(p.name);
-            if (s.empty()) continue;
-            const ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, s.data(), s.data() + s.size());
-            const float tx = p.x + 6, ty = p.phase == uint8_t(proto::FlowPhase::End) ? p.y + 4 : p.y - 4 - ts.y;
-            dl->AddRectFilled(ImVec2(tx - 3, ty - 1), ImVec2(tx + ts.x + 3, ty + ts.y + 1), plate, 3.0f);
-            dl->AddText(font, fs, ImVec2(tx, ty), col, s.data(), s.data() + s.size());
-            ++stats_.flow_labels;
+            if (flow_labels_.size() >= 4096) break;
+            flow_labels_.push_back(
+                FlowLabel{p.x, p.y, p.name, label_col, p.phase == uint8_t(proto::FlowPhase::End), highlight});
         }
     }
+}
+
+void Timeline::draw_flow_labels(ImDrawList* dl) {
+    // The name of each point on a dark plate, in the flow's colour. A begin or step has it above the point, an end
+    // below: the end of one flow and the begin of the next are often a few pixels apart in one zone ("resume" of a
+    // coroutine, then "await").
+    ImFont* font = ImGui::GetFont();
+    const float fs = std::round(ImGui::GetFontSize() * 0.85f);
+    for (const FlowLabel& l : flow_labels_) {
+        const std::string_view s = m_.str(l.name);
+        if (s.empty()) continue;
+        const ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, s.data(), s.data() + s.size());
+        const float tx = l.x + 6, ty = l.below ? l.y + 4 : l.y - 4 - ts.y;
+        const ImU32 plate = IM_COL32(16, 18, 24, l.highlight ? 225 : 170);
+        dl->AddRectFilled(ImVec2(tx - 3, ty - 1), ImVec2(tx + ts.x + 3, ty + ts.y + 1), plate, 3.0f);
+        dl->AddText(font, fs, ImVec2(tx, ty), l.col, s.data(), s.data() + s.size());
+        ++stats_.flow_labels;
+    }
+    flow_labels_.clear();
 }
 
 void Timeline::draw_related(ImDrawList* dl, float content_top) {

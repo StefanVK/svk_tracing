@@ -54,6 +54,9 @@ struct TimelineSettings {
     uint32_t fiber_group_auto_open = 4;
     uint32_t max_flows_in_view = 400;
     uint32_t max_depth_shown = 0;  // 0 = all depths; otherwise deeper rows of a track are hidden ("+N" on its label)
+
+    // (Persisted between runs by prefs.cpp: a new field needs its entry there.)
+    bool operator==(const TimelineSettings&) const = default;
 };
 
 // What the mouse is over (filled while drawing, used for tooltips and clicks).
@@ -462,6 +465,16 @@ private:
     void draw_selection(ImDrawList* dl, float content_top, float clip_y0, float clip_y1);
     void sync_related();  // a new selection stops the searches (the highlighted directions restart)
     void draw_flow_chain(ImDrawList* dl, uint64_t id, float content_top, bool highlight, bool emphasis = false);
+    // Flow point names, queued by draw_flow_chain and drawn after the selection mark, so that its outline does not
+    // cover them (in chain order: a later chain's labels stay on top, as its links do).
+    struct FlowLabel {
+        float x, y;
+        uint32_t name;
+        ImU32 col;
+        bool below, highlight;
+    };
+    std::vector<FlowLabel> flow_labels_;
+    void draw_flow_labels(ImDrawList* dl);
     void draw_zone_box(ImDrawList* dl, const reader::Zone& z, uint32_t track, int32_t lane_id, float xa, float xb,
                        float y, bool open_zone);
     void draw_tooltip();

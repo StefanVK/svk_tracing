@@ -1,0 +1,224 @@
+#include "prefs.hpp"
+
+#include "file_dialog.hpp"
+
+#include <algorithm>
+#include <charconv>
+#include <cmath>
+#include <cstdlib>
+#include <fstream>
+#include <iterator>
+#include <system_error>
+#include <utility>
+
+namespace svkt::viewer {
+
+namespace {
+
+// One persisted field: its key, its value as text, and the parse of that text (false: malformed, s unchanged).
+struct Field {
+    const char* key;
+    std::string (*get)(const TimelineSettings&);
+    bool (*set)(TimelineSettings&, std::string_view);
+};
+
+template <bool TimelineSettings::* M>
+constexpr Field bool_field(const char* key) {
+    return {key, [](const TimelineSettings& s) { return std::string(s.*M ? "1" : "0"); },
+            [](TimelineSettings& s, std::string_view v) {
+                if (v == "1" || v == "true") s.*M = true;
+                else if (v == "0" || v == "false") s.*M = false;
+                else return false;
+                return true;
+            }};
+}
+
+template <uint32_t TimelineSettings::* M, uint32_t Lo, uint32_t Hi>
+constexpr Field u32_field(const char* key) {
+    return {key, [](const TimelineSettings& s) { return std::to_string(s.*M); },
+            [](TimelineSettings& s, std::string_view v) {
+                uint64_t u = 0;
+                const auto r = std::from_chars(v.data(), v.data() + v.size(), u);
+                if (r.ec == std::errc::result_out_of_range) u = Hi;
+                else if (r.ec != std::errc() || r.ptr != v.data() + v.size()) return false;
+                s.*M = uint32_t(std::clamp<uint64_t>(u, Lo, Hi));
+                return true;
+            }};
+}
+
+std::string_view axis_name(TimeAxis a) {
+    switch (a) {
+        case TimeAxis::LocalTime: return "local";
+        case TimeAxis::Utc: return "utc";
+        case TimeAxis::Relative: break;
+    }
+    return "seconds";
+}
+
+// Keys as the command line and the menus name them; ranges as the Settings window's (wider where Ctrl+click typing
+// can go beyond a slider's end).
+const Field kFields[] = {
+    bool_field<&TimelineSettings::flow_labels>("flow_names"),
+    bool_field<&TimelineSettings::all_flows_in_view>("all_flows_in_view"),
+    bool_field<&TimelineSettings::hide_idle_tracks>("hide_idle_tracks"),
+    bool_field<&TimelineSettings::show_empty_tracks>("show_empty_tracks"),
+    bool_field<&TimelineSettings::show_fiber_slices>("fiber_slices_on_threads"),
+    bool_field<&TimelineSettings::animate_highlights>("animate_highlights"),
+    {"time_axis", [](const TimelineSettings& s) { return std::string(axis_name(s.time_axis)); },
+     [](TimelineSettings& s, std::string_view v) {
+         for (TimeAxis a : {TimeAxis::Relative, TimeAxis::LocalTime, TimeAxis::Utc})
+             if (v == axis_name(a)) {
+                 s.time_axis = a;
+                 return true;
+             }
+         return false;
+     }},
+    {"merge_zones_below_px",
+     [](const TimelineSettings& s) {
+         char buf[32];
+         const auto r = std::to_chars(buf, buf + sizeof buf, s.lod_px);
+         return std::string(buf, r.ptr);
+     },
+     [](TimelineSettings& s, std::string_view v) {
+         float f = 0;
+         const auto r = std::from_chars(v.data(), v.data() + v.size(), f);
+         if (r.ec != std::errc() || r.ptr != v.data() + v.size() || !std::isfinite(f)) return false;
+         s.lod_px = std::clamp(f, 1.0f, 6.0f);
+         return true;
+     }},
+    u32_field<&TimelineSettings::fiber_group_auto_open, 0, 1000000>("expand_fiber_groups_up_to"),
+    u32_field<&TimelineSettings::max_depth_shown, 0, 4096>("max_depth_shown"),
+    u32_field<&TimelineSettings::max_flows_in_view, 10, 1000000>("max_flows_in_view"),
+};
+
+std::string_view trim(std::string_view s) {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r')) s.remove_suffix(1);
+    return s;
+}
+
+}  // namespace
+
+std::filesystem::path default_prefs_path() {
+#ifdef _WIN32
+    const wchar_t* appdata = _wgetenv(L"APPDATA");
+    if (!appdata || !*appdata) return {};
+    return std::filesystem::path(appdata) / L"svkt" / L"viewer.ini";
+#else
+    if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && *xdg == '/')
+        return std::filesystem::path(xdg) / "svkt" / "viewer.ini";
+    const char* home = std::getenv("HOME");
+    if (!home || !*home) return {};
+    return std::filesystem::path(home) / ".config" / "svkt" / "viewer.ini";
+#endif
+}
+
+std::string format_prefs(const TimelineSettings& s) {
+    std::string out;
+    for (const Field& f : kFields) {
+        out += f.key;
+        out += '=';
+        out += f.get(s);
+        out += '\n';
+    }
+    return out;
+}
+
+size_t parse_prefs(std::string_view text, TimelineSettings& s, std::string* unknown) {
+    size_t applied = 0;
+    while (!text.empty()) {
+        const size_t nl = text.find('\n');
+        const std::string_view line = trim(text.substr(0, nl));
+        text = nl == std::string_view::npos ? std::string_view() : text.substr(nl + 1);
+        if (line.empty() || line.front() == '#') continue;
+        const size_t eq = line.find('=');
+        if (eq == std::string_view::npos) continue;
+        const std::string_view key = trim(line.substr(0, eq)), value = trim(line.substr(eq + 1));
+        const auto it =
+            std::find_if(std::begin(kFields), std::end(kFields), [&](const Field& f) { return key == f.key; });
+        if (it == std::end(kFields)) {
+            if (unknown && !key.empty()) {
+                *unknown += line;
+                *unknown += '\n';
+            }
+            continue;
+        }
+        if (it->set(s, value)) ++applied;
+    }
+    return applied;
+}
+
+bool PrefsFile::load(TimelineSettings& s) {
+    std::error_code ec;
+    if (path_.empty() || !std::filesystem::exists(path_, ec)) {
+        saved_ = s;
+        return true;
+    }
+    saved_ = s;
+    std::ifstream in(path_, std::ios::binary);
+    if (!in) return false;
+    constexpr size_t kMax = 64 * 1024;  // a settings file is a few hundred bytes
+    std::string text(kMax, '\0');
+    in.read(text.data(), std::streamsize(kMax));  // a short read sets eof / fail, not bad
+    if (in.bad()) return false;
+    text.resize(size_t(in.gcount()));
+    unknown_.clear();
+    parse_prefs(text, s, &unknown_);
+    saved_ = s;
+    return true;
+}
+
+void PrefsFile::start(const TimelineSettings& s) { seen_ = s; }
+
+void PrefsFile::update(const TimelineSettings& s, uint64_t now_ns) {
+    if (!(s == seen_)) {
+        for (const Field& f : kFields) {
+            const std::string v = f.get(s);
+            if (v != f.get(seen_)) f.set(saved_, v);
+        }
+        seen_ = s;
+        dirty_ = true;
+    }
+    if (dirty_ && now_ns - last_write_ns_ >= 1000000000ull) {
+        last_write_ns_ = now_ns;
+        write();
+    }
+}
+
+void PrefsFile::flush() {
+    if (dirty_) write();
+}
+
+std::string PrefsFile::take_error() { return std::exchange(error_, std::string()); }
+
+bool PrefsFile::write() {
+    // A failed write is not retried until the next change (no attempt every second).
+    dirty_ = false;
+    if (path_.empty()) return false;
+    std::error_code ec;
+    std::filesystem::create_directories(path_.parent_path(), ec);
+    // Written next to it and renamed over it, so that a crash or a full disk never leaves half a file.
+    std::filesystem::path tmp = path_;
+    tmp += ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        out << "# svkt_viewer settings: rewritten by the viewer when a setting changes\n"
+            << format_prefs(saved_) << unknown_;
+        out.flush();
+        if (!out) {
+            error_ = "cannot write " + FileDialog::to_utf8(tmp);
+            std::filesystem::remove(tmp, ec);
+            return false;
+        }
+    }
+    std::filesystem::rename(tmp, path_, ec);
+    if (ec) {
+        error_ = "cannot replace " + FileDialog::to_utf8(path_) + ": " + ec.message();
+        std::filesystem::remove(tmp, ec);
+        return false;
+    }
+    error_.clear();
+    return true;
+}
+
+}  // namespace svkt::viewer

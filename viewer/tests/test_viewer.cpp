@@ -7,6 +7,7 @@
 #include "format.hpp"
 #include "jobs.hpp"
 #include "png.hpp"
+#include "prefs.hpp"
 #include "synth.hpp"
 #include "timeline.hpp"
 #include "timeline_util.hpp"
@@ -19,8 +20,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <set>
+#include <string>
 
 using namespace svkt::viewer;
 using namespace svkt::reader;
@@ -782,4 +787,108 @@ TEST_CASE("statistics data version follows process time offsets") {
     params.t1 = L.m.timeline_last();
     job.start(L.m, params);
     CHECK(job.data_version() == v0);
+}
+
+TEST_CASE("settings file: format, parse, malformed lines, unknown keys") {
+    TimelineSettings s;
+    s.flow_labels = true;
+    s.hide_idle_tracks = false;
+    s.time_axis = TimeAxis::Utc;
+    s.lod_px = 3.5f;
+    s.max_depth_shown = 7;
+    TimelineSettings r;
+    CHECK(parse_prefs(format_prefs(s), r) == 11);  // every field
+    CHECK(r == s);
+
+    // CRLF, blanks, comments, spaces around '=': read. Malformed values keep the default; numbers are clamped.
+    TimelineSettings d;
+    std::string unknown;
+    const size_t n = parse_prefs(
+        "# comment\r\n\r\n  flow_names = 1 \r\n"
+        "animate_highlights=maybe\n"
+        "time_axis=mars\n"
+        "max_depth_shown=-3\n"
+        "max_flows_in_view=99999999999999999999999\n"
+        "merge_zones_below_px=nan\n"
+        "expand_fiber_groups_up_to=2\n"
+        "no equals sign\n"
+        "future_key=42\n",
+        d, &unknown);
+    CHECK(n == 3);
+    CHECK(d.flow_labels);
+    CHECK(d.animate_highlights == TimelineSettings{}.animate_highlights);
+    CHECK(d.time_axis == TimeAxis::Relative);
+    CHECK(d.max_depth_shown == 0);
+    CHECK(d.max_flows_in_view == 1000000);
+    CHECK(d.lod_px == TimelineSettings{}.lod_px);
+    CHECK(d.fiber_group_auto_open == 2);
+    CHECK(unknown == "future_key=42\n");
+    TimelineSettings big;
+    CHECK(parse_prefs("merge_zones_below_px=100", big) == 1);
+    CHECK(big.lod_px == 6.0f);
+}
+
+TEST_CASE("settings file: saves what the user changes, not the command line's values; keeps unknown keys") {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / ("svkt_viewer_prefs_" + std::to_string(current_pid()));
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    const fs::path path = dir / "sub" / "viewer.ini";  // the directory is created on the first write
+    auto read_all = [&] {
+        std::ifstream in(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    };
+    {
+        // No file: the defaults; nothing written until something changes.
+        PrefsFile p(path);
+        TimelineSettings s;
+        CHECK(p.load(s));
+        CHECK(s == TimelineSettings{});
+        p.start(s);
+        p.update(s, 5000000000ull);
+        p.flush();
+        CHECK_FALSE(fs::exists(path));
+        // A change is written (at most once a second; flush writes the rest).
+        s.flow_labels = true;
+        p.update(s, 6000000000ull);
+        CHECK(fs::exists(path));
+        CHECK(p.take_error().empty());
+        s.lod_px = 4.0f;
+        p.update(s, 6100000000ull);
+        TimelineSettings f;
+        parse_prefs(read_all(), f);
+        CHECK(f.flow_labels);
+        CHECK(f.lod_px == TimelineSettings{}.lod_px);  // not yet
+        p.flush();
+        parse_prefs(read_all(), f);
+        CHECK(f.lod_px == 4.0f);
+    }
+    {
+        std::ofstream(path, std::ios::binary | std::ios::app) << "future_key=42\n";
+        // Next run: loaded; a command-line override (max depth 3) is not saved, a change in the UI is.
+        PrefsFile p(path);
+        TimelineSettings s;
+        CHECK(p.load(s));
+        CHECK(s.flow_labels);
+        CHECK(s.lod_px == 4.0f);
+        s.max_depth_shown = 3;  // --max-depth 3
+        p.start(s);
+        s.animate_highlights = false;
+        p.update(s, 1000000000ull);
+        p.flush();
+        TimelineSettings f;
+        std::string unknown;
+        parse_prefs(read_all(), f, &unknown);
+        CHECK(f.flow_labels);
+        CHECK_FALSE(f.animate_highlights);
+        CHECK(f.max_depth_shown == 0);
+        CHECK(unknown == "future_key=42\n");
+        // Changed in the UI after all: saved.
+        s.max_depth_shown = 5;
+        p.update(s, 3000000000ull);
+        parse_prefs(read_all(), f);
+        CHECK(f.max_depth_shown == 5);
+    }
+    CHECK_FALSE(fs::exists(fs::path(path) += ".tmp"));
+    fs::remove_all(dir, ec);
 }
