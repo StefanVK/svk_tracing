@@ -165,6 +165,7 @@ const Field kFields[] = {
          return true;
      }},
     list_field<&TimelineSettings::hidden_counters>("hidden_counters"),
+    list_field<&TimelineSettings::remote_hosts>("remote_hosts"),
     // Read only: counter plots pinned in all processes, from before threads and fiber groups could be pinned too.
     // Taken over into "pinned" (after its entries, unless there already); the next write has only "pinned".
     {"pinned_counters", nullptr,

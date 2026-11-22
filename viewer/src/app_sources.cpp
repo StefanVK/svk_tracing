@@ -42,15 +42,13 @@ bool App::open_file(const std::string& path) {
 }
 
 bool App::connect(const std::string& endpoint) {
-    std::string host;
-    uint16_t port = 0;
-    if (!parse_host_port(endpoint, host, port)) {
-        log("invalid endpoint '" + endpoint + "' (expected host[:port])");
+    ConnectionOptions o;
+    std::string err;
+    if (!parse_endpoint(endpoint, o, &err)) {
+        log("invalid endpoint '" + endpoint + "': " + err);
         return false;
     }
-    ConnectionOptions o;
-    o.host = host;
-    o.port = port;
+    if (o.via_ssh) add_remote_host(o.ssh.url());
     auto conn = std::make_shared<Connection>(o);
     if (!conn->start()) {
         log("cannot start connection to " + endpoint);
@@ -65,6 +63,76 @@ bool App::connect(const std::string& endpoint) {
     log("connecting to " + conn->endpoint());
     if (!timeline_.user_navigated()) timeline_.follow_live = true;
     return true;
+}
+
+bool App::add_remote_host(const std::string& url) {
+    SshTarget t;
+    uint16_t port = 0;
+    std::string err;
+    if (!parse_ssh_endpoint(url, t, port, &err)) {
+        log("invalid remote host '" + url + "': " + err);
+        return false;
+    }
+    // The settings' list is what counts (and what is saved); sync_remote_hosts follows it.
+    std::vector<std::string>& hosts = timeline_.settings.remote_hosts;
+    const std::string u = t.url();
+    if (std::find(hosts.begin(), hosts.end(), u) == hosts.end()) {
+        hosts.push_back(u);
+        log("remote host " + u + " added");
+    }
+    return true;
+}
+
+void App::remove_remote_host(const std::string& url) {
+    std::vector<std::string>& hosts = timeline_.settings.remote_hosts;
+    hosts.erase(std::remove(hosts.begin(), hosts.end(), url), hosts.end());
+}
+
+bool App::connect_or_add(const std::string& typed) {
+    const size_t b = typed.find_first_not_of(" \t"), e = typed.find_last_not_of(" \t");
+    const std::string text = b == std::string::npos ? std::string() : typed.substr(b, e - b + 1);
+    SshTarget t;
+    uint16_t port = 0;
+    if (is_ssh_endpoint(text) && parse_ssh_endpoint(text, t, port) && port == 0) return add_remote_host(t.url());
+    return connect(text);  // (reports a malformed address)
+}
+
+void App::sync_remote_hosts() {
+    std::vector<std::string>& hosts = timeline_.settings.remote_hosts;
+    const bool same = hosts.size() == remote_hosts_.size() &&
+                      std::equal(hosts.begin(), hosts.end(), remote_hosts_.begin(),
+                                 [](const std::string& u, const RemoteHostUi& h) { return u == h.url; });
+    if (same) return;
+    // An entry names a machine. One that also names a producer's port (a settings file edited by hand) is reduced to
+    // its host, and each host is kept once; the tidied list is what gets saved.
+    std::vector<std::string> tidy;
+    for (const std::string& u : hosts) {
+        SshTarget t;
+        uint16_t port = 0;
+        std::string v = parse_ssh_endpoint(u, t, port) ? t.url() : u;
+        if (std::find(tidy.begin(), tidy.end(), v) == tidy.end()) tidy.push_back(std::move(v));
+    }
+    if (tidy != hosts) hosts = std::move(tidy);
+    std::vector<RemoteHostUi> next;
+    for (const std::string& u : hosts) {
+        const auto old =
+            std::find_if(remote_hosts_.begin(), remote_hosts_.end(), [&](const RemoteHostUi& h) { return h.url == u; });
+        if (old != remote_hosts_.end()) {
+            next.push_back(std::move(*old));
+            old->url.clear();  // (taken: its moved-from text must not match a later entry)
+            continue;
+        }
+        RemoteHostUi h;
+        uint16_t port = 0;
+        // (An entry that does not parse is shown, and never passed to ssh.)
+        if (parse_ssh_endpoint(u, h.target, port) && opt_.remote_listing) {
+            h.listing = std::make_unique<SshDiscovery>(h.target);
+            h.listing->start();
+        }
+        h.url = u;
+        next.push_back(std::move(h));
+    }
+    remote_hosts_ = std::move(next);  // (the listings of removed hosts end here)
 }
 
 void App::add_synthetic(const SynthOptions& o) {
@@ -97,6 +165,7 @@ uint64_t App::stream_events(const SourceInfo& si) const {
 
 void App::pump_sources() {
     const uint64_t now = monotonic_ns();
+    sync_remote_hosts();
     // Synthetic generators: batch mode produces a slice per frame (about 3 ms of work), realtime mode everything
     // up to "now".
     for (SynthUi& s : synths_) {
@@ -143,13 +212,40 @@ void App::pump_sources() {
 // ---------------------------------------------------------------------------------------------------------------
 // Sources panel
 // ---------------------------------------------------------------------------------------------------------------
+void App::draw_producer_row(const Announcement& ann, const std::string& endpoint, const char* via) {
+    bool connected = false;
+    for (const auto& s : sessions_) {
+        const ConnState st = s.conn->status().state;
+        if (s.endpoint == endpoint && st != ConnState::Closed && st != ConnState::Failed) connected = true;
+    }
+    ImGui::BeginDisabled(connected);
+    if (ImGui::SmallButton(connected ? "connected" : "connect")) connect(endpoint);
+    ImGui::EndDisabled();
+    ImGui::SetItemTooltip(connected  ? "Already connected: see Live sessions below."
+                          : ann.busy ? "Connect and stream its data live. It is busy: another viewer is connected,\n"
+                                       "so this connection is refused unless that viewer has gone silent."
+                                     : "Connect and stream its data live (recorded history first).");
+    ImGui::SameLine();
+    text_tip(nullptr, "%s", ann.process_name.c_str());
+    ImGui::SameLine();
+    // (Under a remote host the port is enough: the host is the line above, and the panel is narrow.)
+    if (is_ssh_endpoint(endpoint))
+        ImGui::TextDisabled("pid %u  port %u%s", ann.pid, ann.tcp_port, ann.busy ? "  (busy)" : "");
+    else ImGui::TextDisabled("pid %u  %s%s", ann.pid, endpoint.c_str(), ann.busy ? "  (busy)" : "");
+    if (ImGui::IsItemHovered())  // (with the pid and address: the panel may cut the line off)
+        ImGui::SetTooltip("pid %u  %s\nhost %s\ninstance %016" PRIx64 "\nclock domain %s\nvia %s%s", ann.pid,
+                          endpoint.c_str(), ann.host_name.c_str(), ann.instance_id, ann.clock_domain_id.c_str(), via,
+                          ann.busy ? "\nbusy: another viewer is connected (a producer serves one at a time)" : "");
+}
+
 void App::draw_sources_panel() {
     const float fs = ImGui::GetFontSize();
     // ---- discovery ----
     const bool discovered_open = ImGui::CollapsingHeader("Discovered producers", ImGuiTreeNodeFlags_DefaultOpen);
     ImGui::SetItemTooltip(
-        "Traced processes announcing themselves on this machine (local registry) or on the network\n"
-        "(multicast). Connect to stream their trace data live.");
+        "Traced processes on this machine (local registry), those announcing themselves on the network\n"
+        "(multicast), and those of the remote hosts you added (listed over ssh). Connect to stream their\n"
+        "trace data live.");
     if (discovered_open) {
         if (!discovery_) {
             ImGui::TextDisabled("discovery disabled");
@@ -161,44 +257,77 @@ void App::draw_sources_panel() {
             for (size_t i = 0; i < list.size(); ++i) {
                 const ProducerInfo& p = list[i];
                 ImGui::PushID(static_cast<int>(i));
-                bool connected = false;
-                for (const auto& s : sessions_) {
-                    const ConnState st = s.conn->status().state;
-                    if (s.endpoint == p.endpoint() && st != ConnState::Closed && st != ConnState::Failed)
-                        connected = true;
-                }
-                ImGui::BeginDisabled(connected);
-                if (ImGui::SmallButton(connected ? "connected" : "connect")) connect(p.endpoint());
-                ImGui::EndDisabled();
-                ImGui::SetItemTooltip(
-                    connected    ? "Already connected: see Live sessions below."
-                    : p.ann.busy ? "Connect and stream its data live. It is busy: another viewer is connected,\n"
-                                   "so this connection is refused unless that viewer has gone silent."
-                                 : "Connect and stream its data live (recorded history first).");
-                ImGui::SameLine();
-                text_tip(nullptr, "%s", p.ann.process_name.c_str());
-                ImGui::SameLine();
-                ImGui::TextDisabled("pid %u  %s%s", p.ann.pid, p.endpoint().c_str(), p.ann.busy ? "  (busy)" : "");
-                if (ImGui::IsItemHovered())  // (with the pid and address: the panel may cut the line off)
-                    ImGui::SetTooltip(
-                        "pid %u  %s\nhost %s\ninstance %016" PRIx64 "\nclock domain %s\nvia %s%s%s", p.ann.pid,
-                        p.endpoint().c_str(), p.ann.host_name.c_str(), p.ann.instance_id, p.ann.clock_domain_id.c_str(),
-                        p.via_multicast ? "multicast " : "", p.via_registry ? "registry" : "",
-                        p.ann.busy ? "\nbusy: another viewer is connected (a producer serves one at a time)" : "");
+                draw_producer_row(p.ann, p.endpoint(),
+                                  p.via_multicast && p.via_registry ? "multicast registry"
+                                  : p.via_multicast                 ? "multicast"
+                                                                    : "registry");
                 ImGui::PopID();
             }
             const std::string err = discovery_->multicast_error();
             if (!err.empty()) text_disabled_tip(nullptr, "multicast: %s", err.c_str());
         }
+        // ---- remote hosts: their producers, listed over ssh ----
+        std::string forget;
+        for (size_t i = 0; i < remote_hosts_.size(); ++i) {
+            const RemoteHostUi& h = remote_hosts_[i];
+            ImGui::PushID(static_cast<int>(i) + 5000);
+            const SshDiscovery::Status st = h.listing ? h.listing->status() : SshDiscovery::Status{};
+            const std::vector<Announcement> list = h.listing ? h.listing->producers() : std::vector<Announcement>{};
+            const bool failed = h.listing && st.state == SshDiscovery::State::Failed;
+            ImGui::TextUnformatted(h.url.c_str());
+            const bool host_hovered = ImGui::IsItemHovered();
+            if (ImGui::BeginPopupContextItem("##host")) {
+                if (ImGui::MenuItem("Forget this host")) forget = h.url;
+                ImGui::EndPopup();
+            }
+            ImGui::SameLine();
+            if (!h.listing) ImGui::TextDisabled("not listed");
+            else if (failed) ImGui::TextColored(ImVec4(1, 0.5f, 0.5f, 1), "failed");
+            else if (st.listings == 0) ImGui::TextDisabled("logging in...");
+            else ImGui::TextDisabled("%zu producer%s", list.size(), list.size() == 1 ? "" : "s");
+            if (host_hovered || ImGui::IsItemHovered()) {
+                ImGui::SetTooltip(
+                    "A remote host: its traced processes are listed over ssh (its registry, read every %d s through\n"
+                    "one ssh login), and connecting to one opens an ssh tunnel to it. ssh runs without a terminal:\n"
+                    "the login must work without a password prompt (a key loaded in ssh-agent).\n"
+                    "%s%s\nRight-click to forget this host.",
+                    SshOptions{}.list_interval_s,
+                    !h.listing          ? "Not listed in this run."
+                    : failed            ? "Failed, trying again: "
+                    : st.listings == 0  ? "Logging in..."
+                    : st.system.empty() ? "Listed."
+                                        : "Listed; system: ",
+                    failed        ? st.error.c_str()
+                    : st.listings ? st.system.c_str()
+                                  : "");
+            }
+            if (failed) {
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 0.5f, 0.5f, 1));
+                ImGui::TextWrapped("%s", st.error.c_str());
+                ImGui::PopStyleColor();
+            }
+            for (size_t k = 0; k < list.size(); ++k) {
+                ImGui::PushID(static_cast<int>(k));
+                draw_producer_row(list[k], h.listing->endpoint(list[k]), "ssh");
+                ImGui::PopID();
+            }
+            ImGui::PopID();
+        }
+        if (!forget.empty()) remove_remote_host(forget);
         ImGui::SetNextItemWidth(-fs * 5.5f);
-        const bool enter = ImGui::InputTextWithHint("##endpoint", "host:port", connect_buf_, sizeof(connect_buf_),
-                                                    ImGuiInputTextFlags_EnterReturnsTrue);
+        const bool enter = ImGui::InputTextWithHint("##endpoint", "host:port or ssh://user@host", connect_buf_,
+                                                    sizeof(connect_buf_), ImGuiInputTextFlags_EnterReturnsTrue);
         ImGui::SetItemTooltip(
-            "Connect to a producer by address, e.g. one discovery does not find: host[:port] (default port %u).",
+            "host[:port] connects to a producer by address (default port %u).\n"
+            "ssh://[user@]host adds a remote host: its producers are listed above, over ssh, and the host is\n"
+            "remembered. ssh://[user@]host:port connects to the producer on that port there right away,\n"
+            "through an ssh tunnel. Producers listen on their own machine only, so ssh is the way to one\n"
+            "on another machine (unless it was set up to listen on the network). The ssh login itself\n"
+            "(another ssh port, key, jump host) is configured in ~/.ssh/config.",
             unsigned(proto::kDefaultPort));
         ImGui::SameLine();
-        if (ImGui::Button("Connect") || enter) connect(connect_buf_);
-        ImGui::SetItemTooltip("Connect to the address on the left (Enter).");
+        if (ImGui::Button("Connect") || enter) connect_or_add(connect_buf_);
+        ImGui::SetItemTooltip("Connect to the address on the left, or add that ssh:// host (Enter).");
     }
 
     // ---- live sessions ----

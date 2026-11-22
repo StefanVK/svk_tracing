@@ -14,7 +14,22 @@ add_executable(svkt_reader_tests
   test_discovery.cpp
   test_hardening.cpp
   test_severity.cpp
+  test_ssh.cpp
 )
+
+# A stand-in for the ssh client (relays a port / runs the "remote" command with the local shell), so the ssh
+# tunnel and the remote listing are tested without an SSH server.
+find_package(Threads REQUIRED)
+add_executable(svkt_fake_ssh fake_ssh.cpp)
+target_link_libraries(svkt_fake_ssh PRIVATE Threads::Threads)
+target_compile_features(svkt_fake_ssh PRIVATE cxx_std_20)
+if(WIN32)
+  target_link_libraries(svkt_fake_ssh PRIVATE ws2_32)
+  target_compile_definitions(svkt_fake_ssh PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+endif()
+svkt_set_warnings(svkt_fake_ssh)
+target_compile_definitions(svkt_reader_tests PRIVATE SVKT_FAKE_SSH_PATH="$<TARGET_FILE:svkt_fake_ssh>")
+add_dependencies(svkt_reader_tests svkt_fake_ssh)
 target_link_libraries(svkt_reader_tests PRIVATE svkt::reader doctest::doctest)
 # builder.hpp lives here; net.hpp (internal socket helpers) is used by the mock producer.
 target_include_directories(svkt_reader_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src/reader/src)

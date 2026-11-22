@@ -10,6 +10,8 @@ add_library(svkt_reader STATIC
   src/series.cpp
   src/connection.cpp
   src/discovery.cpp
+  src/process.cpp
+  src/ssh.cpp
   src/model.cpp
   src/model_ingest.cpp
   src/model_query.cpp

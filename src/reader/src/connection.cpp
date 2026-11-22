@@ -3,6 +3,7 @@
 #include <svkt/reader/platform.hpp>
 
 #include "net.hpp"
+#include "process.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -18,7 +19,101 @@ constexpr int kPollSliceMs = 20;
 
 net::socket_t sock_of(uint64_t v) { return static_cast<net::socket_t>(v); }
 uint64_t sock_val(net::socket_t s) { return static_cast<uint64_t>(s); }
+
+// One TCP connection attempt, waited for in slices so that a stop request is seen. kInvalid if it failed (*err says
+// why) or stop was set (*err stays empty).
+net::socket_t connect_once(const in_addr& addr, uint16_t port, int timeout_ms, const std::atomic<bool>& stop,
+                           std::string* err) {
+    net::socket_t s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == net::kInvalid) {
+        *err = "socket(): " + net::error_string(net::last_error());
+        return net::kInvalid;
+    }
+    net::set_nonblocking(s, true);
+    sockaddr_in sa{};
+    sa.sin_family = AF_INET;
+    sa.sin_addr = addr;
+    sa.sin_port = htons(port);
+    if (::connect(s, reinterpret_cast<const sockaddr*>(&sa), sizeof(sa)) != 0) {
+        int e = net::last_error();
+        if (!net::would_block(e)) {
+            net::close_socket(s);
+            *err = "connect: " + net::error_string(e);
+            return net::kInvalid;
+        }
+        const uint64_t deadline = monotonic_ns() + uint64_t(std::max(timeout_ms, 1)) * 1000000ull;
+        for (;;) {
+            if (stop.load()) {
+                net::close_socket(s);
+                return net::kInvalid;
+            }
+            net::pollfd_t pf{};
+            pf.fd = s;
+            pf.events = POLLOUT;
+            int pr = net::poll_fds(&pf, 1, std::min(kPollSliceMs, std::max(timeout_ms, 1)));
+            if (pr > 0) break;
+            if (pr < 0 && !net::interrupted(net::last_error())) {
+                *err = "connect poll: " + net::error_string(net::last_error());
+                net::close_socket(s);
+                return net::kInvalid;
+            }
+            if (monotonic_ns() > deadline) {
+                net::close_socket(s);
+                *err = "connect timeout";
+                return net::kInvalid;
+            }
+        }
+        int so_err = 0;
+        socklen_t len = sizeof(so_err);
+        getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&so_err), &len);
+        if (so_err != 0) {
+            net::close_socket(s);
+            *err = "connect: " + net::error_string(so_err);
+            return net::kInvalid;
+        }
+    }
+    return s;
+}
+
+// A TCP port on 127.0.0.1 that is free right now (0 if none could be found), for the local end of an ssh tunnel.
+uint16_t free_loopback_port() {
+    net::socket_t s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == net::kInvalid) return 0;
+    sockaddr_in sa{};
+    sa.sin_family = AF_INET;
+    sa.sin_port = 0;
+    inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+    socklen_t len = sizeof(sa);
+    uint16_t port = 0;
+    if (::bind(s, reinterpret_cast<const sockaddr*>(&sa), sizeof(sa)) == 0 &&
+        getsockname(s, reinterpret_cast<sockaddr*>(&sa), &len) == 0)
+        port = ntohs(sa.sin_port);
+    net::close_socket(s);
+    return port;
+}
 }  // namespace
+
+bool parse_endpoint(const std::string& s, ConnectionOptions& o, std::string* err) {
+    if (is_ssh_endpoint(s)) {
+        SshTarget t;
+        uint16_t port = 0;
+        if (!parse_ssh_endpoint(s, t, port, err)) return false;
+        o.via_ssh = true;
+        o.ssh = std::move(t);
+        o.port = port ? port : proto::kDefaultPort;
+        return true;
+    }
+    std::string host;
+    uint16_t port = 0;
+    if (!parse_host_port(s, host, port)) {
+        if (err) *err = "expected host[:port] or, through ssh, ssh://[user@]host[:port]";
+        return false;
+    }
+    o.via_ssh = false;
+    o.host = std::move(host);
+    o.port = port;
+    return true;
+}
 
 bool parse_host_port(const std::string& s, std::string& host, uint16_t& port, uint16_t default_port) {
     if (s.empty()) return false;
@@ -235,65 +330,87 @@ bool Connection::do_connect() {
         set_failed("socket initialisation failed");
         return false;
     }
+    if (opt_.via_ssh) return connect_through_tunnel();
     in_addr addr{};
     if (!net::resolve_ipv4(opt_.host, addr)) {
         set_failed("cannot resolve host '" + opt_.host + "'");
         return false;
     }
-    net::socket_t s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    std::string err;
+    net::socket_t s = connect_once(addr, opt_.port, opt_.connect_timeout_ms, stop_, &err);
     if (s == net::kInvalid) {
-        set_failed("socket(): " + net::error_string(net::last_error()));
+        if (!err.empty()) set_failed(err);
         return false;
-    }
-    net::set_nonblocking(s, true);
-    sockaddr_in sa{};
-    sa.sin_family = AF_INET;
-    sa.sin_addr = addr;
-    sa.sin_port = htons(opt_.port);
-    int r = ::connect(s, reinterpret_cast<const sockaddr*>(&sa), sizeof(sa));
-    if (r != 0) {
-        int e = net::last_error();
-        if (!net::would_block(e)) {
-            net::close_socket(s);
-            set_failed("connect: " + net::error_string(e));
-            return false;
-        }
-        // Wait for completion in slices so stop() stays responsive.
-        uint64_t deadline = monotonic_ns() + uint64_t(opt_.connect_timeout_ms) * 1000000ull;
-        for (;;) {
-            if (stop_.load()) {
-                net::close_socket(s);
-                return false;
-            }
-            net::pollfd_t pf{};
-            pf.fd = s;
-            pf.events = POLLOUT;
-            int pr = net::poll_fds(&pf, 1, kPollSliceMs);
-            if (pr > 0) break;
-            if (pr < 0 && !net::interrupted(net::last_error())) {
-                net::close_socket(s);
-                set_failed("connect poll: " + net::error_string(net::last_error()));
-                return false;
-            }
-            if (monotonic_ns() > deadline) {
-                net::close_socket(s);
-                set_failed("connect timeout");
-                return false;
-            }
-        }
-        int err = 0;
-        socklen_t len = sizeof(err);
-        getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&err), &len);
-        if (err != 0) {
-            net::close_socket(s);
-            set_failed("connect: " + net::error_string(err));
-            return false;
-        }
     }
     net::set_nodelay(s);
     net::set_keepalive(s);
     socket_ = sock_val(s);
     return true;
+}
+
+bool Connection::connect_through_tunnel() {
+    const uint16_t local_port = free_loopback_port();
+    if (!local_port) {
+        set_failed("no free local port for the ssh tunnel");
+        return false;
+    }
+    tunnel_ = std::make_unique<detail::ChildProcess>();
+    std::string err;
+    if (!tunnel_->start(ssh_tunnel_argv(opt_.ssh, opt_.ssh_options, local_port, opt_.port), &err)) {
+        tunnel_.reset();
+        set_failed(err);
+        return false;
+    }
+    {
+        std::lock_guard lk(mu_);
+        log(endpoint() + ": ssh tunnel starting (local port " + std::to_string(local_port) + ")");
+    }
+    in_addr loopback{};
+    inet_pton(AF_INET, "127.0.0.1", &loopback);
+    const int ready_ms = std::max(opt_.ssh_options.ready_timeout_ms, 1000);
+    const uint64_t deadline = monotonic_ns() + uint64_t(ready_ms) * 1000000ull;
+    // ssh listens on the local port once the login is through: try it until then. (A refused attempt returns at
+    // once on Linux and after about 2 s on Windows, hence the short timeout.)
+    for (;;) {
+        net::socket_t s = connect_once(loopback, local_port, 250, stop_, &err);
+        std::string out;
+        int code = -1;
+        const bool running = tunnel_->running(&code);
+        tunnel_->read_output(out, tunnel_stderr_, 16u << 10);  // (also keeps its pipes empty during a long login)
+        if (s != net::kInvalid && running) {
+            net::set_nodelay(s);
+            net::set_keepalive(s);
+            socket_ = sock_val(s);
+            return true;
+        }
+        // (A connection without our ssh running is not the tunnel: another program took that port meanwhile.)
+        net::close_socket(s);
+        if (stop_.load()) return false;
+        if (!running) {
+            set_failed(ssh_error_text(tunnel_stderr_, code));
+            return false;
+        }
+        if (monotonic_ns() > deadline) {
+            const std::string said = tunnel_message(0);
+            set_failed("the ssh login took longer than " + std::to_string(ready_ms / 1000) + " s" +
+                       (said.empty() ? "" : " (" + said + ")"));
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+}
+
+std::string Connection::tunnel_message(int wait_ms) {
+    if (!tunnel_) return {};
+    std::string out;
+    const uint64_t until = monotonic_ns() + uint64_t(std::max(wait_ms, 0)) * 1000000ull;
+    for (;;) {
+        tunnel_->read_output(out, tunnel_stderr_, 16u << 10);
+        out.clear();
+        if (!ssh_last_message(tunnel_stderr_).empty() || monotonic_ns() >= until) break;
+        tunnel_->wait_activity(20);
+    }
+    return ssh_last_message(tunnel_stderr_).empty() ? std::string() : ssh_error_text(tunnel_stderr_, -1);
 }
 
 void Connection::handle_message(uint8_t type, const uint8_t* p, size_t n) {
@@ -373,6 +490,11 @@ void Connection::handle_message(uint8_t type, const uint8_t* p, size_t n) {
 }
 
 void Connection::run() {
+    // The tunnel's ssh ends with this thread, whichever way it ends.
+    struct TunnelEnd {
+        Connection& c;
+        ~TunnelEnd() { c.tunnel_.reset(); }
+    } tunnel_end{*this};
     if (!do_connect()) {
         {
             // Stopped while connecting (do_connect only reports real errors): do not stay "connecting" forever.
@@ -409,9 +531,23 @@ void Connection::run() {
     bool waiting_for_space = false;
     uint64_t last_rx_ns = monotonic_ns();  // last inbound bytes (or end of a backpressure pause)
     const uint64_t idle_limit_ns = opt_.idle_timeout_ms > 0 ? uint64_t(opt_.idle_timeout_ms) * 1000000ull : 0;
+    uint64_t next_tunnel_read = 0;
+    uint64_t bytes_total = 0;
 
     while (!stop_.load()) {
         uint64_t now = monotonic_ns();
+        if (tunnel_ && now >= next_tunnel_read) {
+            // Keep ssh's output pipes empty (it would block on a full one); what it says is used when it fails.
+            std::string out;
+            tunnel_->read_output(out, tunnel_stderr_, 16u << 10);
+            next_tunnel_read = now + 500000000ull;
+            // Without its ssh this is not the tunnel any more (the socket usually ends first; this also covers a
+            // local port that another program answers on).
+            if (!tunnel_->running()) {
+                set_failed("the ssh tunnel ended");
+                break;
+            }
+        }
         if (idle_limit_ns && now - last_rx_ns > idle_limit_ns) {
             set_failed("no data from producer for " + std::to_string(opt_.idle_timeout_ms / 1000) +
                        " s (peer dead or network down)");
@@ -487,6 +623,14 @@ void Connection::run() {
             break;
         }
         last_rx_ns = monotonic_ns();
+        if (tunnel_ && bytes_total == 0) {
+            // The producer answers, so the tunnel works: what ssh said until now (a server's banner, warnings) is
+            // not the cause of a later end. (Before any data it may be: "open failed" when nothing listens there.)
+            std::string ssh_out;
+            tunnel_->read_output(ssh_out, tunnel_stderr_, 16u << 10);
+            tunnel_stderr_.clear();
+        }
+        bytes_total += static_cast<uint64_t>(got);
         framer.feed(rbuf.data(), static_cast<size_t>(got));
         std::vector<uint8_t> batch;
         FramedMessage m;
@@ -538,15 +682,41 @@ void Connection::run() {
         size_t tok = w.begin_message(proto::Msg::Bye);
         w.end_message(tok);
         net::send_all(s, m.data(), m.size(), 500);
+        if (tunnel_) {
+            // Through a tunnel the Bye has only reached ssh so far, and ending ssh now could lose it. Close this
+            // direction and wait (briefly) until the producer's end has closed too: then everything went through.
+            ::shutdown(s, 1);  // SD_SEND / SHUT_WR
+            const uint64_t until = monotonic_ns() + 500000000ull;
+            while (monotonic_ns() < until) {
+                net::pollfd_t pf{};
+                pf.fd = s;
+                pf.events = POLLIN;
+                if (net::poll_fds(&pf, 1, kPollSliceMs) <= 0) continue;
+#ifdef _WIN32
+                const int got = ::recv(s, reinterpret_cast<char*>(rbuf.data()), static_cast<int>(rbuf.size()), 0);
+#else
+                const ssize_t got = ::recv(s, rbuf.data(), rbuf.size(), 0);
+#endif
+                if (got <= 0) break;  // (data still arriving is no longer wanted)
+            }
+        }
     }
     net::close_socket(s);
     socket_ = sock_val(net::kInvalid);
+    // A tunnel that closes before any data came through usually has a reason ssh states (nothing listens on that
+    // port there): give it a moment to say so.
+    const bool ended_itself = closed_by_peer || !stop_.load();
+    const std::string ssh_said = tunnel_ && ended_itself ? tunnel_message(bytes_total == 0 ? 500 : 0) : std::string();
     {
         std::lock_guard lk(mu_);
         if (status_.state != ConnState::Failed) {
             status_.state = ConnState::Closed;
             if (closed_by_peer && !status_.goodbye && status_.error.empty())
-                status_.error = "connection closed by producer";
+                status_.error = ssh_said.empty() ? "connection closed by producer" : ssh_said;
+        } else if (!ssh_said.empty()) {
+            // Before any data, what ssh says is the cause and the socket error only its effect.
+            if (bytes_total == 0) status_.error = ssh_said;
+            else status_.error += " (" + ssh_said + ")";
         }
         log(endpoint() + ": connection " + conn_state_name(status_.state));
     }

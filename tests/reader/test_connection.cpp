@@ -1,6 +1,7 @@
 // Connection against an in-test mock producer on 127.0.0.1:<ephemeral>: handshake, ping/pong offset estimation,
 // requests, backpressure, busy/refused handling, model ingestion of live data.
 #include "builder.hpp"
+#include "scoped_env.hpp"
 #include "temp_path.hpp"
 #include "net.hpp"
 
@@ -492,6 +493,131 @@ TEST_CASE("connection: host:port parsing") {
     CHECK_FALSE(parse_host_port("", h, p));
 }
 
+#ifdef SVKT_FAKE_SSH_PATH
+// "ssh://" endpoints: the connection runs ssh (here its stand-in, which relays the local port to the mock producer
+// as `ssh -L` does to a producer on another machine) and connects through it.
+TEST_CASE("connection: through an ssh tunnel") {
+    using svkt::test::ScopedEnv;
+    const svkt::test::TempPath args_file("test_ssh_args.txt");
+    ConnectionOptions o;
+    SUBCASE("streams, and ssh ends with the connection") {
+        MockProducer mock(MockProducer::Mode::Normal);
+        ScopedEnv args("SVKT_FAKE_SSH_ARGS", args_file.str());
+        REQUIRE(parse_endpoint("ssh://op@line3:" + std::to_string(mock.port), o));
+        o.ssh_options.command = {SVKT_FAKE_SSH_PATH};
+        auto conn = std::make_shared<Connection>(o);
+        CHECK(conn->endpoint() == "ssh://op@line3:" + std::to_string(mock.port));
+        REQUIRE(conn->start());
+        REQUIRE(wait_for([&] { return conn->status().history_done; }, 15000));
+        ConnectionStatus st = conn->status();
+        CHECK(st.state == ConnState::Streaming);
+        CHECK(st.hello.process_name == "mock");
+        REQUIRE(wait_for([&] { return conn->status().offset_frozen; }, 5000));  // pings pass the tunnel both ways
+        uint32_t rid = 0;
+        REQUIRE(conn->save_request(P::SaveFormat::Native, "tunnel", &rid));
+        REQUIRE(wait_for([&] { return mock.saves.load() == 1; }, 3000));
+        conn->stop(true);
+        CHECK(conn->status().state == ConnState::Closed);
+        CHECK(conn->status().error.empty());
+        // The Bye went through before ssh was ended (stop() waits for the producer's end to close), so both hold
+        // right after stop().
+        CHECK(mock.byes.load() == 1);
+        CHECK(mock.consumer_gone.load());
+        // What ssh was asked: no prompts, both ends of the forwarding on loopback, the destination after "--".
+        const std::string asked = svkt::test::read_file(args_file.path());
+        INFO(asked);
+        CHECK(asked.find("BatchMode=yes\n") != std::string::npos);
+        CHECK(asked.find("ControlPath=none\n") != std::string::npos);
+        const std::string tail = ":127.0.0.1:" + std::to_string(mock.port) + "\n--\nop@line3\n";
+        const size_t spec_end = asked.find(tail);
+        REQUIRE(spec_end != std::string::npos);
+        // ssh has ended with the connection: nothing listens on the tunnel's local port any more.
+        const size_t spec_begin = asked.rfind("127.0.0.1:", spec_end);
+        REQUIRE(spec_begin != std::string::npos);
+        const int local_port = std::atoi(asked.c_str() + spec_begin + 10);
+        REQUIRE(local_port > 0);
+        net::socket_t probe = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        sockaddr_in sa{};
+        sa.sin_family = AF_INET;
+        sa.sin_port = htons(static_cast<uint16_t>(local_port));
+        inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+        CHECK(::connect(probe, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) != 0);
+        net::close_socket(probe);
+    }
+    SUBCASE("what ssh printed during the login is not taken for the cause of a later end") {
+        ScopedEnv mode("SVKT_FAKE_SSH", "banner");  // a server banner and ssh's warnings on stderr, then a normal login
+        auto mock = std::make_unique<MockProducer>(MockProducer::Mode::Normal);
+        REQUIRE(parse_endpoint("ssh://line3:" + std::to_string(mock->port), o));
+        o.ssh_options.command = {SVKT_FAKE_SSH_PATH};
+        Connection conn(o);
+        REQUIRE(conn.start());
+        REQUIRE(wait_for([&] { return conn.status().history_done; }, 15000));
+        mock.reset();  // the producer goes away
+        REQUIRE(wait_for(
+            [&] {
+                const ConnState s = conn.status().state;
+                return s == ConnState::Closed || s == ConnState::Failed;
+            },
+            15000));
+        INFO(conn.status().error);
+        CHECK(conn.status().state == ConnState::Closed);
+        CHECK(conn.status().error == "connection closed by producer");
+    }
+    SUBCASE("a login that is refused says why") {
+        ScopedEnv mode("SVKT_FAKE_SSH", "denied");
+        REQUIRE(parse_endpoint("ssh://line3:47474", o));
+        o.ssh_options.command = {SVKT_FAKE_SSH_PATH};
+        Connection conn(o);
+        REQUIRE(conn.start());
+        REQUIRE(wait_for([&] { return conn.status().state == ConnState::Failed; }, 15000));
+        const std::string e = conn.status().error;
+        CHECK(e.find("Permission denied (publickey)") != std::string::npos);
+        CHECK(e.find("ssh-agent") != std::string::npos);  // the hint: ssh cannot ask for a passphrase here
+        CHECK(conn.finished());
+    }
+    SUBCASE("no producer on that port of the machine") {
+        ScopedEnv mode("SVKT_FAKE_SSH", "refused");
+        REQUIRE(parse_endpoint("ssh://line3:47474", o));
+        o.ssh_options.command = {SVKT_FAKE_SSH_PATH};
+        Connection conn(o);
+        REQUIRE(conn.start());
+        REQUIRE(wait_for([&] { return conn.finished(); }, 15000));
+        INFO(conn.status().error);
+        CHECK(conn.status().error.find("nothing is listening") != std::string::npos);
+        CHECK(conn.status().state != ConnState::Streaming);
+    }
+    SUBCASE("a login that hangs times out; a stop during it returns at once") {
+        ScopedEnv mode("SVKT_FAKE_SSH", "hang");
+        REQUIRE(parse_endpoint("ssh://line3:47474", o));
+        o.ssh_options.command = {SVKT_FAKE_SSH_PATH};
+        o.ssh_options.ready_timeout_ms = 1500;
+        {
+            Connection conn(o);
+            REQUIRE(conn.start());
+            REQUIRE(wait_for([&] { return conn.status().state == ConnState::Failed; }, 15000));
+            CHECK(conn.status().error.find("ssh login took longer") != std::string::npos);
+        }
+        o.ssh_options.ready_timeout_ms = 60000;
+        Connection conn(o);
+        REQUIRE(conn.start());
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        CHECK(conn.status().state == ConnState::Connecting);
+        const auto t0 = Clock::now();
+        conn.stop(true);
+        CHECK(Clock::now() - t0 < std::chrono::seconds(3));
+        CHECK(conn.status().state == ConnState::Closed);
+    }
+    SUBCASE("no ssh client") {
+        REQUIRE(parse_endpoint("ssh://line3", o));
+        o.ssh_options.command = {"svkt-no-such-ssh-xyz"};
+        Connection conn(o);
+        REQUIRE(conn.start());
+        REQUIRE(wait_for([&] { return conn.status().state == ConnState::Failed; }, 5000));
+        CHECK(conn.status().error.find("svkt-no-such-ssh-xyz") != std::string::npos);
+    }
+}
+#endif
+
 #ifdef SVKT_CLI_PATH
 namespace {
 // Runs a command line (UTF-8), returns its exit code; stdout+stderr go to `out_file`.
@@ -512,7 +638,8 @@ TEST_CASE("cli: svkt capture records a live producer (with StreamAlignment) and 
     int rc = run_cmd("capture 127.0.0.1:" + std::to_string(mock.port) + " -o \"" + out + "\" --seconds 2", tmp_log);
     INFO(slurp(tmp_log));
     REQUIRE(rc == 0);
-    CHECK(mock.byes.load() == 1);
+    // (The capture has exited; the mock's thread reads the Bye within its next poll.)
+    CHECK(wait_for([&] { return mock.byes.load() == 1; }, 3000));
     TraceModel m;
     std::string err;
     REQUIRE(m.load_file(out, &err));
@@ -548,6 +675,60 @@ TEST_CASE("cli: svkt capture records a live producer (with StreamAlignment) and 
     CHECK(text.find("127.0.0.1:45678") != std::string::npos);
     fs::remove_all(dir);
 }
+
+#ifdef SVKT_FAKE_SSH_PATH
+TEST_CASE("cli: capture through an ssh tunnel and discover --ssh (SVKT_SSH_COMMAND names the ssh client)") {
+    namespace fs = std::filesystem;
+    // The stand-in ssh, as a user would name another ssh client (quoted: the path may hold spaces).
+    const svkt::test::ScopedEnv ssh("SVKT_SSH_COMMAND", std::string("\"") + SVKT_FAKE_SSH_PATH + "\"");
+    MockProducer mock(MockProducer::Mode::Normal);
+    const svkt::test::TempPath tmp_out("test_cli_ssh.svkt"), tmp_log("test_cli_ssh.log");
+    int rc = run_cmd(
+        "capture ssh://op@line3:" + std::to_string(mock.port) + " -o \"" + tmp_out.str() + "\" --seconds 2", tmp_log);
+    std::string text = slurp(tmp_log);
+    INFO(text);
+    REQUIRE(rc == 0);
+    CHECK(wait_for([&] { return mock.byes.load() == 1; }, 3000));
+    CHECK(text.find("ssh://op@line3:" + std::to_string(mock.port)) != std::string::npos);
+    TraceModel m;
+    std::string err;
+    REQUIRE(m.load_file(tmp_out.str(), &err));
+    REQUIRE(m.streams().size() == 1);
+    CHECK(m.stream(0).info.process_name == "mock");
+    CHECK(m.stream(0).zone_count() == 10);
+
+    // discover --ssh: the registry "there" (a directory here, read by the real listing command).
+    const svkt::test::TempPath tmp_dir("test_cli_ssh_registry");
+    fs::create_directories(tmp_dir.path());
+    Announcement a;
+    a.protocol_version = 1;
+    a.tcp_port = 45679;
+    a.pid = current_pid();
+    a.instance_id = 0xC0FFEF;
+    a.process_name = "far-proc";
+    a.host_name = "line3";
+    {
+        auto bytes = encode_announcement(a);
+        std::ofstream f(tmp_dir.path() / "0000000000c0ffef.ann", std::ios::binary);
+        f.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+    }
+    rc = run_cmd("discover --ssh op@line3 --registry-dir \"" + tmp_dir.str() + "\"", tmp_log);
+    text = slurp(tmp_log);
+    INFO(text);
+    CHECK(rc == 0);
+    CHECK(text.find("far-proc") != std::string::npos);
+    CHECK(text.find("ssh://op@line3:45679") != std::string::npos);
+    std::error_code ec;
+    fs::remove_all(tmp_dir.path(), ec);
+
+    // Addresses that would put an option on ssh's command line are refused before anything runs.
+    rc = run_cmd("capture ssh://-oProxyCommand=x:47474 -o \"" + tmp_out.str() + "\"", tmp_log);
+    CHECK(rc != 0);
+    CHECK(slurp(tmp_log).find("bad endpoint") != std::string::npos);
+    rc = run_cmd("discover --ssh -oProxyCommand=x", tmp_log);
+    CHECK(rc != 0);
+}
+#endif
 
 TEST_CASE("cli: capture --seconds accepts fractions; a stream without data says why") {
     // A listener that never accepts: the TCP connection completes (backlog), but no producer header / Hello comes.

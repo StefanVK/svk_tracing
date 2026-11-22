@@ -39,6 +39,7 @@ namespace {
 
 struct Options {
     std::vector<std::string> open, connect;
+    std::vector<std::string> remote_hosts;  // --remote-host
     bool selftest = false, show = false, demo = false;
     uint64_t zones = 2000000;
     uint64_t synth = 0;
@@ -86,7 +87,10 @@ void usage() {
         "svkt_viewer - SVKT trace viewer\n\n"
         "usage: svkt_viewer [options]\n"
         "  --open FILE.svkt          open a trace file (repeatable; files are also accepted without --open)\n"
-        "  --connect HOST[:PORT]     connect to a live producer (repeatable)\n"
+        "  --connect HOST[:PORT]     connect to a live producer (repeatable); through an ssh tunnel:\n"
+        "                            ssh://[USER@]HOST[:PORT] (PORT: the producer's port there)\n"
+        "  --remote-host [USER@]HOST list that machine's producers over ssh in the Sources panel\n"
+        "                            (repeatable; remembered like a host added there)\n"
         "  --synth N                 generate N synthetic zones in memory\n"
         "  --demo                    endless realtime synthetic data (exercises follow-live / open zones)\n"
         "     --streams/--threads/--fibers N   synthetic data for --synth, --demo and --selftest: processes,\n"
@@ -188,6 +192,20 @@ bool parse_args(int argc, char** argv, Options& o) {
             const char* v = next("--connect");
             if (!v) return false;
             o.connect.push_back(v);
+        } else if (a == "--remote-host") {
+            const char* v = next("--remote-host");
+            if (!v) return false;
+            namespace rd = svkt::reader;
+            const std::string url = rd::is_ssh_endpoint(v) ? std::string(v) : "ssh://" + std::string(v);
+            rd::SshTarget t;
+            uint16_t port = 0;
+            std::string err;
+            if (!rd::parse_ssh_endpoint(url, t, port, &err) || port) {
+                std::fprintf(stderr, "bad --remote-host '%s': %s\n", v,
+                             port ? "expected [user@]host (a machine, without a producer's port)" : err.c_str());
+                return false;
+            }
+            o.remote_hosts.push_back(t.url());
         } else if (a == "--selftest") o.selftest = true;
         else if (a == "--show") o.show = true;
         else if (a == "--demo") o.demo = true;
@@ -884,6 +902,7 @@ int main(int argc, char** argv) {
         glfwSetDropCallback(window, drop_callback);
         glfwSetWindowContentScaleCallback(window, scale_callback);
         for (const auto& f : o.open) app.open_file(f);
+        for (const auto& h : o.remote_hosts) app.add_remote_host(h);
         for (const auto& c : o.connect) app.connect(c);
         if (o.synth) {
             SynthOptions so;

@@ -14,6 +14,7 @@
 
 #include <svkt/protocol.hpp>
 #include <svkt/reader/clock.hpp>
+#include <svkt/reader/ssh.hpp>
 
 #include <atomic>
 #include <condition_variable>
@@ -27,9 +28,19 @@
 
 namespace svkt::reader {
 
+namespace detail {
+class ChildProcess;
+}
+
 struct ConnectionOptions {
     std::string host = "127.0.0.1";
     uint16_t port = proto::kDefaultPort;
+    // Through an ssh tunnel (ssh.hpp): the connection's thread runs `ssh -N -L <free local port>:127.0.0.1:<port>`
+    // to `ssh`, connects to that local port once the login is through, and ends ssh when the connection ends.
+    // `port` is then the producer's port on that machine (where producers listen on loopback); `host` is not used.
+    bool via_ssh = false;
+    SshTarget ssh;
+    SshOptions ssh_options;
     size_t max_queue_bytes = 128u << 20;  // backpressure threshold for undelivered batches
     size_t recv_chunk = 1u << 20;         // bytes per recv() call
     int connect_timeout_ms = 3000;
@@ -46,6 +57,10 @@ struct ConnectionOptions {
 // Parses "host", "host:port", "[v6]:port" is not supported (IPv4 only). Returns false on syntax error.
 bool parse_host_port(const std::string& s, std::string& host, uint16_t& port,
                      uint16_t default_port = proto::kDefaultPort);
+// An endpoint as the user writes it, into o (its other fields are kept): "host[:port]", or through an ssh tunnel
+// "ssh://[user@]host[:port]" (port: the producer's on that machine in both forms, default 47474). False and *err on
+// a syntax error.
+bool parse_endpoint(const std::string& s, ConnectionOptions& o, std::string* err = nullptr);
 
 struct HelloInfo {
     uint16_t protocol_version = 0;
@@ -118,7 +133,10 @@ public:
 
     ConnectionStatus status() const;
     const ConnectionOptions& options() const { return opt_; }
-    std::string endpoint() const { return opt_.host + ":" + std::to_string(opt_.port); }
+    // As parse_endpoint reads it: "host:port" or "ssh://[user@]host:port".
+    std::string endpoint() const {
+        return (opt_.via_ssh ? opt_.ssh.url() : opt_.host) + ":" + std::to_string(opt_.port);
+    }
 
     // Requests (sent by the network thread). Return false if the producer does not advertise the capability
     // (or the connection is not streaming yet).
@@ -134,6 +152,9 @@ public:
 private:
     void run();
     bool do_connect();
+    bool connect_through_tunnel();
+    // What the tunnel's ssh has said so far that explains a failure ("" if nothing).
+    std::string tunnel_message(int wait_ms);
     void handle_message(uint8_t type, const uint8_t* p, size_t n);
     void queue_outgoing(std::vector<uint8_t> msg);
     void send_ping();
@@ -162,6 +183,8 @@ private:
     // network-thread only
     uint64_t socket_ = ~0ull;  // net::socket_t stored as integer to keep winsock out of this header
     uint64_t next_token_ = 1;
+    std::unique_ptr<detail::ChildProcess> tunnel_;  // the ssh of a via_ssh connection, while it is needed
+    std::string tunnel_stderr_;
 };
 
 // Alignment of a live stream relative to the consumer's monotonic clock (PROTOCOL 2.3):

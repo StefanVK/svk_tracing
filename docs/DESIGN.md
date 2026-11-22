@@ -1208,6 +1208,61 @@ Used by the viewer and CLI; no GUI dependency.
   queue: when full, the network thread stops reading the socket, so TCP backpressure
   makes the producer lap and report `Dropped` (the correct overload path).
 * `Discovery` — multicast listener + local registry scanner; dedupe by instance_id.
+* Producers on another machine (`ssh.hpp`): the stream has no authentication or encryption and
+  producers listen on loopback (1.7), so the consumer goes through the system's `ssh` client,
+  run as a child process. A library (libssh2) was not used: the user's `~/.ssh/config`, keys,
+  agent, known hosts and jump hosts work as they do in a terminal, and the consumer gets no
+  cryptography of its own. The price: `ssh` runs without a terminal (`BatchMode`), so a login
+  that needs a password, a passphrase or a host key confirmation fails (with ssh's message and
+  a hint) instead of asking.
+  * Endpoint `ssh://[user@]host[:port]` (`parse_endpoint`): `port` is the producer's port there,
+    as in `host:port`. (A first version had the ssh port after the colon and the producer's
+    after a slash, as URLs do; the first address the user typed was `ssh://host:47474`, meaning
+    the producer.) The ssh port, like the key or a jump host, is not part of the address: it
+    belongs to the host's entry in `~/.ssh/config`. User and host are restricted to
+    `[A-Za-z0-9._-]`, not starting with `-`, and the destination follows `--`: they end up on
+    ssh's command line, where anything else could become an option (`-oProxyCommand=...`).
+  * `-o ControlPath=none`: with connection sharing configured (`ControlMaster`), `ssh -N -L`
+    would only ask the master to forward, the listener would live in the master, and ending
+    our ssh would leave an open forward to the producer's unauthenticated port behind. The
+    cost: a login of its own each time, so authentication must work unattended even where a
+    master is up.
+  * Tunnel: a `Connection` with `via_ssh` starts `ssh -N -L 127.0.0.1:<free local
+    port>:127.0.0.1:<port>` on its network thread, retries the local port until the login is
+    through (or ssh ends: its last stderr line is the error), and ends ssh when the thread
+    ends. On a stop it half-closes after the Bye and waits (at most 0.5 s) for the producer's
+    end to close before ending ssh, which could otherwise lose the Bye. The connection fails
+    when its ssh is no longer running (checked twice a second): a socket without it is not the
+    tunnel. What ssh printed before the first stream byte (a server's banner, its own warnings)
+    is dropped then and never reported as the cause of a later end; before any byte it is the
+    cause ("open failed": nothing listens on that port there). Known gap: the local port is
+    chosen, released and bound by ssh only after the login, so another local program can take
+    it in between; that is noticed when ssh then fails to bind and ends, not before.
+  * Listing (`SshDiscovery`, one thread and one login per host): a shell command prints the
+    registry directory of that machine (PROTOCOL 7.2) between marker lines, 150 times 2 s apart,
+    then the login ends and is started again. Linux: a `sh -c` loop with `od` for the bytes and
+    `/proc/[0-9]*` for the live pids. Windows: PowerShell (`-EncodedCommand`, the same for
+    cmd.exe and PowerShell login shells), which leaves out dead pids itself. The system is not
+    known beforehand: the POSIX command goes first and is free of characters cmd.exe acts on
+    (`& | < > ^ %`), so on a Windows machine it only fails to find `sh`; a listing whose
+    `uname -s` is MINGW / MSYS / Cygwin (Git's `sh` on that machine's PATH) is discarded for
+    the Windows command too. The loop is bounded, so a listing whose viewer died ends by
+    itself within 5 minutes even where a closed pipe does not end it. `RegistryDumpParser`
+    takes the output in pieces and is bounded (line length, file size, entry count). The
+    registry directory is writable by every user of that machine, so the command prints at
+    most 4097 bytes of a file (`od -N`; PowerShell checks the length): a planted huge file or
+    a link to one costs one rejected entry, not a transfer. The output is read without loss
+    however large it is (a machine with thousands of processes has a long pid line): stdout is
+    taken from the pipe in pieces of at most 64 KiB, only stderr keeps just its latest part.
+  * Child processes (`process.hpp`, internal): started without a shell, argv[0] looked up in
+    PATH only (not the current directory), stdin the null device, stdout / stderr pipes, no
+    other handle or descriptor inherited (a socket leaking into a long-lived ssh would keep a
+    producer connection open). They do not outlive the consumer: a kill-on-close job on
+    Windows, `PR_SET_PDEATHSIG` on Linux (bound to the starting thread, which is why the
+    connection / listing thread starts its own ssh). Linux uses `vfork` with signals blocked,
+    not `fork`: no page tables are copied, so starting ssh does not stall a viewer holding
+    gigabytes of trace; the child sets every signal to its default before unblocking them, so
+    no handler of the consumer runs in it.
 * `TraceModel`:
   * per stream (process instance): Hello, SystemInfo (`StreamInfo::system`: each key once with its
     last value, at most 256 entries), clock log + piecewise mapping, alignment
@@ -1401,7 +1456,9 @@ Used by the viewer and CLI; no GUI dependency.
 
 ```
 svkt discover [--seconds N] [--no-multicast] [--registry-dir DIR]   list producers (multicast + local registry)
-svkt capture HOST[:PORT]... -o out.svkt [--seconds N] [--queue-mb M]   multi-producer capture (Ctrl+C stops)
+              [--ssh [USER@]HOST]...               the producers of those machines instead (over ssh)
+svkt capture ENDPOINT... -o out.svkt [--seconds N] [--queue-mb M]   multi-producer capture (Ctrl+C stops)
+              ENDPOINT: HOST[:PORT], or through an ssh tunnel ssh://[USER@]HOST[:PORT]
 svkt convert in.svkt -o out.json|out.svkt          Chrome Trace Event JSON, or re-save as .svkt
 svkt info in.svkt [--tracks] [--bench] [--budget-mb M] [--severity warning|error [--limit N]]
                                                    streams, tracks, counts, time span, alignment
@@ -1432,6 +1489,11 @@ exits 0. The executable is the CMake target `svkt_cli`
 Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
 
 * **Sources panel**: discovered producers (connect buttons), manual `host:port`,
+  remote hosts (`ssh://[user@]host` typed into the address field, or `--remote-host`):
+  each is listed with its producers, read over ssh (`SshDiscovery`, section 2), whose
+  connect buttons open an ssh tunnel; the hosts are kept in the settings file
+  (`remote_hosts`), right-click forgets one; a failed login shows ssh's message under
+  the host and is retried. Then
   connected sessions (status, events/s, drops, queue fill, alignment method/offset,
   disconnect, "save on producer"), open one or several `.svkt` files (each stream
   becomes a process group), save session (all streams + StreamAlignment → one .svkt).

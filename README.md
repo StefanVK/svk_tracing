@@ -303,24 +303,55 @@ reads the whole retained trace and takes its one consumer slot. So by default a 
 on `127.0.0.1` only and makes itself known only through a registry file on its own machine;
 nothing is reachable or announced on the network unless the application asks for it.
 
-The recommended way to a process on another machine is an SSH tunnel to its loopback port. SSH
-then does the authentication (your keys) and the encryption, and the producer keeps its defaults:
+The way to a process on another machine is an SSH tunnel to its loopback port. SSH then does the
+authentication (your keys) and the encryption, and the producer keeps its defaults. The viewer
+and the CLI open the tunnel themselves, with the `ssh` client of your system:
 
 ```bash
-ssh -N -L 47474:127.0.0.1:47474 user@machine     # leave it running
-svkt_viewer --connect 127.0.0.1:47474            # or: svkt capture 127.0.0.1:47474 -o run.svkt
+svkt_viewer --remote-host user@machine             # its producers appear in the Sources panel: click connect
+svkt_viewer --connect ssh://user@machine:47474     # or straight to a producer's port there
+svkt discover --ssh user@machine                   # what runs there
+svkt capture ssh://user@machine:47474 -o run.svkt
 ```
 
-* `-L LOCAL:127.0.0.1:REMOTE`: `REMOTE` is the producer's port on that machine (the first free
-  one of 47474..47489; `svkt discover` run there lists the producers and their ports), `LOCAL`
-  any free port here (take another one, e.g. `-L 50001:127.0.0.1:47474`, while a local producer
-  has 47474). Several processes: one `-L` each.
-* Needs an SSH server on the traced machine (OpenSSH on Linux; the optional *OpenSSH Server*
-  feature on Windows) and nothing else: no firewall rule for SVKT.
+In the viewer, type `ssh://user@machine` into the address field of the Sources panel: the host is
+added, its producers are listed under it with a *connect* button each, and it is there again at the
+next start (right-click the host to forget it). `ssh://user@machine:47474` connects right away.
+
+* An address is `ssh://[user@]host[:port]`, read like `host:port` everywhere else: `port` is the
+  producer's port on that machine (default 47474), not the ssh port. `host` may be a `Host` of your
+  `~/.ssh/config`: that is where another ssh port, the user, the key or a jump host are set. User
+  and host may consist of letters, digits, `.`, `_` and `-` only.
+* Each tunnel and each listing is a login of its own (`ControlPath=none`): a connection shared
+  through `ControlMaster` is not used, because a forwarding added to it would stay behind when the
+  viewer ends.
+* The login must work unattended: `ssh` runs without a terminal and cannot ask for a password, a
+  key's passphrase or whether to trust an unknown host. Use a key that is loaded in `ssh-agent`
+  (or has no passphrase), and log in once in a terminal first to accept the host's key. When a
+  login fails, the Sources panel (or the CLI) shows what `ssh` said.
+* What runs: one `ssh -N -L` per connection, from a free local port to `127.0.0.1:<port>` on the
+  machine, ended with the connection; and, per host in the viewer's list, one login that prints
+  that machine's registry directory every 2 s (a shell loop with `od` on Linux, PowerShell on
+  Windows; nothing is installed there). That loop is the only thing it costs the traced machine
+  while nobody is connected.
+* The traced machine needs an SSH server (OpenSSH on Linux; the optional *OpenSSH Server* feature
+  on Windows) and nothing else: no firewall rule for SVKT. Listing a Windows machine reads the
+  registry of the login's user, so the traced process has to run as that user (otherwise connect
+  by port).
 * To the producer a tunnelled viewer is a loopback peer, so "save on producer" works as it does
   locally (`allow_remote_save`); the file is written on the traced machine.
 * The traced machine's `sshd` encrypts the stream, which costs CPU there in proportion to the
   amount of data streamed.
+* `SVKT_SSH_COMMAND` (environment) names another client or adds arguments, e.g.
+  `ssh -F other_config`.
+* The clocks of two machines are aligned from ping round trips, which now pass the tunnel: the
+  alignment can be off by up to half the round trip (*rtt* of the session in the Sources panel).
+  Measured to a producer on the same PC: 0.3 ms without ssh, 3 ms with the `ssh` that comes with
+  Git for Windows, 57 ms with the one built into Windows (OpenSSH 9.5). Where times between
+  machines matter, name the faster client: `SVKT_SSH_COMMAND="C:\Program Files\Git\usr\bin\ssh.exe"`.
+
+The same by hand, for any other consumer: `ssh -N -L 47474:127.0.0.1:47474 user@machine`, then
+connect to `127.0.0.1:47474` (left number: any free local port; right: the producer's port there).
 
 Without SSH, on a network where everybody may read the trace: `cfg.bind_address = "0.0.0.0"` (or
 one interface's address; Python `bind_address=`) makes the port reachable from that network, and
@@ -340,8 +371,9 @@ svkt gen -o big.svkt --zones 10000000 --streams 3     # synthetic data for viewe
 ```
 
 `capture` buffers received data in a queue of 256 MiB by default (`--queue-mb M`). `discover`
-also takes `--no-multicast` (local registry only, for hosts where multicast is blocked) and
-`--registry-dir DIR`. `gen` further accepts `--threads`, `--fibers`, `--seed`, `--same-domain`
+also takes `--no-multicast` (local registry only, for hosts where multicast is blocked),
+`--registry-dir DIR` and `--ssh user@machine` (the producers of another machine; `capture` takes
+`ssh://` addresses: see Remote access). `gen` further accepts `--threads`, `--fibers`, `--seed`, `--same-domain`
 and `--quiet`; `svkt` without arguments prints the full usage.
 
 Chrome JSON (from the CLI, `svkt::export_chrome_json`, `svkt.export_chrome_json`, or the
@@ -472,7 +504,9 @@ Against the design targets: static zones meet ≤ 25 ns with both compilers (the
   file still finds local producers). Tests and automated modes only bind 127.0.0.1.
 * **Containers**: a published port (`docker run -p`) reaches the container's network interface,
   not its loopback, so a producer in a container needs `bind_address = "0.0.0.0"`; publish it as
-  `-p 127.0.0.1:47474:47474` to keep it local to the host. A producer in WSL2 needs nothing: its
+  `-p 127.0.0.1:47474:47474` to keep it local to the host. Discovery does not see it (its registry
+  file is inside the container): connect by port, also over ssh (`ssh://user@host:47474`). A
+  producer in WSL2 needs nothing: its
   `127.0.0.1` port is reachable from Windows at `127.0.0.1:<port>` (WSL's localhost forwarding);
   it is not in the Windows registry, so connect by address.
 * **Linux viewer packages**: OpenGL + X11 development packages (see Build). GLFW is built

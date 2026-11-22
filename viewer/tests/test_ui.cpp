@@ -67,6 +67,42 @@ void load(App& app) {
 
 }  // namespace
 
+TEST_CASE("headless UI: remote hosts are kept in the settings and shown in the Sources panel") {
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    ao.remote_listing = false;  // no ssh is run: the hosts are shown without their producers
+    App app(ao);
+    std::vector<std::string>& hosts = app.timeline().settings.remote_hosts;
+    // The address field: an ssh:// address without a producer port adds the host and connects to nothing.
+    CHECK(app.connect_or_add("ssh://op@line3"));
+    CHECK(app.connect_or_add(" ssh://op@line3 "));  // the same host again: once in the list
+    CHECK(app.add_remote_host("ssh://cell-7"));
+    CHECK(hosts == std::vector<std::string>{"ssh://op@line3", "ssh://cell-7"});
+    CHECK(app.model().sources().empty());
+    for (int i = 0; i < 3; ++i) frame(app);
+    // Nothing that ssh could take for an option.
+    CHECK_FALSE(app.add_remote_host("ssh://-oProxyCommand=x"));
+    CHECK_FALSE(app.add_remote_host("line3"));
+    CHECK_FALSE(app.connect_or_add("ssh://bad host:47474"));
+    CHECK(app.add_remote_host("ssh://line9:47474"));  // (a producer's port is dropped: the entry is the machine)
+    CHECK(hosts.back() == "ssh://line9");
+    // A hand-edited settings file may hold anything: an entry with a port becomes its host (once), what does not
+    // parse is shown, drawn and never run.
+    hosts.push_back("ssh://-oProxyCommand=x");
+    hosts.push_back("not a host");
+    hosts.push_back("ssh://line9:47475");
+    hosts.push_back("ssh://line12:47474");
+    for (int i = 0; i < 3; ++i) frame(app);
+    CHECK(hosts == std::vector<std::string>{"ssh://op@line3", "ssh://cell-7", "ssh://line9", "ssh://-oProxyCommand=x",
+                                            "not a host", "ssh://line12"});
+    app.remove_remote_host("ssh://op@line3");
+    app.remove_remote_host("not a host");
+    CHECK(hosts == std::vector<std::string>{"ssh://cell-7", "ssh://line9", "ssh://-oProxyCommand=x", "ssh://line12"});
+    for (int i = 0; i < 3; ++i) frame(app);
+    CHECK(app.model().sources().empty());
+}
+
 TEST_CASE("headless UI: load, sweep, hover, select, panels") {
     Headless h;
     AppOptions ao;

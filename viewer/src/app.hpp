@@ -16,6 +16,7 @@
 #include <svkt/reader/connection.hpp>
 #include <svkt/reader/discovery.hpp>
 #include <svkt/reader/model.hpp>
+#include <svkt/reader/ssh.hpp>
 
 #include <cstdint>
 #include <deque>
@@ -30,6 +31,9 @@ namespace svkt::viewer {
 struct AppOptions {
     bool discovery = true;  // registry scanning (+ multicast listener if `multicast`)
     bool multicast = true;
+    // List the producers of the remote hosts (TimelineSettings::remote_hosts): one ssh login per host while the
+    // viewer runs. Off: the hosts are shown without their producers (tests).
+    bool remote_listing = true;
     double ingest_budget_ms = 6.0;     // time-sliced ingestion per frame
     uint64_t memory_budget_bytes = 0;  // model memory budget (0 = unlimited), enforced while live
 };
@@ -49,7 +53,17 @@ public:
 
     // ---- sources ----
     bool open_file(const std::string& path);
-    bool connect(const std::string& endpoint);  // "host[:port]"
+    // "host[:port]", or through an ssh tunnel "ssh://[user@]host[:port]" (reader::parse_endpoint); the latter also
+    // remembers the host (add_remote_host).
+    bool connect(const std::string& endpoint);
+    // A machine whose producers the Sources panel lists over ssh: "ssh://[user@]host" (a producer's port after it
+    // is dropped). Kept in the settings (TimelineSettings::remote_hosts), so it is there again at the next start.
+    // False if not such a text.
+    bool add_remote_host(const std::string& url);
+    void remove_remote_host(const std::string& url);
+    // What "Connect" does with the text of the address field: an ssh:// address without a producer port adds the
+    // host (its producers are then listed), anything else connects.
+    bool connect_or_add(const std::string& text);
     // Synthetic data: batch mode is generated incrementally over frames; realtime mode streams forever.
     void add_synthetic(const SynthOptions& o);
 
@@ -109,6 +123,11 @@ private:
         int level = 0;
         std::vector<std::string> responses;
     };
+    struct RemoteHostUi {
+        std::string url;  // as in TimelineSettings::remote_hosts
+        reader::SshTarget target;
+        std::unique_ptr<reader::SshDiscovery> listing;  // null: not listed (AppOptions::remote_listing off)
+    };
     struct SynthUi {
         reader::SourceId source = reader::kNone;
         std::unique_ptr<SynthGenerator> gen;
@@ -118,6 +137,11 @@ private:
     };
 
     void pump_sources();
+    // Brings remote_hosts_ in step with the settings' list (a listing starts for a new host, ends for a removed one).
+    void sync_remote_hosts();
+    // One producer of the Sources panel's lists: a connect button, its name, pid and endpoint. via: how it was
+    // found ("registry", "ssh", ...), for the tooltip.
+    void draw_producer_row(const reader::Announcement& ann, const std::string& endpoint, const char* via);
     void update_jobs();
     void handle_shortcuts();
     void draw_menu_bar();
@@ -156,6 +180,7 @@ private:
     Timeline timeline_;
     std::unique_ptr<reader::Discovery> discovery_;
     std::vector<SessionUi> sessions_;
+    std::vector<RemoteHostUi> remote_hosts_;
     std::vector<SynthUi> synths_;
     reader::IngestStats last_ingest_;
     double max_ingest_ms_ = 0;

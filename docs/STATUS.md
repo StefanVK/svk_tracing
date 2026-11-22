@@ -578,6 +578,76 @@ log).
 
 ## 6. Change log, newest first
 
+### 2026-11-22: producers on another machine through ssh (tunnels, remote listing, saved hosts)
+
+* Requested after decision 9: make the ssh tunnel convenient. The reader runs the system's
+  `ssh` client as a child process (design and why not a library: DESIGN section 2, "Producers on
+  another machine"; use: README "Remote access").
+* Endpoints `ssh://[user@]host[:port]` (`parse_endpoint`): `svkt_viewer --connect`, the viewer's
+  address field, `svkt capture`. `port` is the producer's port there, as in `host:port`: the first
+  version read the colon as the ssh port (`ssh://host:22/47474`), and the user's first attempt,
+  `ssh://<host>:47474`, then ran `ssh -p 47474`. The ssh port is not part of the address any more
+  (`~/.ssh/config`). A `Connection` with `via_ssh` starts `ssh -N -L` from a free local port on its
+  own thread and ends it with the connection.
+* Remote listing (`SshDiscovery`): the registry directory of the machine printed by a shell loop
+  over one login (Linux: `sh` + `od`; Windows: PowerShell), parsed by `RegistryDumpParser`.
+  `svkt discover --ssh [user@]host`; in the viewer one listing per remote host.
+* Viewer: remote hosts (`ssh://user@host` in the address field, `--remote-host`) are listed in
+  the Sources panel with their producers and kept in `viewer.ini` (`remote_hosts`); right-click
+  forgets one; a failed login shows ssh's message under the host and is retried (5 s to 30 s).
+* ssh runs without a terminal (`BatchMode`): no password, passphrase or host key question; such
+  a login fails with ssh's message and a hint. `SVKT_SSH_COMMAND` names another client / arguments.
+* `process.hpp` (internal): child processes without a shell, PATH-only lookup, no inherited
+  handles, ended with the consumer (job object / `PR_SET_PDEATHSIG`), `vfork` on Linux.
+* Tests: `test_ssh.cpp` (endpoint parsing incl. option injection, command lines, Windows argument
+  quoting, error texts, the listing parser with malformed / split / oversized input) and, with a
+  stand-in ssh (`svkt_fake_ssh`: relays the port, runs the "remote" command with the local
+  shell): a connection through the tunnel (stream, save request, Bye before ssh ends, refused
+  login, no listener, hanging login, stop during login, no ssh client), the real listing commands
+  on the test machine's own shell (Linux: the `sh` command; Windows: PowerShell after the POSIX
+  attempt), re-login after the rounds, CLI `capture ssh://` and `discover --ssh`; viewer: hosts
+  in the settings and the panel.
+* Reviewed a second time (no way found to get an option or a command onto ssh's command
+  line, into process creation or into the remote command). Its findings, fixed: a listing over
+  64 KiB lost its beginning (stdout was read with a keep-latest cap; now nothing of stdout is
+  dropped); the Linux command printed a registry file of any size (now `od -N 4097`); a listing
+  never ended when ssh had exited but something still held its pipes; with `ControlMaster` the
+  forwarding would have outlived our ssh (`ControlPath=none`); a server's banner or ssh's
+  post-quantum warning was reported as the cause of an error; the Windows attempt's own error
+  was hidden behind cmd.exe's reply to the POSIX command; a second login was started after
+  `list_once`'s deadline; a tunnel whose ssh had ended kept being used; the `vfork` child
+  unblocked signals with the parent's handlers still set; a failed `F_DUPFD_CLOEXEC` closed a
+  descriptor twice; a dot in a directory name of the ssh client's path prevented the `.exe`
+  lookup, and the environment variable was read in the ANSI code page; PowerShell's other quote
+  characters in a test registry directory; back-to-back logins when the rounds end at once.
+  Left as it is: the local port of a tunnel is free between choosing it and ssh's bind (DESIGN).
+* Checked by hand against a real `sshd` (WSL2 Ubuntu 22.04, a throwaway server on port 2222;
+  Python producer there with the default loopback bind), from Windows with both the Git for
+  Windows client (OpenSSH 10.2) and the built-in one (9.5): `svkt discover --ssh` lists the
+  producer, `svkt capture ssh://` records it (2071 / 5702 zones in 3 s, 0 dropped), a port
+  without a listener and a refused key give ssh's message, the viewer (`--remote-host`,
+  `--connect ssh://`, screenshot) lists the host's producers, shows a failed host in red and
+  streams through the tunnel; no ssh process of ours was left afterwards. Repeated with the
+  final address form and the built-in client after the review fixes (the ssh port then given
+  through `SVKT_SSH_COMMAND`): the same results.
+* Verified on the final code: Windows MSVC 19.52 Release, full tree, 0 warnings outside `_deps`
+  (reader objects recompiled), ctest 28 of 28 (parallel), the ssh test cases 4 times in a row;
+  Docker Ubuntu 24.04 with g++ 13, g++ 14 and clang 18 side by side: warning-clean, ctest 27 of
+  27, Python 142 OK (3 skipped), `CI OK`, each. In the round before, under the same load, one
+  `svkt_client_metrics_tests` failure (g++ 13, `sys.cpu %`) and the CLI test race named below;
+  neither came back.
+* Measured there, ping round trip of a tunnelled session: 0.3 ms without ssh, 3 ms with the Git
+  client, 57 ms with the Windows client; the ping offsets agreed within 2 ms (bound: half the
+  round trip). Not investigated why the Windows client is that slow.
+* Not tested: a Windows machine as the ssh target through a real `sshd` (its PowerShell listing
+  command ran only locally, through the stand-in); the viewer's remote-host rows by mouse
+  (right-click menu, tooltips); a Linux viewer with a display; logins through a jump host; a
+  host whose `~/.ssh/config` shares connections (`ControlMaster`); a producer in a container
+  (not listed: its registry file is inside the container; reached by port if the port is
+  published to the host's loopback and it binds `0.0.0.0` there).
+* An existing reader test raced under load (`cli: svkt capture records a live producer`: the
+  mock's Bye counter read right after the CLI exited): it now waits for it, as the other checks do.
+
 ### 2026-11-22: producers stay off the network by default (decision 9)
 
 * Decided by the maintainer: there is no authentication or encryption, so a producer is local unless
@@ -615,8 +685,8 @@ log).
   rerun alone; Python 3 on Windows 142 tests OK (6 skipped). Docker Ubuntu 24.04 with g++ 13,
   g++ 14 and clang 18, run side by side: warning-clean, ctest 27 of 27, Python 142 OK (3
   skipped), `CI OK`, each.
-* Proposed, not decided: the viewer and `svkt capture` opening SSH tunnels themselves
-  (`--connect ssh://user@host`), by running the system `ssh` client.
+* Followed the same day by tunnels opened by the viewer and `svkt capture` themselves (the entry
+  above).
 
 ### 2026-11-22: viewer: the warnings / errors behind a count chip in its tooltip
 

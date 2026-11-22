@@ -71,6 +71,9 @@ struct TimelineSettings {
     // Highest the pinned band may get, as a share of the tracks area (drag its bottom edge; it scrolls when its
     // items need more).
     float pinned_band_share = 0.45f;
+    // Not a timeline setting, but remembered with them: the machines whose producers the Sources panel lists over
+    // ssh, as "ssh://[user@]host" (App::add_remote_host).
+    std::vector<std::string> remote_hosts;
 
     // (Persisted between runs by prefs.cpp: a new field needs its entry there.)
     bool operator==(const TimelineSettings&) const = default;

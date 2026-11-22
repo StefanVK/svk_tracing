@@ -1,7 +1,8 @@
 // svkt - command line tool (DESIGN section 3).
 //
-//   svkt discover [--seconds N] [--no-multicast] [--registry-dir DIR]
-//   svkt capture HOST[:PORT]... -o out.svkt [--seconds N] [--queue-mb M]
+//   svkt discover [--seconds N] [--no-multicast] [--registry-dir DIR] [--ssh [USER@]HOST]...
+//   svkt capture ENDPOINT... -o out.svkt [--seconds N] [--queue-mb M]
+//       ENDPOINT: HOST[:PORT], or through an ssh tunnel ssh://[USER@]HOST[:PORT]
 //   svkt convert in.svkt -o out.json|out.svkt
 //   svkt info in.svkt [--tracks] [--bench] [--budget-mb M] [--severity warning|error [--limit N]]
 //   svkt gen -o big.svkt [--zones N] [--streams S] [--threads T] [--fibers F] [--seed X] [--same-domain]
@@ -13,6 +14,7 @@
 #include <svkt/reader/file.hpp>
 #include <svkt/reader/model.hpp>
 #include <svkt/reader/platform.hpp>
+#include <svkt/reader/ssh.hpp>
 #include <svkt/reader/wall_clock.hpp>
 
 #include <atomic>
@@ -42,7 +44,10 @@ int usage(std::FILE* f = stderr) {
     std::fprintf(f,
                  "usage:\n"
                  "  svkt discover [--seconds N] [--no-multicast] [--registry-dir DIR]\n"
-                 "  svkt capture HOST[:PORT]... -o out.svkt [--seconds N] [--queue-mb M]\n"
+                 "                [--ssh [USER@]HOST]...   (the producers of those machines instead, over ssh)\n"
+                 "  svkt capture ENDPOINT... -o out.svkt [--seconds N] [--queue-mb M]\n"
+                 "                ENDPOINT: HOST[:PORT], or through an ssh tunnel ssh://[USER@]HOST[:PORT]\n"
+                 "                          (PORT: the producer's port on that machine, default 47474)\n"
                  "  svkt convert in.svkt -o out.json|out.svkt\n"
                  "  svkt info in.svkt [--tracks] [--bench] [--budget-mb M] [--severity warning|error [--limit N]]\n"
                  "  svkt gen -o big.svkt [--zones N] [--streams S] [--threads T] [--fibers F] [--seed X]\n"
@@ -116,16 +121,62 @@ std::string fmt_ns(int64_t ns) {
 double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
 // ---------------------------------------------------------------------------------------------------------------
+// `svkt discover --ssh ...`: the producers registered on other machines, read over ssh (one login each).
+int discover_ssh(const std::vector<SshTarget>& targets, const std::string& registry_dir) {
+    int rc = 0;
+    bool header = false;
+    for (const SshTarget& t : targets) {
+        SshOptions so;
+        so.registry_dir = registry_dir;
+        RemoteListing l;
+        std::string err;
+        if (!SshDiscovery::list_once(t, so, l, &err)) {
+            std::fprintf(stderr, "%s: %s\n", t.url().c_str(), err.c_str());
+            rc = 1;
+            continue;
+        }
+        if (l.producers.empty()) {
+            std::printf("%s: no producers found\n", t.url().c_str());
+            continue;
+        }
+        if (!header)
+            std::printf("%-24s %-8s %-34s %-5s %-16s %s\n", "process", "pid", "endpoint", "busy", "instance", "host");
+        header = true;
+        for (const Announcement& a : l.producers) {
+            char iid[24];
+            std::snprintf(iid, sizeof(iid), "%016llx", static_cast<unsigned long long>(a.instance_id));
+            const std::string ep = t.url() + ":" + std::to_string(a.tcp_port);
+            std::printf("%-24s %-8u %-34s %-5s %-16s %s\n", a.process_name.c_str(), a.pid, ep.c_str(),
+                        a.busy ? "yes" : "no", iid, a.host_name.c_str());
+        }
+    }
+    return rc;
+}
+
 int cmd_discover(int argc, char** argv) {
     DiscoveryOptions o;
     double seconds = 2;
+    std::vector<SshTarget> ssh;
     for (int i = 0; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--seconds" && i + 1 < argc && parse_seconds(argv[i + 1], seconds)) ++i;
         else if (a == "--no-multicast") o.multicast = false;
         else if (a == "--registry-dir" && i + 1 < argc) o.registry_dir = argv[++i];
-        else return usage();
+        else if (a == "--ssh" && i + 1 < argc) {
+            const std::string v = argv[++i];
+            SshTarget t;
+            uint16_t port = 0;
+            std::string err;
+            if (!parse_ssh_endpoint(is_ssh_endpoint(v) ? v : "ssh://" + v, t, port, &err) || port) {
+                std::fprintf(stderr, "error: bad --ssh '%s': %s\n", v.c_str(),
+                             port ? "expected [user@]host (a machine, without a producer's port)" : err.c_str());
+                return 2;
+            }
+            ssh.push_back(std::move(t));
+        } else return usage();
     }
+    // With --ssh: those machines' registries (--registry-dir is then a directory there) instead of this one's.
+    if (!ssh.empty()) return discover_ssh(ssh, o.registry_dir);
     Discovery d(o);
     if (!d.start()) std::fprintf(stderr, "warning: multicast listener unavailable: %s\n", d.multicast_error().c_str());
     std::signal(SIGINT, on_sigint);
@@ -170,8 +221,9 @@ int cmd_capture(int argc, char** argv) {
     std::vector<ConnectionOptions> opts;
     for (const std::string& ep : endpoints) {
         ConnectionOptions co;
-        if (!parse_host_port(ep, co.host, co.port)) {
-            std::fprintf(stderr, "error: bad endpoint '%s'\n", ep.c_str());
+        std::string perr;
+        if (!parse_endpoint(ep, co, &perr)) {
+            std::fprintf(stderr, "error: bad endpoint '%s': %s\n", ep.c_str(), perr.c_str());
             return 2;
         }
         co.max_queue_bytes = static_cast<size_t>(std::max<uint64_t>(queue_mb, 4)) << 20;
