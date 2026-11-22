@@ -47,7 +47,7 @@ Everything is a cheap no-op before `init()` and after `shutdown()`.
 
 | Function | Notes |
 |---|---|
-| `init(process_name=None, port=47474, **options)` | Starts recording + the `svkt-server` thread. Options: `bind_address` ("127.0.0.1": this machine only; "0.0.0.0" or an interface address to listen on the network, see "Remote access" in the main README), `port_range` (16), `port=0` (ephemeral), `enable_server`, `enable_discovery` (local registry file), `discovery_multicast` (False), `tiers`, `min_level`, `stream_interval_ms`, `max_live_records`, `allow_remote_save`, `allow_remote_save_from_network`, `save_directory`, `save_max_files`, `save_max_bytes`. Returns False if already active. |
+| `init(process_name=None, port=47474, **options)` | Starts recording + the `svkt-server` thread. Options: `bind_address` ("127.0.0.1": this machine only; "0.0.0.0" or an interface address to listen on the network, see "Remote access" in the main README), `port_range` (16), `port=0` (ephemeral), `enable_server`, `enable_discovery` (local registry file), `discovery_multicast` (False), `tiers`, `min_level`, `stream_interval_ms`, `max_live_records` (per consumer), `max_consumers` (4; 1..64), `allow_remote_save`, `allow_remote_save_from_network`, `save_directory`, `save_max_files`, `save_max_bytes`. Returns False if already active. |
 | `shutdown()` | Sends remaining live data + Goodbye, stops the server, removes the registry file. Also registered with `atexit`. |
 | `zone(name, level=NORMAL, color=0, severity=INFO, **args)` | Context manager (`with` / `async with`). Methods: `arg(k, v)`, `set_name(n)`, `severity(s)` (marks the zone `WARNING` / `ERROR` like the `severity` keyword, keeps its level; the last call wins), `flow_begin/step/end(fid)` (all chainable). Exceptions escaping the block are recorded as arg `exception` (`"ValueError: msg"`) and re-raised. |
 | `traced` / `traced("name", level=..., color=...)` | Decorator for sync and `async def` functions (generator functions are returned unchanged). |
@@ -153,8 +153,11 @@ record bodies never exceed 65535 bytes (excess args are dropped, flagged).
   `stream_interval_ms`; it compares a version counter, and like ClockSync it
   waits while the consumer is backpressured). Chrome JSON: `process_labels`
   args `"system": {...}` with the same entries in the same order.
-* **Server.** One consumer at a time (second one gets `Error{Busy}` right after
-  accept unless the first was silent > 5 s), heartbeat timeout 10 s, a connection whose sends
+* **Server.** Up to `max_consumers` consumers at a time (default 4), each with
+  its own history snapshot, live queue (`max_live_records`), backpressure and
+  `Dropped` accounting, so one that stops reading only loses its own records.
+  One more gets `Error{Busy}` right after accept unless a consumer has been
+  silent > 5 s (the one silent the longest is replaced). Heartbeat timeout 10 s, a connection whose sends
   make no progress for 5 s *and* that sent nothing for 5 s is closed (a consumer
   that still pings but stopped reading is kept and gets `Dropped` reports),
   TCP keepalive, Windows `SO_EXCLUSIVEADDRUSE`. When a track's open zones are

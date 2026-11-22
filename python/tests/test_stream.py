@@ -8,7 +8,7 @@ import time
 import unittest
 
 import svkt
-from svkt import _clock, _sysinfo
+from svkt import _clock, _server, _sysinfo
 from svkt import _proto as P
 from helpers import TracerTestCase
 from svkt_decoder import Consumer
@@ -341,7 +341,37 @@ class StreamTests(TracerTestCase):
                          ("live error text", "error", svkt.CRITICAL))
         self.assertEqual(m.undefined, [])
 
+    def test_busy_when_every_slot_is_taken(self):
+        # Default max_consumers (4): four consumers are served, a fifth gets Busy.
+        self.assertEqual(svkt._core.current_tracer().cfg.max_consumers, 4)
+        cs = []
+        for _ in range(4):
+            c = self.connect()
+            self.assertTrue(c.wait_for(history_done))
+            self.assertEqual(c.model.errors, [])
+            c.ping()
+            cs.append(c)
+        self.assertTrue(svkt.stats()["client_connected"])
+        c5 = self.connect()
+        self.assertTrue(c5.wait_for(lambda m: m.errors))
+        self.assertEqual(c5.header, (b"SVKT", 1, 0))
+        self.assertEqual(c5.model.errors[0]["code"], P.ERR_BUSY)
+        self.assertTrue(c5.wait_closed())
+        # every consumer still served
+        with svkt.zone("still_live"):
+            pass
+        for c in cs:
+            self.assertTrue(c.wait_for(lambda m: m.zones("still_live")))
+            self.assertFalse(c.closed)
+        # a freed slot is available again
+        cs[0].bye()
+        self.assertTrue(cs[0].wait_closed())
+        c6 = self.connect()
+        self.assertTrue(c6.wait_for(history_done))
+        self.assertEqual(c6.model.errors, [])
+
     def test_busy_second_consumer(self):
+        self.restart(max_consumers=1)
         c1 = self.connect()
         self.assertTrue(c1.wait_for(history_done))
         c1.ping()
@@ -356,7 +386,7 @@ class StreamTests(TracerTestCase):
         self.assertTrue(c1.wait_for(lambda m: m.zones("still_live")))
 
     def test_silent_consumer_replaced(self):
-        self.restart(consumer_stale_s=0.3)
+        self.restart(consumer_stale_s=0.3, max_consumers=1)
         c1 = self.connect()
         self.assertTrue(c1.wait_for(history_done))
         time.sleep(0.6)  # c1 stays silent
@@ -364,6 +394,200 @@ class StreamTests(TracerTestCase):
         self.assertTrue(c2.wait_for(history_done))
         self.assertEqual(c2.model.errors, [])
         self.assertTrue(c1.wait_closed())
+
+    def test_silent_consumer_replaced_when_every_slot_is_taken(self):
+        # The newcomer replaces the consumer silent the longest, and only one
+        # silent longer than consumer_stale_s.
+        self.restart(consumer_stale_s=1.0, max_consumers=3)
+        silent = self.connect()
+        self.assertTrue(silent.wait_for(history_done))
+        time.sleep(0.3)
+        less_silent = self.connect()
+        self.assertTrue(less_silent.wait_for(history_done))
+        alive = self.connect()
+        self.assertTrue(alive.wait_for(history_done))
+
+        def keep_alive(seconds, cs):
+            end = time.monotonic() + seconds
+            while time.monotonic() < end:
+                for c in cs:
+                    c.ping()
+                    c.pump(0.02)
+
+        keep_alive(1.5, [alive])      # both others silent > 1 s now
+        new1 = self.connect()
+        self.assertTrue(new1.wait_for(history_done))
+        self.assertEqual(new1.model.errors, [])
+        self.assertTrue(silent.wait_closed())
+        self.assertFalse(less_silent.closed)
+        new2 = self.connect()          # replaces the other silent one
+        self.assertTrue(new2.wait_for(history_done))
+        self.assertEqual(new2.model.errors, [])
+        self.assertTrue(less_silent.wait_closed())
+        keep_alive(0.1, [alive, new1, new2])
+        late = self.connect()          # nobody is stale: Busy
+        self.assertTrue(late.wait_for(lambda m: m.errors))
+        self.assertEqual(late.model.errors[0]["code"], P.ERR_BUSY)
+        for c in (alive, new1, new2):
+            c.ping()
+            self.assertTrue(c.wait_for(lambda m: m.pongs))
+            self.assertFalse(c.closed)
+
+    def test_max_consumers_is_clamped(self):
+        self.assertEqual(svkt.Config(max_consumers=0).max_consumers, 1)
+        self.assertEqual(svkt.Config(max_consumers=-5).max_consumers, 1)
+        self.assertEqual(svkt.Config(max_consumers=1000).max_consumers, 64)
+        self.assertEqual(svkt.Config(max_consumers="3").max_consumers, 3)
+        self.assertEqual(svkt.Config().max_consumers, 4)
+        with self.assertRaises(ValueError):
+            svkt.Config(max_consumers="many")
+
+    def pump_all(self, consumers, pred, timeout=20.0):
+        """Reads from every consumer (pinging them) until pred() holds."""
+        deadline = time.monotonic() + timeout
+        next_ping = 0.0
+        while time.monotonic() < deadline:
+            if pred():
+                return True
+            if time.monotonic() >= next_ping:
+                for c in consumers:
+                    try:
+                        c.ping()
+                    except OSError:
+                        pass
+                next_ping = time.monotonic() + 0.5
+            for c in consumers:
+                c.pump(0.01)
+        return pred()
+
+    @staticmethod
+    def split_zones(m, name):
+        """(arg i of the history zones ``name``, of the live ones), in stream order."""
+        hist, live = [], []
+        end = m.history_end_index
+        for idx, r in enumerate(m.records):
+            if r["kind"] == "Zone" and r["name"] == name:
+                (hist if idx < end else live).append(r["args_d"]["i"])
+        return hist, live
+
+    def test_several_consumers_receive_history_and_the_same_live_records(self):
+        with svkt.zone("before", level=svkt.IMPORTANT, i=-1):
+            pass
+        cs = [self.connect() for _ in range(3)]
+        for c in cs:
+            self.assertTrue(c.wait_for(history_done))
+        n = 500
+        for i in range(n):
+            with svkt.zone("live", i=i):
+                pass
+        self.assertTrue(self.pump_all(cs, lambda: all(len(c.model.zones("live")) >= n for c in cs)))
+        for c in cs:
+            m = c.model
+            hist, _live = self.split_zones(m, "before")
+            self.assertEqual(hist, [-1])
+            hist, live = self.split_zones(m, "live")
+            self.assertEqual(hist, [])
+            self.assertEqual(live, list(range(n)))
+            self.assertEqual(m.dropped, [])
+            self.assertEqual(m.errors, [])
+            self.assertEqual(m.undefined, [])
+        st = svkt.stats()
+        self.assertEqual(st["events_dropped_stream"], 0)
+        self.assertGreaterEqual(st["events_streamed"], 3 * (n + 1))
+
+    def test_consumer_joining_while_another_streams_gets_every_record_once(self):
+        first = self.connect()
+        self.assertTrue(first.wait_for(history_done))
+        n = 20000
+        half = threading.Event()
+
+        def record():
+            for i in range(n):
+                with svkt.zone("flow", i=i):
+                    pass
+                if i % 200 == 199:
+                    if i >= n // 2:
+                        half.set()
+                    time.sleep(0.002)
+        th = threading.Thread(target=record)
+        th.start()
+        self.addCleanup(th.join)
+        while not half.is_set():
+            first.pump(0.01)
+        second = self.connect()
+        both = [first, second]
+        self.assertTrue(self.pump_all(both, lambda: second.model.history_end_index is not None))
+        th.join()
+        self.assertTrue(self.pump_all(
+            both, lambda: all(len(c.model.zones("flow")) >= n for c in both)))
+        hist, live = self.split_zones(first.model, "flow")
+        self.assertEqual(hist, [])
+        self.assertEqual(live, list(range(n)), "first consumer: every record once, in order")
+        hist, live = self.split_zones(second.model, "flow")
+        self.assertGreater(len(hist), 0)
+        self.assertGreater(len(live), 0)
+        # history + live partition the records: a prefix, then the rest
+        self.assertEqual(sorted(hist), list(range(len(hist))))
+        self.assertEqual(live, list(range(len(hist), n)))
+        for c in both:
+            self.assertEqual(c.model.dropped, [])
+            self.assertEqual(c.model.errors, [])
+            self.assertEqual(c.model.undefined, [])
+        self.assertEqual(svkt.stats()["events_dropped_stream"], 0)
+
+    def test_slow_consumer_does_not_cost_the_others_records(self):
+        old = _server.OUT_HIGH_WATER
+        _server.OUT_HIGH_WATER = 256 << 10
+        self.addCleanup(setattr, _server, "OUT_HIGH_WATER", old)
+        self.restart(max_live_records=5000)
+        fast = self.connect()
+        slow = self.connect(rcvbuf=4096)
+        for c in (fast, slow):
+            self.assertTrue(c.wait_for(history_done))
+        # ~10 MB at <= ~10k records/s: far more than the slow consumer's socket
+        # buffers + OUT_HIGH_WATER + live queue hold; the fast one keeps up.
+        n = 30000
+        pad = "x" * 300
+        done = threading.Event()
+
+        def record():
+            for i in range(n):
+                with svkt.zone("bulk", i=i, pad=pad):
+                    pass
+                if i % 100 == 99:
+                    time.sleep(0.01)
+            done.set()
+        th = threading.Thread(target=record)
+        th.start()
+        self.addCleanup(th.join)
+        # The slow consumer pings (it is kept) but reads nothing meanwhile.
+        next_ping = 0.0
+        deadline = time.monotonic() + 60
+        while not (done.is_set() and len(fast.model.zones("bulk")) >= n) \
+                and time.monotonic() < deadline:
+            if time.monotonic() >= next_ping:
+                fast.ping()
+                slow.ping()
+                next_ping = time.monotonic() + 0.5
+            fast.pump(0.01)
+        th.join()
+        lost_in_between = svkt.stats()["events_dropped_stream"]
+        self.assertGreater(lost_in_between, 0, "the slow consumer was never backpressured")
+        _hist, live = self.split_zones(fast.model, "bulk")
+        self.assertEqual(live, list(range(n)), "fast consumer: every record once, in order")
+        self.assertEqual(fast.model.dropped, [])
+        self.assertFalse(slow.closed)
+        # Once it reads again, the slow consumer gets the rest and the loss as Dropped.
+        self.assertTrue(slow.wait_for(
+            lambda m: len(m.zones("bulk")) + sum(d["count"] for d in m.dropped) >= n,
+            timeout=30, ping_every=0.5))
+        got = len(slow.model.zones("bulk"))
+        lost = sum(d["count"] for d in slow.model.dropped)
+        self.assertGreater(lost, 0)
+        self.assertEqual(got + lost, n)
+        self.assertEqual(svkt.stats()["events_dropped_stream"], lost)
+        self.assertEqual(fast.model.dropped, [])
+        self.assertEqual(slow.model.undefined, [])
 
     def test_heartbeat_timeout(self):
         self.restart(heartbeat_timeout_s=0.8)

@@ -1,13 +1,20 @@
-"""The ``svkt-server`` background thread: TCP listener, one consumer at a time,
-handshake, history + live streaming, heartbeat/send deadlines, Ping/Pong,
-SaveRequest, SetStreamLevel, Bye/Goodbye, clock sampling and discovery.
+"""The ``svkt-server`` background thread: TCP listener, up to
+``max_consumers`` consumers at once, handshake, history + live streaming,
+heartbeat/send deadlines, Ping/Pong, SaveRequest, SetStreamLevel, Bye/Goodbye,
+clock sampling and discovery.
 
-Only this thread does socket I/O. Application threads never wait on it: they
-append to the tracer's live queue, which is bounded (overflow -> Dropped).
+Every consumer is served independently: its own history snapshot, live queue
+(bounded; overflow -> Dropped for that consumer only), backpressure, timers and
+liveness checks. A consumer that stops reading or fails never delays or
+closes the others.
+
+Only this thread does socket I/O. Application threads never wait on it: the
+records they hand to the tracer reach the consumers' bounded live queues.
 """
 
 import collections
 import ipaddress
+import select
 import selectors
 import socket
 import struct
@@ -36,6 +43,7 @@ MAX_PENDING_CONNS = 8
 OPEN_ZONE_INTERVAL_S = 0.1
 ANNOUNCE_INTERVAL_S = 1.0
 CLOSE_LINGER_S = 1.0              # time given to flush Error/Goodbye before closing
+BUSY_TEXT = "the producer already serves its maximum number of consumers"
 
 
 def _is_loopback(addr):
@@ -96,6 +104,8 @@ class _Conn:
         self.open_sent = {}
         self.clock_pending = None
         self.want_write = False
+        self.live = None                # its tracer LiveState while in state "consumer"
+        self.next_open = 0.0            # next OpenZone set check
 
     def push(self, data, now):
         if data:
@@ -127,13 +137,16 @@ class Server(threading.Thread):
         self.announcer = announcer
         self.interval = max(0.001, cfg.stream_interval_ms / 1000.0)
         self.saves = SaveManager(tr)
-        self.connected = False
+        self.max_consumers = cfg.max_consumers
+        self.connected = False          # at least one consumer (state "consumer")
         self._stop_evt = threading.Event()
-        self._consumer = None
+        # Connections past the handshake (state "consumer", or "closing" after an
+        # error until flushed); only those in state "consumer" count toward
+        # max_consumers.
+        self._consumers = []
         self._pending = []
         self._responses = collections.deque()   # (conn_id, framed bytes); appended by save workers
         self._sel = None
-        self._next_open = 0.0
         self._next_announce = 0.0
 
     # ------------------------------------------------------------------ lifecycle
@@ -152,9 +165,7 @@ class Server(threading.Thread):
         registrations), and the registry file stays (it is the parent's). Runs
         on the only thread of the child; never raises."""
         socks = [self.listener]
-        c = self._consumer
-        if c is not None:
-            socks.append(c.sock)
+        socks.extend(c.sock for c in list(self._consumers))
         socks.extend(p.sock for p in list(self._pending))
         a = self.announcer
         if a is not None:
@@ -207,28 +218,43 @@ class Server(threading.Thread):
             try:
                 self._periodic(time.monotonic())
             except Exception:  # noqa: BLE001 - the server thread must never die
-                c = self._consumer
-                if c is not None:
-                    self._close(c)
+                pass   # per-connection failures are handled (closed) in _periodic
 
     def _shutdown_sockets(self):
-        c = self._consumer
-        if c is not None and c.sock is not None:
+        # Final live records, then Goodbye, to every consumer; then a best-effort
+        # flush of all of them together, bounded by CLOSE_LINGER_S in total (a
+        # stalled consumer cannot delay the others' Goodbye).
+        now = time.monotonic()
+        flush = []
+        for c in list(self._consumers):
+            if c.sock is None or c.state != "consumer":
+                self._close(c)
+                continue
             try:
-                # Final live records, then Goodbye; best-effort blocking flush.
-                self._pump_live(c, time.monotonic(), force=True)
+                self._pump_live(c, now, force=True)
                 if c.encoder.system_info_version != app_info_version():
                     c.encoder.system_info()
                 c.encoder.goodbye()
-                c.push(c.encoder.take(), time.monotonic())
-                c.sock.setblocking(True)
-                c.sock.settimeout(CLOSE_LINGER_S)
-                while c.out:
-                    chunk = c.out.popleft()
-                    c.sock.sendall(memoryview(chunk)[c.out_off:])
-                    c.out_off = 0
-            except OSError:
-                pass
+                c.push(c.encoder.take(), now)
+                flush.append(c)
+            except Exception:  # noqa: BLE001 - one bad connection must not stop the others
+                self._close(c)
+        deadline = time.monotonic() + CLOSE_LINGER_S
+        while flush:
+            now = time.monotonic()
+            for c in flush:
+                try:
+                    self._write(c, now)
+                except Exception:  # noqa: BLE001
+                    self._close(c)
+            flush = [c for c in flush if c.sock is not None and c.out]
+            if not flush or now >= deadline:
+                break
+            try:
+                select.select([], [c.sock for c in flush], [], min(0.05, deadline - now))
+            except (OSError, ValueError):
+                break
+        for c in list(self._consumers):
             self._close(c)
         for c in list(self._pending):
             self._close(c)
@@ -270,17 +296,27 @@ class Server(threading.Thread):
             except (KeyError, ValueError, OSError):
                 self._close(conn)
                 continue
-            if self._busy(now):
+            if not self._admit(now)[0]:
                 # PROTOCOL 3: Busy right after accept, without waiting for the
                 # newcomer's stream header.
-                self._reply_error(conn, now, P.ERR_BUSY, "another consumer is connected")
+                self._reply_error(conn, now, P.ERR_BUSY, BUSY_TEXT)
 
-    def _busy(self, now):
-        """True if a live consumer holds the producer (one that has been silent
-        longer than consumer_stale_s may be replaced by a new connection)."""
-        cur = self._consumer
-        return (cur is not None and cur.sock is not None and cur.state == "consumer"
-                and now - cur.last_rx <= self.cfg.consumer_stale_s)
+    def _n_consumers(self):
+        """Connections that count toward max_consumers (state "consumer")."""
+        return sum(1 for c in self._consumers if c.state == "consumer" and c.sock is not None)
+
+    def _admit(self, now):
+        """(admit, victim): whether a new consumer can be served now and, if
+        every slot is taken, the consumer it replaces: the one silent the
+        longest, if that has been silent longer than consumer_stale_s (else
+        admit is False: Busy). victim is None while a slot is free."""
+        active = [c for c in self._consumers if c.state == "consumer" and c.sock is not None]
+        if len(active) < self.max_consumers:
+            return True, None
+        victim = min(active, key=lambda c: c.last_rx)
+        if now - victim.last_rx > self.cfg.consumer_stale_s:
+            return True, victim
+        return False, None
 
     def _reply_error(self, conn, now, code, text):
         """Stream header + Error, then close after flushing (pre-handshake)."""
@@ -304,15 +340,25 @@ class Server(threading.Thread):
         conn.out_bytes = 0
         if conn in self._pending:
             self._pending.remove(conn)
-        if conn is self._consumer:
-            self._consumer = None
-            self.connected = False
-            self.tr.stop_live()
-            self._next_announce = 0.0   # announce the state change promptly
+        if conn in self._consumers:
+            self._consumers.remove(conn)
+            self._consumer_gone(conn)
+
+    def _consumer_gone(self, conn):
+        """A consumer stopped counting (closed, or closing after an error): its
+        live stream ends, and the changed state is announced promptly."""
+        if conn.live is not None:
+            self.tr.stop_live(conn.live)
+            conn.live = None
+        self.connected = self._n_consumers() > 0
+        self._next_announce = 0.0
 
     def _close_after_flush(self, conn, now):
+        was_consumer = conn.state == "consumer"
         conn.state = "closing"
         conn.close_at = now + CLOSE_LINGER_S
+        if was_consumer:
+            self._consumer_gone(conn)   # no live records are queued for it any more
         self._write(conn, now)
         if conn.sock is not None and not conn.out:
             self._half_close(conn)
@@ -406,16 +452,16 @@ class Server(threading.Thread):
                       now)
             self._close_after_flush(conn, now)
             return
-        cur = self._consumer
-        if cur is not None:
-            if self._busy(now):
-                conn.push(hdr + error_msg(P.ERR_BUSY, "another consumer is connected"), now)
-                self._close_after_flush(conn, now)
-                return
-            self._close(cur)   # silent > stale limit: replaced by the new connection
+        admit, victim = self._admit(now)
+        if not admit:
+            conn.push(hdr + error_msg(P.ERR_BUSY, BUSY_TEXT), now)
+            self._close_after_flush(conn, now)
+            return
+        if victim is not None:
+            self._close(victim)   # silent > stale limit: replaced by the new connection
         self._pending.remove(conn)
         conn.state = "consumer"
-        self._consumer = conn
+        self._consumers.append(conn)
         self.connected = True
         self._next_announce = 0.0
         tr = self.tr
@@ -425,16 +471,17 @@ class Server(threading.Thread):
         tr.clock.tick(force=True)
         for s in tr.clock.samples():
             enc.clock_sync(s)
-        # History and live start atomically: every record is either in the
-        # history snapshot or in the live queue, never both, never neither.
-        history, discards = tr.snapshot(start_live=True)
+        # History and this consumer's live stream start atomically: every record
+        # is either in its history snapshot or in its live queue, never both,
+        # never neither. Other consumers' live streams are not touched.
+        history, discards, conn.live = tr.snapshot(start_live=True)
         open_snap = tr.snapshot_open_zones()
         before = enc.records
         enc.history(history, discards, open_snap, reason=0)
         tr.n_streamed += enc.records - before
         conn.open_sent = {t: tuple(e) for t, e in open_snap}
         conn.push(enc.take(), now)
-        self._next_open = now + OPEN_ZONE_INTERVAL_S
+        conn.next_open = now + OPEN_ZONE_INTERVAL_S
         self._write(conn, now)
 
     def _process(self, conn, now):
@@ -503,9 +550,11 @@ class Server(threading.Thread):
     # ------------------------------------------------------------------ periodic work
     def _pump_live(self, c, now, force=False):
         if not force and c.out_bytes >= OUT_HIGH_WATER:
-            return  # slow consumer: let the bounded live queue absorb / drop
+            return  # slow consumer: let its bounded live queue absorb / drop
+        if c.live is None:
+            return
         enc = c.encoder
-        recs, drops = self.tr.take_live()
+        recs, drops = self.tr.take_live(c.live)
         if not recs and not drops:
             return
         before = enc.records
@@ -522,64 +571,52 @@ class Server(threading.Thread):
         # (rare, amortized) ended-track scan: never on an application thread.
         tr.drain(maintain=True)
         sample = tr.clock.tick()   # retained independent of any consumer
-        c = self._consumer
-        if c is not None and c.sock is not None:
-            if c.state == "closing":
-                if now >= c.close_at:
+        cfg = self.cfg
+        for c in list(self._consumers):
+            if c.sock is None:
+                continue
+            try:
+                if c.state == "closing":
+                    if now >= c.close_at:
+                        self._close(c)
+                    else:
+                        self._write(c, now)
+                elif now - c.last_rx > cfg.heartbeat_timeout_s:
                     self._close(c)
-                else:
-                    self._write(c, now)
-            elif now - c.last_rx > self.cfg.heartbeat_timeout_s:
+                elif (c.out and now - c.last_progress > cfg.send_deadline_s
+                      and now - c.last_rx > cfg.send_deadline_s):
+                    # Stalled sends AND a silent peer: gone without RST. A consumer that
+                    # still pings but stopped reading (backpressure) is kept; live records
+                    # then overflow and are reported as Dropped (DESIGN 2).
+                    self._close(c)
+            except Exception:  # noqa: BLE001 - one bad connection must not affect the others
                 self._close(c)
-            elif (c.out and now - c.last_progress > self.cfg.send_deadline_s
-                  and now - c.last_rx > self.cfg.send_deadline_s):
-                # Stalled sends AND a silent peer: gone without RST. A consumer that
-                # still pings but stopped reading (backpressure) is kept; live records
-                # then overflow and are reported as Dropped (DESIGN 2).
-                self._close(c)
-        c = self._consumer
-        if c is not None and c.sock is not None and c.state == "consumer":
-            enc = c.encoder
-            if sample is not None:
-                c.clock_pending = sample
-            backpressured = c.out_bytes >= OUT_HIGH_WATER
-            if c.clock_pending is not None and not backpressured:
-                enc.clock_sync(c.clock_pending)
-                c.clock_pending = None
-            if enc.system_info_version != app_info_version() and not backpressured:
-                # set_system_info() changed an entry: the complete SystemInfo again
-                # (PROTOCOL 4; it replaces the earlier one at the consumer).
-                enc.system_info()
-            if now >= self._next_open and not backpressured:
-                # Snapshot open zones BEFORE taking live records, so a zone that
-                # closes in between is superseded by its Zone record afterwards.
-                self._next_open = now + OPEN_ZONE_INTERVAL_S
-                snap = tr.snapshot_open_zones()
-                changed = []
-                new_sent = {}
-                for track, entries in snap:
-                    tup = tuple(entries)
-                    new_sent[track] = tup
-                    if c.open_sent.get(track) != tup:
-                        changed.append((track, entries))
-                # Tracks whose zones all ended: an empty set (PROTOCOL 5.1) clears the
-                # consumer's provisional open zones even if a Zone record was lost.
-                for track in c.open_sent:
-                    if track not in new_sent:
-                        changed.append((track, []))
-                c.open_sent = new_sent
-                if changed:
-                    enc.open_zones(changed)
-            c.push(enc.take(), now)
-            self._pump_live(c, now)
+        # Save Responses, routed by connection id; those for connections that
+        # are gone are discarded.
+        if self._responses:
+            by_id = {c.id: c for c in self._consumers
+                     if c.sock is not None and c.state == "consumer"}
             while self._responses:
                 cid, data = self._responses.popleft()
-                if cid == c.id:
+                c = by_id.get(cid)
+                if c is not None:
                     c.push(data, now)
-            if c.out:
-                self._write(c, now)
-        else:
-            self._responses.clear()
+        open_snap = None   # one open-zone snapshot per pass, shared by the consumers due
+        for c in list(self._consumers):
+            if c.sock is None or c.state != "consumer":
+                continue
+            try:
+                if sample is not None:
+                    c.clock_pending = sample
+                if open_snap is None and now >= c.next_open and c.out_bytes < OUT_HIGH_WATER:
+                    # Taken BEFORE this consumer's (and every later one's) live
+                    # records are taken, so a zone that closes in between is
+                    # superseded by its Zone record afterwards.
+                    open_snap = tr.snapshot_open_zones()
+                self._stream(c, now, open_snap)
+            except Exception:  # noqa: BLE001 - one bad connection must not affect the others
+                self._close(c)
+        self._reap_orphan_lives()
         for p in list(self._pending):
             if p.state == "closing":
                 if p.close_at is not None and now >= p.close_at:
@@ -590,4 +627,53 @@ class Server(threading.Thread):
                 self._close(p)
         if self.announcer is not None and now >= self._next_announce:
             self._next_announce = now + ANNOUNCE_INTERVAL_S
-            self.announcer.announce(self.port, self._consumer is not None)
+            # Busy: a new connection would be refused (every slot taken).
+            self.announcer.announce(self.port, self._n_consumers() >= self.max_consumers)
+
+    def _stream(self, c, now, open_snap):
+        """One pass for the consumer ``c``: ClockSync, SystemInfo and OpenZone
+        set updates (deferred while it is backpressured), its live records and
+        a non-blocking write. ``open_snap``: open zones snapshotted before this
+        consumer's live records are taken (None if no consumer was due)."""
+        enc = c.encoder
+        backpressured = c.out_bytes >= OUT_HIGH_WATER
+        if c.clock_pending is not None and not backpressured:
+            enc.clock_sync(c.clock_pending)
+            c.clock_pending = None
+        if enc.system_info_version != app_info_version() and not backpressured:
+            # set_system_info() changed an entry: the complete SystemInfo again
+            # (PROTOCOL 4; it replaces the earlier one at the consumer).
+            enc.system_info()
+        if open_snap is not None and now >= c.next_open and not backpressured:
+            c.next_open = now + OPEN_ZONE_INTERVAL_S
+            changed = []
+            new_sent = {}
+            for track, entries in open_snap:
+                tup = tuple(entries)
+                new_sent[track] = tup
+                if c.open_sent.get(track) != tup:
+                    changed.append((track, entries))
+            # Tracks whose zones all ended: an empty set (PROTOCOL 5.1) clears the
+            # consumer's provisional open zones even if a Zone record was lost.
+            for track in c.open_sent:
+                if track not in new_sent:
+                    changed.append((track, []))
+            c.open_sent = new_sent
+            if changed:
+                enc.open_zones(changed)
+        c.push(enc.take(), now)
+        self._pump_live(c, now)
+        if c.out:
+            self._write(c, now)
+
+    def _reap_orphan_lives(self):
+        """Ends live streams no consumer owns (only possible if an exception
+        interrupted a handshake right after its snapshot): otherwise such a
+        stream would keep collecting records (bounded) forever. O(1) normally."""
+        tr = self.tr
+        lives = tr.lives
+        owned = [c.live for c in self._consumers if c.live is not None]
+        if len(lives) != len(owned):
+            for ls in lives:
+                if not any(ls is o for o in owned):
+                    tr.stop_live(ls)

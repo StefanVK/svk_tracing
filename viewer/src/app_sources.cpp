@@ -221,10 +221,11 @@ void App::draw_producer_row(const Announcement& ann, const std::string& endpoint
     ImGui::BeginDisabled(connected);
     if (ImGui::SmallButton(connected ? "connected" : "connect")) connect(endpoint);
     ImGui::EndDisabled();
-    ImGui::SetItemTooltip(connected  ? "Already connected: see Live sessions below."
-                          : ann.busy ? "Connect and stream its data live. It is busy: another viewer is connected,\n"
-                                       "so this connection is refused unless that viewer has gone silent."
-                                     : "Connect and stream its data live (recorded history first).");
+    ImGui::SetItemTooltip(connected ? "Already connected: see Live sessions below."
+                          : ann.busy
+                              ? "Connect and stream its data live. It is busy: it already serves as many viewers\n"
+                                "as it allows, so this connection is refused unless one of them has gone silent."
+                              : "Connect and stream its data live (recorded history first).");
     ImGui::SameLine();
     text_tip(nullptr, "%s", ann.process_name.c_str());
     ImGui::SameLine();
@@ -233,9 +234,10 @@ void App::draw_producer_row(const Announcement& ann, const std::string& endpoint
         ImGui::TextDisabled("pid %u  port %u%s", ann.pid, ann.tcp_port, ann.busy ? "  (busy)" : "");
     else ImGui::TextDisabled("pid %u  %s%s", ann.pid, endpoint.c_str(), ann.busy ? "  (busy)" : "");
     if (ImGui::IsItemHovered())  // (with the pid and address: the panel may cut the line off)
-        ImGui::SetTooltip("pid %u  %s\nhost %s\ninstance %016" PRIx64 "\nclock domain %s\nvia %s%s", ann.pid,
-                          endpoint.c_str(), ann.host_name.c_str(), ann.instance_id, ann.clock_domain_id.c_str(), via,
-                          ann.busy ? "\nbusy: another viewer is connected (a producer serves one at a time)" : "");
+        ImGui::SetTooltip(
+            "pid %u  %s\nhost %s\ninstance %016" PRIx64 "\nclock domain %s\nvia %s%s", ann.pid, endpoint.c_str(),
+            ann.host_name.c_str(), ann.instance_id, ann.clock_domain_id.c_str(), via,
+            ann.busy ? "\nbusy: every consumer slot is taken (max_consumers in the producer's config)" : "");
 }
 
 void App::draw_sources_panel() {

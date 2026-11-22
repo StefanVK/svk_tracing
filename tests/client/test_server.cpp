@@ -119,6 +119,38 @@ bool connect_history(Consumer& c) {
     return c.pump_until([](const File& f) { return f.history_end; }, 20000);
 }
 
+// Several consumers at once: each must keep reading and pinging (the test heartbeat timeout is 1.5 s), so they
+// are pumped round-robin in short slices.
+void pump_round(std::initializer_list<Consumer*> cs, int ms) {
+    for (Consumer* c : cs)
+        if (!c->closed()) c->pump_for(ms);
+}
+template <class Pred>
+bool pump_all_until(std::initializer_list<Consumer*> cs, Pred&& done, int timeout_ms) {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (!done()) {
+        if (std::chrono::steady_clock::now() > end) return false;
+        pump_round(cs, 10);
+    }
+    return true;
+}
+// Connects `fresh` (all at once: their handshakes may share a server pass) while `others` keep streaming.
+bool connect_history_all(std::initializer_list<Consumer*> fresh, std::initializer_list<Consumer*> others = {}) {
+    for (Consumer* c : fresh)
+        if (!c->connect(env().port)) return false;
+    return pump_all_until(
+        others,
+        [&] {
+            bool all = true;
+            for (Consumer* c : fresh) {
+                if (!c->f.history_end && !c->closed()) c->pump_for(10);
+                all = all && c->f.history_end;
+            }
+            return all;
+        },
+        20000);
+}
+
 void wait_disconnected() {
     for (int i = 0; i < 300 && svkt::stats().client_connected; ++i)
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -404,34 +436,232 @@ TEST_CASE("handshake, Hello, clock log, history, live events, definitions, open 
     CHECK(svkt::stats().events_streamed > 0);
 }
 
-TEST_CASE("busy connection is rejected; a silent consumer is replaced") {
+TEST_CASE("max_consumers stream at once; one more gets Busy; the one silent the longest is replaced") {
     REQUIRE(env().ok);
+    wait_disconnected();
+    constexpr size_t kSlots = 4;  // Config::max_consumers default (the test config leaves it)
+    REQUIRE(sd::server_details().max_consumers == kSlots);
+    const uint64_t busy0 = sd::server_details().connections_rejected_busy;
+    const uint64_t replaced0 = sd::server_details().connections_replaced;
+
+    Consumer cs[kSlots];
+    const auto all = {&cs[0], &cs[1], &cs[2], &cs[3]};
+    REQUIRE(connect_history_all(all));
+    CHECK(sd::server_details().consumers == kSlots);
+    CHECK(svkt::stats().client_connected);
+
+    // Every consumer receives every live record, exactly once.
+    constexpr uint64_t kN = 2000;
+    for (uint64_t i = 0; i < kN; ++i) SVKT_INSTANT("multi_live").args("i", i);
+    REQUIRE(pump_all_until(
+        all,
+        [&] {
+            for (auto& c : cs)
+                if (count_instants(c.f, "multi_live") < kN) return false;
+            return true;
+        },
+        10000));
+    for (auto& c : cs) {
+        std::set<uint64_t> idx;
+        bool dup = false;
+        for (const auto& in : c.f.instants) {
+            if (c.f.name_of(in) != "multi_live") continue;
+            const Arg* a = c.f.arg(in.args, "i");
+            REQUIRE(a);
+            dup = !idx.insert(a->u).second || dup;
+        }
+        CHECK_FALSE(dup);
+        CHECK(idx.size() == kN);
+        CHECK(c.f.dropped.empty());
+        check_clean(c.f);
+    }
+
+    // One more: Busy right after accept, closed.
+    Consumer extra;
+    extra.auto_ping = false;
+    REQUIRE(extra.connect(env().port));
+    pump_all_until(
+        all,
+        [&] {
+            extra.pump_for(10);
+            return extra.closed();
+        },
+        5000);
+    CHECK(extra.header_ok);
+    REQUIRE(extra.f.error_msgs.size() == 1);
+    CHECK(extra.f.error_msgs[0].code == static_cast<uint32_t>(proto::ErrorCode::Busy));
+    CHECK_FALSE(extra.f.has_hello);
+    CHECK(extra.closed());
+    CHECK(sd::server_details().connections_rejected_busy == busy0 + 1);
+
+    // cs[1] stays silent longer than the replace threshold (but below the heartbeat timeout) while the others
+    // keep pinging: a newcomer replaces cs[1], nobody else.
+    cs[1].auto_ping = false;
+    const auto others = {&cs[0], &cs[2], &cs[3]};
+    const auto t0 = Clock::now();
+    pump_all_until(others, [&] { return Clock::now() - t0 > std::chrono::milliseconds(1000); }, 5000);
+    Consumer late;
+    REQUIRE(connect_history_all({&late}, others));
+    CHECK(late.f.has_hello);
+    CHECK(pump_all_until(
+        others,
+        [&] {
+            cs[1].pump_for(10);
+            return cs[1].closed();
+        },
+        2000));
+    for (Consumer* c : others) CHECK_FALSE(c->closed());
+    CHECK(sd::server_details().connections_replaced == replaced0 + 1);
+    CHECK(sd::server_details().consumers == kSlots);
+
+    for (Consumer* c : others) c->bye();
+    late.bye();
+    pump_round({&cs[0], &cs[2], &cs[3], &late}, 50);
+    wait_disconnected();
+    // (ServerDetails is published at the end of a server pass, client_connected at the close itself)
+    for (int i = 0; i < 100 && sd::server_details().consumers != 0; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(sd::server_details().consumers == 0);
+}
+
+TEST_CASE("a consumer joining while another streams gets every record once; the first one is undisturbed") {
+    REQUIRE(env().ok);
+    wait_disconnected();
     Consumer a;
     REQUIRE(connect_history(a));
+    const auto marks = [](const File& f, std::set<uint64_t>& idx) {
+        bool dup = false;
+        for (const auto& in : f.instants)
+            if (f.name_of(in) == "join_mark") dup = !idx.insert(f.arg(in.args, "i")->u).second || dup;
+        return !dup;
+    };
 
+    // A writer records continuously; b connects (history snapshot) in the middle of it. The writer keeps
+    // writing during b's handshake but does not pass 3/4 before b has joined (a loaded machine could otherwise
+    // let it finish first, and the test would not cover the live part).
+    constexpr uint64_t kN = 60000;  // fits tier 0: nothing ages out, so b's history has every earlier record
+    std::atomic<uint64_t> written{0};
+    std::atomic<bool> joined{false};
+    std::thread w([&] {
+        svkt::set_thread_name("join writer");
+        for (uint64_t i = 0; i < kN; ++i) {
+            if (i == kN * 3 / 4)
+                while (!joined.load(std::memory_order_acquire))
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            SVKT_INSTANT("join_mark").args("i", i);
+            written.store(i + 1, std::memory_order_release);
+            if (i % 500 == 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    });
+    while (written.load(std::memory_order_acquire) < kN / 3) a.pump_for(5);
     Consumer b;
-    b.auto_ping = false;
-    REQUIRE(b.connect(env().port));
-    b.pump_until([](const File& x) { return !x.error_msgs.empty(); }, 5000);
-    CHECK(b.header_ok);
-    REQUIRE(b.f.error_msgs.size() == 1);
-    CHECK(b.f.error_msgs[0].code == static_cast<uint32_t>(proto::ErrorCode::Busy));
-    CHECK_FALSE(b.f.has_hello);
-    b.pump_until([](const File&) { return false; }, 3000);
-    CHECK(b.closed());
+    const bool b_ok = connect_history_all({&b}, {&a});
+    const uint64_t at_join = written.load();
+    joined.store(true, std::memory_order_release);
+    if (!b_ok) w.join();
+    REQUIRE(b_ok);
+    pump_all_until({&a, &b}, [&] { return written.load(std::memory_order_acquire) >= kN; }, 30000);
+    w.join();
+    REQUIRE(pump_all_until(
+        {&a, &b}, [&] { return count_instants(a.f, "join_mark") >= kN && count_instants(b.f, "join_mark") >= kN; },
+        15000));
+    pump_round({&a, &b}, 100);
+    for (Consumer* c : {&a, &b}) {
+        std::set<uint64_t> idx;
+        CHECK(marks(c->f, idx));  // no duplicates (history and live overlap nowhere)
+        CHECK(idx.size() == kN);  // no loss
+        CHECK(c->f.dropped.empty());
+        check_clean(c->f);
+    }
+    INFO("b joined after " << at_join << " of " << kN << " records");
+    CHECK(at_join < kN);  // b's history and live stream both contributed
+    a.bye();
+    b.bye();
+    a.pump_for(100);
+    b.pump_for(100);
+    wait_disconnected();
+}
 
-    // a stays silent longer than the replace threshold (but below the heartbeat timeout)
-    a.auto_ping = false;
-    std::this_thread::sleep_for(std::chrono::milliseconds(1000));
-    Consumer c;
-    REQUIRE(connect_history(c));
-    CHECK(c.f.has_hello);
-    a.pump_until([](const File&) { return false; }, 2000);
-    CHECK(a.closed());
-    CHECK(sd::server_details().connections_replaced >= 1);
-    CHECK(sd::server_details().connections_rejected_busy >= 1);
-    c.bye();
-    c.pump_for(300);
+TEST_CASE("a stalled consumer loses records (Dropped, exact accounting); another one is not held back") {
+    REQUIRE(env().ok);
+    wait_disconnected();
+    Consumer a, b;
+    REQUIRE(connect_history_all({&a, &b}));
+    const size_t b_base = b.f.zones.size();
+
+    // Detail zones only (not retained by tier 1, so a's losses cannot be recovered), many times the pool. The
+    // writer never gets more than two bursts ahead of what b has received: b keeps up by construction, so any
+    // loss on b would come from being coupled to the stalled a.
+    constexpr uint64_t kBurst = 1000, kBursts = 1200, kN = kBurst * kBursts;
+    std::atomic<uint64_t> b_got{0};
+    std::atomic<bool> done{false};
+    std::thread w([&] {
+        svkt::set_thread_name("stall writer");
+        for (uint64_t k = 0; k < kBursts; ++k) {
+            while (b_got.load(std::memory_order_acquire) + 2 * kBurst < k * kBurst) std::this_thread::yield();
+            for (uint64_t i = 0; i < kBurst; ++i) {
+                SVKT_ZONE("stall_detail", svkt::Level::Detail);
+            }
+        }
+        SVKT_INSTANT("stall_end", svkt::Level::Critical);
+        done.store(true, std::memory_order_release);
+    });
+    // a: pings only (stays connected, reads nothing); b: reads.
+    auto last_ping = Clock::now();
+    const auto t0 = Clock::now();
+    while (!done.load(std::memory_order_acquire) && Clock::now() - t0 < std::chrono::seconds(60)) {
+        b.pump_for(5);
+        b_got.store(b.f.zones.size() - b_base, std::memory_order_release);
+        if (Clock::now() - last_ping > std::chrono::milliseconds(100)) {
+            a.ping(1);
+            last_ping = Clock::now();
+        }
+    }
+    b_got.store(kN, std::memory_order_release);  // (unblocks the writer if the loop timed out)
+    w.join();
+    // b gets the end marker while a still reads nothing (a keeps pinging).
+    REQUIRE(pump_all_until(
+        {&b},
+        [&] {
+            if (Clock::now() - last_ping > std::chrono::milliseconds(100)) {
+                a.ping(1);
+                last_ping = Clock::now();
+            }
+            return count_instants(b.f, "stall_end") == 1;
+        },
+        15000));
+    CHECK_FALSE(a.closed());
+
+    const auto account = [](const File& f, uint64_t& received, uint64_t& dropped) {
+        const uint64_t tr = track_by_name(f, "stall writer");
+        received = dropped = 0;
+        for (const auto& z : f.zones) received += z.track == tr;
+        for (const auto& in : f.instants) received += in.track == tr;
+        for (const auto& d : f.dropped)
+            if (d.src == tr) dropped += d.count;
+        return tr != 0;
+    };
+    uint64_t rb = 0, db = 0;
+    REQUIRE(account(b.f, rb, db));
+    CHECK(db == 0);
+    CHECK(rb == kN + 1);
+    check_clean(b.f);
+
+    // a resumes: everything is either received or reported lost, and it did lose some.
+    REQUIRE(pump_all_until({&a, &b}, [&] { return count_instants(a.f, "stall_end") == 1; }, 30000));
+    const auto t_settle = Clock::now();
+    pump_all_until({&a, &b}, [&] { return Clock::now() - t_settle > std::chrono::milliseconds(1500); }, 5000);
+    uint64_t ra = 0, da = 0;
+    REQUIRE(account(a.f, ra, da));
+    INFO("a received " << ra << " dropped " << da);
+    CHECK(ra + da == kN + 1);
+    CHECK(da > 0);
+    check_clean(a.f);
+
+    a.bye();
+    b.bye();
+    a.pump_for(100);
+    b.pump_for(100);
     wait_disconnected();
 }
 
@@ -728,7 +958,7 @@ TEST_CASE("SaveRequest: producer-chosen names, exclusive files, rate limit, quot
     CHECK(count_instants(saved, "save_marker") == 1);
 
     // Chrome JSON
-    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    a.pump_for(1100);  // (rate limit; pumping keeps the heartbeat, a full pool makes the steps between slow)
     a.save_request(3, 1, "json");
     const ResponseMsg* r3 = response(3);
     REQUIRE(r3);
@@ -736,11 +966,21 @@ TEST_CASE("SaveRequest: producer-chosen names, exclusive files, rate limit, quot
     CHECK(r3->message.size() > 5);
     CHECK(r3->message.substr(r3->message.size() - 10) == "_json.json");
     {
-        std::vector<uint8_t> bytes = read_all(r3->message);
-        std::string text(bytes.begin(), bytes.end());
+        // Parsed on another thread while `a` keeps pinging: with a full pool (earlier test cases) the export is
+        // large and parsing it can take longer than the test heartbeat timeout.
         json::Value v;
         std::string err;
-        CHECK_MESSAGE(json::parse(text, v, err), err);
+        bool parsed = false;
+        std::atomic<bool> finished{false};
+        std::thread parser([&] {
+            std::vector<uint8_t> bytes = read_all(r3->message);
+            std::string text(bytes.begin(), bytes.end());
+            parsed = json::parse(text, v, err);
+            finished.store(true, std::memory_order_release);
+        });
+        while (!finished.load(std::memory_order_acquire)) a.pump_for(20);
+        parser.join();
+        CHECK_MESSAGE(parsed, err);
         // PROTOCOL 9: the absolute origin (> 2^53) is a string
         bool origin = false;
         if (const json::Value* evs = v.get("traceEvents"))
@@ -756,12 +996,12 @@ TEST_CASE("SaveRequest: producer-chosen names, exclusive files, rate limit, quot
     }
 
     // quota: save_max_files = 3
-    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    a.pump_for(1100);  // (rate limit; pumping keeps the heartbeat, a full pool makes the steps between slow)
     a.save_request(4, 0, "third");
     const ResponseMsg* r4 = response(4);
     REQUIRE(r4);
     CHECK(r4->status == static_cast<uint8_t>(proto::ResponseStatus::Ok));
-    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    a.pump_for(1100);  // (rate limit; pumping keeps the heartbeat, a full pool makes the steps between slow)
     a.save_request(5, 0, "fourth");
     const ResponseMsg* r5 = response(5);
     REQUIRE(r5);
@@ -780,7 +1020,7 @@ TEST_CASE("SaveRequest: producer-chosen names, exclusive files, rate limit, quot
     sd::ServerTestHooks h = test_hooks();
     h.force_remote_peer = true;
     sd::server_set_test_hooks(h);
-    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    a.pump_for(1100);  // (rate limit; pumping keeps the heartbeat, a full pool makes the steps between slow)
     a.save_request(7, 0, "remote");
     const ResponseMsg* r7 = response(7);
     REQUIRE(r7);
@@ -996,11 +1236,24 @@ TEST_CASE("discovery: registry file announces port, pid, instance and busy state
     CHECK(inst == svkt::instance_id());
     CHECK(proc == "svkt_server_test");
 
-    Consumer a;
-    REQUIRE(connect_history(a));
+    // busy = every consumer slot taken (a new consumer would get Busy), not "a consumer is connected".
+    const size_t slots = sd::server_details().max_consumers;
+    REQUIRE(slots >= 1);
+    std::vector<Consumer> cs(slots);
+    const auto pump_all = [&](int ms) {
+        for (auto& c : cs)
+            if (!c.closed()) c.pump_for(ms);
+    };
+    for (size_t k = 0; k + 1 < slots; ++k) REQUIRE(connect_history(cs[k]));
     bool got_busy = false;
+    for (int i = 0; i < 15 && !got_busy; ++i) {  // > 1 announcement period (the file is rewritten on changes)
+        pump_all(20);
+        got_busy = parse(busy, port, pid, inst, proc) && busy == 1;
+    }
+    CHECK_FALSE(got_busy);
+    REQUIRE(connect_history(cs[slots - 1]));
     for (int i = 0; i < 100 && !got_busy; ++i) {
-        a.pump_for(20);
+        pump_all(20);
         got_busy = parse(busy, port, pid, inst, proc) && busy == 1;
     }
     CHECK(got_busy);
@@ -1019,7 +1272,7 @@ TEST_CASE("discovery: registry file announces port, pid, instance and busy state
             std::vector<uint8_t> dg(2048);
             const auto t_end = Clock::now() + std::chrono::milliseconds(3500);
             while (!received && Clock::now() < t_end) {
-                a.pump_for(20);
+                pump_all(20 / static_cast<int>(slots) + 1);
                 const long n = sd::net::recv_timeout(rx.get(), dg.data(), dg.size(), 50);
                 if (n < 8 || std::memcmp(dg.data(), proto::kAnnounceMagic, 8) != 0) continue;
                 proto::Reader r(dg.data() + 8, static_cast<size_t>(n) - 8);
@@ -1036,8 +1289,8 @@ TEST_CASE("discovery: registry file announces port, pid, instance and busy state
             if (!received) MESSAGE("no loopback multicast announcement received within 3.5 s (host configuration)");
         }
     }
-    a.bye();
-    a.pump_for(200);
+    for (auto& c : cs) c.bye();
+    pump_all(50);
     wait_disconnected();
 }
 

@@ -93,6 +93,7 @@ void svkt_config_init(svkt_config* c) {
     c->metrics_interval_ms = d.metrics_interval_ms;
     c->metrics_important_ms = d.metrics_important_ms;
     c->discovery_multicast = d.discovery_multicast ? 1 : 0;
+    c->max_consumers = d.max_consumers;
 }
 
 int svkt_init(const svkt_config* in) {
@@ -132,6 +133,7 @@ int svkt_init(const svkt_config* in) {
         cfg.metrics_interval_ms = c.metrics_interval_ms;
         cfg.metrics_important_ms = c.metrics_important_ms;
         cfg.discovery_multicast = c.discovery_multicast != 0;
+        cfg.max_consumers = c.max_consumers;
         return svkt::init(cfg) ? 1 : 0;
     } catch (...) {
         return 0;

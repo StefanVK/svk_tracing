@@ -131,7 +131,11 @@ Final tree = the working tree after both fix rounds (79 files), committed unchan
     silent holes" (`test_tiers.cpp`) once in Docker g++ 13 with parallel ctest: 1 of 4806 checked
     snapshots with 64 consecutive Normal records missing (seq 2048899..2049025, `chunks_missed`
     0), not accounted by the loss hook; 0 of 20 reruns alone and 0 of 20 under parallel ctest
-    load. Rare, not root-caused; probably the same residual.
+    load. Rare, not root-caused; probably the same residual. Again 2026-11-22 (multi-consumer
+    branch, a change that cannot reach this test: it runs without the server): Docker g++ 14 under
+    three concurrent CI runs, and g++ 13 alone with parallel ctest (7 of 3695 checked snapshots,
+    Normal record 112257 missing, `chunks_missed` 0); then 8 of 8 passes alone on master and 8 of 8
+    on the branch.
 11. closed 2026-11-20: the Python client has no chunk pool and so no `events_dropped_no_chunk`
     counterpart: by design and documented in `python/README.md` ("Shared tiers"); its losses are
     `events_dropped_stream` / Dropped messages and tier discarded / aged_out / `TierCoverage`.
@@ -225,7 +229,8 @@ Final tree = the working tree after both fix rounds (79 files), committed unchan
     the tracer or of an earlier `inject()` step still holds the lock for a moment when the test
     looks (a test race), or an injected exception leaves it held for good with no owner recorded
     (a client bug: the per-bytecode `held_by_me()` checks would not see that). Not measured on
-    Windows or on other Python versions.
+    Windows or on other Python versions. 2026-11-22: also on master (an image of master, Python
+    suite run alone after `ctest -R tier`), and in a clang 18 CI run next to two others.
 
 ## 2. Open decisions for the user
 
@@ -616,8 +621,8 @@ log).
   argument first, printf format checking kept), plots (`.name(runtime_name)`), flows (optional
   literal point name as second argument; the `_N` macros' argument order was name first),
   `SVKT_ASYNC_BEGIN(az, "group"[, options])` with chained calls on the `AsyncZone` (a fixed
-  256-byte buffer as before). Instants, plots and async zones are single statements (`if
-  constexpr` with the location in the init-statement).
+  256-byte buffer as before). Instants, plots and async zones are single statements (see the
+  range-for below).
 * Removed: `svkt::Zone`, `svkt::ZoneEx`, the `_L` / `_C` / `_DYN` / `_ARGS` / `_SEV` /
   `WARN_MESSAGE` / `_N` variants, `SVKT_THREAD_NAME`. Kept internally for the C API and coro.hpp:
   `detail::Payload`, the `pl_*` encoders, `zone_end_payload`, `instant` / `instant_sev`.
@@ -638,6 +643,11 @@ log).
   13 with PERF=1 (perf gates 4/4, Python perf gates, benchmark); ASan + UBSan (g++ 13) on the chain,
   api, unit, tier, coro and server tests: 0 reports. Benchmark numbers: section 5. Not run: the
   soak and stress harnesses (built only), TSan, Debug-build and compile-time cost.
+* Merged with master after "several consumers per producer" (its new test_server cases migrated):
+  Windows full tree 0 warnings, ctest 29/29; Docker g++ 13 / g++ 14 / clang 18 side by side:
+  warning-free, ctest 28/28 each, `CI OK` for g++ 14 and clang 18; g++ 13's run failed item 21
+  (Python `test_one_async_exception_at_any_bytecode_never_leaves_a_lock_held`) once under the
+  three concurrent runs and passed 5 of 5 alone, `test_robustness` alone OK.
 
 ### 2026-11-22: prototype of a chainable zone / instant API (`include/svkt/next.hpp`, decision 33)
 
@@ -665,6 +675,40 @@ log).
   falling back to `__memcpy_chk` with run-time offsets when the encoder's cursor started from the
   zone's own `len` field (it assumed `zone_begin(&state)` could change it) or a literal's length
   depended on its last byte.
+
+### 2026-11-22: several consumers per producer (`max_consumers`, default 4)
+
+* Requested: the one-consumer limit was never written down as a decision; it was a cost
+  bound (each consumer = one history copy of the pool + its own streaming work on the server
+  thread), and free slots cost nothing. Now up to `Config::max_consumers` (C API
+  `svkt_config.max_consumers`, appended; Python `max_consumers`), default 4, clamped to 1..64. One
+  more gets Busy unless a consumer has been silent > 5 s: the one silent the longest is replaced.
+  Rationale and cost model: DESIGN 1.7; rule: PROTOCOL 3 (no wire change, no minor revision).
+* C++: one slot per connection, each with its own `Streamer` (reused per slot; history snapshot at
+  its handshake, cursors, gap recovery, stream level, output backlog), so a stalled consumer only
+  loses its own records. A connection holds its slot from accept. `stats().events_streamed` /
+  `events_dropped_stream` sum over the slots; `ServerDetails` gains `max_consumers` / `consumers`.
+  `net::poll_items` takes up to 128 sockets (was 32).
+* Python: one `LiveState` (queue, gaps, last end times) per consumer in the tracer, registered in
+  the same lock hold as that consumer's history copy; the drain keeps its inlined path for 0 and 1
+  consumers. Capacity counts handshaken consumers only (PROTOCOL allows either). `max_live_records`
+  is per consumer; `events_dropped_stream` counts each (record, consumer) loss.
+* Discovery `busy` now means "every slot is taken" (PROTOCOL 7.1); viewer tooltips say so.
+* Tests: C++ `test_server.cpp`: four consumers at once (same live records, Busy for a fifth,
+  replacement of the silent one), a consumer joining mid-stream (every record exactly once on
+  both), a stalled consumer (exact Dropped accounting on it, nothing lost on the other one, whose
+  writer is paced by its progress), discovery busy only when full. The SaveRequest case now pumps
+  while it waits and parses the JSON export on a helper thread: with a pool filled by the earlier
+  cases, its idle steps exceeded the 1.5 s test heartbeat. Python: 6 new cases in `test_stream.py`,
+  updated Busy / discovery / robustness cases. Soak driver: the probe during a capture now expects
+  Hello (a second consumer is served), not Busy.
+* Verified: Windows MSVC 19.52 Release, 0 warnings outside `_deps`, ctest 28/28 (`-LE perf`,
+  parallel) and the perf entries 4/4 on the idle machine; Python 3.11 148 tests OK with
+  `SVKT_PERF_GATES=1` (zone 3.70 us). Docker, each alone: g++ 13 and clang 18 `CI OK`; g++ 14
+  `CI OK` next to clang 18. Seen only under three concurrent runs: the known items 10 (g++ 14,
+  also once alone with g++ 13, see there) and 21 (clang 18), and once `viewer_tests` "zoom to zone
+  reveals a track that the layout did not show yet" (`test_ui.cpp:1946`, clang 18; 5 of 5 alone).
+  Not run: soak (driver change untested), sanitizers, stress.
 
 ### 2026-11-22: producers on another machine through ssh (tunnels, remote listing, saved hosts)
 

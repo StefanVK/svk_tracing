@@ -146,9 +146,15 @@ positive `TimeOffset` moves the stream later on the timeline.
   producers MUST set `SO_EXCLUSIVEADDRUSE` and MUST NOT set `SO_REUSEADDR` on
   the listener (otherwise two producers can share a port). Linux: `SO_REUSEADDR`
   is fine.
-* A producer serves **one consumer at a time**. A second connection gets a
-  stream header + `Error{Busy}` and is closed — unless the current consumer has
-  been silent > 5 s, in which case the new connection replaces it.
+* A producer serves up to **N consumers at a time**, N set by the application
+  (the C++ and Python clients: `max_consumers`, default 4, 1 .. 64). Each
+  connection is independent: its own history (taken at its handshake), its own
+  live stream, stream level, backpressure, `Dropped` accounting and request
+  ids. Connections that have not sent their stream header yet MAY count towards
+  N (the C++ client counts them). A connection beyond N gets a stream header +
+  `Error{Busy}` and is closed — unless one of the current connections has been
+  silent > 5 s: then the one silent the longest is closed and the new
+  connection takes its place.
 * **Liveness**: the consumer MUST send a Ping at least every 2 s (1 s
   recommended). The producer MUST close a connection with no inbound bytes for
   10 s. The producer MUST NOT block indefinitely on a dead peer: it sends
@@ -422,12 +428,17 @@ the network (local consumers still find it here and through the registry, 7.2).
 
 ```
 "SVKTANN1" (8 bytes) · u16 protocol_version · u16 tcp_port · u32 pid ·
-u64 instance_id · u8 busy (1 = a consumer is connected) · str process_name ·
+u64 instance_id · u8 busy (1 = every consumer slot is taken) · str process_name ·
 str host_name · str clock_domain_id
 ```
 
 Each `str` is at most 256 bytes (producers truncate at a UTF-8 boundary), so an
 announcement always fits one datagram.
+
+`busy` = 1 means a new connection would currently get `Error{Busy}` (section 3:
+as many consumers as the producer serves are streaming); it may still succeed
+if one of them has gone silent. Producers that serve a single consumer set it
+while that one is connected.
 
 Consumers bind 0.0.0.0:47473 with address reuse and join the group on all
 interfaces. Consumers dedupe by `instance_id` (prefer loopback for local hosts).

@@ -316,7 +316,7 @@ snapshot on its side ("save on producer"). The View menu's settings and those in
 ### Remote access
 
 The stream has no authentication and no encryption: whoever can connect to a producer's port
-reads the whole retained trace and takes its one consumer slot. So by default a producer listens
+reads the whole retained trace and takes one of its consumer slots. So by default a producer listens
 on `127.0.0.1` only and makes itself known only through a registry file on its own machine;
 nothing is reachable or announced on the network unless the application asks for it.
 
@@ -406,7 +406,7 @@ zones `B` events (mapping: PROTOCOL §9).
  application threads ──► shared chunk pool (tier 0 → demotion → tier 1 → tier 2)
         │ lock-free append into the thread's current chunk         ▲  service thread:
         ▼                                                          │  demotion, clock log
-   svkt-server thread ── TCP (one consumer) ──► svkt_viewer / svkt capture
+   svkt-server thread ── TCP (up to 4 consumers) ──► svkt_viewer / svkt capture
         │  history snapshot + live chunk tailing,                  (svkt_reader library:
         │  Dropped/recovery, ClockSync 10/s, OpenZone sets           decoder, connection,
         └─ svkt-save thread: save()/SaveRequest → .svkt / JSON       model, LOD, export)
@@ -578,10 +578,11 @@ Against the design targets: static zones meet ≤ 25 ns with both compilers (the
 
 ## Limitations and roadmap
 
-* One consumer per producer at a time (a second gets *Busy*); the viewer and
-  `svkt capture` cannot attach to the same process simultaneously.
+* A producer serves `max_consumers` consumers at once (default 4, up to 64; one more gets
+  *Busy*), e.g. two viewers and `svkt capture` on the same process.
 * History on connect copies all retained data (up to the pool size) on the producer's
-  server thread before sending it; saves also copy it to the heap first.
+  server thread before sending it, once per connecting consumer (consumers that connect at
+  the same moment hold their copies at the same time); saves also copy it to the heap first.
 * `svkt info` / `convert` load the whole file into memory (~37 bytes per zone).
 * The viewer's file dialog is a built-in ImGui browser; saving a big session blocks the UI
   for a few seconds; process groups are reordered from a context menu (no drag and drop);

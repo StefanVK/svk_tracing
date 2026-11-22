@@ -255,7 +255,9 @@ def ping(tok):
     return struct.pack("<IB", 17, 0x81) + struct.pack("<QQ", tok, int(time.monotonic() * 1e9))
 
 
-def busy_probe(ep):
+def consumer_probe(ep):
+    """Connects as one more consumer and returns the type of the first message
+    ("type 0x01" = Hello: served; "type 0x0e" = Error, e.g. Busy)."""
     host, port = ep.split(":")
     try:
         s = socket.create_connection((host, int(port)), timeout=5)
@@ -300,10 +302,12 @@ def act_capture(eps=None):
         el = time.monotonic() - t
         if not probe_done and el > 15:
             probe_done = True
-            r = busy_probe(CPP)
-            log("  busy probe cpp during capture:", r)
-            if "0x0e" not in r:
-                problem("busy probe during capture did not get Error(0x0e): %s" % r)
+            # A producer serves several consumers (max_consumers, default 4): a
+            # second one during the capture is served too (its own history snapshot).
+            r = consumer_probe(CPP)
+            log("  second consumer probe cpp during capture:", r)
+            if "0x01" not in r:
+                problem("second consumer during capture did not get Hello(0x01): %s" % r)
         if kill_at and el > kill_at:
             p.kill()
             killed = True
