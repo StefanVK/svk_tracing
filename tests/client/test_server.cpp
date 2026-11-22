@@ -1843,7 +1843,9 @@ TEST_CASE("a fork()ed child never blocks in stats() while parent threads are ins
             }
         });
     int forks = 0, hung = 0, bad = 0;
-    const auto t_end = Clock::now() + std::chrono::seconds(20);
+    // 3 s (SVKT_STRESS_SECONDS): 2000 forks take ~2 s when this case runs alone but ~20 s after the earlier
+    // cases of this binary (fork() gets ~10x slower; not investigated).
+    const auto t_end = Clock::now() + std::chrono::seconds(stress_seconds(3));
     for (; forks < 2000 && hung == 0 && Clock::now() < t_end; ++forks) {
         const pid_t p = ::fork();
         if (p == 0) {

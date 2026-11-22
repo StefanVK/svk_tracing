@@ -10,18 +10,31 @@ function(svkt_client_test name)
   set_tests_properties(${name} PROPERTIES TIMEOUT 300)
 endfunction()
 
+# Wall-clock performance gates (SVKT_PERF_CHECK in test_common.hpp) only fail with SVKT_PERF_GATES=1.
+# <name>_perf reruns the binary's test cases in the doctest suite "perf" with the gates on: label perf,
+# never alongside another test (RUN_SERIAL), so `ctest -j N -LE perf` is the fast parallel run and
+# `ctest -L perf` the opt-in performance check (after a change to hot-path or timing code).
+function(svkt_client_perf_test name)
+  add_test(NAME ${name}_perf COMMAND ${name} --test-suite=perf)
+  set_tests_properties(${name}_perf PROPERTIES TIMEOUT 300 LABELS perf RUN_SERIAL TRUE ENVIRONMENT "SVKT_PERF_GATES=1")
+endfunction()
+
 svkt_client_test(svkt_client_unit_tests test_unit.cpp)
 svkt_client_test(svkt_client_api_tests test_api.cpp test_compile_levels.cpp test_disabled.cpp test_macro_patterns.cpp)
 set_source_files_properties(test_compile_levels.cpp PROPERTIES COMPILE_DEFINITIONS "SVKT_MIN_COMPILE_LEVEL=2")
 set_source_files_properties(test_disabled.cpp PROPERTIES COMPILE_DEFINITIONS "SVKT_ENABLED=0")
+svkt_client_perf_test(svkt_client_unit_tests)
 svkt_client_test(svkt_client_tier_tests test_tiers.cpp)
 svkt_client_test(svkt_client_pool_tests test_pool.cpp)
+svkt_client_perf_test(svkt_client_pool_tests)
 svkt_client_test(svkt_client_fibermeta_tests test_fibermeta.cpp)
+svkt_client_perf_test(svkt_client_fibermeta_tests)
 svkt_client_test(svkt_client_noalloc_tests test_noalloc.cpp)
 svkt_client_test(svkt_client_server_tests test_server.cpp)
 set_tests_properties(svkt_client_server_tests PROPERTIES TIMEOUT 600)
 svkt_client_test(svkt_client_coro_tests test_coro.cpp)
 svkt_client_test(svkt_client_metrics_tests test_metrics.cpp)
+svkt_client_perf_test(svkt_client_metrics_tests)
 # C API: the scenario is compiled as C (test_c_api.c); the C++ driver decodes its output.
 svkt_client_test(svkt_client_c_api_tests test_c_api_main.cpp test_c_api.c)
 if(MSVC)

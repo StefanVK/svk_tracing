@@ -10,6 +10,7 @@
 #include "record.hpp"
 #include "save.hpp"
 #include "snapshot.hpp"
+#include "test_common.hpp"
 
 #include <svkt/svkt.hpp>
 
@@ -447,7 +448,8 @@ TEST_CASE("PoolMutex: mutual exclusion between application (lock) and bulk (lock
 
 TEST_CASE(
     "PoolMutex: try_lock_until spins until its deadline only, never parks; the acquire hook runs on every "
-    "acquisition") {
+    "acquisition" *
+    doctest::test_suite("perf")) {
     svkt::detail::PoolMutex m;
     static std::atomic<int> hooks{0};
     hooks = 0;
@@ -476,7 +478,7 @@ TEST_CASE(
     const int hooks_held = hooks.load();
     auto t0 = std::chrono::steady_clock::now();
     CHECK_FALSE(m.try_lock_until(0));
-    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(1));
+    SVKT_PERF_CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(1));
     std::atomic<bool> saw_waiting{false}, spinning{true}, probing{false};
     std::thread probe([&] {
         probing = true;
@@ -511,7 +513,8 @@ TEST_CASE(
     CHECK(m.parks() == parks0);
 }
 
-TEST_CASE("ServiceTimer: sub-millisecond waits, interrupt before and during a wait, reset") {
+TEST_CASE("ServiceTimer: sub-millisecond waits, interrupt before and during a wait, reset" *
+          doctest::test_suite("perf")) {
     svkt::detail::os::ServiceTimer t;
     // 20 waits of 1 ms: about 20 ms (std::condition_variable::wait_for would take ~312 ms on Windows).
     auto t0 = std::chrono::steady_clock::now();
@@ -519,7 +522,7 @@ TEST_CASE("ServiceTimer: sub-millisecond waits, interrupt before and during a wa
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     MESSAGE("20 x wait_us(1000): " << ms << " ms");
     CHECK(ms >= 19.0);
-    CHECK(ms < 120.0);
+    SVKT_PERF_CHECK(ms < 120.0);
     t.interrupt();  // before the wait: the next wait returns at once
     t0 = std::chrono::steady_clock::now();
     CHECK_FALSE(t.wait_us(2'000'000));

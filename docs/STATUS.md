@@ -127,7 +127,11 @@ Final tree = the working tree after both fix rounds (79 files), committed unchan
     had the unaccounted seq always one before the next chunk's first record (possibly the
     harness' drop log). `fiber_orphans` 4-5 per run in the cross-thread fiber test is the
     documented skew residual (item 7). Repro: `svkt_stress --seconds=10 --hook` (tests/stress);
-    see decision 26.
+    see decision 26. 2026-11-22, the ctest case "snapshots under concurrent demotion have no
+    silent holes" (`test_tiers.cpp`) once in Docker g++ 13 with parallel ctest: 1 of 4806 checked
+    snapshots with 64 consecutive Normal records missing (seq 2048899..2049025, `chunks_missed`
+    0), not accounted by the loss hook; 0 of 20 reruns alone and 0 of 20 under parallel ctest
+    load. Rare, not root-caused; probably the same residual.
 11. closed 2026-11-20: the Python client has no chunk pool and so no `events_dropped_no_chunk`
     counterpart: by design and documented in `python/README.md` ("Shared tiers"); its losses are
     `events_dropped_stream` / Dropped messages and tier discarded / aged_out / `TierCoverage`.
@@ -401,12 +405,20 @@ the alternative.
   Release`); `CLAUDE.md` has the project commands. Windows: `-G "Visual Studio 18 2026" -A x64`
   needs CMake 4.x (verified with 4.5; 3.23 does not know the generator). The standing build is
   `build/vs2026`. `-DSVKT_ONLY="src/client;tests/client"` builds only the listed components.
-  ctest has 26 tests on Windows, 25 on Linux (README); run it serially.
+  ctest has 26 tests on Windows, 25 on Linux (README), plus four `<test>_perf` entries (label
+  `perf`, `RUN_SERIAL`): `ctest -j 8 -LE perf` is the everyday parallel run, `ctest -L perf` the
+  performance gates (`SVKT_PERF_CHECK` / python `PERF_GATES`, enforced only with
+  `SVKT_PERF_GATES=1`, which those entries set) after a change to hot-path, lock or timing code, on
+  an idle machine. Tests use port 0 and private registry / temp dirs, so they can run side by side;
+  wall-clock gates are what made the suite serial-only. `SVKT_STRESS_SECONDS=N` lengthens the
+  time-bounded stress loops (pool free stack, fibermeta property, fork) for soak-style runs.
 * Linux CI script: `docker/ci.sh` (`BUILD=...` chooses the directory). In a container, from the
   repo root: `docker build -t svkt-linux -f docker/Dockerfile .` then `docker run --rm
   -v svkt-ccache:/ccache svkt-linux` (~5 min; `.dockerignore` is an allowlist: add new top-level
   source directories). The named volume keeps the ccache between runs (warm: build ~2 s instead
-  of ~1.5 min); `CCACHE=0` disables it.
+  of ~1.5 min); `CCACHE=0` disables it. ctest runs in parallel there (`CTEST_JOBS`, default
+  nproc) without the perf entries; `PERF=1` adds them (serially), the Python perf gates and the
+  benchmark.
   That run uses g++ 13; g++ 14: `docker run --rm -e CC=gcc-14 -e CXX=g++-14 svkt-linux`;
   clang 18: `docker run --rm -e CC=clang-18 -e CXX=clang++-18 svkt-linux`
   (the script passes `CC` / `CXX` on to CMake and prints the compiler version first, and for
@@ -416,8 +428,8 @@ the alternative.
 * GitHub Actions: `.github/workflows/ci.yml`, on push to `master`, pull requests and manual
   dispatch. Linux (ubuntu-24.04, Ninja; a matrix with one job each for g++, g++ 14 and clang 18,
   `fail-fast` off) and Windows (windows-latest, MSVC): full Release build, fails on warnings
-  outside `_deps`, `ctest -LE integration` (19 tests each; serial; a failed test executable is
-  rerun once for the wall-time gates), Python tests (only in the g++ job: nothing in them
+  outside `_deps`, `ctest -LE integration` (19 tests plus the four `_perf` entries each; serial; a
+  failed test executable is rerun once for the wall-time gates), Python tests (only in the g++ job: nothing in them
   depends on the C++ compiler). Integration tests and the benchmark run only in
   `docker/ci.sh`. Excluded: `viewer_selftest` on Windows.
   History: run 44187652950 (2026-11-17) failed on Windows in the reader backpressure test

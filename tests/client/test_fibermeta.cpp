@@ -45,19 +45,6 @@ namespace proto = svkt::proto;
 namespace {
 
 constexpr uint32_t kChunk = 4096;
-
-// Timing gates are only meaningful without sanitizer instrumentation.
-#if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__)
-constexpr bool kTimingGates = false;
-#elif defined(__has_feature)
-#if __has_feature(thread_sanitizer) || __has_feature(address_sanitizer)
-constexpr bool kTimingGates = false;
-#else
-constexpr bool kTimingGates = true;
-#endif
-#else
-constexpr bool kTimingGates = true;
-#endif
 constexpr uint32_t kMaxFibers = 4096;
 
 svkt::Config fm_config() {
@@ -558,7 +545,10 @@ TEST_CASE("property: cross-thread fibers - orphans only from other threads' reco
     struct Pool {
         std::mutex mu;
         std::vector<std::unique_ptr<svkt::Fiber>> alive;
-        std::map<uint64_t, uint64_t> destroyer;  // fiber track -> destroying thread's track
+        // (fiber track, destroying thread's track) in destruction order since the last take. The main
+        // thread swaps it out under mu (O(1)) instead of copying a map of every fiber ever destroyed,
+        // which grows by thousands per second and would block the hoppers for the copy.
+        std::vector<std::pair<uint64_t, uint64_t>> destroyed;
     } pool;
     for (int i = 0; i < 64; ++i) pool.alive.push_back(std::make_unique<svkt::Fiber>("hop"));
     std::atomic<bool> stop{false};
@@ -583,17 +573,21 @@ TEST_CASE("property: cross-thread fibers - orphans only from other threads' reco
                     if (z.ctx) sd::zone_end(z);
                 }
             }
-            std::lock_guard<std::mutex> lk(pool.mu);
-            if (rng() % 8 == 0) {
-                pool.destroyer[mine->track_id()] = self;
-                mine.reset();
-                mine = std::make_unique<svkt::Fiber>("hop");
-            }
-            for (auto& slot : pool.alive)
-                if (!slot) {
-                    slot = std::move(mine);
-                    break;
+            {
+                std::lock_guard<std::mutex> lk(pool.mu);
+                if (rng() % 8 == 0) {
+                    pool.destroyed.emplace_back(mine->track_id(), self);
+                    mine.reset();
+                    mine = std::make_unique<svkt::Fiber>("hop");
                 }
+                for (auto& slot : pool.alive)
+                    if (!slot) {
+                        slot = std::move(mine);
+                        break;
+                    }
+            }
+            // Outside mu: sleeping under it let the sparse thread re-take the (unfair) mutex every
+            // time, starving the other hoppers and the snapshot loop for seconds per iteration.
             if (sleep_ms) std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
         }
     };
@@ -612,25 +606,32 @@ TEST_CASE("property: cross-thread fibers - orphans only from other threads' reco
     const std::array<uint64_t, 3> loss0 = overload_losses();
     std::vector<std::array<uint64_t, 3>> loss_at_copy;  // [i]: read before snapshot i's destroyer copy
     std::map<uint64_t, size_t> first_listed;            // dead fiber -> first snapshot whose copy lists it
+    std::map<uint64_t, uint64_t> destroyer;             // dead fiber -> destroying thread (as of the last copy)
     std::vector<std::thread> ths;
     for (int i = 0; i < 3; ++i) ths.emplace_back(worker, i, 0);
     ths.emplace_back(worker, 3, 20);  // a sparse thread
     uint64_t same_thread_orphans = 0, overload_orphans = 0, cross_orphans = 0, rescued = 0, dead_refs = 0, snaps = 0;
     double max_snap_ms = 0;
     const auto t_start = std::chrono::steady_clock::now();
-    // at least 3 s and 10 snapshots (sanitizer builds are slow), at most 60 s
+    // at least 3 s (SVKT_STRESS_SECONDS) and 10 snapshots (sanitizer builds are slow), at most 60 s more
+    const auto t_min = std::chrono::seconds(stress_seconds(3));
+    const auto t_max = t_min + std::chrono::seconds(60);
     for (;;) {
         const auto el = std::chrono::steady_clock::now() - t_start;
-        if ((el >= std::chrono::seconds(3) && snaps >= 10) || el >= std::chrono::seconds(60)) break;
+        if ((el >= t_min && snaps >= 10) || el >= t_max) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         const size_t si = loss_at_copy.size();
         loss_at_copy.push_back(overload_losses());
-        std::map<uint64_t, uint64_t> destroyer;
+        std::vector<std::pair<uint64_t, uint64_t>> fresh;
         {
             std::lock_guard<std::mutex> lk(pool.mu);
-            destroyer = pool.destroyer;
+            fresh.swap(pool.destroyed);
         }
-        for (const auto& kv : destroyer) first_listed.emplace(kv.first, si);
+        // Applied in destruction order: the same map a full copy under mu would give.
+        for (const auto& [fiber, thread] : fresh) {
+            destroyer[fiber] = thread;
+            first_listed.emplace(fiber, si);
+        }
         sd::Snapshot s;
         const auto s0 = std::chrono::steady_clock::now();
         REQUIRE(sd::take_snapshot(s));
@@ -680,6 +681,7 @@ TEST_CASE("property: cross-thread fibers - orphans only from other threads' reco
                      << overload_orphans << " (FiberEnds lost " << loss_end[0] - loss0[0]
                      << ", records lost mid-demotion " << loss_end[1] - loss0[1] << ", chunks dropped "
                      << loss_end[2] - loss0[2] << ")");
+    CHECK(snaps >= 10);  // the cap must not cut the property check short
     CHECK(dead_refs > 100);
     CHECK(same_thread_orphans == 0);
 }
@@ -846,7 +848,8 @@ TEST_CASE("Busy entry (metadata write in progress for every read attempt): alive
     st.stop();
 }
 
-TEST_CASE("fiber table claim: long-lived fibers never push others out of the table; full table is O(1)") {
+TEST_CASE("fiber table claim: long-lived fibers never push others out of the table; full table is O(1)" *
+          doctest::test_suite("perf")) {
     ensure_init();
     sd::Global& g = *sd::G();
     REQUIRE(g.max_fibers == kMaxFibers);
@@ -906,7 +909,7 @@ TEST_CASE("fiber table claim: long-lived fibers never push others out of the tab
         CHECK(got_slot == 0);
     }
     MESSAGE("full table: create p99 " << best << " ns (best of 3 rounds)");
-    if (kTimingGates) CHECK(best < 2000.0);
+    SVKT_PERF_CHECK(best < 2000.0);
     fill.pop_back();  // n - 1 alive
     best = 1e18;
     for (int round = 0; round < 3; ++round) {
@@ -926,7 +929,7 @@ TEST_CASE("fiber table claim: long-lived fibers never push others out of the tab
         CHECK(no_slot == 0);
     }
     MESSAGE("nearly full table (n-1 alive): create p99 " << best << " ns (best of 3 rounds)");
-    if (kTimingGates) CHECK(best < 20000.0);
+    SVKT_PERF_CHECK(best < 20000.0);
     first_untracked.reset();
     fill.clear();
     CHECK(g.untracked_fibers.load() == 0);
