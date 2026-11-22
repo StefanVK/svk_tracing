@@ -555,6 +555,19 @@ log).
 
 ## 6. Change log, newest first
 
+### 2026-11-22: machine-wide CPU metric; help texts say which metrics are this process only
+
+* Requested: `sys.cpu %` is the traced process alone; add the load of the whole
+  machine. New `sys.machine.cpu %` (rate, same scale as `sys.cpu %`: 100 = one core busy):
+  Windows `GetSystemTimes` (kernel − idle + user), Linux the `cpu` line of `/proc/stat` (kept
+  open like the other /proc files; user + nice + system + irq + softirq, not iowait or steal).
+* The maintainer asked whether all other metrics, page faults and context switches included, are
+  this process only: yes (GetCurrentProcess, `getrusage(RUSAGE_SELF)`, `/proc/self`), summed
+  over all its threads. Every help text now starts with "This process only" or "Whole machine".
+  DESIGN 1.11 (table, cost, record rates), README.
+* Tests: `svkt_client_metrics_tests` expects the new metric on both OSes and a busy core in
+  it; the viewer help-text test lists it.
+
 ### 2026-11-22: record severity (Info / Warning / Error), protocol minor revision 2
 
 Severity says what a record is (Info, Warning, Error), independently of the level, which says how

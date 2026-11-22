@@ -883,8 +883,9 @@ TEST_CASE("process metrics: every sys.* counter the library records has a toolti
     // The Windows and Linux sets of src/client/metrics.cpp.
     for (const char* name :
          {"sys.mem.working_set MiB", "sys.mem.private MiB", "sys.mem.rss MiB", "sys.mem.anon MiB", "sys.cpu %",
-          "sys.cpu.kernel %", "sys.page_faults /s", "sys.page_faults.major /s", "sys.ctx_switches.voluntary /s",
-          "sys.ctx_switches.involuntary /s", "sys.threads", "sys.handles", "sys.io.read MiB/s", "sys.io.write MiB/s"}) {
+          "sys.cpu.kernel %", "sys.machine.cpu %", "sys.page_faults /s", "sys.page_faults.major /s",
+          "sys.ctx_switches.voluntary /s", "sys.ctx_switches.involuntary /s", "sys.threads", "sys.handles",
+          "sys.io.read MiB/s", "sys.io.write MiB/s"}) {
         INFO(name);
         CHECK(Timeline::is_system_counter(name));
         CHECK(Timeline::system_counter_help(name) != nullptr);

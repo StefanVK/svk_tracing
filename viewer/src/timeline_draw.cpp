@@ -2230,54 +2230,63 @@ void Timeline::draw_fiber_group(ImDrawList* dl, const Row& r, float y) {
 }
 
 const char* Timeline::system_counter_help(std::string_view name) {
-    // Names as src/client/metrics.cpp records them (Windows and Linux sets).
+    // Names as src/client/metrics.cpp records them (Windows and Linux sets). All but sys.machine.* count the
+    // traced process alone (all its threads); each text says so first.
     struct Help {
         std::string_view name;
         const char* text;
     };
     static constexpr Help kHelp[] = {
         {"sys.mem.working_set MiB",
-         "Working set: physical memory (RAM) the process has mapped, shared pages (DLLs, mapped files) included. "
-         "Drops when Windows trims the working set, also when the process frees nothing."},
+         "This process only. Working set: physical memory (RAM) the process has mapped, shared pages (DLLs, "
+         "mapped files) included. Drops when Windows trims the working set, also when the process frees nothing."},
         {"sys.mem.private MiB",
-         "Private bytes (commit charge): memory committed for the process alone (heap, stacks, private "
-         "allocations), in RAM or in the page file. Steady growth hints at a leak."},
+         "This process only. Private bytes (commit charge): memory committed for the process alone (heap, stacks, "
+         "private allocations), in RAM or in the page file. Steady growth hints at a leak."},
         {"sys.mem.rss MiB",
-         "Resident set size: physical memory (RAM) the process has mapped, file-backed pages (executable, "
-         "libraries, mapped files) and shared memory included."},
+         "This process only. Resident set size: physical memory (RAM) the process has mapped, file-backed pages "
+         "(executable, libraries, mapped files) and shared memory included."},
         {"sys.mem.anon MiB",
-         "Anonymous resident memory: heap, stacks and other private allocations held in RAM (resident minus "
-         "file-backed and shared pages). Steady growth hints at a leak."},
+         "This process only. Anonymous resident memory: heap, stacks and other private allocations held in RAM "
+         "(resident minus file-backed and shared pages). Steady growth hints at a leak."},
         {"sys.cpu %",
-         "CPU time of all threads of the process (user + kernel) per wall time, averaged over the interval ending "
-         "at the sample: 100 = one core busy, 400 = four cores. Windows counts CPU time in clock-tick steps "
-         "(15.6 ms per thread), so short intervals read coarse."},
+         "This process only (all its threads); the whole machine is sys.machine.cpu. CPU time (user + kernel) per "
+         "wall time, averaged over the interval ending at the sample: 100 = one core busy, 400 = four cores. "
+         "Windows counts CPU time in clock-tick steps (15.6 ms per thread), so short intervals read coarse."},
         {"sys.cpu.kernel %",
-         "The part of sys.cpu spent in the kernel on behalf of the process: system calls, page faults, I/O. "
-         "100 = one core."},
+         "This process only. The part of sys.cpu spent in the kernel on behalf of the process: system calls, page "
+         "faults, I/O. 100 = one core."},
+        {"sys.machine.cpu %",
+         "Whole machine: CPU time of all processes (and the kernel) on all cores, not idle, per wall time, averaged "
+         "over the interval ending at the sample. Same scale as sys.cpu: 100 = one core busy, so a machine with "
+         "8 logical cores tops out at 800. The difference to sys.cpu is the load of everything else on the "
+         "machine. Linux leaves out I/O wait and steal time (a hypervisor ran another VM)."},
         {"sys.page_faults /s",
-         "Page faults per second, soft / minor (page already in RAM, only mapped in) and hard / major (read from "
-         "disk). Bursts follow memory touched for the first time, e.g. after large allocations."},
+         "This process only (all its threads). Page faults per second, soft / minor (page already in RAM, only "
+         "mapped in) and hard / major (read from disk). Bursts follow memory touched for the first time, e.g. "
+         "after large allocations."},
         {"sys.page_faults.major /s",
-         "Major page faults per second: the page had to be read from disk (swap or a mapped file). Each one waits "
-         "for I/O; sustained values mean memory pressure or cold file mappings."},
+         "This process only (all its threads). Major page faults per second: the page had to be read from disk "
+         "(swap or a mapped file). Each one waits for I/O; sustained values mean memory pressure or cold file "
+         "mappings."},
         {"sys.ctx_switches.voluntary /s",
-         "Voluntary context switches per second over all threads: a thread blocked (lock, condition variable, "
-         "I/O, sleep) and gave up the CPU."},
+         "This process only, summed over all its threads. Voluntary context switches per second: a thread blocked "
+         "(lock, condition variable, I/O, sleep) and gave up the CPU."},
         {"sys.ctx_switches.involuntary /s",
-         "Involuntary context switches per second over all threads: the scheduler preempted a running thread "
-         "(time slice used up, or a higher-priority thread became ready). High values: more runnable threads "
-         "than free cores."},
-        {"sys.threads", "Number of threads of the process."},
+         "This process only, summed over all its threads. Involuntary context switches per second: the scheduler "
+         "preempted a running thread (time slice used up, or a higher-priority thread became ready). High values: "
+         "more runnable threads than free cores."},
+        {"sys.threads", "This process only. Number of threads of the process."},
         {"sys.handles",
-         "Open kernel handles of the process: files, events, mutexes, threads, registry keys, sockets ... Steady "
-         "growth hints at a handle leak."},
+         "This process only. Open kernel handles of the process: files, events, mutexes, threads, registry keys, "
+         "sockets ... Steady growth hints at a handle leak."},
         {"sys.io.read MiB/s",
-         "Bytes read per second. Windows: file, device and network I/O. Linux: all read() style calls, sockets "
-         "and pipes included, also when served from the page cache (not only disk reads)."},
+         "This process only. Bytes read per second. Windows: file, device and network I/O. Linux: all read() "
+         "style calls, sockets and pipes included, also when served from the page cache (not only disk reads)."},
         {"sys.io.write MiB/s",
-         "Bytes written per second. Windows: file, device and network I/O. Linux: all write() style calls, "
-         "sockets and pipes included, also when they only reach the page cache (not only disk writes)."},
+         "This process only. Bytes written per second. Windows: file, device and network I/O. Linux: all write() "
+         "style calls, sockets and pipes included, also when they only reach the page cache (not only disk "
+         "writes)."},
     };
     for (const Help& h : kHelp)
         if (h.name == name) return h.text;

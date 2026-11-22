@@ -1,4 +1,5 @@
-// Process metrics thread (DESIGN 1.11): samples process-wide resource counters of the OS and records
+// Process metrics thread (DESIGN 1.11): samples process-wide resource counters of the OS (this
+// process only, all its threads) and the CPU use of the whole machine ("sys.machine.*"), and records
 // them as "sys.*" counters through the ordinary recording path, like an application thread calling
 // SVKT_PLOT. Never on an application thread: the reads are syscalls.
 #include "core.hpp"
@@ -58,14 +59,15 @@ struct Metric {
 
 #if defined(_WIN32)
 
-enum : uint32_t { kWorkingSet, kPrivate, kCpu, kCpuKernel, kFaults, kHandles, kIoRead, kIoWrite, kCount };
+enum : uint32_t { kWorkingSet, kPrivate, kCpu, kCpuKernel, kMachineCpu, kFaults, kHandles, kIoRead, kIoWrite, kCount };
 
 constinit Metric g_metrics[kCount] = {
     SVKT_METRIC_("sys.mem.working_set MiB", Kind::Gauge, kMiB),  // resident (shared pages included)
     SVKT_METRIC_("sys.mem.private MiB", Kind::Gauge, kMiB),      // commit charge (PrivateUsage)
     SVKT_METRIC_("sys.cpu %", Kind::Rate, 100.0),                // user + kernel, 100 = one core
     SVKT_METRIC_("sys.cpu.kernel %", Kind::Rate, 100.0),
-    SVKT_METRIC_("sys.page_faults /s", Kind::Rate, 1.0),  // soft and hard
+    SVKT_METRIC_("sys.machine.cpu %", Kind::Rate, 100.0),  // all processes, non-idle, 100 = one core
+    SVKT_METRIC_("sys.page_faults /s", Kind::Rate, 1.0),   // soft and hard
     SVKT_METRIC_("sys.handles", Kind::Gauge, 1.0),
     SVKT_METRIC_("sys.io.read MiB/s", Kind::Rate, kMiB),  // file, device and network I/O
     SVKT_METRIC_("sys.io.write MiB/s", Kind::Rate, kMiB),
@@ -91,6 +93,12 @@ public:
             raw[kCpu] = k + u;
             raw[kCpuKernel] = k;
         }
+        // Sums over all logical processors; the kernel time includes the idle time.
+        FILETIME idle_t, kernel_t, user_t;
+        if (GetSystemTimes(&idle_t, &kernel_t, &user_t)) {
+            const double busy = filetime_s(kernel_t) - filetime_s(idle_t) + filetime_s(user_t);
+            raw[kMachineCpu] = std::max(busy, 0.0);
+        }
         DWORD handles = 0;
         if (GetProcessHandleCount(h, &handles)) raw[kHandles] = static_cast<double>(handles);
         IO_COUNTERS io{};
@@ -113,6 +121,7 @@ enum : uint32_t {
     kAnon,
     kCpu,
     kCpuKernel,
+    kMachineCpu,
     kFaults,
     kMajorFaults,
     kCtxVoluntary,
@@ -128,7 +137,8 @@ constinit Metric g_metrics[kCount] = {
     SVKT_METRIC_("sys.mem.anon MiB", Kind::Gauge, kMiB),  // resident anonymous (heap, stacks): rss - shared
     SVKT_METRIC_("sys.cpu %", Kind::Rate, 100.0),         // user + kernel, 100 = one core
     SVKT_METRIC_("sys.cpu.kernel %", Kind::Rate, 100.0),
-    SVKT_METRIC_("sys.page_faults /s", Kind::Rate, 1.0),  // minor and major
+    SVKT_METRIC_("sys.machine.cpu %", Kind::Rate, 100.0),  // all processes, non-idle, 100 = one core
+    SVKT_METRIC_("sys.page_faults /s", Kind::Rate, 1.0),   // minor and major
     SVKT_METRIC_("sys.page_faults.major /s", Kind::Rate, 1.0),
     SVKT_METRIC_("sys.ctx_switches.voluntary /s", Kind::Rate, 1.0),    // blocked (wait, I/O, sleep)
     SVKT_METRIC_("sys.ctx_switches.involuntary /s", Kind::Rate, 1.0),  // preempted
@@ -144,12 +154,15 @@ public:
     Sampler() noexcept
         : statm_(::open("/proc/self/statm", O_RDONLY | O_CLOEXEC)),
           stat_(::open("/proc/self/stat", O_RDONLY | O_CLOEXEC)),
-          io_(::open("/proc/self/io", O_RDONLY | O_CLOEXEC)) {
+          io_(::open("/proc/self/io", O_RDONLY | O_CLOEXEC)),
+          sys_stat_(::open("/proc/stat", O_RDONLY | O_CLOEXEC)) {
         const long ps = ::sysconf(_SC_PAGESIZE);
         page_ = ps > 0 ? static_cast<double>(ps) : 4096.0;
+        const long hz = ::sysconf(_SC_CLK_TCK);
+        tick_ = hz > 0 ? 1.0 / static_cast<double>(hz) : 0.01;
     }
     ~Sampler() {
-        for (int fd : {statm_, stat_, io_})
+        for (int fd : {statm_, stat_, io_, sys_stat_})
             if (fd >= 0) ::close(fd);
     }
     Sampler(const Sampler&) = delete;
@@ -197,6 +210,21 @@ public:
             raw[kIoRead] = io_field(buf, "rchar:");
             raw[kIoWrite] = io_field(buf, "wchar:");
         }
+        // /proc/stat, first line (all CPUs, in clock ticks): "cpu user nice system idle iowait irq
+        // softirq steal guest guest_nice". Busy = user + nice + system + irq + softirq (guest time is
+        // already in user / nice); idle, iowait and steal (another VM ran) are not.
+        if (read_file(sys_stat_, buf, sizeof buf) && std::strncmp(buf, "cpu ", 4) == 0) {
+            char* p = buf + 4;
+            unsigned long long v[7] = {};
+            int n = 0;
+            for (; n < 7; ++n) {
+                char* end = nullptr;
+                v[n] = std::strtoull(p, &end, 10);
+                if (end == p) break;
+                p = end;
+            }
+            if (n == 7) raw[kMachineCpu] = static_cast<double>(v[0] + v[1] + v[2] + v[5] + v[6]) * tick_;
+        }
     }
 
 private:
@@ -220,8 +248,9 @@ private:
         return end != p ? static_cast<double>(v) : kNaN;
     }
 
-    int statm_, stat_, io_;
+    int statm_, stat_, io_, sys_stat_;
     double page_ = 4096.0;
+    double tick_ = 0.01;
 };
 
 #endif

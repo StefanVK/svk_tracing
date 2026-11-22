@@ -82,15 +82,16 @@ TEST_CASE("process metrics: sys.* counters on the metrics thread, Detail with an
     const auto m = sys_series(f);
 #if defined(_WIN32)
     const char* mem_name = "sys.mem.working_set MiB";
-    const std::vector<std::string> names = {"sys.mem.working_set MiB", "sys.mem.private MiB", "sys.cpu %",
-                                            "sys.cpu.kernel %",        "sys.page_faults /s",  "sys.handles",
-                                            "sys.io.read MiB/s",       "sys.io.write MiB/s"};
+    const std::vector<std::string> names = {
+        "sys.mem.working_set MiB", "sys.mem.private MiB", "sys.cpu %",         "sys.cpu.kernel %",  "sys.machine.cpu %",
+        "sys.page_faults /s",      "sys.handles",         "sys.io.read MiB/s", "sys.io.write MiB/s"};
 #else
     const char* mem_name = "sys.mem.rss MiB";
     const std::vector<std::string> names = {"sys.mem.rss MiB",
                                             "sys.mem.anon MiB",
                                             "sys.cpu %",
                                             "sys.cpu.kernel %",
+                                            "sys.machine.cpu %",
                                             "sys.page_faults /s",
                                             "sys.page_faults.major /s",
                                             "sys.ctx_switches.voluntary /s",
@@ -122,6 +123,9 @@ TEST_CASE("process metrics: sys.* counters on the metrics thread, Detail with an
     // One core busy for 250 ms: some 20 ms window reads well above half a core (Windows counts CPU
     // time in 15.6 ms steps, so single windows read 0 or ~78 %).
     CHECK(m.at("sys.cpu %").max >= 50.0);
+    // The machine counts this process too: its busiest window reads at least about as much. Tick granularity
+    // differs (per thread vs. per CPU), hence the margin.
+    CHECK(m.at("sys.machine.cpu %").max >= 40.0);
 #if !defined(_WIN32)
     CHECK(m.at("sys.threads").max >= 3);  // main, service, metrics
 #endif
