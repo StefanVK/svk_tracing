@@ -1,6 +1,7 @@
 # Linux build + test environment for SVKT.
 #   docker build -t svkt-linux -f docker/Dockerfile .
-#   docker run --rm svkt-linux                      # configure, build, run ctest + python tests (g++ 13)
+#   docker run --rm -v svkt-ccache:/ccache svkt-linux   # configure, build, run ctest + python tests (g++ 13)
+#                                                   # (the volume keeps the compiler cache between runs)
 #   docker run --rm -e CC=gcc-14 -e CXX=g++-14 svkt-linux            # the same with g++ 14
 #   docker run --rm -e CC=clang-18 -e CXX=clang++-18 svkt-linux      # the same with clang 18
 #   docker run --rm -it svkt-linux bash             # interactive
@@ -13,6 +14,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libxcursor-dev libxi-dev libxkbcommon-dev libwayland-dev wayland-protocols \
         xvfb xauth mesa-utils libgl1-mesa-dri python3 python3-pip \
     && rm -rf /var/lib/apt/lists/*
+
+# Compiler cache. A separate layer so the toolchain layer above stays cached. Every `docker run` starts from a
+# fresh container, so keep the cache in a named volume (stays inside the Docker VM; no Windows-drive bridge):
+#   docker run --rm -v svkt-ccache:/ccache svkt-linux
+# Without the volume ccache still works, it just starts cold every run. Concurrent runs may share the volume.
+RUN apt-get update && apt-get install -y --no-install-recommends ccache && rm -rf /var/lib/apt/lists/*
+ENV CCACHE_DIR=/ccache CCACHE_MAXSIZE=5G
 
 WORKDIR /src
 COPY . /src

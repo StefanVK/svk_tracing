@@ -404,7 +404,9 @@ the alternative.
   ctest has 26 tests on Windows, 25 on Linux (README); run it serially.
 * Linux CI script: `docker/ci.sh` (`BUILD=...` chooses the directory). In a container, from the
   repo root: `docker build -t svkt-linux -f docker/Dockerfile .` then `docker run --rm
-  svkt-linux` (~5 min; `.dockerignore` is an allowlist: add new top-level source directories).
+  -v svkt-ccache:/ccache svkt-linux` (~5 min; `.dockerignore` is an allowlist: add new top-level
+  source directories). The named volume keeps the ccache between runs (warm: build ~2 s instead
+  of ~1.5 min); `CCACHE=0` disables it.
   That run uses g++ 13; g++ 14: `docker run --rm -e CC=gcc-14 -e CXX=g++-14 svkt-linux`;
   clang 18: `docker run --rm -e CC=clang-18 -e CXX=clang++-18 svkt-linux`
   (the script passes `CC` / `CXX` on to CMake and prints the compiler version first, and for
