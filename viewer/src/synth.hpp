@@ -4,6 +4,9 @@
 // would carry them: Hello, ClockSync, StringDef/SourceLocDef/TrackDef, Events (nested zones up to depth ~11, args,
 // runtime names, flows within and across processes, standalone flow steps, instants, counters, frames, messages,
 // fiber slices on worker threads with short-lived fiber tracks), OpenZone sets, Dropped, TierCoverage and TrackEnd.
+// Some records carry a severity (PROTOCOL 5.1), chosen deterministically without drawing random numbers: warning
+// zones at depth 1 and on fibers, error zones at depth 2, warning instants, an error frame every 200 frames, warning
+// memory samples, warning status messages and an error message every 250 frames.
 // Batches are handed to a sink (normally TraceModel::feed of a manual source).
 //
 // Two pacing modes:

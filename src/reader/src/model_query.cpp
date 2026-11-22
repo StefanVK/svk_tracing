@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <limits>
 #include <unordered_set>
 
 namespace svkt::reader {
@@ -158,6 +159,7 @@ ResolvedFlowPoint TraceModel::resolve_flow_point(uint32_t point) const {
     out.t_local = fp.t;
     out.t_timeline = s.to_timeline(fp.t);
     out.depth = fp.depth;
+    out.severity = fp.severity();
     ZoneRef ref;
     if (const Zone* z = find_zone_for_flow(fp, &ref)) {
         out.bound = true;
@@ -249,6 +251,371 @@ std::vector<uint64_t> TraceModel::flows_in_range(int64_t t0, int64_t t1, const s
     std::sort(ids.begin(), ids.end());
     ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
     return ids;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Severity search (warnings / errors)
+// ---------------------------------------------------------------------------------------------------------------
+namespace {
+
+bool at_least(proto::Severity s, proto::Severity min) { return uint8_t(s) >= uint8_t(min); }
+
+// True if block bi of `s` holds no item with severity >= want (only item types with a severity keep the maximum).
+template <class T, uint32_t K>
+bool block_below(const BlockSeries<T, K>& s, size_t bi, uint8_t want) {
+    if constexpr (BlockSeries<T, K>::kHasSeverity) return s.block_max_severity()[bi] < want;
+    else return false;
+}
+
+// Index of the item of `s` nearest to local time t that passes pred - forward: the first with x.t > t; backward: the
+// last with x.t < t - scanning no further than stop(x.t) allows. Blocks without an item of severity >= want are
+// skipped whole. ~0ull if none.
+template <class T, uint32_t K, class Stop, class Pred>
+uint64_t series_nearest(const BlockSeries<T, K>& s, int64_t t, bool forward, uint8_t want, Stop&& stop, Pred&& pred) {
+    using Pos = typename BlockSeries<T, K>::Pos;
+    if (s.empty()) return ~0ull;
+    const auto& blocks = s.blocks();
+    auto index = [&](size_t bi, size_t i) {
+        return s.index_of(Pos{static_cast<uint32_t>(bi), static_cast<uint32_t>(i)});
+    };
+    if (forward) {
+        if (t == kTimeMax) return ~0ull;
+        const Pos b = s.lower_bound(t + 1);
+        for (size_t bi = b.block; bi < blocks.size(); ++bi) {
+            const auto& blk = blocks[bi];
+            const size_t from = bi == b.block ? b.idx : 0;
+            if (from >= blk.size() || stop(blk[from].t)) return ~0ull;
+            if (block_below(s, bi, want)) continue;
+            for (size_t i = from; i < blk.size(); ++i) {
+                if (stop(blk[i].t)) return ~0ull;
+                if (pred(blk[i])) return index(bi, i);
+            }
+        }
+        return ~0ull;
+    }
+    const Pos e = s.lower_bound(t);  // the items before it have x.t < t
+    for (size_t bi = std::min<size_t>(e.block, blocks.size() - 1) + 1; bi-- > 0;) {
+        const auto& blk = blocks[bi];
+        const size_t n = bi == e.block ? e.idx : blk.size();
+        if (n == 0) continue;
+        if (stop(blk[n - 1].t)) return ~0ull;
+        if (block_below(s, bi, want)) continue;
+        for (size_t i = n; i-- > 0;) {
+            if (stop(blk[i].t)) return ~0ull;
+            if (pred(blk[i])) return index(bi, i);
+        }
+    }
+    return ~0ull;
+}
+
+// f(item, index) for the items of `s` with t in [l0, l1], skipping blocks without an item of severity >= want.
+template <class T, uint32_t K, class F>
+void series_range(const BlockSeries<T, K>& s, int64_t l0, int64_t l1, uint8_t want, F&& f) {
+    const auto& blocks = s.blocks();
+    const auto b = s.lower_bound(l0);
+    for (size_t bi = b.block; bi < blocks.size(); ++bi) {
+        const auto& blk = blocks[bi];
+        const size_t from = bi == b.block ? b.idx : 0;
+        if (from >= blk.size() || blk[from].t > l1) return;
+        if (block_below(s, bi, want)) continue;
+        for (size_t i = from; i < blk.size(); ++i) {
+            if (blk[i].t > l1) return;
+            f(blk[i], s.index_of({static_cast<uint32_t>(bi), static_cast<uint32_t>(i)}));
+        }
+    }
+}
+
+// Total order of SeverityItems: timeline time, track, kind, then the item's position (zone row, series, index).
+bool item_before(const SeverityItem& a, const SeverityItem& b) {
+    if (a.t_timeline != b.t_timeline) return a.t_timeline < b.t_timeline;
+    if (a.track != b.track) return a.track < b.track;
+    if (a.kind != b.kind) return a.kind < b.kind;
+    if (a.zone.lane != b.zone.lane) return a.zone.lane < b.zone.lane;
+    if (a.series != b.series) return a.series < b.series;
+    return a.index < b.index;
+}
+
+}  // namespace
+
+SeverityItem TraceModel::find_next_severity(int64_t t, proto::Severity min_severity, uint32_t track) const {
+    return find_severity(t, true, min_severity, track);
+}
+
+SeverityItem TraceModel::find_prev_severity(int64_t t, proto::Severity min_severity, uint32_t track) const {
+    return find_severity(t, false, min_severity, track);
+}
+
+SeverityItem TraceModel::find_next_severity(const SeverityItem& after, proto::Severity min_severity,
+                                            uint32_t track) const {
+    return step_severity(after, true, min_severity, track);
+}
+
+SeverityItem TraceModel::find_prev_severity(const SeverityItem& before, proto::Severity min_severity,
+                                            uint32_t track) const {
+    return step_severity(before, false, min_severity, track);
+}
+
+SeverityItem TraceModel::step_severity(const SeverityItem& cur, bool forward, proto::Severity min,
+                                       uint32_t only) const {
+    if (!cur.valid()) return {};
+    // The neighbour of cur among the items at its own time (in item order), else the nearest one at another time.
+    const std::vector<SeverityItem> same =
+        severity_items(cur.t_timeline, cur.t_timeline, min, only, std::numeric_limits<size_t>::max());
+    if (forward) {
+        for (const SeverityItem& x : same)
+            if (item_before(cur, x)) return x;
+    } else {
+        for (auto it = same.rbegin(); it != same.rend(); ++it)
+            if (item_before(*it, cur)) return *it;
+    }
+    return find_severity(cur.t_timeline, forward, min, only);
+}
+
+const Zone* TraceModel::zone_of(const SeverityItem& it) const {
+    if (it.kind != ItemKind::Zone || !it.valid()) return nullptr;
+    const ZoneLane* l = lane(it.zone.track, it.zone.lane);
+    if (!l) return nullptr;
+    const ZoneLane::Pos p = l->pos_of(it.index);
+    if (!l->valid(p) || l->at(p).begin != it.zone.begin) return resolve(it.zone);  // the model changed since
+    return &l->at(p);
+}
+
+SeverityItem TraceModel::find_severity(int64_t t, bool forward, proto::Severity min, uint32_t only) const {
+    SeverityItem best;
+    if (only != kNone && only >= tracks_.size()) return best;
+    // Tracks whose counts rule out a hit are skipped (Info matches every item: nothing to skip).
+    auto counted = [&](const Track& tr) { return min == proto::Severity::Info || tr.severity_count(min) > 0; };
+    auto make = [&](ItemKind kind, proto::Severity sev, uint32_t ti, int64_t local) {
+        SeverityItem it;
+        it.kind = kind;
+        it.severity = sev;
+        it.track = ti;
+        it.stream = tracks_[ti]->stream;
+        it.t_local = local;
+        it.t_timeline = streams_[it.stream]->to_timeline(local);
+        return it;
+    };
+    auto consider = [&](const SeverityItem& it) {
+        if (!best.valid()) {
+            best = it;
+            return;
+        }
+        if (it.t_timeline != best.t_timeline) {
+            if (forward ? it.t_timeline < best.t_timeline : it.t_timeline > best.t_timeline) best = it;
+            return;
+        }
+        // Tie: the first in item order going forward, the last going backward (so that stepping with the
+        // SeverityItem overloads from here visits the other items at that time).
+        if (forward ? item_before(it, best) : item_before(best, it)) best = it;
+    };
+    const uint8_t want = static_cast<uint8_t>(min);
+    // Items of stream s at local time `local` cannot beat the best hit any more (equal times still can: ties).
+    auto stop_for = [&](const Stream& s) {
+        return [&best, &s, forward](int64_t local) {
+            if (!best.valid()) return false;
+            const int64_t tt = s.to_timeline(local);
+            return forward ? tt > best.t_timeline : tt < best.t_timeline;
+        };
+    };
+
+    auto visit_track = [&](const Track& tr) {
+        if (!counted(tr)) return;
+        const Stream& s = *streams_[tr.stream];
+        const int64_t tl = s.to_local(t);
+        auto rows = [&](const std::vector<ZoneLane>& lanes, bool overflow) {
+            for (size_t i = 0; i < lanes.size(); ++i) {
+                const ZoneLane& l = lanes[i];
+                const ZoneLane::Pos p = l.find_severity(tl, forward, min);
+                if (!l.valid(p)) continue;
+                const Zone& z = l.at(p);
+                SeverityItem it = make(ItemKind::Zone, z.severity(), tr.index, z.begin);
+                it.zone = ZoneRef{tr.index, overflow ? -1 - int32_t(i) : int32_t(i), z.begin};
+                it.index = l.index_of(p);
+                consider(it);
+            }
+        };
+        rows(tr.lanes_, false);
+        rows(tr.overflow_, true);
+        const uint64_t ii = series_nearest(tr.instants_, tl, forward, want, stop_for(s),
+                                           [&](const Instant& x) { return at_least(x.severity(), min); });
+        if (ii != ~0ull) {
+            const Instant& x = tr.instants_[ii];
+            SeverityItem it = make(ItemKind::Instant, x.severity(), tr.index, x.t);
+            it.index = ii;
+            consider(it);
+        }
+        const uint64_t fi =
+            series_nearest(tr.flow_index_, tl, forward, want, stop_for(s), [&](const FlowIndexEntry& e) {
+                return e.point < flows_.size() && flows_[e.point].bound == 0 &&
+                       at_least(flows_[e.point].severity(), min);
+            });
+        if (fi != ~0ull) {
+            const FlowIndexEntry& e = tr.flow_index_[fi];
+            SeverityItem it = make(ItemKind::Flow, flows_[e.point].severity(), tr.index, e.t);
+            it.flow_point = e.point;
+            it.index = fi;
+            consider(it);
+        }
+    };
+    // Messages, counter samples and frame marks are kept per stream, each with the track that recorded it.
+    auto visit_stream = [&](const Stream& s) {
+        auto track_ok = [&](uint32_t ti) {
+            return only == kNone ? ti < tracks_.size() && counted(*tracks_[ti]) : ti == only;
+        };
+        const int64_t tl = s.to_local(t);
+        const uint64_t mi = series_nearest(s.messages_, tl, forward, want, stop_for(s), [&](const LogMessage& x) {
+            return at_least(x.severity(), min) && track_ok(x.track);
+        });
+        if (mi != ~0ull) {
+            const LogMessage& x = s.messages_[mi];
+            SeverityItem it = make(ItemKind::Message, x.severity(), x.track, x.t);
+            it.index = mi;
+            consider(it);
+        }
+        for (uint32_t ci = 0; ci < s.counters_.size(); ++ci) {
+            const auto& samples = s.counters_[ci].samples_;
+            const uint64_t k = series_nearest(samples, tl, forward, want, stop_for(s), [&](const CounterSample& x) {
+                return at_least(x.severity(), min) && track_ok(x.track);
+            });
+            if (k == ~0ull) continue;
+            const CounterSample& x = samples[k];
+            SeverityItem it = make(ItemKind::Counter, x.severity(), x.track, x.t);
+            it.series = ci;
+            it.index = k;
+            consider(it);
+        }
+        for (uint32_t fi = 0; fi < s.frames_.size(); ++fi) {
+            const auto& marks = s.frames_[fi].marks;
+            const uint64_t k = series_nearest(marks, tl, forward, want, stop_for(s), [&](const FrameMark& x) {
+                return at_least(x.severity(), min) && track_ok(x.track);
+            });
+            if (k == ~0ull) continue;
+            const FrameMark& x = marks[k];
+            SeverityItem it = make(ItemKind::Frame, x.severity(), x.track, x.t);
+            it.series = fi;
+            it.index = k;
+            consider(it);
+        }
+    };
+
+    if (only != kNone) {
+        visit_track(*tracks_[only]);
+        if (counted(*tracks_[only])) visit_stream(*streams_[tracks_[only]->stream]);
+        return best;
+    }
+    for (const auto& tp : tracks_) visit_track(*tp);
+    for (const auto& sp : streams_) {
+        const bool any = std::any_of(sp->tracks_.begin(), sp->tracks_.end(),
+                                     [&](uint32_t ti) { return ti < tracks_.size() && counted(*tracks_[ti]); });
+        if (any) visit_stream(*sp);
+    }
+    return best;
+}
+
+std::vector<SeverityItem> TraceModel::severity_items(int64_t t0, int64_t t1, proto::Severity min, uint32_t only,
+                                                     size_t max_items) const {
+    std::vector<SeverityItem> out;
+    if (max_items == 0 || t0 > t1 || (only != kNone && only >= tracks_.size())) return out;
+    const uint8_t want = static_cast<uint8_t>(min);
+    auto counted = [&](const Track& tr) { return min == proto::Severity::Info || tr.severity_count(min) > 0; };
+    auto add = [&](ItemKind kind, proto::Severity sev, uint32_t ti, int64_t local) -> SeverityItem& {
+        SeverityItem& it = out.emplace_back();
+        it.kind = kind;
+        it.severity = sev;
+        it.track = ti;
+        it.stream = tracks_[ti]->stream;
+        it.t_local = local;
+        it.t_timeline = streams_[it.stream]->to_timeline(local);
+        return it;
+    };
+    // Keeps memory bounded for a small max_items over many hits (e.g. min Info): only the first max_items survive.
+    auto prune = [&] {
+        if (out.size() < 4096 || out.size() / 2 < max_items) return;
+        std::nth_element(out.begin(), out.begin() + std::ptrdiff_t(max_items), out.end(), item_before);
+        out.resize(max_items);
+    };
+    auto visit_track = [&](const Track& tr) {
+        if (!counted(tr)) return;
+        const Stream& s = *streams_[tr.stream];
+        const int64_t l0 = s.to_local(t0), l1 = s.to_local(t1);
+        auto rows = [&](const std::vector<ZoneLane>& lanes, bool overflow) {
+            for (size_t i = 0; i < lanes.size(); ++i) {
+                const ZoneLane& l = lanes[i];
+                for (ZoneLane::Pos p = l.lower_bound_begin(l0); l.valid(p);) {
+                    const Zone& z = l.at(p);
+                    if (z.begin > l1) break;
+                    if (l.blocks()[p.block].max_severity < want) {  // nothing in the rest of this block
+                        p = ZoneLane::Pos{p.block + 1, 0};
+                        continue;
+                    }
+                    if (at_least(z.severity(), min)) {
+                        SeverityItem& it = add(ItemKind::Zone, z.severity(), tr.index, z.begin);
+                        it.zone = ZoneRef{tr.index, overflow ? -1 - int32_t(i) : int32_t(i), z.begin};
+                        it.index = l.index_of(p);
+                        prune();
+                    }
+                    l.next(p);
+                }
+            }
+        };
+        rows(tr.lanes_, false);
+        rows(tr.overflow_, true);
+        series_range(tr.instants_, l0, l1, want, [&](const Instant& x, uint64_t idx) {
+            if (!at_least(x.severity(), min)) return;
+            add(ItemKind::Instant, x.severity(), tr.index, x.t).index = idx;
+            prune();
+        });
+        series_range(tr.flow_index_, l0, l1, want, [&](const FlowIndexEntry& e, uint64_t idx) {
+            if (e.point >= flows_.size() || flows_[e.point].bound != 0 || !at_least(flows_[e.point].severity(), min))
+                return;
+            SeverityItem& it = add(ItemKind::Flow, flows_[e.point].severity(), tr.index, e.t);
+            it.flow_point = e.point;
+            it.index = idx;
+            prune();
+        });
+    };
+    auto visit_stream = [&](const Stream& s) {
+        auto ok = [&](proto::Severity sev, uint32_t ti) {
+            if (!at_least(sev, min)) return false;
+            return only == kNone ? ti < tracks_.size() && counted(*tracks_[ti]) : ti == only;
+        };
+        const int64_t l0 = s.to_local(t0), l1 = s.to_local(t1);
+        series_range(s.messages_, l0, l1, want, [&](const LogMessage& x, uint64_t idx) {
+            if (!ok(x.severity(), x.track)) return;
+            add(ItemKind::Message, x.severity(), x.track, x.t).index = idx;
+            prune();
+        });
+        for (uint32_t ci = 0; ci < s.counters_.size(); ++ci)
+            series_range(s.counters_[ci].samples_, l0, l1, want, [&](const CounterSample& x, uint64_t idx) {
+                if (!ok(x.severity(), x.track)) return;
+                SeverityItem& it = add(ItemKind::Counter, x.severity(), x.track, x.t);
+                it.series = ci;
+                it.index = idx;
+                prune();
+            });
+        for (uint32_t fi = 0; fi < s.frames_.size(); ++fi)
+            series_range(s.frames_[fi].marks, l0, l1, want, [&](const FrameMark& x, uint64_t idx) {
+                if (!ok(x.severity(), x.track)) return;
+                SeverityItem& it = add(ItemKind::Frame, x.severity(), x.track, x.t);
+                it.series = fi;
+                it.index = idx;
+                prune();
+            });
+    };
+    if (only != kNone) {
+        visit_track(*tracks_[only]);
+        if (counted(*tracks_[only])) visit_stream(*streams_[tracks_[only]->stream]);
+    } else {
+        for (const auto& tp : tracks_) visit_track(*tp);
+        for (const auto& sp : streams_) {
+            const bool any = std::any_of(sp->tracks_.begin(), sp->tracks_.end(),
+                                         [&](uint32_t ti) { return ti < tracks_.size() && counted(*tracks_[ti]); });
+            if (any) visit_stream(*sp);
+        }
+    }
+    std::sort(out.begin(), out.end(), item_before);
+    if (out.size() > max_items) out.resize(max_items);
+    return out;
 }
 
 // ---------------------------------------------------------------------------------------------------------------

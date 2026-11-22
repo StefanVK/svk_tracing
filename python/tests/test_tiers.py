@@ -96,6 +96,24 @@ class TierTests(TracerTestCase):
         m = self.roundtrip()
         self.assertEqual([z["name"] for z in m.zones()], ["kept"])
 
+    def test_warnings_and_errors_survive_demotion(self):
+        """warn / error default to CRITICAL: demoted into the last tier with their
+        severity while the NORMAL records around them are discarded; with an
+        explicit low level they are demoted (and discarded) like any record."""
+        svkt.warn("w", k=1)
+        svkt.error_message("em")
+        svkt.warn("w normal", level=svkt.NORMAL)
+        svkt.instant("i normal", severity=svkt.ERROR)
+        for i in range(30):
+            with svkt.zone("z%d" % i, level=svkt.NORMAL):
+                pass
+        m = self.roundtrip()
+        self.assertEqual(m.zones()[0]["name"], "z15")   # tier 1 holds z15..z19
+        got = {r.get("text", r["name"]): (r["severity"], r["level"])
+               for r in m.of_kind("Instant") + m.of_kind("Message")}
+        self.assertEqual(got, {"w": ("warning", svkt.CRITICAL), "em": ("error", svkt.CRITICAL)})
+        self.assertEqual(m.of_kind("Instant")[0]["args_d"], {"k": 1})
+
     def test_tier0_level_filters_retention(self):
         self.restart(tiers=[(10, svkt.NORMAL), (5, svkt.IMPORTANT)])
         with svkt.zone("too_detailed", level=svkt.DETAIL):

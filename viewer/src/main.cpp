@@ -53,6 +53,7 @@ struct Options {
     bool have_mouse = false;
     std::string tab;
     std::string find;       // --find: search for this in the Find tab
+    int find_severity = 0;  // --find-severity: 1 warnings and errors, 2 errors only
     float label_width = 0;  // --label-width: width of the timeline's label column (0: default)
     bool discovery = true, multicast = true;
     double ingest_budget_ms = 6.0;
@@ -67,6 +68,8 @@ struct Options {
     std::vector<std::string> pin_counters, hide_counters;  // --pin-counter / --hide-counter NAME
     bool all_tracks = false;                               // --all-tracks: also lay out tracks idle in the view
     bool arrange_only = false;  // --arrange-only: --arrange, then show only the arranged tracks
+    int problem = 0;            // --problem N: go to the next warning / error N times (N < 0: previous)
+    bool errors_only = false;   // --errors-only: --problem goes to errors only
     // Given on the command line: override the saved settings for this run.
     bool have_max_depth = false, have_time_axis = false;
     uint32_t max_depth = 0;
@@ -101,6 +104,7 @@ void usage() {
         "     --focus [NAME]         zoom to a zone (with args) whose name contains NAME, select and hover it\n"
         "     --tab NAME             bottom panel tab: selection|statistics|messages|find|log\n"
         "     --find TEXT            search for TEXT (zone names and arguments) and show the Find tab\n"
+        "     --find-severity warnings|errors  only zones with warnings and errors / errors (also without --find)\n"
         "     --label-width W        width of the track name column in pixels\n"
         "     --mouse X,Y            rest the mouse at this pixel (instead of on the --focus zone), long enough\n"
         "                            for the tooltip there to show\n"
@@ -116,6 +120,9 @@ void usage() {
         "     --pin-counter NAME     pin the counter plots named NAME to the band at the top (repeatable)\n"
         "     --hide-counter NAME    hide the counter plots named NAME (repeatable)\n"
         "     --all-tracks           also show tracks with nothing in the view (turns off 'Hide idle tracks')\n"
+        "     --problem N            go to the next warning or error N times (E; negative: previous, Shift+E),\n"
+        "                            from the start (end) of the view or the --focus zone\n"
+        "     --errors-only          --problem goes to errors only\n"
         "  --max-depth N             show at most N depth rows per track (0 = all)\n"
         "  --time-axis seconds|local|utc  time ruler: seconds from the origin (default) or wall clock\n"
         "  --no-settings             neither read nor write the settings file (View menu and View > Settings,\n"
@@ -180,7 +187,12 @@ bool parse_args(int argc, char** argv, Options& o) {
         else if (a == "--flow-names") o.flow_labels = true;
         else if (a == "--arrange") o.arrange = true;
         else if (a == "--all-tracks") o.all_tracks = true;
-        else if (a == "--arrange-only") o.arrange = o.arrange_only = true;
+        else if (a == "--errors-only") o.errors_only = true;
+        else if (a == "--problem") {
+            const char* v = next("--problem");
+            if (!v) return false;
+            o.problem = std::clamp(std::atoi(v), -100000, 100000);
+        } else if (a == "--arrange-only") o.arrange = o.arrange_only = true;
         else if (a == "--related") {
             const char* nv = next("--related");
             if (!nv) return false;
@@ -248,6 +260,15 @@ bool parse_args(int argc, char** argv, Options& o) {
             const char* v = next("--find");
             if (!v) return false;
             o.find = v;
+        } else if (a == "--find-severity") {
+            const char* nv = next("--find-severity");
+            if (!nv) return false;
+            const std::string_view v = nv;
+            o.find_severity = v == "warnings" ? 1 : v == "errors" ? 2 : 0;
+            if (!o.find_severity) {
+                std::fprintf(stderr, "--find-severity: expected warnings or errors\n");
+                return false;
+            }
         } else if (a == "--label-width") {
             if (!num(u)) return false;
             o.label_width = static_cast<float>(std::min<uint64_t>(u, 8192));
@@ -684,6 +705,17 @@ int run_screenshot(GLFWwindow* window, App& app, const Options& o) {
         while (tl.related_busy()) tl.update_related(1000);
         std::printf("screenshot: arranged %zu tracks\n", tl.arranged_tracks().size());
     }
+    if (o.problem != 0) {
+        tl.settings.problems_errors_only = o.errors_only;
+        int found = 0;
+        for (int k = 0; k < std::abs(o.problem); ++k) found += app.goto_problem(o.problem > 0) ? 1 : 0;
+        // Let the view arrive there (the capture loop below stops after a few frames).
+        for (int k = 0; k < 2000 && tl.animating(); ++k) render_frame(window, app, nullptr, nullptr, o.width, o.height);
+        const SeverityItem cp = tl.current_problem();
+        std::printf("screenshot: went to %d of %d problems; now at a %s %s (track %u)\n", found, std::abs(o.problem),
+                    cp.valid() ? severity_name(cp.severity) : "-", cp.valid() ? item_kind_name(cp.kind) : "-",
+                    cp.valid() ? cp.track : 0u);
+    }
     if (!o.tab.empty()) {
         const std::string t = to_lower_ascii(o.tab);
         if (t == "statistics" || t == "stats") app.show_tab(App::Tab::Statistics);
@@ -692,7 +724,8 @@ int run_screenshot(GLFWwindow* window, App& app, const Options& o) {
         else if (t == "log") app.show_tab(App::Tab::Log);
         else app.show_tab(App::Tab::Selection);
     }
-    if (!o.find.empty()) app.find(o.find);  // (shows the Find tab; the loop below waits for the search)
+    // (Shows the Find tab; the loop below waits for the search.)
+    if (!o.find.empty() || o.find_severity > 0) app.find(o.find, static_cast<svkt::proto::Severity>(o.find_severity));
     if (o.label_width > 0) tl.set_label_width(o.label_width);
     gl::Offscreen target;
     if (!target.create(o.width, o.height)) {

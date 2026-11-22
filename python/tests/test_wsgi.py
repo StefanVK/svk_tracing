@@ -93,10 +93,17 @@ class WsgiTests(TracerTestCase):
         log.setLevel(logging.DEBUG)
         log.warning("disk %d%% full", 93)
         log.debug("detail")
+        log.info("info")
+        log.error("failed")
+        log.critical("gone")
         m = self.roundtrip()
         msgs = {x["text"]: x for x in m.of_kind("Message")}
-        self.assertEqual(msgs["disk 93% full"]["level"], svkt.IMPORTANT)
+        self.assertEqual(msgs["disk 93% full"]["level"], svkt.CRITICAL)  # warnings survive demotion
         self.assertEqual(msgs["detail"]["level"], svkt.DETAIL)
+        sev = {t: x["severity"] for t, x in msgs.items()}
+        self.assertEqual(sev, {"disk 93% full": "warning", "detail": "info", "info": "info",
+                               "failed": "error", "gone": "error"})
+        self.assertEqual(msgs["failed"]["level"], svkt.CRITICAL)
 
 
 if __name__ == "__main__":

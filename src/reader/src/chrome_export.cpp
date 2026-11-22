@@ -82,6 +82,11 @@ const char* level_cat(uint8_t level) {
     }
 }
 
+// PROTOCOL 9: Warning / Error append ",warning" / ",error" to the cat; Info adds nothing.
+const char* severity_cat_suffix(proto::Severity s) {
+    return s == proto::Severity::Error ? ",error" : s == proto::Severity::Warning ? ",warning" : "";
+}
+
 class JsonOut {
 public:
     explicit JsonOut(std::FILE* f) : f_(f) { buf_.reserve(1 << 20); }
@@ -310,6 +315,7 @@ bool ChromeJsonExporter::write(std::FILE* f, const ChromeExportOptions& opt, std
                 o.str(m.zone_name(z));
                 o.raw(",\"cat\":\"");
                 o.raw(fiber ? "fiber" : level_cat(z.level));
+                o.raw(severity_cat_suffix(z.severity()));
                 o.raw("\",\"ts\":");
                 ts(z.begin);
                 o.raw(",\"dur\":");
@@ -350,6 +356,7 @@ bool ChromeJsonExporter::write(std::FILE* f, const ChromeExportOptions& opt, std
                     head("i", tid);
                     o.raw(",\"s\":\"t\",\"cat\":\"");
                     o.raw(level_cat(e.level));
+                    o.raw(severity_cat_suffix(e.severity()));
                     o.raw("\",\"name\":");
                     o.str(e.name ? m.str(e.name) : m.str(m.loc(e.loc).name));
                     o.raw(",\"ts\":");
@@ -365,6 +372,7 @@ bool ChromeJsonExporter::write(std::FILE* f, const ChromeExportOptions& opt, std
                 c.samples().for_range(l0, l1, [&](const CounterSample& cs) {
                     begin_event();
                     head("C", tid_of[cs.track]);
+                    // No severity suffix: importers key counter series by cat + name (PROTOCOL 9).
                     o.raw(",\"cat\":\"counter\",\"name\":");
                     o.str(m.str(c.name));
                     o.raw(",\"ts\":");
@@ -383,7 +391,9 @@ bool ChromeJsonExporter::write(std::FILE* f, const ChromeExportOptions& opt, std
                 std::string_view text = m.message_text(si, lm);
                 begin_event();
                 head("i", tid_of[lm.track]);
-                o.raw(",\"s\":\"t\",\"cat\":\"message\",\"name\":");
+                o.raw(",\"s\":\"t\",\"cat\":\"message");
+                o.raw(severity_cat_suffix(lm.severity()));
+                o.raw("\",\"name\":");
                 o.str(text.substr(0, proto::Writer::utf8_truncate_len(text, 80)));
                 o.raw(",\"ts\":");
                 ts(lm.t);
@@ -400,7 +410,9 @@ bool ChromeJsonExporter::write(std::FILE* f, const ChromeExportOptions& opt, std
                 fs.marks.for_range(l0, l1, [&](const FrameMark& fm) {
                     begin_event();
                     head("i", tid_of[fm.track]);
-                    o.raw(",\"s\":\"p\",\"cat\":\"frame\",\"name\":");
+                    o.raw(",\"s\":\"p\",\"cat\":\"frame");
+                    o.raw(severity_cat_suffix(fm.severity()));
+                    o.raw("\",\"name\":");
                     o.str(m.str(fs.name));
                     o.raw(",\"ts\":");
                     ts(fm.t);
@@ -435,6 +447,7 @@ bool ChromeJsonExporter::write(std::FILE* f, const ChromeExportOptions& opt, std
                 begin_event();
                 o.raw("{\"ph\":\"");
                 o.raw(ph);
+                // No severity suffix: importers key flow events by id + cat + name (PROTOCOL 9).
                 o.raw("\",\"cat\":\"svkt.flow\",\"name\":\"flow\",\"id\":");
                 char idb[24];
                 std::snprintf(idb, sizeof(idb), "0x%016" PRIx64, rp.flow_id);

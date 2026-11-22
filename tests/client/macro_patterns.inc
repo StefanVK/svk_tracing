@@ -3,8 +3,8 @@
 // test_disabled.cpp (SVKT_ENABLED=0); the warning-clean build of the three TUs is the compile check.
 // Every macro here has level Normal or Detail, so the including TU compiles all of them in, strips
 // all of them, or disables all of them. Counters record which arguments were evaluated:
-// - eager: arguments evaluated whenever the macro is compiled in (fiber, plot value, message args,
-//   instant args, flow id, co_await / co_yield in them);
+// - eager: arguments evaluated whenever the macro is compiled in (fiber, plot value, message args and
+//   severity, instant args (also of SVKT_WARN* / SVKT_ERROR*), flow id, co_await / co_yield in them);
 // - lazy: runtime names / args of SVKT_ZONE_DYN* / SVKT_ZONE_NAMED_DYN / SVKT_ZONE_ARGS, evaluated
 //   only for an active zone.
 // Stripped and disabled: both stay 0.
@@ -39,6 +39,14 @@ Counts g_counts;
 [[maybe_unused]] svkt::AsyncZone& eager_async(svkt::AsyncZone& a) {
     ++g_counts.eager;
     return a;
+}
+[[maybe_unused]] int eager_value() {
+    ++g_counts.eager;
+    return 2;
+}
+[[maybe_unused]] svkt::Severity eager_severity() {
+    ++g_counts.eager;
+    return svkt::Severity::Error;
 }
 
 // Minimal coroutine that never suspends, and awaitables that count their results.
@@ -76,6 +84,7 @@ Task coro_probe() {
     SVKT_MESSAGEF(svkt::Level::Detail, "rows %d", co_await Eager{});
     SVKT_FLOW_BEGIN(static_cast<uint64_t>(co_await Eager{}));
     SVKT_INSTANT_ARGS("awaited_args", "v", co_await Eager{});
+    SVKT_WARN_ARGS_L("awaited_warn", svkt::Level::Detail, "v", co_await Eager{});
     SVKT_PLOT("yielded", co_yield 1);
     {
         SVKT_ZONE_ARGS("awaited_zone", "v", co_await Lazy{});
@@ -83,7 +92,7 @@ Task coro_probe() {
     }
     co_return;
 }
-constexpr int kCoroEager = 5;
+constexpr int kCoroEager = 6;
 constexpr int kCoroLazy = 2;
 
 int probe(svkt::Fiber& fib, uint64_t fid) {
@@ -97,7 +106,17 @@ int probe(svkt::Fiber& fib, uint64_t fid) {
         SVKT_ZONE_ARGS("chained_args", "k", lazy_value()).flow_end(fid);
         SVKT_ZONE_DYN(lazy_name()).arg("k", 1);
         SVKT_ZONE_DYN_L(lazy_name(), svkt::Level::Detail).flow_step(fid).arg("k", 2);
+        SVKT_ZONE_NAMED(zs, "severity_zone");
+        zs.severity(svkt::Severity::Warning).arg("k", 3);
     }
+    // Warnings and errors with an explicit (low) level; the message severity is evaluated eagerly.
+    SVKT_WARN_L("warn_detail", svkt::Level::Detail);
+    SVKT_ERROR_L("error_normal", svkt::Level::Normal);
+    SVKT_ERROR_ARGS_L("error_args", svkt::Level::Detail, "v", eager_value(), "s", "text");
+    SVKT_MESSAGE_SEV(svkt::Level::Normal, svkt::Severity::Warning, "warning text");
+    SVKT_MESSAGEF_SEV(svkt::Level::Detail, eager_severity(), "%s %d", "error", 1);
+    if (fid == 0) SVKT_WARN_L("unbraced_if", svkt::Level::Normal);
+    else SVKT_ERROR_L("unbraced_else", svkt::Level::Detail);
     {
         // Braced-list runtime names (API-R5).
         SVKT_ZONE_DYN({buf});
@@ -124,7 +143,7 @@ int probe(svkt::Fiber& fib, uint64_t fid) {
     }
     return frame_count + retries + assigned;  // 5 when compiled in, else 0
 }
-constexpr int kProbeEager = 4;
+constexpr int kProbeEager = 6;
 constexpr int kProbeLazy = 6;
 constexpr int kProbeSideEffects = 5;
 

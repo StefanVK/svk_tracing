@@ -247,6 +247,32 @@ class StreamTests(TracerTestCase):
         m = self.roundtrip()
         self.assertEqual(len(m.zones("filtered")), 1)
 
+    def test_severity_in_history_and_live(self):
+        """Severity reaches the consumer in history and live data; the stream
+        level filters by level only (a warning with a low explicit level is
+        filtered, the CRITICAL default passes)."""
+        svkt.error("hist error", code=5)
+        c = self.connect()
+        self.assertTrue(c.wait_for(history_done))
+        self.assertEqual(c.model.hello["minor_revision"], P.MINOR_REVISION)
+        c.set_stream_level(svkt.IMPORTANT)
+        time.sleep(0.1)   # let the producer process it
+        svkt.warn("live filtered", level=svkt.NORMAL)
+        svkt.instant("live info", level=svkt.CRITICAL)
+        svkt.warn("live warn")
+        svkt.error_message("live error text")
+        self.assertTrue(c.wait_for(lambda m: m.of_kind("Message"), ping_every=0.5))
+        m = c.model
+        inst = {r["name"]: r for r in m.of_kind("Instant")}
+        self.assertEqual({n: r["severity"] for n, r in inst.items()},
+                         {"hist error": "error", "live info": "info", "live warn": "warning"})
+        self.assertLess(m.records.index(inst["hist error"]), m.history_end_index)
+        self.assertEqual(inst["hist error"]["args_d"], {"code": 5})
+        msg = m.of_kind("Message")[0]
+        self.assertEqual((msg["text"], msg["severity"], msg["level"]),
+                         ("live error text", "error", svkt.CRITICAL))
+        self.assertEqual(m.undefined, [])
+
     def test_busy_second_consumer(self):
         c1 = self.connect()
         self.assertTrue(c1.wait_for(history_done))

@@ -281,7 +281,8 @@ void TraceModel::Session::on_zone(uint64_t track_id, const ZoneRec& r) {
     z.name = gstr(r.name_id);
     z.loc = gloc(r.loc_id);
     z.level = clamp_level(r.level);
-    z.flags = static_cast<uint8_t>(r.flags & (zflags::Truncated | zflags::CrossContext));
+    z.flags = static_cast<uint8_t>((r.flags & (zflags::Truncated | zflags::CrossContext)) |
+                                   zflags::severity_bits(r.severity));
     z.depth = r.depth;
     if (!r.flows.empty() || !r.args.empty()) {
         bool trunc = false;
@@ -394,7 +395,7 @@ void TraceModel::Session::on_instant(uint64_t track_id, const InstantRec& r) {
     e.name = gstr(r.name_id);
     e.loc = gloc(r.loc_id);
     e.level = clamp_level(r.level);
-    e.flags = static_cast<uint8_t>(r.flags & zflags::Truncated);
+    e.flags = static_cast<uint8_t>((r.flags & zflags::Truncated) | zflags::severity_bits(r.severity));
     e.epoch = epoch;
     if (!r.flows.empty() || !r.args.empty()) {
         bool trunc = false;
@@ -409,6 +410,7 @@ void TraceModel::Session::on_instant(uint64_t track_id, const InstantRec& r) {
         ++s.dups_;
         return;
     }
+    m.count_severity(t.index, r.severity, true);
     for (size_t i = 0; i < r.flows.count(); ++i) {
         FlowPoint f = r.flows[i];
         FlowPointData fp;
@@ -453,10 +455,12 @@ void TraceModel::Session::on_counter(uint64_t track_id, const CounterRec& r) {
         static_cast<uint32_t>(s.counters_.size()));
     if (renamed) s.counters_[ci].name = renamed;  // resolved name of a series created under a placeholder
     int64_t tn = ns(r.t);
-    if (!s.counters_[ci].samples_.push(CounterSample{tn, r.value, t.index, epoch})) {
+    if (!s.counters_[ci].samples_.push(
+            CounterSample{tn, r.value, t.index, static_cast<uint16_t>(epoch), zflags::severity_bits(r.severity)})) {
         ++s.dups_;
         return;
     }
+    m.count_severity(t.index, r.severity, true);
     s.dirty_ = true;
     s.first_ = std::min(s.first_, tn);
     s.last_ = std::max(s.last_, tn);
@@ -472,7 +476,7 @@ void TraceModel::Session::on_message(uint64_t track_id, const MessageRec& r) {
     msg.track = t.index;
     msg.color = r.color & 0xFFFFFF;
     msg.level = clamp_level(r.level);
-    msg.flags = static_cast<uint8_t>(r.flags & zflags::Truncated);
+    msg.flags = static_cast<uint8_t>((r.flags & zflags::Truncated) | zflags::severity_bits(r.severity));
     msg.epoch = static_cast<uint16_t>(epoch);
     msg.loc = gloc(r.loc_id);
     msg.hash = static_cast<uint32_t>(fnv1a(r.text.data(), r.text.size()));
@@ -482,6 +486,7 @@ void TraceModel::Session::on_message(uint64_t track_id, const MessageRec& r) {
         ++s.dups_;
         return;
     }
+    m.count_severity(t.index, r.severity, true);
     s.dirty_ = true;
     t.first_ = std::min(t.first_, msg.t);
     t.last_ = std::max(t.last_, msg.t);
@@ -508,10 +513,12 @@ void TraceModel::Session::on_frame(uint64_t track_id, const FrameRec& r) {
         static_cast<uint32_t>(s.frames_.size()));
     if (renamed) s.frames_[fi].name = renamed;
     int64_t tn = ns(r.t);
-    if (!s.frames_[fi].marks.push(FrameMark{tn, t.index, clamp_level(r.level), static_cast<uint16_t>(epoch)})) {
+    if (!s.frames_[fi].marks.push(FrameMark{tn, t.index, clamp_level(r.level), zflags::severity_bits(r.severity),
+                                            static_cast<uint16_t>(epoch)})) {
         ++s.dups_;
         return;
     }
+    m.count_severity(t.index, r.severity, true);
     s.dirty_ = true;
     s.first_ = std::min(s.first_, tn);
     s.last_ = std::max(s.last_, tn);
@@ -530,6 +537,7 @@ void TraceModel::Session::on_flow(uint64_t track_id, const FlowRec& r) {
     fp.depth = r.depth;
     fp.name = gstr(r.name_id);
     fp.bound = 0;
+    fp.flags = zflags::severity_bits(r.severity);
     m.add_flow_point(fp, epoch);
     t.first_ = std::min(t.first_, fp.t);
     t.last_ = std::max(t.last_, fp.t);
@@ -858,8 +866,18 @@ void TraceModel::merge_dropped_pending(Track& t) {
     p.shrink_to_fit();
 }
 
+void TraceModel::count_severity(uint32_t track, proto::Severity s, bool add) {
+    if (s == proto::Severity::Info || track >= tracks_.size()) return;
+    uint64_t& n = s == proto::Severity::Error ? tracks_[track]->errors_ : tracks_[track]->warnings_;
+    if (add) ++n;
+    else if (n > 0) --n;
+}
+
+// Zones count towards the track's severity counts from here on (staged ones too); duplicates found now or at the
+// merge (flush_track, insert_overflow) are taken off again.
 void TraceModel::add_zone(Track& t, Zone z, bool history) {
     Stream& s = *streams_[t.stream];
+    count_severity(t.index, z.severity(), true);
     t.first_ = std::min(t.first_, z.begin);
     t.last_ = std::max(t.last_, z.end);
     s.first_ = std::min(s.first_, z.begin);
@@ -901,6 +919,7 @@ void TraceModel::add_zone(Track& t, Zone z, bool history) {
             break;
         case ZoneLane::AddResult::Duplicate:
             release_payload(s, z.payload);
+            count_severity(t.index, z.severity(), false);
             ++s.dups_;
             break;
         case ZoneLane::AddResult::Conflict:
@@ -919,6 +938,7 @@ void TraceModel::insert_overflow(Track& t, const Zone& z) {
     for (const ZoneLane& l : t.overflow_) {
         if (l.contains_dup(z, tol)) {
             release_payload(s, z.payload);
+            count_severity(t.index, z.severity(), false);
             ++s.dups_;
             return;
         }
@@ -927,6 +947,7 @@ void TraceModel::insert_overflow(Track& t, const Zone& z) {
     // CROSS_CONTEXT is not expected; but an overlapping zone re-sent after a reconnect is.)
     if (!(z.flags & zflags::CrossContext) && z.depth < t.lanes_.size() && t.lanes_[z.depth].contains_dup(z, tol)) {
         release_payload(s, z.payload);
+        count_severity(t.index, z.severity(), false);
         ++s.dups_;
         return;
     }
@@ -971,7 +992,10 @@ bool TraceModel::flush_track(Track& t, uint64_t deadline_ns) {
         t.zone_count_ += added;
         s.zones_ += added;
     }
-    for (const Zone& d : dups) release_payload(s, d.payload);
+    for (const Zone& d : dups) {
+        release_payload(s, d.payload);
+        count_severity(t.index, d.severity(), false);
+    }
     s.dups_ += dups.size();
     if (!lanes_done) {
         // Resume with the remaining lanes next call; this call's conflicts go to the overflow rows now.
@@ -990,7 +1014,10 @@ bool TraceModel::flush_track(Track& t, uint64_t deadline_ns) {
     }
     std::vector<Instant> idups;
     t.instants_.flush(tol, &idups);
-    for (const Instant& i : idups) release_payload(s, i.payload);
+    for (const Instant& i : idups) {
+        release_payload(s, i.payload);
+        count_severity(t.index, i.severity(), false);
+    }
     s.dups_ += idups.size();
     t.flow_index_.flush(0);
     t.slice_index_.flush(0);
@@ -1053,16 +1080,21 @@ bool TraceModel::flush_all(uint64_t deadline_ns) {
         if (s.in_history_ > 0 || !s.dirty_) continue;
         std::vector<LogMessage> mdups;
         s.messages_.flush(opt_.dedupe_tolerance_ns, &mdups);
-        for (const LogMessage& m : mdups) release_payload(s, m.payload);
+        for (const LogMessage& m : mdups) {
+            release_payload(s, m.payload);
+            count_severity(m.track, m.severity(), false);
+        }
         s.dups_ += mdups.size();
         for (FrameSet& f : s.frames_) {
             std::vector<FrameMark> fd;
             f.marks.flush(opt_.dedupe_tolerance_ns, &fd);
+            for (const FrameMark& d : fd) count_severity(d.track, d.severity(), false);
             s.dups_ += fd.size();
         }
         for (CounterSeries& c : s.counters_) {
             std::vector<CounterSample> cd;
             c.samples_.flush(opt_.dedupe_tolerance_ns, &cd);
+            for (const CounterSample& d : cd) count_severity(d.track, d.severity(), false);
             s.dups_ += cd.size();
             c.update_summary();
         }
@@ -1113,7 +1145,8 @@ void TraceModel::add_flow_point(FlowPointData fp, uint32_t epoch) {
             if (e.point >= flows_.size()) return false;
             const FlowPointData& o = flows_[e.point];
             if (o.flow_id != fp.flow_id || o.track != fp.track || o.phase != fp.phase || o.bound != fp.bound ||
-                o.depth != fp.depth || o.name != fp.name || o.zone_name != fp.zone_name || o.zone_loc != fp.zone_loc)
+                o.depth != fp.depth || o.name != fp.name || o.zone_name != fp.zone_name || o.zone_loc != fp.zone_loc ||
+                o.flags != fp.flags)
                 return false;
             if (o.t == fp.t && o.zone_begin == fp.zone_begin && o.zone_end == fp.zone_end) return true;  // exact copy
             if (fp.bound == 1) {
@@ -1158,6 +1191,7 @@ void TraceModel::add_flow_point(FlowPointData fp, uint32_t epoch) {
     c.tail = idx;
     ++c.count;
     Track& t = *tracks_[fp.track];
+    if (fp.bound == 0) count_severity(fp.track, fp.severity(), true);  // bound points are Info
     t.flow_index_.push(FlowIndexEntry{fp.t, idx, epoch});
     if (!t.flow_index_.pending.empty() && !t.dirty_) {
         t.dirty_ = true;

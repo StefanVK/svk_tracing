@@ -3,7 +3,7 @@
 //   svkt discover [--seconds N] [--no-multicast] [--registry-dir DIR]
 //   svkt capture HOST[:PORT]... -o out.svkt [--seconds N] [--queue-mb M]
 //   svkt convert in.svkt -o out.json|out.svkt
-//   svkt info in.svkt [--tracks] [--bench] [--budget-mb M]
+//   svkt info in.svkt [--tracks] [--bench] [--budget-mb M] [--severity warning|error [--limit N]]
 //   svkt gen -o big.svkt [--zones N] [--streams S] [--threads T] [--fibers F] [--seed X] [--same-domain]
 #include "gen.hpp"
 
@@ -44,7 +44,7 @@ int usage(std::FILE* f = stderr) {
                  "  svkt discover [--seconds N] [--no-multicast] [--registry-dir DIR]\n"
                  "  svkt capture HOST[:PORT]... -o out.svkt [--seconds N] [--queue-mb M]\n"
                  "  svkt convert in.svkt -o out.json|out.svkt\n"
-                 "  svkt info in.svkt [--tracks] [--bench] [--budget-mb M]\n"
+                 "  svkt info in.svkt [--tracks] [--bench] [--budget-mb M] [--severity warning|error [--limit N]]\n"
                  "  svkt gen -o big.svkt [--zones N] [--streams S] [--threads T] [--fibers F] [--seed X]\n"
                  "                       [--same-domain] [--quiet]\n");
     return 2;
@@ -391,16 +391,85 @@ void lod_bench(const TraceModel& m) {
     std::printf("range statistics over 1%% of the range: %.2f ms (%zu names)\n", (now_s() - t0) * 1000.0, stats.size());
 }
 
+// "warning" / "error" (minimum severity of a listing).
+bool parse_severity(const char* s, P::Severity& out) {
+    const std::string v = s ? s : "";
+    if (v == "warning") out = P::Severity::Warning;
+    else if (v == "error") out = P::Severity::Error;
+    else return false;
+    return true;
+}
+
+// Short severity marker of list output: only warnings and errors get one.
+const char* severity_marker(P::Severity s) {
+    return s == P::Severity::Error ? "E" : s == P::Severity::Warning ? "W" : " ";
+}
+
+// Lists the warnings / errors (severity >= min) of the model in time order, at most `limit`.
+void list_severity_items(const TraceModel& m, P::Severity min, uint64_t limit) {
+    const int64_t first = m.timeline_first();
+    const std::vector<SeverityItem> items =
+        m.severity_items(kTimeMin, kTimeMax, min, kNone, static_cast<size_t>(std::min<uint64_t>(limit, SIZE_MAX)));
+    const uint64_t total = min == P::Severity::Error ? m.total_errors() : m.total_warnings() + m.total_errors();
+    std::printf("\n%s (severity >= %s): %llu%s\n", min == P::Severity::Error ? "errors" : "warnings and errors",
+                severity_name(min), static_cast<unsigned long long>(total),
+                total > items.size() ? (" (first " + std::to_string(items.size()) + " listed)").c_str() : "");
+    for (const SeverityItem& it : items) {
+        const Track& t = m.track(it.track);
+        std::string what;
+        switch (it.kind) {
+            case ItemKind::Zone:
+                if (const Zone* z = m.zone_of(it))
+                    what = std::string(m.zone_name(*z)) + " (" + fmt_ns(z->duration()) + ")";
+                break;
+            case ItemKind::Instant: {
+                const Instant& e = t.instants()[it.index];
+                what = std::string(e.name ? m.str(e.name) : m.str(m.loc(e.loc).name));
+                break;
+            }
+            case ItemKind::Flow: {
+                const FlowPointData& f = m.flow_points()[it.flow_point];
+                char id[24];
+                std::snprintf(id, sizeof(id), "0x%016llx", static_cast<unsigned long long>(f.flow_id));
+                what = std::string(id) + (f.name ? " " + std::string(m.str(f.name)) : std::string());
+                break;
+            }
+            case ItemKind::Message: {
+                const Stream& s = m.stream(it.stream);
+                const std::string_view text = m.message_text(it.stream, s.messages()[it.index]);
+                what = std::string(text.substr(0, P::Writer::utf8_truncate_len(text, 80)));
+                break;
+            }
+            case ItemKind::Counter: {
+                const CounterSeries& c = m.stream(it.stream).counters()[it.series];
+                char v[40];
+                std::snprintf(v, sizeof(v), " = %.17g", c.samples()[it.index].v);
+                what = std::string(m.str(c.name)) + v;
+                break;
+            }
+            case ItemKind::Frame: what = std::string(m.str(m.stream(it.stream).frame_sets()[it.series].name)); break;
+        }
+        std::printf("  %s %14s  stream %u  %-20s %-8s %s\n", severity_marker(it.severity),
+                    ("+" + fmt_ns(it.t_timeline - first)).c_str(), it.stream, t.name.c_str(), item_kind_name(it.kind),
+                    what.c_str());
+    }
+}
+
 int cmd_info(int argc, char** argv) {
     std::string in;
-    bool tracks = false, bench = false;
+    bool tracks = false, bench = false, list_severity = false;
     double budget_mb = 0;
-    uint64_t budget_bytes = 0;
+    uint64_t budget_bytes = 0, limit = 100;
+    P::Severity min_severity = P::Severity::Warning;
     for (int i = 0; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--tracks") tracks = true;
         else if (a == "--bench") bench = true;
         else if (a == "--budget-mb" && i + 1 < argc && parse_budget_mib(argv[i + 1], budget_mb, budget_bytes)) ++i;
+        else if (a == "--severity" && i + 1 < argc && parse_severity(argv[i + 1], min_severity)) {
+            list_severity = true;
+            ++i;
+        } else if (a == "--limit" && i + 1 < argc && parse_u64(argv[i + 1], limit)) ++i;
         else if (!a.empty() && a[0] == '-') return usage();
         else if (in.empty()) in = a;
         else return usage();
@@ -474,6 +543,15 @@ int cmd_info(int argc, char** argv) {
             static_cast<unsigned long long>(samples), static_cast<unsigned long long>(s.dropped_count()),
             static_cast<unsigned long long>(s.duplicates_dropped()),
             static_cast<unsigned long long>(s.malformed_count()));
+        // Severity counts: only printed when the stream has warnings or errors (Info-only output is unchanged).
+        uint64_t warnings = 0, errors = 0;
+        for (uint32_t ti : s.tracks()) {
+            warnings += m.track(ti).warning_count();
+            errors += m.track(ti).error_count();
+        }
+        if (warnings || errors)
+            std::printf("  severity: %llu warnings, %llu errors\n", static_cast<unsigned long long>(warnings),
+                        static_cast<unsigned long long>(errors));
         if (tracks) {
             for (uint32_t ti : s.tracks()) {
                 const Track& t = m.track(ti);
@@ -481,14 +559,20 @@ int cmd_info(int argc, char** argv) {
                                    : t.kind == P::TrackKind::Fiber ? "fiber"
                                    : t.kind == P::TrackKind::Async ? "async"
                                                                    : "custom";
-                std::printf("    %-6s 0x%-12llx %-20s zones %-9llu depth %-3zu overflow rows %-2zu open %zu%s\n", kind,
-                            static_cast<unsigned long long>(t.id), t.name.c_str(),
+                char sev[64] = "";
+                if (t.warning_count() || t.error_count())
+                    std::snprintf(sev, sizeof(sev), " warnings %llu errors %llu",
+                                  static_cast<unsigned long long>(t.warning_count()),
+                                  static_cast<unsigned long long>(t.error_count()));
+                std::printf("    %-6s 0x%-12llx %-20s zones %-9llu depth %-3zu overflow rows %-2zu open %zu%s%s\n",
+                            kind, static_cast<unsigned long long>(t.id), t.name.c_str(),
                             static_cast<unsigned long long>(t.zone_count()), t.depth_count(), t.overflow_lanes().size(),
-                            t.open_zones().size(), t.t_end != kTimeMax ? " (ended)" : "");
+                            t.open_zones().size(), t.t_end != kTimeMax ? " (ended)" : "", sev);
             }
         }
     }
     std::printf("\nflow points: %zu\n", m.flow_points().size());
+    if (list_severity) list_severity_items(m, min_severity, limit);
     if (bench) lod_bench(m);
     return 0;
 }

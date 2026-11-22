@@ -573,6 +573,64 @@ TEST_CASE("SetStreamLevel filters this connection only") {
     wait_disconnected();
 }
 
+TEST_CASE("severity over the wire: live records keep it, warn / error pass a Critical stream level") {
+    REQUIRE(env().ok);
+    Consumer a;
+    REQUIRE(connect_history(a));
+    a.set_stream_level(3);
+    a.ping(4343);
+    REQUIRE(a.pump_until(
+        [](const File& x) {
+            for (const auto& p : x.pongs)
+                if (p.token == 4343) return true;
+            return false;
+        },
+        3000));
+    a.pump_for(50);
+    SVKT_WARN_L("live_warn_normal", svkt::Level::Normal);  // an explicit level wins: filtered by the stream
+    SVKT_INSTANT_L("live_info_critical", svkt::Level::Critical);
+    SVKT_WARN("live_warn");
+    SVKT_ERROR_MESSAGEF("live error %d", 9);
+    {
+        SVKT_ZONE_NAMED_L(z, "live_zone_error", svkt::Level::Critical);
+        z.severity(svkt::Severity::Error);
+    }
+    SVKT_ERROR_ARGS("live_error", "k", 1);
+    REQUIRE(a.pump_until([](const File& x) { return count_instants(x, "live_error") > 0; }, 5000));
+    a.pump_for(200);
+    auto sev_of_instant = [](const File& x, const std::string& name) -> int {
+        for (const auto& i : x.instants)
+            if (x.name_of(i) == name) return i.severity;
+        return -1;
+    };
+    CHECK(sev_of_instant(a.f, "live_warn_normal") == -1);
+    CHECK(sev_of_instant(a.f, "live_info_critical") == 0);
+    CHECK(sev_of_instant(a.f, "live_warn") == 1);
+    CHECK(sev_of_instant(a.f, "live_error") == 2);
+    int msg = -1;
+    for (const auto& m : a.f.messages)
+        if (m.text == "live error 9") msg = m.severity;
+    CHECK(msg == 2);
+    int zone = -1;
+    for (const auto& z : a.f.zones)
+        if (a.f.name_of(z) == "live_zone_error") zone = z.severity;
+    CHECK(zone == 2);
+    for (const auto& e : a.f.errors) FAIL_CHECK(e);
+    a.bye();
+    a.pump_for(200);
+    wait_disconnected();
+
+    // in the history of a new (unfiltered) connection, the Normal warning too
+    Consumer b;
+    REQUIRE(connect_history(b));
+    CHECK(sev_of_instant(b.f, "live_warn_normal") == 1);
+    CHECK(sev_of_instant(b.f, "live_warn") == 1);
+    CHECK(sev_of_instant(b.f, "live_error") == 2);
+    b.bye();
+    b.pump_for(200);
+    wait_disconnected();
+}
+
 TEST_CASE("SaveRequest: producer-chosen names, exclusive files, rate limit, quota, refusal from the network") {
     Env& e = env();
     REQUIRE(e.ok);

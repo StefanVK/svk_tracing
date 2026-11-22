@@ -158,11 +158,13 @@ next to the macros instead.
 | `SVKT_ZONE("name")`, `SVKT_ZONE_L("name", level)`, `SVKT_ZONE_C("name", level, 0xRRGGBB)` | static-named scoped zone (light object, no payload buffer) |
 | `SVKT_FUNCTION()`, `SVKT_FUNCTION_L(level)` | zone named after the enclosing function |
 | `SVKT_ZONE_DYN(name_sv)`, `SVKT_ZONE_DYN_L(name_sv, level)` | runtime-named zone |
-| `SVKT_ZONE_NAMED(var, "name")`, `SVKT_ZONE_NAMED_L(var, "name", level)`, `SVKT_ZONE_NAMED_DYN(var, name_sv)` | zone bound to a variable for `var.arg(k, v)`, `var.name(sv)`, `var.flow_begin/step/end(id)` |
+| `SVKT_ZONE_NAMED(var, "name")`, `SVKT_ZONE_NAMED_L(var, "name", level)`, `SVKT_ZONE_NAMED_DYN(var, name_sv)` | zone bound to a variable for `var.arg(k, v)`, `var.name(sv)`, `var.flow_begin/step/end(id)`, `var.severity(svkt::Severity::Error)` |
 | `SVKT_ZONE_ARGS("name", "k1", v1, "k2", v2, ...)` | zone with args at begin |
 | `SVKT_INSTANT("name")`, `SVKT_INSTANT_L`, `SVKT_INSTANT_ARGS("name", "k", v, ...)` | point event |
+| `SVKT_WARN("name")`, `SVKT_WARN_L("name", level)`, `SVKT_WARN_ARGS("name", "k", v, ...)`, `SVKT_WARN_ARGS_L("name", level, "k", v, ...)`; the same with `SVKT_ERROR` | point event with severity Warning / Error, level Critical unless given |
 | `SVKT_PLOT("name", value)`, `SVKT_PLOT_DYN(name_sv, value)` | counter sample |
 | `SVKT_MESSAGE(level, "text")`, `SVKT_MESSAGEF(level, fmt, ...)` | log message; text ≤ 1 KiB (1024 bytes; `MESSAGEF` formats into a stack buffer of that size), longer text is cut on a UTF-8 code point boundary and flagged `TRUNCATED` |
+| `SVKT_MESSAGE_SEV(level, sev, "text")`, `SVKT_MESSAGEF_SEV(level, sev, fmt, ...)`; `SVKT_WARN_MESSAGE("text")`, `SVKT_WARN_MESSAGEF(fmt, ...)`, `SVKT_ERROR_MESSAGE`, `SVKT_ERROR_MESSAGEF` | log message with a severity (`sev` may be a run-time value); the `WARN` / `ERROR` ones at level Critical |
 | `SVKT_FRAME("camera0")` | frame boundary on a named frame set |
 | `SVKT_FLOW_BEGIN(id)`, `SVKT_FLOW_STEP(id)`, `SVKT_FLOW_END(id)` | standalone flow point bound to the innermost zone of the current context |
 | `SVKT_FLOW_BEGIN_N("post", id)`, `SVKT_FLOW_STEP_N("name", id)`, `SVKT_FLOW_END_N("name", id)` | the same with a name for the point (a literal; shown next to the point). Names of the macros provisional |
@@ -174,6 +176,21 @@ Args: `zone.arg(key, value)` — key is any string (copied into the payload; the
 server interns it), value is any integer, floating point, bool, or string-like
 (copied). Nothing in trace memory is a pointer (so unloading a plugin DLL/.so can never
 make the streamer dereference freed memory).
+
+Severity (`svkt::Severity { Info, Warning, Error }`, PROTOCOL 5.1) says what a record is; the
+level says how long it is kept. They are separate because a warning that is thrown away by
+tier demotion or a stream level filter is the record one looks for later: the `WARN` / `ERROR`
+macros therefore default to `Level::Critical`, but they keep the level argument (`_L`) and all
+level filters (`SVKT_MIN_COMPILE_LEVEL`, `set_min_level`, the stream level) apply unchanged,
+so a frequent, unimportant warning can be given a low level. The severity is per record, not
+per source location (a `LocationDef` has no field for it, and a message site or a zone may
+report either): it is stored in the record's wire flags (bits 4–5), which demotion copies and
+the encoder passes through like `TRUNCATED`. Info is 0, so ordinary records carry and
+compute nothing: instants and messages with a severity have entry points of their own
+(`detail::instant_sev`, `message_sev`, `messagef_sev`), and the existing ones are unchanged.
+Zones get theirs with `ZoneEx::severity()` / `AsyncZone::severity()` (in the payload flags,
+written with the zone's end; a plain `Zone` has no payload). The Chrome export appends
+`,warning` / `,error` to the `cat` (PROTOCOL 9).
 
 Typical "post a task" flow:
 
@@ -483,7 +500,8 @@ Memory model (similar to Perfetto's shared-memory buffer / LTTng sub-buffers):
   (`events_dropped_reentrant`).
 * **Record** (variable length, 8-byte aligned; `src/client/record.hpp`): 16-byte
   header `u16 size` · `u8 kind` · `u8 seq_hi` · `u16 flags` (wire flags in bits 0–7,
-  level in bits 8–9, `0x4000` HAS_SRC, `0x8000` HAS_TRACK) · `u16 depth` ·
+  among them the severity in bits 4–5; level in bits 8–9, `0x4000` HAS_SRC, `0x8000`
+  HAS_TRACK) · `u16 depth` ·
   `u32 seq_lo` · `u32 loc_id`, then optional source slot / track (demoted records
   always carry both) · timestamps / counter value / flow id · payload. `seq` is a
   **40-bit** per-thread record sequence number (a 32-bit one would wrap after ~7 min
@@ -1067,7 +1085,9 @@ All counters are per thread-table slot, written by the owner, summed by `stats()
 Plain C mirroring the API: `svkt_init` (config struct), `svkt_shutdown`,
 `svkt_loc_register(name, function, file, line, color, level)` → `uint32_t` loc id
 (copied/interned once), zone begin/end via a caller-held `svkt_zone_ctx`, runtime
-name/args setters, instant/plot/message/frame/flow, fibers (`svkt_fiber_create`,
+name/args setters, instant/plot/message/frame/flow, severities (`svkt_instant_sev`,
+`svkt_message_sev`, `svkt_zone_severity` with `SVKT_SEVERITY_*`; the level comes from the
+loc, so a warning that must outlive demotion needs a Critical loc), fibers (`svkt_fiber_create`,
 `svkt_fiber_zone_begin`…), `svkt_save`, `svkt_export_chrome_json`,
 `svkt_new_flow_id`. All strings are UTF-8, including the paths of `svkt_save` /
 `svkt_export_chrome_json` and `save_directory`.
@@ -1195,8 +1215,8 @@ Used by the viewer and CLI; no GUI dependency.
     shown, keeping its recorded depth). This bounds memory amplification from hostile
     input (sparse huge depths); real nesting of thousands of levels is unaffected.
   * compact zone: `{int64 begin, int64 end, u32 name (global interned string id),
-    u32 loc, u32 payload_ref (args/flows; 0 = none), u8 level, u8 flags}`;
-    args/flows in a per-stream arena.
+    u32 loc, u32 payload_ref (args/flows; 0 = none), u8 level, u8 flags (incl. the
+    severity bits), u16 depth}` (32 bytes); args/flows in a per-stream arena.
   * open zones per track (provisional, replaced per OpenZone set / by real Zones).
   * FiberSlices stored as zones in the OS-thread track's lanes (with fiber link).
   * instants, messages, frames: chunked arrays; counters: per series with a
@@ -1234,10 +1254,39 @@ Used by the viewer and CLI; no GUI dependency.
     epoch rule (`BlockSeries::equal_tol`): a late item is a tolerance copy of a stored
     one only if it comes from another ingest epoch; exact copies are duplicates in any
     epoch. The epoch sits in each item's former padding, so the sizes stay (Instant 32,
-    LogMessage 32, FrameMark 16, CounterSample 24 bytes); LogMessage and FrameMark
-    keep only its low 16 bits (two epochs 65536 apart then do not tolerance-match: a
+    LogMessage 32, FrameMark 16, CounterSample 24 bytes); LogMessage, FrameMark and
+    CounterSample keep only its low 16 bits (two epochs 65536 apart then do not tolerance-match: a
     re-sent copy is kept, which is harmless). The epoch is not part of `==` or of
     the key hash.
+  * Severity (PROTOCOL §5.1, flags bits 4-5): the decoder gives every record that has
+    flags a `severity` (`record_severity()`: the reserved value 3 reads as Error). The
+    model keeps it in two bits of each item's flags byte (`zflags::SeverityMask`
+    0xC0, the wire bits 4-5 being taken by FiberSlice / Open in `zflags`), read with
+    the item's `severity()` member (Zone, Instant, LogMessage, FrameMark,
+    CounterSample, FlowPointData; `ResolvedFlowPoint::severity`). No item grew: Zone
+    and LogMessage use spare flag bits, FrameMark a padding byte, CounterSample keeps
+    only the low 16 bits of its epoch (like LogMessage) for a flags byte;
+    FlowPointData grew from 56 to 64 bytes. Points of a zone's / instant's flows
+    block are Info (the severity is the zone's). Items that differ only in severity
+    are never duplicates (`==`, the key hashes and `ZoneLane::dup_of` include it), so
+    an error zone recorded twice beside an identical info zone goes to an overflow
+    row. `Track::warning_count()` / `error_count()` are kept at ingest, duplicate
+    removal and eviction (O(1) for track headers). Every series keeps a per-block
+    maximum severity (`ZoneLane::Block::max_severity` and `Group::max_severity`,
+    `BlockSeries::block_max_severity()`, maintained where items are appended, merged
+    and evicted), so the searches skip tracks by those counts and blocks without a
+    hit: `find_next_severity` / `find_prev_severity` (nearest warning / error strictly
+    after / before a timeline time, one track or all) and `severity_items(t0, t1)`,
+    which lists them in item order (time, track, kind, zone row, series, index). The
+    `SeverityItem` overloads of next / previous step in that order, so items sharing a
+    timestamp (a coarse producer clock) are all visited; `zone_of(item)` finds a zone
+    by its row position, since a `ZoneRef` (begin) can name a zero-length zone with
+    the same begin. `LodItem::max_severity` keeps a merged run's highest severity
+    (from the group summaries), so an error narrower than a pixel still shows.
+    `save_svkt` writes the severity back into the record flags; the Chrome export
+    appends `,warning` / `,error` to the `cat` of zones, instants, messages and
+    frames, not counters and flows, whose `cat` is part of their identity in the
+    importers (§9).
   * Known limitation of dedupe after a reconnect: the 40-bit record `seq` is not on
     the wire, so re-sent history is deduplicated by content and time within the
     tolerance (1 µs). A point, instant or zone that the live stream lost and the
@@ -1322,13 +1371,20 @@ Used by the viewer and CLI; no GUI dependency.
 svkt discover [--seconds N] [--no-multicast] [--registry-dir DIR]   list producers (multicast + local registry)
 svkt capture HOST[:PORT]... -o out.svkt [--seconds N] [--queue-mb M]   multi-producer capture (Ctrl+C stops)
 svkt convert in.svkt -o out.json|out.svkt          Chrome Trace Event JSON, or re-save as .svkt
-svkt info in.svkt [--tracks] [--bench] [--budget-mb M]   streams, tracks, counts, time span, alignment
+svkt info in.svkt [--tracks] [--bench] [--budget-mb M] [--severity warning|error [--limit N]]
+                                                   streams, tracks, counts, time span, alignment
 svkt gen -o big.svkt [--zones N] [--streams S] [--threads T] [--fibers F] [--seed X]
                      [--same-domain] [--quiet]     synthetic data (viewer perf)
 ```
 
 `info --tracks` lists every track, `info --bench` runs an LOD sweep (1920 px, all
-lanes) and range-statistics timing. `capture` writes one stream per producer plus a
+lanes) and range-statistics timing. `info` prints `severity: N warnings, M errors`
+per stream and `warnings N errors M` per track (`--tracks`) only where there are
+any, so the output for Info-only traces is unchanged; `info --severity warning|error`
+lists the items of at least that severity in time order (marker `W` / `E`, time from
+the trace start, stream, track, kind, name or text), at most `--limit` (default 100).
+`gen` marks about one zone in a thousand as Error and its cache-miss instants and
+every 1000th message as Warning. `capture` writes one stream per producer plus a
 `StreamAlignment` record each and stops when every producer has said Goodbye (or
 after `--seconds`, or Ctrl+C). It checks its arguments (endpoints, `--queue-mb`)
 before it touches the output file and creates (truncates) the file only when the
@@ -1675,6 +1731,48 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   packed fiber, the group key computed only for fibers of unpacked processes); the
   name list is rebuilt on data changes, at once while that takes < 1 ms, else at most
   every max(500 ms, 20 × its cost), and only while the panel is open.
+* **Warnings and errors** (record severity, PROTOCOL 5.1; `severity.hpp`): the user's aim is that an
+  error detected somewhere stands out at once. Colours: warnings orange, errors red. A zone with a
+  severity is tinted towards its colour, outlined in it and has a striped band along its bottom
+  (`caution_band`: diagonal stripes of the colour on black, on a fixed screen grid so they do not
+  crawl): a tint or outline alone was not enough, since zone colours come from source locations or
+  name hashes and can be red themselves (the synthetic data's `frame` zones are). A zone narrower
+  than 5 px is a bar of the colour between dark edges. A merged run of sub-pixel zones shows the
+  worst severity among them (`LodItem::max_severity`, from the reader's block and group summaries,
+  so zoomed out an error still shows), as does the collapsed track's depth-0 strip. Instants with a
+  severity are triangles in its colour instead of diamonds, message markers in the process header
+  are larger and outlined in it, a frame begun by a marked frame mark has its band in it; a cluster
+  shows its worst item (`series_max_severity`: blocks without problems are skipped through
+  `BlockSeries::block_max_severity`, the rest is charged to a budget of 2^20 items per frame, after
+  which a cluster shows what was found so far). Counter samples are not marked in the plot. The
+  overview strip marks where the whole trace has errors (full height) and warnings (lower half, so
+  many warnings do not hide an error): `severity_columns` jumps with `find_next_severity` from an
+  item to the next column, errors first, so it costs about two searches per marked column; rebuilt
+  when the data, alignment or width change, at most every max(250 ms, 20 x its cost). Track labels
+  carry chips with the error and warning counts (`Track::error_count` / `warning_count`, O(1)),
+  process labels the sums (`Timeline::problem_counts`, one pass over the tracks when the data
+  changed, rate-limited once it costs more than 0.2 ms), the toolbar the totals. Tooltips and the
+  Selection panel name the severity.
+  **Next / previous problem** (E / Shift+E, the toolbar's arrows, View menu, Selection panel):
+  `Timeline::goto_problem` steps from the current problem item, else the selected zone (as a
+  `SeverityItem` with its row position), else the view's start (forward) / end (backward), through
+  the reader's item order (time, track, kind, row, index): the cursor overloads of
+  `find_next_severity` / `find_prev_severity`, so items sharing a timestamp are all visited and none
+  twice; from a time, the strict time overloads one ns outside it. *errors only* (toolbar, View
+  menu) and *this track only* (View menu: the track of the selection or the current item; off by
+  default, as following the problems of one thread is the narrower case) are persisted settings. A
+  zone is selected. Any other item (instant, message, counter sample, frame mark, standalone flow
+  point) cannot be selected, so it becomes the *current problem item* instead (the zone selection is
+  cleared): the Selection panel shows it (kind, time, process, track, name / text / value) with
+  Previous / Next, and the timeline draws a line at its time in its colour, plus a ring for an
+  instant or a flow point on its track's header row. It stays current until a zone is selected or
+  Escape. The view is centred on the item at the same zoom (zoomed out to a zone wider than the
+  view) and its row, for other kinds its track's header, is scrolled into view (as a reveal). When
+  there is none, a note says so in the toolbar for a moment.
+  **Find** has a severity filter (any / warnings and errors / errors only); alone, with an empty
+  query, it lists every such zone (tracks whose counts rule it out are not scanned), and the table
+  has a Severity column with problem rows tinted. **Messages** has the same filter; warning and
+  error rows are tinted and their level and text drawn in the colour.
 * **Details**: hover tooltip (name, duration, track, level, args, flows, file:line);
   selection panel (details left, arguments and flows right; the divider between them
   is draggable, double-click resets it to follow the panel width; like the divider
@@ -1777,11 +1875,14 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   a search in the Find tab, `--label-width W` sets the label column's width,
   `--related prec|fol|both|all` highlights the focused zone's related zones and fits
   the view to them, `--arrange` arranges their tracks, `--time-axis local` labels the
-  ruler with the wall clock).
+  ruler with the wall clock, `--problem N` presses E N times (negative: Shift+E) with
+  `--errors-only`, `--find-severity warnings|errors` sets the Find tab's severity filter).
+  The synthetic data has deterministic warnings and errors of every kind but flows, chosen from
+  counters without drawing random numbers, so the rest of the data stays as it was.
   `--demo` streams realtime synthetic data. Automated modes never enable discovery.
 * Settings file (`prefs.cpp`): the View menu's toggles (all flows in view, flow point
   names, hide idle tracks, show empty tracks, fiber slices on threads, animate
-  highlights), the time axis and View > Settings' merge width, fiber-group expansion,
+  highlights, problems: errors only / this track only), the time axis and View > Settings' merge width, fiber-group expansion,
   max depth and max flows (all of `TimelineSettings`) persist in
   `%APPDATA%\svkt\viewer.ini` on Windows, `$XDG_CONFIG_HOME/svkt/viewer.ini` or
   `~/.config/svkt/viewer.ini` elsewhere: `key=value` lines, read at startup, rewritten

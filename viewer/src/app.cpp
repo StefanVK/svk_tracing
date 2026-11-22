@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <initializer_list>
+#include <utility>
 
 namespace svkt::viewer {
 
@@ -45,6 +46,15 @@ constexpr const char* kHideIdleHelp =
     "Show only threads, fibers and depth rows with something in the visible time range (H).\n"
     "The selected zone's track and arranged tracks stay.";
 constexpr const char* kNoRangeHelp = "No time range selected: right-drag or Shift+drag in the timeline to select one.";
+constexpr const char* kNextProblemHelp =
+    "Go to the next warning or error (E): after the selected zone or problem, else from the start of the view.\n"
+    "Selects it and centres the view on it.";
+constexpr const char* kPrevProblemHelp =
+    "Go to the previous warning or error (Shift+E): before the selected zone or problem, else from the end of the "
+    "view.\nSelects it and centres the view on it.";
+constexpr const char* kErrorsOnlyHelp = "Next / previous problem (E / Shift+E) skip warnings and go to errors only.";
+constexpr const char* kThisTrackHelp =
+    "Next / previous problem (E / Shift+E) stay on the track of the selected zone or problem.";
 
 // Scripts the embedded Roboto covers: Latin (incl. extended and Vietnamese), Greek, Cyrillic, punctuation, symbols.
 const ImWchar kRobotoRanges[] = {0x0020, 0x024F, 0x0370, 0x03FF, 0x0400, 0x052F, 0x1E00, 0x1EFF, 0x2000, 0x206F, 0x20A0,
@@ -174,8 +184,9 @@ void App::log(std::string line) {
     while (log_.size() > 5000) log_.pop_front();
 }
 
-void App::find(const std::string& query) {
+void App::find(const std::string& query, proto::Severity min_severity) {
     std::snprintf(find_query_, sizeof(find_query_), "%s", query.c_str());
+    find_severity_ = int(min_severity);  // ("Find all with this name": all of them)
     start_find();
     pending_tab_ = Tab::Find;
     tab_pending_ = true;
@@ -341,6 +352,7 @@ void App::handle_shortcuts() {
         else tl.arrange_related();
     }
     if (ImGui::IsKeyPressed(ImGuiKey_Z, false) && tl.has_range()) tl.zoom_to_range();
+    if (ImGui::IsKeyPressed(ImGuiKey_E, false)) goto_problem(!io.KeyShift);
     if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
         tl.clear_range();
         tl.clear_selection();
@@ -407,6 +419,16 @@ void App::draw_menu_bar() {
         ImGui::SetItemTooltip("Put the arranged tracks back into their processes.");
         if (ImGui::MenuItem("Only arranged tracks", "O", tl.arrange_focus())) tl.set_arrange_focus(!tl.arrange_focus());
         ImGui::SetItemTooltip("While tracks are arranged, hide everything else.");
+        ImGui::Separator();
+        if (ImGui::MenuItem("Next problem", "E")) goto_problem(true);
+        ImGui::SetItemTooltip("%s", kNextProblemHelp);
+        if (ImGui::MenuItem("Previous problem", "Shift+E")) goto_problem(false);
+        ImGui::SetItemTooltip("%s", kPrevProblemHelp);
+        ImGui::MenuItem("Problems: errors only", nullptr, &tl.settings.problems_errors_only);
+        ImGui::SetItemTooltip("%s", kErrorsOnlyHelp);
+        ImGui::MenuItem("Problems: this track only", nullptr, &tl.settings.problems_this_track);
+        ImGui::SetItemTooltip("%s", kThisTrackHelp);
+        ImGui::Separator();
         ImGui::MenuItem("Animate highlights", nullptr, &tl.settings.animate_highlights);
         ImGui::SetItemTooltip(
             "The selection, the hovered zone and the hovered flow pulse in brightness.\n"
@@ -495,6 +517,7 @@ void App::draw_toolbar() {
                                     ? "Remove the selected time range (Esc clears the range and the selection)."
                                     : kNoRangeHelp);
     ImGui::EndDisabled();
+    draw_problem_toolbar();
     // Hidden thread names / fiber groups (Threads and fibers panel): never hidden without a visible hint.
     if (const size_t hidden = tl.hidden_name_count()) {
         ImGui::SameLine(0, ImGui::GetFontSize() * 1.5f);
@@ -521,6 +544,69 @@ void App::draw_toolbar() {
         ImGui::ProgressBar(float(double(done) / double(total)), ImVec2(ImGui::GetFontSize() * 14, 0), buf);
         ImGui::SetItemTooltip(
             "Files still being read: the timeline fills in while they load (Files in the Sources panel).");
+    }
+}
+
+bool App::goto_problem(bool forward) {
+    Timeline& tl = timeline_;
+    if (tl.goto_problem(forward)) {
+        problem_note_.clear();
+        pending_tab_ = Tab::Selection;
+        tab_pending_ = true;
+        show_bottom_ = true;
+        return true;
+    }
+    const bool errors = tl.settings.problems_errors_only;
+    const bool track = tl.settings.problems_this_track && (tl.selected().valid() || tl.current_problem().valid());
+    problem_note_ = std::string("no ") + (forward ? "next " : "previous ") + (errors ? "error" : "warning or error") +
+                    (track ? " on this track" : "");
+    problem_note_ns_ = monotonic_ns();
+    return false;
+}
+
+void App::draw_problem_toolbar() {
+    // Shown while the data holds warnings or errors (or a note about the last search is up).
+    Timeline& tl = timeline_;
+    const Timeline::ProblemCounts pc = tl.problem_counts();
+    const bool note = !problem_note_.empty() && monotonic_ns() - problem_note_ns_ < 2500000000ull;
+    if (pc.total() == 0 && !note) return;
+    const float fs = ImGui::GetFontSize();
+    ImGui::SameLine(0, fs * 1.5f);
+    ImGui::AlignTextToFramePadding();
+    bool first = true;
+    for (const auto& [n, sev] :
+         {std::pair(pc.errors, proto::Severity::Error), std::pair(pc.warnings, proto::Severity::Warning)}) {
+        if (!n) continue;
+        if (!first) ImGui::SameLine();
+        first = false;
+        ImGui::TextColored(severity_col4(sev), "%s %s%s", format_count(n).c_str(),
+                           sev == proto::Severity::Error ? "error" : "warning", n == 1 ? "" : "s");
+        ImGui::SetItemTooltip(
+            "Records marked as %s by the program (SVKT_%s and the like), in all processes:\n"
+            "zones, instants, messages, counter samples, frames and flow points.\n"
+            "The timeline marks them in %s; E / Shift+E go to the next / previous one.",
+            sev == proto::Severity::Error ? "errors" : "warnings", sev == proto::Severity::Error ? "ERROR" : "WARN",
+            sev == proto::Severity::Error ? "red" : "orange");
+    }
+    if (pc.total() > 0) {
+        ImGui::SameLine();
+        if (ImGui::ArrowButton("##prev_problem", ImGuiDir_Left)) goto_problem(false);
+        ImGui::SetItemTooltip("%s", kPrevProblemHelp);
+        ImGui::SameLine(0, 2);
+        if (ImGui::ArrowButton("##next_problem", ImGuiDir_Right)) goto_problem(true);
+        ImGui::SetItemTooltip("%s", kNextProblemHelp);
+        ImGui::SameLine();
+        ImGui::BeginDisabled(pc.errors == 0 && !tl.settings.problems_errors_only);
+        ImGui::Checkbox("errors only", &tl.settings.problems_errors_only);
+        ImGui::EndDisabled();
+        ImGui::SetItemTooltip("%s", pc.errors == 0 && !tl.settings.problems_errors_only
+                                        ? "There are no errors, only warnings."
+                                        : kErrorsOnlyHelp);
+    }
+    if (note) {
+        ImGui::SameLine();
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextDisabled("(%s)", problem_note_.c_str());
     }
 }
 
@@ -622,12 +708,12 @@ void App::update_jobs() {
     if (find_pending_ && now - find_edit_ns_ >= kFindDebounceNs) start_find();
     // A process hidden or shown since the search: search again over the processes now shown (same query and
     // options; an unsubmitted edit of the query field stays pending).
-    else if (!find_.query().empty() && !find_hidden_ && find_.skip_streams() != find_skip_streams())
+    else if (find_.active() && !find_hidden_ && find_.skip_streams() != find_skip_streams())
         find_.start(model_, find_.query(), find_.exact(), find_.fiber_slices(), find_.keep(), find_.args(),
-                    find_skip_streams());
+                    find_skip_streams(), find_.min_severity());
     if (find_.running()) find_.advance(model_, 3.0);
     if (msgs_visible_ || msgs_.building()) {
-        msgs_.set_filter(msg_filter_, static_cast<uint8_t>(msg_level_));
+        msgs_.set_filter(msg_filter_, static_cast<uint8_t>(msg_level_), static_cast<proto::Severity>(msg_severity_));
         msgs_.update(model_, 2.0);
     }
 }
@@ -709,6 +795,9 @@ void App::draw_dialogs() {
                 {"H", "hide idle tracks: only rows with something in the visible time range (on / off)"},
                 {"R / Shift+R", "arrange the tracks of the selection's related zones at the top / clear"},
                 {"O", "only the arranged tracks: hide everything else while tracks are arranged (on / off)"},
+                {"E / Shift+E",
+                 "next / previous warning or error: select it and centre the view (View menu: errors only, this "
+                 "track only)"},
                 {"W / S", "zoom in / out around the cursor (the center when it is elsewhere)"},
                 {"A / D, arrows", "pan"},
                 {"Ctrl+O / Ctrl+S / Ctrl+F", "open / save session / find"},

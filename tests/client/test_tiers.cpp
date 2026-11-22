@@ -1340,3 +1340,73 @@ TEST_CASE("a copy aged into tier 1 is aged again when a tier-1 copy fails (tier 
     CHECK(bad == 0);
     service_pause(false);
 }
+
+TEST_CASE("severity survives demotion: warnings and errors (Critical by default) reach the last tier intact") {
+    // The background service demotes (an application thread that recycles for itself prefers dropping the
+    // last tier's oldest chunk, so with the service paused tier 2 may end up empty).
+    ensure_init();
+    service_pause(false);
+    uint64_t my_track = 0;
+    constexpr int kEvents = 30000;
+    std::thread t([&] {
+        svkt::set_thread_name("severity-writer");
+        my_track = current_slot()->ctx.track.load();
+        for (int i = 0; i < kEvents; ++i) {
+            if (i % 10 == 0) SVKT_ERROR_ARGS("tier_error", "i", i);
+            else if (i % 10 == 5) SVKT_WARN_ARGS("tier_warn", "i", i);
+            else svkt::detail::instant_args(g_locs[0], "i", i);  // Detail, Info
+            if (i % 500 == 499) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+    });
+    t.join();
+    service_pause(true);
+    service_run_once();
+
+    Snapshot s;
+    REQUIRE(take_snapshot(s));
+    std::map<uint32_t, std::map<uint8_t, int>> sev_per_tier;  // tier -> severity -> count
+    int wrong = 0;
+    for (const auto& ch : s.chunks) {
+        const uint8_t* p = ch.bytes.data();
+        rec::View v;
+        for (size_t off = 0; off < ch.bytes.size();) {
+            REQUIRE(rec::decode(p + off, ch.bytes.size() - off, ch.owner_track, v));
+            off += v.size;
+            if (v.src != my_track) continue;
+            const uint8_t sev = static_cast<uint8_t>((v.flags & proto::flags::SeverityMask) >> 4);
+            const int64_t i = arg_i(v);
+            const uint8_t want_sev = i % 10 == 0 ? 2 : i % 10 == 5 ? 1 : 0;
+            const uint8_t want_level = want_sev ? 3 : 0;
+            if (sev != want_sev || v.level != want_level) ++wrong;
+            sev_per_tier[ch.tier][sev]++;
+        }
+    }
+    CHECK(wrong == 0);
+    // tier 2 (Important+) holds only the Critical warnings / errors, with their severity
+    CHECK(sev_per_tier[2][2] > 0);
+    CHECK(sev_per_tier[2][1] > 0);
+    CHECK(sev_per_tier[2].count(0) == 0);
+    CHECK(sev_per_tier[0][0] > 0);
+
+    // The same through save(): the encoder keeps the severity bits.
+    File f = save_and_load("severity_tiers.svkt");
+    CHECK(f.errors.empty());
+    int errors = 0, warnings = 0, bad = 0;
+    for (const auto& in : f.instants) {
+        if (in.track != my_track) continue;
+        const std::string n = f.name_of(in);
+        if (n == "tier_error") {
+            ++errors;
+            bad += in.severity != 2 || in.level != 3;
+        } else if (n == "tier_warn") {
+            ++warnings;
+            bad += in.severity != 1 || in.level != 3;
+        } else {
+            bad += in.severity != 0;
+        }
+    }
+    CHECK(errors > 0);
+    CHECK(warnings > 0);
+    CHECK(bad == 0);
+    service_pause(false);
+}

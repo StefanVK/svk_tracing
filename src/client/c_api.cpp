@@ -208,6 +208,11 @@ void svkt_zone_arg_str(svkt_zone_ctx* z, const char* key, const char* v, size_t 
 void svkt_zone_flow(svkt_zone_ctx* z, uint8_t phase, uint64_t id) {
     if (z && zc(z)->s.ctx && id && phase >= 1 && phase <= 3) pl_flow(zc(z)->p, phase, id);
 }
+void svkt_zone_severity(svkt_zone_ctx* z, uint8_t severity) {
+    if (!z || !zc(z)->s.ctx) return;
+    Payload& p = zc(z)->p;
+    p.flags = static_cast<uint16_t>((p.flags & ~kPlSeverityMask) | severity_flags(static_cast<svkt::Severity>(severity)));
+}
 
 // ---- payload builder ----
 void svkt_args_init(svkt_args* a) {
@@ -244,6 +249,11 @@ void svkt_instant(uint32_t loc, const svkt_args* args) {
     if (!r.ok) return;
     instant(r.loc, args ? pa(args) : nullptr);
 }
+void svkt_instant_sev(uint32_t loc, uint8_t severity, const svkt_args* args) {
+    LocRef r(loc);
+    if (!r.ok) return;
+    instant_sev(r.loc, static_cast<svkt::Severity>(severity), args ? pa(args) : nullptr);
+}
 void svkt_plot(uint32_t loc, double value) {
     LocRef r(loc);
     if (r.ok) counter(r.loc, value, {});
@@ -255,6 +265,10 @@ void svkt_plot_named(uint32_t loc, const char* name, size_t len, double value) {
 void svkt_message(uint32_t loc, const char* text, size_t len) {
     LocRef r(loc);
     if (r.ok) message(r.loc, sv(text, len));
+}
+void svkt_message_sev(uint32_t loc, uint8_t severity, const char* text, size_t len) {
+    LocRef r(loc);
+    if (r.ok) message_sev(r.loc, static_cast<svkt::Severity>(severity), sv(text, len));
 }
 void svkt_frame(uint32_t loc) {
     LocRef r(loc);

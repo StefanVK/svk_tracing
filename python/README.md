@@ -25,6 +25,8 @@ async def infer(img): ...
 svkt.instant("trigger", level=svkt.IMPORTANT, line=3)
 svkt.plot("queue_depth", q.qsize())
 svkt.message("camera reconnected", level=svkt.CRITICAL)
+svkt.warn("exposure clipped", gain=g)            # severity WARNING, level CRITICAL
+svkt.error_message("grab failed: timeout")       # severity ERROR, level CRITICAL
 svkt.frame("camera0")
 
 fid = svkt.new_flow_id()                         # program flow across threads/processes
@@ -47,9 +49,10 @@ Everything is a cheap no-op before `init()` and after `shutdown()`.
 |---|---|
 | `init(process_name=None, port=47474, **options)` | Starts recording + the `svkt-server` thread. Options: `bind_address` ("0.0.0.0"), `port_range` (16), `port=0` (ephemeral), `enable_server`, `enable_discovery`, `tiers`, `min_level`, `stream_interval_ms`, `max_live_records`, `allow_remote_save`, `allow_remote_save_from_network`, `save_directory`, `save_max_files`, `save_max_bytes`. Returns False if already active. |
 | `shutdown()` | Sends remaining live data + Goodbye, stops the server, removes the registry file. Also registered with `atexit`. |
-| `zone(name, level=NORMAL, color=0, **args)` | Context manager (`with` / `async with`). Methods: `arg(k, v)`, `set_name(n)`, `flow_begin/step/end(fid)` (all chainable). Exceptions escaping the block are recorded as arg `exception` (`"ValueError: msg"`) and re-raised. |
+| `zone(name, level=NORMAL, color=0, severity=INFO, **args)` | Context manager (`with` / `async with`). Methods: `arg(k, v)`, `set_name(n)`, `severity(s)` (marks the zone `WARNING` / `ERROR` like the `severity` keyword, keeps its level; the last call wins), `flow_begin/step/end(fid)` (all chainable). Exceptions escaping the block are recorded as arg `exception` (`"ValueError: msg"`) and re-raised. |
 | `traced` / `traced("name", level=..., color=...)` | Decorator for sync and `async def` functions (generator functions are returned unchanged). |
 | `instant`, `plot`, `message`, `frame` | Point events, counters, log text (`LoggingHandler` forwards `logging`), frame boundaries. |
+| `warn(name, level=CRITICAL, color=0, **args)`, `error(...)`, `warn_message(text, level=CRITICAL, color=0)`, `error_message(...)` | Instants / messages with severity `WARNING` / `ERROR`. Level `CRITICAL` by default, so they survive tier demotion; an explicit `level` wins, and the level filters (`min_level`, tiers, stream level) apply as to any record. `instant(..., severity=...)` and `message(..., severity=...)` set a severity at any level (so `severity` is not an arg name there). `LoggingHandler` maps `WARNING` to severity `WARNING`, `ERROR` / `CRITICAL` to `ERROR`, all three at level `CRITICAL`. |
 | `flow_begin(flow_id=None, name=None, level=NORMAL)`, `flow_step(flow_id, ...)`, `flow_end(flow_id, ...)` | Standalone flow points bound to the innermost open zone of the current context. `flow_begin()` without an id creates one and returns it (also before `init()`, like `new_flow_id()`); `flow_step` / `flow_end` with `None` record nothing and return `None`. |
 | `new_flow_id()` | PROTOCOL 5.4 normative formula (`splitmix64(instance_id) + counter * 0x9E3779B97F4A7C15`). |
 | `save(path=None)`, `export_chrome_json(path)` | Snapshots of all tiers + open zones + clock log; run on the calling thread. |
@@ -57,6 +60,9 @@ Everything is a cheap no-op before `init()` and after `shutdown()`.
 | `set_thread_name`, `set_min_level`, `stats()`, `port()`, `is_active()` | |
 
 Levels: `DETAIL` (0), `NORMAL` (1, default), `IMPORTANT` (2), `CRITICAL` (3).
+Severities: `INFO` (0, default), `WARNING` (1), `ERROR` (2): what a record is,
+independent of its level (how long it is kept); flag bits of the record
+(PROTOCOL 5.1), `",warning"` / `",error"` appended to the `cat` in Chrome JSON.
 
 Args: `bool`, `int` (i64, u64; larger integers become strings), `float`, `str`;
 anything else is stored as `str(value)`. Names, strings and messages are

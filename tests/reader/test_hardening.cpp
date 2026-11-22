@@ -306,7 +306,7 @@ TEST_CASE("hardening: indexed duplicate lookup equals the brute-force rule") {
                 pending.push_back(c);
             } else {
                 pending.push_back(CounterSample{int64_t(rng() % uint64_t(span)), double(rng() % 5), uint32_t(rng() % 3),
-                                                uint32_t(rng() % 2)});
+                                                uint16_t(rng() % 2)});
             }
         }
         BlockSeries<CounterSample, 64> s;  // small blocks: the stored tail spans several blocks

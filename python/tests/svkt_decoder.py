@@ -26,6 +26,8 @@ REC_NAMES = {1: "Zone", 2: "Instant", 3: "Counter", 4: "Message", 5: "Frame", 6:
              7: "FiberSlice", 8: "OpenZone"}
 
 HAS_ARGS, TRUNCATED, HAS_FLOWS, CROSS_CONTEXT = 0x1, 0x2, 0x4, 0x8
+SEVERITY_MASK, SEVERITY_SHIFT = 0x30, 4      # revision 2: 0 Info, 1 Warning, 2 Error
+SEVERITY_NAMES = ("info", "warning", "error")
 
 
 class R:
@@ -177,6 +179,12 @@ def decode_record(kind, body):
     else:
         return dict(kind="unknown", raw_kind=kind)
     r.done()
+    if "flags" in rec:
+        sev = (rec["flags"] & SEVERITY_MASK) >> SEVERITY_SHIFT
+        if sev >= len(SEVERITY_NAMES):
+            # Reserved (consumers show it as Error); a producer never sends it.
+            raise DecodeError("reserved severity %d" % sev)
+        rec["severity"] = SEVERITY_NAMES[sev]
     return rec
 
 

@@ -425,7 +425,9 @@ struct SynthGenerator::Impl {
             const int64_t zb = cur;
             const int64_t ib = zb + rng.logu(500, 2000);
             const int64_t ie = ib + rng.logu(1000, 50000);
-            zone_rec(s, ft, locs[kAwait + rng.below(2)], 1, ib, ie, 0, {}, 0);
+            // Some awaits on fibers warn (deterministic, as in gen_zone).
+            zone_rec(s, ft, locs[kAwait + rng.below(2)], 1, ib, ie, 0, {}, 0,
+                     zones % 197 == 3 ? P::severity_to_flags(P::Severity::Warning) : uint16_t(0));
             const int64_t ze = ie + rng.logu(200, 3000);
             zone_rec(s, ft, locs[f->kind == 0 ? kCoro : f->kind == 1 ? kCoroThumb : kCoroRest], 0, zb, ze, 0, {}, 0);
             cur = ze + rng.logu(100, 1000);
@@ -504,7 +506,9 @@ struct SynthGenerator::Impl {
             P::Writer w(t.buf);
             size_t tok = w.begin_record(P::Rec::Instant);
             w.u8(P::kLevelNormal);
-            w.u16(P::flags::HasArgs);
+            // Some cache misses are warnings.
+            w.u16(static_cast<uint16_t>(P::flags::HasArgs |
+                                        (events % 23 == 0 ? P::severity_to_flags(P::Severity::Warning) : 0u)));
             w.u32(0);
             w.u32(name_miss);
             w.u64(ticks(s, b + (e - b) / 3));
@@ -516,7 +520,10 @@ struct SynthGenerator::Impl {
         if (depth == 2 && l->id == 10 && rng.chance(0.5)) name_id = dyn_names[rng.below(256)];  // runtime name
         const int args_kind = (depth <= 1 && rng.chance(0.1)) ? (rng.chance(0.5) ? 2 : 1) : 0;
         // A zone that ended in another execution context (consumers put it in an overflow row).
-        const uint16_t xflags = (depth == 1 && ti > 1 && rng.chance(0.0005)) ? P::flags::CrossContext : 0;
+        uint16_t xflags = (depth == 1 && ti > 1 && rng.chance(0.0005)) ? P::flags::CrossContext : 0;
+        // Warnings and errors (deterministic, drawing no random numbers: the rest of the data stays as it was).
+        if (depth == 1 && zones % 499 == 7) xflags |= P::severity_to_flags(P::Severity::Warning);
+        else if (depth == 2 && zones % 1999 == 13) xflags |= P::severity_to_flags(P::Severity::Error);
         const bool keep = l->level > P::kLevelDetail || b >= s.detail_from;
         if (keep) zone_rec(s, t, *l, static_cast<uint16_t>(depth), b, e, name_id, flows, args_kind, xflags);
         return e;
@@ -537,7 +544,9 @@ struct SynthGenerator::Impl {
             P::Writer w(t.buf);
             size_t tok = w.begin_record(P::Rec::Frame);
             w.u8(P::kLevelImportant);
-            w.u16(0);
+            // Warnings and errors below are deterministic (no random numbers drawn): every 200th frame an error, and
+            // some memory samples and status messages warnings, plus an error message every 250 frames.
+            w.u16(t.trees % 200 == 100 ? P::severity_to_flags(P::Severity::Error) : uint16_t(0));
             w.u32(0);
             w.u32(name_camera);
             w.u64(ticks(s, b));
@@ -546,7 +555,7 @@ struct SynthGenerator::Impl {
             for (int c = 0; c < 2; ++c) {
                 tok = w.begin_record(P::Rec::Counter);
                 w.u8(P::kLevelNormal);
-                w.u16(0);
+                w.u16(c == 1 && t.trees % 150 == 75 ? P::severity_to_flags(P::Severity::Warning) : uint16_t(0));
                 w.u32(0);
                 w.u32(c == 0 ? name_queue : name_mem);
                 w.u64(ticks(s, e));
@@ -554,10 +563,21 @@ struct SynthGenerator::Impl {
                 w.end_record(tok);
             }
             events += 3;
+            if (t.trees % 250 == 125) {
+                tok = w.begin_record(P::Rec::Message);
+                w.u8(P::kLevelImportant);
+                w.u16(P::severity_to_flags(P::Severity::Error));
+                w.u32(0);
+                w.u32(0);
+                w.u64(ticks(s, e));
+                w.str("camera timeout: frame " + std::to_string(t.trees) + " dropped");
+                w.end_record(tok);
+                ++events;
+            }
             if (t.trees % 100 == 0) {
                 tok = w.begin_record(P::Rec::Message);
                 w.u8(t.trees % 1000 == 0 ? P::kLevelImportant : P::kLevelNormal);
-                w.u16(0);
+                w.u16(t.trees % 200 == 100 ? P::severity_to_flags(P::Severity::Warning) : uint16_t(0));
                 w.u32(0);
                 w.u32(t.trees % 1000 == 0 ? 0xff5722 : 0);
                 w.u64(ticks(s, e));

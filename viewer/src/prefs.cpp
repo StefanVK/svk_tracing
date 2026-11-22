@@ -115,6 +115,8 @@ const Field kFields[] = {
     bool_field<&TimelineSettings::show_empty_tracks>("show_empty_tracks"),
     bool_field<&TimelineSettings::show_fiber_slices>("fiber_slices_on_threads"),
     bool_field<&TimelineSettings::animate_highlights>("animate_highlights"),
+    bool_field<&TimelineSettings::problems_errors_only>("problems_errors_only"),
+    bool_field<&TimelineSettings::problems_this_track>("problems_this_track"),
     {"time_axis", [](const TimelineSettings& s) { return std::string(axis_name(s.time_axis)); },
      [](TimelineSettings& s, std::string_view v) {
          for (TimeAxis a : {TimeAxis::Relative, TimeAxis::LocalTime, TimeAxis::Utc})

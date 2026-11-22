@@ -54,6 +54,7 @@ bool decode_event_records(uint64_t track, const uint8_t* data, size_t size, Deco
                 z.name_id = b.u32();
                 z.t_begin = b.u64();
                 z.t_end = b.u64();
+                z.severity = record_severity(z.flags);
                 if (!b.ok() || !parse_trailing_blocks(b, z.flags, z.flows, z.args)) {
                     h.on_malformed(kEvents, "malformed Zone record");
                     all_ok = false;
@@ -69,6 +70,7 @@ bool decode_event_records(uint64_t track, const uint8_t* data, size_t size, Deco
                 e.loc_id = b.u32();
                 e.name_id = b.u32();
                 e.t = b.u64();
+                e.severity = record_severity(e.flags);
                 if (!b.ok() || !parse_trailing_blocks(b, e.flags, e.flows, e.args)) {
                     h.on_malformed(kEvents, "malformed Instant record");
                     all_ok = false;
@@ -85,6 +87,7 @@ bool decode_event_records(uint64_t track, const uint8_t* data, size_t size, Deco
                 c.name_id = b.u32();
                 c.t = b.u64();
                 c.value = b.f64();
+                c.severity = record_severity(c.flags);
                 if (!b.ok()) {
                     h.on_malformed(kEvents, "malformed Counter record");
                     all_ok = false;
@@ -101,6 +104,7 @@ bool decode_event_records(uint64_t track, const uint8_t* data, size_t size, Deco
                 m.color = b.u32();
                 m.t = b.u64();
                 m.text = b.str();
+                m.severity = record_severity(m.flags);
                 if (!b.ok()) {
                     h.on_malformed(kEvents, "malformed Message record");
                     all_ok = false;
@@ -116,6 +120,7 @@ bool decode_event_records(uint64_t track, const uint8_t* data, size_t size, Deco
                 f.loc_id = b.u32();
                 f.name_id = b.u32();
                 f.t = b.u64();
+                f.severity = record_severity(f.flags);
                 if (!b.ok()) {
                     h.on_malformed(kEvents, "malformed Frame record");
                     all_ok = false;
@@ -133,6 +138,7 @@ bool decode_event_records(uint64_t track, const uint8_t* data, size_t size, Deco
                 f.flow_id = b.u64();
                 f.name_id = b.u32();
                 f.t = b.u64();
+                f.severity = record_severity(f.flags);
                 if (!b.ok()) {
                     h.on_malformed(kEvents, "malformed Flow record");
                     all_ok = false;

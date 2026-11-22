@@ -37,12 +37,18 @@
 extern "C" {
 #endif
 
-#define SVKT_C_API_VERSION 1
+#define SVKT_C_API_VERSION 2 /* 2: severities (svkt_instant_sev, svkt_message_sev, svkt_zone_severity) */
 
 #define SVKT_LEVEL_DETAIL 0
 #define SVKT_LEVEL_NORMAL 1
 #define SVKT_LEVEL_IMPORTANT 2
 #define SVKT_LEVEL_CRITICAL 3
+
+/* Severity of a record (svkt::Severity): independent of its level, which comes from the loc. A warning or
+ * error that must survive tier demotion needs a loc registered with SVKT_LEVEL_CRITICAL. */
+#define SVKT_SEVERITY_INFO 0
+#define SVKT_SEVERITY_WARNING 1
+#define SVKT_SEVERITY_ERROR 2
 
 #define SVKT_FLOW_PHASE_BEGIN 1
 #define SVKT_FLOW_PHASE_STEP 2
@@ -134,6 +140,7 @@ void svkt_zone_arg_f64(svkt_zone_ctx* z, const char* key, double value);
 void svkt_zone_arg_bool(svkt_zone_ctx* z, const char* key, int value);
 void svkt_zone_arg_str(svkt_zone_ctx* z, const char* key, const char* value, size_t len);
 void svkt_zone_flow(svkt_zone_ctx* z, uint8_t phase, uint64_t flow_id); /* SVKT_FLOW_PHASE_* */
+void svkt_zone_severity(svkt_zone_ctx* z, uint8_t severity);            /* SVKT_SEVERITY_*; the last call wins */
 
 /* ---- instants, counters, messages, frames, flows ---- */
 void svkt_args_init(svkt_args* a);
@@ -146,9 +153,11 @@ void svkt_args_str(svkt_args* a, const char* key, const char* value, size_t len)
 void svkt_args_flow(svkt_args* a, uint8_t phase, uint64_t flow_id);
 
 void svkt_instant(uint32_t loc, const svkt_args* args); /* args may be NULL */
+void svkt_instant_sev(uint32_t loc, uint8_t severity, const svkt_args* args); /* SVKT_SEVERITY_* */
 void svkt_plot(uint32_t loc, double value);
 void svkt_plot_named(uint32_t loc, const char* name, size_t len, double value);
 void svkt_message(uint32_t loc, const char* text, size_t len); /* level and color from the loc */
+void svkt_message_sev(uint32_t loc, uint8_t severity, const char* text, size_t len);
 void svkt_frame(uint32_t loc);
 void svkt_flow(uint32_t loc, uint8_t phase, uint64_t flow_id); /* bound to the innermost zone */
 

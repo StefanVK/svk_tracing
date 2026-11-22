@@ -286,6 +286,7 @@ one track; consumers MUST nevertheless enforce this (overflow lane), see DESIGN.
 | 0x0002 | TRUNCATED | producer truncated name/args/text |
 | 0x0004 | HAS_FLOWS | flows block present (precedes args block) |
 | 0x0008 | CROSS_CONTEXT | zone ended in a different execution context than it began (e.g. crossed a `co_await` without a fiber); depth is unreliable — consumers put it in an overflow lane |
+| 0x0030 | SEVERITY (bits 4-5) | revision 2: `0` Info, `1` Warning, `2` Error (`3` is reserved; consumers treat it as Error). Valid in the flags of every record kind that has a flags field (Zone, Instant, Counter, Message, Frame, Flow); a producer that predates revision 2 sends 0 = Info. Independent of `level`: the level says how long and at which stream level a record is kept, the severity what it is. Producers' `warn`/`error` macros default to level Critical so such records survive tier demotion, but an explicit level wins. |
 
 For OpenZone records, a set of OpenZones sent for a track at one moment is the
 complete set of open zones for that track at that moment (each set begins with
@@ -461,7 +462,12 @@ Exporters (C++ library, reader library, Python client) MUST follow this mapping:
   `{"svkt_open": true}`; FiberSlice → `"ph":"X"` named after the fiber,
   `"cat":"fiber"`, args `fiber_track` (`"0x<16 hex>"`).
 * The `cat` of Zones, Instants and OpenZones is their level name (`"detail"`,
-  `"normal"`, `"important"`, `"critical"`), so viewers can filter by level.
+  `"normal"`, `"important"`, `"critical"`), so viewers can filter by level. A Zone, Instant,
+  Message or Frame with severity Warning or Error gets `",warning"` / `",error"` appended to
+  its `cat` (e.g. `"critical,error"`, `"message,warning"`); Info adds nothing. Counter samples
+  and flow events keep their plain `cat` whatever their severity: importers key counter series
+  by `cat` and name, and flow events by `id`, `cat` and name, so a suffix would split a series or
+  break a flow chain. Severity is never an event arg.
 * Flows → `"ph":"s"/"t"/"f"`, `"cat":"svkt.flow"`, `"name":"flow"`,
   `"id":"0x<16 hex>"` (string), `"bp":"e"` on `f`/`t`; `ts` = the bound zone's
   begin (s) / the flow point time; the SVKT flow name goes into args.
@@ -485,4 +491,5 @@ Exporters (C++ library, reader library, Python client) MUST follow this mapping:
 * Changing or removing existing fields requires a new `version`.
 * Minor revisions: 0 is the first; 1 adds `track_kind` 3 (async; section 4). A consumer that
   predates a revision shows what it adds as described for unknown values (an async track as a
-  custom one).
+  custom one). 2 adds the severity bits of the record flags (section 5.1); a consumer that predates
+  it ignores them and shows every record as Info.

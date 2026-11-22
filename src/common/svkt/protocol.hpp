@@ -23,7 +23,7 @@ inline constexpr uint16_t kDefaultPort = 47474;
 inline constexpr uint16_t kPortRange = 16;
 inline constexpr uint16_t kDiscoveryPort = 47473;
 inline constexpr char kDiscoveryGroup[] = "239.255.47.73";
-inline constexpr uint32_t kMinorRevision = 1;  // 1: TrackKind::Async (PROTOCOL 10)
+inline constexpr uint32_t kMinorRevision = 2;  // 1: TrackKind::Async, 2: severity flag bits (PROTOCOL 10)
 inline constexpr size_t kMaxRecordBody = 0xFFFF;
 inline constexpr size_t kMaxTextBytes = 4096;
 inline constexpr size_t kEventsSplitSize = 256 * 1024;
@@ -94,7 +94,23 @@ inline constexpr uint16_t HasArgs = 0x0001;
 inline constexpr uint16_t Truncated = 0x0002;
 inline constexpr uint16_t HasFlows = 0x0004;
 inline constexpr uint16_t CrossContext = 0x0008;
+// Severity: 2 bits of the flags field of every record kind that has one (revision 2).
+inline constexpr uint16_t SeverityShift = 4;
+inline constexpr uint16_t SeverityMask = 0x0030;
 }  // namespace flags
+
+// Severities (flags bits 4-5): 0 Info, 1 Warning, 2 Error (3 is reserved; consumers show it as Error).
+// Independent of the level: the level says how long a record is kept, the severity what it is.
+enum class Severity : uint8_t { Info = 0, Warning = 1, Error = 2 };
+// Both clamp: a value above Error (the reserved 3, or garbage) is written and read as Error.
+constexpr uint16_t severity_to_flags(Severity s) {
+    const unsigned v = static_cast<unsigned>(s) > 2u ? 2u : static_cast<unsigned>(s);
+    return static_cast<uint16_t>(v << flags::SeverityShift);
+}
+constexpr Severity severity_from_flags(uint16_t f) {
+    const unsigned v = static_cast<unsigned>(f & flags::SeverityMask) >> flags::SeverityShift;
+    return static_cast<Severity>(v > 2u ? 2u : v);
+}
 
 // Levels: 0 Detail, 1 Normal, 2 Important, 3 Critical.
 inline constexpr uint8_t kLevelDetail = 0;

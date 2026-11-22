@@ -1,6 +1,8 @@
 // SVKT viewer: small colour / naming / widget helpers shared by the timeline and the panels.
 #pragma once
 
+#include "severity.hpp"
+
 #include <imgui.h>
 #include <svkt/reader/model.hpp>
 
@@ -284,6 +286,25 @@ inline const char* level_name(uint8_t l) {
 inline uint32_t level_color(uint8_t l) {
     static const uint32_t c[] = {0x9e9e9e, 0x64b5f6, 0xffb74d, 0xef5350};
     return l < 4 ? c[l] : 0xffffff;
+}
+
+// A warning / error colour (severity_rgb) for ImGui text.
+inline ImVec4 severity_col4(proto::Severity s) {
+    const uint32_t rgb = severity_rgb(s);
+    return ImVec4(float((rgb >> 16) & 255) / 255.0f, float((rgb >> 8) & 255) / 255.0f, float(rgb & 255) / 255.0f, 1);
+}
+
+// "3 errors, 12 warnings" (the parts that are not 0; empty when both are).
+inline std::string problem_counts_text(uint64_t warnings, uint64_t errors) {
+    std::string out;
+    auto part = [&](uint64_t n, const char* one, const char* many) {
+        if (!n) return;
+        if (!out.empty()) out += ", ";
+        out += std::to_string(n) + (n == 1 ? one : many);
+    };
+    part(errors, " error", " errors");
+    part(warnings, " warning", " warnings");
+    return out;
 }
 
 // Name of an instant (runtime name, else its source location's name).

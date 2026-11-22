@@ -13,6 +13,7 @@ add_executable(svkt_reader_tests
   test_connection.cpp
   test_discovery.cpp
   test_hardening.cpp
+  test_severity.cpp
 )
 target_link_libraries(svkt_reader_tests PRIVATE svkt::reader doctest::doctest)
 # builder.hpp lives here; net.hpp (internal socket helpers) is used by the mock producer.

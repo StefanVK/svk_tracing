@@ -6,7 +6,8 @@
 //   u8  kind        proto::Rec value (Zone, Instant, Counter, Message, Frame, Flow, FiberSlice), or an
 //                   internal kind (kRecFiberEnd) that is never sent as a wire record
 //   u8  seq_hi      bits 32..39 of the per-thread record sequence number
-//   u16 flags       bits 0..7: wire flags (proto::flags), bits 8..9: level,
+//   u16 flags       bits 0..7: wire flags (proto::flags; bits 4..5 the severity, which demotion and the
+//                   encoder keep like TRUNCATED; 0 = Info, so Info records carry nothing), bits 8..9: level,
 //                   0x4000 HAS_SRC (u64 source thread track follows), 0x8000 HAS_TRACK (u64 track follows)
 //   u16 depth       zone depth / flow binding depth (0xFFFF = innermost)
 //   u32 seq_lo      bits 0..31 of the sequence number

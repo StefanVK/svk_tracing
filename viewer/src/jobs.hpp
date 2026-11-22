@@ -119,6 +119,7 @@ struct FindHit {
     uint32_t name = 0;  // canonical string id (0 for fiber slices: see track)
     uint16_t depth = 0;
     bool by_arg = false;  // the name does not match: one of its arguments does
+    proto::Severity severity = proto::Severity::Info;
 };
 
 // Whether an argument matches a find query (lower case): the query is part of its key, of its value as the panels
@@ -133,8 +134,11 @@ public:
     enum class Keep : uint8_t { Earliest, Latest, Shortest, Longest };
     // include_args: a zone also matches when one of its arguments does (arg_matches). skip_streams: processes not
     // searched (sorted stream indices; the viewer passes the hidden ones unless asked to search them too).
+    // min_severity: only zones with at least this severity (Warning: warnings and errors); with an empty query, every
+    // such zone (tracks without one are not scanned: Track::severity_count). Info with an empty query: no search.
     void start(const reader::TraceModel& m, const std::string& query, bool exact, bool include_fiber_slices,
-               Keep keep = Keep::Earliest, bool include_args = false, std::vector<uint32_t> skip_streams = {});
+               Keep keep = Keep::Earliest, bool include_args = false, std::vector<uint32_t> skip_streams = {},
+               proto::Severity min_severity = proto::Severity::Info);
     bool advance(const reader::TraceModel& m, double budget_ms);
     void clear();
     bool running() const { return running_; }
@@ -145,6 +149,9 @@ public:
     bool fiber_slices() const { return fibers_; }
     bool args() const { return args_; }
     Keep keep() const { return keep_; }
+    proto::Severity min_severity() const { return min_severity_; }
+    // A search was started (a query, or a severity filter) and not cleared.
+    bool active() const { return !query_.empty() || min_severity_ != proto::Severity::Info; }
     const std::vector<uint32_t>& skip_streams() const { return skip_streams_; }
     // An argument that matches the query of the running / last search (whatever include_args was).
     bool arg_matches(const reader::Arg& a) const { return viewer::arg_matches(a, needle_, exact_); }
@@ -165,6 +172,7 @@ private:
     std::vector<uint32_t> skip_streams_;
     bool exact_ = false, fibers_ = false, args_ = false;
     Keep keep_ = Keep::Earliest;
+    proto::Severity min_severity_ = proto::Severity::Info;
     ZoneScan scan_;
     std::vector<int8_t> match_;  // per string id: -1 unknown, 0 no, 1 yes
     std::vector<FindHit> hits_;
@@ -189,7 +197,8 @@ struct MessageRow {
 
 class MessageIndex {
 public:
-    void set_filter(const std::string& text, uint8_t min_level);
+    // Messages containing `text` (case-insensitive), of at least `min_level` and `min_severity`.
+    void set_filter(const std::string& text, uint8_t min_level, proto::Severity min_severity = proto::Severity::Info);
     // Rebuilds (incrementally, within the budget) when the filter or the data changed. Rebuilds triggered only by new
     // data are throttled to `min_interval_ms`.
     void update(const reader::TraceModel& m, double budget_ms, double min_interval_ms = 250);
@@ -209,6 +218,7 @@ private:
     void finish_build(const reader::TraceModel& m);
     std::string filter_;
     uint8_t min_level_ = 0;
+    proto::Severity min_severity_ = proto::Severity::Info;
     bool dirty_ = true;
     bool building_ = false;
     uint64_t built_sig_ = ~0ull;

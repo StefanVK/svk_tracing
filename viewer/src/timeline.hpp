@@ -14,6 +14,7 @@
 #pragma once
 
 #include "format.hpp"
+#include "severity.hpp"
 
 #include <imgui.h>
 #include <svkt/reader/model.hpp>
@@ -54,6 +55,10 @@ struct TimelineSettings {
     uint32_t fiber_group_auto_open = 4;
     uint32_t max_flows_in_view = 400;
     uint32_t max_depth_shown = 0;  // 0 = all depths; otherwise deeper rows of a track are hidden ("+N" on its label)
+    // Next / previous problem (Timeline::goto_problem): errors only (else warnings and errors), and only on the track of
+    // the selection / the current problem item.
+    bool problems_errors_only = false;
+    bool problems_this_track = false;
     // Counter plots by name, in every process: pinned ones sit in a band at the top of the tracks that does not
     // scroll (in pin order, each name's processes in process order, then those pinned in one process only), hidden
     // ones are not drawn. A name is in at most one of the two lists (Timeline::set_counter_pinned / _hidden).
@@ -94,6 +99,8 @@ struct Hover {
     reader::LogMessage message;               // Message
     std::string text;                         // Shading description
     bool open = false;                        // Zone is an open zone
+    // Merged / Instants / Messages: the highest severity found among the items (Zone, Instant, Message: their own).
+    proto::Severity severity = proto::Severity::Info;
 };
 
 struct DrawStats {
@@ -195,7 +202,10 @@ public:
     // Something highlighted was drawn in the last frame and animates (settings.animate_highlights): the window
     // should keep redrawing at a modest rate.
     bool highlight_animating() const { return settings.animate_highlights && animated_; }
-    void clear_selection() { selected_ = {}; }
+    void clear_selection() {
+        selected_ = {};
+        problem_ = {};
+    }
     // Related zones of the selection (reader::RelatedSearch: preceding / following / connected through nesting and
     // flow arrows). A search starts on request (the Selection panel requests the counts it shows) and runs
     // time-budgeted inside draw(); a new selection stops them. Live data: a finished search is refreshed in the
@@ -266,6 +276,28 @@ public:
         arrange_focus_ = v;
     }
     bool focus_active() const { return arrange_focus_ && !arranged_.empty(); }
+    // ---- warnings and errors (DESIGN 4 "Warnings and errors") ----
+    proto::Severity problem_min_severity() const {
+        return settings.problems_errors_only ? proto::Severity::Error : proto::Severity::Warning;
+    }
+    // Next / previous problem (E / Shift+E): the item with severity >= problem_min_severity() after / before the
+    // current problem item, else the selected zone, else the view (forward: from its begin, backward: from its end),
+    // in step_severity order; with settings.problems_this_track on the track of that item / zone only. A zone is
+    // selected; any other item (instant, message, counter sample, frame mark, flow point) becomes the current problem
+    // item (the selection is cleared; the Selection panel shows the item). The view is centred on it (zoomed out when
+    // a zone is wider than the view) and its row scrolled into view. False if there is none.
+    bool goto_problem(bool forward);
+    // The item goto_problem went to last, while it is still current: a zone while it is the selection, another item
+    // while no zone is selected. Invalid otherwise.
+    reader::SeverityItem current_problem() const;
+    // Warnings and errors (Track::warning_count / error_count) of one process / of all processes. Cached: refreshed
+    // when the data changed, at a bounded rate once that costs more than a fraction of a millisecond.
+    struct ProblemCounts {
+        uint64_t warnings = 0, errors = 0;
+        uint64_t total() const { return warnings + errors; }
+    };
+    ProblemCounts problem_counts();
+    ProblemCounts problem_counts(uint32_t stream);
     bool has_range() const { return range_valid_; }
     int64_t range_begin() const { return range_t0_; }
     int64_t range_end() const { return range_t1_; }
@@ -725,6 +757,27 @@ private:
     std::vector<uint8_t> filter_rel_;
     uint32_t filter_rel_layout_gen_ = 0;
     uint64_t filter_rel_entries_ns_ = 0, filter_rel_version_ = 0;
+    // Warnings and errors. problem_: the item goto_problem went to last (see current_problem).
+    reader::SeverityItem problem_;
+    // Per stream and total counts (problem_counts), rebuilt when data_generation() or the track count changed, at most
+    // every max(100 ms, 20 x its cost) once it costs more than 0.2 ms.
+    std::vector<ProblemCounts> stream_problems_;
+    ProblemCounts all_problems_;
+    uint64_t problems_gen_ = ~0ull, problems_ns_ = 0, problems_cost_ns_ = 0;
+    size_t problems_tracks_ = ~size_t(0);
+    void update_problem_counts();
+    // Items looked at per frame to find warnings and errors in clusters of instants and messages
+    // (series_max_severity); reset by draw(). (Merged zone runs carry theirs: LodItem::max_severity.)
+    static constexpr uint64_t kSeverityBudget = uint64_t(1) << 20;
+    uint64_t sev_budget_ = 0;
+    // Overview strip: the highest severity per column of the data extent [ov_t0_, ov_t1_] (severity_columns),
+    // rebuilt when the data or the width changed, at most every max(250 ms, 20 x its cost).
+    std::vector<proto::Severity> ov_sev_;
+    int64_t ov_t0_ = 0, ov_t1_ = -1;
+    uint64_t ov_gen_ = ~0ull, ov_ns_ = 0, ov_cost_ns_ = 0, ov_offsets_ = 0;
+    // Warning / error counts as small chips ("3" on red, "12" on orange) ending at x_right, text line at y; returns
+    // their width (0 when there is nothing to show). dl == nullptr: only measures.
+    float draw_problem_chips(ImDrawList* dl, float x_right, float y, const ProblemCounts& c) const;
     // Tracks with flow points ("all flows in view"), refreshed at a bounded rate.
     std::vector<uint32_t> flow_tracks_;
     size_t flow_tracks_n_ = ~size_t(0), flow_tracks_pts_ = 0;

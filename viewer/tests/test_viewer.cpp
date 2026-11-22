@@ -923,8 +923,9 @@ TEST_CASE("settings file: format, parse, malformed lines, unknown keys") {
     // Names with the list's separator, the escape character, spaces, control characters and UTF-8.
     s.pinned_counters = {"sys.cpu", "a,b", "100%", " queue depth ", "tab\there", "\xe6\xb8\xac\xe8\xa9\xa6"};
     s.hidden_counters = {"sys.mem.rss"};
+    s.problems_errors_only = true;
     TimelineSettings r;
-    CHECK(parse_prefs(format_prefs(s), r) == 13);  // every field
+    CHECK(parse_prefs(format_prefs(s), r) == 15);  // every field
     CHECK(r == s);
     CHECK(format_prefs(s).find("pinned_counters=sys.cpu,a%2Cb,100%25,%20queue%20depth%20,tab%09here,") !=
           std::string::npos);
@@ -1027,4 +1028,271 @@ TEST_CASE("settings file: saves what the user changes, not the command line's va
     }
     CHECK_FALSE(fs::exists(fs::path(path) += ".tmp"));
     fs::remove_all(dir, ec);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Warnings and errors (severity)
+// ---------------------------------------------------------------------------------------------------------------
+namespace {
+
+// Two threads with 4 warnings and 4 errors of every kind, some sharing a time:
+//   main:   zone A [1000, 5000] warning (depth 0), zone B [1000, 2000] error (depth 1, same begin), zone C info,
+//           instant at 3000 warning, message at 3000 error
+//   worker: zone D [1000, 1500] warning (same time as A), zone E [8000, 9000] error, counter sample at 8500 warning,
+//           frame mark at 9500 error
+struct ProblemTrace {
+    TraceModel m;
+    uint32_t main = 0, worker = 0;
+    ProblemTrace() {
+        namespace P = svkt::proto;
+        using svkt::test::Builder;
+        const uint16_t warn = P::severity_to_flags(P::Severity::Warning);
+        const uint16_t err = P::severity_to_flags(P::Severity::Error);
+        const SourceId src = m.add_manual_source("problems");
+        Builder b;
+        b.hello(11, 1.0, "severity-domain");
+        b.clock(0, 0, 1700000000000000000ull);
+        b.clock(1000000, 1000000, 1700000000001000000ull);
+        b.str(1, "work");
+        b.str(2, "miss");
+        b.str(3, "queue");
+        b.str(4, "frames");
+        b.loc(1, 1);
+        b.track(1, P::TrackKind::Thread, "main", 1);
+        b.track(2, P::TrackKind::Thread, "worker", 2);
+        b.begin_events(1);
+        b.zone(1, 1, 1, 0, 1000, 2000, {}, {}, err);
+        b.zone(1, 0, 1, 0, 1000, 5000, {}, {}, warn);
+        b.instant(1, 1, 2, 3000, {}, {}, warn);
+        b.message(3000, "disk full", 0, 1, err);
+        b.message(6500, "all good", 0, 1);
+        b.zone(1, 0, 1, 0, 6000, 7000);
+        b.end_events();
+        b.begin_events(2);
+        b.zone(1, 0, 1, 0, 1000, 1500, {}, {}, warn);
+        b.zone(1, 0, 1, 0, 8000, 9000, {}, {}, err);
+        b.counter(3, 8500, 42.0, 0, warn);
+        b.frame(4, 9500, err);
+        b.end_events();
+        m.feed(src, 0, b.out.data(), b.out.size());
+        m.end_manual_source(src);
+        m.ingest_all();
+        main = m.find_track(0, 1)->index;
+        worker = m.find_track(0, 2)->index;
+    }
+};
+
+std::vector<SeverityItem> walk(const TraceModel& m, bool forward, svkt::proto::Severity min, uint32_t track = kNone) {
+    std::vector<SeverityItem> out;
+    SeverityItem cur = severity_time_cursor(forward ? kTimeMin + 1 : kTimeMax - 1);
+    for (int guard = 0; guard < 1000; ++guard) {
+        cur = step_severity(m, cur, forward, min, track);
+        if (!cur.valid()) break;
+        out.push_back(cur);
+    }
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("severity: next / previous problem visits every item once, in order, also at shared times") {
+    namespace P = svkt::proto;
+    ProblemTrace pt;
+    const TraceModel& m = pt.m;
+    REQUIRE(m.total_warnings() == 4);
+    REQUIRE(m.total_errors() == 4);
+    const auto fwd = walk(m, true, P::Severity::Warning);
+    REQUIRE(fwd.size() == 8);
+    for (size_t i = 1; i < fwd.size(); ++i) {
+        CHECK(fwd[i - 1].t_timeline <= fwd[i].t_timeline);
+        if (fwd[i - 1].t_timeline == fwd[i].t_timeline) CHECK(fwd[i - 1].track <= fwd[i].track);
+    }
+    // The three items at 1000 (A and B on main, D on worker), then the instant and the message at 3000.
+    CHECK(fwd[0].t_local == 1000);
+    CHECK(fwd[1].t_local == 1000);
+    CHECK(fwd[2].t_local == 1000);
+    CHECK(fwd[2].track == pt.worker);
+    CHECK(fwd[3].kind == ItemKind::Instant);
+    CHECK(fwd[4].kind == ItemKind::Message);
+    CHECK(fwd[5].kind == ItemKind::Zone);
+    CHECK(fwd[6].kind == ItemKind::Counter);
+    CHECK(fwd[7].kind == ItemKind::Frame);
+    // Backward: the same items in reverse.
+    auto bwd = walk(m, false, P::Severity::Warning);
+    std::reverse(bwd.begin(), bwd.end());
+    REQUIRE(bwd.size() == fwd.size());
+    for (size_t i = 0; i < fwd.size(); ++i) {
+        CAPTURE(i);
+        CHECK(bwd[i].kind == fwd[i].kind);
+        CHECK(bwd[i].track == fwd[i].track);
+        CHECK(bwd[i].t_timeline == fwd[i].t_timeline);
+        CHECK(bwd[i].zone == fwd[i].zone);
+    }
+    // Errors only; one track only.
+    const auto errors = walk(m, true, P::Severity::Error);
+    CHECK(errors.size() == 4);
+    for (const SeverityItem& it : errors) CHECK(it.severity == P::Severity::Error);
+    const auto on_worker = walk(m, true, P::Severity::Warning, pt.worker);
+    CHECK(on_worker.size() == 4);
+    for (const SeverityItem& it : on_worker) CHECK(it.track == pt.worker);
+    // From a zone that is no problem (C at 6000): the next one is E, the previous one the message.
+    const SeverityItem c = severity_item_of(m, ZoneRef{pt.main, 0, 6000});
+    REQUIRE(c.valid());
+    CHECK(c.severity == P::Severity::Info);
+    CHECK(step_severity(m, c, true, P::Severity::Warning).t_local == 8000);
+    CHECK(step_severity(m, c, false, P::Severity::Warning).kind == ItemKind::Message);
+    // A time cursor counts the items at that very time.
+    const int64_t t3000 = m.stream(0).to_timeline(3000);
+    CHECK(step_severity(m, severity_time_cursor(t3000), true, P::Severity::Warning).kind == ItemKind::Instant);
+    CHECK(step_severity(m, severity_time_cursor(t3000), false, P::Severity::Warning).kind == ItemKind::Message);
+}
+
+TEST_CASE("severity: Timeline::goto_problem selects zones, keeps other items current, counts problems") {
+    namespace P = svkt::proto;
+    ProblemTrace pt;
+    TraceModel& m = pt.m;
+    Timeline tl(m);
+    tl.set_view(m.stream(0).to_timeline(0), 10.0);  // (the view's start: where the first search begins)
+    CHECK(tl.problem_counts().warnings == 4);
+    CHECK(tl.problem_counts().errors == 4);
+    CHECK(tl.problem_counts(0).total() == 8);
+    CHECK(tl.problem_counts(5).total() == 0);
+    // Zones are selected.
+    REQUIRE(tl.goto_problem(true));
+    CHECK(tl.selected().valid());
+    CHECK(tl.selected().track == pt.main);
+    CHECK(tl.current_problem().kind == ItemKind::Zone);
+    REQUIRE(tl.goto_problem(true));
+    REQUIRE(tl.goto_problem(true));
+    CHECK(tl.selected() == ZoneRef{pt.worker, 0, 1000});
+    // Another kind: no zone selected, the item is current.
+    REQUIRE(tl.goto_problem(true));
+    CHECK_FALSE(tl.selected().valid());
+    CHECK(tl.current_problem().kind == ItemKind::Instant);
+    REQUIRE(tl.goto_problem(true));
+    CHECK(tl.current_problem().kind == ItemKind::Message);
+    // Errors only: from the message to E, then the frame, then nothing more (the current item stays).
+    tl.settings.problems_errors_only = true;
+    REQUIRE(tl.goto_problem(true));
+    CHECK(tl.selected() == ZoneRef{pt.worker, 0, 8000});
+    REQUIRE(tl.goto_problem(true));
+    CHECK(tl.current_problem().kind == ItemKind::Frame);
+    CHECK_FALSE(tl.goto_problem(true));
+    CHECK(tl.current_problem().kind == ItemKind::Frame);
+    // This track only (the frame's: worker): back to E, then D, skipping main's message and zones.
+    tl.settings.problems_errors_only = false;
+    tl.settings.problems_this_track = true;
+    REQUIRE(tl.goto_problem(false));
+    CHECK(tl.current_problem().kind == ItemKind::Counter);
+    REQUIRE(tl.goto_problem(false));
+    CHECK(tl.selected() == ZoneRef{pt.worker, 0, 8000});
+    REQUIRE(tl.goto_problem(false));
+    CHECK(tl.selected() == ZoneRef{pt.worker, 0, 1000});
+    CHECK_FALSE(tl.goto_problem(false));
+    // A zone selected some other way is the starting point; clearing the selection forgets the problem item.
+    tl.settings.problems_this_track = false;
+    tl.select(ZoneRef{pt.main, 0, 6000}, false);
+    CHECK_FALSE(tl.current_problem().valid());
+    REQUIRE(tl.goto_problem(true));
+    CHECK(tl.selected() == ZoneRef{pt.worker, 0, 8000});
+    tl.clear_selection();
+    CHECK_FALSE(tl.current_problem().valid());
+}
+
+TEST_CASE("severity: find job and message index filter by severity") {
+    namespace P = svkt::proto;
+    ProblemTrace pt;
+    FindJob fj;
+    auto run = [&](const std::string& q, P::Severity min) {
+        fj.start(pt.m, q, false, false, FindJob::Keep::Earliest, false, {}, min);
+        while (fj.running() && !fj.advance(pt.m, 0.0)) {
+        }
+    };
+    run("", P::Severity::Info);  // nothing asked
+    CHECK_FALSE(fj.active());
+    CHECK(fj.total_matches() == 0);
+    run("", P::Severity::Warning);  // the severity filter alone: every such zone
+    CHECK(fj.active());
+    CHECK(fj.total_matches() == 4);
+    for (const FindHit& h : fj.hits()) CHECK(is_problem(h.severity));
+    run("", P::Severity::Error);
+    CHECK(fj.total_matches() == 2);
+    run("work", P::Severity::Info);  // all five zones are named "work"
+    CHECK(fj.total_matches() == 5);
+    run("work", P::Severity::Error);
+    CHECK(fj.total_matches() == 2);
+    run("nothing", P::Severity::Warning);
+    CHECK(fj.total_matches() == 0);
+
+    MessageIndex mi;
+    auto rows = [&](P::Severity min) {
+        mi.set_filter("", 0, min);
+        for (int i = 0; i < 1000; ++i) {
+            mi.update(pt.m, 1.0, 0);
+            if (!mi.building()) break;
+        }
+        return mi.rows().size();
+    };
+    CHECK(rows(P::Severity::Info) == 2);
+    CHECK(rows(P::Severity::Warning) == 1);
+    CHECK(rows(P::Severity::Error) == 1);
+    CHECK(rows(P::Severity::Info) == 2);
+}
+
+TEST_CASE("severity: synthetic data has deterministic warnings and errors of every kind") {
+    namespace P = svkt::proto;
+    SynthOptions so;
+    so.zones = 120000;
+    Loaded a, b;
+    load_synth(a, so);
+    load_synth(b, so);
+    CHECK(a.m.total_warnings() > 0);
+    CHECK(a.m.total_errors() > 0);
+    CHECK(a.m.total_warnings() == b.m.total_warnings());  // deterministic
+    CHECK(a.m.total_errors() == b.m.total_errors());
+    // Every kind the generator marks.
+    std::set<int> kinds;
+    for (const SeverityItem& it : a.m.severity_items(kTimeMin, kTimeMax, P::Severity::Warning, kNone, 1000000))
+        kinds.insert(int(it.kind) * 4 + int(it.severity));
+    for (const auto& [kind, sev] :
+         {std::pair(ItemKind::Zone, P::Severity::Warning), std::pair(ItemKind::Zone, P::Severity::Error),
+          std::pair(ItemKind::Instant, P::Severity::Warning), std::pair(ItemKind::Message, P::Severity::Warning),
+          std::pair(ItemKind::Message, P::Severity::Error), std::pair(ItemKind::Counter, P::Severity::Warning),
+          std::pair(ItemKind::Frame, P::Severity::Error)}) {
+        CAPTURE(int(kind));
+        CAPTURE(int(sev));
+        CHECK(kinds.count(int(kind) * 4 + int(sev)) == 1);
+    }
+    // Fibers have warnings too.
+    bool fiber_warning = false;
+    for (const auto& t : a.m.tracks())
+        if (t->is_fiber() && t->warning_count() > 0) fiber_warning = true;
+    CHECK(fiber_warning);
+    // The warnings and errors are extra flags only: the data is otherwise the generator's usual (the same zones).
+    CHECK(a.zones == b.zones);
+    CHECK(a.m.total_zones() == a.zones + a.slices);
+}
+
+TEST_CASE("severity: overview columns and cluster scans find every problem") {
+    namespace P = svkt::proto;
+    ProblemTrace pt;
+    const TraceModel& m = pt.m;
+    // 10 columns over local [0, 9999]: 1000 ns each (at a timeline time near 1.7e18: the widths must be exact there).
+    const int64_t o = m.stream(0).to_timeline(0);
+    const auto cols = severity_columns(m, o, o + 9999, 10);
+    REQUIRE(cols.size() == 10);
+    const P::Severity I = P::Severity::Info, W = P::Severity::Warning, E = P::Severity::Error;
+    const std::vector<P::Severity> expect{I, E, I, E, I, I, I, I, E, E};
+    CHECK(cols == expect);
+    // A single column holds the worst of all.
+    CHECK(severity_columns(m, o, o + 9999, 1) == std::vector<P::Severity>{E});
+    CHECK(severity_columns(m, o, o + 999, 4) == std::vector<P::Severity>{I, I, I, I});
+    // Cluster scans: the instant at 3000 is a warning; the budget bounds the scan.
+    uint64_t budget = 100;
+    const Track& main = m.track(pt.main);
+    CHECK(series_max_severity(main.instants(), 0, 10000, budget) == W);
+    CHECK(series_max_severity(main.instants(), 3001, 10000, budget) == I);
+    uint64_t none = 0;
+    CHECK(series_max_severity(main.instants(), 0, 10000, none) == I);
+    CHECK(series_max_severity(m.stream(0).messages(), 0, 10000, budget) == E);
 }

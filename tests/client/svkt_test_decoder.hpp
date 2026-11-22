@@ -19,6 +19,10 @@ namespace svkt_test {
 
 using svkt::proto::Reader;
 
+// Severity of a record (PROTOCOL 5.1: bits 4-5 of the record flags; 0 Info, 1 Warning, 2 Error, 3
+// reserved). Decoded here from the raw bits, independently of protocol.hpp's helpers.
+inline uint8_t severity_of(uint16_t flags) { return static_cast<uint8_t>((flags >> 4) & 3u); }
+
 struct Arg {
     uint32_t key = 0;
     uint8_t type = 0;
@@ -32,7 +36,7 @@ struct FlowPt {
 };
 struct Zone {
     uint64_t track = 0;
-    uint8_t level = 0;
+    uint8_t level = 0, severity = 0;
     uint16_t depth = 0, flags = 0;
     uint32_t loc = 0, name_id = 0;
     uint64_t t0 = 0, t1 = 0;
@@ -41,7 +45,7 @@ struct Zone {
 };
 struct Instant {
     uint64_t track = 0;
-    uint8_t level = 0;
+    uint8_t level = 0, severity = 0;
     uint16_t flags = 0;
     uint32_t loc = 0, name_id = 0;
     uint64_t t = 0;
@@ -50,7 +54,7 @@ struct Instant {
 };
 struct Counter {
     uint64_t track = 0;
-    uint8_t level = 0;
+    uint8_t level = 0, severity = 0;
     uint16_t flags = 0;
     uint32_t loc = 0, name_id = 0;
     uint64_t t = 0;
@@ -58,7 +62,7 @@ struct Counter {
 };
 struct Message {
     uint64_t track = 0;
-    uint8_t level = 0;
+    uint8_t level = 0, severity = 0;
     uint16_t flags = 0;
     uint32_t loc = 0, color = 0;
     uint64_t t = 0;
@@ -66,14 +70,14 @@ struct Message {
 };
 struct Frame {
     uint64_t track = 0;
-    uint8_t level = 0;
+    uint8_t level = 0, severity = 0;
     uint16_t flags = 0;
     uint32_t loc = 0, name_id = 0;
     uint64_t t = 0;
 };
 struct FlowRec {
     uint64_t track = 0;
-    uint8_t phase = 0, level = 0;
+    uint8_t phase = 0, level = 0, severity = 0;
     uint16_t flags = 0, depth = 0;
     uint64_t id = 0;
     uint32_t name_id = 0;
@@ -234,6 +238,12 @@ inline void check_loc(File& f, uint32_t loc) {
 inline void check_str(File& f, uint32_t id) {
     if (id && !f.strings.count(id)) ++f.undefined_refs;
 }
+// The C++ client never sends the reserved severity 3.
+inline uint8_t read_severity(File& f, uint16_t flags) {
+    const uint8_t s = severity_of(flags);
+    if (s == 3) f.errors.push_back("reserved severity 3 in record flags");
+    return s;
+}
 
 inline void decode_events(File& f, Reader& m) {
     uint64_t track = m.u64();
@@ -256,6 +266,7 @@ inline void decode_events(File& f, Reader& m) {
                 z.level = b.u8();
                 z.depth = b.u16();
                 z.flags = b.u16();
+                z.severity = read_severity(f, z.flags);
                 z.loc = b.u32();
                 z.name_id = b.u32();
                 z.t0 = b.u64();
@@ -272,6 +283,7 @@ inline void decode_events(File& f, Reader& m) {
                 z.track = track;
                 z.level = b.u8();
                 z.flags = b.u16();
+                z.severity = read_severity(f, z.flags);
                 z.loc = b.u32();
                 z.name_id = b.u32();
                 z.t = b.u64();
@@ -287,6 +299,7 @@ inline void decode_events(File& f, Reader& m) {
                 c.track = track;
                 c.level = b.u8();
                 c.flags = b.u16();
+                c.severity = read_severity(f, c.flags);
                 c.loc = b.u32();
                 c.name_id = b.u32();
                 c.t = b.u64();
@@ -301,6 +314,7 @@ inline void decode_events(File& f, Reader& m) {
                 msg.track = track;
                 msg.level = b.u8();
                 msg.flags = b.u16();
+                msg.severity = read_severity(f, msg.flags);
                 msg.loc = b.u32();
                 msg.color = b.u32();
                 msg.t = b.u64();
@@ -314,6 +328,7 @@ inline void decode_events(File& f, Reader& m) {
                 fr.track = track;
                 fr.level = b.u8();
                 fr.flags = b.u16();
+                fr.severity = read_severity(f, fr.flags);
                 fr.loc = b.u32();
                 fr.name_id = b.u32();
                 fr.t = b.u64();
@@ -327,6 +342,7 @@ inline void decode_events(File& f, Reader& m) {
                 fl.phase = b.u8();
                 fl.level = b.u8();
                 fl.flags = b.u16();
+                fl.severity = read_severity(f, fl.flags);
                 fl.depth = b.u16();
                 fl.id = b.u64();
                 fl.name_id = b.u32();

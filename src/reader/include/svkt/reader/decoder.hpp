@@ -165,9 +165,14 @@ private:
 // ---------------------------------------------------------------------------------------------------------------
 // Event records (inside Events).  Times are raw producer ticks.
 // ---------------------------------------------------------------------------------------------------------------
+// Severity of a record's wire flags (bits 4-5, PROTOCOL 5.1). The reserved value 3 reads as Error.
+constexpr proto::Severity record_severity(uint16_t flags) { return proto::severity_from_flags(flags); }
+
+// `flags` are the raw wire flags; `severity` is decoded from them (record_severity) for every kind that has flags.
 struct ZoneRec {
     uint8_t level = 0;
     uint16_t depth = 0, flags = 0;
+    proto::Severity severity = proto::Severity::Info;
     uint32_t loc_id = 0, name_id = 0;
     uint64_t t_begin = 0, t_end = 0;
     FlowsView flows;
@@ -176,6 +181,7 @@ struct ZoneRec {
 struct InstantRec {
     uint8_t level = 0;
     uint16_t flags = 0;
+    proto::Severity severity = proto::Severity::Info;
     uint32_t loc_id = 0, name_id = 0;
     uint64_t t = 0;
     FlowsView flows;
@@ -184,6 +190,7 @@ struct InstantRec {
 struct CounterRec {
     uint8_t level = 0;
     uint16_t flags = 0;
+    proto::Severity severity = proto::Severity::Info;
     uint32_t loc_id = 0, name_id = 0;
     uint64_t t = 0;
     double value = 0;
@@ -191,6 +198,7 @@ struct CounterRec {
 struct MessageRec {
     uint8_t level = 0;
     uint16_t flags = 0;
+    proto::Severity severity = proto::Severity::Info;
     uint32_t loc_id = 0, color = 0;
     uint64_t t = 0;
     std::string_view text;
@@ -198,12 +206,14 @@ struct MessageRec {
 struct FrameRec {
     uint8_t level = 0;
     uint16_t flags = 0;
+    proto::Severity severity = proto::Severity::Info;
     uint32_t loc_id = 0, name_id = 0;
     uint64_t t = 0;
 };
 struct FlowRec {
     uint8_t phase = 0, level = 0;
     uint16_t flags = 0, depth = 0;
+    proto::Severity severity = proto::Severity::Info;
     uint64_t flow_id = 0;
     uint32_t name_id = 0;
     uint64_t t = 0;

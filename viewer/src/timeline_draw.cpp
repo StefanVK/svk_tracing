@@ -59,6 +59,22 @@ void text_at(ImDrawList* dl, float x, float y, ImU32 col, std::string_view s) {
     dl->AddText(ImVec2(x, y), col, s.data(), s.data() + s.size());
 }
 
+// A warning / error band ("caution tape"): diagonal stripes of the severity colour on black over [x0, x1] x [y0, y1],
+// drawn only where visible (clip_x0 .. clip_x1). Unlike a tint it reads the same on zones of any colour (red ones
+// too).
+void caution_band(ImDrawList* dl, float x0, float x1, float y0, float y1, uint32_t rgb, float clip_x0, float clip_x1) {
+    const float a = std::max(x0, clip_x0 - 2), b = std::min(x1, clip_x1 + 2);
+    if (b <= a || y1 <= y0) return;
+    dl->PushClipRect(ImVec2(a, y0), ImVec2(b, y1), true);
+    dl->AddRectFilled(ImVec2(a, y0), ImVec2(b, y1), IM_COL32(18, 16, 16, 255));
+    const float h = y1 - y0, period = std::max(6.0f, h * 1.6f), w = period * 0.5f;
+    const ImU32 col = col32(rgb);
+    // Stripes on a fixed grid (in screen x) so they do not crawl as zones are clipped differently.
+    for (float x = std::floor((a - h) / period) * period; x < b; x += period)
+        dl->AddQuadFilled(ImVec2(x, y1), ImVec2(x + w, y1), ImVec2(x + w + h, y0), ImVec2(x + h, y0), col);
+    dl->PopClipRect();
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -84,6 +100,8 @@ void Timeline::draw(const ImVec2& size) {
     hover_ = Hover{};
     stats_ = DrawStats{};
     slices_drawn_.clear();
+    sev_budget_ = kSeverityBudget;
+    update_problem_counts();
     // Highlight animation: one brightness wave (0 -> 1 -> 0 every kGlowPeriodNs) that everything selected or hovered
     // follows in step.
     glow_ = 0.5f;  // (steady, when animation is off: the colours themselves)
@@ -684,6 +702,36 @@ void Timeline::draw_overview(ImDrawList* dl, const ImVec2& p0, float w, float h)
                           ImVec2(ox(s.to_timeline(s.last_ns())) + 1, y + std::max(1.0f, lh - 1)),
                           col32(stream_color(static_cast<uint32_t>(i)), 150));
     }
+    // Warnings and errors over the whole data extent (severity_columns, one column per 2 px), rebuilt when the data,
+    // the alignment or the width changed, at a bounded rate.
+    {
+        const int64_t d0 = m_.timeline_first(), d1 = m_.timeline_last();
+        const uint32_t cols = uint32_t(std::max(1.0f, std::floor(w / 2)));
+        uint64_t offsets = 1469598103934665603ull;
+        for (const auto& sp : m_.streams()) offsets = (offsets ^ uint64_t(sp->display_offset())) * 1099511628211ull;
+        const uint64_t now = monotonic_ns();
+        const bool changed = m_.data_generation() != ov_gen_ || d0 != ov_t0_ || d1 != ov_t1_ || offsets != ov_offsets_;
+        if (cols != ov_sev_.size() || (changed && now - ov_ns_ >= std::max<uint64_t>(250000000ull, ov_cost_ns_ * 20))) {
+            const bool any = problem_counts().total() > 0;
+            ov_sev_ = any ? severity_columns(m_, d0, d1, cols) : std::vector<proto::Severity>(cols);
+            ov_gen_ = m_.data_generation();
+            ov_t0_ = d0;
+            ov_t1_ = d1;
+            ov_offsets_ = offsets;
+            ov_ns_ = monotonic_ns();
+            ov_cost_ns_ = ov_ns_ - now;
+        }
+        const double cw = (span_ns(ov_t0_, ov_t1_) + 1.0) / double(std::max<size_t>(1, ov_sev_.size()));
+        // Errors over the full height, warnings over the lower half (many warnings must not hide the errors).
+        for (size_t c = 0; c < ov_sev_.size(); ++c) {
+            if (!is_problem(ov_sev_[c])) continue;
+            const float xa = ox(add_ns(ov_t0_, double(c) * cw));
+            const float xb = std::max(xa + 2, ox(add_ns(ov_t0_, double(c + 1) * cw)));
+            const bool error = ov_sev_[c] == proto::Severity::Error;
+            dl->AddRectFilled(ImVec2(xa, error ? p0.y : p0.y + std::round(h * 0.5f)), ImVec2(xb, p0.y + h),
+                              col32(severity_rgb(ov_sev_[c]), 235));
+        }
+    }
     const float va = ox(start_), vb = ox(view_end());
     dl->AddRectFilled(ImVec2(va, p0.y), ImVec2(std::max(vb, va + 2), p0.y + h), IM_COL32(255, 255, 255, 40));
     dl->AddRect(ImVec2(va, p0.y), ImVec2(std::max(vb, va + 2), p0.y + h), IM_COL32(255, 255, 255, 160));
@@ -698,12 +746,43 @@ void Timeline::draw_overview(ImDrawList* dl, const ImVec2& p0, float w, float h)
         follow_live = false;
         animating_ = false;
     }
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Overview: click or drag to move the view");
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip(ov_sev_.empty() || problem_counts().total() == 0
+                              ? "Overview: click or drag to move the view"
+                              : "Overview: click or drag to move the view.\n"
+                                "Marks: where the trace has errors (red) and warnings (orange).\n"
+                                "E / Shift+E: next / previous problem.");
 }
 
 // ---------------------------------------------------------------------------------------------------------------
 // Row labels (left column)
 // ---------------------------------------------------------------------------------------------------------------
+float Timeline::draw_problem_chips(ImDrawList* dl, float x_right, float y, const ProblemCounts& c) const {
+    if (c.total() == 0) return 0;
+    const float fs = ImGui::GetFontSize();
+    ImFont* font = ImGui::GetFont();
+    const float ts = std::round(fs * 0.78f), h = std::round(fs * 0.92f), gap = std::round(fs * 0.25f);
+    const float cy = y + fs * 0.5f;
+    float x = x_right;
+    // Right to left: warnings, then errors (read as "errors, warnings").
+    const std::pair<uint64_t, proto::Severity> parts[] = {{c.warnings, proto::Severity::Warning},
+                                                          {c.errors, proto::Severity::Error}};
+    for (const auto& [n, sev] : parts) {
+        if (!n) continue;
+        const std::string txt = format_count(n);
+        const ImVec2 tsz = font->CalcTextSizeA(ts, FLT_MAX, 0.0f, txt.c_str());
+        const float cw = std::round(tsz.x + fs * 0.55f);
+        if (dl) {
+            const ImVec2 a(std::round(x - cw), std::round(cy - h * 0.5f));
+            dl->AddRectFilled(a, ImVec2(std::round(x), a.y + h), col32(severity_rgb(sev)), h * 0.3f);
+            dl->AddText(font, ts, ImVec2(std::round(a.x + (cw - tsz.x) * 0.5f), std::round(cy - tsz.y * 0.5f)),
+                        IM_COL32(28, 18, 14, 255), txt.c_str());
+        }
+        x -= cw + gap;
+    }
+    return x_right - x - gap;
+}
+
 void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, float w) {
     const float fs = ImGui::GetFontSize();
     const Stream& s = m_.stream(r.stream);
@@ -806,6 +885,14 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
             text_at(dl, x0 + 10 + fs * 0.8f, ty, IM_COL32(255, 255, 255, 255), name);
             const float nw = ImGui::CalcTextSize(name.data(), name.data() + name.size()).x;
             text_at(dl, x0 + 10 + fs * 0.8f + nw, ty, kDimText, pid);
+            // Warnings and errors of the process (on a plate where the name runs under them).
+            const ProblemCounts probs = problem_counts(r.stream);
+            if (const float chips_w = draw_problem_chips(nullptr, 0, 0, probs); chips_w > 0) {
+                if (x0 + 10 + fs * 0.8f + nw + ImGui::CalcTextSize(pid).x + 6 > x0 + w - 6 - chips_w)
+                    dl->AddRectFilled(ImVec2(x0 + w - 10 - chips_w, ty - 1), ImVec2(x0 + w - 2, ty + fs + 1),
+                                      col32(scale_rgb(pc, 0.35f), 255), 3.0f);
+                draw_problem_chips(dl, x0 + w - 6, ty, probs);
+            }
             if (button("proc", r.stream, r.h)) g.collapsed = !g.collapsed;
             const bool hovered = ImGui::IsItemHovered();
             ImGui::PushID(static_cast<int>(r.stream));
@@ -889,7 +976,19 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
                       " rows  " + cnt;
             const float cw = ImGui::CalcTextSize(cnt.c_str()).x;
             const float nw = ImGui::CalcTextSize(name.c_str()).x;
-            if (name_x + nw + cw + 12 < w) text_at(dl, x0 + w - cw - 6, ty, kDimText, cnt);
+            // Warnings and errors of the track: chips at the right end (over the end of a long name, on a plate),
+            // the zone count left of them when there is room.
+            const ProblemCounts pc{t.warning_count(), t.error_count()};
+            const float chips_w = draw_problem_chips(nullptr, 0, 0, pc);
+            const float room = w - 6 - name_x - nw - 6;  // right of the name
+            if (chips_w > 0) {
+                if (chips_w > room)
+                    dl->AddRectFilled(ImVec2(x0 + w - 10 - chips_w, y + 1), ImVec2(x0 + w - 2, y + r.h - 1),
+                                      IM_COL32(32, 33, 40, 235), 3.0f);
+                draw_problem_chips(dl, x0 + w - 6, ty, pc);
+            }
+            const float used = chips_w > 0 ? chips_w + 6 : 0;
+            if (used + cw + 6 < room) text_at(dl, x0 + w - 6 - used - cw, ty, kDimText, cnt);
             if (button("trk", r.track, r.h)) {
                 track_collapsed_[r.track] = open ? 1 : 0;
                 layout_dirty_ = true;
@@ -930,6 +1029,13 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
                 if (r.lane == 1) ImGui::TextDisabled("in the arranged section (process: %s)", s.display_name().c_str());
                 ImGui::Text("%s zones, max depth %zu, %zu overflow rows", format_count(t.zone_count()).c_str(),
                             t.lanes().size(), t.overflow_lanes().size());
+                if (pc.total() > 0) {
+                    ImGui::TextColored(
+                        severity_col4(t.error_count() ? proto::Severity::Error : proto::Severity::Warning), "%s",
+                        problem_counts_text(t.warning_count(), t.error_count()).c_str());
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("(E / Shift+E: next / previous problem)");
+                }
                 if (!t.instants().empty()) ImGui::Text("%s instants", format_count(t.instants().size()).c_str());
                 if (!t.open_zones().empty()) {
                     const auto& oz = t.open_zones();
@@ -1364,24 +1470,35 @@ void Timeline::draw_proc_header(ImDrawList* dl, const Row& r, float y) {
     const int64_t off = s.display_offset();
     const int64_t l0 = sat_sub(start_, off), l1 = sat_sub(view_end(), off);
     const ImVec2 mp(mouse_x_, mouse_y_);
-    s.messages().for_each_cluster(l0, l1, std::max<int64_t>(1, sat_llround(npp_ * 6)),
-                                  [&](const LogMessage& m0, int64_t tf, int64_t tl, uint64_t count) {
-                                      const float xa = x_of(sat_add(tf, off)), xb = x_of(sat_add(tl, off));
-                                      const float xm = (xa + xb) * 0.5f;
-                                      const uint32_t c = m0.color ? m0.color : level_color(m0.level);
-                                      const float sz = std::min(count > 1 ? 5.0f : 4.0f, (band1 - band0) * 0.7f);
-                                      dl->AddTriangleFilled(ImVec2(xm - sz, band0), ImVec2(xm + sz, band0),
-                                                            ImVec2(xm, band1), col32(c));
-                                      if (in_rect(mp, xm - sz - 1, band0 - 1, xm + sz + 1, band1 + 3)) {
-                                          hover_ = Hover{};
-                                          hover_.kind = count > 1 ? Hover::Kind::Messages : Hover::Kind::Message;
-                                          hover_.stream = r.stream;
-                                          hover_.message = m0;
-                                          hover_.count = count;
-                                          hover_.t0 = sat_add(tf, off);
-                                          hover_.t1 = sat_add(tl, off);
-                                      }
-                                  });
+    // Warnings and errors: the marker in their colour, larger and outlined; a cluster shows the worst of its messages.
+    const bool problems = problem_counts(r.stream).total() > 0;
+    s.messages().for_each_cluster(
+        l0, l1, std::max<int64_t>(1, sat_llround(npp_ * 6)),
+        [&](const LogMessage& m0, int64_t tf, int64_t tl, uint64_t count) {
+            const float xa = x_of(sat_add(tf, off)), xb = x_of(sat_add(tl, off));
+            const float xm = (xa + xb) * 0.5f;
+            proto::Severity sev = m0.severity();
+            if (problems && count > 1 && sev != proto::Severity::Error)
+                sev = max_severity(sev, series_max_severity(s.messages(), tf, tl, sev_budget_));
+            const bool problem = is_problem(sev);
+            const uint32_t c = problem ? severity_rgb(sev) : m0.color ? m0.color : level_color(m0.level);
+            float sz = std::min(count > 1 ? 5.0f : 4.0f, (band1 - band0) * 0.7f);
+            if (problem) sz = std::max(sz, std::min(6.5f, (band1 - band0) * 0.95f));
+            const ImVec2 a(xm - sz, band0), b(xm + sz, band0),
+                tip(xm, problem ? std::min(band0 + sz * 1.6f, band1 + 2) : band1);
+            dl->AddTriangleFilled(a, b, tip, col32(c));
+            if (problem) dl->AddTriangle(a, b, tip, IM_COL32(20, 20, 24, 230), 1.0f);
+            if (in_rect(mp, xm - sz - 1, band0 - 1, xm + sz + 1, std::max(band1, tip.y) + 3)) {
+                hover_ = Hover{};
+                hover_.kind = count > 1 ? Hover::Kind::Messages : Hover::Kind::Message;
+                hover_.stream = r.stream;
+                hover_.message = m0;
+                hover_.count = count;
+                hover_.t0 = sat_add(tf, off);
+                hover_.t1 = sat_add(tl, off);
+                hover_.severity = sev;
+            }
+        });
     if (hover_.kind != Hover::Kind::Message && hover_.kind != Hover::Kind::Messages &&
         in_rect(mp, area_x0_, y, x1, y + r.h)) {
         hover_ = Hover{};
@@ -1419,7 +1536,11 @@ void Timeline::draw_frame_set(ImDrawList* dl, const Row& r, float y) {
         if (cl[i].count == 1 && i + 1 < cl.size()) {
             const float xb = x_of(sat_add(cl[i + 1].t0, off));
             const uint64_t idx = fset.marks.lower_bound_index(cl[i].t0);
-            const ImU32 band = (idx & 1) ? IM_COL32(200, 170, 90, 50) : IM_COL32(200, 170, 90, 22);
+            // A frame marked with a warning / error (the mark that begins it): its band in that colour.
+            const proto::Severity sev = idx < fset.marks.size() ? fset.marks[idx].severity() : proto::Severity::Info;
+            const ImU32 band = is_problem(sev) ? col32(severity_rgb(sev), 110)
+                               : (idx & 1)     ? IM_COL32(200, 170, 90, 50)
+                                               : IM_COL32(200, 170, 90, 22);
             dl->AddRectFilled(ImVec2(xa, y + 1), ImVec2(xb, y + r.h - 1), band);
             const int64_t dur = sat_sub(cl[i + 1].t0, cl[i].t0);
             if (xb - xa > fs * 3) {
@@ -1440,6 +1561,7 @@ void Timeline::draw_frame_set(ImDrawList* dl, const Row& r, float y) {
                 hover_.count = idx;
                 hover_.t0 = sat_add(cl[i].t0, off);
                 hover_.t1 = sat_add(cl[i + 1].t0, off);
+                hover_.severity = sev;
             }
         } else if (cl[i].count > 1) {
             const float xb = x_of(sat_add(cl[i].t1, off));
@@ -1463,8 +1585,9 @@ void Timeline::draw_track_header(ImDrawList* dl, const Row& r, float y) {
         const int64_t l0 = sat_sub(start_, off), l1 = sat_sub(view_end(), off);
         t.lanes()[0].for_each_lod(l0, l1, std::max<int64_t>(1, sat_llround(npp_ * 2)), [&](const LodItem& it) {
             const float xa = x_of(sat_add(it.begin, off)), xb = std::max(x_of(sat_add(it.end, off)), xa + 1);
+            const proto::Severity sev = severity_of_byte(it.max_severity);  // (depth 0 only)
             dl->AddRectFilled(ImVec2(xa, y + r.h - hh - 1), ImVec2(xb, y + r.h - 1),
-                              col32(m_.zone_color(*it.zone), 140));
+                              is_problem(sev) ? col32(severity_rgb(sev)) : col32(m_.zone_color(*it.zone), 140));
         });
     }
     // Instants (clustered).
@@ -1472,40 +1595,72 @@ void Timeline::draw_track_header(ImDrawList* dl, const Row& r, float y) {
     const int64_t l0 = sat_sub(start_, off), l1 = sat_sub(view_end(), off);
     const ImVec2 mp(mouse_x_, mouse_y_);
     const float cy = y + r.h * 0.5f;
-    t.instants().for_each_cluster(l0, l1, std::max<int64_t>(1, sat_llround(npp_ * 10)),
-                                  [&](const Instant& i0, int64_t tf, int64_t tl, uint64_t count) {
-                                      const float xa = x_of(sat_add(tf, off)), xb = x_of(sat_add(tl, off));
-                                      const float xm = count > 1 ? (xa + xb) * 0.5f : xa;
-                                      const float sz = count > 1 ? r.h * 0.3f : r.h * 0.24f;
-                                      const uint32_t c = hash_color(name_hash(instant_name(m_, i0)), 0.5, 1.0);
-                                      dl->AddQuadFilled(ImVec2(xm, cy - sz), ImVec2(xm + sz, cy), ImVec2(xm, cy + sz),
-                                                        ImVec2(xm - sz, cy), col32(c, count > 1 ? 255 : 230));
-                                      if (count > 1)
-                                          dl->AddQuad(ImVec2(xm, cy - sz), ImVec2(xm + sz, cy), ImVec2(xm, cy + sz),
-                                                      ImVec2(xm - sz, cy), IM_COL32(255, 255, 255, 160));
-                                      ++stats_.items;
-                                      if (in_rect(mp, xm - sz - 1, y, xm + sz + 1, y + r.h)) {
-                                          hover_ = Hover{};
-                                          hover_.kind = count > 1 ? Hover::Kind::Instants : Hover::Kind::Instant;
-                                          hover_.stream = t.stream;
-                                          hover_.track = r.track;
-                                          hover_.instant = i0;
-                                          hover_.count = count;
-                                          hover_.t0 = sat_add(tf, off);
-                                          hover_.t1 = sat_add(tl, off);
-                                      }
-                                  });
+    // Warnings and errors: a triangle in their colour instead of the diamond (a cluster shows the worst of its
+    // instants).
+    const bool problems = t.warning_count() + t.error_count() > 0;
+    t.instants().for_each_cluster(
+        l0, l1, std::max<int64_t>(1, sat_llround(npp_ * 10)),
+        [&](const Instant& i0, int64_t tf, int64_t tl, uint64_t count) {
+            const float xa = x_of(sat_add(tf, off)), xb = x_of(sat_add(tl, off));
+            const float xm = count > 1 ? (xa + xb) * 0.5f : xa;
+            float sz = count > 1 ? r.h * 0.3f : r.h * 0.24f;
+            proto::Severity sev = i0.severity();
+            if (problems && count > 1 && sev != proto::Severity::Error)
+                sev = max_severity(sev, series_max_severity(t.instants(), tf, tl, sev_budget_));
+            if (is_problem(sev)) {
+                sz = r.h * 0.4f;
+                const ImVec2 a(xm, cy - sz), b(xm + sz * 1.05f, cy + sz * 0.8f), c(xm - sz * 1.05f, cy + sz * 0.8f);
+                dl->AddTriangleFilled(a, b, c, col32(severity_rgb(sev)));
+                dl->AddTriangle(a, b, c, count > 1 ? IM_COL32(255, 255, 255, 200) : IM_COL32(20, 20, 24, 230), 1.0f);
+            } else {
+                const uint32_t c = hash_color(name_hash(instant_name(m_, i0)), 0.5, 1.0);
+                dl->AddQuadFilled(ImVec2(xm, cy - sz), ImVec2(xm + sz, cy), ImVec2(xm, cy + sz), ImVec2(xm - sz, cy),
+                                  col32(c, count > 1 ? 255 : 230));
+                if (count > 1)
+                    dl->AddQuad(ImVec2(xm, cy - sz), ImVec2(xm + sz, cy), ImVec2(xm, cy + sz), ImVec2(xm - sz, cy),
+                                IM_COL32(255, 255, 255, 160));
+            }
+            ++stats_.items;
+            if (in_rect(mp, xm - sz - 1, y, xm + sz + 1, y + r.h)) {
+                hover_ = Hover{};
+                hover_.kind = count > 1 ? Hover::Kind::Instants : Hover::Kind::Instant;
+                hover_.stream = t.stream;
+                hover_.track = r.track;
+                hover_.instant = i0;
+                hover_.count = count;
+                hover_.t0 = sat_add(tf, off);
+                hover_.t1 = sat_add(tl, off);
+                hover_.severity = sev;
+            }
+        });
 }
 
 void Timeline::draw_zone_box(ImDrawList* dl, const Zone& z, uint32_t track, int32_t lane_id, float xa, float xb,
                              float y, bool open_zone) {
     const float fs = ImGui::GetFontSize();
     const bool fiber = (z.flags & zflags::FiberSlice) != 0;
-    const uint32_t rgb = m_.zone_color(z);
+    // Warnings and errors: the fill tinted towards their colour, an outline in it and a striped band along the bottom
+    // (caution_band: it shows on zones of any colour); a zone too narrow for that is a bar of the colour between dark
+    // edges.
+    const proto::Severity sev = z.severity();
+    const bool problem = is_problem(sev) && !fiber;
+    const uint32_t sev_rgb = severity_rgb(sev);
+    const uint32_t rgb =
+        problem ? mix_rgb(m_.zone_color(z), sev_rgb, sev == proto::Severity::Error ? 0.45f : 0.3f) : m_.zone_color(z);
     const float y0 = y + 1, y1 = y + lane_h_ - 1;
     const float ax1 = area_x0_ + area_w_;
     if (xb - xa < 1) xb = xa + 1;
-    if (open_zone) {
+    if (problem) {
+        if (xb - xa < 5) {
+            dl->AddRectFilled(ImVec2(xa - 1, y0), ImVec2(xb + 1, y1), IM_COL32(18, 16, 16, 255));
+            dl->AddRectFilled(ImVec2(xa, y0), ImVec2(xb, y1), col32(sev_rgb));
+        } else {
+            dl->AddRectFilled(ImVec2(xa, y0), ImVec2(xb, y1), col32(rgb));
+            const float bh = std::max(3.0f, std::round(lane_h_ * 0.22f));
+            caution_band(dl, xa + 1, xb - 1, y1 - 1 - bh, y1 - 1, sev_rgb, area_x0_, ax1);
+            dl->AddRect(ImVec2(xa, y0), ImVec2(xb, y1), col32(sev_rgb), 0, 0, 1.5f);
+        }
+    } else if (open_zone) {
         // Open zones: gradient fading towards "now" plus a dashed outline.
         const ImU32 a = col32(rgb, 230), b = col32(rgb, 70);
         dl->AddRectFilledMultiColor(ImVec2(xa, y0), ImVec2(xb, y1), a, b, b, a);
@@ -1566,6 +1721,7 @@ void Timeline::draw_zone_box(ImDrawList* dl, const Zone& z, uint32_t track, int3
         hover_.track = track;
         hover_.stream = m_.track(track).stream;
         hover_.open = open_zone;
+        hover_.severity = sev;
         if (!sel) {
             dl->AddRect(ImVec2(xa, y0), ImVec2(xb, y1), col32(pulse_rgb(0xd8d8d8, glow_, kHoverLo), 235));
             animated_ = true;
@@ -1592,10 +1748,25 @@ void Timeline::draw_lane(ImDrawList* dl, const ZoneLane& lane, uint32_t track, i
             return;
         }
         // A run of sub-pixel zones merged into one block: neutral colour (tinted by the first zone) and a dotted
-        // centre line, so it is never mistaken for one long zone; the zone count is shown when it fits.
+        // centre line, so it is never mistaken for one long zone; the zone count is shown when it fits. A run with a
+        // warning or an error (LodItem::max_severity) is tinted in its colour and outlined (filled with it when
+        // narrow), so that a problem still stands out when zoomed out.
         ++stats_.merged;
-        const uint32_t rgb = mix_rgb(m_.zone_color(*it.zone), 0x3c414c, 0.78f);
-        dl->AddRectFilled(ImVec2(xa, y0 + 1), ImVec2(xb, y1 - 1), col32(rgb));
+        const proto::Severity sev = severity_of_byte(it.max_severity);
+        const bool problem = is_problem(sev);
+        const uint32_t rgb =
+            problem ? mix_rgb(severity_rgb(sev), 0x3c414c, 0.45f) : mix_rgb(m_.zone_color(*it.zone), 0x3c414c, 0.78f);
+        if (problem && xb - xa < 5) {
+            dl->AddRectFilled(ImVec2(xa - 1, y0), ImVec2(xb + 1, y1), IM_COL32(18, 16, 16, 255));
+            dl->AddRectFilled(ImVec2(xa, y0), ImVec2(xb, y1), col32(severity_rgb(sev)));
+        } else {
+            dl->AddRectFilled(ImVec2(xa, y0 + 1), ImVec2(xb, y1 - 1), col32(rgb));
+        }
+        if (problem && xb - xa >= 5) {
+            const float bh = std::max(3.0f, std::round(lane_h_ * 0.22f));
+            caution_band(dl, xa + 1, xb - 1, y1 - 2 - bh, y1 - 2, severity_rgb(sev), area_x0_, area_x0_ + area_w_);
+            dl->AddRect(ImVec2(xa, y0 + 1), ImVec2(xb, y1 - 1), col32(severity_rgb(sev)), 0, 0, 1.5f);
+        }
         dl->AddLine(ImVec2(xa, y0 + 1), ImVec2(xb, y0 + 1), col32(mix_rgb(rgb, 0xffffff, 0.25f)));
         if (xb - xa > 6) {
             const float cy = (y0 + y1) * 0.5f;
@@ -1621,6 +1792,7 @@ void Timeline::draw_lane(ImDrawList* dl, const ZoneLane& lane, uint32_t track, i
             hover_.track = track;
             hover_.stream = t.stream;
             hover_.count = it.count;
+            hover_.severity = sev;
             hover_.t0 = sat_add(it.begin, off);
             hover_.t1 = sat_add(it.end, off);
             dl->AddRect(ImVec2(xa, y0 + 1), ImVec2(xb, y1 - 1), IM_COL32(255, 255, 255, 160));
@@ -2385,6 +2557,22 @@ void Timeline::draw_selection(ImDrawList* dl, float content_top, float clip_y0, 
             if (b.x - a.x > 8) dl->AddRect(grow(a, 2.0f), grow(b, -2.0f), IM_COL32(0, 0, 0, 150));
         }
     }
+    // The current problem item when it is not a zone (goto_problem): a line at its time over the whole height in its
+    // colour and, for an instant or a flow point (drawn on its track's header row), a ring around it on the
+    // highlight wave.
+    if (const SeverityItem cp = current_problem(); cp.valid() && cp.kind != ItemKind::Zone) {
+        const float x = x_of(cp.t_timeline);
+        const uint32_t rgb = severity_rgb(cp.severity);
+        dl->AddLine(ImVec2(x, clip_y0), ImVec2(x, clip_y1), col32(rgb, 120), 1.5f);
+        TrackGeom g;
+        if ((cp.kind == ItemKind::Instant || cp.kind == ItemKind::Flow) && geom_of(cp.track, g)) {
+            const ImVec2 c(x, content_top + g.header_y);
+            const float rad = header_h_ * 0.75f;
+            dl->AddCircle(c, rad + 2, IM_COL32(0, 0, 0, 220), 0, 3.5f);
+            dl->AddCircle(c, rad, col32(pulse_rgb(rgb, glow_)), 0, 2.5f);
+            animated_ = animated_ || on_screen(ImVec2(x - rad, c.y - rad), ImVec2(x + rad, c.y + rad));
+        }
+    }
     // A zone hovered in a panel: outlined in white; a time (a flow point without a zone): a line.
     if (panel_mark_ == PanelMark::None && ctx_from_panel_ && zone_menu_open_) {  // its menu is open
         panel_mark_ = PanelMark::Zone;
@@ -2541,6 +2729,9 @@ void Timeline::draw_tooltip() {
                         : "");
         if (s.user_offset_ns) ImGui::Text("user offset: %s", format_duration_precise(s.user_offset_ns).c_str());
         ImGui::Text("%s zones, %s events", format_count(s.zone_count()).c_str(), format_count(s.event_count()).c_str());
+        if (const ProblemCounts pc = problem_counts(h.stream); pc.total() > 0)
+            ImGui::TextColored(severity_col4(pc.errors ? proto::Severity::Error : proto::Severity::Warning), "%s",
+                               problem_counts_text(pc.warnings, pc.errors).c_str());
         if (!s.synchronized())
             ImGui::TextColored(ImVec4(1, 0.7f, 0.3f, 1), "clock unsynchronised (single ClockSync sample)");
         ImGui::TextDisabled("Ctrl+drag here to shift this process in time; right-click the name for options");
@@ -2557,6 +2748,9 @@ void Timeline::draw_tooltip() {
             const uint32_t rgb = m_.zone_color(z);
             ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(col32(mix_rgb(rgb, 0xffffff, 0.35f))), "%.*s",
                                int(name.size()), name.data());
+            if (is_problem(z.severity()))
+                ImGui::TextColored(severity_col4(z.severity()), "%s",
+                                   z.severity() == proto::Severity::Error ? "ERROR" : "WARNING");
             if (h.open) {
                 const int64_t now = stream_now(s);
                 ImGui::Text("OPEN - running for %s (until %s)", format_duration(now - s.to_timeline(z.begin)).c_str(),
@@ -2613,6 +2807,9 @@ void Timeline::draw_tooltip() {
             ImGui::Text("span %s", format_duration(sat_sub(h.t1, h.t0)).c_str());
             const std::string_view n = m_.zone_name(h.zone);
             ImGui::TextDisabled("first: %.*s", int(n.size()), n.data());
+            if (is_problem(h.severity))
+                ImGui::TextColored(severity_col4(h.severity), "%s",
+                                   h.severity == proto::Severity::Error ? "with errors" : "with warnings");
             ImGui::TextDisabled("too narrow to draw one by one: click to zoom in on them");
             break;
         }
@@ -2620,6 +2817,9 @@ void Timeline::draw_tooltip() {
             const Instant& i = h.instant;
             const std::string_view n = instant_name(m_, i);
             ImGui::Text("%.*s", int(n.size()), n.data());
+            if (is_problem(i.severity()))
+                ImGui::TextColored(severity_col4(i.severity()), "%s",
+                                   i.severity() == proto::Severity::Error ? "ERROR" : "WARNING");
             ImGui::TextDisabled("instant at %s, level %s", format_axis_time(sat_sub(h.t0, origin_), 1).c_str(),
                                 level_name(i.level));
             if (i.payload) {
@@ -2634,6 +2834,9 @@ void Timeline::draw_tooltip() {
         case Hover::Kind::Instants:
             ImGui::Text("%s instants within %s", format_count(h.count).c_str(),
                         format_duration(sat_sub(h.t1, h.t0)).c_str());
+            if (is_problem(h.severity))
+                ImGui::TextColored(severity_col4(h.severity), "%s",
+                                   h.severity == proto::Severity::Error ? "with errors" : "with warnings");
             ImGui::TextDisabled("click to zoom in");
             break;
         case Hover::Kind::Counter: {
@@ -2656,6 +2859,9 @@ void Timeline::draw_tooltip() {
             const FrameSet& f = m_.stream(h.stream).frame_sets()[h.index];
             ImGui::Text("%.*s frame #%" PRIu64, int(m_.str(f.name).size()), m_.str(f.name).data(), h.count);
             ImGui::Text("%s", format_duration_precise(sat_sub(h.t1, h.t0)).c_str());
+            if (is_problem(h.severity))
+                ImGui::TextColored(severity_col4(h.severity), "%s",
+                                   h.severity == proto::Severity::Error ? "ERROR" : "WARNING");
             ImGui::TextDisabled("double-click to zoom to this frame");
             break;
         }
@@ -2666,6 +2872,11 @@ void Timeline::draw_tooltip() {
                 ImGui::ColorConvertU32ToFloat4(col32(h.message.color ? h.message.color : level_color(h.message.level))),
                 "[%s]", level_name(h.message.level));
             ImGui::SameLine();
+            if (is_problem(h.message.severity())) {
+                ImGui::TextColored(severity_col4(h.message.severity()), "%s",
+                                   h.message.severity() == proto::Severity::Error ? "ERROR" : "WARNING");
+                ImGui::SameLine();
+            }
             ImGui::TextUnformatted(text.data(), text.data() + text.size());
             ImGui::PopTextWrapPos();
             ImGui::TextDisabled("%s, %s", track_label(h.message.track).c_str(),
@@ -2674,6 +2885,9 @@ void Timeline::draw_tooltip() {
         }
         case Hover::Kind::Messages:
             ImGui::Text("%s messages", format_count(h.count).c_str());
+            if (is_problem(h.severity))
+                ImGui::TextColored(severity_col4(h.severity), "%s",
+                                   h.severity == proto::Severity::Error ? "with errors" : "with warnings");
             ImGui::TextDisabled("click to zoom in; see the Messages panel");
             break;
         case Hover::Kind::Shading: ImGui::TextUnformatted(h.text.c_str()); break;

@@ -175,6 +175,31 @@ class ChromeTests(TracerTestCase):
         self.assertEqual(nm.zones("z" + expect)[0]["args_d"], {"k" + expect: "v" + expect})
         self.assertIn("bad?", {z["name"] for z in nm.zones()})
 
+    def test_severity_appended_to_cat(self):
+        """PROTOCOL 9: Warning / Error records get ",warning" / ",error" appended
+        to their cat; Info adds nothing; severity is never an event arg."""
+        with svkt.zone("z"):
+            svkt.instant("plain", k=1)
+            svkt.instant("sev", severity=svkt.WARNING)
+            svkt.warn("w", k=2)
+            svkt.error("e", level=svkt.DETAIL)
+            svkt.message("m")
+            svkt.warn_message("wm")
+            svkt.message("em", level=svkt.IMPORTANT, severity=svkt.ERROR)
+        with svkt.zone("ze", level=svkt.CRITICAL) as z:
+            z.severity(svkt.ERROR)
+        _raw, doc = self.export()
+        evs = {e.get("name"): e for e in doc["traceEvents"] if e["ph"] != "M"}
+        cats = {n: evs[n]["cat"] for n in ("z", "ze", "plain", "sev", "w", "e", "m", "wm", "em")}
+        self.assertEqual(cats, {"z": "normal", "ze": "critical,error", "plain": "normal",
+                                "sev": "normal,warning",
+                                "w": "critical,warning", "e": "detail,error", "m": "message",
+                                "wm": "message,warning", "em": "message,error"})
+        self.assertEqual(evs["w"]["args"], {"k": 2})
+        self.assertEqual(evs["wm"]["args"], {"text": "wm", "level": "critical"})
+        self.assertEqual(evs["em"]["args"], {"text": "em", "level": "important"})
+        self.assertFalse([e for e in doc["traceEvents"] if "severity" in e.get("args", {})])
+
     def test_empty_export(self):
         _raw, doc = self.export()
         self.assertTrue(all(e["ph"] == "M" for e in doc["traceEvents"]))

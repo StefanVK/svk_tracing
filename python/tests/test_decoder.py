@@ -37,6 +37,27 @@ class MalformedInputTests(unittest.TestCase):
             with self.assertRaisesRegex(D.DecodeError, "string id arg size"):
                 D.Model().apply(0x06, _instant_with_args([(1, 6, val)]))
 
+    def test_severity_bits_decoded_and_reserved_value_rejected(self):
+        def events(kind, body):
+            return struct.pack("<Q", 1) + struct.pack("<BH", kind, len(body)) + body
+        bodies = {
+            "Zone": (1, lambda f: struct.pack("<BHHIIQQ", 1, 0, f, 0, 0, 1, 2)),
+            "Instant": (2, lambda f: struct.pack("<BHIIQ", 1, f, 0, 0, 5)),
+            "Counter": (3, lambda f: struct.pack("<BHIIQd", 1, f, 0, 0, 5, 1.0)),
+            "Message": (4, lambda f: struct.pack("<BHIIQ", 1, f, 0, 0, 5) + b"\x00\x00"),
+            "Frame": (5, lambda f: struct.pack("<BHIIQ", 1, f, 0, 0, 5)),
+            "Flow": (6, lambda f: struct.pack("<BBHHQIQ", 1, 1, f, 0, 7, 0, 5)),
+        }
+        for name, (kind, body) in bodies.items():
+            for sev, expect in enumerate(("info", "warning", "error")):
+                m = D.Model()
+                m.apply(0x06, events(kind, body((sev << 4) | D.TRUNCATED)))
+                rec = m.records[0]
+                self.assertEqual((rec["kind"], rec["severity"]), (name, expect))
+                self.assertTrue(rec["flags"] & D.TRUNCATED)
+            with self.assertRaisesRegex(D.DecodeError, "reserved severity 3"):
+                D.Model().apply(0x06, events(kind, body(0x30)))
+
     def _file(self, records):
         path = os.path.join(self.tmp, "f.svkt")
         with open(path, "wb") as f:
@@ -66,7 +87,9 @@ class MutationTests(TracerTestCase):
     def test_mutated_capture_only_raises_decode_error(self):
         with svkt.zone("outer", i=1, s="text", f=1.5, b=True):
             svkt.instant("inst", who="xé")
+            svkt.warn("warned", code=3)
             svkt.message("hello")
+            svkt.error_message("failed")
             svkt.plot("c", 3.0)
             fid = svkt.new_flow_id()
             svkt.flow_begin(fid)

@@ -299,6 +299,15 @@ const char* level_name(uint8_t l) {
     }
 }
 
+// PROTOCOL 9: appended to the cat of a record with severity Warning / Error (3, reserved, as Error).
+const char* severity_cat_suffix(uint16_t wire_flags) {
+    switch ((wire_flags & proto::flags::SeverityMask) >> proto::flags::SeverityShift) {
+        case 0: return "";
+        case 1: return ",warning";
+        default: return ",error";
+    }
+}
+
 constexpr uint64_t kTwo53 = 1ull << 53;
 
 struct Decoded {
@@ -476,12 +485,15 @@ bool save_chrome_json_impl(const char* path, bool exclusive, bool* created) {
         if (get_loc(*g, id, loc) && loc.name) return loc.name;
         return {};
     };
-    auto head = [&](std::string_view name, const char* cat, const char* ph, uint64_t track, int64_t ts) {
+    // cat_suffix: severity_cat_suffix() of the record (records only; not flows, slices, open zones)
+    auto head = [&](std::string_view name, const char* cat, const char* ph, uint64_t track, int64_t ts,
+                    const char* cat_suffix = "") {
         sep();
         j.raw("{\"name\":");
         j.str(name);  // as is, also when empty (same as the reader and Python exporters)
         j.raw(",\"cat\":\"");
         j.raw(cat);
+        j.raw(cat_suffix);
         j.raw("\",\"ph\":\"");
         j.raw(ph);
         j.raw("\",\"pid\":1,\"tid\":");
@@ -526,10 +538,11 @@ bool save_chrome_json_impl(const char* path, bool exclusive, bool* created) {
         if (v.kind == rec::kRecFiberEnd) return;  // metadata only
         d.parse(v);
         const std::string_view name = d.has_name ? d.name : loc_name(v.loc);
+        const char* sev = severity_cat_suffix(v.flags);
         switch (static_cast<proto::Rec>(v.kind)) {
             case proto::Rec::Zone: {
                 const int64_t b = ts_of(v.t0);
-                head(name, level_name(v.level), "X", v.track, b);
+                head(name, level_name(v.level), "X", v.track, b, sev);
                 j.raw(",\"dur\":");
                 j.us(map.to_ns(v.t1) - map.to_ns(v.t0));
                 args_obj(d);
@@ -539,7 +552,7 @@ bool save_chrome_json_impl(const char* path, bool exclusive, bool* created) {
             }
             case proto::Rec::Instant: {
                 const int64_t t = ts_of(v.t0);
-                head(name, level_name(v.level), "i", v.track, t);
+                head(name, level_name(v.level), "i", v.track, t, sev);
                 j.raw(",\"s\":\"t\"");
                 args_obj(d);
                 j.raw("}");
@@ -547,7 +560,7 @@ bool save_chrome_json_impl(const char* path, bool exclusive, bool* created) {
                 break;
             }
             case proto::Rec::Counter: {
-                head(name, "counter", "C", v.track, ts_of(v.t0));
+                head(name, "counter", "C", v.track, ts_of(v.t0));  // no suffix: series key is cat + name
                 j.raw(",\"args\":{");
                 j.str(name);
                 j.raw(":");
@@ -557,7 +570,7 @@ bool save_chrome_json_impl(const char* path, bool exclusive, bool* created) {
             }
             case proto::Rec::Message: {
                 std::string_view shortname = d.text.substr(0, proto::Writer::utf8_truncate_len(d.text, 80));
-                head(shortname, "message", "i", v.track, ts_of(v.t0));
+                head(shortname, "message", "i", v.track, ts_of(v.t0), sev);
                 j.raw(",\"s\":\"t\",\"args\":{\"text\":");
                 j.str(d.text);
                 j.raw(",\"level\":\"");
@@ -566,7 +579,7 @@ bool save_chrome_json_impl(const char* path, bool exclusive, bool* created) {
                 break;
             }
             case proto::Rec::Frame: {
-                head(name, "frame", "i", v.track, ts_of(v.t0));
+                head(name, "frame", "i", v.track, ts_of(v.t0), sev);
                 j.raw(",\"s\":\"p\"}");
                 break;
             }

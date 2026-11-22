@@ -26,6 +26,32 @@ foreach(expect "stream 0: camera_pipeline" "stream 1: inference_server" "stream 
   endif()
 endforeach()
 string(REGEX MATCH "([0-9]+) zones\n" m "${o}")
+# gen marks some zones as errors and some instants as warnings: per-stream counts and per-track counts.
+if(NOT o MATCHES "  severity: [1-9][0-9]* warnings, [1-9][0-9]* errors" OR NOT o MATCHES " warnings [0-9]+ errors [0-9]+")
+  message(FATAL_ERROR "info output lacks the severity counts:\n${o}")
+endif()
+
+# --severity lists warnings / errors (a marker per line), at most --limit of them.
+run_svkt(o info "${WORK}/gen.svkt" --severity error --limit 3)
+if(NOT o MATCHES "errors \\(severity >= error\\): [0-9]+ \\(first 3 listed\\)")
+  message(FATAL_ERROR "info --severity error lacks its header:\n${o}")
+endif()
+string(REGEX MATCHALL "\n  E +\\+[^\n]* zone " elines "${o}")
+list(LENGTH elines n_elines)
+if(NOT n_elines EQUAL 3 OR o MATCHES "\n  W ")
+  message(FATAL_ERROR "info --severity error --limit 3 listed ${n_elines} error zones:\n${o}")
+endif()
+run_svkt(o info "${WORK}/gen.svkt" --severity warning --limit 100000)
+if(NOT o MATCHES "\n  W +\\+[^\n]* instant " OR NOT o MATCHES "\n  E ")
+  message(FATAL_ERROR "info --severity warning lists no warnings and errors:\n${o}")
+endif()
+foreach(bad info "" ERROR)
+  execute_process(COMMAND "${SVKT}" info "${WORK}/gen.svkt" --severity ${bad}
+                  RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err TIMEOUT 240)
+  if(NOT rc EQUAL 2)
+    message(FATAL_ERROR "info --severity '${bad}' exited ${rc}, expected 2:\n${out}${err}")
+  endif()
+endforeach()
 
 # --budget-mb: fractional MiB are a budget (not silently 0 = none); values whose byte count does not fit size_t are
 # rejected instead of wrapping to a tiny budget.
@@ -59,6 +85,18 @@ string(REGEX MATCHALL "zones [0-9]+, overflow [0-9]+" z1 "${o1}")
 string(REGEX MATCHALL "zones [0-9]+, overflow [0-9]+" z2 "${o2}")
 if(NOT z1 STREQUAL z2)
   message(FATAL_ERROR "re-saved file differs:\n${z1}\nvs\n${z2}")
+endif()
+# ... and the same severity counts.
+string(REGEX MATCHALL "severity: [0-9]+ warnings, [0-9]+ errors" s1 "${o1}")
+string(REGEX MATCHALL "severity: [0-9]+ warnings, [0-9]+ errors" s2 "${o2}")
+if(NOT s1 OR NOT s1 STREQUAL s2)
+  message(FATAL_ERROR "re-saved file lost severities:\n${s1}\nvs\n${s2}")
+endif()
+# The Chrome JSON cat carries the severity (PROTOCOL 9).
+file(STRINGS "${WORK}/gen.json" err_lines REGEX "\"cat\":\"[a-z]+,error\"" LIMIT_COUNT 1)
+file(STRINGS "${WORK}/gen.json" warn_lines REGEX "\"cat\":\"normal,warning\"" LIMIT_COUNT 1)
+if(NOT err_lines OR NOT warn_lines)
+  message(FATAL_ERROR "JSON export lacks the severity cat suffixes")
 endif()
 message(STATUS "cli smoke ok: ${z1}")
 

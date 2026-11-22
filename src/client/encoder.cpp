@@ -12,6 +12,13 @@ using proto::Msg;
 using proto::Rec;
 using proto::Writer;
 
+namespace {
+// Record flags copied from the stored record to the wire (HAS_ARGS / HAS_FLOWS are derived from the
+// payload): TRUNCATED, CROSS_CONTEXT and the severity (PROTOCOL 5.1).
+constexpr uint16_t kKeptRecordFlags =
+    proto::flags::Truncated | proto::flags::CrossContext | proto::flags::SeverityMask;
+}  // namespace
+
 WireEncoder::WireEncoder(Global& g, const EncoderOptions& opts) : g_(g), opts_(opts) { out_.reserve(1u << 20); }
 
 void WireEncoder::reset() {
@@ -457,7 +464,7 @@ void WireEncoder::encode_record(std::vector<uint8_t>& buf, const rec::View& v) {
         if (has_name) name_id = intern(name);
         for (auto& a : args_) a.key = intern(a.item.str);
     }
-    uint16_t flags = static_cast<uint16_t>(v.flags & (proto::flags::Truncated | proto::flags::CrossContext));
+    uint16_t flags = static_cast<uint16_t>(v.flags & kKeptRecordFlags);
     if (malformed) flags |= proto::flags::Truncated;
     const uint32_t loc = ensure_loc(v.loc);
 
@@ -607,7 +614,7 @@ inline bool has_payload(const rec::View& v) { return v.payload_len > 0 && v.payl
 // Returns the record size, or 0 if the generic path is needed.
 size_t WireEncoder::encode_fast(uint8_t* d0, const rec::View& v) {
     if (has_payload(v)) return 0;
-    const uint16_t flags = static_cast<uint16_t>(v.flags & (proto::flags::Truncated | proto::flags::CrossContext));
+    const uint16_t flags = static_cast<uint16_t>(v.flags & kKeptRecordFlags);
     uint8_t* d = d0 + 3;  // kind + u16 body size patched below
     switch (static_cast<Rec>(v.kind)) {
         case Rec::Zone:

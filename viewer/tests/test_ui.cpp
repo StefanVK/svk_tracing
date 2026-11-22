@@ -2298,3 +2298,69 @@ TEST_CASE("headless UI: the label column's splitter resizes the track names") {
     }
     CHECK(tl.view_begin() == view0);
 }
+
+TEST_CASE("headless UI: next / previous problem (E / Shift+E) selects and centres warnings and errors") {
+    namespace P = svkt::proto;
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    SynthOptions so;
+    so.zones = 60000;
+    app.add_synthetic(so);
+    load(app);
+    Timeline& tl = app.timeline();
+    TraceModel& m = app.model();
+    tl.set_auto_fit(false);
+    tl.fit_all(false);
+    frame(app);
+    REQUIRE(tl.problem_counts().total() > 0);
+    CHECK(tl.problem_counts().warnings == m.total_warnings());
+    CHECK(tl.problem_counts().errors == m.total_errors());
+    ImGuiIO& io = ImGui::GetIO();
+    auto press_e = [&](bool shift) {
+        if (shift) io.AddKeyEvent(ImGuiMod_Shift, true);
+        key(app, ImGuiKey_E);
+        if (shift) io.AddKeyEvent(ImGuiMod_Shift, false);
+        for (int i = 0; i < 300 && tl.animating(); ++i) frame(app);
+        frame(app);
+    };
+    // Forward through many problems (zones and other kinds): each one is after the last, current, and in the view
+    // (centred); the Selection panel draws each kind.
+    std::vector<SeverityItem> seen;
+    for (int k = 0; k < 40; ++k) {
+        press_e(false);
+        const SeverityItem cp = tl.current_problem();
+        REQUIRE(cp.valid());
+        CHECK(is_problem(cp.severity));
+        if (cp.kind == ItemKind::Zone) CHECK(tl.selected() == cp.zone);
+        else CHECK_FALSE(tl.selected().valid());
+        CHECK(cp.t_timeline >= tl.view_begin());
+        CHECK(cp.t_timeline <= tl.view_end());
+        if (!seen.empty()) CHECK(cp.t_timeline >= seen.back().t_timeline);
+        seen.push_back(cp);
+    }
+    std::set<int> kinds;
+    for (const SeverityItem& it : seen) kinds.insert(int(it.kind));
+    CHECK(kinds.size() >= 2);
+    // Shift+E goes back to the previous one.
+    press_e(true);
+    CHECK(tl.current_problem().t_timeline == seen[seen.size() - 2].t_timeline);
+    CHECK(tl.current_problem().kind == seen[seen.size() - 2].kind);
+    // Errors only (the toolbar checkbox / View menu setting).
+    tl.settings.problems_errors_only = true;
+    for (int k = 0; k < 5; ++k) {
+        press_e(false);
+        if (tl.current_problem().valid()) CHECK(tl.current_problem().severity == P::Severity::Error);
+    }
+    // Escape clears the selection and the problem item: the next search starts from the view.
+    key(app, ImGuiKey_Escape);
+    CHECK_FALSE(tl.current_problem().valid());
+    // Every tab draws with severity filters set.
+    app.find("", P::Severity::Error);
+    for (int i = 0; i < 400 && app.find_job().running(); ++i) frame(app);
+    CHECK(app.find_job().total_matches() > 0);
+    for (const FindHit& hit : app.find_job().hits()) CHECK(hit.severity == P::Severity::Error);
+    app.show_tab(App::Tab::Messages);
+    for (int i = 0; i < 50; ++i) frame(app);
+}

@@ -97,22 +97,32 @@ inline uint64_t series_hash_mix(uint64_t h, uint64_t v) {
     return h * 0xff51afd7ed558ccdull;
 }
 
+// SEVERITY
+//   Every item whose record has wire flags (zones, instants, messages, counter samples, frame marks, standalone flow
+//   points) keeps the record's proto::Severity in the zflags severity bits of its flags byte; read it with the item's
+//   severity() (a member function, not a field: Zone and LogMessage have no spare byte). Items that differ only in
+//   severity are never duplicates (operator== / ZoneLane::dup_of compare it). Track::warning_count() /
+//   error_count() count them per track; TraceModel::find_next_severity / find_prev_severity / severity_items find
+//   them.
 struct Instant {
     int64_t t = 0;
     uint32_t name = 0, loc = 0, payload = 0;
-    uint32_t hash = 0;  // payload content hash (duplicate detection across reconnects)
-    uint8_t level = 0, flags = 0;
+    uint32_t hash = 0;             // payload content hash (duplicate detection across reconnects)
+    uint8_t level = 0, flags = 0;  // flags: zflags (HasArgs, HasFlows, Truncated, severity bits)
     // Ingest epoch of the session that delivered the item (see FlowIndexEntry::epoch). BlockSeries::flush matches a
     // copy within the dedupe tolerance only across epochs; exact copies in any. Not part of ==, not hashed.
     // Occupies what was padding.
     uint32_t epoch = 0;
+    proto::Severity severity() const { return zflags::severity(flags); }
     bool operator==(const Instant& o) const {
-        return t == o.t && name == o.name && loc == o.loc && hash == o.hash && level == o.level;
+        return t == o.t && name == o.name && loc == o.loc && hash == o.hash && level == o.level &&
+               severity() == o.severity();
     }
 };
 static_assert(sizeof(Instant) == 32);
 inline uint64_t series_key_hash(const Instant& x) {
-    return series_hash_mix(series_hash_mix(uint64_t(x.name) << 32 | x.loc, x.hash), x.level);
+    return series_hash_mix(series_hash_mix(uint64_t(x.name) << 32 | x.loc, x.hash),
+                           uint64_t(x.level) | uint64_t(x.severity()) << 8);
 }
 struct TierRange {
     int64_t t_first = 0, t_last = 0;  // local ns
@@ -188,6 +198,16 @@ public:
     int64_t evicted_before() const { return evicted_before_; }
 
     uint64_t zone_count() const { return zone_count_; }
+    // Items of this track with severity Warning / Error: its zones, instants and standalone flow points, plus the
+    // messages, counter samples and frame marks it recorded (kept in its stream's series). O(1): maintained at
+    // ingest, duplicate removal and eviction. Items staged for a merge (late or history data, merged by the next
+    // ingest() / flush_pending()) already count.
+    uint64_t warning_count() const { return warnings_; }
+    uint64_t error_count() const { return errors_; }
+    // Items with severity >= s for s = Warning or Error (Info items are not counted: Info gives the Warning count).
+    uint64_t severity_count(proto::Severity s) const {
+        return s == proto::Severity::Error ? errors_ : warnings_ + errors_;
+    }
     // Extent of the data recorded on this track (local ns); first > last when empty.
     int64_t first_ns() const { return first_; }
     int64_t last_ns() const { return last_; }
@@ -214,6 +234,7 @@ private:
     int64_t evicted_before_ = kTimeMin;
     int64_t instants_evicted_before_ = kTimeMin;  // instants up to this time were evicted
     uint64_t zone_count_ = 0;
+    uint64_t warnings_ = 0, errors_ = 0;  // TraceModel::count_severity
     int64_t first_ = kTimeMax, last_ = kTimeMin;
     bool dirty_ = false;  // has pending data to merge
 };
@@ -226,27 +247,36 @@ struct LogMessage {
     uint32_t track = 0;    // global track index
     uint32_t payload = 0;  // text in the stream payload arena (TraceModel::message_text)
     uint32_t color = 0;
-    uint8_t level = 0, flags = 0;
-    uint16_t epoch = 0;  // low 16 bits of the ingest epoch (see Instant::epoch); in what was padding
+    uint8_t level = 0, flags = 0;  // flags: zflags (Truncated, severity bits)
+    uint16_t epoch = 0;            // low 16 bits of the ingest epoch (see Instant::epoch); in what was padding
     uint32_t loc = 0;
     uint32_t hash = 0;  // text hash (duplicate detection)
+    proto::Severity severity() const { return zflags::severity(flags); }
     bool operator==(const LogMessage& o) const {
-        return t == o.t && track == o.track && color == o.color && level == o.level && loc == o.loc && hash == o.hash;
+        return t == o.t && track == o.track && color == o.color && level == o.level && loc == o.loc && hash == o.hash &&
+               severity() == o.severity();
     }
 };
 static_assert(sizeof(LogMessage) == 32);
 inline uint64_t series_key_hash(const LogMessage& x) {
-    return series_hash_mix(series_hash_mix(series_hash_mix(uint64_t(x.track) << 32 | x.color, x.loc), x.hash), x.level);
+    return series_hash_mix(series_hash_mix(series_hash_mix(uint64_t(x.track) << 32 | x.color, x.loc), x.hash),
+                           uint64_t(x.level) | uint64_t(x.severity()) << 8);
 }
 struct FrameMark {
     int64_t t = 0;
     uint32_t track = 0;
     uint8_t level = 0;
+    uint8_t flags = 0;   // zflags: severity bits only; in what was padding
     uint16_t epoch = 0;  // low 16 bits of the ingest epoch (see Instant::epoch); in what was padding
-    bool operator==(const FrameMark& o) const { return t == o.t && track == o.track && level == o.level; }
+    proto::Severity severity() const { return zflags::severity(flags); }
+    bool operator==(const FrameMark& o) const {
+        return t == o.t && track == o.track && level == o.level && severity() == o.severity();
+    }
 };
 static_assert(sizeof(FrameMark) == 16);
-inline uint64_t series_key_hash(const FrameMark& x) { return series_hash_mix(uint64_t(x.track) << 8 | x.level, 0); }
+inline uint64_t series_key_hash(const FrameMark& x) {
+    return series_hash_mix(uint64_t(x.track) << 16 | uint64_t(x.severity()) << 8 | x.level, 0);
+}
 struct FrameSet {
     uint32_t name = 0;  // global string id
     BlockSeries<FrameMark> marks;
@@ -257,8 +287,13 @@ struct CounterSample {
     int64_t t = 0;
     double v = 0;
     uint32_t track = 0;  // global index of the track that recorded the sample
-    uint32_t epoch = 0;  // ingest epoch (see Instant::epoch); in what was padding
-    bool operator==(const CounterSample& o) const { return t == o.t && v == o.v && track == o.track; }
+    uint16_t epoch = 0;  // low 16 bits of the ingest epoch (see Instant::epoch)
+    uint8_t flags = 0;   // zflags: severity bits only
+    uint8_t reserved = 0;
+    proto::Severity severity() const { return zflags::severity(flags); }
+    bool operator==(const CounterSample& o) const {
+        return t == o.t && v == o.v && track == o.track && severity() == o.severity();
+    }
 };
 static_assert(sizeof(CounterSample) == 24);
 inline uint64_t series_key_hash(const CounterSample& x) {
@@ -266,7 +301,7 @@ inline uint64_t series_key_hash(const CounterSample& x) {
     uint64_t bits = 0;
     static_assert(sizeof(bits) == sizeof(v));
     std::memcpy(&bits, &v, sizeof(bits));
-    return series_hash_mix(series_hash_mix(0, bits), x.track);
+    return series_hash_mix(series_hash_mix(0, bits), uint64_t(x.track) | uint64_t(x.severity()) << 32);
 }
 // Counter series with a min/max summary pyramid: level 1 = groups of 64 samples, level 2 = blocks of 4096.
 class CounterSeries {
@@ -429,6 +464,10 @@ struct FlowPointData {
     int64_t zone_begin = 0;  // bound == 1: begin of the zone it belongs to; bound == 2: instant time
     int64_t zone_end = 0;
     uint32_t zone_name = 0, zone_loc = 0;
+    // zflags: severity bits only. The severity of a standalone Flow record; points of a zone's / instant's flows
+    // block are Info (the severity belongs to that zone / instant).
+    uint8_t flags = 0;
+    proto::Severity severity() const { return zflags::severity(flags); }
 };
 struct ResolvedFlowPoint {
     uint32_t point = kNone;  // index into flow points
@@ -445,7 +484,46 @@ struct ResolvedFlowPoint {
     bool bound = false;      // a zone was found
     ZoneRef zone;            // valid when bound
     int64_t zone_begin_timeline = 0, zone_end_timeline = 0;
-    uint16_t depth = 0;  // depth of the bound zone (or the requested depth)
+    uint16_t depth = 0;                                // depth of the bound zone (or the requested depth)
+    proto::Severity severity = proto::Severity::Info;  // FlowPointData::severity() of the point
+};
+
+// ---------------------------------------------------------------------------------------------------------------
+// Severity search (warnings / errors)
+// ---------------------------------------------------------------------------------------------------------------
+enum class ItemKind : uint8_t { Zone, Instant, Flow, Message, Counter, Frame };
+constexpr const char* item_kind_name(ItemKind k) {
+    switch (k) {
+        case ItemKind::Zone: return "zone";
+        case ItemKind::Instant: return "instant";
+        case ItemKind::Flow: return "flow";
+        case ItemKind::Message: return "message";
+        case ItemKind::Counter: return "counter";
+        case ItemKind::Frame: return "frame";
+    }
+    return "?";
+}
+// One item found by TraceModel::find_next_severity / find_prev_severity / severity_items. Like a ZoneRef it names the
+// item by stable keys (track, time, kind); `index` / `flow_point` are positions valid until the model changes
+// (data_generation() / flow_generation()).
+struct SeverityItem {
+    ItemKind kind = ItemKind::Zone;
+    proto::Severity severity = proto::Severity::Info;
+    uint32_t track = kNone;  // global index of the track that recorded the item; kNone = nothing found
+    uint32_t stream = 0;
+    int64_t t_local = 0;     // the item's time (a zone's begin), stream-local ns
+    int64_t t_timeline = 0;  // the same on the timeline
+    // Zone: its row and begin (for selection); TraceModel::zone_of(item) gives the zone itself (resolve(zone)
+    // returns the first zone of that row with this begin).
+    ZoneRef zone;
+    // Counter: index into Stream::counters(); Frame: index into Stream::frame_sets(); otherwise kNone.
+    uint32_t series = kNone;
+    // Position in the item's series: Zone: in its row (ZoneLane::index_of); Instant: Track::instants(); Message:
+    // Stream::messages(); Counter: that CounterSeries::samples(); Frame: that FrameSet::marks; Flow: in the track's
+    // flow index.
+    uint64_t index = 0;
+    uint32_t flow_point = kNone;  // Flow: index into TraceModel::flow_points()
+    bool valid() const { return track != kNone; }
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -616,6 +694,37 @@ public:
     // separate: Stream::display_offset()).
     uint64_t data_generation() const { return data_generation_; }
 
+    // ---- severity (warnings / errors) ----
+    // The nearest retained item with severity >= min_severity strictly after (next) / strictly before (prev) the
+    // timeline time t, on one track (global index) or on all tracks (track = kNone). Zones (depth and overflow rows)
+    // are found at their begin; open zones and fiber slices have no severity. Several items at the hit's time: the
+    // first of them in item order (timeline time, track, ItemKind, zone row, series, index) going forward, the last
+    // going backward. Invalid (valid() == false) if there is none.
+    // Cost: tracks without such items are skipped (Track::severity_count), and every series (zone rows, instants,
+    // messages, counter samples, frame marks) skips blocks without them; min_severity Info matches every item.
+    SeverityItem find_next_severity(int64_t t, proto::Severity min_severity = proto::Severity::Warning,
+                                    uint32_t track = kNone) const;
+    SeverityItem find_prev_severity(int64_t t, proto::Severity min_severity = proto::Severity::Warning,
+                                    uint32_t track = kNone) const;
+    // Stepping from an item found before: the next / previous item in item order, so that items sharing one
+    // timestamp (a coarse producer clock) are all visited. Invalid if `after` / `before` is invalid or there is none.
+    SeverityItem find_next_severity(const SeverityItem& after, proto::Severity min_severity = proto::Severity::Warning,
+                                    uint32_t track = kNone) const;
+    SeverityItem find_prev_severity(const SeverityItem& before,
+                                    proto::Severity min_severity = proto::Severity::Warning,
+                                    uint32_t track = kNone) const;
+    // The retained items with severity >= min_severity whose time (a zone's begin) lies in [t0, t1] (timeline), on
+    // one track or all (kNone), sorted in item order; at most the first max_items.
+    std::vector<SeverityItem> severity_items(int64_t t0, int64_t t1,
+                                             proto::Severity min_severity = proto::Severity::Warning,
+                                             uint32_t track = kNone, size_t max_items = SIZE_MAX) const;
+    // The zone of a Zone item (by its row position, so also when another zone of that row has the same begin);
+    // nullptr if it is not a zone or no longer exists.
+    const Zone* zone_of(const SeverityItem& item) const;
+    // Sums of Track::warning_count() / error_count() over all tracks (O(tracks)).
+    uint64_t total_warnings() const;
+    uint64_t total_errors() const;
+
     // ---- statistics ----
     // Per-name statistics over zones intersecting [t0, t1] (timeline), keyed by name text, sorted by total desc.
     std::vector<NameStats> range_statistics(int64_t t0, int64_t t1, const StatsOptions& opt = {}) const;
@@ -655,6 +764,11 @@ private:
     bool flush_all(uint64_t deadline_ns = ~0ull);
     uint64_t ingest_deadline_ns_ = ~0ull;  // end of the current ingest() budget (consumer monotonic), ~0 = none
     void add_flow_point(FlowPointData fp, uint32_t epoch);
+    // Track::warning_count() / error_count() of `track`: +1 (add) or -1 for an item of severity s (Info: no-op).
+    void count_severity(uint32_t track, proto::Severity s, bool add);
+    SeverityItem find_severity(int64_t t, bool forward, proto::Severity min_severity, uint32_t track) const;
+    SeverityItem step_severity(const SeverityItem& cur, bool forward, proto::Severity min_severity,
+                               uint32_t track) const;
     void add_dropped(Track& t, DroppedRange r);
     void merge_dropped_pending(Track& t);  // merges Track::dropped_pending_ into dropped_ (flush_track)
     // Index of the counter / frame series named `name` (taken from location `loc` when the record had no name id),

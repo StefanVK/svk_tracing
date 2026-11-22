@@ -134,6 +134,7 @@ void worker(int index) {
         { SVKT_ZONE_DYN(model_name); classify(t); }          // runtime-named zone
         if (t.frame % 50 == 0) SVKT_MESSAGEF(svkt::Level::Important, "frame %u: checkpoint", t.frame);
         SVKT_INSTANT_ARGS("defect found", "frame", t.frame, "score", 0.93);
+        if (!t.ok) SVKT_ERROR_ARGS("classify failed", "frame", t.frame);  // an error, kept long-term
     }
 }
 
@@ -152,6 +153,10 @@ svkt::export_chrome_json("run.json");                        // Perfetto / chrom
   instrumentation, which also compiles out with `SVKT_MIN_COMPILE_LEVEL` > 1; explicit API
   objects such as `svkt::Fiber`, `svkt::FiberScope`, `svkt::Zone` and the functions stay
   functional).
+* **Warnings and errors**: `SVKT_WARN("name")`, `SVKT_ERROR_ARGS("name", "k", v)`,
+  `SVKT_WARN_MESSAGEF(fmt, ...)`, `z.severity(svkt::Severity::Error)` on a named zone. The
+  severity is separate from the level; these macros default to `Level::Critical` so they survive
+  demotion, and take an explicit level as `SVKT_WARN_L("name", level)` (PROTOCOL 5.1).
 * **Coroutines**: derive your promise from `svkt::coro::TracedPromise<P>` and every
   coroutine gets its own fiber track automatically, with arrows from the zone that created
   it, from a `co_await` through the awaited coroutine's completion back to the resumption
@@ -258,7 +263,12 @@ timeline in flow order (also a thread that a flow only passes outside any zone),
 and fiber group with a text filter, to show or hide them one by one or all listed at once
 (right-click a track label to hide it directly). *Hide idle tracks* (H, on by default, as in
 Tracy) lays out only the threads, fibers and depth rows that have something in the visible
-time range. Right-click the time ruler (or *View > Time axis*) to label it
+time range. Warnings and errors (`SVKT_WARN`, `SVKT_ERROR`, ...) stand out in orange and red:
+zones get a striped band, also when merged into a block of tiny zones at low zoom; instants,
+messages and frames are drawn in their colour; track labels and the toolbar count them and the
+overview strip marks where they are. E / Shift+E (or the toolbar arrows) go to the next / previous
+one, select it and centre the view on it (*errors only* in the toolbar, *this track only* in the
+View menu); Find and Messages filter by severity. Right-click the time ruler (or *View > Time axis*) to label it
 with the wall clock (local time or UTC) instead of seconds from the first event; hovering
 the ruler and the Selection panel show the date and time either way, and so does resting
 the mouse on any time in the bottom panels (flow points, related zones, Messages, Find). Wall-clock times come
@@ -275,6 +285,7 @@ snapshot on its side ("save on producer"). The View menu's settings and those in
 svkt discover                                         # list producers
 svkt capture 127.0.0.1:47474 127.0.0.1:47475 -o session.svkt [--seconds 30]   # Ctrl+C stops
 svkt info session.svkt [--tracks] [--bench] [--budget-mb M]   # streams, tracks, counts, alignment, wall-clock span
+svkt info session.svkt --severity warning [--limit N] # list warnings and errors (--severity error: errors only)
 svkt convert session.svkt -o session.json             # Chrome Trace Event JSON
 svkt convert a.svkt -o merged.svkt                    # re-save (several inputs -> use the viewer)
 svkt gen -o big.svkt --zones 10000000 --streams 3     # synthetic data for viewer testing

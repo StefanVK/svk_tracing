@@ -186,11 +186,12 @@ void FindJob::clear() {
     total_ = 0;
     by_arg_ = 0;
     query_.clear();
+    min_severity_ = proto::Severity::Info;
     ++generation_;
 }
 
 void FindJob::start(const TraceModel& m, const std::string& query, bool exact, bool include_fiber_slices, Keep keep,
-                    bool include_args, std::vector<uint32_t> skip_streams) {
+                    bool include_args, std::vector<uint32_t> skip_streams, proto::Severity min_severity) {
     query_ = query;
     skip_streams_ = std::move(skip_streams);
     needle_ = to_lower_ascii(query);
@@ -198,6 +199,7 @@ void FindJob::start(const TraceModel& m, const std::string& query, bool exact, b
     fibers_ = include_fiber_slices;
     args_ = include_args;
     keep_ = keep;
+    min_severity_ = min_severity;
     match_.assign(m.strings().size(), int8_t(-1));
     hits_.clear();
     total_ = 0;
@@ -206,11 +208,15 @@ void FindJob::start(const TraceModel& m, const std::string& query, bool exact, b
     min_ns_ = kTimeMax;
     max_ns_ = 0;
     std::vector<uint32_t> tracks;  // (empty = all)
-    if (!skip_streams_.empty()) {
-        for (uint32_t ti = 0; ti < m.tracks().size(); ++ti)
-            if (!std::binary_search(skip_streams_.begin(), skip_streams_.end(), m.track(ti).stream))
-                tracks.push_back(ti);
-        if (tracks.empty()) {  // every process skipped: nothing to search
+    const bool by_severity = min_severity_ != proto::Severity::Info;
+    if (!skip_streams_.empty() || by_severity) {
+        // Skipped processes, and with a severity filter the tracks without such items (O(1) counts per track).
+        for (uint32_t ti = 0; ti < m.tracks().size(); ++ti) {
+            const Track& t = m.track(ti);
+            if (by_severity && t.severity_count(min_severity_) == 0) continue;
+            if (!std::binary_search(skip_streams_.begin(), skip_streams_.end(), t.stream)) tracks.push_back(ti);
+        }
+        if (tracks.empty()) {  // nothing to search
             min_ns_ = 0;
             running_ = false;
             has_results_ = true;
@@ -219,8 +225,9 @@ void FindJob::start(const TraceModel& m, const std::string& query, bool exact, b
         }
     }
     scan_.reset(m, tracks, ZoneScan::Range{});
-    running_ = !query.empty();
-    has_results_ = query.empty();
+    running_ = active();
+    has_results_ = !running_;
+    if (!running_) min_ns_ = 0;
     ++generation_;
 }
 
@@ -248,7 +255,10 @@ bool FindJob::advance(const TraceModel& m, double budget_ms) {
             default: return a.begin_tl < b.begin_tl;
         }
     };
+    const bool any_name = needle_.empty();  // (a severity filter alone)
+    const auto min_sev = uint8_t(min_severity_);
     const bool finished = scan_.run(m, budget, [&](uint32_t ti, int32_t lane, const Zone& z) {
+        if (uint8_t(z.severity()) < min_sev) return;
         const bool fiber = (z.flags & zflags::FiberSlice) != 0;
         uint32_t nid = 0;
         bool by_name = false;
@@ -256,14 +266,14 @@ bool FindJob::advance(const TraceModel& m, double budget_ms) {
             if (!fibers_) return;
             if (z.name) {
                 nid = m.strings().canonical(z.name);
-                by_name = name_matches(m, nid);
+                by_name = any_name || name_matches(m, nid);
             } else {
                 std::string_view n = m.zone_name(z);
-                by_name = exact_ ? iequals(n, needle_) : icontains(n, needle_);
+                by_name = any_name || (exact_ ? iequals(n, needle_) : icontains(n, needle_));
             }
         } else {
             nid = m.zone_name_id(z);
-            by_name = name_matches(m, nid);
+            by_name = any_name || name_matches(m, nid);
         }
         const Track& t = m.track(ti);
         if (!by_name) {
@@ -291,6 +301,7 @@ bool FindJob::advance(const TraceModel& m, double budget_ms) {
         h.duration = d;
         h.name = nid;
         h.depth = z.depth;
+        h.severity = z.severity();
         if (hits_.size() < kMaxHits) {
             hits_.push_back(h);
             if (hits_.size() == kMaxHits) std::make_heap(hits_.begin(), hits_.end(), before);
@@ -314,11 +325,12 @@ bool FindJob::advance(const TraceModel& m, double budget_ms) {
 // ---------------------------------------------------------------------------------------------------------------
 // MessageIndex
 // ---------------------------------------------------------------------------------------------------------------
-void MessageIndex::set_filter(const std::string& text, uint8_t min_level) {
+void MessageIndex::set_filter(const std::string& text, uint8_t min_level, proto::Severity min_severity) {
     std::string f = to_lower_ascii(text);
-    if (f == filter_ && min_level == min_level_) return;
+    if (f == filter_ && min_level == min_level_ && min_severity == min_severity_) return;
     filter_ = std::move(f);
     min_level_ = min_level;
+    min_severity_ = min_severity;
     dirty_ = true;
 }
 
@@ -368,7 +380,7 @@ void MessageIndex::update(const TraceModel& m, double budget_ms, double min_inte
             for (; msgs.valid(p); msgs.next(p), ++bi_) {
                 if (budget.expired()) return;
                 const LogMessage& lm = msgs.at(p);
-                if (lm.level < min_level_) continue;
+                if (lm.level < min_level_ || uint8_t(lm.severity()) < uint8_t(min_severity_)) continue;
                 if (!filter_.empty() && !icontains(m.message_text(s.index, lm), filter_)) continue;
                 out.push_back(MessageRow{s.to_timeline(lm.t), s.index, bi_, lm.t, lm.track, lm.hash});
             }

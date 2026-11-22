@@ -28,18 +28,19 @@ import time
 from . import _core
 from . import _proto as P
 from ._core import (  # noqa: F401 - public re-exports
-    CRITICAL, DETAIL, IMPORTANT, NORMAL, Config, __version__, flow_begin, flow_end,
-    flow_step, frame, instant, message, new_flow_id, now_ticks, plot, set_min_level,
-    set_thread_name, traced, zone,
+    CRITICAL, DETAIL, ERROR, IMPORTANT, INFO, NORMAL, WARNING, Config, __version__, error,
+    error_message, flow_begin, flow_end, flow_step, frame, instant, message, new_flow_id,
+    now_ticks, plot, set_min_level, set_thread_name, traced, warn, warn_message, zone,
 )
 from ._wsgi import wsgi_middleware  # noqa: F401
 from ._logging import LoggingHandler  # noqa: F401
 
 __all__ = [
-    "init", "shutdown", "is_active", "port", "stats", "zone", "traced", "instant", "plot",
-    "message", "frame", "flow_begin", "flow_step", "flow_end", "new_flow_id", "save",
-    "export_chrome_json", "wsgi_middleware", "set_thread_name", "set_min_level", "now_ticks",
-    "LoggingHandler", "Config", "DETAIL", "NORMAL", "IMPORTANT", "CRITICAL", "__version__",
+    "init", "shutdown", "is_active", "port", "stats", "zone", "traced", "instant", "warn",
+    "error", "plot", "message", "warn_message", "error_message", "frame", "flow_begin",
+    "flow_step", "flow_end", "new_flow_id", "save", "export_chrome_json", "wsgi_middleware",
+    "set_thread_name", "set_min_level", "now_ticks", "LoggingHandler", "Config", "DETAIL",
+    "NORMAL", "IMPORTANT", "CRITICAL", "INFO", "WARNING", "ERROR", "__version__",
 ]
 
 _init_lock = threading.Lock()

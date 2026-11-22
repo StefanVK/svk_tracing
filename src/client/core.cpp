@@ -1464,15 +1464,25 @@ void zone_end(ZoneState& z) noexcept { end_common(z, nullptr, 0, 0); }
 
 void zone_end_payload(ZoneState& z, const Payload& p) noexcept { end_common(z, p.buf, p.len, p.flags); }
 
-void instant(const SourceLoc& loc, const Payload* p) noexcept {
+namespace {
+// sev_flags: severity bits (0 for Info; instant() passes the constant, so it costs nothing there).
+SVKT_HOT_INLINE void instant_impl(const SourceLoc& loc, const Payload* p, uint16_t sev_flags) noexcept {
     const uint8_t level = static_cast<uint8_t>(loc.level);
     if (!level_on(level)) return;
     ThreadSlot* t = slot_or_attach();
     if (!t) return;
     const uint32_t id = loc_id(loc);
     uint64_t body[1] = {now()};
-    emit(t, proto::Rec::Instant, level, p ? p->flags : 0, clamp_depth(t->cur->depth.load(std::memory_order_relaxed)),
-         id, cur_track_field(t, level), body, 8, p ? p->buf : nullptr, p ? p->len : 0);
+    emit(t, proto::Rec::Instant, level, static_cast<uint16_t>((p ? p->flags : 0) | sev_flags),
+         clamp_depth(t->cur->depth.load(std::memory_order_relaxed)), id, cur_track_field(t, level), body, 8,
+         p ? p->buf : nullptr, p ? p->len : 0);
+}
+}  // namespace
+
+void instant(const SourceLoc& loc, const Payload* p) noexcept { instant_impl(loc, p, 0); }
+
+void instant_sev(const SourceLoc& loc, ::svkt::Severity sev, const Payload* p) noexcept {
+    instant_impl(loc, p, severity_flags(sev));
 }
 
 void counter(const SourceLoc& loc, double value, std::string_view runtime_name) noexcept {
@@ -1491,7 +1501,7 @@ void counter(const SourceLoc& loc, double value, std::string_view runtime_name) 
 }
 
 namespace {
-void message_impl(const SourceLoc& loc, std::string_view text, bool truncated) noexcept {
+void message_impl(const SourceLoc& loc, std::string_view text, bool truncated, uint16_t sev_flags) noexcept {
     const uint8_t level = static_cast<uint8_t>(loc.level);
     ThreadSlot* t = slot_or_attach();
     if (!t) return;
@@ -1508,25 +1518,19 @@ void message_impl(const SourceLoc& loc, std::string_view text, bool truncated) n
     std::memcpy(body, &ts, 8);
     const uint32_t color = loc.color;
     std::memcpy(body + 8, &color, 4);
-    emit(t, proto::Rec::Message, level, truncated ? proto::flags::Truncated : 0,
+    emit(t, proto::Rec::Message, level, static_cast<uint16_t>((truncated ? proto::flags::Truncated : 0) | sev_flags),
          clamp_depth(t->cur->depth.load(std::memory_order_relaxed)), id, cur_track_field(t, level), body, 16, pl,
          static_cast<uint32_t>(3 + n));
 }
-}  // namespace
 
-void message(const SourceLoc& loc, std::string_view text) noexcept {
-    if (!level_on(static_cast<uint8_t>(loc.level))) return;
-    message_impl(loc, text, false);
-}
-
-void messagef(const SourceLoc& loc, const char* fmt, ...) noexcept {
-    if (!level_on(static_cast<uint8_t>(loc.level))) return;
+// Formats into a stack buffer of kMaxMessageBytes and records the message (the level was checked).
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 3, 0)))
+#endif
+void vmessage_impl(const SourceLoc& loc, uint16_t sev_flags, const char* fmt, va_list ap) noexcept {
     char buf[kMaxMessageBytes + 1];
     if (!fmt) fmt = "";  // a null format records an empty message
-    va_list ap;
-    va_start(ap, fmt);
     int n = std::vsnprintf(buf, sizeof buf, fmt, ap);
-    va_end(ap);
     if (n < 0) return;
     bool truncated = static_cast<size_t>(n) > kMaxMessageBytes;
     size_t len = truncated ? kMaxMessageBytes : static_cast<size_t>(n);
@@ -1543,7 +1547,34 @@ void messagef(const SourceLoc& loc, const char* fmt, ...) noexcept {
         }
         sv = std::string_view(buf, len);
     }
-    message_impl(loc, sv, truncated);
+    message_impl(loc, sv, truncated, sev_flags);
+}
+}  // namespace
+
+void message(const SourceLoc& loc, std::string_view text) noexcept {
+    if (!level_on(static_cast<uint8_t>(loc.level))) return;
+    message_impl(loc, text, false, 0);
+}
+
+void message_sev(const SourceLoc& loc, ::svkt::Severity sev, std::string_view text) noexcept {
+    if (!level_on(static_cast<uint8_t>(loc.level))) return;
+    message_impl(loc, text, false, severity_flags(sev));
+}
+
+void messagef(const SourceLoc& loc, const char* fmt, ...) noexcept {
+    if (!level_on(static_cast<uint8_t>(loc.level))) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vmessage_impl(loc, 0, fmt, ap);
+    va_end(ap);
+}
+
+void messagef_sev(const SourceLoc& loc, ::svkt::Severity sev, const char* fmt, ...) noexcept {
+    if (!level_on(static_cast<uint8_t>(loc.level))) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vmessage_impl(loc, severity_flags(sev), fmt, ap);
+    va_end(ap);
 }
 
 void frame(const SourceLoc& loc) noexcept {
@@ -1582,6 +1613,14 @@ static_assert(kPlArgI64 == static_cast<uint8_t>(proto::ArgType::I64) &&
               kPlArgBool == static_cast<uint8_t>(proto::ArgType::Bool) &&
               kPlArgStr == static_cast<uint8_t>(proto::ArgType::StrInline));
 static_assert(kPlTruncated == proto::flags::Truncated);
+static_assert(kPlSeverityShift == proto::flags::SeverityShift && kPlSeverityMask == proto::flags::SeverityMask);
+static_assert(static_cast<uint8_t>(::svkt::Severity::Info) == static_cast<uint8_t>(proto::Severity::Info) &&
+              static_cast<uint8_t>(::svkt::Severity::Warning) == static_cast<uint8_t>(proto::Severity::Warning) &&
+              static_cast<uint8_t>(::svkt::Severity::Error) == static_cast<uint8_t>(proto::Severity::Error));
+static_assert(severity_flags(::svkt::Severity::Error) == proto::severity_to_flags(proto::Severity::Error) &&
+              severity_flags(static_cast<::svkt::Severity>(7)) == proto::severity_to_flags(proto::Severity::Error));
+// Severity bits are wire flags: emit_w() and demotion keep them in the record header.
+static_assert((proto::flags::SeverityMask & ~rec::kWireFlagMask) == 0);
 
 // ---------------------------------------------------------------------------------------
 // Fibers

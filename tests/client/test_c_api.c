@@ -26,7 +26,8 @@ int svkt_c_scenario_init(void) {
 /* Records a known set of events; returns 1 on success. *out_fiber_track and *out_flow receive the
  * fiber track and the flow id used. */
 int svkt_c_scenario(const char* save_path, const char* json_path, uint64_t* out_fiber_track, uint64_t* out_flow) {
-    static uint32_t loc_zone, loc_inner, loc_instant, loc_plot, loc_msg, loc_frame, loc_flow, loc_fzone, loc_dyn;
+    static uint32_t loc_zone, loc_inner, loc_instant, loc_plot, loc_msg, loc_frame, loc_flow, loc_fzone, loc_dyn,
+        loc_warn, loc_sev_zone;
     svkt_zone_ctx z, inner, fz, dz;
     svkt_args a;
     svkt_fiber* fiber;
@@ -44,6 +45,8 @@ int svkt_c_scenario(const char* save_path, const char* json_path, uint64_t* out_
     loc_flow = svkt_loc_register("", "svkt_c_scenario", __FILE__, __LINE__, 0, SVKT_LEVEL_NORMAL);
     loc_fzone = svkt_loc_register("c_fiber_zone", "svkt_c_scenario", __FILE__, __LINE__, 0, SVKT_LEVEL_NORMAL);
     loc_dyn = svkt_loc_register("", "svkt_c_scenario", __FILE__, __LINE__, 0, SVKT_LEVEL_NORMAL);
+    loc_warn = svkt_loc_register("c_warn", "svkt_c_scenario", __FILE__, __LINE__, 0, SVKT_LEVEL_CRITICAL);
+    loc_sev_zone = svkt_loc_register("c_sev_zone", "svkt_c_scenario", __FILE__, __LINE__, 0, SVKT_LEVEL_NORMAL);
     if (!loc_zone || !loc_inner || loc_zone == loc_inner) return 0;
 
     flow = svkt_new_flow_id();
@@ -78,6 +81,16 @@ int svkt_c_scenario(const char* save_path, const char* json_path, uint64_t* out_
 
     svkt_zone_begin(&dz, loc_dyn);
     svkt_zone_name(&dz, "c_dynamic_name", SVKT_NTS);
+    svkt_zone_end(&dz);
+
+    /* severities */
+    svkt_instant_sev(loc_warn, SVKT_SEVERITY_WARNING, NULL);
+    svkt_args_init(&a);
+    svkt_args_i64(&a, "code", 4);
+    svkt_instant_sev(loc_warn, SVKT_SEVERITY_ERROR, &a);
+    svkt_message_sev(loc_msg, SVKT_SEVERITY_ERROR, "c error text", SVKT_NTS);
+    svkt_zone_begin(&dz, loc_sev_zone); /* severity only, no payload */
+    svkt_zone_severity(&dz, SVKT_SEVERITY_WARNING);
     svkt_zone_end(&dz);
 
     /* invalid loc ids are ignored */

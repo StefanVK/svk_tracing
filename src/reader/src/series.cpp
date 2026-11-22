@@ -16,9 +16,11 @@ inline int64_t absdiff(int64_t a, int64_t b) {
 // Duplicate: same name/location and either identical times, or overlapping (which two distinct zones at one depth
 // can never legitimately do) with begin and end within tol. The tolerance absorbs tiny clock-mapping differences
 // between the live copy of a zone and its re-sent history copy after a reconnect; requiring overlap keeps distinct
-// back-to-back zones of a tight loop (same name, closer than tol) from being merged.
+// back-to-back zones of a tight loop (same name, closer than tol) from being merged. Zones of different severity are
+// never duplicates (a re-sent copy has the severity of the original).
 bool ZoneLane::dup_of(const Zone& a, const Zone& b, int64_t tol) {
-    if (a.name != b.name || a.loc != b.loc || ((a.flags ^ b.flags) & zflags::FiberSlice) != 0) return false;
+    if (a.name != b.name || a.loc != b.loc || ((a.flags ^ b.flags) & (zflags::FiberSlice | zflags::SeverityMask)) != 0)
+        return false;
     if (a.begin == b.begin && a.end == b.end) return true;
     return overlaps(a, b) && absdiff(a.begin, b.begin) <= tol && absdiff(a.end, b.end) <= tol;
 }
@@ -38,6 +40,7 @@ static void summarize(ZoneLane::Block& b, size_t idx, const Zone& z) {
     b.min_begin = std::min(b.min_begin, z.begin);
     b.max_end = std::max(b.max_end, z.end);
     b.max_level = std::max(b.max_level, z.level);
+    b.max_severity = std::max(b.max_severity, static_cast<uint8_t>(z.severity()));
     b.max_dur = std::max(b.max_dur, dur);
     if (idx % ZoneLane::kGroupZones == 0) b.groups.emplace_back();
     ZoneLane::Group& g = b.groups.back();
@@ -51,6 +54,36 @@ static void summarize(ZoneLane::Block& b, size_t idx, const Zone& z) {
     g.last_begin = z.begin;
     g.last_end = std::max(g.last_end, z.end);
     g.max_dur = std::max(g.max_dur, dur);
+    g.max_severity = std::max(g.max_severity, static_cast<uint8_t>(z.severity()));
+}
+
+ZoneLane::Pos ZoneLane::pos_of(uint64_t i) const {
+    if (i >= size_) return end_pos();
+    auto it = std::upper_bound(block_start_.begin(), block_start_.end(), i);
+    const uint32_t b = static_cast<uint32_t>(it - block_start_.begin() - 1);
+    return Pos{b, static_cast<uint32_t>(i - block_start_[b])};
+}
+
+uint8_t ZoneLane::range_max_severity(Pos a, Pos b) const {
+    constexpr uint8_t kTop = static_cast<uint8_t>(proto::Severity::Error);
+    uint8_t m = 0;
+    for (uint32_t bi = a.block; bi < blocks_.size() && bi <= b.block && m < kTop; ++bi) {
+        const Block& B = blocks_[bi];
+        const uint32_t from = bi == a.block ? a.idx : 0;
+        const uint32_t to = bi == b.block ? b.idx : static_cast<uint32_t>(B.z.size());
+        if (from >= to || B.max_severity <= m) continue;
+        for (uint32_t i = from; i < to && m < kTop;) {
+            // Whole groups from their summary; the partial ones at either end zone by zone.
+            if (i % kGroupZones == 0 && i + kGroupZones <= to) {
+                m = std::max(m, B.groups[i / kGroupZones].max_severity);
+                i += kGroupZones;
+            } else {
+                m = std::max(m, static_cast<uint8_t>(B.z[i].severity()));
+                ++i;
+            }
+        }
+    }
+    return m;
 }
 
 void ZoneLane::recompute_block(Block& b) {
@@ -59,6 +92,7 @@ void ZoneLane::recompute_block(Block& b) {
     b.max_gap = kTimeMin;
     b.max_dur = 0;
     b.max_level = 0;
+    b.max_severity = 0;
     b.groups.clear();
     for (size_t i = 0; i < b.z.size(); ++i) summarize(b, i, b.z[i]);
     max_dur_ = std::max(max_dur_, b.max_dur);
@@ -170,6 +204,34 @@ const Zone* ZoneLane::find_begin(int64_t begin, uint32_t name, uint32_t loc) con
         if ((name == ~0u || z.name == name) && (loc == ~0u || z.loc == loc)) return &z;
     }
     return nullptr;
+}
+
+ZoneLane::Pos ZoneLane::find_severity(int64_t t, bool forward, proto::Severity min) const {
+    const uint8_t want = static_cast<uint8_t>(min);
+    auto hit = [&](const Zone& z) { return static_cast<uint8_t>(z.severity()) >= want; };
+    if (forward) {
+        if (t == kTimeMax) return end_pos();
+        for (Pos p = lower_bound_begin(t + 1); p.block < blocks_.size();) {
+            const Block& b = blocks_[p.block];
+            if (b.max_severity >= want) {
+                for (uint32_t i = p.idx; i < b.z.size(); ++i)
+                    if (hit(b.z[i])) return Pos{p.block, i};
+            }
+            p = Pos{p.block + 1, 0};
+        }
+        return end_pos();
+    }
+    // The zones before the first one with begin >= t, newest first.
+    if (blocks_.empty()) return end_pos();
+    const Pos e = lower_bound_begin(t);
+    for (size_t bi = std::min<size_t>(e.block, blocks_.size() - 1) + 1; bi-- > 0;) {
+        const Block& b = blocks_[bi];
+        if (b.max_severity < want) continue;
+        const size_t n = bi == e.block ? e.idx : b.z.size();
+        for (size_t i = n; i-- > 0;)
+            if (hit(b.z[i])) return Pos{static_cast<uint32_t>(bi), static_cast<uint32_t>(i)};
+    }
+    return end_pos();
 }
 
 size_t ZoneLane::memory_bytes() const {

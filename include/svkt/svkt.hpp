@@ -46,6 +46,11 @@ namespace svkt {
 
 enum class Level : uint8_t { Detail = 0, Normal = 1, Important = 2, Critical = 3 };
 
+// What a record is (PROTOCOL 5.1, record flags bits 4-5), independent of its Level: the level says how
+// long and at which stream level a record is kept, the severity whether it is a warning or an error.
+// Set by SVKT_WARN* / SVKT_ERROR* / SVKT_MESSAGE_SEV / ZoneEx::severity(); every other record is Info.
+enum class Severity : uint8_t { Info = 0, Warning = 1, Error = 2 };
+
 // One retention tier. `bytes` is the tier's share of the shared chunk pool (rounded down to
 // whole chunks, at least one chunk). Tier 0 receives every recorded event with level >=
 // min_level; tier k+1 is fed by demotion out of tier k (only events with level >= its
@@ -173,7 +178,7 @@ struct Context;
 inline constexpr uint32_t kZonePayloadBytes = 256;
 struct Payload {
     uint16_t len = 0;
-    uint16_t flags = 0;              // wire flags (TRUNCATED)
+    uint16_t flags = 0;              // wire flags (TRUNCATED, severity)
     uint8_t buf[kZonePayloadBytes];  // intentionally not initialized
     Payload() noexcept {}
 };
@@ -183,6 +188,13 @@ struct Payload {
 inline constexpr uint8_t kPlTagName = 1, kPlTagFlow = 2, kPlTagArg = 3;
 inline constexpr uint8_t kPlArgI64 = 1, kPlArgU64 = 2, kPlArgF64 = 3, kPlArgBool = 4, kPlArgStr = 5;
 inline constexpr uint16_t kPlTruncated = 0x0002;
+inline constexpr uint16_t kPlSeverityShift = 4, kPlSeverityMask = 0x0030;
+
+// Wire flag bits of a severity (a value outside the enum counts as Error).
+constexpr uint16_t severity_flags(Severity s) noexcept {
+    const unsigned v = static_cast<unsigned>(s);
+    return static_cast<uint16_t>((v > 2u ? 2u : v) << kPlSeverityShift);
+}
 
 // Largest prefix length <= max that does not split a UTF-8 sequence.
 inline size_t utf8_fit(std::string_view s, size_t max) noexcept {
@@ -310,11 +322,19 @@ void zone_begin_fiber(ZoneState& z, const SourceLoc& loc, Fiber& fiber) noexcept
 void zone_end(ZoneState& z) noexcept;
 void zone_end_payload(ZoneState& z, const Payload& p) noexcept;
 void instant(const SourceLoc& loc, const Payload* p) noexcept;
+// The same with a severity (separate entry points: the Info ones above do no extra work).
+void instant_sev(const SourceLoc& loc, Severity sev, const Payload* p) noexcept;
 void counter(const SourceLoc& loc, double value, std::string_view runtime_name) noexcept;
 void message(const SourceLoc& loc, std::string_view text) noexcept;
 void messagef(const SourceLoc& loc, const char* fmt, ...) noexcept
 #if defined(__GNUC__) || defined(__clang__)
     __attribute__((format(printf, 2, 3)))
+#endif
+    ;
+void message_sev(const SourceLoc& loc, Severity sev, std::string_view text) noexcept;
+void messagef_sev(const SourceLoc& loc, Severity sev, const char* fmt, ...) noexcept
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((format(printf, 3, 4)))
 #endif
     ;
 void frame(const SourceLoc& loc) noexcept;
@@ -384,6 +404,12 @@ public:
     ZoneEx& flow_begin(uint64_t id) noexcept { return flow(1, id); }
     ZoneEx& flow_step(uint64_t id) noexcept { return flow(2, id); }
     ZoneEx& flow_end(uint64_t id) noexcept { return flow(3, id); }
+    // Marks the zone as a warning or an error (e.g. the step failed); the last call wins. Written with
+    // the zone's end; the zone keeps its level.
+    ZoneEx& severity(Severity s) noexcept {
+        if (s_.ctx) p_.flags = static_cast<uint16_t>((p_.flags & ~detail::kPlSeverityMask) | detail::severity_flags(s));
+        return *this;
+    }
     // Used by SVKT_ZONE_DYN* / SVKT_ZONE_NAMED_DYN / SVKT_ZONE_ARGS, whose expansion ends in
     // `(z.active() ? z.name(n) : z.self_())`: the name is evaluated only for an active zone, and a
     // member call can still be chained onto the macro (SVKT_ZONE_ARGS(...).flow_begin(id)).
@@ -505,6 +531,10 @@ public:
         if (open_) zone()->flow_end(id);
         return *this;
     }
+    AsyncZone& severity(Severity s) noexcept {
+        if (open_) zone()->severity(s);
+        return *this;
+    }
     AsyncZone& self_() noexcept { return *this; }  // used by SVKT_ASYNC_BEGIN (see ZoneEx::self_)
 
 private:
@@ -551,6 +581,7 @@ public:
     constexpr NullZone& flow_begin(uint64_t) noexcept { return *this; }
     constexpr NullZone& flow_step(uint64_t) noexcept { return *this; }
     constexpr NullZone& flow_end(uint64_t) noexcept { return *this; }
+    constexpr NullZone& severity(Severity) noexcept { return *this; }
 };
 
 // (a function, so comparing an 8-bit level against 0 does not trigger -Wtype-limits; the
@@ -586,6 +617,14 @@ inline void instant_args(const SourceLoc& loc, const KV&... kv) noexcept {
     Payload p;
     pl_args(p, kv...);
     instant(loc, &p);
+}
+inline void instant_args_sev(const SourceLoc& loc, Severity sev) noexcept { instant_sev(loc, sev, nullptr); }
+template <class... KV>
+inline void instant_args_sev(const SourceLoc& loc, Severity sev, const KV&... kv) noexcept {
+    static_assert(sizeof...(KV) % 2 == 0, "svkt: instant args take key/value pairs");
+    Payload p;
+    pl_args(p, kv...);
+    instant_sev(loc, sev, &p);
 }
 
 }  // namespace detail
@@ -694,6 +733,39 @@ inline void instant_args(const SourceLoc& loc, const KV&... kv) noexcept {
         }                                                              \
     } while (0)
 
+// Warnings and errors: instants with severity Warning / Error (PROTOCOL 5.1), e.g.
+//   SVKT_WARN("frame late");   SVKT_ERROR_ARGS("grab failed", "camera", id, "code", rc);
+// Their level is Level::Critical unless given (the _L variants), so they survive tier demotion into the
+// long-term tier and a stream level filter. An explicit level wins: SVKT_WARN_L("retry", Level::Detail)
+// is a Detail record, demoted, filtered and stripped like any other (the caller's choice). The level
+// filters apply unchanged: SVKT_MIN_COMPILE_LEVEL (a Critical macro is never stripped), set_min_level()
+// and the stream level of a consumer. The args are evaluated as for SVKT_INSTANT_ARGS.
+#define SVKT_WARN(name) SVKT_INSTANT_SEV_(name, ::svkt::Level::Critical, ::svkt::Severity::Warning)
+#define SVKT_WARN_L(name, lvl) SVKT_INSTANT_SEV_(name, lvl, ::svkt::Severity::Warning)
+#define SVKT_WARN_ARGS(name, ...) \
+    SVKT_INSTANT_ARGS_SEV_(name, ::svkt::Level::Critical, ::svkt::Severity::Warning, __VA_ARGS__)
+#define SVKT_WARN_ARGS_L(name, lvl, ...) SVKT_INSTANT_ARGS_SEV_(name, lvl, ::svkt::Severity::Warning, __VA_ARGS__)
+#define SVKT_ERROR(name) SVKT_INSTANT_SEV_(name, ::svkt::Level::Critical, ::svkt::Severity::Error)
+#define SVKT_ERROR_L(name, lvl) SVKT_INSTANT_SEV_(name, lvl, ::svkt::Severity::Error)
+#define SVKT_ERROR_ARGS(name, ...) \
+    SVKT_INSTANT_ARGS_SEV_(name, ::svkt::Level::Critical, ::svkt::Severity::Error, __VA_ARGS__)
+#define SVKT_ERROR_ARGS_L(name, lvl, ...) SVKT_INSTANT_ARGS_SEV_(name, lvl, ::svkt::Severity::Error, __VA_ARGS__)
+
+#define SVKT_INSTANT_SEV_(name, lvl, sev)                         \
+    do {                                                          \
+        if constexpr (SVKT_LEVEL_ON_(lvl)) {                      \
+            SVKT_LOC_(svkt_inst_loc_, name, lvl, 0);              \
+            ::svkt::detail::instant_sev(svkt_inst_loc_, sev, nullptr); \
+        }                                                         \
+    } while (0)
+#define SVKT_INSTANT_ARGS_SEV_(name, lvl, sev, ...)                         \
+    do {                                                                    \
+        if constexpr (SVKT_LEVEL_ON_(lvl)) {                                \
+            SVKT_LOC_(svkt_inst_loc_, name, lvl, 0);                        \
+            ::svkt::detail::instant_args_sev(svkt_inst_loc_, sev, __VA_ARGS__); \
+        }                                                                   \
+    } while (0)
+
 #define SVKT_PLOT(name, value)                                                       \
     do {                                                                             \
         if constexpr (SVKT_LEVEL_ON_(::svkt::Level::Normal)) {                       \
@@ -726,6 +798,26 @@ inline void instant_args(const SourceLoc& loc, const KV&... kv) noexcept {
             ::svkt::detail::messagef(svkt_msg_loc_, __VA_ARGS__); \
         }                                                         \
     } while (0)
+// The same with a severity (svkt::Severity; may be a run-time value, evaluated like the text).
+#define SVKT_MESSAGE_SEV(lvl, sev, text)                                   \
+    do {                                                                   \
+        if constexpr (SVKT_LEVEL_ON_(lvl)) {                               \
+            SVKT_LOC_(svkt_msg_loc_, "", lvl, 0);                          \
+            ::svkt::detail::message_sev(svkt_msg_loc_, (sev), (text));     \
+        }                                                                  \
+    } while (0)
+#define SVKT_MESSAGEF_SEV(lvl, sev, ...)                                   \
+    do {                                                                   \
+        if constexpr (SVKT_LEVEL_ON_(lvl)) {                               \
+            SVKT_LOC_(svkt_msg_loc_, "", lvl, 0);                          \
+            ::svkt::detail::messagef_sev(svkt_msg_loc_, (sev), __VA_ARGS__); \
+        }                                                                  \
+    } while (0)
+// Warning / error messages at Level::Critical (as SVKT_WARN / SVKT_ERROR; another level: SVKT_MESSAGE_SEV).
+#define SVKT_WARN_MESSAGE(text) SVKT_MESSAGE_SEV(::svkt::Level::Critical, ::svkt::Severity::Warning, text)
+#define SVKT_WARN_MESSAGEF(...) SVKT_MESSAGEF_SEV(::svkt::Level::Critical, ::svkt::Severity::Warning, __VA_ARGS__)
+#define SVKT_ERROR_MESSAGE(text) SVKT_MESSAGE_SEV(::svkt::Level::Critical, ::svkt::Severity::Error, text)
+#define SVKT_ERROR_MESSAGEF(...) SVKT_MESSAGEF_SEV(::svkt::Level::Critical, ::svkt::Severity::Error, __VA_ARGS__)
 
 #define SVKT_FRAME(name)                                                   \
     do {                                                                   \
@@ -833,10 +925,24 @@ inline void instant_args(const SourceLoc& loc, const KV&... kv) noexcept {
 #define SVKT_INSTANT(name) SVKT_DISCARD_(name)
 #define SVKT_INSTANT_L(name, lvl) SVKT_DISCARD_(name, lvl)
 #define SVKT_INSTANT_ARGS(name, ...) SVKT_DISCARD2_(name, __VA_ARGS__)
+#define SVKT_WARN(name) SVKT_DISCARD_(name)
+#define SVKT_WARN_L(name, lvl) SVKT_DISCARD_(name, lvl)
+#define SVKT_WARN_ARGS(name, ...) SVKT_DISCARD2_(name, __VA_ARGS__)
+#define SVKT_WARN_ARGS_L(name, lvl, ...) SVKT_DISCARD2_(name, lvl, __VA_ARGS__)
+#define SVKT_ERROR(name) SVKT_DISCARD_(name)
+#define SVKT_ERROR_L(name, lvl) SVKT_DISCARD_(name, lvl)
+#define SVKT_ERROR_ARGS(name, ...) SVKT_DISCARD2_(name, __VA_ARGS__)
+#define SVKT_ERROR_ARGS_L(name, lvl, ...) SVKT_DISCARD2_(name, lvl, __VA_ARGS__)
 #define SVKT_PLOT(name, value) SVKT_DISCARD_(name, value)
 #define SVKT_PLOT_DYN(name_sv, value) SVKT_DISCARD_(name_sv, value)
 #define SVKT_MESSAGE(lvl, text) SVKT_DISCARD_(lvl, text)
 #define SVKT_MESSAGEF(lvl, ...) SVKT_DISCARD_(lvl, __VA_ARGS__)
+#define SVKT_MESSAGE_SEV(lvl, sev, text) SVKT_DISCARD_(lvl, sev, text)
+#define SVKT_MESSAGEF_SEV(lvl, sev, ...) SVKT_DISCARD_(lvl, sev, __VA_ARGS__)
+#define SVKT_WARN_MESSAGE(text) SVKT_DISCARD_(text)
+#define SVKT_WARN_MESSAGEF(...) SVKT_DISCARD_(__VA_ARGS__)
+#define SVKT_ERROR_MESSAGE(text) SVKT_DISCARD_(text)
+#define SVKT_ERROR_MESSAGEF(...) SVKT_DISCARD_(__VA_ARGS__)
 #define SVKT_FRAME(name) SVKT_DISCARD_(name)
 #define SVKT_FLOW_BEGIN(id) SVKT_DISCARD_(id)
 #define SVKT_FLOW_STEP(id) SVKT_DISCARD_(id)

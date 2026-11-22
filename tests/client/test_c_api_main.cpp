@@ -100,6 +100,37 @@ TEST_CASE("C API: init, locations, zones with args/flows, events, fibers, save/e
             CHECK(m.color == 0xFF0000);
         }
     CHECK(msg);
+
+    // severities
+    int warn = 0, err_inst = 0, err_msg = 0, sev_zone = 0;
+    for (const auto& i : f.instants) {
+        if (f.name_of(i) != "c_warn") continue;
+        CHECK(i.level == 3);
+        if (i.severity == 1) {
+            ++warn;
+            CHECK(i.args.empty());
+        }
+        if (i.severity == 2) {
+            ++err_inst;
+            REQUIRE(f.arg(i.args, "code"));
+            CHECK(f.arg(i.args, "code")->u == 4);
+        }
+    }
+    for (const auto& m : f.messages) {
+        if (m.text == "c error text") err_msg += m.severity == 2 && m.level == 3;
+        if (m.text == "c message text") CHECK(m.severity == 0);
+    }
+    for (const auto& x : f.zones) {
+        if (f.name_of(x) == "c_sev_zone") sev_zone += x.severity == 1 && x.level == 1;
+        else CHECK(x.severity == 0);
+    }
+    for (const auto& i : f.instants)
+        if (f.name_of(i) == "c_instant") CHECK(i.severity == 0);
+    CHECK(warn == 1);
+    CHECK(err_inst == 1);
+    CHECK(err_msg == 1);
+    CHECK(sev_zone == 1);
+
     size_t frames = 0;
     for (const auto& fr : f.frames) frames += f.loc_name(fr.loc) == "c_camera";
     CHECK(frames == 1);

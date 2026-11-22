@@ -81,6 +81,9 @@ const char* flow_point_help(std::string_view name) {
 }
 
 constexpr const char* kZoneLinkHint = "Double-click: show it in the timeline (the selection stays). Right-click: menu.";
+constexpr const char* kSeverityTip =
+    "The program marked this as a warning or an error (SVKT_WARN / SVKT_ERROR and the like),\n"
+    "independently of its level. E / Shift+E: next / previous warning or error.";
 // `toward`: a zone the view should lean towards (Timeline::reveal), e.g. the neighbouring point of a flow.
 bool zone_link(Timeline& tl, const ZoneRef& ref, const ZoneRef& toward = {}) {
     if (!ImGui::IsItemHovered()) return false;
@@ -245,6 +248,11 @@ void App::draw_selection_panel() {
     const ZoneRef ref = tl.selected();
     const Zone* z = ref.valid() ? model_.resolve(ref) : nullptr;
     if (!z) {
+        // Next / previous problem went to an item that is not a zone (instant, message, ...).
+        if (const SeverityItem cp = tl.current_problem(); cp.valid() && cp.kind != ItemKind::Zone) {
+            draw_problem_item(cp);
+            return;
+        }
         ImGui::TextDisabled("Click a zone in the timeline to select it.");
         if (ref.valid()) ImGui::TextDisabled("(the selected zone is no longer available: evicted or replaced)");
         return;
@@ -313,6 +321,16 @@ void App::draw_selection_panel() {
             return hovered;
         };
         static constexpr const char* kTimeTip = "Time from the origin (the first event on the timeline).";
+        if (const proto::Severity sev = zc.severity(); is_problem(sev)) {
+            ImGui::TableNextRow();
+            ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, col32(severity_rgb(sev), 45));
+            ImGui::TableNextColumn();
+            ImGui::TextDisabled("severity");
+            ImGui::SetItemTooltip("%s", kSeverityTip);
+            ImGui::TableNextColumn();
+            ImGui::TextColored(severity_col4(sev), "%s", sev == proto::Severity::Error ? "ERROR" : "WARNING");
+            ImGui::SetItemTooltip("%s", kSeverityTip);
+        }
         row("duration", open ? "open (running " + format_duration_precise(sat_sub(e, b)) + ")"
                              : format_duration_precise(zc.duration()));
         time_tooltip(row("begin", format_axis_time(sat_sub(b, tl.origin()), 1)), tl, t.stream, b, 9, kTimeTip);
@@ -612,6 +630,105 @@ void App::draw_selection_panel() {
 // highlight color as a bar between box and label (like the process colors); the highlighted directions are listed in
 // time order by draw_related_list, below the zone's details. Toggles are checkboxes and actions are buttons, as in
 // the toolbar.
+void App::draw_problem_item(const SeverityItem& it) {
+    Timeline& tl = timeline_;
+    if (it.track >= model_.tracks().size() || it.stream >= model_.streams().size()) return;
+    const Stream& s = model_.stream(it.stream);
+    const float fs = ImGui::GetFontSize();
+    // Positions (index, series, flow point) hold until the model changes: an item is used only when it still has its
+    // time there.
+    auto at = [](const auto& series, uint64_t i, int64_t t) -> decltype(&series[0]) {
+        return i < series.size() && series[i].t == t ? &series[i] : nullptr;
+    };
+    ImGui::TextColored(severity_col4(it.severity), "%s", it.severity == proto::Severity::Error ? "ERROR" : "WARNING");
+    ImGui::SameLine();
+    ImGui::Text("%s", item_kind_name(it.kind));
+    ImGui::SetItemTooltip("%s", kSeverityTip);
+    if (ImGui::BeginTable("##problem", 2, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg)) {
+        auto row = [](const char* k, const std::string& v) {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::TextDisabled("%s", k);
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(v.c_str());
+            full_text_tooltip(v);
+        };
+        row("time", format_axis_time(sat_sub(it.t_timeline, tl.origin()), 1));
+        time_tooltip(ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip), tl, it.stream, it.t_timeline, 9,
+                     "Time from the origin (the first event on the timeline).");
+        row("process", s.display_name());
+        row("track", tl.track_label(it.track));
+        switch (it.kind) {
+            case ItemKind::Instant:
+                if (const Instant* i = at(model_.track(it.track).instants(), it.index, it.t_local)) {
+                    row("name", std::string(instant_name(model_, *i)));
+                    row("level", level_name(i->level));
+                    if (i->payload)
+                        for (const Arg& a : model_.payload(it.stream, i->payload).args)
+                            row(std::string(a.key).c_str(), format_arg_value(a));
+                }
+                break;
+            case ItemKind::Message:
+                if (const LogMessage* lm = at(s.messages(), it.index, it.t_local)) {
+                    row("level", level_name(lm->level));
+                    const std::string_view text = model_.message_text(it.stream, *lm);
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn();
+                    ImGui::TextDisabled("text");
+                    ImGui::TableNextColumn();
+                    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() +
+                                           std::max(fs * 10, ImGui::GetContentRegionAvail().x));
+                    ImGui::TextColored(severity_col4(it.severity), "%.*s", int(text.size()), text.data());
+                    ImGui::PopTextWrapPos();
+                }
+                break;
+            case ItemKind::Counter:
+                if (it.series < s.counters().size()) {
+                    const CounterSeries& c = s.counters()[it.series];
+                    row("counter", std::string(model_.str(c.name)));
+                    if (const CounterSample* cs = at(c.samples(), it.index, it.t_local))
+                        row("value", format_value(cs->v));
+                }
+                break;
+            case ItemKind::Frame:
+                if (it.series < s.frame_sets().size()) {
+                    row("frames", std::string(model_.str(s.frame_sets()[it.series].name)));
+                    row("frame", "#" + std::to_string(it.index));
+                }
+                break;
+            case ItemKind::Flow:
+                if (it.flow_point < model_.flow_points().size()) {
+                    const FlowPointData& fp = model_.flow_points()[it.flow_point];
+                    char id[32];
+                    std::snprintf(id, sizeof(id), "0x%016" PRIx64, fp.flow_id);
+                    row("flow", id);
+                    static const char* ph[] = {"?", "begin", "step", "end"};
+                    row("phase", ph[fp.phase < 4 ? fp.phase : 0]);
+                    if (fp.name) row("name", std::string(model_.str(fp.name)));
+                }
+                break;
+            case ItemKind::Zone: break;
+        }
+        ImGui::EndTable();
+    }
+    if (ImGui::Button("Show")) {
+        tl.center_on(it.t_timeline, true);
+        tl.flash_time(it.t_timeline);
+    }
+    ImGui::SetItemTooltip("Centre the timeline on it again.");
+    ImGui::SameLine();
+    if (ImGui::Button("Previous")) goto_problem(false);
+    ImGui::SetItemTooltip("Previous warning or error (Shift+E).");
+    ImGui::SameLine();
+    if (ImGui::Button("Next")) goto_problem(true);
+    ImGui::SetItemTooltip("Next warning or error (E).");
+    if (it.kind == ItemKind::Message) {
+        ImGui::SameLine();
+        if (ImGui::Button("In Messages")) show_tab(Tab::Messages);
+        ImGui::SetItemTooltip("Show the Messages tab (filter: warnings + errors there lists only those).");
+    }
+}
+
 void App::draw_related_bar(const ZoneRef& ref) {
     Timeline& tl = timeline_;
     static const char* const kLabel[] = {"preceding", "following", "all connected"};
@@ -1065,6 +1182,12 @@ void App::draw_messages_panel() {
     ImGui::Combo("min level", &msg_level_, "Detail\0Normal\0Important\0Critical\0");
     ImGui::SetItemTooltip("Hide messages below this level (Detail < Normal < Important < Critical).");
     ImGui::SameLine();
+    ImGui::SetNextItemWidth(fs * 9.5f);
+    ImGui::Combo("##msg_sev", &msg_severity_, "any severity\0warnings + errors\0errors only\0");
+    ImGui::SetItemTooltip(
+        "Only messages the program marked as warnings or errors (SVKT_WARN_MESSAGE, SVKT_ERROR_MESSAGE, ...).\n"
+        "They are tinted orange / red in the list and in the timeline.");
+    ImGui::SameLine();
     ImGui::Checkbox("auto-scroll", &msg_autoscroll_);
     ImGui::SetItemTooltip(
         "While following live data, keep the newest message in view.\nScroll up to stop, back to the bottom to "
@@ -1079,7 +1202,7 @@ void App::draw_messages_panel() {
         ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableSetupColumn("Time", ImGuiTableColumnFlags_WidthFixed, fs * 8);
         ImGui::TableSetupColumn("Process / thread", ImGuiTableColumnFlags_WidthFixed, fs * 13);
-        ImGui::TableSetupColumn("Level", ImGuiTableColumnFlags_WidthFixed, fs * 5);
+        ImGui::TableSetupColumn("Level", ImGuiTableColumnFlags_WidthFixed, fs * 7);
         ImGui::TableSetupColumn("Message", ImGuiTableColumnFlags_WidthStretch);
         headers_row(
             {"Time from the origin (hover a time for its wall clock).\n"
@@ -1113,21 +1236,31 @@ void App::draw_messages_panel() {
                 const bool time_hovered = row_hovered && ImGui::TableGetHoveredColumn() == 0;
                 time_tooltip(time_hovered, timeline_, r.stream, t_tl, 6);
                 ImGui::PopID();
+                // Warnings and errors: the row tinted, "warning" / "error" after the level and the text in their
+                // colour.
+                const proto::Severity sev = m.severity();
+                if (is_problem(sev)) ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, col32(severity_rgb(sev), 40));
                 ImGui::TableNextColumn();
                 const std::string who = s.info.process_name + " / " + timeline_.track_label(m.track);
                 ImGui::TextDisabled("%s", who.c_str());
                 bool cell_tip = full_text_tooltip(who);
                 ImGui::TableNextColumn();
-                ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(col32(level_color(m.level))), "%s",
-                                   level_name(m.level));
-                cell_tip = full_text_tooltip(level_name(m.level)) || cell_tip;
+                const std::string level = is_problem(sev) ? std::string(level_name(m.level)) + ", " + severity_name(sev)
+                                                          : level_name(m.level);
+                ImGui::TextColored(
+                    is_problem(sev) ? severity_col4(sev) : ImGui::ColorConvertU32ToFloat4(col32(level_color(m.level))),
+                    "%s", level.c_str());
+                cell_tip = full_text_tooltip(level) || cell_tip;
                 ImGui::TableNextColumn();
                 const std::string_view text = model_.message_text(r.stream, m);
-                if (m.color)
-                    ImGui::PushStyleColor(ImGuiCol_Text,
-                                          ImGui::ColorConvertU32ToFloat4(col32(mix_rgb(m.color, 0xffffff, 0.3f))));
+                const bool tinted = m.color || is_problem(sev);
+                if (tinted)
+                    ImGui::PushStyleColor(
+                        ImGuiCol_Text, is_problem(sev)
+                                           ? severity_col4(sev)
+                                           : ImGui::ColorConvertU32ToFloat4(col32(mix_rgb(m.color, 0xffffff, 0.3f))));
                 ImGui::TextUnformatted(text.data(), text.data() + text.size());
-                if (m.color) ImGui::PopStyleColor();
+                if (tinted) ImGui::PopStyleColor();
                 // A message longer than its column (or with several lines) is cut off: the whole text on hover.
                 const ImVec2 tsz = ImGui::GetItemRectSize();
                 if (row_hovered && !time_hovered && !cell_tip &&
@@ -1151,7 +1284,8 @@ void App::draw_messages_panel() {
 // ---------------------------------------------------------------------------------------------------------------
 void App::start_find() {
     find_pending_ = false;
-    find_.start(model_, find_query_, find_exact_, find_fibers_, find_keep_, find_args_, find_skip_streams());
+    find_.start(model_, find_query_, find_exact_, find_fibers_, find_keep_, find_args_, find_skip_streams(),
+                static_cast<proto::Severity>(find_severity_));
 }
 
 std::vector<uint32_t> App::find_skip_streams() const {
@@ -1235,6 +1369,12 @@ void App::draw_find_panel() {
     ImGui::SetItemTooltip(
         "Also search the processes hidden in the timeline (View > Processes, or the checkbox in Sources).\n"
         "Selecting a match there shows its process again.");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(fs * 9.5f);
+    search_now |= ImGui::Combo("##find_sev", &find_severity_, "any severity\0warnings + errors\0errors only\0");
+    ImGui::SetItemTooltip(
+        "Only zones the program marked as warnings or errors (SVKT_WARN, SVKT_ERROR, ZoneEx::severity, ...).\n"
+        "With an empty search text: all such zones.");
     if (search_now) start_find();
     const auto& hits = find_.hits();
     // Prev / next relative to the selection (or the view centre).
@@ -1268,13 +1408,18 @@ void App::draw_find_panel() {
         ImGui::ProgressBar(float(find_.progress()), ImVec2(fs * 10, 0), "searching...");
         return;
     }
-    if (!find_.has_results() || find_.query().empty()) {
+    if (!find_.has_results() || !find_.active()) {
         ImGui::TextDisabled(
-            "Search zone names%s across all %sprocesses (case-insensitive). "
-            "Click Begin or Duration to sort the results.",
+            "Search zone names%s across all %sprocesses (case-insensitive), or list the warnings and errors (the "
+            "severity filter alone). Click Begin or Duration to sort the results.",
             find_args_ ? " and arguments" : "", find_hidden_ ? "" : "shown ");
         return;
     }
+    // What was searched: the query and / or the severity filter.
+    std::string what = find_.query().empty() ? std::string() : "'" + find_.query() + "'";
+    if (find_.min_severity() != proto::Severity::Info)
+        what += std::string(what.empty() ? "" : ", ") +
+                (find_.min_severity() == proto::Severity::Error ? "errors only" : "warnings and errors");
     char trunc[64] = "";
     if (find_.truncated()) {
         static constexpr const char* kKept[] = {"earliest", "latest", "shortest", "longest"};
@@ -1290,11 +1435,11 @@ void App::draw_find_panel() {
     if (const size_t n = find_.skip_streams().size())
         std::snprintf(skipped, sizeof(skipped), "  (%zu hidden process%s not searched)", n, n == 1 ? "" : "es");
     text_disabled_tip(
-        nullptr, "'%s': %s matches%s, total %s, mean %s, min %s, max %s%s%s", find_.query().c_str(),
+        nullptr, "%s: %s matches%s, total %s, mean %s, min %s, max %s%s%s", what.c_str(),
         format_count(find_.total_matches()).c_str(), by_arg.c_str(), format_duration(find_.total_ns()).c_str(),
         format_duration(find_.total_matches() ? find_.total_ns() / int64_t(find_.total_matches()) : 0).c_str(),
         format_duration(find_.min_ns()).c_str(), format_duration(find_.max_ns()).c_str(), trunc, skipped);
-    if (ImGui::BeginTable("##hits", 6,
+    if (ImGui::BeginTable("##hits", 7,
                           ImGuiTableFlags_Sortable | ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg |
                               ImGuiTableFlags_Resizable | ImGuiTableFlags_BordersInnerV)) {
         ImGui::TableSetupScrollFreeze(0, 1);
@@ -1302,13 +1447,17 @@ void App::draw_find_panel() {
         ImGui::TableSetupColumn("Begin", ImGuiTableColumnFlags_WidthFixed | ImGuiTableColumnFlags_DefaultSort, fs * 8);
         ImGui::TableSetupColumn("Duration",
                                 ImGuiTableColumnFlags_WidthFixed | ImGuiTableColumnFlags_PreferSortDescending, fs * 6);
+        ImGui::TableSetupColumn("Severity", ImGuiTableColumnFlags_WidthFixed | ImGuiTableColumnFlags_NoSort, fs * 4.5f);
         ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch | ImGuiTableColumnFlags_NoSort);
         ImGui::TableSetupColumn("Arguments", ImGuiTableColumnFlags_WidthStretch | ImGuiTableColumnFlags_NoSort);
         ImGui::TableSetupColumn("Process / track", ImGuiTableColumnFlags_WidthStretch | ImGuiTableColumnFlags_NoSort);
         headers_row({"Click a row to select the zone and zoom to it.",
                      "Time from the origin (hover a time for its wall clock).\n"
                      "Click to sort by time (again: latest first).",
-                     "Click to sort by duration (again: shortest first).", nullptr,
+                     "Click to sort by duration (again: shortest first).",
+                     "Warning or error, as the program marked the zone (empty: neither).\n"
+                     "The filter right of the search options lists only those.",
+                     nullptr,
                      "The zone's arguments (key=value), those matching the search first.\n"
                      "Dimmed: the zone was found by its name.",
                      nullptr});
@@ -1329,7 +1478,7 @@ void App::draw_find_panel() {
         // first ones of the new order.
         if (find_.truncated() && find_.keep() != find_keep_) {
             find_.start(model_, find_.query(), find_.exact(), find_.fiber_slices(), find_keep_, find_.args(),
-                        find_.skip_streams());
+                        find_.skip_streams(), find_.min_severity());
             ImGui::EndTable();
             return;
         }
@@ -1368,8 +1517,11 @@ void App::draw_find_panel() {
                 // (below the whole time, if that is cut off); the other cells show their whole text when cut off.
                 const bool row_hovered = ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip);
                 const bool begin_hovered = row_hovered && ImGui::TableGetHoveredColumn() == 1;
-                const bool name_hovered = row_hovered && ImGui::TableGetHoveredColumn() == 3;
+                const bool name_hovered = row_hovered && ImGui::TableGetHoveredColumn() == 4;
                 ImGui::PopID();
+                // Warnings and errors: a tint over the row.
+                if (is_problem(h.severity))
+                    ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, col32(severity_rgb(h.severity), 38));
                 ImGui::TableNextColumn();
                 const std::string begin = format_timestamp(sat_sub(h.begin_tl, timeline_.origin()));
                 ImGui::TextUnformatted(begin.c_str());
@@ -1380,6 +1532,11 @@ void App::draw_find_panel() {
                 const std::string duration = format_duration(h.duration);
                 ImGui::TextUnformatted(duration.c_str());
                 full_text_tooltip(duration);
+                ImGui::TableNextColumn();
+                if (is_problem(h.severity)) {
+                    ImGui::TextColored(severity_col4(h.severity), "%s", severity_name(h.severity));
+                    full_text_tooltip(severity_name(h.severity));
+                }
                 ImGui::TableNextColumn();
                 if (h.ref.track < model_.tracks().size()) {
                     const Zone* z = model_.resolve(h.ref);

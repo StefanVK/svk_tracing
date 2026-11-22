@@ -315,6 +315,201 @@ TEST_CASE("instants, counters, messages, frames and standalone flows") {
     CHECK(fl[2]->depth == proto::kFlowDepthInnermost);
 }
 
+TEST_CASE("severity: warn / error instants, messages and zones; default level Critical, explicit level wins") {
+    ensure_init();
+    const int code = 7;
+    const std::string longmsg(3000, 'w');
+    {
+        SVKT_ZONE("sev_parent");
+        SVKT_INSTANT("sev_info");
+        SVKT_WARN("sev_warn");
+        SVKT_ERROR("sev_error");
+        SVKT_WARN_L("sev_warn_detail", svkt::Level::Detail);
+        SVKT_ERROR_L("sev_error_normal", svkt::Level::Normal);
+        SVKT_WARN_ARGS("sev_warn_args", "code", code);
+        SVKT_ERROR_ARGS("sev_error_args", "code", code, "what", "grab");
+        SVKT_WARN_ARGS_L("sev_warn_args_important", svkt::Level::Important, "k", 1);
+        SVKT_ERROR_ARGS_L("sev_error_args_detail", svkt::Level::Detail, "k", 2);
+        SVKT_MESSAGE(svkt::Level::Normal, "sev plain message");
+        SVKT_WARN_MESSAGE("sev warn message");
+        SVKT_WARN_MESSAGEF("sev warn %d", code);
+        SVKT_ERROR_MESSAGE("sev error message");
+        SVKT_ERROR_MESSAGEF("sev error %s", "formatted");
+        SVKT_MESSAGE_SEV(svkt::Level::Normal, svkt::Severity::Warning, "sev normal warning");
+        const svkt::Severity runtime = code > 0 ? svkt::Severity::Error : svkt::Severity::Info;  // run-time value
+        SVKT_MESSAGEF_SEV(svkt::Level::Detail, runtime, "sev detail %s", "error");
+        SVKT_MESSAGE_SEV(svkt::Level::Important, svkt::Severity::Info, "sev info message");
+        SVKT_WARN_MESSAGE(longmsg);  // truncated: TRUNCATED and the severity together
+        {
+            SVKT_ZONE_NAMED(z, "sev_zone_error");
+            z.severity(svkt::Severity::Warning).severity(svkt::Severity::Error);  // the last call wins
+        }
+        {
+            SVKT_ZONE_NAMED(z, "sev_zone_warn_args");
+            z.arg("k", 1).severity(svkt::Severity::Warning);
+        }
+        {
+            SVKT_ZONE_NAMED(z, "sev_zone_back_to_info");
+            z.severity(svkt::Severity::Error).severity(svkt::Severity::Info);
+        }
+        {
+            SVKT_ZONE_NAMED(z, "sev_zone_plain");
+            z.arg("k", 1);
+        }
+    }
+    // The runtime filter applies unchanged: a Normal warning is filtered, a (default) Critical one kept.
+    svkt::set_min_level(svkt::Level::Critical);
+    SVKT_WARN_L("sev_filtered_normal", svkt::Level::Normal);
+    SVKT_ERROR_MESSAGE("sev kept at critical");
+    SVKT_MESSAGE_SEV(svkt::Level::Important, svkt::Severity::Error, "sev filtered important");
+    SVKT_ERROR("sev_kept_critical");
+    svkt::set_min_level(svkt::Level::Detail);
+
+    File f = save_and_load("severity.svkt");
+    check_clean(f);
+    struct Want {
+        uint8_t level, severity;
+    };
+    const std::map<std::string, Want> want_instants = {
+        {"sev_info", {1, 0}},
+        {"sev_warn", {3, 1}},
+        {"sev_error", {3, 2}},
+        {"sev_warn_detail", {0, 1}},
+        {"sev_error_normal", {1, 2}},
+        {"sev_warn_args", {3, 1}},
+        {"sev_error_args", {3, 2}},
+        {"sev_warn_args_important", {2, 1}},
+        {"sev_error_args_detail", {0, 2}},
+        {"sev_kept_critical", {3, 2}},
+    };
+    std::map<std::string, int> seen;
+    for (const auto& i : f.instants) {
+        const std::string n = f.name_of(i);
+        if (n.rfind("sev_", 0) != 0) continue;
+        ++seen[n];
+        auto it = want_instants.find(n);
+        REQUIRE_MESSAGE(it != want_instants.end(), n);
+        INFO(n);
+        CHECK(i.level == it->second.level);
+        CHECK(i.severity == it->second.severity);
+        CHECK(severity_of(i.flags) == i.severity);
+        CHECK(f.locs.at(i.loc).level == it->second.level);  // the location carries the level, not the severity
+    }
+    for (const auto& kv : want_instants) CHECK_MESSAGE(seen[kv.first] == 1, kv.first);
+    for (const auto& i : f.instants) {
+        const std::string n = f.name_of(i);
+        if (n == "sev_error_args") {
+            CHECK(f.arg(i.args, "code")->u == 7);
+            CHECK(f.arg(i.args, "what")->s == "grab");
+            CHECK(i.args.size() == 2);  // the severity is not an arg
+            CHECK((i.flags & proto::flags::HasArgs) != 0);
+        }
+        if (n == "sev_warn") CHECK((i.flags & ~proto::flags::SeverityMask) == 0);
+    }
+
+    const std::map<std::string, Want> want_msgs = {
+        {"sev plain message", {1, 0}},       {"sev warn message", {3, 1}},  {"sev warn 7", {3, 1}},
+        {"sev error message", {3, 2}},       {"sev error formatted", {3, 2}}, {"sev normal warning", {1, 1}},
+        {"sev detail error", {0, 2}},        {"sev info message", {2, 0}},  {"sev kept at critical", {3, 2}},
+    };
+    std::map<std::string, int> seen_msgs;
+    bool long_seen = false;
+    for (const auto& m : f.messages) {
+        if (m.text.size() == 1024 && m.text[0] == 'w') {
+            long_seen = true;
+            CHECK((m.flags & proto::flags::Truncated) != 0);
+            CHECK(m.severity == 1);
+            CHECK(m.level == 3);
+            continue;
+        }
+        if (m.text.rfind("sev ", 0) != 0) continue;
+        ++seen_msgs[m.text];
+        auto it = want_msgs.find(m.text);
+        REQUIRE_MESSAGE(it != want_msgs.end(), m.text);
+        INFO(m.text);
+        CHECK(m.level == it->second.level);
+        CHECK(m.severity == it->second.severity);
+        CHECK((m.flags & proto::flags::Truncated) == 0);
+    }
+    CHECK(long_seen);
+    for (const auto& kv : want_msgs) CHECK_MESSAGE(seen_msgs[kv.first] == 1, kv.first);
+
+    const std::map<std::string, int> want_zones = {
+        {"sev_parent", 0},
+        {"sev_zone_error", 2},
+        {"sev_zone_warn_args", 1},
+        {"sev_zone_back_to_info", 0},
+        {"sev_zone_plain", 0},
+    };
+    for (const auto& kv : want_zones) {
+        auto zs = zones_named(f, kv.first);
+        REQUIRE_MESSAGE(zs.size() == 1, kv.first);
+        INFO(kv.first);
+        CHECK(zs[0]->severity == kv.second);
+        CHECK(zs[0]->level == 1);  // a zone's severity does not change its level
+    }
+    CHECK(f.arg(zones_named(f, "sev_zone_warn_args")[0]->args, "k")->u == 1);
+    // Every other record of this test is Info (no stray severity bits).
+    for (const auto& c : f.counters) CHECK(c.severity == 0);
+    for (const auto& fr : f.frames) CHECK(fr.severity == 0);
+    for (const auto& fl : f.flows) CHECK(fl.severity == 0);
+}
+
+TEST_CASE("severity in the Chrome JSON export: \",warning\" / \",error\" appended to cat, never an arg") {
+    ensure_init();
+    {
+        SVKT_ZONE("jsev_parent");
+        SVKT_INSTANT("jsev_info");
+        SVKT_WARN("jsev_warn");
+        SVKT_ERROR_ARGS("jsev_error", "code", 3);
+        SVKT_WARN_L("jsev_warn_detail", svkt::Level::Detail);
+        SVKT_WARN_MESSAGE("jsev warn message");
+        SVKT_ERROR_MESSAGEF("jsev error %d", 5);
+        SVKT_MESSAGE(svkt::Level::Normal, "jsev info message");
+        {
+            SVKT_ZONE_NAMED(z, "jsev_zone_error");
+            z.severity(svkt::Severity::Error);
+        }
+    }
+    std::string p = temp_path("severity.json");
+    REQUIRE(svkt::export_chrome_json(p.c_str()));
+    std::ifstream in(p, std::ios::binary);
+    std::stringstream ss;
+    ss << in.rdbuf();
+    in.close();
+    std::error_code ec;
+    std::filesystem::remove(p, ec);
+    json::Value v;
+    std::string err;
+    REQUIRE_MESSAGE(json::parse(ss.str(), v, err), err);
+    const json::Value* evs = v.get("traceEvents");
+    REQUIRE(evs);
+    std::map<std::string, std::string> cat;  // ph:name -> cat
+    std::map<std::string, std::vector<std::string>> arg_keys;
+    for (const auto& e : evs->arr) {
+        const std::string name = e.s("name");
+        if (name.rfind("jsev", 0) != 0) continue;
+        const std::string key = e.s("ph") + ":" + name;
+        CHECK_MESSAGE(cat.count(key) == 0, key);
+        cat[key] = e.s("cat");
+        if (const json::Value* a = e.get("args")) arg_keys[key] = a->keys;
+    }
+    CHECK(cat["X:jsev_parent"] == "normal");
+    CHECK(cat["i:jsev_info"] == "normal");
+    CHECK(cat["i:jsev_warn"] == "critical,warning");
+    CHECK(cat["i:jsev_error"] == "critical,error");
+    CHECK(cat["i:jsev_warn_detail"] == "detail,warning");
+    CHECK(cat["i:jsev warn message"] == "message,warning");
+    CHECK(cat["i:jsev error 5"] == "message,error");
+    CHECK(cat["i:jsev info message"] == "message");
+    CHECK(cat["X:jsev_zone_error"] == "normal,error");
+    // args are exactly the record's args (Message: exactly {text, level})
+    CHECK(arg_keys["i:jsev_error"] == std::vector<std::string>{"code"});
+    CHECK(arg_keys["i:jsev_warn"].empty());
+    CHECK(arg_keys["X:jsev_zone_error"].empty());
+    CHECK(arg_keys["i:jsev warn message"] == std::vector<std::string>{"text", "level"});
+}
+
 TEST_CASE("levels: runtime min_level filter") {
     ensure_init();
     svkt::set_min_level(svkt::Level::Important);

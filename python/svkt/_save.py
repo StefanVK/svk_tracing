@@ -182,6 +182,14 @@ def _level_name(level):
     """PROTOCOL 9: the cat of zones / instants / open zones and args.level of messages."""
     return _LEVEL_NAMES[level] if 0 <= level < 4 else "normal"
 
+
+# PROTOCOL 9: appended to the cat of a Warning / Error record (reserved 3 = Error).
+_SEVERITY_CATS = ("", ",warning", ",error", ",error")
+
+
+def _severity_cat(flags):
+    return _SEVERITY_CATS[(flags & P.FLAG_SEVERITY_MASK) >> P.FLAG_SEVERITY_SHIFT]
+
 MESSAGE_NAME_BYTES = 80
 
 
@@ -272,26 +280,28 @@ def write_chrome_json(tr, f):
         if k == P.REC_ZONE:
             # (kind, level, track, src, t0, t1, depth, flags, loc, name, flows, args)
             nm = name_of(r[8], r[9])
-            w('{"name":%s,"cat":"%s","ph":"X","ts":%s,"dur":%s,"pid":1,"tid":%d,"args":%s}'
-              % (_jstr(nm), _level_name(r[1]), _us(r[4] - origin), _us(max(0, r[5] - r[4])), tid,
-                 _jargs(r[11])))
+            w('{"name":%s,"cat":"%s%s","ph":"X","ts":%s,"dur":%s,"pid":1,"tid":%d,"args":%s}'
+              % (_jstr(nm), _level_name(r[1]), _severity_cat(r[7]), _us(r[4] - origin),
+                 _us(max(0, r[5] - r[4])), tid, _jargs(r[11])))
             fl = r[10]
             if fl:
                 for i in range(0, len(fl) - 1, 2):
                     flow_ev(fl[i], fl[i + 1], r[4], tid, None)
         elif k == P.REC_INSTANT:
             # (kind, level, track, src, t, flags, loc, name, flows, args)
-            w('{"name":%s,"cat":"%s","ph":"i","s":"t","ts":%s,"pid":1,"tid":%d,"args":%s}'
-              % (_jstr(name_of(r[6], r[7])), _level_name(r[1]), _us(r[4] - origin), tid, _jargs(r[9])))
+            w('{"name":%s,"cat":"%s%s","ph":"i","s":"t","ts":%s,"pid":1,"tid":%d,"args":%s}'
+              % (_jstr(name_of(r[6], r[7])), _level_name(r[1]), _severity_cat(r[5]),
+                 _us(r[4] - origin), tid, _jargs(r[9])))
         elif k == P.REC_COUNTER:
             w('{"name":%s,"cat":"counter","ph":"C","ts":%s,"pid":1,"tid":%d,"args":{%s:%s}}'
               % (_jstr(r[5]), _us(r[4] - origin), tid, _jstr(r[5]), _jnum(r[6])))
         elif k == P.REC_MESSAGE:
             text = _text(r[8])
             short = message_event_name(text)
-            w('{"name":%s,"cat":"message","ph":"i","s":"t","ts":%s,"pid":1,"tid":%d,'
+            w('{"name":%s,"cat":"message%s","ph":"i","s":"t","ts":%s,"pid":1,"tid":%d,'
               '"args":{"text":%s,"level":"%s"}}'
-              % (json.dumps(short), _us(r[4] - origin), tid, json.dumps(text), _level_name(r[1])))
+              % (json.dumps(short), _severity_cat(r[5]), _us(r[4] - origin), tid, json.dumps(text),
+                 _level_name(r[1])))
         elif k == P.REC_FRAME:
             w('{"name":%s,"cat":"frame","ph":"i","s":"p","ts":%s,"pid":1,"tid":%d}'
               % (_jstr(r[5]), _us(r[4] - origin), tid))

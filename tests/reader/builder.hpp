@@ -241,10 +241,11 @@ public:
         put_blocks(flows, args);
         w.end_record(t);
     }
+    // extra_flags (all record kinds): e.g. P::severity_to_flags(P::Severity::Warning).
     void instant(uint8_t level, uint32_t loc, uint32_t name, uint64_t t_, const Flows& flows = {},
-                 const std::vector<TestArg>& args = {}) {
+                 const std::vector<TestArg>& args = {}, uint16_t extra_flags = 0) {
         size_t t = w.begin_record(P::Rec::Instant);
-        uint16_t flags = 0;
+        uint16_t flags = extra_flags;
         if (!flows.empty()) flags |= P::flags::HasFlows;
         if (!args.empty()) flags |= P::flags::HasArgs;
         w.u8(level);
@@ -255,40 +256,41 @@ public:
         put_blocks(flows, args);
         w.end_record(t);
     }
-    void counter(uint32_t name, uint64_t t_, double v, uint32_t loc = 0) {
+    void counter(uint32_t name, uint64_t t_, double v, uint32_t loc = 0, uint16_t extra_flags = 0) {
         size_t t = w.begin_record(P::Rec::Counter);
         w.u8(1);
-        w.u16(0);
+        w.u16(extra_flags);
         w.u32(loc);
         w.u32(name);
         w.u64(t_);
         w.f64(v);
         w.end_record(t);
     }
-    void message(uint64_t t_, std::string_view text, uint32_t color = 0, uint8_t level = 1) {
+    void message(uint64_t t_, std::string_view text, uint32_t color = 0, uint8_t level = 1, uint16_t extra_flags = 0) {
         size_t t = w.begin_record(P::Rec::Message);
         w.u8(level);
-        w.u16(0);
+        w.u16(extra_flags);
         w.u32(0);
         w.u32(color);
         w.u64(t_);
         w.str(text);
         w.end_record(t);
     }
-    void frame(uint32_t name, uint64_t t_) {
+    void frame(uint32_t name, uint64_t t_, uint16_t extra_flags = 0) {
         size_t t = w.begin_record(P::Rec::Frame);
         w.u8(2);
-        w.u16(0);
+        w.u16(extra_flags);
         w.u32(0);
         w.u32(name);
         w.u64(t_);
         w.end_record(t);
     }
-    void flow(uint8_t phase, uint64_t id, uint64_t t_, uint16_t depth = P::kFlowDepthInnermost, uint32_t name = 0) {
+    void flow(uint8_t phase, uint64_t id, uint64_t t_, uint16_t depth = P::kFlowDepthInnermost, uint32_t name = 0,
+              uint16_t extra_flags = 0) {
         size_t t = w.begin_record(P::Rec::Flow);
         w.u8(phase);
         w.u8(1);
-        w.u16(0);
+        w.u16(extra_flags);
         w.u16(depth);
         w.u64(id);
         w.u32(name);

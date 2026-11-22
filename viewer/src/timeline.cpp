@@ -549,6 +549,84 @@ void Timeline::reveal_flow(uint64_t id) {
     flash_flow_until_ns_ = monotonic_ns() + kRevealFlashNs;
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Warnings and errors
+// ---------------------------------------------------------------------------------------------------------------
+SeverityItem Timeline::current_problem() const {
+    if (!problem_.valid()) return {};
+    if (problem_.kind == ItemKind::Zone) return problem_.zone == selected_ ? problem_ : SeverityItem{};
+    return selected_.valid() ? SeverityItem{} : problem_;
+}
+
+bool Timeline::goto_problem(bool forward) {
+    // From the current problem item, else the selected zone, else the edge of the view.
+    SeverityItem from = current_problem();
+    if (!from.valid() && selected_.valid()) from = severity_item_of(m_, selected_);
+    const uint32_t track = settings.problems_this_track && from.valid() ? from.track : kNone;
+    if (!from.valid()) from = severity_time_cursor(forward ? start_ : view_end());
+    const SeverityItem it = step_severity(m_, from, forward, problem_min_severity(), track);
+    if (!it.valid()) return false;
+    problem_ = it;
+    const int64_t span = sat_sub(view_end(), start_);
+    if (it.kind == ItemKind::Zone) {
+        select(it.zone, false);
+        const Zone* z = m_.zone_of(it);
+        if (!z) return true;
+        const Stream& s = m_.stream(m_.track(it.zone.track).stream);
+        const int64_t b = s.to_timeline(z->begin);
+        const int64_t e = z->end == kTimeMax ? stream_now(s) : s.to_timeline(z->end);
+        if (sat_sub(e, b) > span) zoom_to_zone(it.zone, true);  // (also scrolls to its row)
+        else center_on(mid_point(b, e), true);
+        reveal_ = it.zone;  // (draw() shows its process and name and scrolls to its row)
+        reveal_also_ = {};
+        flash_ref_ = it.zone;
+        flash_ref_until_ns_ = monotonic_ns() + kRevealFlashNs;
+        return true;
+    }
+    // Another kind of item: no zone selection; its time is centred and marked, its track scrolled into view (a
+    // reference that names no zone: draw() then scrolls to the track's header).
+    selected_ = {};
+    sel_pulse_until_ns_ = monotonic_ns() + kSelPulseNs;
+    center_on(it.t_timeline, true);
+    flash_time(it.t_timeline);
+    reveal_ = ZoneRef{it.track, INT32_MIN, it.t_local};
+    reveal_also_ = {};
+    return true;
+}
+
+void Timeline::update_problem_counts() {
+    const uint64_t now = monotonic_ns();
+    if (problems_gen_ == m_.data_generation() && problems_tracks_ == m_.tracks().size()) return;
+    // Cheap (one addition per track) unless there are very many tracks: then at a bounded rate.
+    if (problems_cost_ns_ > 200000 && problems_tracks_ == m_.tracks().size() &&
+        now - problems_ns_ < std::max<uint64_t>(100000000ull, problems_cost_ns_ * 20))
+        return;
+    stream_problems_.assign(m_.streams().size(), ProblemCounts{});
+    all_problems_ = {};
+    for (const auto& tp : m_.tracks()) {
+        if (tp->stream >= stream_problems_.size()) continue;
+        ProblemCounts& c = stream_problems_[tp->stream];
+        c.warnings += tp->warning_count();
+        c.errors += tp->error_count();
+        all_problems_.warnings += tp->warning_count();
+        all_problems_.errors += tp->error_count();
+    }
+    problems_gen_ = m_.data_generation();
+    problems_tracks_ = m_.tracks().size();
+    problems_ns_ = monotonic_ns();
+    problems_cost_ns_ = problems_ns_ - now;
+}
+
+Timeline::ProblemCounts Timeline::problem_counts() {
+    update_problem_counts();
+    return all_problems_;
+}
+
+Timeline::ProblemCounts Timeline::problem_counts(uint32_t stream) {
+    update_problem_counts();
+    return stream < stream_problems_.size() ? stream_problems_[stream] : ProblemCounts{};
+}
+
 bool Timeline::screen_pos_of(const ZoneRef& ref, ImVec2& out) const {
     const Zone* z = m_.resolve(ref);
     float y = 0;

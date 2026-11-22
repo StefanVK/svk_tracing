@@ -3,6 +3,7 @@
 // Per stream (= process): several OS threads producing nested zone trees (up to depth ~12), a producer thread
 // that posts work to worker threads (flows, also across streams), fibers with FiberSlices, counters, frame marks,
 // messages, instants with args, runtime-named zones, TierCoverage, a Dropped range, open zones and a TrackEnd.
+// Severities: about one zone in a thousand is an Error; the "miss" instants and every 1000th message are Warnings.
 // Streams are written interleaved (round robin), each Events message <= 256 KiB, as a real capture would be.
 #include "gen.hpp"
 
@@ -300,6 +301,8 @@ private:
         uint16_t flags = 0;
         if (!flows.empty()) flags |= P::flags::HasFlows;
         if (args_kind) flags |= P::flags::HasArgs;
+        // Severity demo: about one zone in a thousand is an error (deterministic: the random sequence is unchanged).
+        if (zones_ % 997 == 996) flags |= P::severity_to_flags(P::Severity::Error);
         w.u8(l.level);
         w.u16(depth);
         w.u16(flags);
@@ -417,7 +420,8 @@ private:
             P::Writer w(t.buf);
             size_t tok = w.begin_record(P::Rec::Instant);
             w.u8(P::kLevelNormal);
-            w.u16(P::flags::HasArgs);
+            // A miss is a warning.
+            w.u16(static_cast<uint16_t>(P::flags::HasArgs | P::severity_to_flags(P::Severity::Warning)));
             w.u32(0);
             w.u32(name_miss);
             w.u64(ticks(s, b + (e - b) / 3));
@@ -511,7 +515,7 @@ private:
             if (t.trees % 100 == 0) {
                 tok = w.begin_record(P::Rec::Message);
                 w.u8(t.trees % 1000 == 0 ? P::kLevelImportant : P::kLevelNormal);
-                w.u16(0);
+                w.u16(t.trees % 1000 == 0 ? P::severity_to_flags(P::Severity::Warning) : uint16_t(0));
                 w.u32(0);
                 w.u32(t.trees % 1000 == 0 ? 0xff5722 : 0);
                 w.u64(ticks(s, e));

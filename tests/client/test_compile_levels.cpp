@@ -75,6 +75,23 @@ TEST_CASE("SVKT_MIN_COMPILE_LEVEL: stripped macros evaluate none of their argume
     CHECK(g_level_evals == 1);
 }
 
+TEST_CASE("SVKT_MIN_COMPILE_LEVEL: warn / error macros are Critical by default (kept), an explicit level is stripped") {
+    g_level_evals = 0;
+    SVKT_WARN_ARGS_L("w_stripped", ::svkt::Level::Normal, "k", level_counted_value());
+    SVKT_ERROR_ARGS_L("e_stripped", ::svkt::Level::Detail, "k", level_counted_value());
+    SVKT_MESSAGE_SEV(::svkt::Level::Normal, ::svkt::Severity::Error, level_counted_name());
+    SVKT_MESSAGEF_SEV(::svkt::Level::Detail, ::svkt::Severity::Warning, "%d", level_counted_value());
+    SVKT_WARN_L("w_stripped_static", ::svkt::Level::Normal);
+    CHECK(g_level_evals == 0);
+    SVKT_WARN("w_kept");
+    SVKT_ERROR("e_kept");
+    SVKT_WARN_ARGS("w_kept_args", "k", level_counted_value());                     // Critical: kept
+    SVKT_ERROR_ARGS_L("e_kept_args", ::svkt::Level::Important, "k", level_counted_value());  // 2 >= 2: kept
+    SVKT_WARN_MESSAGE(level_counted_name());
+    SVKT_ERROR_MESSAGEF("%d", level_counted_value());
+    CHECK(g_level_evals == 4);  // compiled-in arguments are evaluated (the runtime filter is applied inside)
+}
+
 TEST_CASE("SVKT_MIN_COMPILE_LEVEL: locals used only in stripped macros are used (warning-clean build)") {
     volatile int seed = 3;
     const double fps = seed * 0.5;

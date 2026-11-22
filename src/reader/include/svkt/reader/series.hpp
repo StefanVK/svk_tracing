@@ -8,6 +8,8 @@
 // (binary search over blocks, then within the block). Mutating functions are used by TraceModel only.
 #pragma once
 
+#include <svkt/protocol.hpp>
+
 #include <algorithm>
 #include <concepts>
 #include <cstdint>
@@ -31,7 +33,8 @@ inline int64_t sat_sub(int64_t a, int64_t b) {
     return a - b;
 }
 
-// Model-level zone flags (Zone::flags). The first four mirror the wire flags.
+// Model-level item flags (Zone::flags, and the flags byte of Instant, LogMessage, FrameMark, CounterSample and
+// FlowPointData). The first four mirror the wire flags; the severity has its own bits (not the wire bits 4-5).
 namespace zflags {
 inline constexpr uint8_t HasArgs = 0x01;
 inline constexpr uint8_t Truncated = 0x02;
@@ -39,7 +42,23 @@ inline constexpr uint8_t HasFlows = 0x04;
 inline constexpr uint8_t CrossContext = 0x08;
 inline constexpr uint8_t FiberSlice = 0x10;  // OS-thread lane entry: this thread ran fiber `loc` (track index)
 inline constexpr uint8_t Open = 0x20;        // provisional open zone (Track::open_zones); end = kTimeMax
+// The item's proto::Severity (0 Info, 1 Warning, 2 Error); read it with severity() / the items' severity().
+inline constexpr uint8_t SeverityShift = 6;
+inline constexpr uint8_t SeverityMask = 0xC0;
+// A stored value of 3 (never written by the model) reads as Error, like the reserved wire value.
+constexpr proto::Severity severity(uint8_t f) {
+    const unsigned v = (f & SeverityMask) >> SeverityShift;
+    return v >= 2 ? proto::Severity::Error : static_cast<proto::Severity>(v);
+}
+constexpr uint8_t severity_bits(proto::Severity s) {
+    return static_cast<uint8_t>((static_cast<unsigned>(s) << SeverityShift) & SeverityMask);
+}
 }  // namespace zflags
+
+// Short lower-case name of a severity ("info", "warning", "error"), as in the Chrome JSON cat suffix.
+constexpr const char* severity_name(proto::Severity s) {
+    return s == proto::Severity::Error ? "error" : s == proto::Severity::Warning ? "warning" : "info";
+}
 
 // Compact zone (32 bytes).
 struct Zone {
@@ -49,10 +68,12 @@ struct Zone {
     uint32_t loc = 0;      // global source-location index; for FiberSlice: the fiber's global track index
     uint32_t payload = 0;  // per-stream payload reference (args / flows); 0 = none
     uint8_t level = 0;     // 0 Detail .. 3 Critical
-    uint8_t flags = 0;     // zflags
+    uint8_t flags = 0;     // zflags (including the severity bits)
     uint16_t depth = 0;    // depth as recorded by the producer
     // Saturating: times come from untrusted input and may span more than the int64 range (begin < 0 < end).
     int64_t duration() const { return end >= begin ? sat_sub(end, begin) : 0; }
+    // Info for fiber slices and open zones (their records carry no severity).
+    proto::Severity severity() const { return zflags::severity(flags); }
     bool operator==(const Zone&) const = default;
 };
 static_assert(sizeof(Zone) == 32, "Zone must stay compact");
@@ -62,6 +83,7 @@ struct LodItem {
     const Zone* zone = nullptr;  // the zone when count == 1 (drawn individually); the first zone of a run otherwise
     int64_t begin = 0, end = 0;  // extent (local ns); for a run: first begin .. max end of the merged zones
     uint64_t count = 0;          // zones represented (1 = a single zone)
+    uint8_t max_severity = 0;    // highest proto::Severity of the zones represented (a merged run keeps its errors)
     bool merged() const { return count > 1; }
 };
 
@@ -74,6 +96,7 @@ public:
         int64_t first_begin = kTimeMax, last_begin = kTimeMin, last_end = kTimeMin;
         int64_t max_gap = kTimeMin;  // largest gap between consecutive zones inside the group
         int64_t max_dur = 0;
+        uint8_t max_severity = 0;  // highest proto::Severity of the group's zones
     };
     struct Block {
         std::vector<Zone> z;
@@ -83,6 +106,7 @@ public:
         int64_t max_gap = kTimeMin;  // largest gap between consecutive zones inside the block
         int64_t max_dur = 0;
         uint8_t max_level = 0;
+        uint8_t max_severity = 0;  // highest proto::Severity of the block's zones (find_severity skips the rest)
     };
     struct Pos {
         uint32_t block = 0, idx = 0;
@@ -118,6 +142,8 @@ public:
         }
     }
     uint64_t index_of(Pos p) const { return p.block >= blocks_.size() ? size_ : block_start_[p.block] + p.idx; }
+    // Inverse of index_of (end_pos() for i >= size()).
+    Pos pos_of(uint64_t i) const;
 
     // First zone (in begin order) that may intersect [t0, ...): for non-overlapping rows the first zone with
     // end >= t0; for the overlapping catch-all row the first zone with begin >= t0 - max_duration.
@@ -145,6 +171,9 @@ public:
     const Zone* find_containing(int64_t t) const;
     // A zone with exactly this begin (and, if name/loc != ~0u, matching name/loc). nullptr if none.
     const Zone* find_begin(int64_t begin, uint32_t name = ~0u, uint32_t loc = ~0u) const;
+    // forward: the first zone (in begin order) with begin > t and severity >= min; backward: the last one with
+    // begin < t. end_pos() if none. Blocks without such a zone are skipped whole (Block::max_severity).
+    Pos find_severity(int64_t t, bool forward, proto::Severity min) const;
     size_t memory_bytes() const;
 
     // ---- mutation (TraceModel internal) -----------------------------------------------------------------
@@ -171,6 +200,8 @@ private:
     void recompute_block(Block& b);
     void rebuild_index();
     void append_unchecked(const Zone& z);
+    // Highest severity of the zones in [a, b) (b after a, or end_pos()), from the group summaries where possible.
+    uint8_t range_max_severity(Pos a, Pos b) const;
     static bool dup_of(const Zone& a, const Zone& b, int64_t tol);
 
     std::vector<Block> blocks_;
@@ -185,6 +216,9 @@ template <class T, uint32_t kBlock = 4096>
 class BlockSeries {
 public:
     static constexpr uint32_t kBlockItems = kBlock;
+    // Item types with a severity() (model.hpp: Instant, LogMessage, FrameMark, CounterSample) keep a per-block
+    // maximum, so severity searches skip blocks without warnings / errors.
+    static constexpr bool kHasSeverity = requires(const T& v) { v.severity(); };
     struct Pos {
         uint32_t block = 0, idx = 0;
     };
@@ -192,6 +226,8 @@ public:
     size_t size() const { return size_; }
     bool empty() const { return size_ == 0; }
     const std::vector<std::vector<T>>& blocks() const { return blocks_; }
+    // Highest proto::Severity of each block's items (one per block; all 0 unless kHasSeverity).
+    const std::vector<uint8_t>& block_max_severity() const { return block_sev_; }
     bool valid(Pos p) const { return p.block < blocks_.size() && p.idx < blocks_[p.block].size(); }
     const T& at(Pos p) const { return blocks_[p.block][p.idx]; }
     void next(Pos& p) const {
@@ -249,7 +285,7 @@ public:
     }
 
     size_t memory_bytes() const {
-        size_t b = blocks_.capacity() * sizeof(std::vector<T>) + pending.capacity() * sizeof(T);
+        size_t b = blocks_.capacity() * sizeof(std::vector<T>) + pending.capacity() * sizeof(T) + block_sev_.capacity();
         for (const auto& v : blocks_) b += v.capacity() * sizeof(T);
         return b;
     }
@@ -287,6 +323,7 @@ public:
         size_ -= old.size();
         blocks_.resize(first_block);
         block_start_.resize(first_block);
+        block_sev_.resize(first_block);
         // Duplicate lookup. Normally only a few stored items lie within +-tol of a pending one and a scan is cheapest.
         // Thousands of items at (nearly) one timestamp - a coarse producer clock, or hostile input - would make the
         // scan O(pending x stored) inside one ingest() call; once a scan gets long, the stored items are indexed by
@@ -380,9 +417,11 @@ public:
         size_ -= blocks_.front().size();
         blocks_.erase(blocks_.begin());
         block_start_.erase(block_start_.begin());
+        block_sev_.erase(block_sev_.begin());
         if (blocks_.empty()) {  // fully evicted: release the block tables too
             blocks_.shrink_to_fit();
             block_start_.shrink_to_fit();
+            block_sev_.shrink_to_fit();
         }
         uint64_t acc = 0;
         for (size_t b = 0; b < blocks_.size(); ++b) {
@@ -399,6 +438,7 @@ public:
     void clear() {
         blocks_.clear();
         block_start_.clear();
+        block_sev_.clear();
         pending.clear();
         size_ = 0;
         dirty_from_ = 0;
@@ -430,6 +470,7 @@ private:
     void append_unchecked(const T& x) {
         if (blocks_.empty() || blocks_.back().size() >= kBlock) {
             block_start_.push_back(size_);
+            block_sev_.push_back(0);
             blocks_.emplace_back();
             blocks_.back().reserve(blocks_.size() == 1 ? 4 : 256);  // small first block: many short-lived tracks
             dirty_from_ = std::min(dirty_from_, blocks_.size() - 1);
@@ -437,11 +478,13 @@ private:
         auto& b = blocks_.back();
         if (b.size() == b.capacity()) b.reserve(std::min<size_t>(kBlock, b.capacity() * 2));
         b.push_back(x);
+        if constexpr (kHasSeverity) block_sev_.back() = std::max(block_sev_.back(), static_cast<uint8_t>(x.severity()));
         ++size_;
         dirty_from_ = std::min(dirty_from_, blocks_.size() - 1);
     }
     std::vector<std::vector<T>> blocks_;
     std::vector<uint64_t> block_start_;
+    std::vector<uint8_t> block_sev_;  // block_max_severity()
     size_t size_ = 0;
     size_t dirty_from_ = 0;
     uint64_t evict_generation_ = 0;
@@ -453,6 +496,7 @@ private:
 template <class F>
 void ZoneLane::for_each_lod(int64_t t0, int64_t t1, int64_t min_ns, F&& f) const {
     if (min_ns < 1) min_ns = 1;
+    auto sev = [](const Zone& z) { return static_cast<uint8_t>(z.severity()); };
     Pos p = first_visible(t0);
     if (may_overlap_) {
         // Catch-all overflow row (rare, small): linear merge without jumps.
@@ -463,15 +507,16 @@ void ZoneLane::for_each_lod(int64_t t0, int64_t t1, int64_t min_ns, F&& f) const
             if (z.end < t0) continue;
             if (sat_sub(z.end, z.begin) >= min_ns) {
                 if (run.count) f(static_cast<const LodItem&>(run)), run = LodItem{};
-                f(LodItem{&z, z.begin, z.end, 1});
+                f(LodItem{&z, z.begin, z.end, 1, sev(z)});
                 continue;
             }
             if (run.count && z.begin < sat_add(run.end, min_ns)) {
                 run.end = std::max(run.end, z.end);
+                run.max_severity = std::max(run.max_severity, sev(z));
                 ++run.count;
             } else {
                 if (run.count) f(static_cast<const LodItem&>(run));
-                run = LodItem{&z, z.begin, z.end, 1};
+                run = LodItem{&z, z.begin, z.end, 1, sev(z)};
             }
         }
         if (run.count) f(static_cast<const LodItem&>(run));
@@ -481,7 +526,7 @@ void ZoneLane::for_each_lod(int64_t t0, int64_t t1, int64_t min_ns, F&& f) const
         const Zone& z = at(p);
         if (z.begin > t1) break;
         if (sat_sub(z.end, z.begin) >= min_ns) {
-            f(LodItem{&z, z.begin, z.end, 1});
+            f(LodItem{&z, z.begin, z.end, 1, sev(z)});
             next(p);
             continue;
         }
@@ -489,7 +534,7 @@ void ZoneLane::for_each_lod(int64_t t0, int64_t t1, int64_t min_ns, F&& f) const
         // [run_end, run_end + min_ns) only the last one can be long, so each step is one (galloping) search.
         // Dense stretches are absorbed a whole block / 64-zone group at a time using the precomputed summaries
         // (same rule: each zone starts < 1 px after the run end, is shorter than 1 px and starts <= t1).
-        LodItem run{&z, z.begin, z.end, 1};
+        LodItem run{&z, z.begin, z.end, 1, sev(z)};
         Pos cur = p;
         next(cur);
         while (valid(cur)) {
@@ -498,6 +543,7 @@ void ZoneLane::for_each_lod(int64_t t0, int64_t t1, int64_t min_ns, F&& f) const
                 B.z.back().begin <= t1) {
                 run.count += B.z.size();
                 run.end = std::max(run.end, B.max_end);
+                run.max_severity = std::max(run.max_severity, B.max_severity);
                 cur = Pos{cur.block + 1, 0};
                 continue;
             }
@@ -508,6 +554,7 @@ void ZoneLane::for_each_lod(int64_t t0, int64_t t1, int64_t min_ns, F&& f) const
                     const uint32_t gsz = std::min<uint32_t>(kGroupZones, static_cast<uint32_t>(B.z.size()) - cur.idx);
                     run.count += gsz;
                     run.end = std::max(run.end, G.last_end);
+                    run.max_severity = std::max(run.max_severity, G.max_severity);
                     cur.idx += gsz;
                     if (cur.idx >= B.z.size()) cur = Pos{cur.block + 1, 0};
                     continue;
@@ -527,12 +574,14 @@ void ZoneLane::for_each_lod(int64_t t0, int64_t t1, int64_t min_ns, F&& f) const
                     prev(before);
                     run.count += index_of(last) - index_of(cur);
                     run.end = std::max(run.end, at(before).end);
+                    run.max_severity = std::max(run.max_severity, range_max_severity(cur, last));
                 }
                 cur = last;
                 break;
             }
             run.count += index_of(j) - index_of(cur);
             run.end = std::max(run.end, lz.end);
+            run.max_severity = std::max(run.max_severity, range_max_severity(cur, j));
             cur = j;
             if (run.end > t1) break;
         }

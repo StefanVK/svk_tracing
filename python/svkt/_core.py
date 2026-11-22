@@ -75,6 +75,14 @@ NORMAL = P.LEVEL_NORMAL
 IMPORTANT = P.LEVEL_IMPORTANT
 CRITICAL = P.LEVEL_CRITICAL
 
+# Severities (PROTOCOL 5.1): what a record is, independent of its level (how
+# long it is kept). Stored in the record's flags.
+INFO = P.SEVERITY_INFO
+WARNING = P.SEVERITY_WARNING
+ERROR = P.SEVERITY_ERROR
+_WARNING_FLAGS = WARNING << P.FLAG_SEVERITY_SHIFT
+_ERROR_FLAGS = ERROR << P.FLAG_SEVERITY_SHIFT
+
 MAX_OPEN_DEPTH = 64          # open-zone stack entries tracked per context
 MAX_TEXT_CHARS = P.MAX_TEXT_BYTES  # cheap char-based pre-truncation at record time
 MAX_LOCS = 65536             # source location table bound
@@ -495,6 +503,21 @@ def _norm_level(level):
     if v > CRITICAL:
         return CRITICAL
     return v
+
+
+def _severity_flags(severity):
+    """A severity as its record flag bits (PROTOCOL 5.1), clamped to
+    INFO..ERROR (the reserved 3 is never sent). Non-integers are truncated;
+    unusable values are INFO."""
+    if severity.__class__ is int and INFO <= severity <= ERROR:
+        return severity << P.FLAG_SEVERITY_SHIFT
+    try:
+        v = int(severity)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if v <= INFO:
+        return 0
+    return (ERROR if v > ERROR else v) << P.FLAG_SEVERITY_SHIFT
 
 
 class Config:
@@ -1365,14 +1388,16 @@ class zone:  # noqa: N801 - public API name
             z.arg("bytes", n)
             z.flow_begin(fid)
 
-    Also usable as ``async with``. Keyword arguments other than ``level`` and
-    ``color`` become args. An exception escaping the block is recorded as the
-    ``exception`` arg and propagates unchanged.
+    Also usable as ``async with``. Keyword arguments other than ``level``,
+    ``color`` and ``severity`` become args. ``severity`` (INFO, WARNING, ERROR)
+    marks the zone as a warning or error, as :meth:`severity` does later. An
+    exception escaping the block is recorded as the ``exception`` arg and
+    propagates unchanged.
     """
     __slots__ = ("_tr", "_name", "_level", "_loc", "_args", "_flows", "_flags",
                  "_t0", "_ctx", "_src", "_depth")
 
-    def __init__(self, name, level=NORMAL, color=0, **args):
+    def __init__(self, name, level=NORMAL, color=0, severity=INFO, **args):
         tr = _tracer
         if tr is None:
             self._tr = None
@@ -1386,7 +1411,7 @@ class zone:  # noqa: N801 - public API name
             return
         self._tr = tr
         self._level = level
-        self._flags = 0
+        self._flags = 0 if severity is INFO else _severity_flags(severity)
         if name.__class__ is not str or len(name) > MAX_TEXT_CHARS:
             name, trunc = _norm_text(name)
             if trunc:
@@ -1544,6 +1569,14 @@ class zone:  # noqa: N801 - public API name
             self._name = name
         return self
 
+    def severity(self, severity):
+        """Marks the zone as a warning or an error (WARNING / ERROR; INFO
+        clears it), e.g. when the step failed; the last call wins. The zone
+        keeps its level. Returns self."""
+        if self._tr is not None:
+            self._flags = (self._flags & ~P.FLAG_SEVERITY_MASK) | _severity_flags(severity)
+        return self
+
     def _flow(self, phase, flow_id):
         if self._tr is not None:
             if self._flows is None:
@@ -1698,17 +1731,61 @@ def _args_list(args):
     return tuple(lst), flags | P.FLAG_HAS_ARGS
 
 
-def instant(name, level=NORMAL, color=0, **args):
-    """Point event on the current context's track."""
+def instant(name, level=NORMAL, color=0, severity=INFO, **args):
+    """Point event on the current context's track. ``severity`` (INFO,
+    WARNING, ERROR) marks it as a warning or error, independently of its level
+    (see :func:`warn` / :func:`error`)."""
     tr = _tracer
     if level.__class__ is not int or not DETAIL <= level <= CRITICAL:
         level = _norm_level(level)
     if tr is None or level < tr.min_level:
         return
+    # _instant()'s body, inline: an Info instant costs no extra call.
+    t = now()
+    flags = 0 if severity is INFO else _severity_flags(severity)
+    name, trunc = _norm_text(name)
+    if trunc:
+        flags |= P.FLAG_TRUNCATED
+    lid, lname = tr.loc_at(_getframe(1) if _getframe else None, name, level, color)
+    rname = None if lname == name else name
+    lst = None
+    if args:
+        lst, f2 = _args_list(args)
+        flags |= f2 & P.FLAG_TRUNCATED
+    ctx, tctx = tr.current_ctx()
+    tr.append((P.REC_INSTANT, level, ctx.track, tctx.track, t, flags, lid, rname, None, lst))
+
+
+def warn(name, level=CRITICAL, color=0, **args):
+    """Instant with severity WARNING. Level CRITICAL unless given, so it
+    survives tier demotion; the level filters (``min_level``, tiers, stream
+    level) apply to it as to any record."""
+    tr = _tracer
+    if level.__class__ is not int or not DETAIL <= level <= CRITICAL:
+        level = _norm_level(level)
+    if tr is None or level < tr.min_level:
+        return
+    _instant(tr, _getframe(1) if _getframe else None, name, level, color, _WARNING_FLAGS, args)
+
+
+def error(name, level=CRITICAL, color=0, **args):
+    """Instant with severity ERROR; level CRITICAL unless given (see :func:`warn`)."""
+    tr = _tracer
+    if level.__class__ is not int or not DETAIL <= level <= CRITICAL:
+        level = _norm_level(level)
+    if tr is None or level < tr.min_level:
+        return
+    _instant(tr, _getframe(1) if _getframe else None, name, level, color, _ERROR_FLAGS, args)
+
+
+def _instant(tr, f, name, level, color, flags, args):
+    """Records an instant called from frame ``f`` (its source location) with
+    the severity bits ``flags``. Kept in sync with instant()'s inline copy."""
     t = now()
     name, trunc = _norm_text(name)
-    flags = P.FLAG_TRUNCATED if trunc else 0
-    lid, lname = tr.loc_at(_getframe(1) if _getframe else None, name, level, color)
+    if trunc:
+        flags |= P.FLAG_TRUNCATED
+    lid, lname = tr.loc_at(f, name, level, color)
     rname = None if lname == name else name
     lst = None
     if args:
@@ -1735,19 +1812,57 @@ def plot(name, value, level=NORMAL):
     tr.append((P.REC_COUNTER, level, ctx.track, tctx.track, t, name, value))
 
 
-def message(text, level=NORMAL, color=0):
-    """Log message (text truncated to 4096 UTF-8 bytes)."""
+def message(text, level=NORMAL, color=0, severity=INFO):
+    """Log message (text truncated to 4096 UTF-8 bytes). ``severity`` as for
+    :func:`instant` (see :func:`warn_message` / :func:`error_message`)."""
     tr = _tracer
     if level.__class__ is not int or not DETAIL <= level <= CRITICAL:
         level = _norm_level(level)
     if tr is None or level < tr.min_level:
         return
+    # _message()'s body, inline: an Info message costs no extra call.
     t = now()
+    flags = 0 if severity is INFO else _severity_flags(severity)
     text, trunc = _norm_text(text)
+    if trunc:
+        flags |= P.FLAG_TRUNCATED
     lid = tr.loc_at(_getframe(1) if _getframe else None, "message", level, color)[0]
     ctx, tctx = tr.current_ctx()
-    tr.append((P.REC_MESSAGE, level, ctx.track, tctx.track, t,
-               P.FLAG_TRUNCATED if trunc else 0, lid, int(color) & 0xFFFFFF, text))
+    tr.append((P.REC_MESSAGE, level, ctx.track, tctx.track, t, flags, lid,
+               int(color) & 0xFFFFFF, text))
+
+
+def warn_message(text, level=CRITICAL, color=0):
+    """Message with severity WARNING; level CRITICAL unless given (see :func:`warn`)."""
+    tr = _tracer
+    if level.__class__ is not int or not DETAIL <= level <= CRITICAL:
+        level = _norm_level(level)
+    if tr is None or level < tr.min_level:
+        return
+    _message(tr, _getframe(1) if _getframe else None, text, level, color, _WARNING_FLAGS)
+
+
+def error_message(text, level=CRITICAL, color=0):
+    """Message with severity ERROR; level CRITICAL unless given (see :func:`warn`)."""
+    tr = _tracer
+    if level.__class__ is not int or not DETAIL <= level <= CRITICAL:
+        level = _norm_level(level)
+    if tr is None or level < tr.min_level:
+        return
+    _message(tr, _getframe(1) if _getframe else None, text, level, color, _ERROR_FLAGS)
+
+
+def _message(tr, f, text, level, color, flags):
+    """Records a message called from frame ``f`` with the severity bits
+    ``flags``. Kept in sync with message()'s inline copy."""
+    t = now()
+    text, trunc = _norm_text(text)
+    if trunc:
+        flags |= P.FLAG_TRUNCATED
+    lid = tr.loc_at(f, "message", level, color)[0]
+    ctx, tctx = tr.current_ctx()
+    tr.append((P.REC_MESSAGE, level, ctx.track, tctx.track, t, flags, lid,
+               int(color) & 0xFFFFFF, text))
 
 
 def frame(name="frame", level=NORMAL):

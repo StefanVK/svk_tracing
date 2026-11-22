@@ -69,7 +69,8 @@ public:
     }
     void show_bottom_panel(bool v) { show_bottom_ = v; }
     void show_sources_panel(bool v) { show_sources_ = v; }
-    void find(const std::string& query);
+    // Searches in the Find tab (and shows it); min_severity: its severity filter (Warning: warnings and errors).
+    void find(const std::string& query, proto::Severity min_severity = proto::Severity::Info);
     const StatsJob& stats_job() const { return stats_; }
     // Whole-trace statistics per name (all processes, full durations, no fiber slices) for the distribution in the
     // tooltip of a zone name in Selection and Find. Computed in the background while tooltips ask for it (the first
@@ -89,6 +90,9 @@ public:
     bool is_endless_source(reader::SourceId id) const;
     void show_settings(bool v) { show_settings_ = v; }
     void show_help(bool v) { show_help_ = v; }
+    // Next / previous warning or error (E / Shift+E; Timeline::goto_problem): shows the Selection tab, or a note in
+    // the toolbar when there is none. Returns whether one was found.
+    bool goto_problem(bool forward);
 
 private:
     struct SessionUi {
@@ -122,6 +126,10 @@ private:
     void draw_selection_panel();
     void draw_related_bar(const reader::ZoneRef& ref);
     void draw_related_list(const reader::ZoneRef& ref);
+    // Selection panel of the current problem item when it is not a zone (Timeline::current_problem).
+    void draw_problem_item(const reader::SeverityItem& it);
+    // The problem navigation group of the toolbar: counts, previous / next, errors only.
+    void draw_problem_toolbar();
     void draw_stats_panel();
     // Part of a zone's tooltip: the whole-trace distribution of its name, this_ns (>= 0) marked as "this zone".
     void name_distribution_tooltip(std::string_view name, int64_t this_ns);
@@ -181,6 +189,12 @@ private:
     std::vector<uint32_t> find_order_;                   // display order: sorted indices into find_.hits()
     uint64_t find_order_gen_ = ~uint64_t(0);
     bool find_sort_dirty_ = true;
+    // Severity filters of Find and Messages: 0 all, 1 warnings and errors, 2 errors.
+    int find_severity_ = 0;
+    int msg_severity_ = 0;
+    // "No next error" and the like, shown in the toolbar for a moment after goto_problem found nothing.
+    std::string problem_note_;
+    uint64_t problem_note_ns_ = 0;
     char msg_filter_[256] = "";
     int msg_level_ = 0;
     bool msg_autoscroll_ = true;

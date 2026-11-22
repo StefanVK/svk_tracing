@@ -290,7 +290,8 @@ bool save_svkt(const TraceModel& m, const std::string& path, std::string* error,
                 rw.end_record(tok);
                 return;
             }
-            uint16_t flags = static_cast<uint16_t>(z.flags & (zflags::Truncated | zflags::CrossContext));
+            uint16_t flags = static_cast<uint16_t>((z.flags & (zflags::Truncated | zflags::CrossContext)) |
+                                                   proto::severity_to_flags(z.severity()));
             encode_payload(z.payload, flags);  // may emit StringDefs: must happen before begin()
             proto::Writer& rw = ev.begin(t.id);
             size_t tok = rw.begin_record(proto::Rec::Zone);
@@ -316,7 +317,8 @@ bool save_svkt(const TraceModel& m, const std::string& path, std::string* error,
                     for (const Zone& z : blk.z) write_zone(t, z);
             for (const auto& blk : t.instants().blocks()) {
                 for (const Instant& i : blk) {
-                    uint16_t flags = i.flags & zflags::Truncated;
+                    uint16_t flags =
+                        static_cast<uint16_t>((i.flags & zflags::Truncated) | proto::severity_to_flags(i.severity()));
                     encode_payload(i.payload, flags);
                     proto::Writer& rw = ev.begin(t.id);
                     size_t tok = rw.begin_record(proto::Rec::Instant);
@@ -337,7 +339,7 @@ bool save_svkt(const TraceModel& m, const std::string& path, std::string* error,
                     size_t tok = rw.begin_record(proto::Rec::Flow);
                     rw.u8(f.phase);
                     rw.u8(0);
-                    rw.u16(0);
+                    rw.u16(proto::severity_to_flags(f.severity()));
                     rw.u16(f.depth);
                     rw.u64(f.flow_id);
                     rw.u32(f.name);
@@ -365,7 +367,7 @@ bool save_svkt(const TraceModel& m, const std::string& path, std::string* error,
                 proto::Writer& rw = ev.begin(m.track(lm.track).id);
                 size_t tok = rw.begin_record(proto::Rec::Message);
                 rw.u8(lm.level);
-                rw.u16(lm.flags & zflags::Truncated);
+                rw.u16(static_cast<uint16_t>((lm.flags & zflags::Truncated) | proto::severity_to_flags(lm.severity())));
                 rw.u32(lm.loc);
                 rw.u32(lm.color);
                 rw.u64(to_ticks(lm.t));
@@ -379,7 +381,7 @@ bool save_svkt(const TraceModel& m, const std::string& path, std::string* error,
                     proto::Writer& rw = ev.begin(m.track(fm.track).id);
                     size_t tok = rw.begin_record(proto::Rec::Frame);
                     rw.u8(fm.level);
-                    rw.u16(0);
+                    rw.u16(proto::severity_to_flags(fm.severity()));
                     rw.u32(0);
                     rw.u32(fset.name);
                     rw.u64(to_ticks(fm.t));
@@ -393,7 +395,7 @@ bool save_svkt(const TraceModel& m, const std::string& path, std::string* error,
                     proto::Writer& rw = ev.begin(m.track(cs.track).id);  // the thread that recorded the sample
                     size_t tok = rw.begin_record(proto::Rec::Counter);
                     rw.u8(0);
-                    rw.u16(0);
+                    rw.u16(proto::severity_to_flags(cs.severity()));
                     rw.u32(0);
                     rw.u32(c.name);
                     rw.u64(to_ticks(cs.t));

@@ -553,6 +553,111 @@ log).
 
 ## 6. Change log, newest first
 
+### 2026-11-22: record severity (Info / Warning / Error), protocol minor revision 2
+
+Severity says what a record is (Info, Warning, Error), independently of the level, which says how
+long it is kept. Flags bits 4-5 of every record kind with flags (PROTOCOL 5.1; 3 is reserved and
+read as Error). Wire compatible: older consumers ignore the bits and show Info.
+
+Protocol: `proto::Severity`, `flags::SeverityShift` / `SeverityMask`, `severity_to_flags` /
+`severity_from_flags` (both clamp to Error), `kMinorRevision` 2; PROTOCOL 5.1, 9 (Chrome `cat`
+suffix for zones, instants, messages and frames; counters and flows keep their `cat`, which
+importers use as identity), 10.
+
+Python client:
+
+* `INFO` / `WARNING` / `ERROR`; `warn` / `error` / `warn_message` / `error_message` (level
+  CRITICAL unless given); `severity=` on `instant`, `message` and `zone`; `zone.severity(s)`.
+* `LoggingHandler`: WARNING to severity WARNING, ERROR / CRITICAL to ERROR, all at level CRITICAL
+  (warnings and errors survive demotion; WARNING was IMPORTANT before).
+* Chrome `cat` suffix; test decoder reports the reserved value 3. Tests in test_protocol,
+  test_decoder, test_chrome, test_stream, test_tiers, test_wsgi.
+
+Reader library and CLI:
+
+* Decoder: `ZoneRec` / `InstantRec` / `CounterRec` / `MessageRec` / `FrameRec` / `FlowRec` get
+  `severity` (`record_severity(flags)`; the reserved value 3 reads as Error).
+* Model: every item keeps it in its flags byte (`zflags::SeverityMask` 0xC0) and reads it with
+  `severity()`: `Zone`, `Instant`, `LogMessage`, `FrameMark`, `CounterSample`, `FlowPointData`
+  (standalone Flow records only), and `ResolvedFlowPoint::severity`. Item sizes unchanged except
+  FlowPointData (56 to 64 bytes); `CounterSample::epoch` is now its low 16 bits. Items that differ
+  only in severity are never duplicates.
+* Queries: `Track::warning_count()` / `error_count()` / `severity_count(min)`,
+  `TraceModel::total_warnings()` / `total_errors()`, `find_next_severity` / `find_prev_severity`
+  (by time, or stepping from a `SeverityItem` so items sharing a timestamp are all visited),
+  `severity_items(t0, t1, min, track, max)` and `zone_of(item)`. Per-block maximum severities in
+  every series (zone rows and groups, `BlockSeries::block_max_severity()`) let the searches skip
+  blocks; `LodItem::max_severity` keeps a merged run's errors.
+* `save_svkt` keeps severities; the Chrome export appends `,warning` / `,error` to `cat`.
+* CLI: `svkt info` prints severity counts per stream (and per track with `--tracks`) where there are
+  any; `info --severity warning|error [--limit N]` lists them. `svkt gen` marks some zones as errors
+  and its cache-miss instants and every 1000th message as warnings.
+* Tests: reader_tests "severity: ..." (test_severity.cpp: decoder incl. value 3 and a truncated
+  record, model storage and counts, duplicates and re-sent history, next / previous search incl.
+  ties, stepping through one timestamp and block skipping in zone rows and series incl. a late
+  merge, `zone_of` with a zero-length twin, LOD runs, eviction, save / reload, Chrome cat),
+  test_decoder expects minor revision 2; reader_cli_smoke checks the counts, the listing, bad
+  `--severity` values, the re-saved file and the JSON cat.
+* DESIGN 2 (severity bullet, compact zone), 3 (CLI); README CLI.
+
+C++ client:
+
+* `svkt::Severity`; `SVKT_WARN` / `SVKT_ERROR` (+ `_L`, `_ARGS`, `_ARGS_L`), `SVKT_MESSAGE_SEV` /
+  `SVKT_MESSAGEF_SEV`, `SVKT_WARN_MESSAGE[F]` / `SVKT_ERROR_MESSAGE[F]`, `ZoneEx::severity()`,
+  `AsyncZone::severity()`; C API `svkt_instant_sev`, `svkt_message_sev`, `svkt_zone_severity`
+  (`SVKT_C_API_VERSION` 2). The warn / error macros default to Level::Critical; an explicit level
+  wins and every level filter applies unchanged.
+* Severity in the record's wire flags (bits 4-5, PROTOCOL 5.1): kept by demotion, snapshots, the
+  encoder (stream and `.svkt`); Chrome JSON appends `,warning` / `,error` to `cat` (PROTOCOL 9; not for
+  counters). Info
+  records are unchanged on the hot path (separate entry points for severity instants / messages).
+* Tests: test_api "severity: ..." (levels, filters, truncated messages, zones) and "severity in the
+  Chrome JSON export ...", test_tiers "severity survives demotion ...", test_server "severity over
+  the wire ..." (live stream at stream level Critical, history), the C API scenario, the macro
+  patterns (enabled / stripped / disabled), test_compile_levels (Critical warn / error kept at
+  `SVKT_MIN_COMPILE_LEVEL=2`). The test decoder decodes `severity` per record and reports the
+  reserved value 3.
+* DESIGN 1.1 (macro table, rationale), 1.3, 1.10; README.
+
+Viewer:
+
+* Timeline: a warning / error zone is tinted orange / red, outlined, and has a striped band
+  ("caution tape", severity colour on black) along its bottom, which reads the same on zones of
+  any colour (the synthetic data's red `frame` zones showed that a tint alone does not); one
+  narrower than 5 px is a bar of the colour between dark edges. Merged runs of sub-pixel zones use
+  `LodItem::max_severity` (so a zoomed-out run with an error still shows it), the collapsed track
+  view too. Instants with a severity are triangles in its colour instead of diamonds, message
+  markers are larger and outlined in it, a frame begun by a marked frame mark has its band in it;
+  clusters show their worst item (`series_max_severity`: skips blocks without problems, budgeted
+  per frame). The overview strip marks where the whole trace has errors (full height) and
+  warnings (lower half) (`severity_columns`: about two searches per marked column, rebuilt on data
+  changes at a bounded rate). Counter samples are not marked in the plot.
+* Track and process labels: chips with the error / warning counts (`Track::error_count` /
+  `warning_count`; per process cached, `Timeline::problem_counts`); tooltips say them too. Zone,
+  instant, message, frame and merged-run tooltips name the severity; the Selection panel has a
+  severity row.
+* Navigation: E / Shift+E (View menu, toolbar arrows, Selection panel) go to the next / previous
+  warning or error from the current problem item, else the selected zone, else the view's start /
+  end (`step_severity`: the reader's cursor overloads, so items sharing a time are all visited). A
+  zone is selected; another item (instant, message, counter sample, frame mark, flow point) becomes
+  the current problem item, shown in the Selection panel, with a line at its time (and a ring for
+  instants and flow points). The view is centred on it (zoomed out to a wider zone) and its row
+  scrolled into view. *errors only* (toolbar, View menu) and *this track only* (View menu) are
+  persisted settings; nothing found leaves a note in the toolbar.
+* Toolbar: "N errors  M warnings" while there are any. Find: a severity filter (any / warnings +
+  errors / errors only; alone it lists all such zones) and a Severity column, problem rows tinted.
+  Messages: a severity filter, problem rows tinted and their level / text in the colour.
+* `--synth` / `--demo`: deterministic warnings and errors without drawing random numbers (the rest
+  of the data is unchanged): warning zones at depth 1 and on fibers, error zones at depth 2,
+  warning instants, error frames, warning memory samples, warning and error messages. Screenshot
+  options `--problem N` (E N times; negative: Shift+E), `--errors-only`, `--find-severity`.
+* Tests: svkt_viewer_tests "severity: ..." (stepping over shared times, errors only, one track, from
+  a zone that is no problem; `Timeline::goto_problem` selection and current item; Find and Messages
+  filters; synthetic data; overview columns at timeline times near 1.7e18 and cluster scans),
+  "headless UI: next / previous problem ..." (E / Shift+E through 40 problems, centred, errors
+  only, Escape), the settings file test with the two new keys.
+* DESIGN 4 (Warnings and errors), README viewer shortcuts.
+
 ### 2026-11-22: protocol minor revision 1: async track kind; async zones marked in the viewer
 
 * Requested: an async zone (a command) is not a coroutine, and should not look like one.

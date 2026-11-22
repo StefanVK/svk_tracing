@@ -940,7 +940,10 @@ size_t TraceModel::evict_to(size_t target) {
             zones.clear();
             int64_t end = l.blocks().front().max_end;
             l.pop_front_block(&zones);
-            for (const Zone& z : zones) release_payload(s, z.payload);
+            for (const Zone& z : zones) {
+                release_payload(s, z.payload);
+                count_severity(t.index, z.severity(), false);
+            }
             t.zone_count_ -= std::min<uint64_t>(t.zone_count_, zones.size());
             s.zones_ -= std::min<uint64_t>(s.zones_, zones.size());
             // Before this time the track's data is incomplete (other depths may still be fully present).
@@ -956,7 +959,10 @@ size_t TraceModel::evict_to(size_t target) {
             insts.clear();
             int64_t end = blocks.front().back().t;
             t.instants_.pop_front_block(&insts);
-            for (const Instant& i : insts) release_payload(s, i.payload);
+            for (const Instant& i : insts) {
+                release_payload(s, i.payload);
+                count_severity(t.index, i.severity(), false);
+            }
             t.evicted_before_ = std::max(t.evicted_before_, end);
             t.instants_evicted_before_ = std::max(t.instants_evicted_before_, end);
             after = t.instants_.memory_bytes();
@@ -966,7 +972,10 @@ size_t TraceModel::evict_to(size_t target) {
             before = s.messages_.memory_bytes();
             msgs.clear();
             s.messages_.pop_front_block(&msgs);
-            for (const LogMessage& m : msgs) release_payload(s, m.payload);
+            for (const LogMessage& m : msgs) {
+                release_payload(s, m.payload);
+                count_severity(m.track, m.severity(), false);
+            }
             after = s.messages_.memory_bytes();
             if (s.messages_.blocks().size() >= 2)
                 push_series_cand(MessageK, s.index, 0, s.messages_.blocks().front().back().t, s.index);
@@ -974,6 +983,7 @@ size_t TraceModel::evict_to(size_t target) {
             Stream& s = *streams_[c.owner];
             auto& fs = s.frames_[c.idx].marks;
             before = fs.memory_bytes();
+            for (const FrameMark& fm : fs.blocks().front()) count_severity(fm.track, fm.severity(), false);
             fs.pop_front_block();
             after = fs.memory_bytes();
             if (fs.blocks().size() >= 2)
@@ -985,7 +995,10 @@ size_t TraceModel::evict_to(size_t target) {
             // The summaries drop their front entry in step with the block; pop_front_block() shifts the dirty mark
             // likewise, so blocks that received samples since the last update_summary() (inside a history) are
             // still recomputed. min_value() / max_value() keep the evicted samples (their summary may be stale).
-            for (const CounterSample& smp : cs.samples_.blocks().front()) cs.fold_minmax(smp.v, smp.v);
+            for (const CounterSample& smp : cs.samples_.blocks().front()) {
+                cs.fold_minmax(smp.v, smp.v);
+                count_severity(smp.track, smp.severity(), false);
+            }
             cs.samples_.pop_front_block();
             if (!cs.block_mm_.empty()) cs.block_mm_.erase(cs.block_mm_.begin());
             if (!cs.group_mm_.empty()) cs.group_mm_.erase(cs.group_mm_.begin());
@@ -1031,6 +1044,7 @@ void TraceModel::compact_flows() {
         if (flow_point_retained(flows_[i])) continue;
         keep[i] = 0;
         ++dropped;
+        if (flows_[i].bound == 0) count_severity(flows_[i].track, flows_[i].severity(), false);
     }
     if (dropped == 0) return;
     // The ingest epoch of every point lives in its track's index entry (dedupe of re-sent copies): carry it over.
@@ -1100,6 +1114,18 @@ uint64_t TraceModel::total_zones() const {
 uint64_t TraceModel::total_events() const {
     uint64_t n = 0;
     for (const auto& s : streams_) n += s->events_;
+    return n;
+}
+
+uint64_t TraceModel::total_warnings() const {
+    uint64_t n = 0;
+    for (const auto& t : tracks_) n += t->warnings_;
+    return n;
+}
+
+uint64_t TraceModel::total_errors() const {
+    uint64_t n = 0;
+    for (const auto& t : tracks_) n += t->errors_;
     return n;
 }
 

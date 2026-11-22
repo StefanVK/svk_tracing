@@ -34,6 +34,21 @@ class PrimitiveTests(unittest.TestCase):
         self.assertEqual(kinds, {"Thread": P.TRACK_THREAD, "Fiber": P.TRACK_FIBER,
                                  "Custom": P.TRACK_CUSTOM, "Async": P.TRACK_ASYNC})
         self.assertEqual(int(re.search(r"kMinorRevision = (\d+)", text).group(1)), P.MINOR_REVISION)
+        # Record flags (namespace flags) and severities (revision 2).
+        body = re.search(r"namespace flags \{(.*?)\}\s*// namespace flags", text, re.S).group(1)
+        flags = {k: int(v, 0) for k, v in
+                 re.findall(r"inline constexpr uint16_t (\w+) = (0x[0-9A-Fa-f]+|\d+);", body)}
+        self.assertEqual(flags, {"HasArgs": P.FLAG_HAS_ARGS, "Truncated": P.FLAG_TRUNCATED,
+                                 "HasFlows": P.FLAG_HAS_FLOWS,
+                                 "CrossContext": P.FLAG_CROSS_CONTEXT,
+                                 "SeverityShift": P.FLAG_SEVERITY_SHIFT,
+                                 "SeverityMask": P.FLAG_SEVERITY_MASK})
+        body = re.search(r"enum class Severity : uint8_t \{([^}]*)\}", text).group(1)
+        sevs = {k.strip(): int(v) for k, v in (item.split("=") for item in body.split(","))}
+        self.assertEqual(sevs, {"Info": P.SEVERITY_INFO, "Warning": P.SEVERITY_WARNING,
+                                "Error": P.SEVERITY_ERROR})
+        self.assertEqual((svkt.INFO, svkt.WARNING, svkt.ERROR),
+                         (P.SEVERITY_INFO, P.SEVERITY_WARNING, P.SEVERITY_ERROR))
 
     def test_flow_id_formula(self):
         inst = 0x0123456789ABCDEF
@@ -219,6 +234,118 @@ class BoundsTests(TracerTestCase):
         names = [z["name"] for z in m.zones()]
         self.assertEqual(names, ["item 0", "item 1", "item 2"])
         self.assertEqual(len({z["loc"] for z in m.zones()}), 1)
+
+
+class SeverityTests(TracerTestCase):
+    """Severity (PROTOCOL 5.1, revision 2): flag bits 4-5 of instants and
+    messages; the warn / error helpers default to level CRITICAL."""
+
+    def test_round_trip_and_default_critical_level(self):
+        svkt.instant("plain", k=1)
+        svkt.instant("sev", severity=svkt.WARNING, k=2)
+        svkt.warn("w", k=3, s="x" * 5000)
+        svkt.error("e")
+        svkt.message("m")
+        svkt.message("m sev", severity=svkt.ERROR)
+        svkt.warn_message("wm")
+        svkt.error_message("em")
+        line = sys._getframe().f_lineno - 1
+        m = self.roundtrip()
+        self.assertEqual(m.hello["minor_revision"], 2)
+        inst = {r["name"]: r for r in m.of_kind("Instant")}
+        msgs = {r["text"]: r for r in m.of_kind("Message")}
+        got = {n: (r["severity"], r["level"]) for n, r in list(inst.items()) + list(msgs.items())}
+        self.assertEqual(got, {
+            "plain": ("info", svkt.NORMAL), "sev": ("warning", svkt.NORMAL),
+            "w": ("warning", svkt.CRITICAL), "e": ("error", svkt.CRITICAL),
+            "m": ("info", svkt.NORMAL), "m sev": ("error", svkt.NORMAL),
+            "wm": ("warning", svkt.CRITICAL), "em": ("error", svkt.CRITICAL)})
+        # Severity is not an arg; args and TRUNCATED are kept alongside it.
+        self.assertEqual(inst["sev"]["args_d"], {"k": 2})
+        self.assertEqual(inst["w"]["args_d"]["k"], 3)
+        self.assertTrue(inst["w"]["flags"] & P.FLAG_TRUNCATED)
+        self.assertEqual(inst["w"]["flags"] & P.FLAG_SEVERITY_MASK,
+                         P.SEVERITY_WARNING << P.FLAG_SEVERITY_SHIFT)
+        self.assertEqual(inst["plain"]["flags"] & P.FLAG_SEVERITY_MASK, 0)
+        # The helpers record the caller's source location.
+        loc = m.locs[msgs["em"]["loc"]]
+        self.assertEqual((m.strings[loc["function_str"]], loc["line"]),
+                         ("test_round_trip_and_default_critical_level", line))
+        self.assertEqual(m.strings[m.locs[inst["e"]["loc"]]["function_str"]],
+                         "test_round_trip_and_default_critical_level")
+
+    def test_explicit_level_wins_and_level_filter_applies(self):
+        svkt.warn("w detail", level=svkt.DETAIL)
+        svkt.error_message("em normal", level=svkt.NORMAL)
+        svkt.set_min_level(svkt.IMPORTANT)
+        svkt.warn("w filtered", level=svkt.NORMAL)
+        svkt.error_message("em filtered", level=svkt.DETAIL)
+        svkt.error("e kept")
+        svkt.set_min_level(svkt.DETAIL)
+        m = self.roundtrip()
+        got = {r.get("text", r["name"]): (r["severity"], r["level"])
+               for r in m.of_kind("Instant") + m.of_kind("Message")}
+        self.assertEqual(got, {"w detail": ("warning", svkt.DETAIL),
+                               "em normal": ("error", svkt.NORMAL),
+                               "e kept": ("error", svkt.CRITICAL)})
+
+    def test_other_records_are_info(self):
+        fid = svkt.new_flow_id()
+        with svkt.zone("z") as z:
+            z.flow_begin(fid)
+            svkt.plot("c", 1)
+            svkt.frame("f")
+            svkt.flow_end(fid)
+        m = self.roundtrip()
+        recs = [r for r in m.records if "flags" in r]
+        self.assertEqual(sorted({r["kind"] for r in recs}), ["Counter", "Flow", "Frame", "Zone"])
+        self.assertEqual(len(recs), 4)
+        self.assertTrue(all(r["severity"] == "info" for r in recs))
+
+    def test_zone_severity(self):
+        with svkt.zone("failed", level=svkt.IMPORTANT, k=1) as z:
+            z.severity(svkt.WARNING).arg("j", 2)
+            z.severity(svkt.ERROR)            # the last call wins
+        with svkt.zone("cleared") as z:
+            z.severity(svkt.ERROR).severity(svkt.INFO)
+        with svkt.zone("plain"):
+            pass
+        m = self.roundtrip()
+        got = {z["name"]: (z["severity"], z["level"]) for z in m.zones()}
+        self.assertEqual(got, {"failed": ("error", svkt.IMPORTANT),
+                               "cleared": ("info", svkt.NORMAL), "plain": ("info", svkt.NORMAL)})
+        self.assertEqual(m.zones("failed")[0]["args_d"], {"k": 1, "j": 2})
+
+    def test_zone_severity_keyword(self):
+        # severity= is a keyword like level= (not an arg); z.severity() can still change it
+        with svkt.zone("kw", severity=svkt.WARNING, k=1):
+            pass
+        with svkt.zone("kw_cleared", severity=svkt.ERROR) as z:
+            z.severity(svkt.INFO)
+        m = self.roundtrip()
+        got = {z["name"]: z["severity"] for z in m.zones()}
+        self.assertEqual(got, {"kw": "warning", "kw_cleared": "info"})
+        self.assertEqual(m.zones("kw")[0]["args_d"], {"k": 1})
+
+    def test_invalid_severities_are_clamped(self):
+        for i, sev in enumerate((7, -1, "x", None, 1.5, 2.9, True, 0, 1, 2)):
+            svkt.instant("i%d" % i, severity=sev)
+            svkt.message("m%d" % i, severity=sev)
+        m = self.roundtrip()
+        expect = ["error", "info", "info", "info", "warning", "error", "warning", "info",
+                  "warning", "error"]
+        inst = {r["name"]: r["severity"] for r in m.of_kind("Instant")}
+        msgs = {r["text"]: r["severity"] for r in m.of_kind("Message")}
+        self.assertEqual([inst["i%d" % i] for i in range(len(expect))], expect)
+        self.assertEqual([msgs["m%d" % i] for i in range(len(expect))], expect)
+
+    def test_no_op_before_init(self):
+        svkt.shutdown()
+        try:
+            for fn in (svkt.warn, svkt.error, svkt.warn_message, svkt.error_message):
+                self.assertIsNone(fn("x"))
+        finally:
+            self.start()
 
 
 if __name__ == "__main__":
