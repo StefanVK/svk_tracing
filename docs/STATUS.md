@@ -395,6 +395,18 @@ the alternative.
     the viewer's "process metrics" header starts collapsed. Not done: the Python client (Linux
     via /proc and `resource.getrusage`, Windows needs ctypes), the library's own counters as
     plots (dropped events per second, pool size next to the resident set).
+33. **Replace the SVKT_* zone / instant macros with the chainable prototype (`include/svkt/next.hpp`,
+    `SVKTX_*`)?** Requested 2026-11-22 (fewer macro variants, a zone named once, no 256-byte
+    buffer in every zone). One zone macro with optional constant options (`SVKTX_ZONE("x",
+    svkt::Level::Detail, svkt::Color{..})`) and chained `.args()` / `.name()` / `.flow_*()` /
+    `.severity()` replaces `_L`, `_C`, `_DYN`, `_NAMED`, `_ARGS`; instants likewise. The payload is
+    sized at compile time from the chained arguments (runtime strings: a 256-byte budget per call,
+    `.args<B>()` for more). Measured faster than the SVKT_* macros or equal on all three Linux
+    compilers and MSVC (change log 2026-11-22). Open: migrate the call sites, the
+    names (`SVKTX_` is a placeholder), messages / plots / flows / async zones (not prototyped),
+    `SVKTX_ZONE_VAR` for late args (names the zone twice, fixed 128 bytes), Debug-build and
+    compile-time cost (not measured). Behaviour changes: a zone begins after its chained arguments are
+    evaluated; a level-stripped zone still evaluates them (SVKT_ENABLED=0 does not).
 
 ## 3. How to run things
 
@@ -577,6 +589,33 @@ and 24 of 25 tests passed, the failure being `reader_cli_smoke`, since fixed, se
 log).
 
 ## 6. Change log, newest first
+
+### 2026-11-22: prototype of a chainable zone / instant API (`include/svkt/next.hpp`, decision 33)
+
+* `SVKTX_ZONE`, `SVKTX_FUNCTION`, `SVKTX_FIBER_ZONE`, `SVKTX_ZONE_VAR`, `SVKTX_INSTANT` next to the
+  SVKT_* macros (nothing migrated). The chained calls only collect references; the macro ends in
+  `head ->* Builder{}`, so `operator->*` receives the whole chain, constructs the zone once with
+  exactly the room it needs (no args: 32 bytes, like `svkt::Zone`), begins it in place and encodes
+  the items into it only if it is active. Instants are one statement (`if constexpr` with the
+  source location in its init-statement: safe in an unbraced `if`, correct `__FUNCTION__`; checked
+  with MSVC 19.52 / 19.38, g++ 13 / 14, clang 18).
+* Library: `detail::zone_end_x` / `instant_x` (payloads of any size up to a record) in `core.cpp`.
+* Tests: `svkt_client_next_tests` (sizes, args / names / flows / severity, truncation at the string
+  budget, late args, instants and if / else, run-time filter, `SVKT_MIN_COMPILE_LEVEL=2` and
+  `SVKT_ENABLED=0` TUs). Bench: `svkt_api_bench` (old and new alternating, median of 9, A/A
+  controls; stack bytes per nesting level).
+* Measured (idle machine, ns new - old; MSVC 19.52 / g++ 13 / clang 18): static zone +0.3 / +0.1 /
+  +0.1 (within the A/A noise); zone + 2 numeric args -11.5 / -21.5 / -7.1; runtime name + 2 args
+  -10.8 / -16.0 / -6.6; zone + 1 std::string arg -0.5 / -5.7 / -4.1; instant + 2 args -5.4 / -0.8 /
+  -11.7; filtered zone + arg 0.0 / -2.0 / 0.0. Stack per nesting level, zone + 2 numeric args: 416 ->
+  160 / 432 -> 128 / 336 -> 112 bytes; with one runtime string about the same as now (352-432).
+* Found on the way (each cost 5-20 ns per zone with args until fixed): copying the zone state
+  from one chain link to the next right after `zone_begin` (16-byte loads over 8-byte stores, and
+  extra stack per link); clang 18 not inlining the link constructor nor `std::apply`'s
+  `__invoke_impl` (now `always_inline` / `__forceinline` and an index-sequence expansion); g++
+  falling back to `__memcpy_chk` with run-time offsets when the encoder's cursor started from the
+  zone's own `len` field (it assumed `zone_begin(&state)` could change it) or a literal's length
+  depended on its last byte.
 
 ### 2026-11-22: producers on another machine through ssh (tunnels, remote listing, saved hosts)
 

@@ -6,6 +6,8 @@
 #include "platform.hpp"
 #include "server_hook.hpp"
 
+#include <svkt/next.hpp>  // prototype entry points zone_end_x / instant_x
+
 #include <algorithm>
 #include <cmath>
 #include <cstdarg>
@@ -1498,6 +1500,23 @@ void instant(const SourceLoc& loc, const Payload* p) noexcept { instant_impl(loc
 
 void instant_sev(const SourceLoc& loc, ::svkt::Severity sev, const Payload* p) noexcept {
     instant_impl(loc, p, severity_flags(sev));
+}
+
+// Prototype API (include/svkt/next.hpp): payloads of any size (up to a record); pl_flags carries TRUNCATED
+// and the severity bits.
+void zone_end_x(ZoneState& z, const uint8_t* pl, uint32_t pl_len, uint16_t pl_flags) noexcept {
+    end_common(z, pl, pl_len, pl_flags);
+}
+
+void instant_x(const SourceLoc& loc, const uint8_t* pl, uint32_t pl_len, uint16_t flags) noexcept {
+    const uint8_t level = static_cast<uint8_t>(loc.level);
+    if (!level_on(level)) return;
+    ThreadSlot* t = slot_or_attach();
+    if (!t) return;
+    const uint32_t id = loc_id(loc);
+    uint64_t body[1] = {now()};
+    emit(t, proto::Rec::Instant, level, flags, clamp_depth(t->cur->depth.load(std::memory_order_relaxed)), id,
+         cur_track_field(t, level), body, 8, pl, pl_len);
 }
 
 void counter(const SourceLoc& loc, double value, std::string_view runtime_name) noexcept {
