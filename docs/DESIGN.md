@@ -1107,8 +1107,8 @@ use the struct layouts of the same header version.
 ### 1.11 Process metrics (src/client/metrics.cpp)
 
 On by default (`metrics_interval_ms = 100`, 0 = off). A library thread `svkt-metrics` samples
-process-wide OS counters (this process only, summed over its threads) and the CPU use of the
-whole machine (`sys.machine.*`), and records them as ordinary counter records named `sys.*`, through
+process-wide OS counters (this process only, summed over its threads) and the CPU and memory use
+of the whole machine (`sys.machine.*`), and records them as ordinary counter records named `sys.*`, through
 the same path as `SVKT_PLOT` on an application thread: no wire or file format change, and the
 reader, viewer, saves and Chrome export handle them as they handle any counter.
 
@@ -1131,16 +1131,20 @@ Metrics: the cheapest calls with the most information per platform, not a common
 | `sys.mem.private MiB` (commit charge) | `sys.mem.anon MiB` (resident anonymous = resident − shared) | gauge |
 | `sys.cpu %`, `sys.cpu.kernel %` (GetProcessTimes) | the same (getrusage) | rate, 100 = one core |
 | `sys.machine.cpu %`: whole machine, all processes, non-idle (GetSystemTimes: kernel − idle + user) | the same (/proc/stat `cpu` line: user + nice + system + irq + softirq; not iowait, steal) | rate, 100 = one core |
+| `sys.machine.mem.used MiB`: whole machine, physical RAM in use (GlobalMemoryStatusEx: total − available; available = standby + free) | the same (/proc/meminfo MemTotal − MemAvailable, as `free`) | gauge |
 | `sys.page_faults /s` (soft + hard) | `sys.page_faults /s`, `sys.page_faults.major /s` | rate |
 | — | `sys.ctx_switches.voluntary /s`, `sys.ctx_switches.involuntary /s` (getrusage) | rate |
 | `sys.handles` (GetProcessHandleCount) | `sys.threads` (/proc/self/stat) | gauge |
 | `sys.io.read MiB/s`, `sys.io.write MiB/s` (GetProcessIoCounters: file, device, network) | the same (/proc/self/io rchar / wchar: all read / write calls, sockets and pipes included) | rate |
 
-All rows but `sys.machine.cpu %` count this process alone; the viewer's help texts say so.
+All rows but `sys.machine.*` count this process alone; the viewer's help texts say so.
 `sys.machine.cpu %` is on the same scale as `sys.cpu %` (a machine with 8 logical cores reads
 up to 800), so the two plots compare directly: the difference is everything else on the machine.
+`sys.machine.mem.used MiB` leaves out the file cache the OS can drop (it is available), so it
+rises with allocations, not with file reads; near the installed RAM the machine pages or swaps.
+The installed RAM itself is not recorded (a constant).
 
-Cost per sample: Windows 5 calls, Linux `getrusage` plus 4 `pread`s of /proc files kept open
+Cost per sample: Windows 6 calls, Linux `getrusage` plus 5 `pread`s of /proc files kept open
 (a file that cannot be opened leaves its metrics out), all on the metrics thread; nothing on
 application threads (not measured separately). Left out because they are not cheap: the thread
 count on Windows (a system-wide snapshot), the open file descriptors on Linux (a directory
@@ -1149,13 +1153,13 @@ scan), per-thread CPU. Caveats: the resident set includes the chunk pool (it is 
 per thread by default), so one 100 ms window of one busy thread reads 78..109 %.
 
 Levels and retention: a counter record is 32 B (16 B header + time + value). At the default
-intervals Windows writes 96 records/s (9 metrics × 10 samples + 6 rate averages, 3.1 KB/s)
-and Linux 129 (4.1 KB/s): kept at Important, that would fill the 8 MiB long-term tier in under
+intervals Windows writes 106 records/s (10 metrics × 10 samples + 6 rate averages, 3.4 KB/s)
+and Linux 139 (4.4 KB/s): kept at Important, that would fill the 8 MiB long-term tier in under
 an hour. So most samples are recorded at Detail (tier 0 only) and one about every
 `metrics_important_ms` (due after `metrics_important_ms` − half an interval, so timer jitter
-never skips one; 0 = none) at Important, which the long-term tier keeps: 9 records/s on
-Windows (1.0 MB/h), 12 on Linux (1.4 MB/h), so the metrics alone fill the default long-term
-tier in 6-8 hours of an otherwise quiet process. A gauge sample is
+never skips one; 0 = none) at Important, which the long-term tier keeps: 10 records/s on
+Windows (1.2 MB/h), 13 on Linux (1.5 MB/h), so the metrics alone fill the default long-term
+tier in 5.5-7 hours of an otherwise quiet process. A gauge sample is
 recorded once, at the one or the other level. A rate is the increase over the window that
 ends at the sample divided by its length (the viewer's step plot therefore draws it one
 interval late); an important sample records, first, the rate averaged since the previous
