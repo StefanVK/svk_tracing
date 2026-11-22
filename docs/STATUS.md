@@ -131,7 +131,11 @@ Final tree = the working tree after both fix rounds (79 files), committed unchan
     silent holes" (`test_tiers.cpp`) once in Docker g++ 13 with parallel ctest: 1 of 4806 checked
     snapshots with 64 consecutive Normal records missing (seq 2048899..2049025, `chunks_missed`
     0), not accounted by the loss hook; 0 of 20 reruns alone and 0 of 20 under parallel ctest
-    load. Rare, not root-caused; probably the same residual.
+    load. Rare, not root-caused; probably the same residual. Again 2026-11-22 (multi-consumer
+    branch, a change that cannot reach this test: it runs without the server): Docker g++ 14 under
+    three concurrent CI runs, and g++ 13 alone with parallel ctest (7 of 3695 checked snapshots,
+    Normal record 112257 missing, `chunks_missed` 0); then 8 of 8 passes alone on master and 8 of 8
+    on the branch.
 11. closed 2026-11-20: the Python client has no chunk pool and so no `events_dropped_no_chunk`
     counterpart: by design and documented in `python/README.md` ("Shared tiers"); its losses are
     `events_dropped_stream` / Dropped messages and tier discarded / aged_out / `TierCoverage`.
@@ -225,7 +229,8 @@ Final tree = the working tree after both fix rounds (79 files), committed unchan
     the tracer or of an earlier `inject()` step still holds the lock for a moment when the test
     looks (a test race), or an injected exception leaves it held for good with no owner recorded
     (a client bug: the per-bytecode `held_by_me()` checks would not see that). Not measured on
-    Windows or on other Python versions.
+    Windows or on other Python versions. 2026-11-22: also on master (an image of master, Python
+    suite run alone after `ctest -R tier`), and in a clang 18 CI run next to two others.
 
 ## 2. Open decisions for the user
 
@@ -577,6 +582,40 @@ and 24 of 25 tests passed, the failure being `reader_cli_smoke`, since fixed, se
 log).
 
 ## 6. Change log, newest first
+
+### 2026-11-22: several consumers per producer (`max_consumers`, default 4)
+
+* Requested: the one-consumer limit was never written down as a decision; it was a cost
+  bound (each consumer = one history copy of the pool + its own streaming work on the server
+  thread), and free slots cost nothing. Now up to `Config::max_consumers` (C API
+  `svkt_config.max_consumers`, appended; Python `max_consumers`), default 4, clamped to 1..64. One
+  more gets Busy unless a consumer has been silent > 5 s: the one silent the longest is replaced.
+  Rationale and cost model: DESIGN 1.7; rule: PROTOCOL 3 (no wire change, no minor revision).
+* C++: one slot per connection, each with its own `Streamer` (reused per slot; history snapshot at
+  its handshake, cursors, gap recovery, stream level, output backlog), so a stalled consumer only
+  loses its own records. A connection holds its slot from accept. `stats().events_streamed` /
+  `events_dropped_stream` sum over the slots; `ServerDetails` gains `max_consumers` / `consumers`.
+  `net::poll_items` takes up to 128 sockets (was 32).
+* Python: one `LiveState` (queue, gaps, last end times) per consumer in the tracer, registered in
+  the same lock hold as that consumer's history copy; the drain keeps its inlined path for 0 and 1
+  consumers. Capacity counts handshaken consumers only (PROTOCOL allows either). `max_live_records`
+  is per consumer; `events_dropped_stream` counts each (record, consumer) loss.
+* Discovery `busy` now means "every slot is taken" (PROTOCOL 7.1); viewer tooltips say so.
+* Tests: C++ `test_server.cpp`: four consumers at once (same live records, Busy for a fifth,
+  replacement of the silent one), a consumer joining mid-stream (every record exactly once on
+  both), a stalled consumer (exact Dropped accounting on it, nothing lost on the other one, whose
+  writer is paced by its progress), discovery busy only when full. The SaveRequest case now pumps
+  while it waits and parses the JSON export on a helper thread: with a pool filled by the earlier
+  cases, its idle steps exceeded the 1.5 s test heartbeat. Python: 6 new cases in `test_stream.py`,
+  updated Busy / discovery / robustness cases. Soak driver: the probe during a capture now expects
+  Hello (a second consumer is served), not Busy.
+* Verified: Windows MSVC 19.52 Release, 0 warnings outside `_deps`, ctest 28/28 (`-LE perf`,
+  parallel) and the perf entries 4/4 on the idle machine; Python 3.11 148 tests OK with
+  `SVKT_PERF_GATES=1` (zone 3.70 us). Docker, each alone: g++ 13 and clang 18 `CI OK`; g++ 14
+  `CI OK` next to clang 18. Seen only under three concurrent runs: the known items 10 (g++ 14,
+  also once alone with g++ 13, see there) and 21 (clang 18), and once `viewer_tests` "zoom to zone
+  reveals a track that the layout did not show yet" (`test_ui.cpp:1946`, clang 18; 5 of 5 alone).
+  Not run: soak (driver change untested), sanitizers, stress.
 
 ### 2026-11-22: producers on another machine through ssh (tunnels, remote listing, saved hosts)
 

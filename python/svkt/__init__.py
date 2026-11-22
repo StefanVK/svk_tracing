@@ -64,7 +64,9 @@ def init(process_name=None, port=P.DEFAULT_PORT, **options):
     * ``tiers``: list of ``(capacity_in_records, min_level)``; shared by all threads.
       Default ``[(100000, DETAIL), (50000, NORMAL), (25000, IMPORTANT)]``.
     * ``min_level`` (DETAIL): runtime recording filter.
-    * ``stream_interval_ms`` (10), ``max_live_records`` (200000)
+    * ``stream_interval_ms`` (10), ``max_live_records`` (200000, per consumer)
+    * ``max_consumers`` (4, clamped to 1..64): consumers served at once; one more
+      gets ``Error{Busy}`` unless a consumer has been silent for 5 s (it is replaced)
     * ``allow_remote_save`` (True, loopback peers only),
       ``allow_remote_save_from_network`` (False), ``save_directory`` (Windows %TEMP%/svkt;
       POSIX <TMPDIR or /tmp>/svkt-<euid>, private),

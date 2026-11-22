@@ -70,6 +70,8 @@ constexpr size_t kMaxReadPerIteration = 1u << 20;
 constexpr int kSendBuffer = 4 << 20;
 constexpr size_t kMaxLingering = 16;
 constexpr uint64_t kLingerNs = 2000000000ull;
+constexpr uint32_t kMaxConsumers = 64;  // Config::max_consumers is clamped to 1 .. this
+constexpr size_t kNoSlot = ~size_t(0);
 // ClockSync cadence on a connection (PROTOCOL 2.2 asks for >= 1/s). Consumers map ticks newer than the latest
 // sample by extrapolating the last segment, so the mapping jumps by (slope change x interval) when the next sample
 // arrives. CLOCK_MONOTONIC is slewed by NTP (<= 500 ppm; WSL2 was measured slewing ~0.1 %/s against the TSC), which
@@ -95,12 +97,15 @@ struct Conn {
     net::Socket s;
     net::Addr4 peer;
     uint64_t id = 0;
+    Streamer* st = nullptr;  // the slot's Streamer (set at the handshake)
     bool streaming = false;  // handshake completed, Streamer active
     uint64_t t_last_rx = 0;
     uint64_t t_last_progress = 0;
     size_t sent = 0;  // bytes of the Streamer's out() already sent
     size_t skip = 0;  // bytes of an oversized inbound message still to be discarded
     std::vector<uint8_t> in;
+    // periodic schedule of this connection
+    uint64_t next_pass = 0, next_clock = 0, next_open = 0, next_tracks = 0;
 };
 
 struct Lingering {
@@ -158,21 +163,25 @@ private:
     void run();
     void iterate(std::vector<uint8_t>& rbuf);
     void on_exception() noexcept;
-    void drop_conn() noexcept;
-    bool room_for_reply();
-    void reply(uint32_t request_id, proto::ResponseStatus status, std::string_view msg);
+    void drop_conn(size_t i) noexcept;
+    void drop_all() noexcept;
+    size_t streaming_count() const;
+    bool room_for_reply(Conn& c);
+    void reply(Conn& c, uint32_t request_id, proto::ResponseStatus status, std::string_view msg);
     void save_main();
     SaveDone execute_save(const SaveJob& job);
 
+    // Connections are addressed by slot: anything that may close one (the slot's optional is then empty)
+    // takes the slot index, and callers check conns_[i] afterwards.
     void accept_all(uint64_t now);
-    void service_conn(uint64_t now, std::vector<uint8_t>& rbuf);
-    void handshake(uint64_t now);
-    void parse_messages(uint64_t now);
-    void handle_message(uint8_t type, proto::Reader& r, uint64_t now);
-    void handle_save(uint32_t request_id, uint8_t format, std::string_view tag, uint64_t now);
-    void flush_conn(uint64_t now);
-    void close_conn();
-    void reject_conn(proto::ErrorCode code, std::string_view msg);
+    void service_conn(size_t i, uint64_t now, std::vector<uint8_t>& rbuf);
+    void handshake(size_t i, uint64_t now);
+    void parse_messages(size_t i, uint64_t now);
+    void handle_message(size_t i, uint8_t type, proto::Reader& r, uint64_t now);
+    void handle_save(size_t i, uint32_t request_id, uint8_t format, std::string_view tag, uint64_t now);
+    void flush_conn(size_t i, uint64_t now);
+    void close_conn(size_t i);
+    void reject_conn(size_t i, proto::ErrorCode code, std::string_view msg);
     void linger(net::Socket&& s, std::vector<uint8_t> out, uint64_t now);
     void service_lingering(uint64_t now, std::vector<uint8_t>& rbuf);
     void deliver_save_results();
@@ -180,20 +189,19 @@ private:
     void goodbye_and_close();
 
     Global* g_ = nullptr;
-    std::unique_ptr<Streamer> streamer_;
     net::Socket listen_;
     uint16_t port_ = 0;
     uint64_t caps_ = 0;
-    std::optional<Conn> conn_;
+    std::vector<std::optional<Conn>> conns_;            // one per slot (max_consumers)
+    std::vector<std::unique_ptr<Streamer>> streamers_;  // per slot; created at its first handshake, then reused
+    size_t cur_ = kNoSlot;                              // slot being serviced (an exception drops it)
+    std::vector<net::PollItem> items_;                  // poll set (reserved at start: no allocation per pass)
     std::deque<Lingering> lingering_;
     uint64_t next_conn_id_ = 1;
     uint64_t accept_pause_until_ = 0;
     size_t out_peak_ = 0;
     Discovery disc_;
     ServerTestHooks hooks_;
-
-    // periodic schedule of the current connection
-    uint64_t next_pass_ = 0, next_clock_ = 0, next_open_ = 0, next_tracks_ = 0;
     uint64_t interval_ns_ = 2000000;
 
     std::thread thread_, saver_;
@@ -236,7 +244,13 @@ bool Server::start(Global& g) {
     if (saver_.joinable()) saver_.join();
     listen_ = std::move(l);
     port_ = port;
-    if (!streamer_) streamer_ = std::make_unique<Streamer>(g);
+    // (A restart keeps the first init()'s config, so the slot count never changes; every slot is empty here.)
+    const size_t slots = std::clamp<uint32_t>(g.cfg.max_consumers, 1u, kMaxConsumers);
+    conns_.clear();
+    conns_.resize(slots);
+    if (streamers_.size() < slots) streamers_.resize(slots);
+    items_.clear();
+    items_.reserve(1 + slots + kMaxLingering);
     caps_ = proto::caps::OpenZones | proto::caps::PingPong | proto::caps::SetStreamLevel;
     if (g.cfg.allow_remote_save || g.cfg.allow_remote_save_from_network) caps_ |= proto::caps::SaveRequest;
     interval_ns_ = ms_to_ns(std::clamp<uint32_t>(g.cfg.stream_interval_ms, 1u, 100u));
@@ -259,6 +273,7 @@ bool Server::start(Global& g) {
     {
         std::lock_guard<std::mutex> lk(details_mu_);
         details_.registry_path = disc_.running() ? disc_.registry_path() : std::string();
+        details_.max_consumers = static_cast<uint32_t>(slots);
     }
     stop_.store(false);
     {
@@ -350,7 +365,7 @@ void Server::run() {
     try {
         goodbye_and_close();
     } catch (...) {
-        drop_conn();
+        drop_all();
     }
     lingering_.clear();
     try {
@@ -368,49 +383,61 @@ void Server::run() {
 
 void Server::iterate(std::vector<uint8_t>& rbuf) {
     if (rbuf.empty()) rbuf.resize(64u * 1024u);
-    net::PollItem items[32];
-    size_t n = 0;
+    items_.clear();  // (capacity reserved at start: listener + every slot + kMaxLingering)
     const uint64_t t_poll = mono();
     // While accept() is out of descriptors the pending connection keeps the listener readable: leave it out of
     // the poll set (otherwise this thread would spin) until the back-off ends.
     const bool listening = t_poll >= accept_pause_until_;
     if (listening) {
-        items[n].fd = listen_.get();
-        items[n].want_read = true;
-        ++n;
+        net::PollItem it;
+        it.fd = listen_.get();
+        it.want_read = true;
+        items_.push_back(it);
     }
-    bool pump_now = false;
-    if (conn_) {
-        items[n].fd = conn_->s.get();
-        items[n].want_read = true;
-        items[n].want_write = conn_->streaming && streamer_->out().size() > conn_->sent;
+    bool pump_now = false, any_conn = false;
+    for (const auto& oc : conns_) {
+        if (!oc) continue;
+        const Conn& c = *oc;
+        any_conn = true;
+        net::PollItem it;
+        it.fd = c.s.get();
+        it.want_read = true;
+        it.want_write = c.streaming && c.st->out().size() > c.sent;
         // history: keep generating as soon as the socket drains
-        pump_now = conn_->streaming && streamer_->in_history() && streamer_->out().size() - conn_->sent < kLowWater;
-        ++n;
+        if (c.streaming && c.st->in_history() && c.st->out().size() - c.sent < kLowWater) pump_now = true;
+        items_.push_back(it);
     }
     for (auto& l : lingering_) {
-        if (n >= 32) break;
-        items[n].fd = l.s.get();
-        items[n].want_read = true;
-        items[n].want_write = l.sent < l.out.size();
-        ++n;
+        if (items_.size() == items_.capacity()) break;
+        net::PollItem it;
+        it.fd = l.s.get();
+        it.want_read = true;
+        it.want_write = l.sent < l.out.size();
+        items_.push_back(it);
     }
     // stream interval while a consumer is connected; otherwise only accept/discovery work
-    int timeout_ms = pump_now ? 0 : (conn_ ? static_cast<int>(interval_ns_ / 1000000ull) : 50);
+    int timeout_ms = pump_now ? 0 : (any_conn ? static_cast<int>(interval_ns_ / 1000000ull) : 50);
     if (!listening) {
         const int pause_ms = static_cast<int>((accept_pause_until_ - t_poll) / 1000000ull) + 1;
         timeout_ms = std::min(timeout_ms, pause_ms);
     }
-    if (net::poll_items(items, n, timeout_ms) < 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if (net::poll_items(items_.data(), items_.size(), timeout_ms) < 0)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
 
     hooks_ = server_test_hooks();  // after the wait: changes apply to everything handled below
     const uint64_t now = mono();
     accept_all(now);
-    if (conn_) service_conn(now, rbuf);
+    // Every connection is serviced every pass (non-blocking reads/sends), whatever poll reported.
+    for (size_t i = 0; i < conns_.size(); ++i) {
+        if (!conns_[i]) continue;
+        cur_ = i;
+        service_conn(i, now, rbuf);
+    }
+    cur_ = kNoSlot;
     service_lingering(now, rbuf);
     deliver_save_results();
     if (disc_.running() && !stop_.load(std::memory_order_relaxed)) {
-        disc_.set_busy(conn_.has_value() && conn_->streaming);
+        disc_.set_busy(streaming_count() >= conns_.size());  // a new consumer would get Busy (PROTOCOL 7.1)
         disc_.tick(now);
     }
     publish();
@@ -424,28 +451,53 @@ void Server::on_exception() noexcept {
         ++details_.exceptions;
     } catch (...) {
     }
-    drop_conn();
+    // It costs the connection being serviced; outside of one (accept, save results) every connection.
+    if (cur_ < conns_.size()) drop_conn(cur_);
+    else drop_all();
+    cur_ = kNoSlot;
     lingering_.clear();
     // A persistent failure (memory exhausted) must not turn this thread into a busy loop.
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
 }
 
-void Server::drop_conn() noexcept {
-    if (!conn_) return;
+void Server::drop_conn(size_t i) noexcept {
+    if (!conns_[i]) return;
     try {
-        close_conn();
+        close_conn(i);
     } catch (...) {
-        conn_.reset();  // closes the socket
-        connected_.store(false, std::memory_order_relaxed);
+        conns_[i].reset();  // closes the socket
+        connected_.store(streaming_count() > 0, std::memory_order_relaxed);
     }
 }
 
+void Server::drop_all() noexcept {
+    for (size_t i = 0; i < conns_.size(); ++i) drop_conn(i);
+}
+
+size_t Server::streaming_count() const {
+    size_t n = 0;
+    for (const auto& oc : conns_)
+        if (oc && oc->streaming) ++n;
+    return n;
+}
+
 void Server::publish() {
-    const StreamCounters& c = streamer_->counters();
+    // Each slot's Streamer counts over all the connections it served, so the sum is the server's total.
+    StreamCounters c;
+    for (const auto& st : streamers_) {
+        if (!st) continue;
+        const StreamCounters& s = st->counters();
+        c.records_sent += s.records_sent;
+        c.records_lost += s.records_lost;
+        c.records_recovered += s.records_recovered;
+        c.recovery_scans += s.recovery_scans;
+    }
+    const size_t consumers = streaming_count();
     streamed_.store(c.records_sent, std::memory_order_relaxed);
     lost_.store(c.records_lost, std::memory_order_relaxed);
-    connected_.store(conn_.has_value() && conn_->streaming, std::memory_order_relaxed);
+    connected_.store(consumers > 0, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lk(details_mu_);
+    details_.consumers = static_cast<uint32_t>(consumers);
     details_.records_sent = c.records_sent;
     details_.records_lost = c.records_lost;
     details_.records_recovered = c.records_recovered;
@@ -454,24 +506,45 @@ void Server::publish() {
 }
 
 void Server::goodbye_and_close() {
-    if (!conn_) return;
-    if (conn_->streaming) {
-        // Best effort: Goodbye after what is pending, bounded wait (shutdown must not hang).
-        streamer_->goodbye();
-        const uint64_t deadline = mono() + (g_process_exiting.load() ? ms_to_ns(100) : ms_to_ns(500));
-        while (conn_ && conn_->sent < streamer_->out().size() && mono() < deadline) {
-            net::PollItem it;
-            it.fd = conn_->s.get();
-            it.want_write = true;
-            net::poll_items(&it, 1, 10);
-            const long r = net::send_some(conn_->s.get(), streamer_->out().data() + conn_->sent,
-                                          streamer_->out().size() - conn_->sent);
-            if (r < 0) break;
-            conn_->sent += static_cast<size_t>(r);
+    // Best effort: Goodbye after what is pending on each connection, one bounded wait for all of them
+    // (shutdown must not hang).
+    bool any = false;
+    for (auto& oc : conns_) {
+        if (oc && oc->streaming) {
+            oc->st->goodbye();
+            any = true;
         }
-        if (conn_) net::shutdown_send(conn_->s.get());
     }
-    close_conn();
+    const uint64_t deadline = mono() + (g_process_exiting.load() ? ms_to_ns(100) : ms_to_ns(500));
+    while (any && mono() < deadline) {
+        items_.clear();
+        for (auto& oc : conns_) {
+            if (!oc || !oc->streaming || oc->sent >= oc->st->out().size()) continue;
+            net::PollItem it;
+            it.fd = oc->s.get();
+            it.want_write = true;
+            items_.push_back(it);
+        }
+        if (items_.empty()) break;
+        net::poll_items(items_.data(), items_.size(), 10);
+        for (size_t i = 0; i < conns_.size(); ++i) {
+            if (!conns_[i] || !conns_[i]->streaming) continue;
+            Conn& c = *conns_[i];
+            const std::vector<uint8_t>& out = c.st->out();
+            if (c.sent >= out.size()) continue;
+            const long r = net::send_some(c.s.get(), out.data() + c.sent, out.size() - c.sent);
+            if (r < 0) {
+                close_conn(i);
+                continue;
+            }
+            c.sent += static_cast<size_t>(r);
+        }
+    }
+    for (size_t i = 0; i < conns_.size(); ++i) {
+        if (!conns_[i]) continue;
+        if (conns_[i]->streaming) net::shutdown_send(conns_[i]->s.get());
+        close_conn(i);
+    }
 }
 
 void Server::accept_all(uint64_t now) {
@@ -495,47 +568,59 @@ void Server::accept_all(uint64_t now) {
             std::lock_guard<std::mutex> lk(details_mu_);
             ++details_.connections_accepted;
         }
-        if (conn_) {
-            if (now - conn_->t_last_rx <= ms_to_ns(hooks_.replace_silence_ms)) {
-                // PROTOCOL 3: one consumer at a time
+        // A free slot, else (PROTOCOL 3) the slot of the connection silent the longest if that one has been silent
+        // beyond the replace threshold, else Busy.
+        size_t slot = kNoSlot;
+        size_t stalest = kNoSlot;
+        for (size_t k = 0; k < conns_.size() && slot == kNoSlot; ++k) {
+            if (!conns_[k]) slot = k;
+            else if (stalest == kNoSlot || conns_[k]->t_last_rx < conns_[stalest]->t_last_rx) stalest = k;
+        }
+        if (slot == kNoSlot) {
+            if (now - conns_[stalest]->t_last_rx <= ms_to_ns(hooks_.replace_silence_ms)) {
                 {
                     std::lock_guard<std::mutex> lk(details_mu_);
                     ++details_.connections_rejected_busy;
                 }
-                linger(std::move(s), error_reply(proto::ErrorCode::Busy, "another consumer is connected"), now);
+                linger(
+                    std::move(s),
+                    error_reply(proto::ErrorCode::Busy, "the producer already serves its maximum number of consumers"),
+                    now);
                 continue;
             }
-            // the current consumer has been silent too long: the new connection replaces it
+            // that consumer has been silent too long: the new connection replaces it
             {
                 std::lock_guard<std::mutex> lk(details_mu_);
                 ++details_.connections_replaced;
             }
-            close_conn();
+            close_conn(stalest);
+            slot = stalest;
         }
-        conn_.emplace();
-        conn_->s = std::move(s);
-        conn_->peer = peer;
-        conn_->id = next_conn_id_++;
-        conn_->t_last_rx = now;
-        conn_->t_last_progress = now;
+        Conn& c = conns_[slot].emplace();
+        c.s = std::move(s);
+        c.peer = peer;
+        c.id = next_conn_id_++;
+        c.t_last_rx = now;
+        c.t_last_progress = now;
     }
 }
 
-void Server::close_conn() {
-    if (!conn_) return;
-    if (conn_->streaming) streamer_->stop();
-    conn_.reset();
-    connected_.store(false, std::memory_order_relaxed);
+void Server::close_conn(size_t i) {
+    if (!conns_[i]) return;
+    if (conns_[i]->streaming) conns_[i]->st->stop();
+    conns_[i].reset();
+    connected_.store(streaming_count() > 0, std::memory_order_relaxed);
 }
 
-void Server::reject_conn(proto::ErrorCode code, std::string_view msg) {
-    if (!conn_) return;
+void Server::reject_conn(size_t i, proto::ErrorCode code, std::string_view msg) {
+    if (!conns_[i]) return;
+    Conn& c = *conns_[i];
     std::vector<uint8_t> out;
-    if (conn_->streaming) {
+    if (c.streaming) {
         // Our stream header went out already: the unsent rest of the stream (complete messages,
         // possibly the tail of a partially sent one), then the Error.
-        const std::vector<uint8_t>& pending = streamer_->out();
-        out.assign(pending.begin() + static_cast<ptrdiff_t>(conn_->sent), pending.end());
+        const std::vector<uint8_t>& pending = c.st->out();
+        out.assign(pending.begin() + static_cast<ptrdiff_t>(c.sent), pending.end());
         proto::Writer w(out);
         size_t tok = w.begin_message(proto::Msg::Error);
         w.u32(static_cast<uint32_t>(code));
@@ -544,9 +629,9 @@ void Server::reject_conn(proto::ErrorCode code, std::string_view msg) {
     } else {
         out = error_reply(code, msg);  // stream header + Error
     }
-    net::Socket s = std::move(conn_->s);
+    net::Socket s = std::move(c.s);
     const uint64_t now = mono();
-    close_conn();
+    close_conn(i);
     linger(std::move(s), std::move(out), now);
 }
 
@@ -586,93 +671,98 @@ void Server::service_lingering(uint64_t now, std::vector<uint8_t>& rbuf) {
     }
 }
 
-void Server::service_conn(uint64_t now, std::vector<uint8_t>& rbuf) {
+void Server::service_conn(size_t i, uint64_t now, std::vector<uint8_t>& rbuf) {
     // ---- receive ----
-    size_t read_total = 0;
-    while (read_total < kMaxReadPerIteration) {
-        const long r = net::recv_some(conn_->s.get(), rbuf.data(), rbuf.size());
-        if (r == 0) break;
-        if (r < 0) {
-            close_conn();  // peer closed or connection error
-            return;
+    {
+        Conn& c = *conns_[i];
+        size_t read_total = 0;
+        while (read_total < kMaxReadPerIteration) {
+            const long r = net::recv_some(c.s.get(), rbuf.data(), rbuf.size());
+            if (r == 0) break;
+            if (r < 0) {
+                close_conn(i);  // peer closed or connection error
+                return;
+            }
+            c.in.insert(c.in.end(), rbuf.data(), rbuf.data() + r);
+            c.t_last_rx = now;
+            read_total += static_cast<size_t>(r);
         }
-        conn_->in.insert(conn_->in.end(), rbuf.data(), rbuf.data() + r);
-        conn_->t_last_rx = now;
-        read_total += static_cast<size_t>(r);
+        if (!c.streaming && c.in.size() >= proto::kStreamHeaderSize) handshake(i, now);
     }
-    if (!conn_->streaming && conn_->in.size() >= proto::kStreamHeaderSize) handshake(now);
-    if (!conn_) return;
-    if (conn_->streaming) parse_messages(now);
-    if (!conn_) return;
+    if (!conns_[i]) return;
+    if (conns_[i]->streaming) parse_messages(i, now);
+    if (!conns_[i]) return;
+    Conn& c = *conns_[i];
 
     // ---- liveness ----
-    if (now - conn_->t_last_rx > ms_to_ns(hooks_.heartbeat_timeout_ms)) {
+    if (now - c.t_last_rx > ms_to_ns(hooks_.heartbeat_timeout_ms)) {
         {
             std::lock_guard<std::mutex> lk(details_mu_);
             ++details_.heartbeat_timeouts;
         }
-        close_conn();
+        close_conn(i);
         return;
     }
-    if (!conn_->streaming) return;
+    if (!c.streaming) return;
 
     // ---- produce ----
-    Streamer& st = *streamer_;
+    Streamer& st = *c.st;
     std::vector<uint8_t>& out = st.out();
     // Periodic messages wait (their timers stay due) while the consumer is not reading.
-    const bool room = out.size() - conn_->sent < kMaxBacklog;
-    if (room && now >= next_clock_) {
+    const bool room = out.size() - c.sent < kMaxBacklog;
+    if (room && now >= c.next_clock) {
         st.clock_sync();
-        next_clock_ = now + kClockSyncIntervalNs;
+        c.next_clock = now + kClockSyncIntervalNs;
     }
     if (room && !st.in_history()) {
-        if (now >= next_open_) {
+        if (now >= c.next_open) {
             st.open_zones();  // before the pass: zones that closed meanwhile follow as Zone records
             st.system_info_if_changed();
-            next_open_ = now + 100000000ull;
+            c.next_open = now + 100000000ull;
         }
-        if (now >= next_tracks_) {
+        if (now >= c.next_tracks) {
             st.track_maintenance();
-            next_tracks_ = now + 1000000000ull;
+            c.next_tracks = now + 1000000000ull;
         }
     }
-    if (out.size() - conn_->sent < kLowWater && (st.in_history() || now >= next_pass_)) {
-        if (conn_->sent > 0) {
-            out.erase(out.begin(), out.begin() + static_cast<ptrdiff_t>(conn_->sent));
-            conn_->sent = 0;
+    if (out.size() - c.sent < kLowWater && (st.in_history() || now >= c.next_pass)) {
+        if (c.sent > 0) {
+            out.erase(out.begin(), out.begin() + static_cast<ptrdiff_t>(c.sent));
+            c.sent = 0;
         }
         const bool was_history = st.in_history();
         st.pump(kHighWater);
-        if (!was_history) next_pass_ = now + interval_ns_;
+        if (!was_history) c.next_pass = now + interval_ns_;
     }
     out_peak_ = std::max(out_peak_, out.size());
-    flush_conn(now);
+    flush_conn(i, now);
 }
 
-void Server::flush_conn(uint64_t now) {
-    std::vector<uint8_t>& out = streamer_->out();
-    while (conn_->sent < out.size()) {
-        const long r = net::send_some(conn_->s.get(), out.data() + conn_->sent, out.size() - conn_->sent);
+void Server::flush_conn(size_t i, uint64_t now) {
+    Conn& c = *conns_[i];
+    std::vector<uint8_t>& out = c.st->out();
+    while (c.sent < out.size()) {
+        const long r = net::send_some(c.s.get(), out.data() + c.sent, out.size() - c.sent);
         if (r == 0) break;
         if (r < 0) {
-            close_conn();
+            close_conn(i);
             return;
         }
-        conn_->sent += static_cast<size_t>(r);
-        conn_->t_last_progress = now;
+        c.sent += static_cast<size_t>(r);
+        c.t_last_progress = now;
     }
-    if (conn_->sent == out.size()) {
+    if (c.sent == out.size()) {
         out.clear();
-        conn_->sent = 0;
-        conn_->t_last_progress = now;
-    } else if (conn_->sent >= kLowWater && conn_->sent >= out.size() - conn_->sent) {
+        c.sent = 0;
+        c.t_last_progress = now;
+    } else if (c.sent >= kLowWater && c.sent >= out.size() - c.sent) {
         // Drop the sent prefix here too (not only before a pump): a peer that reads slowly but keeps the backlog
         // full with requests would otherwise grow the buffer by everything it ever read. Moves at most as many
         // bytes as were sent since the last erase.
-        out.erase(out.begin(), out.begin() + static_cast<ptrdiff_t>(conn_->sent));
-        conn_->sent = 0;
-    } else if (now - conn_->t_last_progress > ms_to_ns(hooks_.send_deadline_ms) &&
-               now - conn_->t_last_rx > ms_to_ns(hooks_.send_deadline_ms)) {
+        out.erase(out.begin(), out.begin() + static_cast<ptrdiff_t>(c.sent));
+        c.sent = 0;
+    } else if (now - c.t_last_progress > ms_to_ns(hooks_.send_deadline_ms) &&
+               now - c.t_last_rx > ms_to_ns(hooks_.send_deadline_ms)) {
         // No bytes accepted for the deadline AND nothing heard from the consumer either: the peer is gone without
         // RST. (A consumer that still pings but stopped reading - backpressure from a full queue, a stalled UI - is
         // kept: the streamer stops producing meanwhile, chunks lap and the loss is reported as Dropped. The
@@ -681,54 +771,58 @@ void Server::flush_conn(uint64_t now) {
             std::lock_guard<std::mutex> lk(details_mu_);
             ++details_.send_timeouts;
         }
-        close_conn();
+        close_conn(i);
     }
 }
 
-void Server::handshake(uint64_t now) {
-    const uint8_t* h = conn_->in.data();
+void Server::handshake(size_t i, uint64_t now) {
+    Conn& c = *conns_[i];
+    const uint8_t* h = c.in.data();
     if (std::memcmp(h, proto::kStreamMagic, 4) != 0) {
-        close_conn();  // not an SVKT consumer
+        close_conn(i);  // not an SVKT consumer
         return;
     }
     uint16_t version, role;
     std::memcpy(&version, h + 4, 2);
     std::memcpy(&role, h + 6, 2);
-    conn_->in.erase(conn_->in.begin(), conn_->in.begin() + static_cast<ptrdiff_t>(proto::kStreamHeaderSize));
+    c.in.erase(c.in.begin(), c.in.begin() + static_cast<ptrdiff_t>(proto::kStreamHeaderSize));
     if (version != proto::kVersion) {
-        reject_conn(proto::ErrorCode::VersionMismatch, "unsupported protocol version");
+        reject_conn(i, proto::ErrorCode::VersionMismatch, "unsupported protocol version");
         return;
     }
     if (role != static_cast<uint16_t>(proto::Role::Consumer)) {
-        reject_conn(proto::ErrorCode::Protocol, "expected the consumer role");
+        reject_conn(i, proto::ErrorCode::Protocol, "expected the consumer role");
         return;
     }
-    conn_->streaming = true;
-    out_peak_ = 0;
-    streamer_->start(caps_);  // snapshot + Hello, clock log, HistoryBegin, TierCoverage
+    if (!streamers_[i]) streamers_[i] = std::make_unique<Streamer>(*g_);
+    c.st = streamers_[i].get();
+    c.streaming = true;
+    if (streaming_count() == 1) out_peak_ = 0;  // (the peak describes the consumers since one was alone)
+    c.st->start(caps_);                         // snapshot + Hello, clock log, HistoryBegin, TierCoverage
     if (hooks_.throw_in_handshake) throw std::bad_alloc();
     std::vector<uint8_t> hdr;
     proto::write_stream_header(hdr, proto::Role::Producer);
-    std::vector<uint8_t>& out = streamer_->out();
+    std::vector<uint8_t>& out = c.st->out();
     out.insert(out.begin(), hdr.begin(), hdr.end());
-    conn_->sent = 0;
-    conn_->t_last_progress = now;
-    next_pass_ = 0;
-    next_clock_ = now + kClockSyncIntervalNs;
-    next_open_ = 0;
-    next_tracks_ = now + 1000000000ull;
+    c.sent = 0;
+    c.t_last_progress = now;
+    c.next_pass = 0;
+    c.next_clock = now + kClockSyncIntervalNs;
+    c.next_open = 0;
+    c.next_tracks = now + 1000000000ull;
     connected_.store(true, std::memory_order_relaxed);
 }
 
-void Server::parse_messages(uint64_t now) {
-    std::vector<uint8_t>& in = conn_->in;
+void Server::parse_messages(size_t i, uint64_t now) {
     size_t off = 0;
     for (;;) {
-        if (conn_->skip) {
-            const size_t n = std::min(conn_->skip, in.size() - off);
+        Conn& c = *conns_[i];
+        std::vector<uint8_t>& in = c.in;
+        if (c.skip) {
+            const size_t n = std::min(c.skip, in.size() - off);
             off += n;
-            conn_->skip -= n;
-            if (conn_->skip) break;  // the rest arrives later
+            c.skip -= n;
+            if (c.skip) break;  // the rest arrives later
             continue;
         }
         if (in.size() - off < 4) break;
@@ -736,71 +830,74 @@ void Server::parse_messages(uint64_t now) {
         std::memcpy(&size, in.data() + off, 4);
         if (size == 0 || size > proto::kMaxMessageSize) {
             // framing violated: the stream cannot be resynchronised
-            reject_conn(proto::ErrorCode::Protocol, "invalid message size");
+            reject_conn(i, proto::ErrorCode::Protocol, "invalid message size");
             return;
         }
         if (size > kMaxInbound) {
             // Larger than any request this producer knows (a newer message type, or unknown trailing fields):
             // skipped without being buffered (PROTOCOL 3.2).
             off += 4;
-            conn_->skip = size;
+            c.skip = size;
             continue;
         }
         if (in.size() - off - 4 < size) break;
         const uint8_t type = in[off + 4];
         proto::Reader r(in.data() + off + 5, size - 1);
         off += 4 + size;
-        handle_message(type, r, now);
-        if (!conn_) return;
+        handle_message(i, type, r, now);
+        if (!conns_[i]) return;
     }
+    std::vector<uint8_t>& in = conns_[i]->in;
     in.erase(in.begin(), in.begin() + static_cast<ptrdiff_t>(off));
 }
 
-bool Server::room_for_reply() {
-    if (streamer_->out().size() - conn_->sent < kMaxBacklog) return true;
+bool Server::room_for_reply(Conn& c) {
+    if (c.st->out().size() - c.sent < kMaxBacklog) return true;
     std::lock_guard<std::mutex> lk(details_mu_);
     ++details_.control_replies_dropped;
     return false;
 }
 
-void Server::reply(uint32_t request_id, proto::ResponseStatus status, std::string_view msg) {
-    if (room_for_reply()) streamer_->response(request_id, static_cast<uint8_t>(status), msg);
+void Server::reply(Conn& c, uint32_t request_id, proto::ResponseStatus status, std::string_view msg) {
+    if (room_for_reply(c)) c.st->response(request_id, static_cast<uint8_t>(status), msg);
 }
 
-void Server::handle_message(uint8_t type, proto::Reader& r, uint64_t now) {
+void Server::handle_message(size_t i, uint8_t type, proto::Reader& r, uint64_t now) {
+    Conn& c = *conns_[i];
     switch (static_cast<proto::Msg>(type)) {
         case proto::Msg::Ping: {
             const uint64_t token = r.u64();
             const uint64_t cns = r.u64();
             // A peer that floods Pings without reading gets no more Pongs once the backlog is full.
-            if (r.ok() && room_for_reply()) streamer_->pong(token, cns);
+            if (r.ok() && room_for_reply(c)) c.st->pong(token, cns);
             break;
         }
         case proto::Msg::SaveRequest: {
             const uint32_t id = r.u32();
             const uint8_t fmt = r.u8();
             const std::string_view tag = r.str();
-            if (r.ok()) handle_save(id, fmt, tag, now);
+            if (r.ok()) handle_save(i, id, fmt, tag, now);
             break;
         }
         case proto::Msg::SetStreamLevel: {
             const uint8_t level = r.u8();
-            if (r.ok()) streamer_->set_min_level(level);
+            if (r.ok()) c.st->set_min_level(level);  // this connection only
             break;
         }
-        case proto::Msg::Bye: close_conn(); break;
+        case proto::Msg::Bye: close_conn(i); break;
         default: break;  // unknown types are skipped (PROTOCOL 3.2)
     }
 }
 
-void Server::handle_save(uint32_t request_id, uint8_t format, std::string_view tag, uint64_t now) {
+void Server::handle_save(size_t i, uint32_t request_id, uint8_t format, std::string_view tag, uint64_t now) {
+    Conn& c = *conns_[i];
     auto refuse = [&](const char* msg) {
-        reply(request_id, proto::ResponseStatus::Refused, msg);
+        reply(c, request_id, proto::ResponseStatus::Refused, msg);
         std::lock_guard<std::mutex> lk(details_mu_);
         ++details_.saves_refused;
     };
     const Config& cfg = g_->cfg;
-    const bool loopback = !hooks_.force_remote_peer && net::is_loopback(conn_->peer.ip);
+    const bool loopback = !hooks_.force_remote_peer && net::is_loopback(c.peer.ip);
     if (loopback && !cfg.allow_remote_save) return refuse("remote save requests are disabled");
     if (!loopback && !cfg.allow_remote_save_from_network)
         return refuse("save requests from non-loopback peers are not allowed");
@@ -811,7 +908,7 @@ void Server::handle_save(uint32_t request_id, uint8_t format, std::string_view t
         if (last_save_start_ != 0 && now - last_save_start_ < ms_to_ns(hooks_.save_min_interval_ms)) {
             char msg[96];
             std::snprintf(msg, sizeof msg, "rate limited: at most one save every %u ms", hooks_.save_min_interval_ms);
-            reply(request_id, proto::ResponseStatus::Refused, msg);
+            reply(c, request_id, proto::ResponseStatus::Refused, msg);
             std::lock_guard<std::mutex> lk2(details_mu_);
             ++details_.saves_refused;
             return;
@@ -819,7 +916,7 @@ void Server::handle_save(uint32_t request_id, uint8_t format, std::string_view t
         save_busy_ = true;
         last_save_start_ = now;
         SaveJob j;
-        j.conn_id = conn_->id;
+        j.conn_id = c.id;
         j.request_id = request_id;
         j.format = format;
         j.tag = std::string(tag);
@@ -842,8 +939,15 @@ void Server::deliver_save_results() {
             else if (d.status == proto::ResponseStatus::Refused) ++details_.saves_refused;
             else ++details_.saves_failed;
         }
-        // The response belongs to the connection that asked (a new consumer has new request ids).
-        if (conn_ && conn_->streaming && conn_->id == d.conn_id) reply(d.request_id, d.status, d.message);
+        // The response belongs to the connection that asked (another or a new consumer has its own request ids);
+        // if that one is gone, it is dropped.
+        for (size_t i = 0; i < conns_.size(); ++i) {
+            if (!conns_[i] || !conns_[i]->streaming || conns_[i]->id != d.conn_id) continue;
+            cur_ = i;
+            reply(*conns_[i], d.request_id, d.status, d.message);
+            cur_ = kNoSlot;
+            break;
+        }
     }
 }
 

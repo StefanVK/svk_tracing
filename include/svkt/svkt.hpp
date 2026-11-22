@@ -92,6 +92,10 @@ struct Config {
     // on every up interface for 0.0.0.0, on loopback only for a 127.x.x.x address (the producer is then
     // not visible on the network), else on that interface only.
     bool discovery_multicast = false;
+    // Consumers (viewers, `svkt capture`) served at the same time (1 .. 64). Each one that connects costs a copy
+    // of the retained data while its history is sent (up to the pool size) and its own streaming work on the
+    // server thread; free slots cost nothing. One more connection gets Busy (PROTOCOL 3).
+    uint32_t max_consumers = 4;
     uint32_t stream_interval_ms = 2;              // streamer poll period
     bool use_tsc = true;                          // rdtsc when an invariant TSC is available
     bool allow_remote_save = true;                // SaveRequest from loopback peers

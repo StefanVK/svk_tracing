@@ -6,8 +6,8 @@ Concurrency model
 * All retained records live in ONE set of tier deques shared by every thread
   (the "shared memory pool" of the C++ design), guarded by ``Tracer.lock``.
   The GIL alone is not enough because the capacity check, the eviction /
-  demotion cascade, the tier append and the live-queue append form one
-  compound operation.
+  demotion cascade, the tier append and the appends to the consumers' live
+  queues form one compound operation.
 * Application threads never wait for that lock on the recording path: they
   append finished records to a shared *intake* deque
   (``collections.deque.append`` is atomic in CPython, including free-threaded
@@ -92,6 +92,7 @@ INTAKE_LIMIT = 8192          # records waiting for the server before app threads
 ASSIST_BATCH = 64            # records an app thread moves per help (bounded, ~0.2 ms)
 DRAIN_BATCH = 1024           # records moved per lock hold by the server thread
 SCAN_FORGET_BATCH = 256      # ended tracks forgotten per lock hold by the reference scan
+MAX_CONSUMERS = 64           # upper bound of Config.max_consumers
 
 # Record field getters for the ended-track reference scan (_scan_ended_tracks).
 _GET_KIND = operator.itemgetter(0)
@@ -101,7 +102,7 @@ _GET_FIBER = operator.itemgetter(6)     # REC_FIBER_SLICE: the fiber's track
 _IS_SLICE = P.REC_FIBER_SLICE.__eq__
 
 # Pseudo-record kinds: pass through the intake (to keep their order relative to
-# the track's records) into the live queue only, never into the tiers.
+# the track's records) into the live queues only, never into the tiers.
 K_TRACK_END = 100
 K_TRACK_DEF = 101
 
@@ -444,6 +445,21 @@ class Records:
             yield from c
 
 
+class LiveState:
+    """One consumer's live stream (guarded by the tracer lock): the records
+    drained since its last ``take_live``, its gaps per source track (see
+    ``Tracer._live_drop``) and the end time of its last streamed record per
+    source track. Each consumer has its own, so one that stops reading only
+    loses records from its own queue (bounded by ``max_live_records``)."""
+    __slots__ = ("q", "drops", "last_end", "active")
+
+    def __init__(self):
+        self.q = _RecQueue()
+        self.drops = {}
+        self.last_end = {}
+        self.active = True
+
+
 class _ThreadSentinel:
     """Stored in threading.local; collected when the thread exits."""
     __slots__ = ("__weakref__",)
@@ -538,7 +554,8 @@ class Config:
         self.tiers = [(100_000, DETAIL), (50_000, NORMAL), (25_000, IMPORTANT)]
         self.min_level = DETAIL
         self.stream_interval_ms = 10
-        self.max_live_records = 200_000
+        self.max_live_records = 200_000      # per consumer
+        self.max_consumers = 4               # consumers served at once (1..64)
         self.allow_remote_save = True
         self.allow_remote_save_from_network = False
         self.save_directory = None
@@ -581,6 +598,7 @@ class Config:
             raise ValueError("invalid port")
         self.port_range = max(1, int(self.port_range))
         self.max_live_records = max(1, int(self.max_live_records))
+        self.max_consumers = min(MAX_CONSUMERS, max(1, int(self.max_consumers)))
         if self.process_name is None:
             self.process_name = _default_process_name()
 
@@ -634,17 +652,15 @@ class Tracer:
         # Lock-free intake (see module docstring).
         self.intake = collections.deque()
         self.intake_limit = INTAKE_LIMIT
-        # Live queue while a consumer is streaming (None otherwise). Swapped out by
-        # the server thread under the lock.
-        self.live = None
+        # One LiveState per streaming consumer (empty without consumers). The tuple
+        # is replaced, never mutated, by the server thread under the lock.
+        self.lives = ()
         self.live_max = cfg.max_live_records
         # Track end / def pseudo-records may exceed live_max by this much.
         self.live_pseudo_max = cfg.max_live_records + max(1024, cfg.max_live_records // 4)
-        # Gaps in the live stream per source track (see _live_drop / take_live).
-        self.live_drops = {}
-        self.live_last_end = {}       # src track -> end time of its last streamed record
         self.ended_soft_max = MAX_ENDED_TRACKS
-        self.ended_hard_max = max(MAX_ENDED_TRACKS, sum(self.tier_caps) + cfg.max_live_records)
+        self.ended_hard_max = max(MAX_ENDED_TRACKS,
+                                  sum(self.tier_caps) + cfg.max_live_records * cfg.max_consumers)
         self._ended_scan_at = 0       # ended_tracks size that schedules the next reference scan
         self._scan_due = False        # a reference scan is scheduled (_scan_ended_tracks)
 
@@ -736,8 +752,7 @@ class Tracer:
         locked section. Lock held. O(records / REC_CHUNK)."""
         qs = list(self.tiers)
         qs.append(self._ended_order)
-        if self.live is not None:
-            qs.append(self.live)
+        qs.extend(ls.q for ls in self.lives)
         for q in qs:
             q.repair()
 
@@ -954,8 +969,7 @@ class Tracer:
         # No back-to-back rescheduling while this scan runs.
         self._ended_scan_at = len(ended) + max(1, soft >> 3)
         queues = list(self.tiers)
-        if self.live is not None:
-            queues.append(self.live)
+        queues.extend(ls.q for ls in self.lives)
         chunks = [c for q in queues for c in q.chunks()]
         return chunks, self._ended_order.chunks(), self._n_ended
 
@@ -1121,9 +1135,14 @@ class Tracer:
 
     def _drain_locked(self, limit=None):
         """Moves up to ``limit`` intake records (all if None) into tier 0
-        (demoting evicted records) and into the live queue. Lock held. Only lock
-        holders pop from the intake, so the n records counted here are
-        guaranteed to be there. Returns the number of records moved."""
+        (demoting evicted records) and into every consumer's live queue. Lock
+        held. Only lock holders pop from the intake, so the n records counted
+        here are guaranteed to be there. Returns the number of records moved.
+
+        Each live queue is bounded on its own (``live_max``; records beyond it
+        are accounted as that consumer's gap by ``_live_drop``), so a consumer
+        that stops reading never costs the others a record. The common cases
+        (no consumer, one consumer) take an inlined path; more consumers loop."""
         intake = self.intake
         n = len(intake)
         if limit is not None and n > limit:
@@ -1138,10 +1157,18 @@ class Tracer:
         t0 = self._tier0
         cap0 = self._cap0
         lvl0 = self._lvl0
-        live = self.live
+        lives = self.lives
         live_max = self.live_max
-        drops = self.live_drops
-        last_end = self.live_last_end
+        if len(lives) == 1:
+            # One consumer (inlined): its queue, gaps and last end times.
+            one = lives[0]
+            live = one.q
+            drops = one.drops
+            last_end = one.last_end
+            lives = ()
+        else:
+            # None (lives empty) or several consumers (the loops below).
+            one = live = drops = last_end = None
         written = 0
         retired = False
         for _ in range(n):
@@ -1152,8 +1179,14 @@ class Tracer:
                     if not self._retire_track(rec[2], rec[4]):
                         continue   # already ended (or never registered)
                     retired = True
-                if live is not None and live.n < self.live_pseudo_max:
-                    live.append(rec)
+                if live is not None:
+                    if live.n < self.live_pseudo_max:
+                        live.append(rec)
+                elif lives:
+                    pmax = self.live_pseudo_max
+                    for ls in lives:
+                        if ls.q.n < pmax:
+                            ls.q.append(rec)
                 continue
             if rec[1] < lvl0:
                 # Below tier 0's level: not retained (and therefore not streamed).
@@ -1175,24 +1208,40 @@ class Tracer:
                             d[2] = e        # the first record after the gap closes it
                             d[3] = False
                 else:
-                    self._live_drop(rec)
+                    self._live_drop(one, rec)
+            elif lives:
+                src = rec[3]
+                e = rec[5] if (k == P.REC_ZONE or k == P.REC_FIBER_SLICE) else rec[4]
+                for ls in lives:
+                    q = ls.q
+                    if q.n < live_max:
+                        q.append(rec)
+                        ls.last_end[src] = e
+                        if ls.drops:
+                            d = ls.drops.get(src)
+                            if d is not None and d[3]:
+                                d[2] = e
+                                d[3] = False
+                    else:
+                        self._live_drop(ls, rec)
         self.n_written += written
         if retired:
             self._prune_ended_tracks()
         return n
 
-    def _live_drop(self, rec):
-        """Accounts a record lost from the live stream (lock held). Per source
-        thread a gap spans [end of the last streamed record before it, end of
-        the first streamed record after it] (PROTOCOL 4, Dropped)."""
+    def _live_drop(self, ls, rec):
+        """Accounts a record lost from the live stream of the consumer ``ls``
+        (lock held). Per source thread a gap spans [end of the last streamed
+        record before it, end of the first streamed record after it]
+        (PROTOCOL 4, Dropped)."""
         self.n_dropped_stream += 1
         src = rec[3]
         k = rec[0]
         e = rec[5] if (k == P.REC_ZONE or k == P.REC_FIBER_SLICE) else rec[4]
-        d = self.live_drops.get(src)
+        d = ls.drops.get(src)
         if d is None:
             # [count, t_from, t_to, open, latest end of a lost record, takes seen open]
-            self.live_drops[src] = [1, self.live_last_end.get(src, 0), 0, True, e, 0]
+            ls.drops[src] = [1, ls.last_end.get(src, 0), 0, True, e, 0]
         else:
             d[0] += 1
             d[3] = True
@@ -1261,8 +1310,11 @@ class Tracer:
         plus the key None -> end time before which records have aged out of the
         last tier (0 if none has), for TierCoverage.
 
-        With start_live, the live queue is (re)started inside the same critical
-        section, so history and live data partition the record stream exactly."""
+        With start_live, a new consumer's live stream (a LiveState, returned as
+        a third element) starts inside the same critical section, so for that
+        consumer history and live data partition the record stream exactly:
+        every record drained before is in the history, every one drained after
+        goes to its live queue. Other consumers' live states are untouched."""
         self.drain()   # bounded lock holds; the final drain below is short
         return self.lock.run(self._snapshot_locked, start_live)
 
@@ -1280,26 +1332,28 @@ class Tracer:
             aged_before = r[5] if (r[0] == P.REC_ZONE or r[0] == P.REC_FIBER_SLICE) else r[4]
         discards[None] = aged_before
         if start_live:
-            self.live = _RecQueue()
-            self.live_drops = {}
-            self.live_last_end = {}
+            ls = LiveState()
+            self.lives = self.lives + (ls,)
+            return history, discards, ls
         return history, discards
 
-    def take_live(self):
-        """(records, drops) streamed since the last call. ``drops`` maps a source
-        track to (count, t_from, t_to). A gap is reported once the first record
-        after it was streamed (t_to = that record's end); a gap still open after
-        two calls is reported with t_to = the latest end of a lost record."""
+    def take_live(self, ls):
+        """(records, drops) streamed to the consumer ``ls`` (a LiveState from
+        ``snapshot(start_live=True)``) since the last call. ``drops`` maps a
+        source track to (count, t_from, t_to). A gap is reported once the first
+        record after it was streamed (t_to = that record's end); a gap still
+        open after two calls is reported with t_to = the latest end of a lost
+        record. Empty once ``ls`` was stopped."""
         self.drain()
-        return self.lock.run(self._take_live_locked)
+        return self.lock.run(self._take_live_locked, ls)
 
-    def _take_live_locked(self):
+    def _take_live_locked(self, ls):
         self._drain_locked()
-        recs = self.live
-        if recs is None:
+        if not ls.active:
             return (), {}
-        self.live = _RecQueue()
-        drops = self.live_drops
+        recs = ls.q
+        ls.q = _RecQueue()
+        drops = ls.drops
         if not drops:
             return recs, {}
         report = {}
@@ -1312,16 +1366,24 @@ class Tracer:
             else:
                 d[5] += 1
                 keep[src] = d
-        self.live_drops = keep
+        ls.drops = keep
         return recs, report
 
-    def stop_live(self):
-        self.lock.run(self._stop_live_locked)
+    def stop_live(self, ls=None):
+        """Ends the live stream of the consumer ``ls`` (all consumers' if None)."""
+        self.lock.run(self._stop_live_locked, ls)
 
-    def _stop_live_locked(self):
-        self.live = None
-        self.live_drops = {}
-        self.live_last_end = {}
+    def _stop_live_locked(self, ls):
+        if ls is None:
+            stopped, self.lives = self.lives, ()
+        else:
+            stopped = (ls,)
+            self.lives = tuple(x for x in self.lives if x is not ls)
+        for x in stopped:
+            x.active = False
+            x.q = _RecQueue()
+            x.drops = {}
+            x.last_end = {}
 
     def new_flow_id(self):
         return (self.flow_base + next(self._flow_counter) * 0x9E3779B97F4A7C15) & P.U64_MASK
