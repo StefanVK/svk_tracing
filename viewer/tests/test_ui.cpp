@@ -1832,9 +1832,11 @@ TEST_CASE("headless UI: zoom to zone scrolls the zone's row into view") {
         return p.y;
     };
     const float lane_h = row_y(1) - row_y(0), half = lane_h * 0.5f;
+    // (Rows under the sticky process header at the top count as hidden.)
+    auto view_top = [&] { return tl.tracks_view_top() + tl.sticky_header_height(); };
     auto fully_visible = [&](int d) {
         const float y = row_y(d);
-        return y - half >= tl.tracks_view_top() - 1 && y + half <= tl.tracks_view_bottom() + 1;
+        return y - half >= view_top() - 1 && y + half <= tl.tracks_view_bottom() + 1;
     };
     int cut_rows = 0;
     auto check_edge = [&](int inside, int outside) {
@@ -1844,7 +1846,7 @@ TEST_CASE("headless UI: zoom to zone scrolls the zone's row into view") {
         settle();
         CHECK(row_y(inside) == y0);
         y0 = row_y(outside);
-        const bool cut = y0 + half > tl.tracks_view_top() + 2 && y0 - half < tl.tracks_view_bottom() - 2;
+        const bool cut = y0 + half > view_top() + 2 && y0 - half < tl.tracks_view_bottom() - 2;
         REQUIRE_FALSE(fully_visible(outside));
         tl.zoom_to_zone(ref_on(1, 1500, outside), true);
         settle();
@@ -2517,6 +2519,95 @@ TEST_CASE("headless UI: wall-clock tooltip text of a time (Timeline::wall_clock_
     const std::string other = tl.wall_clock_tip(UINT32_MAX, s.to_timeline(local), 3);
     CHECK(other.find("(clock of " + m.stream(0).display_name() + ": ") != std::string::npos);
     CHECK(other.find(" UTC\n") != std::string::npos);
+
+    // Times as the time axis shows them (Messages table, message tooltips): seconds from the origin, or the wall
+    // clock's time of day in the axis's zone, with the other forms in the tooltip.
+    Timeline& tw = app.timeline();
+    const int64_t t_tl = s.to_timeline(local);
+    CHECK(tw.wall_clock_at(2, t_tl) == wall);
+    REQUIRE(tw.settings.time_axis == TimeAxis::Relative);
+    CHECK(tw.time_label(2, t_tl) == format_timestamp(t_tl - tw.origin()));
+    CHECK(tw.time_label_tip(2, t_tl) == want);
+    tw.settings.time_axis = TimeAxis::Utc;
+    CHECK(tw.time_label(2, t_tl) == format_wall_clock(wall, 0, 6, kWallTime));
+    CHECK(tw.time_label(2, t_tl, 3) == format_wall_clock(wall, 0, 3, kWallTime));
+    CHECK(tw.time_label_tip(2, t_tl) == format_timestamp(t_tl - tw.origin()) + " from the origin\n" + want);
+    tw.settings.time_axis = TimeAxis::LocalTime;
+    CHECK(tw.time_label(2, t_tl) == format_wall_clock(wall, tz, 6, kWallTime));
+}
+
+TEST_CASE("headless UI: sticky process headers; the messages window (M)") {
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    app.show_sources_panel(false);
+    SynthOptions so;
+    so.zones = 400000;  // (thread 0 sends a message every 100 trees)
+    so.streams = 2;
+    so.threads = 30;
+    so.fibers = 0;
+    app.add_synthetic(so);
+    load(app);
+    TraceModel& m = app.model();
+    Timeline& tl = app.timeline();
+    tl.settings.hide_idle_tracks = false;  // (all 30 threads laid out: the first process is much higher than the view)
+    REQUIRE(tl.settings.sticky_process_headers);  // the default
+    // A zone on the last thread of the first process: showing it scrolls that process's header out above the view.
+    const uint32_t si = tl.stream_order().front();
+    ZoneRef ref;
+    for (auto it = m.stream(si).tracks().rbegin(); it != m.stream(si).tracks().rend() && !ref.valid(); ++it) {
+        const Track& tr = m.track(*it);
+        if (!tr.lanes().empty() && !tr.lanes()[0].empty()) ref = m.zone_at(*it, tr.lanes()[0].first_begin(), 0);
+    }
+    REQUIRE(ref.valid());
+    tl.zoom_to_zone(ref, false);
+    tl.invalidate_layout();
+    for (int i = 0; i < 200 && tl.animating(); ++i) frame(app);
+    for (int i = 0; i < 5; ++i) frame(app);
+    ImVec2 p;
+    REQUIRE(tl.screen_pos_of(ref, p));
+    // The top of the tracks: the process's header (its bar, or a message marker on it), drawn over the rows; without
+    // sticky headers a row of the process is there.
+    const ImVec2 top(1000, tl.tracks_view_top() + 4);
+    auto header_hovered = [&] {
+        frame(app, &top);
+        frame(app, &top);
+        const Hover& hv = tl.hover();
+        return hv.stream == si && (hv.kind == Hover::Kind::ProcessHeader || hv.kind == Hover::Kind::Message ||
+                                   hv.kind == Hover::Kind::Messages);
+    };
+    CHECK(header_hovered());
+    CHECK(tl.sticky_header_height() > 0);
+    tl.settings.sticky_process_headers = false;
+    CHECK_FALSE(header_hovered());
+    CHECK(tl.sticky_header_height() == 0);
+    tl.settings.sticky_process_headers = true;
+    CHECK(header_hovered());
+    // The rows below it are still hovered as before.
+    const ImVec2 at_zone(p.x, p.y);
+    frame(app, &at_zone);
+    frame(app, &at_zone);
+    if (p.y > tl.tracks_view_top() + 60) CHECK(tl.hover().kind == Hover::Kind::Zone);
+
+    // The messages window: M toggles it; it lists the messages of the view (or of the selected range).
+    CHECK_FALSE(app.message_window_shown());
+    key(app, ImGuiKey_M);
+    CHECK(app.message_window_shown());
+    tl.fit_all(false);
+    for (int i = 0; i < 30; ++i) frame(app);
+    const ImGuiWindow* w = ImGui::FindWindowByName("###msg_window");
+    REQUIRE(w);
+    CHECK(w->Active);
+    REQUIRE(m.stream(si).messages().size() > 0);
+    CHECK(app.message_index().total_messages() > 0);  // (indexed while the window is open, even with the tab hidden)
+    CHECK(app.message_index().rows().size() > 0);
+    tl.set_range(tl.view_begin(), tl.view_begin() + (tl.view_end() - tl.view_begin()) / 10);
+    for (int i = 0; i < 5; ++i) frame(app);
+    tl.settings.time_axis = TimeAxis::Utc;  // (the table under another ID: the time column's width)
+    for (int i = 0; i < 5; ++i) frame(app);
+    key(app, ImGuiKey_M);
+    CHECK_FALSE(app.message_window_shown());
 }
 
 TEST_CASE("headless UI: the label column's splitter resizes the track names") {

@@ -218,7 +218,11 @@ void Timeline::draw(const ImVec2& size) {
     // No padding or spacing for the child itself (taken by BeginChild / EndChild); the default style inside, so that
     // menus and tooltips opened from the rows get their usual padding (items here are placed explicitly).
     ImGui::PopStyleVar(2);
-    update_related(2.0);  // (before the layout: it applies a finished arrangement)
+    update_related(2.0);         // (before the layout: it applies a finished arrangement)
+    if (pending_scroll_ >= 0) {  // (scroll_tracks_to: takes effect in the next frame)
+        ImGui::SetScrollY(pending_scroll_);
+        pending_scroll_ = -1;
+    }
     float scroll = ImGui::GetScrollY();
     // Rows come and go while panning (hide_idle_tracks), with live data and on collapse: keep a track on screen (the
     // selection's, else the first one at the top) where it was, unless the view is at the top.
@@ -339,19 +343,21 @@ void Timeline::draw(const ImVec2& size) {
         TrackGeom rg;
         if (primary.valid() && geom_of(primary.track, rg)) {
             const float half = lane_h_ * 0.5f;
+            // Scrolled, the top of the view can be under a sticky process header: a row there counts as hidden.
+            const float top = settings.sticky_process_headers && scroll > 0 ? proc_h_ : 0.0f;
             float y = rg.header_y, s = scroll;
             if (!zone_row_y(primary, y)) {
                 // Its row is not laid out (collapsed track or process): the track header goes to the upper third.
-                if (y < scroll + lane_h_ || y > scroll + view_h - lane_h_ * 2) s = y - view_h * 0.3f;
-            } else if (y + half <= scroll || y - half >= scroll + view_h) {
+                if (y < scroll + top + lane_h_ || y > scroll + view_h - lane_h_ * 2) s = y - view_h * 0.3f;
+            } else if (y + half <= scroll + top || y - half >= scroll + view_h) {
                 // Off screen: the header goes to the upper third when the row fits below it, else the row to the
                 // lower third.
                 s = rg.header_y - view_h * 0.3f;
                 if (y > s + view_h - lane_h_ * 2) s = y - view_h * 0.7f;
             } else {
                 // On screen: nothing moves, except that a row cut off by an edge of the view is brought fully into
-                // view (less than a row).
-                s = std::min(y - half, std::max(scroll, y + half - view_h));
+                // view (less than a row; below a sticky header).
+                s = std::min(y - half - top, std::max(scroll, y + half - view_h));
             }
             // A second row to show "toward" (the other end of a flow): both rows in view when they fit, with a
             // margin (nothing moves when both already are); else the zone's row near the edge away from the other
@@ -479,6 +485,29 @@ void Timeline::draw(const ImVec2& size) {
     // Visible rows: binary search the first row ending below the top of the viewport.
     auto first =
         std::lower_bound(rows_.begin(), rows_.end(), view_y0_, [](const Row& r, float y) { return r.y + r.h < y; });
+    // Sticky process header (settings.sticky_process_headers): the header of the process whose rows are at the top
+    // of the view, once it is scrolled out above, is drawn again at the top of the rows, where the next process's
+    // header pushes it out. The rows pass under it [clip_y0, rows_y0): they are clipped and not hovered there.
+    const Row* sticky = nullptr;
+    float sticky_y = clip_y0, rows_y0 = clip_y0;
+    if (settings.sticky_process_headers && first != rows_.end()) {
+        auto it = first;
+        while (it != rows_.begin() && it->type != RowType::ProcHeader && it->type != RowType::ArrangeHeader) --it;
+        if (it->type == RowType::ProcHeader && it->y < view_y0_ && it->stream < groups_.size() &&
+            !groups_[it->stream].layout_collapsed) {
+            for (auto nx = std::next(it); nx != rows_.end() && nx->y < view_y0_ + proc_h_; ++nx)
+                if (nx->type == RowType::ProcHeader) {
+                    sticky_y = std::min(sticky_y, content_top_screen_ + nx->y - proc_h_);
+                    break;
+                }
+            if (sticky_y + proc_h_ > clip_y0 + 0.5f) {
+                sticky = &*it;
+                rows_y0 = sticky_y + proc_h_;
+            }
+        }
+    }
+    sticky_h_ = rows_y0 - clip_y0;
+    if (mouse_y_ < rows_y0) mouse_y_ = -1e9f;
     std::vector<uint32_t> shade_tracks;
     // A row at screen y, clipped to [cy0, cy1) (the scrolled view or the band).
     auto draw_one = [&](const Row& r, float y, float cy0, float cy1) {
@@ -508,10 +537,10 @@ void Timeline::draw(const ImVec2& size) {
         }
     };
     // (ImGui's clip rect, not only the draw list's: label buttons of rows under the band must not take the mouse.)
-    ImGui::PushClipRect(ImVec2(wpos.x, clip_y0), ImVec2(wpos.x + size.x, clip_y1), true);
+    ImGui::PushClipRect(ImVec2(wpos.x, rows_y0), ImVec2(wpos.x + size.x, clip_y1), true);
     for (auto it = first; it != rows_.end() && it->y < view_y1_; ++it) {
         const Row& r = *it;
-        draw_row(r, content_top_screen_ + r.y, clip_y0, clip_y1);
+        draw_row(r, content_top_screen_ + r.y, rows_y0, clip_y1);
         if ((r.type == RowType::TrackHeader || r.type == RowType::Lanes) &&
             (shade_tracks.empty() || shade_tracks.back() != r.track))
             shade_tracks.push_back(r.track);
@@ -604,7 +633,7 @@ void Timeline::draw(const ImVec2& size) {
         dl->AddRectFilled(ImVec2(wpos.x, by1 + 1), ImVec2(wpos.x + size.x, clip_y0 - 1), col32(edge_rgb));
         ImGui::PopID();
         ImGui::PopClipRect();
-        mouse_y_ = band_mouse_y < clip_y0 ? -1e9f : band_mouse_y;
+        mouse_y_ = band_mouse_y < rows_y0 ? -1e9f : band_mouse_y;
     }
 
     // ---- overlays ----
@@ -628,6 +657,25 @@ void Timeline::draw(const ImVec2& size) {
     set_overlay_clip(dl, 1);
     cursor_line(clip_y0, clip_y1);
     dl->PopClipRect();
+    // The sticky process header (over the overlays, like the band) and a thin shadow below it.
+    if (sticky) {
+        mouse_y_ = band_mouse_y >= clip_y0 && band_mouse_y < rows_y0 ? band_mouse_y : -1e9f;
+        ImGui::PushClipRect(ImVec2(wpos.x, clip_y0), ImVec2(wpos.x + size.x, rows_y0), true);
+        ImGui::PushID("sticky");  // (its label button and menu apart from the scrolled header's)
+        draw_row(*sticky, sticky_y, clip_y0, rows_y0);
+        ImGui::PopID();
+        dl->PushClipRect(ImVec2(area_x0_, clip_y0), ImVec2(area_x1, rows_y0), true);
+        time_marks(clip_y0, rows_y0);
+        cursor_line(clip_y0, rows_y0);
+        dl->PopClipRect();
+        ImGui::PopClipRect();
+        const ImU32 dark = IM_COL32(0, 0, 0, 90), clear = IM_COL32(0, 0, 0, 0);
+        dl->PushClipRect(ImVec2(wpos.x, rows_y0), ImVec2(wpos.x + size.x, clip_y1), true);
+        dl->AddRectFilledMultiColor(ImVec2(wpos.x, rows_y0), ImVec2(wpos.x + size.x, rows_y0 + 5), dark, dark, clear,
+                                    clear);
+        dl->PopClipRect();
+        mouse_y_ = band_mouse_y < clip_y0 ? -1e9f : band_mouse_y;
+    }
     if (pin_h_ > 0) {
         dl->PushClipRect(ImVec2(area_x0_, band_y0), ImVec2(area_x1, by1), true);
         cursor_line(band_y0, by1);
@@ -3326,17 +3374,52 @@ void Timeline::draw_tooltip() {
             }
             ImGui::TextUnformatted(text.data(), text.data() + text.size());
             ImGui::PopTextWrapPos();
-            ImGui::TextDisabled("%s, %s", track_label(h.message.track).c_str(),
-                                format_axis_time(sat_sub(h.t0, origin_), 1000).c_str());
+            ImGui::TextDisabled("%s, %s", track_label(h.message.track).c_str(), time_label(h.stream, h.t0).c_str());
             break;
         }
-        case Hover::Kind::Messages:
-            ImGui::Text("%s messages", format_count(h.count).c_str());
-            if (is_problem(h.severity))
+        case Hover::Kind::Messages: {
+            ImGui::Text("%s messages within %s", format_count(h.count).c_str(),
+                        format_duration(sat_sub(h.t1, h.t0)).c_str());
+            if (is_problem(h.severity)) {
+                ImGui::SameLine();
                 ImGui::TextColored(severity_col4(h.severity), "%s",
                                    h.severity == proto::Severity::Error ? "with errors" : "with warnings");
-            ImGui::TextDisabled("click to zoom in; see the Messages panel");
+            }
+            // The first few of them: time, level (or severity) and the first line of the text, cut short.
+            constexpr uint64_t kShown = 6;
+            constexpr size_t kChars = 110;
+            const Stream& s = m_.stream(h.stream);
+            const int64_t off = s.display_offset();
+            const auto& msgs = s.messages();
+            const int64_t l1 = sat_sub(h.t1, off);
+            uint64_t shown = 0;
+            ImGui::Separator();
+            for (auto p = msgs.lower_bound(sat_sub(h.t0, off)); msgs.valid(p) && shown < kShown; msgs.next(p)) {
+                const LogMessage& m = msgs.at(p);
+                if (m.t > l1) break;
+                ++shown;
+                const proto::Severity sev = m.severity();
+                ImGui::TextDisabled("%s", time_label(h.stream, sat_add(m.t, off)).c_str());
+                ImGui::SameLine();
+                if (is_problem(sev))
+                    ImGui::TextColored(severity_col4(sev), "%s", sev == proto::Severity::Error ? "ERROR" : "WARNING");
+                else
+                    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(col32(m.color ? m.color : level_color(m.level))),
+                                       "[%s]", level_name(m.level));
+                ImGui::SameLine();
+                std::string_view text = m_.message_text(h.stream, m);
+                const size_t nl = text.find_first_of("\r\n");
+                const size_t cut = utf8_prefix_bytes(text.substr(0, nl), kChars);
+                const bool more = cut < text.size();
+                text = text.substr(0, cut);
+                ImGui::Text("%.*s%s", int(text.size()), text.data(), more ? " ..." : "");
+            }
+            if (h.count > shown)
+                ImGui::TextDisabled("... and %s more: click to zoom in, or see the Messages panel or window (M)",
+                                    format_count(h.count - shown).c_str());
+            else ImGui::TextDisabled("click to zoom in");
             break;
+        }
         case Hover::Kind::Shading: ImGui::TextUnformatted(h.text.c_str()); break;
         default: break;
     }

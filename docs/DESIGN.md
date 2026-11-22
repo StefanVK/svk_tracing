@@ -1684,7 +1684,14 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   row stays. Arranged tracks stay (their depth rows follow the view, with the same
   rule for the selection), tracks without any data follow "show empty tracks".
   Process headers, frame sets and counters always stay; the process header
-  counts idle thread tracks, the fibers header idle groups. Cost: one lookup per depth
+  counts idle thread tracks, the fibers header idle groups.
+  Sticky process headers (`TimelineSettings::sticky_process_headers`, on by default): once
+  the header row of the process at the top of the view is scrolled out above, it is drawn
+  again at the top of the scrolled rows (below the pinned band), pushed up by the next
+  process's header and not shown for a collapsed process. The rows pass under it: they
+  are drawn and hit-tested only below it (their ImGui clip rect starts there, `mouse_y_`
+  is masked), and the copy is drawn after the overlays under its own ID, so its label
+  button, menu, message markers and Ctrl+drag work as the real header's. Cost: one lookup per depth
   row (from the deepest down, so a track in view usually stops at the first) and per
   overflow row (the overlapping catch-all row is scanned at most 256 zones, then counted
   as in use) in each layout rebuild; the view is not part of the layout signature, so
@@ -1785,7 +1792,10 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   are larger and outlined in it, a frame begun by a marked frame mark has its band in it; a cluster
   shows its worst item (`series_max_severity`: blocks without problems are skipped through
   `BlockSeries::block_max_severity`, the rest is charged to a budget of 2^20 items per frame, after
-  which a cluster shows what was found so far). Counter samples are not marked in the plot. The
+  which a cluster shows what was found so far). The tooltip of a message cluster lists its first six
+  messages (time, level or severity, the first line of the text cut at 110 characters) and how many
+  more there are; it walks the series from the cluster's start, so its cost does not grow with the
+  cluster. Counter samples are not marked in the plot. The
   overview strip marks where the whole trace has errors (full height) and warnings (lower half, so
   many warnings do not hide an error): `severity_columns` jumps with `find_next_severity` from an
   item to the next column, errors first, so it costs about two searches per marked column; rebuilt
@@ -1897,7 +1907,10 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   a tooltip with its wall clock in local time and UTC and whose clock that is
   (`Timeline::wall_clock_tip`): the clock of the stream the time belongs to, else as for
   the ruler. In Messages and Find a row is one item, so the tooltip is tied to the hovered
-  column. The ruler hover shows local time and UTC; right-click on the
+  column. The Messages "Time" column, the message window and the message tooltips follow the
+  time axis instead (`Timeline::time_label`: seconds from the origin, or the wall clock's time
+  of day in the axis's zone), their tooltip giving the other forms (`time_label_tip`); the
+  tables get a separate ImGui ID per form so each starts with a fitting column width. The ruler hover shows local time and UTC; right-click on the
   ruler (or View > Time axis, `--time-axis seconds|local|utc`) switches its labels from
   seconds-from-origin to wall clock, local or UTC: ticks fall on clock boundaries (1/2/5 x
   10^k below a second, then 1 2 5 10 15 30 s / min, 1 2 3 6 12 h, days), below a second
@@ -1917,7 +1930,8 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   `--related prec|fol|both|all` highlights the focused zone's related zones and fits
   the view to them, `--arrange` arranges their tracks, `--time-axis local` labels the
   ruler with the wall clock, `--problem N` presses E N times (negative: Shift+E) with
-  `--errors-only`, `--find-severity warnings|errors` sets the Find tab's severity filter).
+  `--errors-only`, `--find-severity warnings|errors` sets the Find tab's severity filter,
+  `--message-window` opens the message window, `--scroll PX` scrolls the track rows).
   The synthetic data has deterministic warnings and errors of every kind but flows, chosen from
   counters without drawing random numbers, so the rest of the data stays as it was.
   `--demo` streams realtime synthetic data. Automated modes never enable discovery.

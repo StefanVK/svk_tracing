@@ -275,7 +275,12 @@ one, select it and centre the view on it (*errors only* in the toolbar, *this tr
 View menu); Find and Messages filter by severity. Right-click the time ruler (or *View > Time axis*) to label it
 with the wall clock (local time or UTC) instead of seconds from the first event; hovering
 the ruler and the Selection panel show the date and time either way, and so does resting
-the mouse on any time in the bottom panels (flow points, related zones, Messages, Find). Wall-clock times come
+the mouse on any time in the bottom panels (flow points, related zones, Messages, Find); the Messages
+list and the message tooltips show their times as the ruler does. Hovering a group of message markers
+on a process header lists its first messages. A process's header (with its message markers) stays at
+the top while its threads scroll past (*View > Sticky process headers*), and *Messages window* (M)
+opens a movable window with the messages of the selected range, or of the visible time while there is
+none. Wall-clock times come
 from the producers' clock samples: approximate (as good as that machine's clock), while
 times between events stay exact. The Sources panel shows each
 connection's rate, queue, drops and clock alignment and can ask a producer to save a

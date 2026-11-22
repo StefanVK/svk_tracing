@@ -21,6 +21,7 @@
 #include <svkt/reader/related.hpp>
 #include <svkt/reader/wall_clock.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <set>
 #include <string>
@@ -59,6 +60,9 @@ struct TimelineSettings {
     // the selection / the current problem item.
     bool problems_errors_only = false;
     bool problems_this_track = false;
+    // A process's header row (name, message markers) stays at the top of the tracks area while its tracks are
+    // scrolled past, until the next process's header pushes it out.
+    bool sticky_process_headers = true;
     // Pinned in every process, by name, in band order (top to bottom; Timeline::pins): "counter:NAME" (counter
     // plots), "thread:NAME" (thread tracks named so) and "fibers:KEY" (a fiber group). Pins in one process are not
     // kept (Timeline::Pin). Hidden counter plots are not drawn; a counter name is pinned or hidden, not both.
@@ -153,6 +157,8 @@ public:
     static constexpr float kDefaultLabelWidth = 230.0f;
     float label_width() const { return label_w_; }
     void set_label_width(float w) { label_w_ = w; }
+    // Scrolls the track rows to `y` pixels from their top (from the next frame on; screenshots).
+    void scroll_tracks_to(float y) { pending_scroll_ = std::max(0.0f, y); }
     float area_left() const { return area_x0_; }
     // Where keyboard zoom anchors (pixels from area left): the mouse while it is over the timeline, else the center.
     float zoom_anchor_x() const { return zoom_anchor_x_; }
@@ -368,11 +374,22 @@ public:
     // are the same), and whose clock it is. That stream's own clock samples are used; if it has none (or the index
     // is not a stream), TraceModel::timeline_wall_clock_ns: another stream's samples, else the viewer's clock.
     std::string wall_clock_tip(uint32_t stream, int64_t t_timeline, int frac_digits) const;
+    // The approximate wall clock (Unix ns) at timeline time `t_timeline` of something that belongs to `stream`, from
+    // the clock wall_clock_tip names; `whose` (optional) receives that text.
+    int64_t wall_clock_at(uint32_t stream, int64_t t_timeline, std::string* whose = nullptr) const;
+    // A time as the time axis shows it (settings.time_axis): seconds from the origin with microseconds
+    // (format_timestamp), or the wall clock's time of day in the axis's zone with `wall_digits` decimals.
+    std::string time_label(uint32_t stream, int64_t t_timeline, int wall_digits = 6) const;
+    // Tooltip text for a time shown by time_label: the other forms of it (the wall clock with date and zone, and
+    // the seconds from the origin when the label is a wall clock).
+    std::string time_label_tip(uint32_t stream, int64_t t_timeline) const;
     const Hover& hover() const { return hover_; }
     // Screen position of the centre of a zone as drawn in the last frame (false if its row was not laid out).
     bool screen_pos_of(const reader::ZoneRef& ref, ImVec2& out) const;
     // Screen y range of the track rows visible in the last frame (the scrolled region below ruler and overview).
     float tracks_view_top() const { return content_top_screen_ + view_y0_; }
+    // Height of the sticky process header over the top of the track rows in the last frame (0: none).
+    float sticky_header_height() const { return sticky_h_; }
     float tracks_view_bottom() const { return content_top_screen_ + view_y1_; }
     // Flow ids of a zone (TraceModel::zone_flows), cached per zone: for a long outer zone the lookup scans every
     // flow point inside it, which must not happen every frame. Flow points added later (live data) are checked
@@ -702,6 +719,8 @@ private:
     // band's labels scrolls it). Its bottom edge is a splitter (band_edge_state_: 1 hovered, 2 dragged), a thin
     // scrollbar at the right of the band area appears when it scrolls.
     float band_scroll_ = 0, band_content_h_ = 0, band_view_h_ = 0;
+    float pending_scroll_ = -1;  // scroll_tracks_to (-1: none)
+    float sticky_h_ = 0;         // sticky_header_height
     float band_y0_screen_ = 0, band_y1_screen_ = -1e9f;
     int band_edge_state_ = 0;
     bool band_bar_active_ = false;

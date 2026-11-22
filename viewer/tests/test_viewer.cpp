@@ -927,8 +927,9 @@ TEST_CASE("settings file: format, parse, malformed lines, unknown keys") {
     s.hidden_counters = {"sys.mem.rss"};
     s.problems_errors_only = true;
     s.pinned_band_share = 0.3f;
+    s.sticky_process_headers = false;
     TimelineSettings r;
-    CHECK(parse_prefs(format_prefs(s), r) == 16);  // every field
+    CHECK(parse_prefs(format_prefs(s), r) == 17);  // every field
     CHECK(r == s);
     CHECK(format_prefs(s).find("pinned=counter:sys.cpu,thread:a%2Cb,fibers:100%25,counter:%20queue%20depth%20,"
                                "thread:tab%09here,") != std::string::npos);

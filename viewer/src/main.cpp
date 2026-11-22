@@ -68,9 +68,11 @@ struct Options {
     std::vector<std::string> pin_counters, hide_counters;  // --pin-counter / --hide-counter NAME
     std::vector<std::string> pin_threads, pin_fibers;      // --pin-thread NAME / --pin-fibers KEY
     bool all_tracks = false;                               // --all-tracks: also lay out tracks idle in the view
-    bool arrange_only = false;  // --arrange-only: --arrange, then show only the arranged tracks
-    int problem = 0;            // --problem N: go to the next warning / error N times (N < 0: previous)
-    bool errors_only = false;   // --errors-only: --problem goes to errors only
+    bool arrange_only = false;    // --arrange-only: --arrange, then show only the arranged tracks
+    int problem = 0;              // --problem N: go to the next warning / error N times (N < 0: previous)
+    bool errors_only = false;     // --errors-only: --problem goes to errors only
+    bool message_window = false;  // --message-window: show the floating "Messages in view" window
+    float scroll_px = -1;         // --scroll PX: scroll the track rows down by PX pixels
     // Given on the command line: override the saved settings for this run.
     bool have_max_depth = false, have_time_axis = false;
     uint32_t max_depth = 0;
@@ -104,6 +106,8 @@ void usage() {
         "                            there after selecting the focused zone\n"
         "     --focus [NAME]         zoom to a zone (with args) whose name contains NAME, select and hover it\n"
         "     --tab NAME             bottom panel tab: selection|statistics|messages|find|log\n"
+        "     --message-window       show the floating 'Messages in view' window (M)\n"
+        "     --scroll PX            scroll the track rows down by PX pixels\n"
         "     --find TEXT            search for TEXT (zone names and arguments) and show the Find tab\n"
         "     --find-severity warnings|errors  only zones with warnings and errors / errors (also without --find)\n"
         "     --label-width W        width of the track name column in pixels\n"
@@ -260,6 +264,12 @@ bool parse_args(int argc, char** argv, Options& o) {
             const char* v = next(a == "--pin-thread" ? "--pin-thread" : "--pin-fibers");
             if (!v) return false;
             (a == "--pin-thread" ? o.pin_threads : o.pin_fibers).push_back(v);
+        } else if (a == "--message-window") {
+            o.message_window = true;
+        } else if (a == "--scroll") {
+            const char* v = next("--scroll");
+            if (!v) return false;
+            o.scroll_px = std::strtof(v, nullptr);
         } else if (a == "--tab") {
             const char* v = next("--tab");
             if (!v) return false;
@@ -734,6 +744,8 @@ int run_screenshot(GLFWwindow* window, App& app, const Options& o) {
         else if (t == "log") app.show_tab(App::Tab::Log);
         else app.show_tab(App::Tab::Selection);
     }
+    if (o.message_window) app.show_message_window(true);
+    if (o.scroll_px >= 0) tl.scroll_tracks_to(o.scroll_px);
     // (Shows the Find tab; the loop below waits for the search.)
     if (!o.find.empty() || o.find_severity > 0) app.find(o.find, static_cast<svkt::proto::Severity>(o.find_severity));
     if (o.label_width > 0) tl.set_label_width(o.label_width);

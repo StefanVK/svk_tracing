@@ -580,6 +580,24 @@ log).
 
 ## 6. Change log, newest first
 
+### 2026-11-22: viewer: message cluster tooltips, message times on the time axis, sticky process headers, message window
+
+* Requested. Hovering a group of message markers on a process header lists its first
+  six messages (time, level / severity, first line of the text) and "... and N more" instead of
+  only "N messages".
+* The Messages "Time" column (and message tooltips) follow View > Time axis: wall clock time of
+  day (local or UTC) when the ruler shows the wall clock (`Timeline::time_label`); the tooltip
+  gives the date and the seconds from the origin (`time_label_tip`). Find, Selection and the
+  other panels still show seconds from the origin with the wall clock on hover.
+* Sticky process headers (View menu, persisted as `sticky_process_headers`, on by default): the
+  header bar of the process whose threads are in view stays at the top of the tracks.
+* "Messages in view" window (toolbar checkbox, View menu, M): movable, lists the messages of the
+  selected range or else of the visible time, with the Messages tab's filters (shared).
+* `--message-window` and `--scroll PX` for screenshots. Tests: settings round trip with the new
+  key; `time_label` / `time_label_tip` in all three axis modes; a headless test that the sticky
+  header is hovered at the top of the tracks only with the setting on, that rows below it still
+  hover, and that M toggles the window and indexes messages while the tab is hidden.
+
 ### 2026-11-22: machine-wide CPU metric; help texts say which metrics are this process only
 
 * Requested: `sys.cpu %` is the traced process alone; add the load of the whole

@@ -69,6 +69,9 @@ public:
     }
     void show_bottom_panel(bool v) { show_bottom_ = v; }
     void show_sources_panel(bool v) { show_sources_ = v; }
+    // The floating "Messages in view" window: the messages of the selected range, else of the visible time (M).
+    void show_message_window(bool v) { show_msg_window_ = v; }
+    bool message_window_shown() const { return show_msg_window_; }
     // Searches in the Find tab (and shows it); min_severity: its severity filter (Warning: warnings and errors).
     void find(const std::string& query, proto::Severity min_severity = proto::Severity::Info);
     const StatsJob& stats_job() const { return stats_; }
@@ -134,6 +137,10 @@ private:
     // Part of a zone's tooltip: the whole-trace distribution of its name, this_ns (>= 0) marked as "this zone".
     void name_distribution_tooltip(std::string_view name, int64_t this_ns);
     void draw_messages_panel();
+    // The rows [begin, end) of msgs_ as a table (Messages tab, message window); autoscroll: keep the newest row in
+    // view while following live data and scrolled to the bottom.
+    void draw_message_table(const char* id, size_t begin, size_t end, bool autoscroll);
+    void draw_message_window();
     void draw_find_panel();
     void start_find();  // searches for find_query_ with the current options now
     // The processes Find skips: the hidden ones (sorted), none while find_hidden_ is on.
@@ -199,6 +206,7 @@ private:
     int msg_level_ = 0;
     bool msg_autoscroll_ = true;
     bool msgs_visible_ = false;
+    bool show_msg_window_ = false;
     // Threads and fibers filter (sources panel): text filter (ImGuiTextFilter syntax), kind (0 all, 1 threads,
     // 2 fibers), only hidden names.
     ImGuiTextFilter track_filter_;
