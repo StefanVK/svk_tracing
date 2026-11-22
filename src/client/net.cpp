@@ -266,7 +266,8 @@ void shutdown_send(sock_t s) noexcept {
 }
 
 int poll_items(PollItem* items, size_t n, int timeout_ms) noexcept {
-    constexpr size_t kMax = 32;
+    // The server polls its listener, up to 64 consumer connections and up to 16 lingering ones.
+    constexpr size_t kMax = 128;
     if (n > kMax) n = kMax;
 #if defined(_WIN32)
     WSAPOLLFD fds[kMax];

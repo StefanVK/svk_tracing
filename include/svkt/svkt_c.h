@@ -90,6 +90,7 @@ typedef struct svkt_config {
     uint32_t metrics_interval_ms;  /* process metrics ("sys.*" counters); 0 = off */
     uint32_t metrics_important_ms; /* one sample this often at SVKT_LEVEL_IMPORTANT; 0 = none */
     int32_t discovery_multicast;   /* also announce by multicast (needs enable_discovery); default 0 */
+    uint32_t max_consumers;        /* consumers served at the same time (1 .. 64); default 4 */
 } svkt_config;
 
 typedef struct svkt_stats {

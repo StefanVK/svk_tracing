@@ -685,7 +685,7 @@ exports so they never stall streaming.
   announces on loopback only) (PROTOCOL §7), keeps the free-chunk reserve filled
   (background demotion), records clock samples.
 * Network exposure: the stream has no authentication and no encryption, and a peer
-  that can connect gets the whole retained history, holds the one consumer slot and
+  that can connect gets the whole retained history, holds a consumer slot and
   makes the server thread copy the pool for its handshake. The defaults therefore
   keep a producer off the network: it listens on 127.0.0.1 and is announced only by
   the registry file on its own machine. Listening on the network (`bind_address`) and
@@ -694,8 +694,20 @@ exports so they never stall streaming.
   port (README "Remote access"): authentication and encryption are then SSH's, at no
   cost in the library; the tunnelled consumer is a loopback peer to the producer
   (`allow_remote_save` applies to it).
-* Accepts one consumer (busy/replace rules, heartbeat timeout, non-blocking sends
-  with progress deadline, keepalive — PROTOCOL §3).
+* Accepts up to `max_consumers` consumers (default 4; busy/replace rules, heartbeat
+  timeout, non-blocking sends with progress deadline, keepalive — PROTOCOL §3). One
+  slot per consumer, each with its own `Streamer`: everything below (history
+  snapshot, cursors, gap recovery, intern table, output buffer, stream level) is per
+  connection, and the Streamers only read shared state (pins are counts), so a slow
+  or stalled consumer only loses its own records. A connection holds its slot from
+  accept; the snapshot is taken at its handshake, after a valid consumer header.
+  Cost model: a free slot costs nothing; each connected consumer costs one copy of
+  the retained data while its history is sent (freed as it goes out), then its live
+  passes (encoding, recovery scans, pool-lock listings) on the one server thread and
+  up to 8 MiB of queued output. Consumers that connect together hold their copies at
+  the same time, so the limit bounds the worst case at `max_consumers` x pool size.
+  (Up to 2026-11 a producer served one consumer; the limit was never a protocol
+  need, only this cost bound.)
 * On connect: Hello, SystemInfo, clock log, HistoryBegin, TierCoverage, then all chunks of
   tier N-1 … 0 plus every thread's current (partial) chunk — each pinned, copied
   (up to `committed`), unpinned — open zones, HistoryEnd. It remembers, per thread,

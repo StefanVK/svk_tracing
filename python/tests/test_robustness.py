@@ -435,9 +435,17 @@ class ReentrancyTests(TracerTestCase):
         inject("drain", tr.drain, record)
         inject("assist_drain", tr.assist_drain, record)
         inject("stats", svkt.stats, record)
+        # The live streams started here belong to no consumer: keep the server
+        # from ending them meanwhile (inject("stop_live") ends them all).
+        tr.server._reap_orphan_lives = lambda: None
+        self.addCleanup(vars(tr.server).pop, "_reap_orphan_lives", None)
         inject("snapshot", lambda: tr.snapshot(start_live=True), record)
-        inject("take_live", tr.take_live, record)
+        live = tr.snapshot(start_live=True)[2]
+        other = tr.snapshot(start_live=True)[2]
+        inject("take_live", lambda: tr.take_live(live), record)
+        inject("stop_live one", lambda: tr.stop_live(other))
         inject("stop_live", tr.stop_live)
+        self.assertEqual(tr.lives, ())
         inject("snapshot_open_zones", tr.snapshot_open_zones)
         inject("register_loc", lambda: tr.register_loc(("inject", next(seq)), "n", "f", "file.py", 1, 0, 1))
         inject("ended-track scan", lambda: tr.drain(maintain=True), ended_track)
@@ -666,7 +674,7 @@ class NoStallTests(TracerTestCase):
         while len(tr.intake) and time.monotonic() < deadline:
             time.sleep(0.01)
         self.assertEqual(len(tr.intake), 0, "server stopped draining under backpressure")
-        self.assertIsNotNone(srv._consumer)
+        self.assertEqual(len(srv._consumers), 1)
 
     def test_retained_records_are_untracked_by_gc(self):
         tr = _core.current_tracer()
@@ -896,6 +904,7 @@ class ConnectionTests(TracerTestCase):
     init_options = {"consumer_stale_s": 5.0, "handshake_timeout_s": 5.0}
 
     def test_busy_sent_right_after_accept(self):
+        self.restart(max_consumers=1, **self.init_options)
         c1 = Consumer(svkt.port())
         self.addCleanup(c1.close)
         self.assertTrue(c1.wait_for(history_done))
@@ -929,11 +938,11 @@ class ConnectionTests(TracerTestCase):
         srv = tr.server
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
-            c = srv._consumer
+            c = srv._consumers[0] if srv._consumers else None
             if c is not None and not c.inbuf and time.monotonic() - c.last_rx > 0.2:
                 break
             time.sleep(0.05)
-        c = srv._consumer
+        c = srv._consumers[0] if srv._consumers else None
         self.assertIsNotNone(c, "a pinging consumer must be kept")
         # history + at most one Pong / ClockSync beyond the limit
         self.assertLess(c.out_bytes, limit + (256 << 10))
@@ -1039,7 +1048,7 @@ class TrackChurnTests(TracerTestCase):
         self.assertTrue(done.is_set(), "asyncio workload did not finish")
         self.assertFalse(c.closed, "consumer was disconnected")
         self.assertTrue(ok, "only %d track ends" % len(c.model.track_ends))
-        enc = tr.server._consumer.encoder
+        enc = tr.server._consumers[0].encoder
         self.assertLess(len(enc._tracks_sent), 100)
         self.assertLess(len(tr.task_fibers), 10)
 
@@ -1092,7 +1101,7 @@ class TrackChurnTests(TracerTestCase):
         self.assertEqual([m for m in later if m["type"] == "TrackDef" and m["track_id"] == tid], [])
         self.assertEqual(c.model.open_sets.get(tid), [])
         self.assertEqual(c.model.undefined, [])
-        self.assertNotIn(tid, tr.server._consumer.encoder._tracks_sent)
+        self.assertNotIn(tid, tr.server._consumers[0].encoder._tracks_sent)
 
     def test_ended_thread_metadata_kept_while_records_are_retained(self):
         tr = _core.current_tracer()
@@ -1345,9 +1354,9 @@ class ForkTests(TracerTestCase):
         self.assertTrue(c.wait_for(history_done))
         srv = _core.current_tracer().server
         deadline = time.monotonic() + 5
-        while srv._consumer is None and time.monotonic() < deadline:
+        while not srv._consumers and time.monotonic() < deadline:
             time.sleep(0.01)
-        socks = [srv.listener, srv._consumer.sock, srv.announcer._sock]
+        socks = [srv.listener, srv._consumers[0].sock, srv.announcer._sock]
         inodes = {os.fstat(s.fileno()).st_ino for s in socks}
         registry = srv.announcer.registry_path
         self.assertTrue(os.path.exists(registry))

@@ -2,17 +2,21 @@
 // server_hook.hpp (server_start / server_stop / server_status, called by init/shutdown/stats).
 //
 // Threads
-//  * "svkt-server": listening socket, the (single) consumer connection, lingering rejected
-//    connections, the Streamer (history + live passes), periodic ClockSync / OpenZone sets /
-//    track maintenance, Ping/Pong, request handling and discovery. Only this thread does socket
-//    I/O; all sockets are non-blocking and multiplexed with poll()/WSAPoll().
+//  * "svkt-server": listening socket, the consumer connections (one slot each, up to
+//    Config::max_consumers), lingering rejected connections, one Streamer per slot (history + live
+//    passes), periodic ClockSync / OpenZone sets / track maintenance, Ping/Pong, request handling
+//    and discovery. Only this thread does socket I/O; all sockets are non-blocking and multiplexed
+//    with poll()/WSAPoll().
 //  * "svkt-save": executes SaveRequests (snapshot + file write can take seconds) so streaming
 //    never stalls; one job in flight, results handed back to the server thread.
 //
-// Connection rules (PROTOCOL 3): one consumer at a time; a second connection gets the stream
-// header + Error{Busy} and is closed, unless the current consumer has been silent for more than
-// 5 s, in which case it is replaced. No inbound bytes for 10 s -> close. Pending output that makes
-// no progress for 5 s -> close. TCP keepalive on. On shutdown: Goodbye (best effort, bounded).
+// Connection rules (PROTOCOL 3): up to max_consumers connections at a time (a connection holds its
+// slot from accept, also before its stream header arrives). One more gets the stream header +
+// Error{Busy} and is closed, unless a connection has been silent for more than 5 s: the one silent
+// the longest is then replaced. Each connection has its own Streamer (snapshot at its handshake,
+// its own cursors and backpressure), so a slow consumer never holds back the others. No inbound
+// bytes for 10 s -> close. Pending output that makes no progress for 5 s -> close. TCP keepalive
+// on. On shutdown: Goodbye to each consumer (best effort, bounded).
 #pragma once
 
 #include <cstdint>
@@ -60,6 +64,8 @@ SaveDirUsage save_directory_usage(const std::string& dir);
 struct ServerDetails {
     bool running = false;
     uint16_t port = 0;
+    uint32_t max_consumers = 0;  // slots (Config::max_consumers, clamped)
+    uint32_t consumers = 0;      // connections streaming now (handshake done)
     uint64_t connections_accepted = 0;
     uint64_t connections_rejected_busy = 0;
     uint64_t connections_replaced = 0;
@@ -73,7 +79,8 @@ struct ServerDetails {
     uint64_t saves_refused = 0;
     uint64_t saves_failed = 0;
     uint64_t loop_iterations = 0;          // server thread poll/service iterations
-    uint64_t out_buffer_peak = 0;          // largest output buffer of the current/last connection
+    uint64_t out_buffer_peak = 0;          // largest output buffer of a connection since the last handshake
+                                           // that found no other consumer
     uint64_t control_replies_dropped = 0;  // Pong/Response not queued: the consumer stopped reading
     uint64_t exceptions = 0;               // exceptions caught on the server thread (connection dropped)
     uint64_t accept_errors = 0;            // accept() failures other than "no pending connection"

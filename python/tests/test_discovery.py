@@ -54,24 +54,49 @@ class DiscoveryTests(TracerTestCase):
         with open(path, "rb") as f:
             self.assertEqual(parse_announcement(f.read())["busy"], 0)
 
-        c = Consumer(svkt.port())
-        self.addCleanup(c.close)
-        self.assertTrue(c.wait_for(lambda m: m.history_end_index is not None))
+        def connect():
+            c = Consumer(svkt.port())
+            self.addCleanup(c.close)
+            self.assertTrue(c.wait_for(lambda m: m.history_end_index is not None))
+            return c
 
-        def busy_in_file():
+        def busy_in_file(want=1):
             try:
                 with open(path, "rb") as f:
-                    return parse_announcement(f.read())["busy"] == 1
+                    return parse_announcement(f.read())["busy"] == want
             except (OSError, AssertionError):
                 return False
+
+        def datagram_busy(want):
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                data, _ = self.udp.recvfrom(4096)
+                if parse_announcement(data)["busy"] == want:
+                    return True
+            return False
+
+        # Busy only once every slot (max_consumers, default 4) is taken.
+        self.assertEqual(tr.cfg.max_consumers, 4)
+        cs = [connect() for _ in range(tr.cfg.max_consumers - 1)]
+        while True:     # datagrams sent before the last handshake
+            self.udp.settimeout(0)
+            try:
+                self.udp.recvfrom(4096)
+            except OSError:
+                break
+        self.udp.settimeout(5)
+        data, _ = self.udp.recvfrom(4096)       # announced with all but one slot taken
+        self.assertEqual(parse_announcement(data)["busy"], 0)
+        self.assertTrue(busy_in_file(0))
+        c = connect()
         self.assertTrue(c.wait_for(lambda m: busy_in_file(), timeout=5, ping_every=0.5))
         # datagrams eventually report busy too
-        deadline = time.monotonic() + 5
-        busy = False
-        while time.monotonic() < deadline and not busy:
-            data, _ = self.udp.recvfrom(4096)
-            busy = parse_announcement(data)["busy"] == 1
-        self.assertTrue(busy)
+        self.assertTrue(datagram_busy(1))
+        # a slot frees up: not busy any more
+        cs[0].bye()
+        self.assertTrue(cs[0].wait_closed())
+        self.assertTrue(c.wait_for(lambda m: busy_in_file(0), timeout=5, ping_every=0.5))
+        self.assertTrue(datagram_busy(0))
         svkt.shutdown()
         self.assertFalse(os.path.exists(path), "registry file removed on clean exit")
 

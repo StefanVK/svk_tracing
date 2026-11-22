@@ -410,8 +410,17 @@ def read_file(path):
 class Consumer:
     """Minimal blocking TCP consumer used by the tests."""
 
-    def __init__(self, port, host="127.0.0.1", timeout=5.0, version=1, role=1, send_header=True):
-        self.sock = socket.create_connection((host, port), timeout=timeout)
+    def __init__(self, port, host="127.0.0.1", timeout=5.0, version=1, role=1, send_header=True,
+                 rcvbuf=None):
+        if rcvbuf:
+            # A small receive buffer (set before connecting): a consumer that stops
+            # reading backpressures the producer after little data.
+            self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
+            self.sock.settimeout(timeout)
+            self.sock.connect((host, port))
+        else:
+            self.sock = socket.create_connection((host, port), timeout=timeout)
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.buf = bytearray()
         self.model = Model()
