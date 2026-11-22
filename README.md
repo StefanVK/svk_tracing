@@ -114,11 +114,11 @@ void camera() {
     svkt::set_thread_name("camera");
     for (uint32_t frame = 0;; ++frame) {
         SVKT_FRAME("camera0");                               // frame boundary on a frame set
-        SVKT_ZONE_NAMED(z, "acquire");                       // zone bound to a variable
+        SVKT_ZONE_NAMED(z, "acquire");                       // zone bound to a variable, for args known later
         const uint64_t fid = svkt::new_flow_id();
         z.arg("frame", frame).arg("exposure_us", 800.0).flow_begin(fid);   // args + arrow start
         {
-            SVKT_ZONE_L("sensor readout", svkt::Level::Detail);  // kept only in tier 0
+            SVKT_ZONE("sensor readout", svkt::Level::Detail);  // option: kept only in tier 0
             readout();
         }
         queue.push({frame, fid});                            // the flow id travels with the work
@@ -128,13 +128,12 @@ void camera() {
 
 void worker(int index) {
     for (Task t; queue.pop(t);) {
-        SVKT_ZONE_NAMED(z, "process frame");
-        z.flow_end(t.flow).arg("frame", t.frame).arg("worker", index);  // arrow end: any thread / process
+        SVKT_ZONE("process frame").flow_end(t.flow).args("frame", t.frame, "worker", index);  // chained calls; arrow end: any thread / process
         { SVKT_ZONE("detect"); detect(t); }                  // static zone: 21-24 ns
-        { SVKT_ZONE_DYN(model_name); classify(t); }          // runtime-named zone
+        { SVKT_ZONE("classify").name(model_name); classify(t); }   // runtime name (the literal is its fallback)
         if (t.frame % 50 == 0) SVKT_MESSAGEF(svkt::Level::Important, "frame %u: checkpoint", t.frame);
-        SVKT_INSTANT_ARGS("defect found", "frame", t.frame, "score", 0.93);
-        if (!t.ok) SVKT_ERROR_ARGS("classify failed", "frame", t.frame);  // an error, kept long-term
+        SVKT_INSTANT("defect found").args("frame", t.frame, "score", 0.93);
+        if (!t.ok) SVKT_ERROR("classify failed").args("frame", t.frame);  // an error, kept long-term
     }
 }
 
@@ -151,18 +150,35 @@ svkt::export_chrome_json("run.json");                        // Perfetto / chrom
   stripping (`-DSVKT_MIN_COMPILE_LEVEL=2` removes Detail and Normal macros entirely;
   `-DSVKT_ENABLED=0` removes all `SVKT_*` macros and the `svkt::coro::TracedPromise`
   instrumentation, which also compiles out with `SVKT_MIN_COMPILE_LEVEL` > 1; explicit API
-  objects such as `svkt::Fiber`, `svkt::FiberScope`, `svkt::Zone` and the functions stay
+  objects such as `svkt::Fiber`, `svkt::FiberScope`, `svkt::AsyncZone` and the functions stay
   functional).
-* **Warnings and errors**: `SVKT_WARN("name")`, `SVKT_ERROR_ARGS("name", "k", v)`,
-  `SVKT_WARN_MESSAGEF(fmt, ...)`, `z.severity(svkt::Severity::Error)` on a named zone. The
-  severity is separate from the level; these macros default to `Level::Critical` so they survive
-  demotion, and take an explicit level as `SVKT_WARN_L("name", level)` (PROTOCOL 5.1).
+* **Options and chained calls**: a zone, instant or message macro takes constant options after
+  its name, in any order (`svkt::Level::X`, `svkt::Color{0xRRGGBB}`, for instants and messages
+  `svkt::Severity::X`; combine with `|`), and zones, instants and `SVKT_ASYNC_BEGIN` take
+  chained calls: `.args("k", v, ...)`, `.arg("k", v)`, `.name(runtime_name)`,
+  `.flow_begin/step/end(id)`, `.severity(sev)`:
+  `SVKT_ZONE("decode", svkt::Level::Detail, svkt::Color{0xff8000}).name(src).args("bytes", n);`.
+  `.name()` also takes an invocable (`.name([&] { return std::format(...); })`), called only
+  for an active zone. Chained arguments are evaluated before the zone begins, also when it
+  is filtered at run time (not with `SVKT_ENABLED=0`). A zone without chained calls is the
+  light 32-byte one; each call adds exactly the room it needs, and the run-time strings of one
+  call share a 256-byte budget (cut and flagged `TRUNCATED` when it runs out;
+  `.args<1024>(...)` raises it). `SVKT_ZONE_NAMED(var, "name"[, options])` declares a zone
+  variable for args added later (`var.arg(k, v)`), with a fixed 256-byte buffer. One zone macro
+  per source line.
+* **Warnings and errors**: `SVKT_WARN("name")`, `SVKT_ERROR("name").args("k", v)`,
+  `SVKT_MESSAGEF(svkt::Severity::Warning, fmt, ...)`, `.severity(svkt::Severity::Error)` on a
+  zone (a message's severity is a constant option; for a run-time one use the C API
+  `svkt_message_sev`). The severity is separate from the level; instants and messages with a
+  severity default to `Level::Critical` so they survive demotion, and an explicit level option
+  wins: `SVKT_WARN("slow", svkt::Level::Normal)`, `SVKT_MESSAGE(svkt::Level::Detail | svkt::Severity::Error, "text")`
+  (PROTOCOL 5.1).
 * **Coroutines**: derive your promise from `svkt::coro::TracedPromise<P>` and every
   coroutine gets its own fiber track automatically, with arrows from the zone that created
   it, from a `co_await` through the awaited coroutine's completion back to the resumption
   (the awaiter names the awaited coroutine with `svkt_awaited()`), and from the thread that
   woke it (`svkt::coro::note_wake`, or `SVKT_NOTE_WAKE(handle, "post")` to name that point yourself;
-  `SVKT_FLOW_BEGIN_N("post", id)` does the same for flows drawn by hand). With one promise type for many coroutine functions
+  `SVKT_FLOW_BEGIN(id, "post")` does the same for flows drawn by hand). With one promise type for many coroutine functions
   (`Task<T>`), `svkt_set_site(std::source_location)` names each coroutine after its
   function (a lambda as `fn::<lambda:LINE>` with g++ and clang). See [include/svkt/coro.hpp](include/svkt/coro.hpp) and
   [examples/coroutines.cpp](examples/coroutines.cpp).
@@ -202,7 +218,7 @@ object it traces:
 struct Command { std::string name; uint64_t id; svkt::AsyncZone trace; /* ... */ };
 
 // when the command arrives: a bar in the group "Commands", named after the command
-SVKT_ASYNC_BEGIN(cmd.trace, "Commands", cmd.name).arg("id", cmd.id);
+SVKT_ASYNC_BEGIN(cmd.trace, "Commands").name(cmd.name).arg("id", cmd.id);
 
 // optional, while a thread works on it: that thread's zones go onto the command's row
 if (svkt::Fiber* f = cmd.trace.fiber()) { svkt::FiberScope s(*f); execute(cmd); }
@@ -220,7 +236,8 @@ it travels between queues) and can be begun again after it ended. The command's 
 are written when it ends, so a running command in a live view is labelled with the group name.
 Under the hood each one is a fiber of kind async ([DESIGN 1.8](docs/DESIGN.md) "Async zones";
 Chrome JSON tracks `async: Commands`): about 110 ns and
-two records per command (a runtime-named zone alone: ~35 ns), 392 bytes per `AsyncZone`; at most
+two records per command (a runtime-named zone alone: ~35 ns); an `AsyncZone` holds its fiber and a
+zone with a fixed 256-byte buffer in place; at most
 `Config::max_fibers` (4096) running at once keep their own name. Full example:
 [examples/commands.cpp](examples/commands.cpp).
 
@@ -444,11 +461,17 @@ median of three `svkt_bench --quick` runs; WSL2 timings vary by ±10–20 % betw
 |---|---:|---:|
 | `now_ticks()` (rdtsc) | 9.6 ns | 9.4 ns |
 | static zone `SVKT_ZONE` | 23.2 ns | 23.6 ns (best run 21.5 ns) |
-| named zone + 2 args | 47.6 ns | 58.8 ns (focused loop: min 38–40, median 48–54 ns) |
-| runtime-named zone + 2 args | 53.3 ns | 45.4 ns |
+| zone + 2 numeric args, `SVKT_ZONE("x").args(...)` \* | 27.9 ns | 27.2 ns |
+| zone + 1 `std::string` arg \* | 30.8 ns | 35.9 ns |
+| runtime-named zone + 2 args, `.name(s).args(...)` \* | 37.1 ns | 36.2 ns |
+| `SVKT_ZONE_NAMED` + 2 args added later \* | 37.2 ns | 31.5 ns |
 | instant / plot | 13.6 / 14.6 ns | 12.9 / 12.7 ns |
 | zone filtered out by level | 2.3 ns | 2.3 ns |
 | throughput, 1 / 2 / 4 / 8 threads (M zones/s) | 42 / 80 / 151 / 220 | 42 / 83 / 148 / 230 |
+
+\* Measured 2026-11-22 after the macros became chainable (one `svkt_bench --quick` run each; Windows
+MSVC 19.52, Linux g++ 13.3 in Docker). With the previous macros the comparable rows were 47.6 / 58.8
+ns (named zone + 2 args) and 53.3 / 45.4 ns (runtime-named zone + 2 args) on the setup above.
 
 **Latency under load** (4 writer threads × 5 M static zones, pool full so demotion runs
 continuously; per-event p50 / p99 / p99.9 / p99.99 / max):

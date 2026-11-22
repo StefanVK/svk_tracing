@@ -311,7 +311,7 @@ one track; consumers MUST nevertheless enforce this (overflow lane), see DESIGN.
 | 0x0002 | TRUNCATED | producer truncated name/args/text |
 | 0x0004 | HAS_FLOWS | flows block present (precedes args block) |
 | 0x0008 | CROSS_CONTEXT | zone ended in a different execution context than it began (e.g. crossed a `co_await` without a fiber); depth is unreliable — consumers put it in an overflow lane |
-| 0x0030 | SEVERITY (bits 4-5) | revision 2: `0` Info, `1` Warning, `2` Error (`3` is reserved; consumers treat it as Error). Valid in the flags of every record kind that has a flags field (Zone, Instant, Counter, Message, Frame, Flow); a producer that predates revision 2 sends 0 = Info. Independent of `level`: the level says how long and at which stream level a record is kept, the severity what it is. Producers' `warn`/`error` macros default to level Critical so such records survive tier demotion, but an explicit level wins. |
+| 0x0030 | SEVERITY (bits 4-5) | revision 2: `0` Info, `1` Warning, `2` Error (`3` is reserved; consumers treat it as Error). Valid in the flags of every record kind that has a flags field (Zone, Instant, Counter, Message, Frame, Flow); a producer that predates revision 2 sends 0 = Info. Independent of `level`: the level says how long and at which stream level a record is kept, the severity what it is. Producers' warning / error macros and `Severity` options default to level Critical so such records survive tier demotion, but an explicit level wins. |
 
 For OpenZone records, a set of OpenZones sent for a track at one moment is the
 complete set of open zones for that track at that moment (each set begins with
@@ -369,8 +369,8 @@ it was recorded, or that zone is not retained; the two cannot be told apart.)
 A standalone Flow record MAY carry a name (`name_id`): a label of that point (what
 it is), not of the chain; points of one chain usually have different names. Points
 in a flows block have none. The C++ client sends the name of the point's source
-location when it has one: the `SVKT_FLOW_*` macros give none, `SVKT_FLOW_*_N` and
-`SVKT_NOTE_WAKE` the name the application wrote there, the coroutine support
+location when it has one: the `SVKT_FLOW_*` macros give none unless called with a point name
+(`SVKT_FLOW_BEGIN(id, "post")`), and `SVKT_NOTE_WAKE` the name the application wrote there, the coroutine support
 (`svkt/coro.hpp`) names its points `create`, `await`, `suspend`, `wake`, `done` and
 `resume` (DESIGN 1.8), a C location (`svkt_flow`) its own name. The Python client
 sends the `name` argument of `flow_begin` / `flow_step` / `flow_end`. Consumers show

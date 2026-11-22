@@ -358,19 +358,17 @@ void camera_main(int cam) {
         Mark a, b, c;
         a = MS();
         {
-            SVKT_ZONE_NAMED(z, "acquire");
             job.flow = svkt::new_flow_id();
-            z.arg("camera", cam)
-                .arg("frame", job.seq)
-                .arg("exposure_us", std::max(100.0, exposure(rng)))
+            SVKT_ZONE("acquire")
+                .args("camera", cam, "frame", job.seq, "exposure_us", std::max(100.0, exposure(rng)))
                 .flow_begin(job.flow);
             b = ME();
             {
-                SVKT_ZONE_L("sensor readout", svkt::Level::Detail);
+                SVKT_ZONE("sensor readout", svkt::Level::Detail);
                 busy_us(60);
             }
             {
-                SVKT_ZONE_L("debayer", svkt::Level::Detail);
+                SVKT_ZONE("debayer", svkt::Level::Detail);
                 busy_us(40);
             }
             job.t = Clock::now();
@@ -409,10 +407,9 @@ void decode_main(int idx) {
         if (r < 0) break;
         if (r == 0) continue;
         {
-            SVKT_ZONE_NAMED(z, "decode");
-            z.flow_step(job.flow).arg("camera", job.cam).arg("frame", job.seq);
+            SVKT_ZONE("decode").flow_step(job.flow).args("camera", job.cam, "frame", job.seq);
             {
-                SVKT_ZONE_L("entropy decode", svkt::Level::Detail);
+                SVKT_ZONE("entropy decode", svkt::Level::Detail);
                 busy_us(50);
             }
             {
@@ -458,8 +455,7 @@ void worker_main(WorkerCtl* ctl) {
         if (r == 0) continue;
         const int n = nch(rng);
         {
-            SVKT_ZONE_NAMED(z, "process");
-            z.flow_step(job.flow).arg("frame", job.seq).arg("camera", job.cam).arg("nchild", n);
+            SVKT_ZONE("process").flow_step(job.flow).args("frame", job.seq, "camera", job.cam, "nchild", n);
             for (int k = 0; k < n; ++k) {
                 const bool smp = sample();
                 const Mark a = MS(smp);
@@ -471,7 +467,7 @@ void worker_main(WorkerCtl* ctl) {
                         b = ME(smp);
                         cat = kZoneStatic;
                         if (k % 3 == 0) {
-                            SVKT_ZONE_L("px loop", svkt::Level::Detail);
+                            SVKT_ZONE("px loop", svkt::Level::Detail);
                             busy_us(5);
                         }
                         busy_us(10);
@@ -479,8 +475,7 @@ void worker_main(WorkerCtl* ctl) {
                         break;
                     }
                     case 1: {
-                        SVKT_ZONE_NAMED(m, "measure");
-                        m.arg("i", k).arg("score", uni(rng)).arg("ok", k % 7 != 0);
+                        SVKT_ZONE("measure").args("i", k, "score", uni(rng), "ok", k % 7 != 0);
                         b = ME(smp);
                         cat = kZoneArgs;
                         busy_us(10);
@@ -488,11 +483,11 @@ void worker_main(WorkerCtl* ctl) {
                         break;
                     }
                     case 2: {
-                        SVKT_ZONE_DYN(kDynNames[(job.seq + static_cast<uint64_t>(k)) % 6]);
+                        SVKT_ZONE("").name(kDynNames[(job.seq + static_cast<uint64_t>(k)) % 6]);
                         b = ME(smp);
                         cat = kZoneDyn;
                         if (k % 3 == 0) {
-                            SVKT_ZONE_L("px loop", svkt::Level::Detail);
+                            SVKT_ZONE("px loop", svkt::Level::Detail);
                             busy_us(5);
                         }
                         busy_us(10);
@@ -500,7 +495,7 @@ void worker_main(WorkerCtl* ctl) {
                         break;
                     }
                     default: {
-                        SVKT_ZONE_ARGS("blob", "n", k, "label", "roi-label-text");
+                        SVKT_ZONE("blob").args("n", k, "label", "roi-label-text");
                         b = ME(smp);
                         cat = kZoneArgs;
                         busy_us(10);
@@ -512,7 +507,7 @@ void worker_main(WorkerCtl* ctl) {
             }
             if (uni(rng) < 0.1) {
                 const Mark a = MS();
-                SVKT_INSTANT_ARGS("defect", "frame", job.seq, "score", uni(rng));
+                SVKT_INSTANT("defect").args("frame", job.seq, "score", uni(rng));
                 rec(kInstant, sp(a, ME()));
             }
             if (uni(rng) < 0.005)
@@ -646,7 +641,7 @@ private:
                 fn = std::move(q_.front());
                 q_.pop_front();
             }
-            SVKT_ZONE_L("run task", svkt::Level::Detail);
+            SVKT_ZONE("run task", svkt::Level::Detail);
             fn();
         }
     }
@@ -751,8 +746,7 @@ struct Spawn {
 };
 
 Task<int> db_query(Scheduler& s, int key) {
-    SVKT_ZONE_NAMED(z, "db query");
-    z.arg("key", key);
+    SVKT_ZONE("db query").arg("key", key);
     busy_us(10);
     co_await s.sleep(std::chrono::microseconds(1000 + (key % 5) * 1000));
     if (key % 97 == 0) throw std::runtime_error("db timeout");
@@ -769,8 +763,7 @@ Task<int> session(Scheduler& s, int id, int rounds, unsigned seed) {
     for (int r = 0; r < rounds; ++r) {
         co_await s.sleep(std::chrono::microseconds(sl(rng)));
         {
-            SVKT_ZONE_NAMED(z, "rx");
-            z.arg("round", r).arg("bytes", 100 + r * 10);
+            SVKT_ZONE("rx").args("round", r, "bytes", 100 + r * 10);
             {
                 SVKT_ZONE("parse");
                 busy_us(3);
@@ -830,8 +823,7 @@ private:
         bool more = false;
         {
             svkt::FiberScope scope(fiber_);
-            SVKT_ZONE_NAMED(z, "read message");
-            z.arg("message", messages_);
+            SVKT_ZONE("read message").arg("message", messages_);
             busy_us(5);
             more = ++messages_ < 4;
             if (more) svkt::coro::note_wake(fiber_);
@@ -1083,7 +1075,7 @@ int main(int argc, char** argv) {
         int legacy = 0;
         while (!spawner_stop.load()) {
             {
-                SVKT_ZONE_L("spawn", svkt::Level::Detail);
+                SVKT_ZONE("spawn", svkt::Level::Detail);
                 while (g_sessions_inflight.load() < 300) run_session(*sched, id++, rounds(r2), r2());
                 if (++legacy % 5 == 0) LegacyConnection::start(*sched, legacy);
             }
@@ -1122,8 +1114,7 @@ int main(int argc, char** argv) {
             short_threads.clear();
             short_threads.emplace_back([n = hk++] {
                 name_thread("housekeeping " + std::to_string(n));
-                SVKT_ZONE_NAMED(z, "housekeeping");
-                z.arg("n", n);
+                SVKT_ZONE("housekeeping").arg("n", n);
                 for (int i = 0; i < 20; ++i) {
                     SVKT_ZONE("hk step");
                     busy_us(20);
@@ -1138,8 +1129,7 @@ int main(int argc, char** argv) {
             for (int i = 0; i < 64; ++i)
                 burst.emplace_back([i] {
                     name_thread("burst " + std::to_string(i));
-                    SVKT_ZONE_NAMED(z, "burst work");
-                    z.arg("i", i);
+                    SVKT_ZONE("burst work").arg("i", i);
                     busy_us(200);
                 });
             for (auto& th : burst) th.join();

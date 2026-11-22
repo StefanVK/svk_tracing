@@ -124,7 +124,7 @@ private:
                 fn = std::move(q_.front());
                 q_.pop_front();
             }
-            SVKT_ZONE_L("run task", svkt::Level::Detail);
+            SVKT_ZONE("run task", svkt::Level::Detail);
             fn();
         }
     }
@@ -145,7 +145,7 @@ private:
             timers_.erase(it);
             lk.unlock();
             {
-                SVKT_ZONE_L("timer fired", svkt::Level::Detail);
+                SVKT_ZONE("timer fired", svkt::Level::Detail);
                 fn();
             }
             lk.lock();
@@ -246,8 +246,7 @@ std::atomic<int> g_inflight{0};
 std::atomic<uint64_t> g_completed{0};
 
 Task<int> db_lookup(Scheduler& s, int key) {
-    SVKT_ZONE_NAMED(z, "db lookup");
-    z.arg("key", key);
+    SVKT_ZONE("db lookup").arg("key", key);
     busy_us(150);
     co_await s.sleep(std::chrono::microseconds(500 + (key % 7) * 300));  // I/O wait
     busy_us(100);
@@ -259,8 +258,7 @@ Task<size_t> handle_request(Scheduler& s, int id) {
     std::snprintf(name, sizeof name, "request %d", id);
     co_await svkt::coro::rename{name};
     {
-        SVKT_ZONE_NAMED(z, "parse");
-        z.arg("request", id);
+        SVKT_ZONE("parse").arg("request", id);
         busy_us(200);
     }
     co_await s.schedule();  // hop to another worker
@@ -325,8 +323,7 @@ private:
         bool more = false;
         {
             svkt::FiberScope scope(fiber_);
-            SVKT_ZONE_NAMED(z, "read message");
-            z.arg("message", messages_);
+            SVKT_ZONE("read message").arg("message", messages_);
             busy_us(80);
             more = ++messages_ < 4;
             // on_close() does not enter the fiber, and only entering it (FiberScope, a

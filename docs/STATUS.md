@@ -249,8 +249,9 @@ the alternative.
 4. **Service thread is polled, never woken** (1-16 ms adaptive, 62 idle passes/s): no syscall on
    the app path, ~0.6% of a core idle, and open item 3.
 5. **API shape**: macros (`SVKT_ZONE...`), `svkt::Fiber` / `FiberScope` / `coro::TracedPromise`,
-   levels, `Config` fields, C API. No change was made for this; decide after trying it in your
-   application. Round 6 raised the macro-semantics questions of decisions 23 and 24.
+   levels, `Config` fields, C API. The macros were reworked on 2026-11-22 (decision 33); the rest
+   is unchanged; decide after trying it in your application. Round 6 raised the macro-semantics
+   questions of decisions 23 and 24.
 6. **Coroutine-name retention**: fibers keep names only while a record (or the table) holds
    them; a fiber whose only data aged out of all tiers disappears (by design).
 7. **Python parity**: the Python client is a reference / secondary implementation; do you
@@ -333,17 +334,19 @@ the alternative.
     longer compiles disabled (no such pattern in the repo; before round 6 this gave unused-
     variable warnings, C4189 at `/W4`). Alternative: an opt-out switch (for example
     `SVKT_DISABLED_DROP_ARGS=1`, "expand to nothing"). Also: a zone macro at namespace scope,
-    `if (c) SVKT_ZONE_NAMED_DYN(z, n);` unbraced and two `SVKT_ZONE_ARGS` on one line, which
-    compiled only when disabled at HEAD and were never valid enabled, still do not compile.
-    Chaining onto `SVKT_ZONE_DYN*` / `SVKT_ZONE_NAMED_DYN` / `SVKT_ZONE_ARGS` now works in every
-    mode (members `self_()` and a non-template `NullZone::name(std::string_view)` were added).
-    With `SVKT_ENABLED=0`, a function with internal linkage used only in macros needs
-    `[[maybe_unused]]` on clang (documented).
-24. **Runtime-filtered non-zone macros still evaluate their arguments** (`SVKT_INSTANT_ARGS`,
-    `SVKT_PLOT*`, `SVKT_MESSAGE*`, `SVKT_FLOW_*` when compiled in but filtered at run time or
-    before `init()`). Skipping needs an inline runtime gate in the public header (exposing the
-    internal `g_gate` atomic) or one more out-of-line call per event. Documented in the header
-    and DESIGN 1.1 instead. Zone names and args are evaluated only for an active zone.
+    unbraced `if (c) SVKT_ZONE(...);` and two zone macros on one line, which were never valid
+    enabled, still do not compile. With the chainable macros (decision 33) the chained calls of a
+    disabled zone sit in the never-evaluated operand of a conditional, those of the statement
+    macros in a never-taken `else` branch: nothing is evaluated either. With `SVKT_ENABLED=0`, a
+    function with internal linkage used only in macros needs `[[maybe_unused]]` on clang
+    (documented).
+24. **Runtime-filtered macros still evaluate their arguments** (instants, plots, messages,
+    flows, and since decision 33 also the chained calls of a zone: when compiled in but filtered
+    at run time or before `init()`). Skipping needs an inline runtime gate in the public header
+    (exposing the internal `g_gate` atomic) or one more out-of-line call per event. Documented in
+    the header and DESIGN 1.1 instead. A zone's chained items are encoded only for an active zone;
+    an invocable `.name([&]{ ... })` is called only for an active zone (the replacement of the
+    lazy names of the old `SVKT_ZONE_DYN` / `SVKT_ZONE_ARGS`).
 25. **Save semantics (LC-2, CIO-R3).** `svkt::save` / `export_chrome_json` are now `noexcept`;
     an exception returns failure and removes only a file this save created (the writer tries
     exclusive creation first; a pre-existing file, a symlink or `/dev/null` is never removed).
@@ -383,10 +386,10 @@ the alternative.
     `SVKT_FLOW_BEGIN_N` / `SVKT_FLOW_STEP_N` / `SVKT_FLOW_END_N` and `SVKT_NOTE_WAKE` were added
     2026-11-21 under names nobody is happy with (user: "I don't have a better idea about the
     names. Maybe we can discuss that again at a later time. Maybe we want to rework that
-    interface once more before I publish this."). The suffixes in use elsewhere are taken:
-    `_NAMED` names the variable (`SVKT_ZONE_NAMED`), `_L` gives the level. To look at together:
-    whether the name should be an argument of the plain macros instead, a named `note_wake` in
-    the C API, and `svkt::coro::note_wake` (function) next to `SVKT_NOTE_WAKE` (macro).
+    interface once more before I publish this."). Since decision 33 the point name is an optional
+    second argument of the plain macros (`SVKT_FLOW_STEP(id, "hop")`, a string literal); the `_N`
+    macros are gone. Still to look at together: a named `note_wake` in the C API, and
+    `svkt::coro::note_wake` (function) next to `SVKT_NOTE_WAKE` (macro).
 32. decided 2026-11-21 (user: "Default on. All the easily available metrics we get at virtually
     no additional cost should be included in the first step. The set of metrics does not need to
     be the same on windows and linux."): process metrics (DESIGN 1.11) are on by default.
@@ -395,18 +398,20 @@ the alternative.
     the viewer's "process metrics" header starts collapsed. Not done: the Python client (Linux
     via /proc and `resource.getrusage`, Windows needs ctypes), the library's own counters as
     plots (dropped events per second, pool size next to the resident set).
-33. **Replace the SVKT_* zone / instant macros with the chainable prototype (`include/svkt/next.hpp`,
-    `SVKTX_*`)?** Requested 2026-11-22 (fewer macro variants, a zone named once, no 256-byte
-    buffer in every zone). One zone macro with optional constant options (`SVKTX_ZONE("x",
-    svkt::Level::Detail, svkt::Color{..})`) and chained `.args()` / `.name()` / `.flow_*()` /
-    `.severity()` replaces `_L`, `_C`, `_DYN`, `_NAMED`, `_ARGS`; instants likewise. The payload is
-    sized at compile time from the chained arguments (runtime strings: a 256-byte budget per call,
-    `.args<B>()` for more). Measured faster than the SVKT_* macros or equal on all three Linux
-    compilers and MSVC (change log 2026-11-22). Open: migrate the call sites, the
-    names (`SVKTX_` is a placeholder), messages / plots / flows / async zones (not prototyped),
-    `SVKTX_ZONE_VAR` for late args (names the zone twice, fixed 128 bytes), Debug-build and
-    compile-time cost (not measured). Behaviour changes: a zone begins after its chained arguments are
-    evaluated; a level-stripped zone still evaluates them (SVKT_ENABLED=0 does not).
+33. decided 2026-11-22 (user, after the prototype: "This looks good, doesn't it? Could you please
+    try the full migration?"): the SVKT_* macros are the chainable ones (change log 2026-11-22, "the
+    chainable macros"). About 60 macros became 17: one zone / instant macro with optional constant
+    options (`SVKT_ZONE("x", svkt::Level::Detail, svkt::Color{..})`) and chained `.args()` /
+    `.name()` / `.flow_*()` / `.severity()` replace `_L`, `_C`, `_DYN`, `_NAMED_L/_DYN`, `_ARGS`;
+    messages take one options argument (`SVKT_MESSAGE(svkt::Severity::Warning, text)`); plots a
+    chained runtime name; flows an optional point name. Chosen without asking, open to change:
+    `SVKT_ZONE_NAMED` stays the name of the zone variable for late args (256-byte buffer, as before);
+    the string budget of 256 bytes per chained call; message severities are constants (run-time:
+    C API); `SVKT_THREAD_NAME` removed (`svkt::set_thread_name`); the classes `svkt::Zone` /
+    `svkt::ZoneEx` removed. Behaviour changes: a zone begins after its chained arguments are
+    evaluated; a level-stripped zone still evaluates them (SVKT_ENABLED=0 does not; stripped
+    instants / messages / plots / flows / async zones do not either). Not measured: Debug-build
+    and compile-time cost.
 
 ## 3. How to run things
 
@@ -543,6 +548,15 @@ host, 5 interleaved runs, minimum / median ns): static zone 21.9 / 22.3, named z
 runs against the pre-round-6 header (API-2 guard): all five single-thread lines within +-1.5 ns,
 no consistent change (dyn-named zone + 2 args 52.0 -> 51.3 ns).
 
+After the chainable macros (decision 33, 2026-11-22; one `svkt_bench --quick` run each, Windows MSVC
+19.52 with a browser open (~25% load), Docker g++ 13.3 with PERF=1 on an otherwise idle machine):
+static zone 24.3 / 22.2 ns, zone + 2 numeric args (chain) 27.9 / 27.2, zone + 1 std::string arg
+30.8 / 35.9, `SVKT_ZONE_NAMED` no args 24.5 / 23.0, `SVKT_ZONE_NAMED` + 2 args (in place) 37.2 /
+31.5, runtime-named zone + 2 args (chain) 37.1 / 36.2, instant 16.5 / 13.7, instant + 2 numeric
+args 19.0 / 16.4, plot 18.5 / 12.9, filtered zone 2.3 / 2.9; 4 writers with background demotion
+p99.99 0.89 us (Windows). The old-vs-new comparison with A/A controls is in the change log
+(prototype entry).
+
 Sanitizers:
 
 * End of round 5 (2026-11-15, uncommitted tree on top of 821682b): TSan (g++-12 + gcc-12, full
@@ -589,6 +603,41 @@ and 24 of 25 tests passed, the failure being `reader_cli_smoke`, since fixed, se
 log).
 
 ## 6. Change log, newest first
+
+### 2026-11-22: the chainable macros replace the SVKT_* macro variants (decision 33)
+
+* `include/svkt/svkt.hpp`: the prototype below (`next.hpp`, `SVKTX_*`) became the API under the
+  SVKT_* names; `next.hpp` and its comparison bench are gone. 17 macros: `SVKT_ZONE`,
+  `SVKT_FUNCTION`, `SVKT_FIBER_ZONE`, `SVKT_ZONE_NAMED`, `SVKT_FIBER_ZONE_NAMED`, `SVKT_INSTANT`,
+  `SVKT_WARN`, `SVKT_ERROR`, `SVKT_MESSAGE`, `SVKT_MESSAGEF`, `SVKT_PLOT`, `SVKT_FRAME`,
+  `SVKT_FLOW_BEGIN/STEP/END`, `SVKT_ASYNC_BEGIN` (+ `SVKT_NOTE_WAKE` in coro.hpp). Options are
+  constant `svkt::Level` / `svkt::Color` / `svkt::Severity` values, as extra macro arguments or
+  combined with `|`. Not prototyped before, designed in the same style: messages (one options
+  argument first, printf format checking kept), plots (`.name(runtime_name)`), flows (optional
+  literal point name as second argument; the `_N` macros' argument order was name first),
+  `SVKT_ASYNC_BEGIN(az, "group"[, options])` with chained calls on the `AsyncZone` (a fixed
+  256-byte buffer as before). Instants, plots and async zones are single statements (`if
+  constexpr` with the location in the init-statement).
+* Removed: `svkt::Zone`, `svkt::ZoneEx`, the `_L` / `_C` / `_DYN` / `_ARGS` / `_SEV` /
+  `WARN_MESSAGE` / `_N` variants, `SVKT_THREAD_NAME`. Kept internally for the C API and coro.hpp:
+  `detail::Payload`, the `pl_*` encoders, `zone_end_payload`, `instant` / `instant_sev`.
+* Found during the migration and fixed in the header: statement macros as the body of an unbraced
+  `if` without `else` warned on g++ / clang (-Wdangling-else, `if constexpr ... else` form; a `switch
+  (0) case 0: default:` wrapper silenced clang but not g++): instants, plots and async zones are now a
+  range-for over `detail::Once<on>` (one element or none), with the location in its init-statement;
+  braced runtime names (`.name({buf})`, API-R5) needed non-template `name(std::string_view)` overloads.
+* Call sites: all tests (test_api, test_disabled, test_compile_levels, macro_patterns.inc rewritten
+  for the new evaluation rules: chained calls of a stripped zone are evaluated, invocable names are
+  lazy), examples (traces compared before / after: same names, arg keys and types), bench (new
+  cases: chain with 2 numeric args, std::string arg, instant + 2 args), soak, stress. Tests that
+  recorded at a run-time-chosen location use `svkt_test::instant_args` (test_common.hpp) /
+  `emit_i` (stress.cpp) instead of the removed `detail::instant_args`.
+* Checked: Windows MSVC 19.52, full tree with soak and stress: 0 warnings outside `_deps`, ctest
+  29/29, perf gates 4/4; the header and chain tests with MSVC 19.38 (VS 2022); Docker CI g++ 13,
+  g++ 14, clang 18: warning-free, ctest 28/28, Python 142 tests OK, viewer selftest, `CI OK`, and g++
+  13 with PERF=1 (perf gates 4/4, Python perf gates, benchmark); ASan + UBSan (g++ 13) on the chain,
+  api, unit, tier, coro and server tests: 0 reports. Benchmark numbers: section 5. Not run: the
+  soak and stress harnesses (built only), TSan, Debug-build and compile-time cost.
 
 ### 2026-11-22: prototype of a chainable zone / instant API (`include/svkt/next.hpp`, decision 33)
 

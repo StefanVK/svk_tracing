@@ -130,22 +130,21 @@ void camera_main(int cam, Queue<Image>& work) {
         img.camera = cam;
         img.exposure_us = std::max(100.0, exposure(rng));
         {
-            SVKT_ZONE_NAMED(z, "acquire");
-            z.arg("camera", cam).arg("image_id", img.id).arg("exposure_us", img.exposure_us);
+            SVKT_ZONE("acquire").args("camera", cam, "image_id", img.id, "exposure_us", img.exposure_us);
             {
-                SVKT_ZONE_L("sensor readout", svkt::Level::Detail);
+                SVKT_ZONE("sensor readout", svkt::Level::Detail);
                 busy_us(250);
             }
             {
-                SVKT_ZONE_L("debayer", svkt::Level::Detail);
+                SVKT_ZONE("debayer", svkt::Level::Detail);
                 busy_us(180);
             }
             img.acquired = Clock::now();
             {
                 SVKT_ZONE_NAMED(e, "enqueue");
                 // Begin the flow only once the hand-off succeeded: a dropped image would leave an
-                // arrow that ends nowhere. (Zone payloads are written at zone end, so recording the
-                // begin after the push is fine.)
+                // arrow that ends nowhere. (A named zone's args and flows are recorded with the zone's
+                // end, so adding the begin after the push is fine.)
                 img.flow = svkt::new_flow_id();
                 if (work.try_push(img)) {
                     e.flow_begin(img.flow);
@@ -169,17 +168,17 @@ void worker_main(int idx, Queue<Image>& work, Queue<Result>& out) {
     while (work.pop(img)) {
         Result r;
         r.img = img;
-        SVKT_ZONE_NAMED(z, "process");
-        z.flow_step(img.flow).arg("image_id", img.id).arg("camera", img.camera);
+        SVKT_ZONE("process").flow_step(img.flow).args("image_id", img.id, "camera", img.camera);
         {
-            SVKT_ZONE_L("preprocess", svkt::Level::Detail);
+            SVKT_ZONE("preprocess", svkt::Level::Detail);
             busy_us(400 + 200 * uni(rng));
         }
         {
-            SVKT_ZONE_NAMED_DYN(d, kModels[img.camera % 4]);  // runtime name: the camera's model
+            SVKT_ZONE_NAMED(d, "");
+            d.name(kModels[img.camera % 4]);  // runtime name: the camera's model
             busy_us(1500 + 1500 * uni(rng));
             {
-                SVKT_ZONE_L("nms", svkt::Level::Detail);
+                SVKT_ZONE("nms", svkt::Level::Detail);
                 busy_us(100);
             }
             r.score = uni(rng);
@@ -187,15 +186,14 @@ void worker_main(int idx, Queue<Image>& work, Queue<Result>& out) {
             d.arg("score", r.score).arg("objects", r.objects);
         }
         if (uni(rng) < 0.01) {
-            SVKT_ZONE_NAMED_L(s, "slow path: re-inspect", svkt::Level::Important);
+            SVKT_ZONE("slow path: re-inspect", svkt::Level::Important).arg("reason", "low contrast");
             const double ms = 6 + 6 * uni(rng);
-            s.arg("reason", "low contrast");
             busy_us(ms * 1000);
             SVKT_MESSAGEF(svkt::Level::Important, "camera %d image %llu: slow inspection %.1f ms", img.camera,
                           static_cast<unsigned long long>(img.id), ms);
         }
         {
-            SVKT_ZONE_L("classify", svkt::Level::Detail);
+            SVKT_ZONE("classify", svkt::Level::Detail);
             busy_us(300);
         }
         r.reject = r.score < 0.05;
@@ -211,13 +209,12 @@ void output_main(Queue<Result>& results) {
     uint64_t count = 0;
     auto window = Clock::now();
     while (results.pop(r)) {
-        SVKT_ZONE_NAMED(z, "publish");
-        z.flow_end(r.img.flow).arg("image_id", r.img.id).arg("verdict", r.reject ? "reject" : "ok");
+        SVKT_ZONE("publish").flow_end(r.img.flow).args("image_id", r.img.id, "verdict", r.reject ? "reject" : "ok");
         const double latency_ms = std::chrono::duration<double, std::milli>(Clock::now() - r.img.acquired).count();
         SVKT_PLOT("latency ms", latency_ms);
         if (r.reject) {
-            SVKT_ZONE_NAMED_L(rj, "reject", svkt::Level::Important);
-            rj.arg("camera", r.img.camera).arg("score", r.score).arg("image_id", r.img.id);
+            SVKT_ZONE("reject", svkt::Level::Important)
+                .args("camera", r.img.camera, "score", r.score, "image_id", r.img.id);
             busy_us(50);
         }
         if (uni(rng) < 0.001) SVKT_MESSAGE(svkt::Level::Critical, "PLC handshake timeout, retrying");
@@ -257,7 +254,7 @@ int main(int argc, char** argv) {
     for (int c = 0; c < cams; ++c) threads.emplace_back(camera_main, c, std::ref(work));
 
     {
-        SVKT_ZONE_L("main loop", svkt::Level::Important);  // a long-running zone (open in live view)
+        SVKT_ZONE("main loop", svkt::Level::Important);  // a long-running zone (open in live view)
         example::run_for(o.seconds);
     }
     // cameras stop on the flag; then drain the queues

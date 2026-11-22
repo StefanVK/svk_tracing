@@ -117,89 +117,109 @@ Stats stats();
 Macros (compile to no code when `SVKT_ENABLED` is 0; `SVKT_MIN_COMPILE_LEVEL`
 strips lower-level zones at compile time; `svkt::coro::TracedPromise` compiles out
 the same way, see 1.8). Explicit API objects (`svkt::Fiber`, `svkt::FiberScope`,
-`svkt::Zone`, `svkt::AsyncZone`) and the functions stay functional when `SVKT_ENABLED` is 0. Each macro call site defines a
+`svkt::AsyncZone`) and the functions stay functional when `SVKT_ENABLED` is 0. Each macro call site defines a
 `static constinit svkt::SourceLoc` (name, function, file, line, color, level and an
 `std::atomic<uint32_t> id{0}`); the first execution registers it (slow path: short
 mutex, strings copied into a preallocated arena); afterwards one relaxed load.
 
+Options and chained calls. A macro takes constant options after its name, any number in
+any order, later ones winning: `svkt::Level` (default Normal), `svkt::Color{0xRRGGBB}` and,
+for instants and messages, `svkt::Severity`; several combine with `|`
+(`svkt::Level::Detail | svkt::Severity::Warning`). They are constant expressions because the
+level decides compile-time stripping and the site's static location holds level and color.
+Zones, instants and `SVKT_ASYNC_BEGIN` take chained calls that are part of the macro's
+statement: `.args(k, v, ...)`, `.arg(k, v)`, `.name(runtime_name)`, `.flow_begin/step/end(id)`
+and `.severity(sev)` (a run-time value is fine; the level is unchanged). A plot takes only
+`.name(runtime_name)`. Names are string literals (or `static const char` arrays): they belong
+to the site, cost nothing per event and are the fallback of a runtime name. A Warning or
+Error instant or message without a level of its own gets Level::Critical (see Severity
+below); an explicit level wins. A message's severity is a constant option; a run-time
+severity goes through the C API (`svkt_message_sev`).
+
 Argument evaluation is the same for both ways of compiling a macro out: nothing is
 evaluated. With `SVKT_ENABLED` 0 the macros name their arguments only inside a discarded
-`if constexpr (false)` statement. The arguments are still compiled, so locals used only
+`if constexpr (false)` statement or the never-evaluated operand of a conditional (the
+chained calls of a zone bind to it). The arguments are still compiled, so locals used only
 for tracing raise no unused-variable warning, but a variable declared only under
 `#if SVKT_ENABLED` cannot appear in a macro. A `co_await` / `co_yield` in an argument
 compiles and is skipped. (An unevaluated operand such as `sizeof` would reject
 `co_await` and make clang warn `-Wunevaluated-expression` about side-effecting
-arguments.) A level-stripped macro is an `if constexpr (false)` statement or a
-`NullZone`, and the runtime name / args / fiber of a stripped zone sit behind a
-constant-false condition. Zone variables are declared `[[maybe_unused]]` (clang warns
-about an unused variable of the trivially destructible `NullZone`). A function with
-internal linkage that is called only in tracing macros still needs `[[maybe_unused]]`
-for clang with `SVKT_ENABLED` 0 (`-Wunneeded-internal-declaration`; before, when the
-arguments were dropped, it was `-Wunused-function`).
-When compiled in, the runtime name of `SVKT_ZONE_DYN*` / `SVKT_ZONE_NAMED_DYN` and the
-args of `SVKT_ZONE_ARGS` are evaluated only if the zone is active: the expansion ends in
-`(zone.active() ? zone.name(n) : zone.self_())`, and `active()` is constexpr false for
-`NullZone`. A filtered zone or one before `init()` therefore does not run an expensive
-name expression, and the macro is still an expression of the zone's type, so a member
-call can be chained onto it (`SVKT_ZONE_ARGS("step", "id", i).flow_end(f);`, in every
-mode). The other macros (the fiber of `SVKT_FIBER_ZONE*`, instant args, plot values,
-message text and format args, flow ids, thread names) evaluate their arguments whenever
-they are compiled in, like function arguments; the runtime filter is applied inside the
-out-of-line call. Member calls on a named zone (`z.arg(k, v)`) always evaluate their
-arguments.
+arguments.) Zone variables are declared `[[maybe_unused]]` (clang warns about an unused
+variable of the trivially destructible `NullZone`, the stand-in whose calls are all
+no-ops). A function with internal linkage that is called only in tracing macros still needs
+`[[maybe_unused]]` for clang with `SVKT_ENABLED` 0 (`-Wunneeded-internal-declaration`;
+before, when the arguments were dropped, it was `-Wunused-function`).
 
-Zone macros name their locals after `__LINE__`, so only one zone macro fits on a source
-line (two give a redefinition error, nested ones a C4456 / `-Wshadow` warning).
-`__COUNTER__` would lift that limit but gives different local names in different
-translation units for the same inline function in a header, so the rule is documented
-next to the macros instead.
+A level-stripped macro (constant level below `SVKT_MIN_COMPILE_LEVEL`) evaluates nothing for
+instants, messages, plots, frames, flows and `SVKT_ASYNC_BEGIN` (their chained calls
+included), and not the fiber of `SVKT_FIBER_ZONE*`. The chained calls of a stripped
+`SVKT_ZONE` / `SVKT_FUNCTION` / `SVKT_FIBER_ZONE` ARE evaluated: they are function
+arguments of a `NullZone` call, nothing is recorded or encoded, like calls on a named zone.
+
+When compiled in, every argument is evaluated whenever the statement runs, like a function
+argument. The chained calls of a zone are evaluated before the zone begins (their cost is
+not inside the zone; this is a change from the former macros, where the zone began first)
+and are encoded only if the zone is active (not filtered by `set_min_level()`, library
+initialized). An expensive name (`std::format`...) goes in the invocable form of `.name()`,
+which is called only for an active zone. Member calls on a `SVKT_ZONE_NAMED` variable
+(`z.arg(k, v)`) always evaluate their arguments: guard them with `if (z.active())` or pass
+an invocable to `name()`.
+
+The zone macros and the `_NAMED` ones name their locals after `__LINE__` (`svkt_zone_<line>`,
+`svkt_fzone_<line>`, `<var>_loc`), so only one of them fits on a source line (two give a
+redefinition error, nested ones a C4456 / `-Wshadow` warning). `__COUNTER__` would lift that
+limit but gives different local names in different translation units for the same inline
+function in a header, so the rule is documented next to the macros instead. The other macros
+are single statements (safe as the body of an unbraced `if` / `else`; an instant keeps its
+source location in the init-statement of an `if constexpr`, which is also why its
+`__FUNCTION__` is the enclosing function's) and have no such limit.
 
 | Macro | Purpose |
 |-------|---------|
-| `SVKT_ZONE("name")`, `SVKT_ZONE_L("name", level)`, `SVKT_ZONE_C("name", level, 0xRRGGBB)` | static-named scoped zone (light object, no payload buffer) |
-| `SVKT_FUNCTION()`, `SVKT_FUNCTION_L(level)` | zone named after the enclosing function |
-| `SVKT_ZONE_DYN(name_sv)`, `SVKT_ZONE_DYN_L(name_sv, level)` | runtime-named zone |
-| `SVKT_ZONE_NAMED(var, "name")`, `SVKT_ZONE_NAMED_L(var, "name", level)`, `SVKT_ZONE_NAMED_DYN(var, name_sv)` | zone bound to a variable for `var.arg(k, v)`, `var.name(sv)`, `var.flow_begin/step/end(id)`, `var.severity(svkt::Severity::Error)` |
-| `SVKT_ZONE_ARGS("name", "k1", v1, "k2", v2, ...)` | zone with args at begin |
-| `SVKT_INSTANT("name")`, `SVKT_INSTANT_L`, `SVKT_INSTANT_ARGS("name", "k", v, ...)` | point event |
-| `SVKT_WARN("name")`, `SVKT_WARN_L("name", level)`, `SVKT_WARN_ARGS("name", "k", v, ...)`, `SVKT_WARN_ARGS_L("name", level, "k", v, ...)`; the same with `SVKT_ERROR` | point event with severity Warning / Error, level Critical unless given |
-| `SVKT_PLOT("name", value)`, `SVKT_PLOT_DYN(name_sv, value)` | counter sample |
-| `SVKT_MESSAGE(level, "text")`, `SVKT_MESSAGEF(level, fmt, ...)` | log message; text ≤ 1 KiB (1024 bytes; `MESSAGEF` formats into a stack buffer of that size), longer text is cut on a UTF-8 code point boundary and flagged `TRUNCATED` |
-| `SVKT_MESSAGE_SEV(level, sev, "text")`, `SVKT_MESSAGEF_SEV(level, sev, fmt, ...)`; `SVKT_WARN_MESSAGE("text")`, `SVKT_WARN_MESSAGEF(fmt, ...)`, `SVKT_ERROR_MESSAGE`, `SVKT_ERROR_MESSAGEF` | log message with a severity (`sev` may be a run-time value); the `WARN` / `ERROR` ones at level Critical |
+| `SVKT_ZONE("name"[, options])` + chained calls | scoped zone, e.g. `SVKT_ZONE("tile", svkt::Level::Detail, svkt::Color{0xff8000}).name(tile_name).args("id", id);` With no chained call it is the light zone (32 bytes, no payload) |
+| `SVKT_FUNCTION([options])` + chained calls | the same, named after the enclosing function |
+| `SVKT_ZONE_NAMED(var, "name"[, options])` | zone bound to a variable, for args that are only known later: `var.arg(k, v)`, `var.args(...)`, `var.name(sv)`, `var.flow_begin/step/end(id)`, `var.severity(svkt::Severity::Error)`; fixed 256-byte payload buffer, filled in call order, cut (`TRUNCATED`) when full |
+| `SVKT_INSTANT("name"[, options])` + chained calls | point event |
+| `SVKT_WARN("name"[, options])`, `SVKT_ERROR("name"[, options])` + chained calls | instant with severity Warning / Error, level Critical unless an option gives one |
+| `SVKT_PLOT("name", value[, options])` + `.name(runtime_name)` | counter sample |
+| `SVKT_MESSAGE(options, "text")`, `SVKT_MESSAGEF(options, fmt, ...)` | log message, e.g. `SVKT_MESSAGE(svkt::Severity::Warning, "retry")` or `svkt::Level::Detail \| svkt::Severity::Error`; text ≤ 1 KiB (1024 bytes; `MESSAGEF` formats into a stack buffer of that size), longer text is cut on a UTF-8 code point boundary and flagged `TRUNCATED`. The severity is a constant option; a run-time one goes through the C API (`svkt_message_sev`) |
 | `SVKT_FRAME("camera0")` | frame boundary on a named frame set |
-| `SVKT_FLOW_BEGIN(id)`, `SVKT_FLOW_STEP(id)`, `SVKT_FLOW_END(id)` | standalone flow point bound to the innermost zone of the current context |
-| `SVKT_FLOW_BEGIN_N("post", id)`, `SVKT_FLOW_STEP_N("name", id)`, `SVKT_FLOW_END_N("name", id)` | the same with a name for the point (a literal; shown next to the point). Names of the macros provisional |
-| `SVKT_THREAD_NAME("name")` | name the current thread |
-| `SVKT_FIBER_ZONE(fiber, "name")`, `SVKT_FIBER_ZONE_NAMED(var, fiber, "name")` | zone recorded on an explicit fiber track (coroutines; see 1.8) |
-| `SVKT_ASYNC_BEGIN(az, "group", name_sv)`, `SVKT_ASYNC_BEGIN_L(az, "group", name_sv, level)` | begins `svkt::AsyncZone az`: a zone that is not a scope (a command, request, job), ended by `az.end()` on any thread; overlapping ones of a group get rows of their own (1.8 "Async zones") |
+| `SVKT_FLOW_BEGIN(id[, "point name"])`, `SVKT_FLOW_STEP(...)`, `SVKT_FLOW_END(...)` | standalone flow point bound to the innermost zone of the current context; the optional name is a literal, shown next to the point |
+| `SVKT_FIBER_ZONE(fiber, "name"[, options])` + chained calls, `SVKT_FIBER_ZONE_NAMED(var, fiber, "name"[, options])` | zone recorded on an explicit fiber track (coroutines; see 1.8) |
+| `SVKT_ASYNC_BEGIN(az, "group"[, options])` + chained calls | begins `svkt::AsyncZone az`: a zone that is not a scope (a command, request, job), ended by `az.end()` on any thread; overlapping ones of a group get rows of their own (1.8 "Async zones"). `.name(sv)` sets the command's name |
 
-Args: `zone.arg(key, value)` — key is any string (copied into the payload; the
-server interns it), value is any integer, floating point, bool, or string-like
-(copied). Nothing in trace memory is a pointer (so unloading a plugin DLL/.so can never
+`SVKT_THREAD_NAME` is gone: a thread is named with `svkt::set_thread_name`.
+
+Args: `.arg(key, value)` / `.args(k1, v1, k2, v2, ...)` — key is any string (copied into the
+payload; the server interns it), value is any integer, enum, floating point, bool, or
+string-like (copied). Nothing in trace memory is a pointer (so unloading a plugin DLL/.so can never
 make the streamer dereference freed memory).
 
 Severity (`svkt::Severity { Info, Warning, Error }`, PROTOCOL 5.1) says what a record is; the
 level says how long it is kept. They are separate because a warning that is thrown away by
 tier demotion or a stream level filter is the record one looks for later: the `WARN` / `ERROR`
-macros therefore default to `Level::Critical`, but they keep the level argument (`_L`) and all
-level filters (`SVKT_MIN_COMPILE_LEVEL`, `set_min_level`, the stream level) apply unchanged,
+macros and `svkt::Severity` options therefore default to `Level::Critical`, but a level option
+overrides that, and all level filters (`SVKT_MIN_COMPILE_LEVEL`, `set_min_level`, the stream level) apply unchanged,
 so a frequent, unimportant warning can be given a low level. The severity is per record, not
 per source location (a `LocationDef` has no field for it, and a message site or a zone may
 report either): it is stored in the record's wire flags (bits 4–5), which demotion copies and
 the encoder passes through like `TRUNCATED`. Info is 0, so ordinary records carry and
-compute nothing: instants and messages with a severity have entry points of their own
-(`detail::instant_sev`, `message_sev`, `messagef_sev`), and the existing ones are unchanged.
-Zones get theirs with `ZoneEx::severity()` / `AsyncZone::severity()` (in the payload flags,
-written with the zone's end; a plain `Zone` has no payload). The Chrome export appends
+compute nothing: messages with a severity have entry points of their own
+(`detail::message_sev`, `messagef_sev`; the existing ones are unchanged), and an instant's
+severity travels in the flags argument of `detail::instant_x`.
+Zones get theirs with the chained `.severity()` (also `SVKT_ZONE_NAMED` variables and
+`AsyncZone`; in the payload flags, written with the zone's end; a `Severity` option on a zone
+macro is rejected at compile time by a `static_assert`). The Chrome export appends
 `,warning` / `,error` to the `cat` (PROTOCOL 9).
 
-Typical "post a task" flow:
+Typical "post a task" flow (the flow ids are known when the zone begins, so a chain does it):
 
 ```cpp
 // producer thread
-{ SVKT_ZONE_NAMED(z, "enqueue"); uint64_t fid = svkt::new_flow_id(); z.flow_begin(fid); queue.push({img, fid}); }
+uint64_t fid = svkt::new_flow_id();
+{ SVKT_ZONE("enqueue").flow_begin(fid); queue.push({img, fid}); }
 // worker thread (or another process: send fid in the IPC message)
-{ SVKT_ZONE_NAMED(z, "process"); z.flow_end(task.fid).arg("image_id", task.img.id); ... }
+{ SVKT_ZONE("process").flow_end(task.fid).arg("image_id", task.img.id); ... }
 ```
 
 ### 1.2 Shared chunk pool, threads, registry
@@ -510,7 +530,8 @@ Memory model (similar to Perfetto's shared-memory buffer / LTTng sub-buffers):
   deduplicate by (source, seq). A static zone is about 32 bytes.
 * **Payload** (runtime name, args, flows, message text) is encoded in a compact TLV
   form close to the wire encoding (strings inline, no pointers). The per-record
-  payload limit is the in-object buffer size of `ZoneEx` (see 1.4); message text up to
+  payload limit is the size of the zone's payload, fixed at compile time from its chained
+  calls or, for `SVKT_ZONE_NAMED` and `AsyncZone`, 256 bytes (see 1.4); message text up to
   1 KiB (1024 bytes, C++ client; the Python client keeps up to the protocol's 4096
   bytes). Excess is truncated and flagged `TRUNCATED`.
 
@@ -518,12 +539,48 @@ Memory model (similar to Perfetto's shared-memory buffer / LTTng sub-buffers):
 
 * Recorded **once, at scope end**, as a complete record (t_begin, t_end, depth).
   No dangling begin/end halves after chunk recycling.
-* `svkt::Zone` (static name, used by `SVKT_ZONE`, `SVKT_FUNCTION`): stores loc id,
-  t_begin, context pointer, depth — no payload buffer.
-* `svkt::ZoneEx` (used by `_NAMED`, `_DYN`, `_ARGS`): additionally a fixed inline
-  payload buffer (256 bytes, uninitialized; mark with `[[gnu::uninitialized]]` /
-  `__declspec(no_init_all)` where available). That buffer size is the per-zone
-  payload limit.
+* **One zone type, sized by the macro**: `svkt::detail::ZoneN<N>` holds the loc id,
+  t_begin, context pointer and depth plus room for `N` payload bytes (uninitialized).
+  `SVKT_ZONE` / `SVKT_FUNCTION` / `SVKT_FIBER_ZONE` compute `N` at compile time from the
+  calls chained onto them: with none it is `ZoneN<0>` (32 bytes, no payload); numbers,
+  flows and literal keys / values count exactly; the run-time strings of one call
+  (`std::string`, `string_view`, `char*`, a char buffer, a runtime name) share a budget of
+  256 bytes (`.args<1024>(...)` / `.name<B>(...)` set it for one call), filled in order
+  and cut and flagged `TRUNCATED` when it runs out. The exact-size items of a call are
+  reserved first, so a long string never pushes them out. That `N` is the per-zone
+  payload limit. A zone that needs args known only later is declared with
+  `SVKT_ZONE_NAMED` (and `SVKT_FIBER_ZONE_NAMED`): a `ZoneN<256>` whose calls write into
+  the fixed buffer in call order. `svkt::AsyncZone` also holds a 256-byte one.
+* **The chain** (`include/svkt/svkt.hpp`, `detail::Builder`, `detail::chain`). The chained
+  calls encode nothing: each returns a `Builder` that holds references to its arguments
+  (they live until the end of the macro's statement) and the payload size so far, a
+  compile-time constant. A zone macro ends in `head ->* Builder<chain::Root>{}`; `.` binds
+  tighter than `->*`, so the chain attaches to the `Builder` and `operator->*` receives the
+  whole chain. It constructs the zone once, with `N` known, begins it in place
+  (`zone_begin`) and then, only if the zone is active, encodes every item straight into the
+  zone's buffer. An inactive zone (filtered, or the library not initialized) skips the
+  encoding; the chained arguments themselves have been evaluated by then (see "Argument
+  evaluation" above), except the invocable form of `.name()`.
+  *Why this shape.* The first form of the prototype copied the zone state from one chain
+  link to the next right after `zone_begin` (16-byte loads over 8-byte stores, and extra
+  stack per link), which cost 5-20 ns per zone with args; collecting references and
+  constructing once removes all copies between links. Three compiler traps were found on the
+  way, all on the hot path: clang 18 did not inline the link constructor nor
+  `std::apply`'s `__invoke_impl` (+8..+14 ns per zone with args at -O3), so the chain
+  and its encoders are force-inlined (`SVKT_INL_`: `__forceinline` / `always_inline`) and
+  the argument pack is expanded with an index sequence instead of `std::apply`; g++ fell back
+  to fortified `__memcpy_chk` calls with run-time offsets when the encoder's cursor
+  started from the zone's own `len` field (it assumed `zone_begin(&state)` could change it),
+  so the cursor starts from a constant 0; the same happened when a literal's length
+  depended on its last byte.
+  Measured on an idle machine (MSVC 19.52 / g++ 13 / clang 18, ns, new minus the former
+  macros): static zone +0.3 / +0.1 / +0.1 (within the A/A noise), zone + 2 numeric args
+  -11.5 / -21.5 / -7.1, runtime name + 2 args -10.8 / -16.0 / -6.6, zone + 1 `std::string`
+  arg -0.5 / -5.7 / -4.1. Stack per nesting level, zone + 2 numeric args: 416 -> 160, 432 ->
+  128, 336 -> 112 bytes. (Details: STATUS.md change log 2026-11-22.)
+* **Instants** use the same chain with `InstantHead ->* Builder`, but as a single statement
+  that records right away: the payload goes into a stack buffer sized by the chain and
+  `instant_x` writes the record (no object outlives the statement).
 * **Context and depth rules**:
   * At begin the zone captures the current context (thread context, or the fiber
     context entered on this thread) and `depth = ctx->depth++`, and writes the
@@ -980,7 +1037,7 @@ exports so they never stall streaming.
   thread created, woke or completed the coroutine; that had to be guessed from timing.
   `SVKT_FLOW_*` locations have an empty name and send none.
   An application names its own points the same way, with a location of its own:
-  `SVKT_FLOW_BEGIN_N("post", id)` / `_STEP_N` / `_END_N` for flows drawn by hand, and
+  `SVKT_FLOW_BEGIN(id, "post")` / `SVKT_FLOW_STEP` / `SVKT_FLOW_END` for flows drawn by hand, and
   `SVKT_NOTE_WAKE(fiber_or_handle, "post")` for `note_wake()` (a macro because the
   static location has to live at the call site; `note_wake(x, const SourceLoc&)` is
   what it calls). Cost per event: none beyond the flow point (the name is in the
@@ -1049,11 +1106,11 @@ exports so they never stall streaming.
   ends its lifetime zone at destruction.
   Because of the leave protocol, a `note_wake()` made by an executor *inside*
   `await_suspend` binds its flow point to the thread's current zone.
-* **Async zones** (`svkt::AsyncZone`, `SVKT_ASYNC_BEGIN(az, "group", name)`; asked for to
+* **Async zones** (`svkt::AsyncZone`, `SVKT_ASYNC_BEGIN(az, "group").name(name)`; asked for to
   show commands from a client, which begin on one thread, end on another and overlap). One
-  async zone is a `Fiber` of kind `FiberKind::Async` named after the group plus one `ZoneEx`
-  at depth 0 on it, held in
-  place in the `AsyncZone` (392 bytes; begun by the macro, ended by `end()` or destruction,
+  async zone is a `Fiber` of kind `FiberKind::Async` named after the group plus one zone
+  (`ZoneN<256>`, the fixed-buffer one of `SVKT_ZONE_NAMED`) at depth 0 on it, held in
+  place in the `AsyncZone` (begun by the macro, ended by `end()` or destruction,
   begun again for the next one; not copyable or movable, since a `Fiber` is not). **Why a
   fiber per operation and not one track for the group** (e.g. the custom kind, which no
   client sends deliberately): the zones of one track must nest, and the reader moves a zone
@@ -1078,8 +1135,10 @@ exports so they never stall streaming.
   the zone's name: the open-zone stack holds only a location id (1.4), so a running async
   zone is shown under the group name, and the runtime name (a `Payload`, written with the
   Zone record at the end) replaces it when it ends; an empty runtime name keeps the group's.
-  Evaluation follows the zone macros: the `AsyncZone` expression whenever the macro is
-  compiled in (like the fiber of `SVKT_FIBER_ZONE`), the name only for an active zone; a
+  Evaluation: the `AsyncZone` expression only when the macro is compiled in (a stripped
+  level evaluates nothing, the chained calls included); the chained calls (`.name(n)`,
+  `.arg(k, v)`, ...) go to the `AsyncZone` and do nothing unless it is open (an invocable
+  name is called only then); a
   zone filtered out at run time or an inactive library leaves no fiber
   (`tests/client/test_api.cpp` "AsyncZone", `macro_patterns.inc`, `examples/commands.cpp`).
   Viewer side, one change: a fiber name counts as cut off (and the depth-0 zone's name is
@@ -2147,7 +2206,7 @@ Measured (details and conditions in README "Performance"; 12-thread desktop, TSC
 | target | Windows (MSVC) | Linux (g++, WSL2) |
 |---|---|---|
 | static zone ≤ ~25 ns | 22–23 ns (hot path force-inlined; the two `rdtsc` ≈ 19 ns on both) | 21–24 ns |
-| runtime name + 2 args ≤ ~60 ns | 51–55 ns | 42–46 ns |
+| runtime name + 2 args ≤ ~60 ns | 37 ns (MSVC 19.52, chainable macros, 2026-11-22; 51–55 ns before) | 36 ns (g++ 13.3, Docker, 2026-11-22; 42–46 ns before) |
 | chunk switch: lock-free p50 < 1 µs; worst case ≤ 50–100 µs spin + one ≤ 64 KiB copy | see README "Performance" (lock-free switch, round 5) | see README "Performance" |
 | ≥ 1 M zones/s per thread | 42 M/s (1 thread) | 42 M/s |
 | localhost streaming ≥ 1 M events/s | 7.6–10 M/s | ≈ 10 M/s |

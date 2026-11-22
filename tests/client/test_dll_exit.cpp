@@ -4,7 +4,7 @@
 // already terminated the server, save and service threads: shutdown must not wait for threads that no longer
 // exist. "free" mode: svkt::shutdown() and FreeLibrary while the process keeps running.
 //
-// In both modes the plugin holds static svkt::Fiber objects and an open svkt::Zone whose destructors run in the
+// In both modes the plugin holds static svkt::Fiber objects and an open zone object whose destructors run in the
 // DLL's teardown, after the library state was released: they must be inert (no access to the freed tables, which
 // used to end the process with 0xC0000005).
 //

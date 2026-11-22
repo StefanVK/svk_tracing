@@ -89,6 +89,11 @@ constinit svkt::SourceLoc g_lv[4] = {
     {"w3", "f", "stress.cpp", 4, 0, svkt::Level::Critical},
 };
 inline int lv_of(uint64_t i) { return (i % 64 == 0) ? 3 : (i % 16 == 0) ? 2 : (i % 4 == 0) ? 1 : 0; }
+// Instant "w<level>" with arg i: what SVKT_INSTANT(...).args("i", ...) expands to, at a site chosen at run time.
+inline void emit_i(uint64_t i) {
+    namespace d = svkt::detail;
+    d::InstantHead{&g_lv[lv_of(i)], 0}->*d::Builder<d::chain::Root>{}.args("i", static_cast<int64_t>(i));
+}
 
 // loss accounting (g_loss_test_hook)
 struct LossSet {
@@ -146,7 +151,7 @@ void pure_writer(int id) {
     uint64_t i = 0;
     std::mt19937 rng(id * 7919u);
     // first record -> attach -> register track
-    svkt::detail::instant_args(g_lv[lv_of(i)], "i", static_cast<int64_t>(i));
+    emit_i(i);
     ++i;
     WriterLog* wl = new WriterLog;
     {
@@ -169,7 +174,7 @@ void pure_writer(int id) {
                 c0 = thread_cpu_ns();
                 w0 = wall_ns();
             }
-            svkt::detail::instant_args(g_lv[lv_of(i)], "i", static_cast<int64_t>(i));
+            emit_i(i);
             if (bl) {
                 const uint64_t w1 = wall_ns(), c1 = thread_cpu_ns();
                 g_bl_meas.fetch_add(1, std::memory_order_relaxed);
@@ -207,19 +212,19 @@ void mixed_work(std::mt19937& rng, int n) {
     for (int k = 0; k < n; ++k) {
         switch (rng() % 8) {
             case 0: {
-                SVKT_ZONE_L("mz_outer", svkt::Level::Normal);
+                SVKT_ZONE("mz_outer", svkt::Level::Normal);
                 {
-                    SVKT_ZONE_L("mz_d", svkt::Level::Detail);
+                    SVKT_ZONE("mz_d", svkt::Level::Detail);
                 }
                 {
-                    SVKT_ZONE_ARGS("mz_args", "k", k, "s", "hello");
+                    SVKT_ZONE("mz_args").args("k", k, "s", "hello");
                 }
                 break;
             }
             case 1: SVKT_MESSAGEF(svkt::Level::Important, "msg %d", k); break;
             case 2: {
                 const uint64_t fid = svkt::new_flow_id();
-                SVKT_ZONE_L("mz_flow", svkt::Level::Normal);
+                SVKT_ZONE("mz_flow", svkt::Level::Normal);
                 SVKT_FLOW_BEGIN(fid);
                 SVKT_FLOW_END(fid);
                 break;
@@ -227,11 +232,11 @@ void mixed_work(std::mt19937& rng, int n) {
             case 3: SVKT_PLOT("mz_plot", static_cast<double>(k)); break;
             case 4: SVKT_FRAME("mz_frame"); break;
             case 5: {
-                SVKT_ZONE_L("mz_crit", svkt::Level::Critical);
+                SVKT_ZONE("mz_crit", svkt::Level::Critical);
                 break;
             }
             default: {
-                SVKT_ZONE_L("mz_detail", svkt::Level::Detail);
+                SVKT_ZONE("mz_detail", svkt::Level::Detail);
                 break;
             }
         }

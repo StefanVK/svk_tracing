@@ -1185,7 +1185,8 @@ void App::draw_messages_panel() {
     ImGui::SetNextItemWidth(fs * 9.5f);
     ImGui::Combo("##msg_sev", &msg_severity_, "any severity\0warnings + errors\0errors only\0");
     ImGui::SetItemTooltip(
-        "Only messages the program marked as warnings or errors (SVKT_WARN_MESSAGE, SVKT_ERROR_MESSAGE, ...).\n"
+        "Only messages the program marked as warnings or errors (SVKT_MESSAGE with svkt::Severity::Warning / Error, "
+        "...).\n"
         "They are tinted orange / red in the list and in the timeline.");
     ImGui::SameLine();
     ImGui::Checkbox("auto-scroll", &msg_autoscroll_);
@@ -1434,7 +1435,7 @@ void App::draw_find_panel() {
     ImGui::SetNextItemWidth(fs * 9.5f);
     search_now |= ImGui::Combo("##find_sev", &find_severity_, "any severity\0warnings + errors\0errors only\0");
     ImGui::SetItemTooltip(
-        "Only zones the program marked as warnings or errors (SVKT_WARN, SVKT_ERROR, ZoneEx::severity, ...).\n"
+        "Only zones the program marked as warnings or errors (SVKT_WARN, SVKT_ERROR, a zone's .severity(), ...).\n"
         "With an empty search text: all such zones.");
     if (search_now) start_find();
     const auto& hits = find_.hits();

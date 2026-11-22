@@ -104,7 +104,7 @@ std::vector<uint32_t> write_switches(int switches, int level = 3) {
     if (!t) return closed;
     uint32_t cur = t->chunk.load();
     for (int i = 0; static_cast<int>(closed.size()) < switches && i < 1000000; ++i) {
-        svkt::detail::instant_args(g_locs[level], "i", i);
+        svkt_test::instant_args(g_locs[level], "i", i);
         const uint32_t now_c = t->chunk.load();
         if (now_c != cur) {
             if (cur != kNone) closed.push_back(cur);
@@ -149,9 +149,8 @@ private:
 void exhaust_free_stack() {
     Global& g = *G();
     std::thread([&] {
-        for (int i = 0; i < 400000 && g.fl.free_count.load() != 0; ++i)
-            svkt::detail::instant_args(g_locs[i % 4], "i", i);
-        for (int i = 0; i < 20000; ++i) svkt::detail::instant_args(g_locs[i % 4], "i", i);
+        for (int i = 0; i < 400000 && g.fl.free_count.load() != 0; ++i) svkt_test::instant_args(g_locs[i % 4], "i", i);
+        for (int i = 0; i < 20000; ++i) svkt_test::instant_args(g_locs[i % 4], "i", i);
     }).join();
     REQUIRE(g.fl.free_count.load() == 0);
 }
@@ -332,7 +331,7 @@ TEST_CASE("chunk switch never waits for a descheduled pool-lock holder; failed s
     uint64_t events_during_hold = 0, drops_during_hold = 0;
     std::thread w([&] {
         ThreadSlot* t = current_slot();
-        svkt::detail::instant_args(g_locs[3], "i", -1);
+        svkt_test::instant_args(g_locs[3], "i", -1);
         phase = 1;
         while (phase.load() < 2) std::this_thread::yield();
         phase = 3;
@@ -342,7 +341,7 @@ TEST_CASE("chunk switch never waits for a descheduled pool-lock holder; failed s
         for (int i = 0;; ++i) {
             const uint64_t d0 = t->n_dropped_no_chunk.load(std::memory_order_relaxed);
             const auto a = Clock::now();
-            svkt::detail::instant_args(g_locs[i % 4], "i", i);
+            svkt_test::instant_args(g_locs[i % 4], "i", i);
             const auto b = Clock::now();
             const bool dropped = t->n_dropped_no_chunk.load(std::memory_order_relaxed) != d0;
             if (dropped) last_drop_start = a;
@@ -444,7 +443,7 @@ TEST_CASE("free stack: concurrent pop / push never hands one chunk to two thread
         });
     // Concurrently: a writer closing / opening chunks lock-free, and lock acquisitions draining.
     std::thread writer([&] {
-        for (int i = 0; !stop.load(std::memory_order_relaxed); ++i) svkt::detail::instant_args(g_locs[i % 4], "i", i);
+        for (int i = 0; !stop.load(std::memory_order_relaxed); ++i) svkt_test::instant_args(g_locs[i % 4], "i", i);
     });
     std::thread drainer([&] {
         while (!stop.load(std::memory_order_relaxed)) {
@@ -492,7 +491,7 @@ TEST_CASE("a slot naming a chunk its owner closed, that was recycled and re-open
         ta = t->ctx.track.load();
         a_slot = t->index;
         for (int i = 0; i < 20; ++i)
-            svkt::detail::instant_args(g_locs[0], "a", 1000000 + i);  // Detail: unqualified for tier 1
+            svkt_test::instant_args(g_locs[0], "a", 1000000 + i);  // Detail: unqualified for tier 1
         armed = std::this_thread::get_id();
         flush_current_thread();  // parks inside close_writing
     });
@@ -528,7 +527,7 @@ TEST_CASE("a slot naming a chunk its owner closed, that was recycled and re-open
     std::thread b([&] {
         ThreadSlot* t = current_slot();
         tb = t->ctx.track.load();
-        for (int i = 0; i < 20; ++i) svkt::detail::instant_args(g_locs[3], "b", 2000000 + i);
+        for (int i = 0; i < 20; ++i) svkt_test::instant_args(g_locs[3], "b", 2000000 + i);
         CHECK(t->chunk.load() == x);
         b_phase = 1;
         while (b_phase.load() != 2) std::this_thread::yield();
@@ -585,18 +584,18 @@ TEST_CASE("a recording signal handler inside close_writing is dropped as reentra
     g_close_test_hook.store(+[](uint32_t) {
         if (armed.load() != std::this_thread::get_id()) return;
         calls.fetch_add(1);
-        svkt::detail::instant_args(g_locs[3], "sig", 1);  // "signal handler" recording right now
+        svkt_test::instant_args(g_locs[3], "sig", 1);  // "signal handler" recording right now
     });
     uint64_t reentrant = 0;
     std::thread([&] {
         ThreadSlot* t = current_slot();
-        for (int i = 0; i < 10; ++i) svkt::detail::instant_args(g_locs[3], "i", i);
+        for (int i = 0; i < 10; ++i) svkt_test::instant_args(g_locs[3], "i", i);
         const uint64_t r0 = t->n_dropped_reentrant.load();
         armed = std::this_thread::get_id();
         flush_current_thread();
         armed = std::thread::id{};
         reentrant = t->n_dropped_reentrant.load() - r0;
-        for (int i = 0; i < 10; ++i) svkt::detail::instant_args(g_locs[3], "i", i);  // new chunk, fine
+        for (int i = 0; i < 10; ++i) svkt_test::instant_args(g_locs[3], "i", i);  // new chunk, fine
     }).join();
     g_close_test_hook.store(nullptr);
     CHECK(calls.load() == 1);
@@ -651,7 +650,7 @@ TEST_CASE("service thread: idle polling backs off, a writer that runs low needs 
     std::thread([] {
         const auto until = Clock::now() + std::chrono::milliseconds(500);
         for (int i = 0; Clock::now() < until; ++i) {
-            svkt::detail::instant_args(g_locs[i % 4], "i", i);
+            svkt_test::instant_args(g_locs[i % 4], "i", i);
             if ((i & 63) == 0) std::this_thread::sleep_for(std::chrono::microseconds(50));
         }
     }).join();
@@ -695,7 +694,7 @@ TEST_CASE("by default a thread's first event waits for a busy pool lock and is r
         LockHolder hold(g, 5000);
         w = std::thread([&] {
             started = true;
-            svkt::detail::instant_args(g_locs[3], "first", 1);
+            svkt_test::instant_args(g_locs[3], "first", 1);
             if (ThreadSlot* t = current_slot()) idx = t->index;  // attached by the event
             done = true;
         });
@@ -727,7 +726,7 @@ TEST_CASE("~Fiber on a thread without a slot never parks on a busy pool lock, al
     REQUIRE_FALSE(g_attach_never_waits.load());
     auto f = std::make_unique<svkt::Fiber>("pool-fiber");
     REQUIRE(svkt::detail::fiber_enter(*f));
-    svkt::detail::instant_args(g_locs[3], "in fiber", 1);  // a record: ~Fiber writes a FiberEnd
+    svkt_test::instant_args(g_locs[3], "in fiber", 1);  // a record: ~Fiber writes a FiberEnd
     svkt::detail::fiber_leave();
     const uint64_t lost0 = g.fiber_meta_lost.load();
     const uint64_t parks0 = g.mu.parks();
@@ -765,14 +764,14 @@ TEST_CASE("g_attach_never_waits: inside the attach backoff each event tries once
     bool attached_first = true, attached_second = false;
     g.mu.lock();
     std::thread w([&] {
-        svkt::detail::instant_args(g_locs[3], "first", 1);  // spins 50 us, fails: 200 us backoff
+        svkt_test::instant_args(g_locs[3], "first", 1);  // spins 50 us, fails: 200 us backoff
         attached_first = g.active_threads.load() > threads0;
         phase = 1;
         while (phase.load() != 2) {
         }
         // Inside the backoff window (unless this thread was descheduled for 200 us): one try, which
         // finds the lock free and attaches. Before: the event was dropped without a try.
-        svkt::detail::instant_args(g_locs[3], "second", 2);
+        svkt_test::instant_args(g_locs[3], "second", 2);
         attached_second = g.active_threads.load() > threads0;
     });
     while (phase.load() != 1) {
@@ -808,7 +807,7 @@ TEST_CASE("a thread's first event never parks on a busy pool lock: dropped and c
         w = std::thread([&] {
             for (; during < 50; ++during) {
                 const auto a = Clock::now();
-                svkt::detail::instant_args(g_locs[3], "first", during);
+                svkt_test::instant_args(g_locs[3], "first", during);
                 max_us = std::max(max_us, std::chrono::duration<double, std::micro>(Clock::now() - a).count());
                 const auto until = Clock::now() + std::chrono::microseconds(20);
                 while (Clock::now() < until) {
@@ -819,10 +818,10 @@ TEST_CASE("a thread's first event never parks on a busy pool lock: dropped and c
             // After the release: attaches once its backoff (<= 2 ms) has expired.
             const auto t0 = Clock::now();
             while (!attached && ms_since(t0) < 2000) {
-                svkt::detail::instant_args(g_locs[3], "after", after++);
+                svkt_test::instant_args(g_locs[3], "after", after++);
                 attached = g.active_threads.load() > threads0;
             }
-            for (int i = 0; i < 10; ++i) svkt::detail::instant_args(g_locs[3], "attached", i);
+            for (int i = 0; i < 10; ++i) svkt_test::instant_args(g_locs[3], "attached", i);
             phase = 3;
             while (phase.load() != 4) std::this_thread::yield();
         });
@@ -941,10 +940,10 @@ TEST_CASE("a thread exiting while the pool lock is held returns at once; the nex
         ThreadSlot* t = current_slot();  // attach before the hold
         idx = t->index;
         track = t->ctx.track.load();
-        for (int i = 0; i < 100; ++i) svkt::detail::instant_args(g_locs[3], "x", i);
+        for (int i = 0; i < 100; ++i) svkt_test::instant_args(g_locs[3], "x", i);
         phase = 1;
         while (phase.load() != 2) std::this_thread::yield();
-        for (int i = 0; i < 10; ++i) svkt::detail::instant_args(g_locs[3], "y", i);
+        for (int i = 0; i < 10; ++i) svkt_test::instant_args(g_locs[3], "y", i);
         svkt::set_thread_name("exiting-d");  // deferred (lock held): handed off with the slot
         last_seq = t->seq;
         phase = 3;
@@ -1004,7 +1003,7 @@ TEST_CASE("shutdown / init cycles: the service stops promptly every time, no bus
         worst_ms = std::max(worst_ms, ms_since(t0));
         CHECK_FALSE(g.svc.running.load());
         REQUIRE(svkt::init(pool_config()));
-        svkt::detail::instant_args(g_locs[3], "cycle", i);
+        svkt_test::instant_args(g_locs[3], "cycle", i);
     }
     MESSAGE("slowest shutdown: " << worst_ms << " ms");
     SVKT_PERF_CHECK(worst_ms < 50.0);

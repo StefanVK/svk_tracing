@@ -97,7 +97,7 @@ TEST_CASE("demotion with the service paused: app thread recycles, tiers hold qua
     std::thread t([&] {
         svkt::set_thread_name("tier-writer");
         my_track = current_slot()->ctx.track.load();
-        for (int i = 0; i < kEvents; ++i) svkt::detail::instant_args(g_locs[i % 4], "i", i);
+        for (int i = 0; i < kEvents; ++i) svkt_test::instant_args(g_locs[i % 4], "i", i);
     });
     t.join();
     service_run_once();
@@ -196,12 +196,11 @@ TEST_CASE("concurrent writers + background demotion + saves keep budgets and val
         ts.emplace_back([&, t] {
             int64_t i = 0;
             while (!stop.load(std::memory_order_relaxed)) {
-                SVKT_ZONE_L("cw_outer", svkt::Level::Important);
+                SVKT_ZONE("cw_outer", svkt::Level::Important);
                 for (int k = 0; k < 8; ++k) {
-                    SVKT_ZONE_NAMED_L(z, "cw_inner", svkt::Level::Detail);
-                    z.arg("t", t).arg("i", i++);
+                    SVKT_ZONE("cw_inner", svkt::Level::Detail).arg("t", t).arg("i", i++);
                 }
-                SVKT_INSTANT_L("cw_normal", svkt::Level::Normal);
+                SVKT_INSTANT("cw_normal", svkt::Level::Normal);
             }
         });
     }
@@ -250,7 +249,7 @@ TEST_CASE("all-qualifying chunks move whole to the next tier (no copy) and stay 
     constexpr int kEvents = 6000;
     std::thread t([&] {
         my_track = current_slot()->ctx.track.load();
-        for (int i = 0; i < kEvents; ++i) svkt::detail::instant_args(g_locs[1], "i", i);  // Normal only
+        for (int i = 0; i < kEvents; ++i) svkt_test::instant_args(g_locs[1], "i", i);  // Normal only
     });
     t.join();
     service_run_once();
@@ -302,7 +301,7 @@ TEST_CASE("application threads never block on tier mutexes (overload fallback dr
     for (uint32_t k = 1; k < g.ntiers; ++k) g.tiers[k].mu.lock();
     std::atomic<bool> finished{false};
     std::thread t([&] {
-        for (int i = 0; i < 20000; ++i) svkt::detail::instant_args(g_locs[i % 4], "i", i);
+        for (int i = 0; i < 20000; ++i) svkt_test::instant_args(g_locs[i % 4], "i", i);
         finished.store(true);
     });
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
@@ -331,7 +330,7 @@ TEST_CASE("sparse chunks of short-lived threads are compacted into the next tier
     constexpr int64_t kBase = 7000000;
     for (int i = 0; i < kThreads; ++i) {
         // one Normal record per thread: its chunk is closed (nearly empty) when the thread exits
-        std::thread([i] { svkt::detail::instant_args(g_locs[1], "i", kBase + i); }).join();
+        std::thread([i] { svkt_test::instant_args(g_locs[1], "i", kBase + i); }).join();
     }
     service_run_once();
     Snapshot s;
@@ -393,7 +392,7 @@ TEST_CASE("an empty chunk pinned by a reader is never freed or reused by its exi
     // Other threads attach and record (each takes a free chunk; LIFO would hand out the pinned one).
     for (int i = 0; i < 4; ++i) {
         std::thread([] {
-            for (int k = 0; k < 10; ++k) svkt::detail::instant_args(g_locs[3], "i", k);
+            for (int k = 0; k < 10; ++k) svkt_test::instant_args(g_locs[3], "i", k);
         }).join();
     }
     // The rest of copy_chunk(): the pinned chunk still holds nothing.
@@ -429,7 +428,7 @@ TEST_CASE("snapshots under concurrent demotion have no silent holes inside the r
     static constinit svkt::SourceLoc warm{"warm", "f", "test_tiers.cpp", 10, 0, svkt::Level::Normal};
     std::thread w([&] {
         {
-            svkt::Zone z(warm);
+            svkt::detail::ZoneN<0> z(warm);
         }  // seq 1 (Normal); then Detail = even, Normal = odd seqs
         wtrack = current_track();
         while (!stop.load(std::memory_order_relaxed)) {
@@ -437,10 +436,10 @@ TEST_CASE("snapshots under concurrent demotion have no silent holes inside the r
             const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(period_us.load());
             for (int i = 0; i < 16; ++i) {
                 {
-                    svkt::Zone z(g_locs[0]);
+                    svkt::detail::ZoneN<0> z(g_locs[0]);
                 }
                 {
-                    svkt::Zone z(g_locs[1]);
+                    svkt::detail::ZoneN<0> z(g_locs[1]);
                 }
             }
             while (std::chrono::steady_clock::now() < until) {
@@ -527,7 +526,7 @@ TEST_CASE("a pinned FIFO head is demoted at once (no wait under the tier mutex) 
     Global& g = *G();
     // Mixed Detail/Normal chunks in tier 0: recycling one copies its Normal records to tier 1.
     std::thread([] {
-        for (int i = 0; i < 3000; ++i) svkt::detail::instant_args(g_locs[i % 2], "i", i);
+        for (int i = 0; i < 3000; ++i) svkt_test::instant_args(g_locs[i % 2], "i", i);
     }).join();
     uint32_t head;
     uint32_t gen;
@@ -593,7 +592,7 @@ TEST_CASE("TierCoverage never claims history that aged out of the last tier, and
     uint64_t w0 = 0;
     std::thread([&] {
         w0 = current_track();
-        for (int i = 0; i < 3000; ++i) svkt::detail::instant_args(g_locs[i % 4], "i", i);
+        for (int i = 0; i < 3000; ++i) svkt_test::instant_args(g_locs[i % 4], "i", i);
         w0 = current_track();
     }).join();
     REQUIRE(w0 != 0);
@@ -605,7 +604,7 @@ TEST_CASE("TierCoverage never claims history that aged out of the last tier, and
     };
     Snapshot s;
     for (int round = 0; round < 200; ++round) {
-        for (int i = 0; i < 5000; ++i) svkt::detail::instant_args(g_locs[i % 4], "i", i);
+        for (int i = 0; i < 5000; ++i) svkt_test::instant_args(g_locs[i % 4], "i", i);
         REQUIRE(take_snapshot(s));
         if (w0_records(s) == 0) break;
     }
@@ -642,7 +641,7 @@ TEST_CASE("TierCoverage stays consistent with the copied data when demotion runs
         svkt::set_thread_name("cov-skew-writer");
         (void)current_slot();  // attach
         w = current_track();
-        for (int i = 0; i < 20000; ++i) svkt::detail::instant_args(g_locs[i % 4], "i", i);
+        for (int i = 0; i < 20000; ++i) svkt_test::instant_args(g_locs[i % 4], "i", i);
     }).join();
     REQUIRE(w != 0);
     service_run_once();  // every tier within budget; the writer's newest chunks are in tier 0
@@ -652,7 +651,7 @@ TEST_CASE("TierCoverage stays consistent with the copied data when demotion runs
         // Another thread records enough to push tier 0 over budget; maintenance then demotes the
         // oldest tier-0 chunks (the writer's) into tier 1, discarding their Detail records.
         std::thread([] {
-            for (int i = 0; i < 500; ++i) svkt::detail::instant_args(g_locs[i % 4], "i", i);
+            for (int i = 0; i < 500; ++i) svkt_test::instant_args(g_locs[i % 4], "i", i);
         }).join();
         service_run_once();
         hook_runs.fetch_add(1);
@@ -716,7 +715,7 @@ Written write_bracketed(int n, int64_t base, int batch, Fn&& every_batch) {
             if (i && i % batch == 0) every_batch(w, static_cast<size_t>(i));
             const uint64_t d0 = t->n_dropped_no_chunk.load();
             const uint64_t a = svkt::now_ticks();
-            svkt::detail::instant_args(g_locs[i % 4], "i", base + i);
+            svkt_test::instant_args(g_locs[i % 4], "i", base + i);
             const uint64_t b = svkt::now_ticks();
             w.when[static_cast<size_t>(i)] = {a, b};
             w.dropped[static_cast<size_t>(i)] = t->n_dropped_no_chunk.load() != d0;
@@ -887,7 +886,7 @@ struct RecycledWriting {
         const size_t i = next++;
         const uint64_t d0 = t->n_dropped_no_chunk.load();
         const uint64_t ta = svkt::now_ticks();
-        svkt::detail::instant_args(g_locs[i % 4], "i", kBase + static_cast<int64_t>(i));
+        svkt_test::instant_args(g_locs[i % 4], "i", kBase + static_cast<int64_t>(i));
         w.when[i] = {ta, svkt::now_ticks()};
         w.dropped[i] = t->n_dropped_no_chunk.load() != d0;
     }
@@ -1001,7 +1000,7 @@ struct ListedWriting {
         const size_t i = next++;
         const uint64_t d0 = t->n_dropped_no_chunk.load();
         const uint64_t ta = svkt::now_ticks();
-        svkt::detail::instant_args(g_locs[i % 4], "i", kBase + static_cast<int64_t>(i));
+        svkt_test::instant_args(g_locs[i % 4], "i", kBase + static_cast<int64_t>(i));
         w.when[i] = {ta, svkt::now_ticks()};
         w.dropped[i] = t->n_dropped_no_chunk.load() != d0;
     }
@@ -1147,7 +1146,7 @@ struct Scripted {
         const size_t i = next++;
         const uint64_t d0 = t->n_dropped_no_chunk.load();
         const uint64_t ta = svkt::now_ticks();
-        svkt::detail::instant_args(g_locs[i % 4], "i", base + static_cast<int64_t>(i));
+        svkt_test::instant_args(g_locs[i % 4], "i", base + static_cast<int64_t>(i));
         w.when[i] = {ta, svkt::now_ticks()};
         w.dropped[i] = t->n_dropped_no_chunk.load() != d0;
     }
@@ -1352,9 +1351,9 @@ TEST_CASE("severity survives demotion: warnings and errors (Critical by default)
         svkt::set_thread_name("severity-writer");
         my_track = current_slot()->ctx.track.load();
         for (int i = 0; i < kEvents; ++i) {
-            if (i % 10 == 0) SVKT_ERROR_ARGS("tier_error", "i", i);
-            else if (i % 10 == 5) SVKT_WARN_ARGS("tier_warn", "i", i);
-            else svkt::detail::instant_args(g_locs[0], "i", i);  // Detail, Info
+            if (i % 10 == 0) SVKT_ERROR("tier_error").args("i", i);
+            else if (i % 10 == 5) SVKT_WARN("tier_warn").args("i", i);
+            else svkt_test::instant_args(g_locs[0], "i", i);  // Detail, Info
             if (i % 500 == 499) std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
     });

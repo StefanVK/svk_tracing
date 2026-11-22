@@ -72,6 +72,15 @@ std::vector<rec::Item> items(const Payload& p) {
 
 enum class Color : uint16_t { Red = 7 };
 
+// One arg through the checked encoder of the macros (enc::arg: named zones, runtime strings), into a Payload.
+template <class K, class V>
+void pl_arg(Payload& p, const K& key, const V& v) {
+    enc::Sink s{p.buf, p.len, p.flags};
+    enc::arg(s, kZonePayloadBytes, std::string_view(key), v);
+    p.len = static_cast<uint16_t>(s.len);
+    p.flags = s.flags;
+}
+
 }  // namespace
 
 TEST_CASE("payload round trip: name, flows, all arg types") {
@@ -362,8 +371,14 @@ TEST_CASE("API before init is safe") {
     {
         SVKT_ZONE("before init");
         SVKT_ZONE_NAMED(z, "named");
-        z.arg("x", 1);
+        z.arg("x", 1).name(std::string("dyn"));
+        SVKT_ZONE("chained").args("x", 1, "s", std::string("abc")).name([] { return "lazy"; }).flow_begin(5);
         SVKT_INSTANT("i");
+        SVKT_ERROR("e").args("k", 2).flow_step(5);
+        svkt::AsyncZone az;
+        SVKT_ASYNC_BEGIN(az, "async").name(std::string("cmd")).arg("id", 3);
+        CHECK_FALSE(az.active());
+        az.end();
         SVKT_PLOT("p", 1);
         SVKT_MESSAGEF(svkt::Level::Critical, "m %d", 1);
         svkt::Fiber f("f");

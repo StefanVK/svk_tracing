@@ -201,7 +201,7 @@ TEST_CASE("FiberEnd: none without records; its level is the highest level record
         svkt::Fiber f("entered, detail zones");
         t = f.track_id();
         svkt::FiberScope in(f);
-        SVKT_ZONE_L("fm_det_in", svkt::Level::Detail);
+        SVKT_ZONE("fm_det_in", svkt::Level::Detail);
     }
     CHECK(end_level(t) == 1);  // its FiberSlice is Normal
     {
@@ -215,7 +215,7 @@ TEST_CASE("FiberEnd: none without records; its level is the highest level record
         svkt::Fiber f("owned important zone");
         t = f.track_id();
         svkt::FiberScope in(f);
-        SVKT_ZONE_L("fm_imp_in", svkt::Level::Important);
+        SVKT_ZONE("fm_imp_in", svkt::Level::Important);
     }
     CHECK(end_level(t) == 2);
     {
@@ -233,7 +233,7 @@ TEST_CASE("FiberEnd: none without records; its level is the highest level record
         svkt::Fiber f("critical instant");
         t = f.track_id();
         svkt::FiberScope in(f);
-        SVKT_INSTANT_L("fm_crit_in", svkt::Level::Critical);
+        SVKT_INSTANT("fm_crit_in", svkt::Level::Critical);
     }
     CHECK(end_level(t) == 3);
     {
@@ -430,7 +430,7 @@ TEST_CASE("tiers: FiberEnd follows the fiber's records into the long-term tier, 
             for (int i = 0; i < 20; ++i) {
                 SVKT_ZONE("fm_tier_normal");
             }
-            SVKT_ZONE_L("fm_tier_important", svkt::Level::Important);
+            SVKT_ZONE("fm_tier_important", svkt::Level::Important);
         }
         {
             svkt::Fiber f("normal only fiber");

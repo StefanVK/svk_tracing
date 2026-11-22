@@ -157,7 +157,7 @@ private:
                 fn = std::move(q_.front());
                 q_.pop_front();
             }
-            SVKT_ZONE_L("run task", svkt::Level::Detail);
+            SVKT_ZONE("run task", svkt::Level::Detail);
             fn();
         }
     }
@@ -263,8 +263,7 @@ struct Spawn {
 };
 
 Task<int> db_query(Scheduler& s, int key) {
-    SVKT_ZONE_NAMED(z, "db query");
-    z.arg("key", key);
+    SVKT_ZONE("db query").arg("key", key);
     busy_us(5);
     co_await s.sleep(std::chrono::microseconds(1000 + (key % 5) * 1000));
     if (key % 97 == 0) throw std::runtime_error("db timeout");
@@ -291,8 +290,7 @@ Task<int> session(Scheduler& s, int id, int rounds, unsigned seed) {
     for (int r = 0; r < rounds; ++r) {
         co_await s.sleep(std::chrono::microseconds(sl(rng)));
         {
-            SVKT_ZONE_NAMED(z, "rx");
-            z.arg("round", r).arg("bytes", 100 + r * 10);
+            SVKT_ZONE("rx").args("round", r, "bytes", 100 + r * 10);
             {
                 SVKT_ZONE("parse");
                 busy_us(2);
@@ -306,7 +304,7 @@ Task<int> session(Scheduler& s, int id, int rounds, unsigned seed) {
             }
         }
         if (id % 10 == 0 && r == rounds - 1) {
-            SVKT_ZONE_L("commit", svkt::Level::Important);
+            SVKT_ZONE("commit", svkt::Level::Important);
             busy_us(2);
         }
         if (r % 6 == 5) co_await s.schedule();
@@ -351,8 +349,7 @@ private:
         bool more = false;
         {
             svkt::FiberScope scope(fiber_);
-            SVKT_ZONE_NAMED(z, "read message");
-            z.arg("message", messages_);
+            SVKT_ZONE("read message").arg("message", messages_);
             busy_us(2);
             more = ++messages_ < 4;
             if (more) svkt::coro::note_wake(fiber_);
@@ -499,15 +496,15 @@ int main(int argc, char** argv) {
             svkt::set_thread_name("camera " + std::to_string(c));
             uint64_t n = 0;
             while (!stop.load()) {
-                SVKT_ZONE_L("frame", svkt::Level::Important);
+                SVKT_ZONE("frame", svkt::Level::Important);
                 for (int i = 0; i < 20; ++i) {
-                    SVKT_ZONE_L("tile", svkt::Level::Detail);
+                    SVKT_ZONE("tile", svkt::Level::Detail);
                     for (int j = 0; j < 4; ++j) {
-                        SVKT_ZONE_L("kernel", svkt::Level::Detail);
+                        SVKT_ZONE("kernel", svkt::Level::Detail);
                     }
                 }
                 {
-                    SVKT_ZONE_L("stage", svkt::Level::Normal);
+                    SVKT_ZONE("stage", svkt::Level::Normal);
                 }
                 if (++n % 4 == 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }

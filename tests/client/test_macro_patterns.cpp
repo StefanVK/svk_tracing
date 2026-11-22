@@ -8,9 +8,16 @@
 
 static_assert(SVKT_ENABLED && SVKT_MIN_COMPILE_LEVEL == 0, "test TU must compile every macro in");
 
-TEST_CASE("macro patterns: enabled (chaining, braced names, co_await, side effects, fiber)") {
+TEST_CASE("macro patterns: enabled (chaining, co_await, side effects, fiber, evaluation rules)") {
     const svkt::Level prev = svkt::min_level();
     svkt::set_min_level(svkt::Level::Detail);
-    patterns::run_and_check(true, svkt::is_active());
+    patterns::run_and_check(patterns::Build::Enabled, svkt::is_active());
+    svkt::set_min_level(prev);
+}
+
+TEST_CASE("macro patterns: enabled, filtered at run time (arguments evaluated, invocable names not called)") {
+    const svkt::Level prev = svkt::min_level();
+    svkt::set_min_level(svkt::Level::Critical);
+    patterns::run_and_check(patterns::Build::Enabled, false);
     svkt::set_min_level(prev);
 }

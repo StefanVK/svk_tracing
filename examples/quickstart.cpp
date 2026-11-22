@@ -37,12 +37,11 @@ void camera(int seconds) {
     svkt::set_thread_name("camera");
     const auto t_end = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
     for (uint32_t frame = 0; std::chrono::steady_clock::now() < t_end && !example::stop_flag(); ++frame) {
-        SVKT_FRAME("camera0");          // frame boundary on the "camera0" frame set
-        SVKT_ZONE_NAMED(z, "acquire");  // zone bound to a variable: args, flows, rename
+        SVKT_FRAME("camera0");  // frame boundary on the "camera0" frame set
         const uint64_t fid = svkt::new_flow_id();
-        z.arg("frame", frame).arg("exposure_us", 800.0).flow_begin(fid);  // arrow starts here
+        SVKT_ZONE("acquire").args("frame", frame, "exposure_us", 800.0).flow_begin(fid);  // args; arrow starts here
         {
-            SVKT_ZONE_L("sensor readout", svkt::Level::Detail);  // Detail: kept only in the short-term tier
+            SVKT_ZONE("sensor readout", svkt::Level::Detail);  // Detail: kept only in the short-term tier
             spin_us(300);
         }
         {
@@ -71,19 +70,18 @@ void worker(int index) {
             t = g_queue.front();
             g_queue.pop_front();
         }
-        SVKT_ZONE_NAMED(z, "process frame");
-        z.flow_end(t.flow).arg("frame", t.frame).arg("worker", index);  // arrow ends here (any thread/process)
+        SVKT_ZONE("process frame").flow_end(t.flow).args("frame", t.frame, "worker", index);  // arrow ends here
         {
             SVKT_ZONE("detect");  // static zone: ~20-35 ns, no lock, no allocation
             spin_us(1500 + static_cast<int>(t.frame % 7) * 200);
         }
         const std::string stage = t.frame % 2 ? "classify/odd" : "classify/even";
         {
-            SVKT_ZONE_DYN(stage);  // runtime-named zone
+            SVKT_ZONE("").name(stage);  // runtime-named zone
             spin_us(400);
         }
         if (t.frame % 50 == 0) SVKT_MESSAGEF(svkt::Level::Important, "frame %u: checkpoint", t.frame);
-        if (t.frame % 97 == 0) SVKT_INSTANT_ARGS("defect found", "frame", t.frame, "score", 0.93);
+        if (t.frame % 97 == 0) SVKT_INSTANT("defect found").args("frame", t.frame, "score", 0.93);
     }
 }
 

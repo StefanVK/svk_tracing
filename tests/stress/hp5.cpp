@@ -59,11 +59,9 @@ int main(int argc, char** argv) {
             SVKT_ZONE_NAMED(z, "hp_named");
             z.arg("frame", i).arg("gain", 1.5);
         });
-        v[T_D0] = measure(n, [&](uint64_t) { SVKT_ZONE_DYN(std::string_view(dyn)); });
-        v[T_D2] = measure(n, [&](uint64_t i) {
-            SVKT_ZONE_NAMED_DYN(z, std::string_view(dyn));
-            z.arg("frame", i).arg("gain", 1.5);
-        });
+        v[T_D0] = measure(n, [&](uint64_t) { SVKT_ZONE("").name(std::string_view(dyn)); });
+        v[T_D2] =
+            measure(n, [&](uint64_t i) { SVKT_ZONE("").name(std::string_view(dyn)).args("frame", i, "gain", 1.5); });
         v[T_IN] = measure(n, [](uint64_t) { SVKT_INSTANT("hp_instant"); });
         v[T_PL] = measure(n, [](uint64_t i) { SVKT_PLOT("hp_plot", static_cast<double>(i)); });
         svkt::set_min_level(svkt::Level::Important);

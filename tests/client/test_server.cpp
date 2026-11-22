@@ -207,8 +207,7 @@ TEST_CASE("handshake, Hello, clock log, history, live events, definitions, open 
     CHECK(svkt::stats().port == e.port);
 
     {
-        SVKT_ZONE_NAMED(z, "hist_zone");
-        z.arg("k", 7);
+        SVKT_ZONE("hist_zone").arg("k", 7);
     }
     SVKT_INSTANT("hist_instant");
     SVKT_MESSAGE(svkt::Level::Important, "hist message");
@@ -279,8 +278,7 @@ TEST_CASE("handshake, Hello, clock log, history, live events, definitions, open 
 
     // live events with args
     {
-        SVKT_ZONE_NAMED(z, "live_zone");
-        z.arg("frame", 42).arg("label", "abc");
+        SVKT_ZONE("live_zone").arg("frame", 42).arg("label", "abc");
     }
     REQUIRE(c.pump_until([](const File& x) { return count_zones(x, "live_zone") > 0; }, 5000));
     for (const auto& z : f.zones)
@@ -561,10 +559,10 @@ TEST_CASE("SetStreamLevel filters this connection only") {
         },
         3000));
     a.pump_for(50);
-    SVKT_INSTANT_L("lvl_detail", svkt::Level::Detail);
-    SVKT_INSTANT_L("lvl_normal", svkt::Level::Normal);
-    SVKT_INSTANT_L("lvl_important", svkt::Level::Important);
-    SVKT_INSTANT_L("lvl_critical", svkt::Level::Critical);
+    SVKT_INSTANT("lvl_detail", svkt::Level::Detail);
+    SVKT_INSTANT("lvl_normal", svkt::Level::Normal);
+    SVKT_INSTANT("lvl_important", svkt::Level::Important);
+    SVKT_INSTANT("lvl_critical", svkt::Level::Critical);
     REQUIRE(a.pump_until([](const File& x) { return count_instants(x, "lvl_critical") > 0; }, 5000));
     a.pump_for(200);
     CHECK(count_instants(a.f, "lvl_important") == 1);
@@ -638,15 +636,14 @@ TEST_CASE("severity over the wire: live records keep it, warn / error pass a Cri
         },
         3000));
     a.pump_for(50);
-    SVKT_WARN_L("live_warn_normal", svkt::Level::Normal);  // an explicit level wins: filtered by the stream
-    SVKT_INSTANT_L("live_info_critical", svkt::Level::Critical);
+    SVKT_WARN("live_warn_normal", svkt::Level::Normal);  // an explicit level wins: filtered by the stream
+    SVKT_INSTANT("live_info_critical", svkt::Level::Critical);
     SVKT_WARN("live_warn");
-    SVKT_ERROR_MESSAGEF("live error %d", 9);
+    SVKT_MESSAGEF(svkt::Severity::Error, "live error %d", 9);
     {
-        SVKT_ZONE_NAMED_L(z, "live_zone_error", svkt::Level::Critical);
-        z.severity(svkt::Severity::Error);
+        SVKT_ZONE("live_zone_error", svkt::Level::Critical).severity(svkt::Severity::Error);
     }
-    SVKT_ERROR_ARGS("live_error", "k", 1);
+    SVKT_ERROR("live_error").args("k", 1);
     REQUIRE(a.pump_until([](const File& x) { return count_instants(x, "live_error") > 0; }, 5000));
     a.pump_for(200);
     auto sev_of_instant = [](const File& x, const std::string& name) -> int {
@@ -894,12 +891,12 @@ TEST_CASE("slow consumer: Dropped with exact accounting, demoted records recover
             go.wait();
             for (uint64_t i = 0; i < kPerWriter; ++i) {
                 if (i % 16 == 0) {
-                    SVKT_INSTANT_ARGS("slow_important", "i", i);  // Normal level: survives into tier 1
+                    SVKT_INSTANT("slow_important").args("i", i);  // Normal level: survives into tier 1
                 } else {
-                    SVKT_ZONE_L("slow_detail", svkt::Level::Detail);
+                    SVKT_ZONE("slow_detail", svkt::Level::Detail);
                 }
             }
-            SVKT_INSTANT_L("slow_end", svkt::Level::Critical);
+            SVKT_INSTANT("slow_end", svkt::Level::Critical);
             done.fetch_add(1);
             exit_latch.wait();
         });
@@ -1409,8 +1406,7 @@ TEST_CASE("default save directory is private to the user") {
 TEST_CASE("Chrome JSON export does not depend on the C locale; thread metadata uses the TrackDef key names") {
     REQUIRE(env().ok);
     {
-        SVKT_ZONE_NAMED(z, "locale_zone");
-        z.arg("locale_ratio", 0.25);
+        SVKT_ZONE("locale_zone").arg("locale_ratio", 0.25);
         SVKT_PLOT("locale_gain", 1.5);
     }
     const std::string path = (fs::path(env().dir) / "locale.json").string();
@@ -1496,7 +1492,7 @@ void live_passes(sd::Streamer& st, File& f, int n) {
 template <int kLevel>
 void exit_rec_zones(int n) {
     for (int i = 0; i < n; ++i) {
-        SVKT_ZONE_L("exit_rec", static_cast<svkt::Level>(kLevel));
+        SVKT_ZONE("exit_rec", static_cast<svkt::Level>(kLevel));
     }
 }
 
@@ -1531,7 +1527,7 @@ void exited_thread_scenario(int level, int pre) {
         svkt::set_thread_name("exit-recovery filler");
         filler_go.wait();
         for (int i = 0; i < 1000000; ++i) {
-            SVKT_ZONE_L("exit_filler", svkt::Level::Detail);  // discarded when leaving tier 0
+            SVKT_ZONE("exit_filler", svkt::Level::Detail);  // discarded when leaving tier 0
         }
     });
     pre_done.wait();
@@ -1702,7 +1698,7 @@ TEST_CASE("live stream: SetStreamLevel(Critical) still defines and ends fibers r
         {
             SVKT_ZONE("normal_in_critical_fiber");
         }
-        SVKT_INSTANT_L("critical_in_fiber", svkt::Level::Critical);
+        SVKT_INSTANT("critical_in_fiber", svkt::Level::Critical);
     }
     live_passes(st, f, 10);
     check_clean(f);
@@ -1815,17 +1811,14 @@ TEST_CASE("empty runtime names and arg keys are real strings; Chrome export foll
     std::thread th([] {
         svkt::set_thread_name("conformance writer");
         {
-            SVKT_ZONE_NAMED(z, "conf_loc");
-            z.name("");
-            z.arg("", int64_t{7});
-            z.arg("svkt_truncated", int64_t{1});  // an application arg of that name
+            // "svkt_truncated": an application arg of that name
+            SVKT_ZONE("conf_loc").name("").arg("", int64_t{7}).arg("svkt_truncated", int64_t{1});
         }
         {
-            SVKT_ZONE_NAMED(z, "conf_trunc_loc");
-            z.name(std::string(2000, 'n'));  // does not fit: truncated
+            SVKT_ZONE("conf_trunc_loc").name(std::string(2000, 'n'));  // does not fit the budget: truncated
         }
         SVKT_MESSAGE(svkt::Level::Normal, "");
-        SVKT_PLOT_DYN("", 2.5);
+        SVKT_PLOT("", 2.5).name("");
     });
     th.join();
 

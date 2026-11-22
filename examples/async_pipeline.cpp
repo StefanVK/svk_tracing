@@ -130,8 +130,7 @@ struct Inspection {
 };
 
 void publish(Pools& p, std::shared_ptr<Frame> f, uint64_t flow) {
-    SVKT_ZONE_NAMED(z, "publish");
-    z.flow_end(flow).arg("frame", f->id);
+    SVKT_ZONE("publish").flow_end(flow).arg("frame", f->id);
     busy_us(40);
     (void)p;
     g_published.fetch_add(1);
@@ -142,22 +141,19 @@ Inspection inspect(Pools& p, std::shared_ptr<Frame> f) {
     co_await svkt::coro::rename{"inspection " + std::to_string(f->id)};
     co_await p.workers.schedule();  // hop to a pool thread
     {
-        SVKT_ZONE_NAMED(z, "classify");
-        z.arg("frame", f->id);
+        SVKT_ZONE("classify").arg("frame", f->id);
         busy_us(150);
     }
     {
-        SVKT_ZONE_NAMED(z, "write report");
         const uint64_t id = svkt::new_flow_id();
-        z.flow_begin(id);
+        SVKT_ZONE("write report").flow_begin(id);
         busy_us(60);
         p.io.post([&p, f, id] { publish(p, f, id); });
     }
 }
 
 void on_result(Pools& p, std::shared_ptr<Frame> f, uint64_t flow, const char* part) {
-    SVKT_ZONE_NAMED(z, "on result");
-    z.flow_end(flow).arg("frame", f->id).arg("part", part);
+    SVKT_ZONE("on result").flow_end(flow).args("frame", f->id, "part", part);
     busy_us(20);
     if (f->parts.fetch_add(1) + 1 == 2) inspect(p, f);  // the join: both parts arrived
 }

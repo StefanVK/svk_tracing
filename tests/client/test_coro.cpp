@@ -830,7 +830,7 @@ OffGen off_gen(int n, uint64_t* track) {
     *track = svkt::detail::current_track();
     co_await std::suspend_never{};
     for (int i = 0; i < n; ++i) {
-        SVKT_ZONE_L("off body", svkt::Level::Detail);  // ordinary zone: still records (thread track)
+        SVKT_ZONE("off body", svkt::Level::Detail);  // ordinary zone: still records (thread track)
         co_yield i * 10;
     }
 }

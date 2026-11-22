@@ -95,14 +95,25 @@ void workload(int t, int iterations, svkt::Fiber& fiber, const char* dyn_name) {
         {
             SVKT_ZONE_NAMED(z, "na_named");
             z.arg("i", i).arg("t", t).arg("s", "string value").arg("d", 1.25).flow_begin(svkt::new_flow_id());
+            z.arg("rs", std::string_view(dyn_name)).name(dyn_name);
         }
         {
-            SVKT_ZONE_DYN(std::string_view(dyn_name));
+            SVKT_ZONE("na_chained", svkt::Color{0x40a0ff})
+                .args("i", i, "t", t, "s", "string value", "d", 1.25, "rs", std::string_view(dyn_name))
+                .flow_begin(svkt::new_flow_id())
+                .severity(svkt::Severity::Warning);
         }
-        SVKT_ZONE_L("na_detail", svkt::Level::Detail);
-        SVKT_INSTANT_ARGS("na_instant", "k", i);
+        {
+            SVKT_ZONE("").name(std::string_view(dyn_name));
+        }
+        {
+            SVKT_ZONE("na_lazy").name([&] { return std::string_view(dyn_name); });
+        }
+        SVKT_ZONE("na_detail", svkt::Level::Detail);
+        SVKT_INSTANT("na_instant").args("k", i);
+        SVKT_WARN("na_warn").args("k", i, "s", std::string_view(dyn_name)).flow_end(12345);
         SVKT_PLOT("na_plot", i);
-        SVKT_PLOT_DYN(std::string_view(dyn_name), i);
+        SVKT_PLOT("", i).name(std::string_view(dyn_name));
         if ((i & 63) == 0) SVKT_MESSAGEF(svkt::Level::Important, "message %d from %d", i, t);
         SVKT_FRAME("na_frame");
         SVKT_FLOW_STEP(12345);

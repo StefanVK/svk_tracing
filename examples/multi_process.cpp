@@ -91,10 +91,9 @@ int run_child(const example::Options& o) {
                 m = q.front();
                 q.pop_front();
             }
-            SVKT_ZONE_NAMED(z, "process item");
-            z.flow_step(m.flow).arg("item", m.item).arg("child", o.child_index);
+            SVKT_ZONE("process item").flow_step(m.flow).args("item", m.item, "child", o.child_index);
             {
-                SVKT_ZONE_L("decode", svkt::Level::Detail);
+                SVKT_ZONE("decode", svkt::Level::Detail);
                 busy_us(150);
             }
             double value;
@@ -114,8 +113,7 @@ int run_child(const example::Options& o) {
         Msg m;
         if (!xn::recv_all(s, &m, sizeof m) || m.type == kStop) break;
         {
-            SVKT_ZONE_NAMED(z, "receive item");
-            z.arg("item", m.item);
+            SVKT_ZONE("receive item").arg("item", m.item);
             std::lock_guard<std::mutex> lk(mu);
             q.push_back(m);
             SVKT_PLOT("child queue", static_cast<double>(q.size()));
@@ -161,8 +159,7 @@ int run_parent(const example::Options& o) {
             args.push_back("--save");
             args.push_back(o.save);
         }
-        SVKT_ZONE_NAMED(z, "spawn child");
-        z.arg("index", i);
+        SVKT_ZONE("spawn child").arg("index", i);
         if (!xn::spawn(exe, args, children[static_cast<size_t>(i)])) {
             std::fprintf(stderr, "failed to spawn child %d\n", i);
             return 1;
@@ -201,8 +198,7 @@ int run_parent(const example::Options& o) {
             svkt::set_thread_name(name);
             Msg m;
             while (xn::recv_all(conns[static_cast<size_t>(i)], &m, sizeof m)) {
-                SVKT_ZONE_NAMED(z, "collect result");
-                z.flow_end(m.flow).arg("item", m.item).arg("value", m.value);
+                SVKT_ZONE("collect result").flow_end(m.flow).args("item", m.item, "value", m.value);
                 Clock::time_point t0;
                 {
                     std::lock_guard<std::mutex> lk(t_mu);
@@ -219,14 +215,13 @@ int run_parent(const example::Options& o) {
     const auto t_start = Clock::now();
     uint32_t item = 0;
     {
-        SVKT_ZONE_L("dispatch loop", svkt::Level::Important);
+        SVKT_ZONE("dispatch loop", svkt::Level::Important);
         while (!example::stop_flag().load()) {
             if (o.seconds > 0 && Clock::now() - t_start >= std::chrono::duration<double>(o.seconds)) break;
             const int target = static_cast<int>(item % static_cast<uint32_t>(k));
             {
-                SVKT_ZONE_NAMED(z, "dispatch item");
                 const uint64_t fid = svkt::new_flow_id();  // travels with the item to the child
-                z.flow_begin(fid).arg("item", item).arg("child", target);
+                SVKT_ZONE("dispatch item").flow_begin(fid).args("item", item, "child", target);
                 {
                     std::lock_guard<std::mutex> lk(t_mu);
                     sent_at[item % sent_at.size()] = Clock::now();

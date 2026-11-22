@@ -1,11 +1,11 @@
-// Tests of the prototype chainable API (include/svkt/next.hpp): record -> save() -> decode.
-// test_next_disabled.cpp (SVKT_ENABLED=0) and test_next_levels.cpp (SVKT_MIN_COMPILE_LEVEL=2) are linked in.
+// Tests of the chainable macros (options, chained calls, payload sizes): record -> save() -> decode.
+// test_chain_disabled.cpp (SVKT_ENABLED=0) and test_chain_levels.cpp (SVKT_MIN_COMPILE_LEVEL=2) are linked in.
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
 #include "test_common.hpp"
 
-#include <svkt/next.hpp>
+#include <svkt/svkt.hpp>
 
 #include <string>
 #include <string_view>
@@ -19,7 +19,7 @@ namespace {
 void ensure_init() {
     static bool done = [] {
         svkt::Config c = test_config();
-        c.process_name = "svkt_next_test";
+        c.process_name = "svkt_chain_test";
         c.tiers = {{16ull << 20, svkt::Level::Detail}};
         c.max_threads = 16;
         c.max_fibers = 16;
@@ -53,8 +53,8 @@ void check_clean(const File& f) {
 
 enum class Mode : int8_t { A = -3 };
 
-void next_named_function() { SVKTX_FUNCTION(); }
-void next_detail_function() { SVKTX_FUNCTION(svkt::Level::Detail); }
+void next_named_function() { SVKT_FUNCTION(); }
+void next_detail_function() { SVKT_FUNCTION(svkt::Level::Detail); }
 
 int g_evaluated = 0;
 int count_eval(int v) {
@@ -65,9 +65,9 @@ int count_eval(int v) {
 }  // namespace
 
 // Sizes: a zone without payload is the bare ZoneState; a chained zone has room for exactly its items.
-using svkt::x::ZoneN;
-using Head = svkt::x::ZoneHead<true>;
-using Chain0 = svkt::x::Builder<svkt::x::chain::Root>;
+using svkt::detail::ZoneN;
+using Head = svkt::detail::ZoneHead<true>;
+using Chain0 = svkt::detail::Builder<svkt::detail::chain::Root>;
 static_assert(sizeof(ZoneN<0, false>) == sizeof(svkt::detail::ZoneState));
 static_assert(sizeof(ZoneN<0, false>) == 32);
 static_assert(std::is_same_v<decltype(Head{}->*Chain0{}), ZoneN<0, false>>);
@@ -84,13 +84,13 @@ static_assert(std::is_same_v<decltype(Head{}->*Chain0{}.flow_end(1).name("abc"))
 static_assert(std::is_same_v<decltype(Head{}->*Chain0{}.severity(svkt::Severity::Error)), ZoneN<0, true>>);
 static_assert(sizeof(ZoneN<0, true>) == 40);
 
-TEST_CASE("next: plain zones, options, function zones, depth") {
+TEST_CASE("chain: plain zones, options, function zones, depth") {
     ensure_init();
     {
-        SVKTX_ZONE("nx_outer");
+        SVKT_ZONE("nx_outer");
         {
-            SVKTX_ZONE("nx_detail", svkt::Level::Detail);
-            SVKTX_ZONE("nx_colored", svkt::Color{0x123456}, svkt::Level::Critical);  // any order
+            SVKT_ZONE("nx_detail", svkt::Level::Detail);
+            SVKT_ZONE("nx_colored", svkt::Color{0x123456}, svkt::Level::Critical);  // any order
         }
         next_named_function();
         next_detail_function();
@@ -124,7 +124,7 @@ TEST_CASE("next: plain zones, options, function zones, depth") {
     CHECK(fn == 2);
 }
 
-TEST_CASE("next: chained args, runtime names, flows and severity") {
+TEST_CASE("chain: chained args, runtime names, flows and severity") {
     ensure_init();
     const uint64_t fid = svkt::new_flow_id();
     std::string dyn = "nx_dynamic_";
@@ -132,23 +132,23 @@ TEST_CASE("next: chained args, runtime names, flows and severity") {
     const std::string s = "std::string";
     char buf[16] = "char buffer";
     {
-        SVKTX_ZONE("nx_args").args("i", -5, "u", uint64_t{1} << 60, "d", 2.5, "b", false, "enum", Mode::A);
+        SVKT_ZONE("nx_args").args("i", -5, "u", uint64_t{1} << 60, "d", 2.5, "b", false, "enum", Mode::A);
     }
     {
-        SVKTX_ZONE("nx_strings")
+        SVKT_ZONE("nx_strings")
             .args("lit", "literal", "str", s, "sv", std::string_view("view"), "cs",
                   static_cast<const char*>("c-string"), "buf", buf);
     }
     {
-        SVKTX_ZONE("nx_static").name(dyn).arg("k", 1).flow_begin(fid);
+        SVKT_ZONE("nx_static").name(dyn).arg("k", 1).flow_begin(fid);
         dyn.assign("OVERWRITTEN");  // the name was copied at begin
     }
     {
-        SVKTX_ZONE("nx_flows").flow_step(fid).flow_end(fid).severity(svkt::Severity::Warning);
+        SVKT_ZONE("nx_flows").flow_step(fid).flow_end(fid).severity(svkt::Severity::Warning);
     }
     {
         int calls = 0;
-        SVKTX_ZONE("nx_lazy").name([&] {
+        SVKT_ZONE("nx_lazy").name([&] {
             ++calls;
             return std::string("nx_lazy_name");
         });
@@ -184,19 +184,19 @@ TEST_CASE("next: chained args, runtime names, flows and severity") {
     CHECK(zones_named(f, "nx_lazy_name").size() == 1);
 }
 
-TEST_CASE("next: a long runtime string is cut at the call's budget and never pushes out later items") {
+TEST_CASE("chain: a long runtime string is cut at the call's budget and never pushes out later items") {
     ensure_init();
     std::string longval;
     for (int i = 0; i < 300; ++i) longval += "\xC3\xA9";  // 600 bytes
     const uint64_t fid = svkt::new_flow_id();
     {
-        SVKTX_ZONE("nx_long").args("path", longval, "n", 5).flow_end(fid);
+        SVKT_ZONE("nx_long").args("path", longval, "n", 5).flow_end(fid);
     }
     {
-        SVKTX_ZONE("nx_long_big").args<1024>("path", longval, "n", 6);
+        SVKT_ZONE("nx_long_big").args<1024>("path", longval, "n", 6);
     }
     {
-        SVKTX_ZONE("nx_two_runtime").args("a", longval, "b", std::string("second"), "n", 7);
+        SVKT_ZONE("nx_two_runtime").args("a", longval, "b", std::string("second"), "n", 7);
     }
     File f = save_and_load("next_long.svkt");
     check_clean(f);
@@ -225,18 +225,18 @@ TEST_CASE("next: a long runtime string is cut at the call's budget and never pus
     CHECK((b == nullptr || b->s.empty()));  // its key may fit, its bytes do not
 }
 
-TEST_CASE("next: SVKTX_ZONE_VAR takes args later and truncates at its fixed buffer") {
+TEST_CASE("chain: SVKT_ZONE_NAMED takes args later and truncates at its fixed buffer") {
     ensure_init();
     std::string longval(300, 'x');
     {
-        SVKTX_ZONE_VAR(z, "nx_var");
+        SVKT_ZONE_NAMED(z, "nx_var");
         uint64_t bytes = 0;
         for (int i = 0; i < 10; ++i) bytes += static_cast<uint64_t>(i);
         z.arg("bytes", bytes);
         z.args("s", std::string("late")).flow_end(svkt::new_flow_id());
     }
     {
-        SVKTX_ZONE_VAR(z, "nx_var_full", svkt::Level::Important);
+        SVKT_ZONE_NAMED(z, "nx_var_full", svkt::Level::Important);
         z.arg("long", longval).arg("n", 1);  // the string takes everything; n is dropped
     }
     File f = save_and_load("next_var.svkt");
@@ -251,22 +251,22 @@ TEST_CASE("next: SVKTX_ZONE_VAR takes args later and truncates at its fixed buff
     CHECK(f.arg(full.args, "long")->s.size() < longval.size());
 }
 
-TEST_CASE("next: instants, severity default level, chained args, if / else binding") {
+TEST_CASE("chain: instants, severity default level, chained args, if / else binding") {
     ensure_init();
-    SVKTX_INSTANT("nx_inst");
-    SVKTX_INSTANT("nx_inst_args").args("camera", 3, "model", std::string("m7"));
-    SVKTX_INSTANT("nx_warn", svkt::Severity::Warning);
-    SVKTX_INSTANT("nx_err_detail", svkt::Severity::Error, svkt::Level::Detail).arg("rc", -2);
-    SVKTX_INSTANT("nx_static_name").name(std::string("nx_inst_dyn"));
-    SVKTX_INSTANT("nx_sev_chained").severity(svkt::Severity::Error);  // a runtime severity keeps the level
-    SVKTX_INSTANT("nx_long_key").arg("a_key_that_is_much_longer_than_usual_but_still_a_literal", 1);
+    SVKT_INSTANT("nx_inst");
+    SVKT_INSTANT("nx_inst_args").args("camera", 3, "model", std::string("m7"));
+    SVKT_INSTANT("nx_warn", svkt::Severity::Warning);
+    SVKT_INSTANT("nx_err_detail", svkt::Severity::Error, svkt::Level::Detail).arg("rc", -2);
+    SVKT_INSTANT("nx_static_name").name(std::string("nx_inst_dyn"));
+    SVKT_INSTANT("nx_sev_chained").severity(svkt::Severity::Error);  // a runtime severity keeps the level
+    SVKT_INSTANT("nx_long_key").arg("a_key_that_is_much_longer_than_usual_but_still_a_literal", 1);
     static const char padded_key[32] = "padded";  // an array longer than its text
-    SVKTX_INSTANT("nx_padded").arg(padded_key, 2).arg("lit", "value");
+    SVKT_INSTANT("nx_padded").arg(padded_key, 2).arg("lit", "value");
     int branch = 0;
     for (int c = 0; c < 2; ++c) {
-        if (c) SVKTX_INSTANT("nx_if").arg("c", c);
-        else SVKTX_INSTANT("nx_else").arg("c", c);
-        if (c) SVKTX_INSTANT("nx_if2");
+        if (c) SVKT_INSTANT("nx_if").arg("c", c);
+        else SVKT_INSTANT("nx_else").arg("c", c);
+        if (c) SVKT_INSTANT("nx_if2");
         else ++branch;
     }
     CHECK(branch == 1);
@@ -302,17 +302,17 @@ TEST_CASE("next: instants, severity default level, chained args, if / else bindi
     CHECK(f.str(f.locs.at(w.loc).function).find("DOCTEST_ANON_FUNC") != std::string::npos);
 }
 
-TEST_CASE("next: a zone filtered at run time records nothing and does not call an invocable name") {
+TEST_CASE("chain: a zone filtered at run time records nothing and does not call an invocable name") {
     ensure_init();
     svkt::set_min_level(svkt::Level::Important);
     int calls = 0;
     {
-        SVKTX_ZONE("nx_filtered").name([&] {
+        SVKT_ZONE("nx_filtered").name([&] {
             ++calls;
             return std::string("x");
         });
-        SVKTX_ZONE("nx_filtered_args").args("k", 1);
-        SVKTX_INSTANT("nx_filtered_inst").arg("k", 1);
+        SVKT_ZONE("nx_filtered_args").args("k", 1);
+        SVKT_INSTANT("nx_filtered_inst").arg("k", 1);
     }
     svkt::set_min_level(svkt::Level::Detail);
     CHECK(calls == 0);
@@ -323,18 +323,132 @@ TEST_CASE("next: a zone filtered at run time records nothing and does not call a
     CHECK(instants_named(f, "nx_filtered_inst").empty());
 }
 
-// test_next_levels.cpp / test_next_disabled.cpp
-void next_levels_tu(int (*eval)(int));
-void next_disabled_tu(int (*eval)(int));
+TEST_CASE("chain: options with |, warn / error, messages, plots, named flow points, async zones") {
+    ensure_init();
+    const uint64_t fid = svkt::new_flow_id();
+    {
+        SVKT_ZONE("nx_or", svkt::Level::Important | svkt::Color{0x00AB12});
+    }
+    SVKT_WARN("nx_warn2").arg("camera", 2);
+    SVKT_ERROR("nx_err2", svkt::Level::Normal).args("rc", -1, "what", std::string("timeout"));
+    SVKT_MESSAGE(svkt::Level::Important, "nx_msg plain 100%");  // one text argument: no format parsing
+    SVKT_MESSAGE(svkt::Severity::Warning, std::string("nx_msg warning"));
+    SVKT_MESSAGEF(svkt::Level::Detail | svkt::Severity::Error, "nx_msg %s %d", "error", 7);
+    SVKT_MESSAGEF(svkt::Level::Normal, "nx_msg f %d", 3);
+    SVKT_PLOT("nx_plot", 1.5);
+    SVKT_PLOT("nx_plot_group", 2).name(std::string("nx_plot_dyn"));
+    SVKT_PLOT("nx_plot_detail", 3, svkt::Level::Detail);
+    SVKT_FLOW_BEGIN(fid);
+    SVKT_FLOW_STEP(fid, "nx_hop");
+    if (fid != 0) SVKT_FLOW_END(fid, "nx_run");  // a single statement in an unbraced if
+    svkt::AsyncZone az;
+    SVKT_ASYNC_BEGIN(az, "nx_Commands").name(std::string("nx_LoadRecipe")).arg("id", 7).flow_end(fid);
+    CHECK(az.active());
+    az.arg("late", 1);
+    az.end();
+    File f = save_and_load("chain_more.svkt");
+    check_clean(f);
+    const Zone& orz = one_zone(f, "nx_or");
+    CHECK(orz.level == 2);
+    CHECK(f.locs.at(orz.loc).color == 0x00AB12);
+    const Instant w = *instants_named(f, "nx_warn2").at(0);
+    CHECK(w.severity == 1);
+    CHECK(w.level == 3);
+    CHECK(f.arg(w.args, "camera")->u == 2);
+    const Instant e = *instants_named(f, "nx_err2").at(0);
+    CHECK(e.severity == 2);
+    CHECK(e.level == 1);
+    CHECK(f.arg(e.args, "what")->s == "timeout");
+    int msgs = 0;
+    for (const auto& m : f.messages) {
+        if (m.text == "nx_msg plain 100%") {
+            ++msgs;
+            CHECK(m.level == 2);
+            CHECK(m.severity == 0);
+        } else if (m.text == "nx_msg warning") {
+            ++msgs;
+            CHECK(m.level == 3);
+            CHECK(m.severity == 1);
+        } else if (m.text == "nx_msg error 7") {
+            ++msgs;
+            CHECK(m.level == 0);
+            CHECK(m.severity == 2);
+        } else if (m.text == "nx_msg f 3") {
+            ++msgs;
+            CHECK(m.level == 1);
+        }
+    }
+    CHECK(msgs == 4);
+    int plots = 0;
+    for (const auto& c : f.counters) {
+        const std::string n = f.name_of(c);
+        if (n == "nx_plot") plots += (c.value == 1.5);
+        if (n == "nx_plot_dyn") plots += (c.value == 2.0);
+        if (n == "nx_plot_detail") plots += (c.value == 3.0 && c.level == 0);
+    }
+    CHECK(plots == 3);
+    int named_points = 0;
+    for (const auto& fl : f.flows) {
+        if (fl.id != fid) continue;
+        if (fl.phase == 1) CHECK(fl.name_id == 0);
+        if (fl.phase == 2) named_points += (f.str(fl.name_id) == "nx_hop");
+        if (fl.phase == 3) named_points += (f.str(fl.name_id) == "nx_run");
+    }
+    CHECK(named_points == 2);
+    const Zone& a = one_zone(f, "nx_LoadRecipe");
+    CHECK(f.tracks.at(a.track).kind == 3);  // async
+    CHECK(f.arg(a.args, "id")->u == 7);
+    CHECK(f.arg(a.args, "late")->u == 1);
+    REQUIRE(a.flows.size() == 1);
+    CHECK(a.flows[0].phase == 3);
+}
 
-TEST_CASE("next: stripped levels and SVKT_ENABLED=0") {
+TEST_CASE("chain: braced runtime names; statement macros as the body of an unbraced if without else") {
+    ensure_init();
+    const char* zone_name = "nx_braced_zone";
+    const std::string inst_name = "nx_braced_instant_xyz";
+    {
+        SVKT_ZONE("nx_braced_site").name({zone_name});  // a braced list: the non-template name(std::string_view)
+        SVKT_ZONE_NAMED(z, "nx_braced_named_site");
+        z.name({"nx_braced_named"});
+    }
+    SVKT_INSTANT("nx_braced_inst_site").name({inst_name.data(), inst_name.size() - 4});
+    svkt::AsyncZone az;
+    SVKT_ASYNC_BEGIN(az, "nx_braced_group").name({zone_name, 9});  // "nx_braced"
+    az.end();
+    // No -Wdangling-else (g++ / clang) here: the macros are range-for statements, not if / else.
+    const bool yes = !inst_name.empty();
+    if (yes) SVKT_INSTANT("nx_unbraced_inst").arg("k", 1);
+    if (yes) SVKT_WARN("nx_unbraced_warn");
+    if (yes) SVKT_PLOT("nx_unbraced_plot", 4);
+    if (yes) SVKT_ASYNC_BEGIN(az, "nx_unbraced_group");
+    az.end();
+    File f = save_and_load("chain_braced.svkt");
+    check_clean(f);
+    CHECK(zones_named(f, "nx_braced_zone").size() == 1);
+    CHECK(zones_named(f, "nx_braced_named").size() == 1);
+    CHECK(instants_named(f, "nx_braced_instant").size() == 1);
+    CHECK(zones_named(f, "nx_braced").size() == 1);
+    CHECK(instants_named(f, "nx_unbraced_inst").size() == 1);
+    CHECK(instants_named(f, "nx_unbraced_warn").size() == 1);
+    CHECK(zones_named(f, "nx_unbraced_group").size() == 1);
+    int plots = 0;
+    for (const auto& c : f.counters) plots += (f.name_of(c) == "nx_unbraced_plot");
+    CHECK(plots == 1);
+}
+
+// test_chain_levels.cpp / test_chain_disabled.cpp
+void chain_levels_tu(int (*eval)(int));
+void chain_disabled_tu(int (*eval)(int));
+
+TEST_CASE("chain: stripped levels and SVKT_ENABLED=0") {
     ensure_init();
     g_evaluated = 0;
     // SVKT_MIN_COMPILE_LEVEL=2: a stripped instant does not evaluate its chained args, a stripped zone does
-    next_levels_tu(&count_eval);
+    chain_levels_tu(&count_eval);
     CHECK(g_evaluated == 1);
     g_evaluated = 0;
-    next_disabled_tu(&count_eval);
+    chain_disabled_tu(&count_eval);
     CHECK(g_evaluated == 0);  // SVKT_ENABLED=0: nothing is evaluated
     File f = save_and_load("next_levels.svkt");
     check_clean(f);

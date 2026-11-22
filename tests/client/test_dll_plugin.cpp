@@ -34,7 +34,7 @@ struct VehGuard {
 // released the library state: ~Fiber and ~Zone must then be inert (they used to touch the freed fiber table).
 constinit svkt::SourceLoc g_static_loc{"plugin_static_zone", "svkt_test_plugin_init", "test_dll_plugin.cpp", 1, 0,
                                        svkt::Level::Normal};
-std::unique_ptr<svkt::Zone> g_zone;                  // still open at process exit / FreeLibrary
+std::unique_ptr<svkt::detail::ZoneN<0>> g_zone;      // still open at process exit / FreeLibrary
 std::vector<std::unique_ptr<svkt::Fiber>> g_fibers;  // destroyed after the library state was released
 
 }  // namespace
@@ -53,14 +53,13 @@ extern "C" __declspec(dllexport) int svkt_test_plugin_init() {
         svkt::FiberScope fs(*g_fibers.back());
         SVKT_ZONE("job_work");
     }
-    g_zone = std::make_unique<svkt::Zone>(g_static_loc);
+    g_zone = std::make_unique<svkt::detail::ZoneN<0>>(g_static_loc);
     return svkt::stats().port;
 }
 
 extern "C" __declspec(dllexport) void svkt_test_plugin_work(int n) {
     for (int i = 0; i < n; ++i) {
-        SVKT_ZONE_NAMED(z, "plugin_work");
-        z.arg("i", i);
+        SVKT_ZONE("plugin_work").arg("i", i);
     }
 }
 

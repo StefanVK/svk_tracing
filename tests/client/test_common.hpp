@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <string>
 #include <thread>
+#include <utility>
 
 namespace svkt_test {
 
@@ -54,6 +55,14 @@ inline constexpr bool kSanitized = false;
 inline bool perf_gates() {
     static const bool on = !kSanitized && env_long("SVKT_PERF_GATES") != 0;
     return on;
+}
+
+// An instant at a SourceLoc chosen at run time (a table of test locations), with key / value args: the
+// path of SVKT_INSTANT("name").args(k, v, ...) (Severity Info), which needs the location at the call site.
+template <class... KV>
+inline void instant_args(const svkt::SourceLoc& loc, KV&&... kv) noexcept {
+    using Chain = svkt::detail::Builder<svkt::detail::chain::Root>;
+    svkt::detail::InstantHead{&loc, 0}->*Chain{}.args(std::forward<KV>(kv)...);
 }
 
 }  // namespace svkt_test

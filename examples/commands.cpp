@@ -91,7 +91,7 @@ void client(double seconds) {
             cmd->work_us = 500 + static_cast<int>((rnd >> 16) % 4000);
             cmd->needs_device = (rnd >> 4) % 3 == 0;
             // The bar begins now; its runtime name and args are written when it ends.
-            SVKT_ASYNC_BEGIN(cmd->trace, "Commands", cmd->name).arg("id", cmd->id);
+            SVKT_ASYNC_BEGIN(cmd->trace, "Commands").name(cmd->name).arg("id", cmd->id);
             g_work.push(std::move(cmd));
             spin_us(200);
         }

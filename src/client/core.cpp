@@ -6,8 +6,6 @@
 #include "platform.hpp"
 #include "server_hook.hpp"
 
-#include <svkt/next.hpp>  // prototype entry points zone_end_x / instant_x
-
 #include <algorithm>
 #include <cmath>
 #include <cstdarg>
@@ -1502,7 +1500,8 @@ void instant_sev(const SourceLoc& loc, ::svkt::Severity sev, const Payload* p) n
     instant_impl(loc, p, severity_flags(sev));
 }
 
-// Prototype API (include/svkt/next.hpp): payloads of any size (up to a record); pl_flags carries TRUNCATED
+// The macros' zones and instants (svkt.hpp, detail::ZoneN / InstantHead): payloads of any size (up to a
+// record), sized at compile time from the chained calls; pl_flags carries TRUNCATED
 // and the severity bits.
 void zone_end_x(ZoneState& z, const uint8_t* pl, uint32_t pl_len, uint16_t pl_flags) noexcept {
     end_common(z, pl, pl_len, pl_flags);

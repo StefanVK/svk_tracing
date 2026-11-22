@@ -80,6 +80,11 @@ enum class Mode : int8_t { A = -3 };
 
 void named_function_for_test() { SVKT_FUNCTION(); }
 
+// The zone types behind the macros, for zones that are not the scope of a macro (begun on one thread and
+// ended on another, kept on the heap): no payload / the 256-byte buffer of a named zone.
+using PlainZone = svkt::detail::ZoneN<0>;
+using ArgZone = svkt::detail::ZoneN<svkt::detail::kNamedBytes>;
+
 }  // namespace
 
 TEST_CASE("hello, clocks and basic zones round trip") {
@@ -87,8 +92,8 @@ TEST_CASE("hello, clocks and basic zones round trip") {
     {
         SVKT_ZONE("rt_outer");
         {
-            SVKT_ZONE_L("rt_inner_detail", svkt::Level::Detail);
-            SVKT_ZONE_C("rt_colored", svkt::Level::Critical, 0x123456);
+            SVKT_ZONE("rt_inner_detail", svkt::Level::Detail);
+            SVKT_ZONE("rt_colored", svkt::Level::Critical, svkt::Color{0x123456});
         }
         named_function_for_test();
     }
@@ -135,7 +140,7 @@ TEST_CASE("hello, clocks and basic zones round trip") {
     CHECK(f.tracks.at(outer[0]->track).kind == 0);
 }
 
-TEST_CASE("ZoneEx args, runtime names and zone-bound flows") {
+TEST_CASE("zone args, runtime names and zone-bound flows") {
     ensure_init();
     const uint64_t fid = svkt::new_flow_id();
     std::string dyn = "dynamic_name_";
@@ -148,14 +153,15 @@ TEST_CASE("ZoneEx args, runtime names and zone-bound flows") {
         z.flow_begin(fid);
     }
     {
-        SVKT_ZONE_DYN(dyn);
+        SVKT_ZONE("zx_dyn_site").name(dyn);
         dyn.assign("OVERWRITTEN");  // the name was copied at begin
     }
     {
-        SVKT_ZONE_ARGS("zx_args", "k1", 1, "k2", "two");
+        SVKT_ZONE("zx_args").args("k1", 1, "k2", "two");
     }
     {
-        SVKT_ZONE_NAMED_DYN(z2, std::string_view("zx_named_dyn"));
+        SVKT_ZONE_NAMED(z2, "zx_named_site");
+        z2.name(std::string_view("zx_named_dyn"));
         z2.flow_step(fid).flow_end(fid).name("zx_renamed");
     }
     File f = save_and_load("zoneex.svkt");
@@ -183,14 +189,18 @@ TEST_CASE("ZoneEx args, runtime names and zone-bound flows") {
     CHECK(static_cast<int64_t>(f.arg(z.args, "enum")->u) == -3);
     CHECK(f.arg(z.args, "small_u")->u == 7);
 
-    CHECK(zones_named(f, "dynamic_name_42").size() == 1);
+    auto zd = zones_named(f, "dynamic_name_42");
+    REQUIRE(zd.size() == 1);
+    CHECK(f.loc_name(zd[0]->loc) == "zx_dyn_site");  // the site's name stays the fallback
     CHECK(zones_named(f, "OVERWRITTEN").empty());
+    CHECK(zones_named(f, "zx_dyn_site").empty());
     auto za = zones_named(f, "zx_args");
     REQUIRE(za.size() == 1);
     CHECK(f.arg(za[0]->args, "k1")->u == 1);
     CHECK(f.arg(za[0]->args, "k2")->s == "two");
     auto zr = zones_named(f, "zx_renamed");
     REQUIRE(zr.size() == 1);  // last name wins
+    CHECK(zones_named(f, "zx_named_dyn").empty());
     REQUIRE(zr[0]->flows.size() == 2);
     CHECK(zr[0]->flows[0].phase == 2);
     CHECK(zr[0]->flows[1].phase == 3);
@@ -224,10 +234,10 @@ TEST_CASE("instants, counters, messages, frames and standalone flows") {
     {
         SVKT_ZONE("ev_parent");
         SVKT_INSTANT("ev_instant");
-        SVKT_INSTANT_L("ev_instant_crit", svkt::Level::Critical);
-        SVKT_INSTANT_ARGS("ev_instant_args", "n", 3, "s", "abc");
+        SVKT_INSTANT("ev_instant_crit", svkt::Level::Critical);
+        SVKT_INSTANT("ev_instant_args").args("n", 3, "s", "abc");
         SVKT_PLOT("ev_plot", 1.5);
-        SVKT_PLOT_DYN(std::string("ev_plot_dyn"), 42);
+        SVKT_PLOT("ev_plot_site", 42).name(std::string("ev_plot_dyn"));
         SVKT_MESSAGE(svkt::Level::Important, "ev hello message");
         SVKT_MESSAGEF(svkt::Level::Normal, "ev formatted %d %s", 17, "ok");
         SVKT_MESSAGEF(svkt::Level::Normal, "%s", longmsg.c_str());
@@ -238,9 +248,9 @@ TEST_CASE("instants, counters, messages, frames and standalone flows") {
     SVKT_FLOW_STEP(fid);  // no zone open: depth = innermost marker
     // Named points: the application says what each one is.
     const uint64_t fid_named = svkt::new_flow_id();
-    SVKT_FLOW_BEGIN_N("post", fid_named);
-    SVKT_FLOW_STEP_N("hop", fid_named);
-    if (fid_named != 0) SVKT_FLOW_END_N("run", fid_named);  // a single statement in an unbraced if
+    SVKT_FLOW_BEGIN(fid_named, "post");
+    SVKT_FLOW_STEP(fid_named, "hop");
+    if (fid_named != 0) SVKT_FLOW_END(fid_named, "run");  // a single statement in an unbraced if
     File f = save_and_load("events.svkt");
     check_clean(f);
     auto parent = zones_named(f, "ev_parent");
@@ -277,6 +287,7 @@ TEST_CASE("instants, counters, messages, frames and standalone flows") {
             ++counters;
             CHECK(c.value == 42);
         }
+        CHECK(f.name_of(c) != "ev_plot_site");  // the runtime name replaces the site's
     }
     CHECK(counters == 2);
     int msgs = 0;
@@ -327,22 +338,26 @@ TEST_CASE("severity: warn / error instants, messages and zones; default level Cr
         SVKT_INSTANT("sev_info");
         SVKT_WARN("sev_warn");
         SVKT_ERROR("sev_error");
-        SVKT_WARN_L("sev_warn_detail", svkt::Level::Detail);
-        SVKT_ERROR_L("sev_error_normal", svkt::Level::Normal);
-        SVKT_WARN_ARGS("sev_warn_args", "code", code);
-        SVKT_ERROR_ARGS("sev_error_args", "code", code, "what", "grab");
-        SVKT_WARN_ARGS_L("sev_warn_args_important", svkt::Level::Important, "k", 1);
-        SVKT_ERROR_ARGS_L("sev_error_args_detail", svkt::Level::Detail, "k", 2);
+        SVKT_WARN("sev_warn_detail", svkt::Level::Detail);
+        SVKT_ERROR("sev_error_normal", svkt::Level::Normal);
+        SVKT_WARN("sev_warn_args").args("code", code);
+        SVKT_ERROR("sev_error_args").args("code", code, "what", "grab");
+        SVKT_WARN("sev_warn_args_important", svkt::Level::Important).args("k", 1);
+        SVKT_ERROR("sev_error_args_detail", svkt::Level::Detail).args("k", 2);
+        SVKT_INSTANT("sev_warn_option", svkt::Severity::Warning);  // the option: default level Critical too
+        SVKT_INSTANT("sev_error_option_detail", svkt::Severity::Error | svkt::Level::Detail);
+        // A run-time severity is a chained call: it keeps the site's level.
+        const svkt::Severity runtime = code > 0 ? svkt::Severity::Error : svkt::Severity::Info;
+        SVKT_INSTANT("sev_runtime", svkt::Level::Detail).severity(runtime);
         SVKT_MESSAGE(svkt::Level::Normal, "sev plain message");
-        SVKT_WARN_MESSAGE("sev warn message");
-        SVKT_WARN_MESSAGEF("sev warn %d", code);
-        SVKT_ERROR_MESSAGE("sev error message");
-        SVKT_ERROR_MESSAGEF("sev error %s", "formatted");
-        SVKT_MESSAGE_SEV(svkt::Level::Normal, svkt::Severity::Warning, "sev normal warning");
-        const svkt::Severity runtime = code > 0 ? svkt::Severity::Error : svkt::Severity::Info;  // run-time value
-        SVKT_MESSAGEF_SEV(svkt::Level::Detail, runtime, "sev detail %s", "error");
-        SVKT_MESSAGE_SEV(svkt::Level::Important, svkt::Severity::Info, "sev info message");
-        SVKT_WARN_MESSAGE(longmsg);  // truncated: TRUNCATED and the severity together
+        SVKT_MESSAGE(svkt::Severity::Warning, "sev warn message");
+        SVKT_MESSAGEF(svkt::Severity::Warning, "sev warn %d", code);
+        SVKT_MESSAGE(svkt::Severity::Error, "sev error message");
+        SVKT_MESSAGEF(svkt::Severity::Error, "sev error %s", "formatted");
+        SVKT_MESSAGE(svkt::Level::Normal | svkt::Severity::Warning, "sev normal warning");
+        SVKT_MESSAGEF(svkt::Severity::Error | svkt::Level::Detail, "sev detail %s", "error");
+        SVKT_MESSAGE(svkt::Level::Important | svkt::Severity::Info, "sev info message");
+        SVKT_MESSAGE(svkt::Severity::Warning, longmsg);  // truncated: TRUNCATED and the severity together
         {
             SVKT_ZONE_NAMED(z, "sev_zone_error");
             z.severity(svkt::Severity::Warning).severity(svkt::Severity::Error);  // the last call wins
@@ -362,9 +377,9 @@ TEST_CASE("severity: warn / error instants, messages and zones; default level Cr
     }
     // The runtime filter applies unchanged: a Normal warning is filtered, a (default) Critical one kept.
     svkt::set_min_level(svkt::Level::Critical);
-    SVKT_WARN_L("sev_filtered_normal", svkt::Level::Normal);
-    SVKT_ERROR_MESSAGE("sev kept at critical");
-    SVKT_MESSAGE_SEV(svkt::Level::Important, svkt::Severity::Error, "sev filtered important");
+    SVKT_WARN("sev_filtered_normal", svkt::Level::Normal);
+    SVKT_MESSAGE(svkt::Severity::Error, "sev kept at critical");
+    SVKT_MESSAGE(svkt::Level::Important | svkt::Severity::Error, "sev filtered important");
     SVKT_ERROR("sev_kept_critical");
     svkt::set_min_level(svkt::Level::Detail);
 
@@ -383,6 +398,9 @@ TEST_CASE("severity: warn / error instants, messages and zones; default level Cr
         {"sev_error_args", {3, 2}},
         {"sev_warn_args_important", {2, 1}},
         {"sev_error_args_detail", {0, 2}},
+        {"sev_warn_option", {3, 1}},
+        {"sev_error_option_detail", {0, 2}},
+        {"sev_runtime", {0, 2}},
         {"sev_kept_critical", {3, 2}},
     };
     std::map<std::string, int> seen;
@@ -411,9 +429,9 @@ TEST_CASE("severity: warn / error instants, messages and zones; default level Cr
     }
 
     const std::map<std::string, Want> want_msgs = {
-        {"sev plain message", {1, 0}},       {"sev warn message", {3, 1}},  {"sev warn 7", {3, 1}},
-        {"sev error message", {3, 2}},       {"sev error formatted", {3, 2}}, {"sev normal warning", {1, 1}},
-        {"sev detail error", {0, 2}},        {"sev info message", {2, 0}},  {"sev kept at critical", {3, 2}},
+        {"sev plain message", {1, 0}}, {"sev warn message", {3, 1}},    {"sev warn 7", {3, 1}},
+        {"sev error message", {3, 2}}, {"sev error formatted", {3, 2}}, {"sev normal warning", {1, 1}},
+        {"sev detail error", {0, 2}},  {"sev info message", {2, 0}},    {"sev kept at critical", {3, 2}},
     };
     std::map<std::string, int> seen_msgs;
     bool long_seen = false;
@@ -438,10 +456,7 @@ TEST_CASE("severity: warn / error instants, messages and zones; default level Cr
     for (const auto& kv : want_msgs) CHECK_MESSAGE(seen_msgs[kv.first] == 1, kv.first);
 
     const std::map<std::string, int> want_zones = {
-        {"sev_parent", 0},
-        {"sev_zone_error", 2},
-        {"sev_zone_warn_args", 1},
-        {"sev_zone_back_to_info", 0},
+        {"sev_parent", 0},     {"sev_zone_error", 2}, {"sev_zone_warn_args", 1}, {"sev_zone_back_to_info", 0},
         {"sev_zone_plain", 0},
     };
     for (const auto& kv : want_zones) {
@@ -464,10 +479,10 @@ TEST_CASE("severity in the Chrome JSON export: \",warning\" / \",error\" appende
         SVKT_ZONE("jsev_parent");
         SVKT_INSTANT("jsev_info");
         SVKT_WARN("jsev_warn");
-        SVKT_ERROR_ARGS("jsev_error", "code", 3);
-        SVKT_WARN_L("jsev_warn_detail", svkt::Level::Detail);
-        SVKT_WARN_MESSAGE("jsev warn message");
-        SVKT_ERROR_MESSAGEF("jsev error %d", 5);
+        SVKT_ERROR("jsev_error").args("code", 3);
+        SVKT_WARN("jsev_warn_detail", svkt::Level::Detail);
+        SVKT_MESSAGE(svkt::Severity::Warning, "jsev warn message");
+        SVKT_MESSAGEF(svkt::Severity::Error, "jsev error %d", 5);
         SVKT_MESSAGE(svkt::Level::Normal, "jsev info message");
         {
             SVKT_ZONE_NAMED(z, "jsev_zone_error");
@@ -519,11 +534,11 @@ TEST_CASE("levels: runtime min_level filter") {
     CHECK(svkt::min_level() == svkt::Level::Important);
     {
         SVKT_ZONE("lvl_normal_filtered");
-        SVKT_ZONE_L("lvl_important_kept", svkt::Level::Important);
+        SVKT_ZONE("lvl_important_kept", svkt::Level::Important);
     }
     svkt::set_min_level(svkt::Level::Detail);
     {
-        SVKT_ZONE_L("lvl_detail_kept", svkt::Level::Detail);
+        SVKT_ZONE("lvl_detail_kept", svkt::Level::Detail);
     }
     File f = save_and_load("levels.svkt");
     check_clean(f);
@@ -686,11 +701,11 @@ constinit svkt::SourceLoc g_loc_fiber_outer{"fiber_outer", "test", "test_api.cpp
 
 TEST_CASE("CROSS_CONTEXT: thread-context zone ending on another thread") {
     ensure_init();
-    svkt::Zone* z = nullptr;
+    PlainZone* z = nullptr;
     uint64_t track_a = 0;
     std::thread a([&] {
         svkt::set_thread_name("cross-A");
-        z = new svkt::Zone(g_loc_cross);
+        z = new PlainZone(g_loc_cross);
         track_a = svkt::detail::current_track();
     });
     a.join();
@@ -736,7 +751,7 @@ TEST_CASE("CROSS_CONTEXT: a zone ended on another thread leaves no phantom open 
     // twice. The origin's later zones and flows keep their depth, and the ended zone is no longer
     // reported as open (live OpenZone sets, saves).
     ensure_init();
-    std::unique_ptr<svkt::Zone> task;
+    std::unique_ptr<PlainZone> task;
     svkt::detail::Context* w0_ctx = nullptr;
     uint64_t w0_track = 0;
     std::atomic<int> step{0};
@@ -746,11 +761,11 @@ TEST_CASE("CROSS_CONTEXT: a zone ended on another thread leaves no phantom open 
         w0_ctx = &svkt::detail::current_slot()->ctx;
         w0_track = svkt::detail::current_track();
         for (int round = 0; round < 2; ++round) {
-            task = std::make_unique<svkt::Zone>(g_loc_xtask);
+            task = std::make_unique<PlainZone>(g_loc_xtask);
             step.store(1 + 2 * round);
             while (step.load() != 2 + 2 * round) std::this_thread::yield();
             open_after_end[round] = open_count(w0_ctx, g_loc_xtask);
-            svkt::Zone next(g_loc_xnext);
+            PlainZone next(g_loc_xnext);
             svkt::detail::flow(g_loc_xflow, 1, svkt::new_flow_id());
         }
     });
@@ -795,7 +810,7 @@ TEST_CASE("CROSS_CONTEXT: fiber slices and standalone flows after a zone ended e
     // a standalone flow (no open zone: innermost marker, not bound to the ended zone) and enters a
     // fiber (its slice at depth 0, not nested under the ended zone).
     ensure_init();
-    std::unique_ptr<svkt::Zone> task;
+    std::unique_ptr<PlainZone> task;
     uint64_t w0_track = 0;
     svkt::Fiber fib("xctx-fiber");
     std::atomic<int> step{0};
@@ -803,7 +818,7 @@ TEST_CASE("CROSS_CONTEXT: fiber slices and standalone flows after a zone ended e
         svkt::set_thread_name("xctx2-w0");
         (void)svkt::detail::current_slot();  // attach
         w0_track = svkt::detail::current_track();
-        task = std::make_unique<svkt::Zone>(g_loc_xtask);
+        task = std::make_unique<PlainZone>(g_loc_xtask);
         step.store(1);
         while (step.load() != 2) std::this_thread::yield();
         svkt::detail::flow(g_loc_xflow, 1, svkt::new_flow_id());
@@ -811,7 +826,7 @@ TEST_CASE("CROSS_CONTEXT: fiber slices and standalone flows after a zone ended e
             svkt::FiberScope fs(fib);
             CHECK(fs.entered());
         }
-        svkt::Zone next(g_loc_xnext);
+        PlainZone next(g_loc_xnext);
     });
     std::thread w1([&] {
         while (step.load() != 1) std::this_thread::yield();
@@ -856,12 +871,12 @@ TEST_CASE("open zones of a busy deep stack are always read (outer zones survive 
     std::atomic<bool> stop{false};
     std::atomic<svkt::detail::Context*> ctx{nullptr};
     std::thread hot([&] {
-        svkt::Zone o(outer);
-        std::vector<std::unique_ptr<svkt::Zone>> nest;
-        for (int i = 0; i < 40; ++i) nest.push_back(std::make_unique<svkt::Zone>(mid));
+        PlainZone o(outer);
+        std::vector<std::unique_ptr<PlainZone>> nest;
+        for (int i = 0; i < 40; ++i) nest.push_back(std::make_unique<PlainZone>(mid));
         ctx = &svkt::detail::current_slot()->ctx;
         while (!stop.load(std::memory_order_relaxed)) {
-            svkt::Zone z(inner);
+            PlainZone z(inner);
         }
         while (!nest.empty()) nest.pop_back();
     });
@@ -951,7 +966,7 @@ TEST_CASE("a thread that found the thread table full counts every lost event and
         phase = 1;
         while (phase.load() != 2) std::this_thread::yield();
         for (int i = 0; i < 1000; ++i) {
-            svkt::Zone z(late_loc);
+            PlainZone z(late_loc);
         }
         s2 = svkt::stats();
     });
@@ -974,9 +989,9 @@ TEST_CASE("fibers: zones across threads keep the fiber track and depth") {
     auto* fiber = new svkt::Fiber("conn 17");
     REQUIRE(fiber->track_id() != 0);
     const uint64_t main_track = svkt::detail::current_track();
-    svkt::ZoneEx* outer = nullptr;
+    ArgZone* outer = nullptr;
     std::thread a([&] {
-        outer = new svkt::ZoneEx(g_loc_fiber_outer, *fiber);
+        outer = new ArgZone(g_loc_fiber_outer, fiber);
         outer->arg("started_on", "A");
         SVKT_FIBER_ZONE(*fiber, "fiber_step_a");
     });
@@ -1019,8 +1034,13 @@ TEST_CASE("fibers: zones across threads keep the fiber track and depth") {
 TEST_CASE("AsyncZone: overlapping zones of one group, each on its own fiber, ended on any thread") {
     ensure_init();
     svkt::AsyncZone a, b, filtered;
-    SVKT_ASYNC_BEGIN(a, "Commands", std::string("LoadRecipe")).arg("id", 7);
-    SVKT_ASYNC_BEGIN(b, "Commands", "Commands reset");
+    SVKT_ASYNC_BEGIN(a, "Commands").name(std::string("LoadRecipe")).arg("id", 7);
+    int b_name_calls = 0;
+    SVKT_ASYNC_BEGIN(b, "Commands").name([&] {  // an invocable name: called once, the zone is active
+        ++b_name_calls;
+        return "Commands reset";
+    });
+    CHECK(b_name_calls == 1);
     const uint64_t main_track = svkt::detail::current_track();  // (attached by the begins at the latest)
     REQUIRE(main_track != 0);
     REQUIRE(a.active());
@@ -1052,17 +1072,25 @@ TEST_CASE("AsyncZone: overlapping zones of one group, each on its own fiber, end
     CHECK(a.fiber() == nullptr);
     a.end();  // a second end does nothing
     b.end();
-    // Filtered by the runtime level: not active, no fiber, the name is not evaluated.
+    // Filtered by the runtime level: not active, no fiber. A chained argument is evaluated (the macro is
+    // compiled in) but ignored; an invocable name is not called.
     const svkt::Level prev = svkt::min_level();
     svkt::set_min_level(svkt::Level::Important);
     bool named = false;
-    SVKT_ASYNC_BEGIN(filtered, "Commands", (named = true, "x"));
+    int filtered_name_calls = 0;
+    SVKT_ASYNC_BEGIN(filtered, "Commands").name((named = true, "x")).arg("k", 1);
+    CHECK_FALSE(filtered.active());
+    SVKT_ASYNC_BEGIN(filtered, "Commands").name([&] {
+        ++filtered_name_calls;
+        return std::string("x");
+    });
     svkt::set_min_level(prev);
     CHECK_FALSE(filtered.active());
     CHECK(filtered.fiber() == nullptr);
-    CHECK_FALSE(named);
-    // Begun again after it ended: a new fiber.
-    SVKT_ASYNC_BEGIN(a, "Commands", "");
+    CHECK(named);
+    CHECK(filtered_name_calls == 0);
+    // Begun again after it ended: a new fiber; an empty runtime name keeps the group's.
+    SVKT_ASYNC_BEGIN(a, "Commands").name("");
     REQUIRE(a.active());
     const uint64_t ta2 = a.fiber()->track_id();
     CHECK(ta2 != ta);
@@ -1701,7 +1729,7 @@ TEST_CASE("multi-threaded stress with concurrent snapshots and saves") {
                     z.arg("a", i).arg("b", i * 7 + 3);
                     ++i;
                     if ((i & 1023) == 0) {
-                        SVKT_ZONE_L("stress_detail", svkt::Level::Detail);
+                        SVKT_ZONE("stress_detail", svkt::Level::Detail);
                     }
                 }
                 SVKT_PLOT("stress_plot", static_cast<double>(i));

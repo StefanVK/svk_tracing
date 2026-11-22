@@ -2,7 +2,8 @@
 //
 //   svkt_bench [--quick] [--threads N]
 //
-// 1. Single-thread cost per operation (static zone, dyn zone + 2 args, instant, plot, filtered zone).
+// 1. Single-thread cost per operation (static zone, zones with chained args / a runtime name, SVKT_ZONE_NAMED,
+//    instants, plot, filtered zone).
 // 2. Multi-thread throughput of static zones for 1..N threads.
 // 3. Per-event latency distribution (p50 .. p99.99, max) of a static zone with W writer threads in
 //    three situations: steady state (pool full -> background demotion running), plus a concurrent
@@ -44,19 +45,21 @@ double measure(uint64_t n, Fn&& fn) {
 void single_thread(uint64_t n) {
     std::printf("\n== Single-thread cost per operation (%" PRIu64 " ops each) ==\n", n);
     const std::string dyn = "dynamic zone name";
+    const std::string path = "/data/cam0/frame_000123.png";
     double base = measure(n, [](uint64_t i) { g_sink = g_sink + i; });
     double zs = measure(n, [](uint64_t) { SVKT_ZONE("bench_static"); });
-    double zd = measure(n, [&](uint64_t i) {
-        SVKT_ZONE_NAMED_DYN(z, std::string_view(dyn));
-        z.arg("frame", i).arg("gain", 1.5);
-    });
+    double zc = measure(n, [](uint64_t i) { SVKT_ZONE("bench_chain").args("frame", i, "gain", 1.5); });
+    double zstr = measure(n, [&](uint64_t) { SVKT_ZONE("bench_string").arg("path", path); });
+    double zd =
+        measure(n, [&](uint64_t i) { SVKT_ZONE("").name(std::string_view(dyn)).args("frame", i, "gain", 1.5); });
     double zn = measure(n, [](uint64_t i) {
         SVKT_ZONE_NAMED(z, "bench_named");
         z.arg("frame", i).arg("gain", 1.5);
     });
     double zn0 = measure(n, [](uint64_t) { SVKT_ZONE_NAMED(z, "bench_named0"); });
-    double zd0 = measure(n, [&](uint64_t) { SVKT_ZONE_DYN(std::string_view(dyn)); });
+    double zd0 = measure(n, [&](uint64_t) { SVKT_ZONE("").name(std::string_view(dyn)); });
     double in = measure(n, [](uint64_t) { SVKT_INSTANT("bench_instant"); });
+    double in2 = measure(n, [](uint64_t i) { SVKT_INSTANT("bench_instant_args").args("frame", i, "gain", 1.5); });
     double pl = measure(n, [](uint64_t i) { SVKT_PLOT("bench_plot", static_cast<double>(i)); });
     double ts = measure(n, [](uint64_t) { g_sink = g_sink + svkt::now_ticks(); });
     svkt::set_min_level(svkt::Level::Important);
@@ -65,11 +68,14 @@ void single_thread(uint64_t n) {
     std::printf("  %-44s %8.2f ns\n", "empty loop", base);
     std::printf("  %-44s %8.2f ns\n", "now_ticks()", ts);
     std::printf("  %-44s %8.2f ns\n", "static zone (SVKT_ZONE) enter+exit", zs);
-    std::printf("  %-44s %8.2f ns\n", "named zone (ZoneEx), no args", zn0);
-    std::printf("  %-44s %8.2f ns\n", "named zone + 2 args", zn);
-    std::printf("  %-44s %8.2f ns\n", "dyn-named zone, no args", zd0);
-    std::printf("  %-44s %8.2f ns\n", "dyn-named zone + 2 args", zd);
+    std::printf("  %-44s %8.2f ns\n", "zone + 2 numeric args (chain)", zc);
+    std::printf("  %-44s %8.2f ns\n", "zone + 1 std::string arg", zstr);
+    std::printf("  %-44s %8.2f ns\n", "SVKT_ZONE_NAMED (256-byte buffer), no args", zn0);
+    std::printf("  %-44s %8.2f ns\n", "SVKT_ZONE_NAMED + 2 args (in place)", zn);
+    std::printf("  %-44s %8.2f ns\n", "runtime-named zone (.name), no args", zd0);
+    std::printf("  %-44s %8.2f ns\n", "runtime-named zone + 2 args (chain)", zd);
     std::printf("  %-44s %8.2f ns\n", "instant", in);
+    std::printf("  %-44s %8.2f ns\n", "instant + 2 numeric args", in2);
     std::printf("  %-44s %8.2f ns\n", "plot", pl);
     std::printf("  %-44s %8.2f ns\n", "zone filtered by min_level", filt);
 }
