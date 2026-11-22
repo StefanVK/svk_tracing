@@ -440,7 +440,11 @@ the alternative.
   `svkt_client_fibermeta_tests`: its "concurrent SVKT_FIBER_ZONE" case spun three threads in
   lockstep without yielding (175 s pinned to 2 cores locally, 0.3 s since it yields after 4096
   spins). The client tests pinned to 2 cores locally: 59 s serial, 31 s `-j 2`, 37 s `-j 4`;
-  `svkt_client_server_tests` (~28 s, protocol deadlines) is the longest.
+  `svkt_client_server_tests` (~28 s, protocol deadlines) is the longest. With ccache, parallel
+  ctest and the yielding fibermeta case (branch `gh-ci-speed`, 2026-11-22): cold cache, run
+  45029239485, 11.4 min (Windows build 572 s with Ninja, no faster than the VS generator on 2
+  cores; Linux builds 209-319 s; ctest 54-64 s per job); warm cache, run 45030276323, **2.0 min**
+  (114 / 114 ccache hits in every job, builds 3-12 s, ctest 51-57 s, no test rerun).
   History: run 44187652950 (2026-11-17) failed on Windows in the reader backpressure test
   (`test_connection.cpp:309`, fixed in 0f2bccc) and in `viewer_selftest` (excluded since);
   fibermeta (`test_fibermeta.cpp:652`) failed its first attempt in runs 44254716270 and
