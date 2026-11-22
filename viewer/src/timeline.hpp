@@ -54,6 +54,11 @@ struct TimelineSettings {
     uint32_t fiber_group_auto_open = 4;
     uint32_t max_flows_in_view = 400;
     uint32_t max_depth_shown = 0;  // 0 = all depths; otherwise deeper rows of a track are hidden ("+N" on its label)
+    // Counter plots by name, in every process: pinned ones sit in a band at the top of the tracks that does not
+    // scroll (in pin order, each name's processes in process order, then those pinned in one process only), hidden
+    // ones are not drawn. A name is in at most one of the two lists (Timeline::set_counter_pinned / _hidden).
+    std::vector<std::string> pinned_counters;
+    std::vector<std::string> hidden_counters;
 
     // (Persisted between runs by prefs.cpp: a new field needs its entry there.)
     bool operator==(const TimelineSettings&) const = default;
@@ -223,6 +228,21 @@ public:
     static bool is_system_counter(std::string_view name) { return name.substr(0, 4) == "sys."; }
     // What a process metric measures (for tooltips); nullptr for a name the viewer does not know.
     static const char* system_counter_help(std::string_view name);
+    // Counter plots pinned to the band at the top / hidden. Pinned in all processes by name (settings.pinned_counters,
+    // kept for the next start) or in one process (this run only); hidden by name (settings.hidden_counters).
+    // Pinning shows a name again, hiding one unpins it everywhere. Pinning a name in all processes replaces its
+    // one-process pins; unpinning it there drops them too.
+    bool counter_pinned(std::string_view name) const;  // in all processes
+    bool counter_hidden(std::string_view name) const;
+    // Pinned in this process, in all processes or in this one only.
+    bool counter_pinned_in(uint32_t stream, std::string_view name) const;
+    void set_counter_pinned(std::string_view name, bool pinned);
+    // In this process only: pinning a name pinned in all processes keeps it pinned here only; unpinning it keeps it
+    // pinned in the other processes that have it (as one-process pins).
+    void set_counter_pinned_in(uint32_t stream, std::string_view name, bool pinned);
+    void set_counter_hidden(std::string_view name, bool hidden);
+    // Height of the pinned band in the last frame (0: nothing pinned in a shown process).
+    float pinned_height() const { return pin_h_; }
     bool related_busy() const;  // also while an arrangement waits for its searches
     // Advances the related searches (draw() calls it; tools may call it to finish them) and applies a pending
     // arrangement whose searches are done.
@@ -414,7 +434,7 @@ private:
         uint32_t stream;
         uint32_t track;  // track index (TrackHeader / Lanes / Lane), fiber group / row index, set/counter index
         int32_t lane;    // Lane: depth lane (>=0) or overflow (-1 - i); Lanes: number of depth lanes;
-                         // TrackHeader: 1 in the arranged section
+                         // TrackHeader: 1 in the arranged section; Counter: 1 in the pinned band
         uint32_t count;  // Lanes: depth lanes + overflow rows
     };
 
@@ -539,6 +559,18 @@ private:
     std::vector<uint8_t> track_collapsed_;
     std::vector<TrackGeom> geom_;
     std::vector<Row> rows_;
+    // The pinned band (build_layout): a Counter row (lane 1) per pinned counter of a shown process, y and h set by
+    // draw() to fit the band; pin_h_ is the band's height in the last frame.
+    std::vector<Row> pinned_rows_;
+    float pin_h_ = 0;
+    // Counters pinned in one process (set_counter_pinned_in), in pin order; never a name pinned in all processes.
+    struct ProcessPin {
+        uint32_t stream;
+        std::string name;
+    };
+    std::vector<ProcessPin> process_pins_;
+    // The index of a stream's counter of this name in its counters(); UINT32_MAX if it has none.
+    uint32_t counter_index(uint32_t stream, std::string_view name) const;
     float content_h_ = 0;
     uint32_t frame_ = 0;
     // Layout cache (build_layout).

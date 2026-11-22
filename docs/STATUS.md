@@ -553,6 +553,33 @@ log).
 
 ## 6. Change log, newest first
 
+### 2026-11-22: viewer: counter plots pinned to the top or hidden
+
+* Requested: counters and process metrics moved down and out of view as threads or
+  fibers became visible (cause: the scroll anchor holds the first track header in view still,
+  so rows growing below it push the counters down; with only counters in view nothing was
+  anchored). Now a plot can be pinned to a band at the top of the tracks area that does not
+  scroll (right-click its label: Pin to top / Unpin / Hide). The maintainer also asked to toggle
+  the visibility of metrics and counters: the counters / process metrics header's right-click
+  menu lists each plot with a shown and a pinned checkbox, show all / unpin all; the header
+  says how many are pinned and hidden. Hiding goes by name, in every process; kept in the
+  settings file. The maintainer then asked to choose between pinning in one process and in all of
+  them (with 4 processes on one machine, or past sessions still open, pinning by name fills
+  the band with copies): the label's menu has Pin to top: this process / all processes, and
+  for a plot pinned in all, unpin in all / in this process only / keep pinned here only; the
+  header menu has a box for each. Pinned in all processes is by name and kept; in one process
+  by stream, until the viewer closes. DESIGN 4.
+* Screenshot options `--pin-counter NAME`, `--hide-counter NAME`.
+* Menus and tooltips opened from timeline labels have the usual padding again (the tracks child's
+  zero padding / spacing is now set only around BeginChild / EndChild).
+* Tests: viewer `pinned counters sit in a band at the top, hidden ones are left out` (also: a
+  right-click opens that plot's menu only; the first version gave all counter rows of a process
+  one menu ID, so the user's right-click showed every row's items stacked in one popup, with
+  ImGui's ID conflict warning: fixed, and the test fails on that version); `a counter pinned
+  in one process or in all of them` (three processes: pin in one, in all, unpin in one, keep
+  in one only, hide, unpin all); the settings file test covers both lists (escaping, empty
+  names, duplicates, bad escapes).
+
 ### 2026-11-22: counter plots on a fixed 0-based scale; help texts for the process metrics
 
 * Requested: counter plots run from 0 to the highest value of the series in the whole

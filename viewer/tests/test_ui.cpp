@@ -8,6 +8,7 @@
 #include "../../tests/reader/builder.hpp"  // wire message builder (header-only)
 
 #include <imgui.h>
+#include <imgui_internal.h>  // (the open popup's window)
 #include <svkt/reader/export.hpp>
 #include <svkt/reader/platform.hpp>
 
@@ -531,6 +532,162 @@ TEST_CASE("headless UI: counters with non-finite or extreme samples still plot")
             CHECK(c.max_value() == 99.0);
         }
     CHECK(app.timeline().stats().items > 0);
+    CHECK(draw_data_finite());
+}
+
+TEST_CASE("headless UI: pinned counters sit in a band at the top, hidden ones are left out") {
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    Builder b = r3_stream();
+    b.str(2, "pinned_one");
+    b.str(3, "hidden_one");
+    b.str(4, "plain");
+    b.begin_events(1);
+    for (uint64_t i = 0; i < 100; ++i)
+        for (uint32_t c = 2; c <= 4; ++c) b.counter(c, 1000 + i * 1000, double(i * c));
+    b.end_events();
+    r3_feed(app, b);
+    for (int i = 0; i < 3; ++i) frame(app);
+    Timeline& tl = app.timeline();
+    REQUIRE(app.model().stream(0).counters().size() == 3);
+    const float h0 = tl.content_height();
+    const float counter_h = std::round(ImGui::GetFontSize() * 3.2f);
+    CHECK(tl.pinned_height() == 0);
+    tl.set_counter_pinned("pinned_one", true);
+    tl.set_counter_hidden("hidden_one", true);
+    for (int i = 0; i < 2; ++i) frame(app);
+    // Both leave the process's counters; the pinned one is drawn in the band.
+    CHECK(tl.pinned_height() > 0);
+    CHECK(tl.pinned_height() <= counter_h + 2);
+    CHECK(tl.content_height() == doctest::Approx(h0 - 2 * counter_h));
+    CHECK(tl.stats().items > 0);
+    // Pinning a hidden name shows it, hiding a pinned one unpins it.
+    tl.set_counter_pinned("hidden_one", true);
+    CHECK(tl.counter_pinned("hidden_one"));
+    CHECK(!tl.counter_hidden("hidden_one"));
+    tl.set_counter_hidden("pinned_one", true);
+    CHECK(!tl.counter_pinned("pinned_one"));
+    CHECK(tl.settings.pinned_counters == std::vector<std::string>{"hidden_one"});
+    for (int i = 0; i < 2; ++i) frame(app);
+    CHECK(tl.pinned_height() > 0);
+    CHECK(tl.content_height() == doctest::Approx(h0 - 2 * counter_h));
+    // Nothing pinned in a shown process: no band.
+    tl.set_counter_pinned("hidden_one", false);
+    tl.set_counter_hidden("pinned_one", false);
+    for (int i = 0; i < 2; ++i) frame(app);
+    CHECK(tl.pinned_height() == 0);
+    CHECK(tl.content_height() == doctest::Approx(h0));
+    CHECK(draw_data_finite());
+
+    // Right-click on one plot's label opens that plot's menu only (each row's menu has an ID of its own: they once
+    // shared one per process, and a right-click opened all of them stacked in one popup).
+    for (const char* n : {"pinned_one", "hidden_one", "plain"}) tl.set_counter_pinned(n, true);
+    for (int i = 0; i < 2; ++i) frame(app);
+    REQUIRE(tl.pinned_height() > 0);
+    const ImVec2 mouse(tl.area_left() - 40, tl.tracks_view_top() - tl.pinned_height() + 8);  // first band row
+    frame(app, &mouse);
+    frame(app, &mouse, 1, false);
+    frame(app, &mouse, 1, true);
+    for (int i = 0; i < 2; ++i) frame(app, &mouse);
+    const ImGuiContext& g = *ImGui::GetCurrentContext();
+    REQUIRE(g.OpenPopupStack.Size == 1);
+    const ImGuiWindow* popup = g.OpenPopupStack[0].Window;
+    REQUIRE(popup != nullptr);
+    // Title, separator, Pin / Unpin, Hide and a note: well under 8 lines (three plots' items were ~3x that).
+    CHECK(popup->ContentSize.y < ImGui::GetFontSize() * 8);
+    key(app, ImGuiKey_Escape);
+    frame(app);
+    CHECK(!ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel));
+}
+
+TEST_CASE("headless UI: a counter pinned in one process or in all of them") {
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    for (uint64_t inst : {5, 6, 7}) {
+        Builder b = r3_stream(inst);
+        b.str(2, "load");
+        b.str(3, "queue");
+        b.begin_events(1);
+        for (uint64_t i = 0; i < 50; ++i)
+            for (uint32_t c = 2; c <= 3; ++c) b.counter(c, 1000 + i * 1000, double(i * c));
+        b.end_events();
+        r3_feed(app, b);
+    }
+    for (int i = 0; i < 3; ++i) frame(app);
+    Timeline& tl = app.timeline();
+    REQUIRE(app.model().streams().size() == 3);
+    const float h0 = tl.content_height();
+    const float counter_h = std::round(ImGui::GetFontSize() * 3.2f);
+    auto settle = [&] {
+        for (int i = 0; i < 2; ++i) frame(app);
+    };
+    auto pinned_in = [&](std::initializer_list<bool> want) {
+        uint32_t si = 0;
+        for (bool w : want) {
+            if (tl.counter_pinned_in(si, "load") != w) return false;
+            ++si;
+        }
+        return true;
+    };
+
+    // In one process: only its plot moves to the band; nothing is kept for the next start.
+    tl.set_counter_pinned_in(0, "load", true);
+    settle();
+    CHECK(pinned_in({true, false, false}));
+    CHECK(tl.settings.pinned_counters.empty());
+    CHECK(tl.pinned_height() > 0);
+    CHECK(tl.content_height() == doctest::Approx(h0 - counter_h));
+    const float band1 = tl.pinned_height();
+
+    // In all processes: replaces the one-process pin, and is kept.
+    tl.set_counter_pinned("load", true);
+    settle();
+    CHECK(pinned_in({true, true, true}));
+    CHECK(tl.settings.pinned_counters == std::vector<std::string>{"load"});
+    CHECK(tl.pinned_height() > band1);
+    CHECK(tl.content_height() == doctest::Approx(h0 - 3 * counter_h));
+
+    // Unpinned in one process: the others stay pinned, each on its own.
+    tl.set_counter_pinned_in(1, "load", false);
+    settle();
+    CHECK(pinned_in({true, false, true}));
+    CHECK(tl.settings.pinned_counters.empty());
+    CHECK(tl.content_height() == doctest::Approx(h0 - 2 * counter_h));
+
+    // Kept pinned in one process only.
+    tl.set_counter_pinned("load", true);
+    tl.set_counter_pinned_in(2, "load", true);
+    settle();
+    CHECK(pinned_in({false, false, true}));
+    CHECK(tl.settings.pinned_counters.empty());
+    CHECK(tl.content_height() == doctest::Approx(h0 - counter_h));
+    CHECK(tl.pinned_height() == doctest::Approx(band1));
+
+    // A hidden name has no pins left, and pinning it in one process shows it again.
+    tl.set_counter_pinned_in(0, "queue", true);
+    tl.set_counter_hidden("load", true);
+    settle();
+    CHECK(pinned_in({false, false, false}));
+    CHECK(tl.counter_pinned_in(0, "queue"));
+    CHECK(tl.content_height() == doctest::Approx(h0 - 4 * counter_h));
+    tl.set_counter_pinned_in(1, "load", true);
+    settle();
+    CHECK(!tl.counter_hidden("load"));
+    CHECK(pinned_in({false, true, false}));
+    CHECK(tl.content_height() == doctest::Approx(h0 - 2 * counter_h));
+
+    // Unpinned in all processes: also its one-process pins.
+    tl.set_counter_pinned("load", false);
+    tl.set_counter_pinned("queue", false);
+    settle();
+    CHECK(pinned_in({false, false, false}));
+    CHECK(!tl.counter_pinned_in(0, "queue"));
+    CHECK(tl.pinned_height() == 0);
+    CHECK(tl.content_height() == doctest::Approx(h0));
     CHECK(draw_data_finite());
 }
 

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 
 namespace svkt::viewer {
 
@@ -148,6 +149,83 @@ void Timeline::set_name_hidden(bool fiber, std::string_view name, bool hidden) {
     }
     ++filter_serial_;
     layout_dirty_ = true;
+}
+
+namespace {
+
+bool list_has(const std::vector<std::string>& v, std::string_view name) {
+    return std::find(v.begin(), v.end(), name) != v.end();
+}
+
+// Adds or removes a name; true if the list changed.
+bool list_set(std::vector<std::string>& v, std::string_view name, bool in) {
+    const auto it = std::find(v.begin(), v.end(), name);
+    if (in == (it != v.end())) return false;
+    if (in) v.emplace_back(name);
+    else v.erase(it);
+    return true;
+}
+
+}  // namespace
+
+bool Timeline::counter_pinned(std::string_view name) const { return list_has(settings.pinned_counters, name); }
+
+bool Timeline::counter_hidden(std::string_view name) const { return list_has(settings.hidden_counters, name); }
+
+bool Timeline::counter_pinned_in(uint32_t stream, std::string_view name) const {
+    if (counter_pinned(name)) return true;
+    for (const ProcessPin& p : process_pins_)
+        if (p.stream == stream && p.name == name) return true;
+    return false;
+}
+
+uint32_t Timeline::counter_index(uint32_t stream, std::string_view name) const {
+    if (stream >= m_.streams().size()) return UINT32_MAX;
+    const auto& cs = m_.stream(stream).counters();
+    for (uint32_t i = 0; i < cs.size(); ++i)
+        if (m_.str(cs[i].name) == name) return i;
+    return UINT32_MAX;
+}
+
+void Timeline::set_counter_pinned(std::string_view name, bool pinned) {
+    bool changed = list_set(settings.pinned_counters, name, pinned);
+    if (pinned) changed = list_set(settings.hidden_counters, name, false) || changed;
+    // (Pinned in all processes or in none: either way its one-process pins go.)
+    changed = std::erase_if(process_pins_, [&](const ProcessPin& p) { return p.name == name; }) != 0 || changed;
+    if (changed) layout_dirty_ = true;
+}
+
+void Timeline::set_counter_pinned_in(uint32_t stream, std::string_view name, bool pinned) {
+    bool changed = false;
+    if (counter_pinned(name)) {
+        // From all processes to one-process pins: this one only, or each other process that has it.
+        list_set(settings.pinned_counters, name, false);
+        changed = true;
+        if (!pinned)
+            for (uint32_t si : order_)
+                if (si != stream && counter_index(si, name) != UINT32_MAX)
+                    process_pins_.push_back({si, std::string(name)});
+    }
+    const auto it = std::find_if(process_pins_.begin(), process_pins_.end(),
+                                 [&](const ProcessPin& p) { return p.stream == stream && p.name == name; });
+    if (pinned && it == process_pins_.end()) {
+        process_pins_.push_back({stream, std::string(name)});
+        changed = true;
+    } else if (!pinned && it != process_pins_.end()) {
+        process_pins_.erase(it);
+        changed = true;
+    }
+    if (pinned) changed = list_set(settings.hidden_counters, name, false) || changed;
+    if (changed) layout_dirty_ = true;
+}
+
+void Timeline::set_counter_hidden(std::string_view name, bool hidden) {
+    bool changed = list_set(settings.hidden_counters, name, hidden);
+    if (hidden) {
+        changed = list_set(settings.pinned_counters, name, false) || changed;
+        changed = std::erase_if(process_pins_, [&](const ProcessPin& p) { return p.name == name; }) != 0 || changed;
+    }
+    if (changed) layout_dirty_ = true;
 }
 
 void Timeline::show_all_names() {
@@ -788,6 +866,7 @@ void Timeline::ensure_groups() {
         arranged_.clear();
         track_arranged_.clear();
         ++arrange_serial_;
+        process_pins_.clear();  // (by stream index; the ones by name stay)
     }
     while (groups_.size() < ns) {
         order_.push_back(static_cast<uint32_t>(groups_.size()));
@@ -1093,6 +1172,13 @@ uint64_t Timeline::layout_signature() const {
     // (and the selected zone's row on it: keep_selection_row)
     if (settings.hide_idle_tracks) mix(uint64_t(uint32_t(selected_.lane)) ^ uint64_t(selected_.begin) << 20);
     for (float f : {lane_h_, header_h_, proc_h_, frame_h_, counter_h_}) mix(uint64_t(std::lround(f * 16)));
+    // Pinned and hidden counters (a few names; settings may also change from outside, e.g. loaded preferences).
+    for (const auto* list : {&settings.pinned_counters, &settings.hidden_counters}) {
+        mix(list->size());
+        for (const std::string& n : *list) mix(std::hash<std::string>{}(n));
+    }
+    mix(process_pins_.size());
+    for (const ProcessPin& p : process_pins_) mix(std::hash<std::string>{}(p.name) ^ p.stream);
     return h;
 }
 
@@ -1115,6 +1201,24 @@ void Timeline::build_layout() {
     update_track_filter();
     track_relevant_.assign(m_.tracks().size(), 0);  // filter_relevance
     rows_.clear();
+    // Pinned band: per pinned name (in pin order), its plot in each shown process (in process order), whether the
+    // process is collapsed or not and also while the arranged section has the focus. draw() sizes the rows.
+    pinned_rows_.clear();
+    for (const std::string& name : settings.pinned_counters) {
+        if (counter_hidden(name)) continue;  // (only from a hand-edited settings file: hidden wins)
+        for (uint32_t si : order_) {
+            if (si >= m_.streams().size() || si >= groups_.size() || !groups_[si].visible) continue;
+            const auto& cs = m_.stream(si).counters();
+            for (uint32_t i = 0; i < cs.size(); ++i)
+                if (m_.str(cs[i].name) == name) pinned_rows_.push_back(Row{RowType::Counter, 0, 0, si, i, 1, 0});
+        }
+    }
+    // Then those pinned in one process, in pin order.
+    for (const ProcessPin& p : process_pins_) {
+        if (counter_hidden(p.name) || p.stream >= groups_.size() || !groups_[p.stream].visible) continue;
+        if (const uint32_t i = counter_index(p.stream, p.name); i != UINT32_MAX)
+            pinned_rows_.push_back(Row{RowType::Counter, 0, 0, p.stream, i, 1, 0});
+    }
     float y = 0;
     const float gap = std::round(lane_h_ * 0.3f);
     // A track as a header row and one row holding all its lanes (depth lanes, then the overflow rows), of which only
@@ -1331,7 +1435,8 @@ void Timeline::build_layout() {
                 }
             }
         }
-        // Counter plots: the application's, then the process metrics (header row track 0 / 1).
+        // Counter plots: the application's, then the process metrics (header row track 0 / 1). Pinned ones are in
+        // the band at the top instead, hidden ones nowhere; the header stays (its menu shows them again).
         for (uint32_t sys = 0; sys < 2; ++sys) {
             bool any = false;
             for (const CounterSeries& c : s.counters()) any = any || is_system_counter(m_.str(c.name)) == (sys != 0);
@@ -1340,7 +1445,9 @@ void Timeline::build_layout() {
             y += header_h_;
             if (sys ? g.sys_counters_collapsed : g.counters_collapsed) continue;
             for (uint32_t i = 0; i < s.counters().size(); ++i) {
-                if (is_system_counter(m_.str(s.counters()[i].name)) != (sys != 0)) continue;
+                const std::string_view name = m_.str(s.counters()[i].name);
+                if (is_system_counter(name) != (sys != 0) || counter_pinned_in(si, name) || counter_hidden(name))
+                    continue;
                 rows_.push_back(Row{RowType::Counter, y, counter_h_, si, i, 0, 0});
                 y += counter_h_;
             }

@@ -1310,6 +1310,24 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   vertically (collapsible, reorderable), each with frame-set rows, thread tracks,
   fiber tracks, counter plots (the application's counters, then the `sys.*` process
   metrics of 1.11 under their own header "process metrics (n)", collapsed at first).
+  **Pinned counters**: a counter plot can be pinned (right-click its label, or the
+  checkboxes in the menu of its header) to a band at the top of the tracks area that
+  does not scroll, so that it stays in view while thread, fiber and depth rows come
+  and go above it (`hide_idle_tracks` lays out only what is in the view, and the
+  scroll anchor holds the first track header in view still: rows growing between it
+  and the counters pushed them out of view). The band is the top of the tracks child,
+  above the scrolled rows (which are clipped below it, labels' hit tests included);
+  it takes at most ~45% of the height, its rows shrinking to two text lines before the
+  last ones are left out ("+N pinned"). A plot is pinned in its process only or in all
+  processes: by name, also in processes that connect later, and kept in the settings
+  file (`pinned_counters`). Pinning in one process is for several processes or past
+  sessions with the same counters, where pinning by name would fill the band with
+  copies; those pins are by stream index (a reconnecting process keeps its stream) and
+  last until the viewer closes, since processes do not outlive it. The band shows the
+  names pinned in all processes first, then the one-process pins, each in pin order.
+  Plots can be hidden too, by name in all processes (`hidden_counters`); hiding unpins
+  a name everywhere and pinning shows it again. The header counts the pinned and hidden
+  ones. The settings lists are comma-separated and `%XX`-escaped.
   **Fibers** are grouped by coroutine function: the key
   is the fiber's full name (the track name, or the name of its first depth-0 zone when
   the track name is a cut-off prefix of it: producers keep 47 bytes, coroutine

@@ -185,20 +185,48 @@ void Timeline::draw(const ImVec2& size) {
     ImGui::BeginChild(
         "##tracks", ImVec2(size.x, child_h), ImGuiChildFlags_None,
         ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_AlwaysVerticalScrollbar | ImGuiWindowFlags_NoNavInputs);
+    // No padding or spacing for the child itself (taken by BeginChild / EndChild); the default style inside, so that
+    // menus and tooltips opened from the rows get their usual padding (items here are placed explicitly).
+    ImGui::PopStyleVar(2);
     update_related(2.0);  // (before the layout: it applies a finished arrangement)
     float scroll = ImGui::GetScrollY();
     // Rows come and go while panning (hide_idle_tracks), with live data and on collapse: keep a track on screen (the
     // selection's, else the first one at the top) where it was, unless the view is at the top.
-    const ScrollAnchor anchor = scroll > 0 ? pick_scroll_anchor(scroll, child_h) : ScrollAnchor{};
+    // (The view height below the pinned band as of the last frame: the band is sized after the layout.)
+    const ScrollAnchor anchor = scroll > 0 ? pick_scroll_anchor(scroll, child_h - pin_h_) : ScrollAnchor{};
     const uint32_t gen_before = layout_gen_;
     // A reveal that finishes in this frame (no zoom animation running) needs the rows of the view as it is now: an
     // expensive layout is otherwise rebuilt at a limited rate and can still show the rows of an earlier view.
     if (reveal_.valid() && !animating_) layout_dirty_ = true;
     build_layout();
+    // ---- pinned band ----
+    // The pinned counter plots sit at the top of the child and do not scroll; the rows scroll in the view below it
+    // (view_h high). The band takes at most ~45% of the height: its rows shrink down to two lines of text, then the
+    // last ones are left out (counted on the band's last label). No band in a window too low for it.
+    size_t pin_shown = 0;
+    pin_h_ = 0;
+    if (!pinned_rows_.empty()) {
+        const size_t n = pinned_rows_.size();
+        const float cap = std::floor(child_h * 0.45f) - 2;  // (2: the divider below it)
+        const float hi = counter_h_, lo = std::min(hi, std::round(fs * 2 + 8));
+        const float row_h = std::clamp(std::floor(cap / float(n)), lo, hi);
+        pin_shown = std::min(n, size_t(std::max(1.0f, std::floor(cap / row_h))));
+        pin_h_ = float(pin_shown) * row_h + 2;
+        if (pin_h_ > child_h - lane_h_ * 2) {
+            pin_h_ = 0;
+            pin_shown = 0;
+        }
+        for (size_t k = 0; k < n; ++k) {
+            pinned_rows_[k].y = float(k) * row_h;
+            pinned_rows_[k].h = row_h;
+        }
+    }
+    const float view_h = child_h - pin_h_;
+    // ---- end pinned band ----
     if (anchor.kind != ScrollAnchor::Kind::None && layout_gen_ != gen_before) {
         float y = 0;
         if (anchor_y(anchor, y) && y != anchor.y) {
-            scroll = std::clamp(scroll + (y - anchor.y), 0.0f, std::max(0.0f, content_h_ - child_h));
+            scroll = std::clamp(scroll + (y - anchor.y), 0.0f, std::max(0.0f, content_h_ - view_h));
             ImGui::SetScrollY(scroll);
         }
     }
@@ -230,16 +258,16 @@ void Timeline::draw(const ImVec2& size) {
             float y = rg.header_y, s = scroll;
             if (!zone_row_y(reveal_, y)) {
                 // Its row is not laid out (collapsed track or process): the track header goes to the upper third.
-                if (y < scroll + lane_h_ || y > scroll + child_h - lane_h_ * 2) s = y - child_h * 0.3f;
-            } else if (y + half <= scroll || y - half >= scroll + child_h) {
+                if (y < scroll + lane_h_ || y > scroll + view_h - lane_h_ * 2) s = y - view_h * 0.3f;
+            } else if (y + half <= scroll || y - half >= scroll + view_h) {
                 // Off screen: the header goes to the upper third when the row fits below it, else the row to the
                 // lower third.
-                s = rg.header_y - child_h * 0.3f;
-                if (y > s + child_h - lane_h_ * 2) s = y - child_h * 0.7f;
+                s = rg.header_y - view_h * 0.3f;
+                if (y > s + view_h - lane_h_ * 2) s = y - view_h * 0.7f;
             } else {
                 // On screen: nothing moves, except that a row cut off by an edge of the view is brought fully into
                 // view (less than a row).
-                s = std::min(y - half, std::max(scroll, y + half - child_h));
+                s = std::min(y - half, std::max(scroll, y + half - view_h));
             }
             // A second row to show "toward" (the other end of a flow): both rows in view when they fit, with a
             // margin (nothing moves when both already are); else the zone's row near the edge away from the other
@@ -247,58 +275,66 @@ void Timeline::draw(const ImVec2& size) {
             float y2 = 0, y1 = 0;
             if (reveal_also_.valid() && zone_row_y(reveal_, y1) && zone_row_y(reveal_also_, y2) && y1 != y2) {
                 const float lo = std::min(y1, y2) - half, hi = std::max(y1, y2) + half;
-                if (hi - lo <= child_h) {
-                    const float m = std::min(lane_h_, (child_h - (hi - lo)) * 0.5f);
+                if (hi - lo <= view_h) {
+                    const float m = std::min(lane_h_, (view_h - (hi - lo)) * 0.5f);
                     if (lo - m < scroll) s = lo - m;
-                    else if (hi + m > scroll + child_h) s = hi + m - child_h;
+                    else if (hi + m > scroll + view_h) s = hi + m - view_h;
                     else s = scroll;
                 } else {
                     constexpr float kEdge = 0.15f;  // share of the view left on the zone's far side
-                    s = y2 > y1 ? y1 - half - child_h * kEdge : y1 + half - child_h * (1.0f - kEdge);
+                    s = y2 > y1 ? y1 - half - view_h * kEdge : y1 + half - view_h * (1.0f - kEdge);
                 }
             }
             if (std::fabs(s - scroll) >= 1.0f) {  // (ImGui keeps whole pixels)
-                scroll = std::clamp(s, 0.0f, std::max(0.0f, content_h_ - child_h));
+                scroll = std::clamp(s, 0.0f, std::max(0.0f, content_h_ - view_h));
                 ImGui::SetScrollY(scroll);
             }
         }
         // While a zoom animation runs, rows come and go (hide_idle_tracks): keep the zone in view until it ends.
         if (!animating_) reveal_ = reveal_also_ = {};
     }
-    content_top_screen_ = wpos.y - scroll;
+    // The scrolling rows start below the pinned band [band_y0, clip_y0) and pass under it.
+    content_top_screen_ = wpos.y + pin_h_ - scroll;
     view_y0_ = scroll;
-    view_y1_ = scroll + child_h;
+    view_y1_ = scroll + view_h;
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    const float clip_y0 = wpos.y, clip_y1 = wpos.y + child_h;
+    const float band_y0 = wpos.y;
+    const float clip_y0 = wpos.y + pin_h_, clip_y1 = wpos.y + child_h;
     const float area_x1 = area_x0_ + area_w_;
     // Hit tests of timeline content only count while the mouse is really over the (unobstructed) timeline area;
     // zones extending left of the view would otherwise be "hovered" through the label column.
     // The splitter's button comes before the row labels: the first item under the mouse gets the hover, so the
     // label buttons it overlaps do not react. While it is dragged nothing else in the timeline is hovered.
-    const int tracks_split = label_splitter("##label_split", wpos.x, clip_y0, child_h);
+    const int tracks_split = label_splitter("##label_split", wpos.x, band_y0, child_h);
     label_split_state_ = std::max(corner_split, tracks_split);
     const bool child_hovered = ImGui::IsWindowHovered() && corner_split < 2 && tracks_split < 2;
     mouse_x_ = ImGui::GetIO().MousePos.x;
     mouse_y_ = ImGui::GetIO().MousePos.y;
-    if (!child_hovered || mouse_x_ < area_x0_ || mouse_x_ >= area_x1 || mouse_y_ < clip_y0 || mouse_y_ >= clip_y1)
+    if (!child_hovered || mouse_x_ < area_x0_ || mouse_x_ >= area_x1 || mouse_y_ < band_y0 || mouse_y_ >= clip_y1)
         mouse_x_ = mouse_y_ = -1e9f;
+    // Over the band the mouse is only the band's: rows passing under it are not hovered there (the cursor line
+    // follows mouse_x_ in both).
+    const float band_mouse_y = mouse_y_;
+    if (mouse_y_ < clip_y0) mouse_y_ = -1e9f;
 
     // Visible rows: binary search the first row ending below the top of the viewport.
     auto first =
         std::lower_bound(rows_.begin(), rows_.end(), view_y0_, [](const Row& r, float y) { return r.y + r.h < y; });
     std::vector<uint32_t> shade_tracks;
-    auto draw_one = [&](const Row& r) {
-        const float y = content_top_screen_ + r.y;
+    // A row at screen y, clipped to [cy0, cy1) (the scrolled view or the band).
+    auto draw_one = [&](const Row& r, float y, float cy0, float cy1) {
         ++stats_.rows_drawn;
         // Timeline area.
-        dl->PushClipRect(ImVec2(area_x0_, clip_y0), ImVec2(area_x1, clip_y1), true);
+        dl->PushClipRect(ImVec2(area_x0_, cy0), ImVec2(area_x1, cy1), true);
         draw_row_content(dl, r, y);
         dl->PopClipRect();
         // Label column.
-        dl->PushClipRect(ImVec2(wpos.x, clip_y0), ImVec2(area_x0_, clip_y1), true);
+        dl->PushClipRect(ImVec2(wpos.x, cy0), ImVec2(area_x0_, cy1), true);
         draw_row_label(dl, r, wpos.x, y, label_w);
         dl->PopClipRect();
     };
+    // (ImGui's clip rect, not only the draw list's: label buttons of rows under the band must not take the mouse.)
+    ImGui::PushClipRect(ImVec2(wpos.x, clip_y0), ImVec2(wpos.x + size.x, clip_y1), true);
     for (auto it = first; it != rows_.end() && it->y < view_y1_; ++it) {
         const Row& r = *it;
         if (r.type == RowType::Lanes) {
@@ -308,15 +344,18 @@ void Timeline::draw(const ImVec2& size) {
             const uint32_t l1 = static_cast<uint32_t>(std::clamp(std::ceil((view_y1_ - r.y) / lane_h_), 0.0f, n));
             for (uint32_t li = l0; li < l1; ++li) {
                 const int32_t lane = int32_t(li) < r.lane ? int32_t(li) : -1 - (int32_t(li) - r.lane);
-                draw_one(Row{RowType::Lane, r.y + lane_h_ * float(li), lane_h_, r.stream, r.track, lane, 0});
+                const float ly = r.y + lane_h_ * float(li);
+                draw_one(Row{RowType::Lane, ly, lane_h_, r.stream, r.track, lane, 0}, content_top_screen_ + ly, clip_y0,
+                         clip_y1);
             }
         } else {
-            draw_one(r);
+            draw_one(r, content_top_screen_ + r.y, clip_y0, clip_y1);
         }
         if ((r.type == RowType::TrackHeader || r.type == RowType::Lanes) &&
             (shade_tracks.empty() || shade_tracks.back() != r.track))
             shade_tracks.push_back(r.track);
     }
+    ImGui::PopClipRect();
     // Shading of dropped / reduced-detail / evicted ranges over each visible track block.
     dl->PushClipRect(ImVec2(area_x0_, clip_y0), ImVec2(area_x1, clip_y1), true);
     for (uint32_t ti : shade_tracks) {
@@ -325,40 +364,85 @@ void Timeline::draw(const ImVec2& size) {
         const float y1 = content_top_screen_ + g.lanes_y + lane_h_ * float(g.collapsed ? 0 : g.lanes + g.overflow);
         draw_track_shading(dl, ti, y0, y1);
     }
-    // Range selection and flash marker.
-    if (range_valid_) {
-        const float xa = x_of(range_t0_), xb = x_of(range_t1_);
-        dl->AddRectFilled(ImVec2(xa, clip_y0), ImVec2(std::max(xb, xa + 1), clip_y1), IM_COL32(80, 150, 255, 36));
-        dl->AddLine(ImVec2(xa, clip_y0), ImVec2(xa, clip_y1), IM_COL32(110, 170, 255, 200));
-        dl->AddLine(ImVec2(xb, clip_y0), ImVec2(xb, clip_y1), IM_COL32(110, 170, 255, 200));
-    }
-    if (flash_until_ns_ > monotonic_ns()) {
-        const float x = x_of(flash_t_);
-        dl->AddLine(ImVec2(x, clip_y0), ImVec2(x, clip_y1), IM_COL32(255, 120, 60, 230), 2.0f);
-    }
+    // Range selection and flash marker (over the rows and over the band).
+    auto time_marks = [&](float y0, float y1) {
+        if (range_valid_) {
+            const float xa = x_of(range_t0_), xb = x_of(range_t1_);
+            dl->AddRectFilled(ImVec2(xa, y0), ImVec2(std::max(xb, xa + 1), y1), IM_COL32(80, 150, 255, 36));
+            dl->AddLine(ImVec2(xa, y0), ImVec2(xa, y1), IM_COL32(110, 170, 255, 200));
+            dl->AddLine(ImVec2(xb, y0), ImVec2(xb, y1), IM_COL32(110, 170, 255, 200));
+        }
+        if (flash_until_ns_ > monotonic_ns()) {
+            const float x = x_of(flash_t_);
+            dl->AddLine(ImVec2(x, y0), ImVec2(x, y1), IM_COL32(255, 120, 60, 230), 2.0f);
+        }
+    };
+    auto cursor_line = [&](float y0, float y1) {
+        if (mouse_x_ >= area_x0_ && mouse_x_ < area_x1)
+            dl->AddLine(ImVec2(mouse_x_, y0), ImVec2(mouse_x_, y1), IM_COL32(255, 255, 255, 60));
+    };
+    time_marks(clip_y0, clip_y1);
     draw_flows(dl, content_top_screen_);
     draw_related(dl, content_top_screen_);  // after draw_flows: it resets the per-frame chain build budget
     draw_fiber_links(dl, content_top_screen_, clip_y0, clip_y1);
     draw_selection(dl, content_top_screen_, clip_y0, clip_y1);
     draw_flow_labels(dl);  // over the selection mark
-    // Cursor line.
-    if (mouse_x_ >= area_x0_ && mouse_x_ < area_x1)
-        dl->AddLine(ImVec2(mouse_x_, clip_y0), ImVec2(mouse_x_, clip_y1), IM_COL32(255, 255, 255, 60));
+    cursor_line(clip_y0, clip_y1);
     dl->PopClipRect();
+
+    // ---- pinned band ----
+    if (pin_h_ > 0) {
+        const float by1 = clip_y0 - 2;  // (the divider below)
+        mouse_y_ = band_mouse_y;
+        ImGui::PushClipRect(ImVec2(wpos.x, band_y0), ImVec2(wpos.x + size.x, clip_y0), true);
+        ImGui::PushID("pinned");  // (its rows' label buttons and menus apart from the same counter's in a process)
+        for (size_t k = 0; k < pin_shown; ++k) {
+            const Row& r = pinned_rows_[k];
+            if (r.stream >= m_.streams().size() || r.track >= m_.stream(r.stream).counters().size()) continue;
+            draw_one(r, band_y0 + r.y, band_y0, by1);
+        }
+        if (pin_shown < pinned_rows_.size()) {
+            // Left out for lack of room: say so at the bottom right of the label column.
+            char more[64];
+            std::snprintf(more, sizeof(more), "+%zu pinned", pinned_rows_.size() - pin_shown);
+            const ImVec2 ts = ImGui::CalcTextSize(more);
+            const ImVec2 a(area_x0_ - ts.x - 10, by1 - ts.y - 2);
+            dl->AddRectFilled(a, ImVec2(area_x0_ - 2, by1), IM_COL32(40, 40, 46, 230), 3.0f);
+            text_at(dl, a.x + 4, a.y + 1, IM_COL32(170, 230, 170, 255), more);
+            if (ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(a, ImVec2(area_x0_ - 2, by1)))
+                ImGui::SetTooltip(
+                    "%zu more pinned plots do not fit: the band takes at most about half the height.\n"
+                    "Make the window taller, or unpin some (right-click a plot's label).",
+                    pinned_rows_.size() - pin_shown);
+        }
+        dl->PushClipRect(ImVec2(area_x0_, band_y0), ImVec2(area_x1, by1), true);
+        time_marks(band_y0, by1);
+        cursor_line(band_y0, by1);
+        dl->PopClipRect();
+        dl->AddRectFilled(ImVec2(wpos.x, by1), ImVec2(wpos.x + size.x, clip_y0),
+                          ImGui::GetColorU32(ImGuiCol_Separator));
+        ImGui::PopID();
+        ImGui::PopClipRect();
+        mouse_y_ = band_mouse_y < clip_y0 ? -1e9f : band_mouse_y;
+    }
 
     if (rows_.empty()) {
         const char* msg = m_.streams().empty()
                               ? "No data. Open a .svkt file (File > Open, or drop it here) or connect to a producer."
                               : "Loading...";
-        text_at(dl, area_x0_ + 20, wpos.y + 20, kDimText, msg);
+        text_at(dl, area_x0_ + 20, clip_y0 + 20, kDimText, msg);
     }
     // (After the rows: over the label backgrounds.)
-    draw_divider(dl, clip_y0, clip_y1, label_split_state_);
+    draw_divider(dl, band_y0, clip_y1, label_split_state_);
 
-    handle_input(ImVec2(area_x0_, clip_y0), ImVec2(area_x1, clip_y1), child_hovered);
+    // (The band too: wheel zoom, dragging and range selection work over the pinned plots as over the rows.)
+    handle_input(ImVec2(area_x0_, band_y0), ImVec2(area_x1, clip_y1), child_hovered);
 
-    ImGui::SetCursorPos(ImVec2(0, content_h_));
+    // (Scrolled content: the band, then the rows.)
+    ImGui::SetCursorPos(ImVec2(0, content_h_ + pin_h_));
     ImGui::Dummy(ImVec2(1, 1));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 0));
     ImGui::EndChild();
     ImGui::PopStyleVar(2);
 
@@ -634,11 +718,11 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
         ImGui::PopID();
         return clicked;
     };
-    // Mouse over the label of a row without a button (not while it is on the column's splitter).
+    // Mouse over the label of a row without a button (not while it is on the column's splitter; within ImGui's clip
+    // rect: not where the row passes under the pinned band).
     auto row_hovered = [&] {
-        const ImVec2 mp = ImGui::GetIO().MousePos;
-        return label_split_state_ == 0 && ImGui::IsWindowHovered() && mp.x >= x0 && mp.x < x0 + w && mp.y >= y &&
-               mp.y < y + r.h;
+        return label_split_state_ == 0 && ImGui::IsWindowHovered() &&
+               ImGui::IsMouseHoveringRect(ImVec2(x0, y), ImVec2(x0 + w, y + r.h));
     };
     // The label of the row holding the linked fiber (linked_fiber): a tint in its slice's colour and a bar on the
     // highlight wave, under the text.
@@ -1011,33 +1095,172 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
         case RowType::CounterHeader: {
             const bool sys = r.track != 0;
             bool& collapsed = sys ? g.sys_counters_collapsed : g.counters_collapsed;
-            size_t n = 0;
-            for (const CounterSeries& c : s.counters()) n += is_system_counter(m_.str(c.name)) == sys ? 1 : 0;
+            size_t n = 0, n_pinned = 0, n_hidden = 0;
+            for (const CounterSeries& c : s.counters()) {
+                const std::string_view name = m_.str(c.name);
+                if (is_system_counter(name) != sys) continue;
+                ++n;
+                n_pinned += counter_pinned_in(r.stream, name) ? 1 : 0;
+                n_hidden += counter_hidden(name) ? 1 : 0;
+            }
             draw_arrow_icon(dl, x0 + fs * 0.7f, y + r.h * 0.5f, fs * 0.55f, !collapsed, kDimText);
-            char buf[64];
-            std::snprintf(buf, sizeof(buf), sys ? "process metrics (%zu)" : "counters (%zu)", n);
-            text_at(dl, x0 + fs * 1.5f, ty, IM_COL32(170, 230, 170, 255), buf);
+            // The count, and how many are pinned to the band or hidden (never hidden without a hint).
+            std::string buf = (sys ? "process metrics (" : "counters (") + std::to_string(n);
+            if (n_pinned) buf += ", " + std::to_string(n_pinned) + " pinned";
+            if (n_hidden) buf += ", " + std::to_string(n_hidden) + " hidden";
+            buf += ")";
+            text_at(dl, x0 + fs * 1.5f, ty, IM_COL32(170, 230, 170, 255), fit_text(buf, w));
             if (button(sys ? "sysctr" : "ctr", r.stream, r.h)) collapsed = !collapsed;
-            if (ImGui::IsItemHovered())
+            const bool hovered = ImGui::IsItemHovered();
+            ImGui::PushID(sys ? "sysctr_ctx" : "ctr_ctx");
+            ImGui::PushID(static_cast<int>(r.stream));
+            if (hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Right)) ImGui::OpenPopup("##ctr_ctx");
+            const bool ctx_open = ImGui::BeginPopup("##ctr_ctx");
+            if (ctx_open) {
+                // A row per plot: shown, pinned here, pinned in all processes, name (the plot hovered in the menu
+                // shows its help).
+                ImGui::TextUnformatted(sys ? "Process metrics" : "Counters");
+                ImGui::TextDisabled("boxes: shown, pinned to the top in this process, pinned in all processes");
+                ImGui::Separator();
+                for (uint32_t i = 0; i < s.counters().size(); ++i) {
+                    const std::string_view name = m_.str(s.counters()[i].name);
+                    if (is_system_counter(name) != sys) continue;
+                    ImGui::PushID(static_cast<int>(i));
+                    bool shown = !counter_hidden(name), here = counter_pinned_in(r.stream, name),
+                         all = counter_pinned(name);
+                    if (ImGui::Checkbox("##show", &shown)) set_counter_hidden(name, !shown);
+                    ImGui::SetItemTooltip(shown ? "Shown: uncheck to hide this plot in all processes."
+                                                : "Hidden in all processes: check to show it.");
+                    ImGui::SameLine();
+                    if (ImGui::Checkbox("##here", &here)) set_counter_pinned_in(r.stream, name, here);
+                    ImGui::SetItemTooltip(
+                        here ? (all ? "Pinned in all processes: uncheck to unpin it in this one only."
+                                    : "Pinned to the band at the top in this process: uncheck to put it back here.")
+                             : "Pin this process's plot to the band at the top of the timeline, which does not "
+                               "scroll\n(until the viewer closes).");
+                    ImGui::SameLine();
+                    if (ImGui::Checkbox("##all", &all)) set_counter_pinned(name, all);
+                    ImGui::SetItemTooltip(all ? "Pinned in all processes: uncheck to unpin it everywhere."
+                                              : "Pin this plot in all processes, also ones that connect later\n"
+                                                "(kept for the next start).");
+                    ImGui::SameLine();
+                    ImGui::AlignTextToFramePadding();
+                    if (shown) ImGui::TextUnformatted(name.data(), name.data() + name.size());
+                    else ImGui::TextDisabled("%.*s", int(name.size()), name.data());
+                    if (const char* help = system_counter_help(name); help && ImGui::IsItemHovered()) {
+                        ImGui::BeginTooltip();
+                        ImGui::PushTextWrapPos(fs * 32);
+                        ImGui::TextUnformatted(help);
+                        ImGui::PopTextWrapPos();
+                        ImGui::EndTooltip();
+                    }
+                    ImGui::PopID();
+                }
+                ImGui::Separator();
+                ImGui::BeginDisabled(n_hidden == 0);
+                if (ImGui::Button("show all"))
+                    for (const CounterSeries& c : s.counters())
+                        if (is_system_counter(m_.str(c.name)) == sys) set_counter_hidden(m_.str(c.name), false);
+                ImGui::EndDisabled();
+                ImGui::SameLine();
+                ImGui::BeginDisabled(n_pinned == 0);
+                if (ImGui::Button("unpin all"))
+                    for (const CounterSeries& c : s.counters()) {
+                        const std::string_view name = m_.str(c.name);
+                        if (is_system_counter(name) != sys) continue;
+                        if (counter_pinned(name)) set_counter_pinned(name, false);
+                        else set_counter_pinned_in(r.stream, name, false);
+                    }
+                ImGui::EndDisabled();
+                ImGui::SetItemTooltip("Unpins this process's plots, and those pinned in all processes everywhere.");
+                ImGui::TextDisabled(
+                    "Hiding and pinning in all processes go by name and are kept for the next\n"
+                    "start; pinning in this process lasts until the viewer closes.");
+                ImGui::EndPopup();
+            }
+            ImGui::PopID();
+            ImGui::PopID();
+            if (hovered && !ctx_open)
                 ImGui::SetTooltip(sys ? "Process metrics: memory, CPU time, page faults, I/O and more, sampled by the\n"
                                         "tracing library (\"sys.*\" counters; the set depends on the OS).\n"
                                         "Rates are averages over the interval that ends at the sample.\n"
-                                        "Hover a plot for its values; click here to collapse / expand."
+                                        "Hover a plot for its values; click here to collapse / expand,\n"
+                                        "right-click to show, hide or pin plots."
                                       : "Counters: numeric values the process recorded over time, one plot each.\n"
-                                        "Hover a plot for its values; click here to collapse / expand.");
+                                        "Hover a plot for its values; click here to collapse / expand,\n"
+                                        "right-click to show, hide or pin plots.");
             break;
         }
         case RowType::Counter: {
             const CounterSeries& c = s.counters()[r.track];
             const std::string_view cname = m_.str(c.name);
+            const bool in_band = r.lane == 1;
+            // In the pinned band: its process's colour on the left, and its process named when there are several.
+            if (in_band) dl->AddRectFilled(ImVec2(x0, y), ImVec2(x0 + 3, y + r.h), col32(stream_color(r.stream)));
             text_at(dl, x0 + fs * 1.5f, y + 3, kTextCol, fit_text(cname, w));
             char buf[96];
             std::snprintf(buf, sizeof(buf), "%s .. %s", format_value(c.min_value()).c_str(),
                           format_value(c.max_value()).c_str());
-            text_at(dl, x0 + fs * 1.5f, y + 3 + fs, kDimText, buf);
-            if (row_hovered()) {
+            std::string sub = buf;
+            if (in_band && m_.streams().size() > 1) sub = s.display_name() + "  " + sub;
+            text_at(dl, x0 + fs * 1.5f, y + 3 + fs, kDimText, fit_text(sub, w));
+            // (Per process and counter: one menu per plot.)
+            ImGui::PushID(static_cast<int>(r.stream));
+            ImGui::PushID(static_cast<int>(r.track));
+            button("cnt", r.track, r.h);  // (for the hover and the menu; a click does nothing)
+            const bool hovered = ImGui::IsItemHovered();
+            if (hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Right)) ImGui::OpenPopup("##cnt_ctx");
+            const bool ctx_open = ImGui::BeginPopup("##cnt_ctx");
+            const bool pinned_all = counter_pinned(cname);
+            if (ctx_open) {
+                ImGui::TextUnformatted(cname.data(), cname.data() + cname.size());
+                ImGui::Separator();
+                // Pinned in this process only or in all of them (by name: also processes that connect later).
+                if (!in_band) {
+                    if (ImGui::MenuItem("Pin to top: this process")) set_counter_pinned_in(r.stream, cname, true);
+                    ImGui::SetItemTooltip(
+                        "Keep this plot in a band at the top of the timeline that does not scroll,\n"
+                        "so that it stays in view while threads and fibers come and go\n"
+                        "(until the viewer closes).");
+                    if (ImGui::MenuItem("Pin to top: all processes")) set_counter_pinned(cname, true);
+                    ImGui::SetItemTooltip(
+                        "The same for this plot in every process that has it, also processes\n"
+                        "that connect later (kept for the next start).");
+                } else if (pinned_all) {
+                    if (ImGui::MenuItem("Unpin in all processes")) set_counter_pinned(cname, false);
+                    ImGui::SetItemTooltip("Put it back under the counters header of each process.");
+                    size_t n_procs = 0;
+                    for (uint32_t si : order_) n_procs += counter_index(si, cname) != UINT32_MAX ? 1 : 0;
+                    if (n_procs > 1) {
+                        if (ImGui::MenuItem("Unpin in this process only"))
+                            set_counter_pinned_in(r.stream, cname, false);
+                        ImGui::SetItemTooltip("It stays pinned in the other processes, until the viewer closes.");
+                        if (ImGui::MenuItem("Keep pinned in this process only"))
+                            set_counter_pinned_in(r.stream, cname, true);
+                        ImGui::SetItemTooltip(
+                            "Unpins it in the other processes; pinned here until the viewer "
+                            "closes.");
+                    }
+                } else {
+                    if (ImGui::MenuItem("Unpin")) set_counter_pinned_in(r.stream, cname, false);
+                    ImGui::SetItemTooltip("Put it back under the counters header of its process.");
+                    if (ImGui::MenuItem("Pin in all processes")) set_counter_pinned(cname, true);
+                    ImGui::SetItemTooltip(
+                        "Pin this plot in every process that has it, also processes that\n"
+                        "connect later (kept for the next start).");
+                }
+                if (ImGui::MenuItem("Hide in all processes")) set_counter_hidden(cname, true);
+                ImGui::SetItemTooltip("Show it again: right-click the counters header of a process.");
+                ImGui::EndPopup();
+            }
+            ImGui::PopID();
+            ImGui::PopID();
+            if (hovered && !ctx_open && label_split_state_ == 0) {
                 ImGui::BeginTooltip();
                 ImGui::TextUnformatted(cname.data(), cname.data() + cname.size());
+                if (in_band)
+                    ImGui::TextDisabled("pinned %s; process %s", pinned_all ? "in all processes" : "in this process",
+                                        s.display_name().c_str());
                 if (const char* help = system_counter_help(cname)) {
                     ImGui::PushTextWrapPos(fs * 32);
                     ImGui::TextUnformatted(help);
@@ -1045,6 +1268,7 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
                 }
                 ImGui::TextDisabled("lowest .. highest value in the trace: %s", buf);
                 ImGui::TextDisabled("the plot runs from 0 to the highest value");
+                ImGui::TextDisabled("right-click to %s or hide", in_band ? "unpin" : "pin to the top");
                 ImGui::EndTooltip();
             }
             break;
@@ -2396,6 +2620,7 @@ void Timeline::draw_tooltip() {
                 ImGui::TextDisabled("%s samples here: min %s, max %s", format_count(h.count).c_str(),
                                     format_value(h.v_min).c_str(), format_value(h.v_max).c_str());
             ImGui::TextDisabled("at %s", format_axis_time(sat_sub(h.t1, origin_), 1000).c_str());
+            if (m_.streams().size() > 1) ImGui::TextDisabled("process %s", m_.stream(h.stream).display_name().c_str());
             if (const char* help = system_counter_help(m_.str(c.name))) {
                 ImGui::Separator();
                 ImGui::PushTextWrapPos(ImGui::GetFontSize() * 32);

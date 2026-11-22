@@ -920,9 +920,21 @@ TEST_CASE("settings file: format, parse, malformed lines, unknown keys") {
     s.time_axis = TimeAxis::Utc;
     s.lod_px = 3.5f;
     s.max_depth_shown = 7;
+    // Names with the list's separator, the escape character, spaces, control characters and UTF-8.
+    s.pinned_counters = {"sys.cpu", "a,b", "100%", " queue depth ", "tab\there", "\xe6\xb8\xac\xe8\xa9\xa6"};
+    s.hidden_counters = {"sys.mem.rss"};
     TimelineSettings r;
-    CHECK(parse_prefs(format_prefs(s), r) == 11);  // every field
+    CHECK(parse_prefs(format_prefs(s), r) == 13);  // every field
     CHECK(r == s);
+    CHECK(format_prefs(s).find("pinned_counters=sys.cpu,a%2Cb,100%25,%20queue%20depth%20,tab%09here,") !=
+          std::string::npos);
+    // Lists: empty value = empty list; empty names and duplicates dropped; a bad escape keeps the list as it was.
+    TimelineSettings l;
+    CHECK(parse_prefs("pinned_counters=x,,y,x,%41\nhidden_counters=", l) == 2);
+    CHECK(l.pinned_counters == std::vector<std::string>{"x", "y", "A"});
+    CHECK(l.hidden_counters.empty());
+    CHECK(parse_prefs("pinned_counters=a%4\nhidden_counters=b%zz", l) == 0);
+    CHECK(l.pinned_counters == std::vector<std::string>{"x", "y", "A"});
 
     // CRLF, blanks, comments, spaces around '=': read. Malformed values keep the default; numbers are clamped.
     TimelineSettings d;

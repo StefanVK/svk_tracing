@@ -46,6 +46,57 @@ constexpr Field u32_field(const char* key) {
             }};
 }
 
+// A list of names as one value: comma-separated, with '%', ',', spaces and control characters as %XX (names keep
+// any other byte, UTF-8 included). An empty value is an empty list.
+template <std::vector<std::string> TimelineSettings::* M>
+constexpr Field list_field(const char* key) {
+    return {key,
+            [](const TimelineSettings& s) {
+                static constexpr char kHex[] = "0123456789ABCDEF";
+                std::string out;
+                for (const std::string& name : s.*M) {
+                    if (!out.empty()) out += ',';
+                    for (const char ch : name) {
+                        const auto u = static_cast<unsigned char>(ch);
+                        if (u <= 0x20 || u == 0x7f || ch == '%' || ch == ',') {
+                            out += '%';
+                            out += kHex[u >> 4];
+                            out += kHex[u & 15];
+                        } else {
+                            out += ch;
+                        }
+                    }
+                }
+                return out;
+            },
+            [](TimelineSettings& s, std::string_view v) {
+                auto hex = [](char c) {
+                    return c >= '0' && c <= '9'   ? c - '0'
+                           : c >= 'A' && c <= 'F' ? c - 'A' + 10
+                           : c >= 'a' && c <= 'f' ? c - 'a' + 10
+                                                  : -1;
+                };
+                std::vector<std::string> names;
+                std::string cur;
+                for (size_t i = 0; i <= v.size(); ++i) {
+                    if (i == v.size() || v[i] == ',') {
+                        // (No empty names, no duplicates.)
+                        if (!cur.empty() && std::find(names.begin(), names.end(), cur) == names.end())
+                            names.push_back(cur);
+                        cur.clear();
+                    } else if (v[i] == '%') {
+                        if (i + 2 >= v.size() || hex(v[i + 1]) < 0 || hex(v[i + 2]) < 0) return false;
+                        cur += static_cast<char>(hex(v[i + 1]) * 16 + hex(v[i + 2]));
+                        i += 2;
+                    } else {
+                        cur += v[i];
+                    }
+                }
+                s.*M = std::move(names);
+                return true;
+            }};
+}
+
 std::string_view axis_name(TimeAxis a) {
     switch (a) {
         case TimeAxis::LocalTime: return "local";
@@ -89,6 +140,8 @@ const Field kFields[] = {
     u32_field<&TimelineSettings::fiber_group_auto_open, 0, 1000000>("expand_fiber_groups_up_to"),
     u32_field<&TimelineSettings::max_depth_shown, 0, 4096>("max_depth_shown"),
     u32_field<&TimelineSettings::max_flows_in_view, 10, 1000000>("max_flows_in_view"),
+    list_field<&TimelineSettings::pinned_counters>("pinned_counters"),
+    list_field<&TimelineSettings::hidden_counters>("hidden_counters"),
 };
 
 std::string_view trim(std::string_view s) {

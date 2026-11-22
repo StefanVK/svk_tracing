@@ -702,6 +702,9 @@ void App::draw_dialogs() {
                 {"Right-click track / fiber group label",
                  "hide that thread name / fiber group (Sources panel: "
                  "Threads and fibers lists and filters all names)"},
+                {"Right-click counter / metric label",
+                 "pin it to the top in this process or in all (it stays in view while scrolling), or hide it"},
+                {"Right-click counters / metrics header", "show, hide or pin each of its plots"},
                 {"F / L / G / Z / Esc", "fit all / follow live / all flows / zoom to range / clear"},
                 {"H", "hide idle tracks: only rows with something in the visible time range (on / off)"},
                 {"R / Shift+R", "arrange the tracks of the selection's related zones at the top / clear"},
