@@ -184,10 +184,9 @@ Final tree = the working tree after both fix rounds (79 files), committed unchan
     locally on Windows, 3.10 was not run in the second fix round). `viewer_selftest` is excluded
     on the hosted Windows runner (no OpenGL; whether Mesa llvmpipe would work there is
     untested). Hosted-run effects of the 2026-11-20 `ci.yml` edits (item 18) are unconfirmed.
-18. **Small leftovers** (each a few minutes): the `ci.yml` header still says the Windows ctest
-    step takes "about 3 min" (about 5 min, the job 10-13 min); the Dockerfile installs
-    `python3-pip`, `mesa-utils` that nothing uses, and the CI Linux jobs install three Wayland
-    packages although GLFW is built X11-only (try dropping them); the README Linux apt list is
+18. **Small leftovers** (each a few minutes): the Dockerfile installs `python3-pip`,
+    `mesa-utils` and three Wayland packages that nothing uses (GLFW is built X11-only; the
+    hosted Linux jobs no longer install them since 2026-11-22); the README Linux apt list is
     shorter than the CI list and untested; the viewer help row 'F / L / G / Z / Esc' says "clear"
     where Esc clears both the range and the selection; README line 412 (roadmap) still says
     "more client languages on top of the C API" (see decision 16); the one library `fprintf` to
@@ -427,11 +426,25 @@ the alternative.
   benchmarks in WSL and Docker at the same time.
 * GitHub Actions: `.github/workflows/ci.yml`, on push to `master`, pull requests and manual
   dispatch. Linux (ubuntu-24.04, Ninja; a matrix with one job each for g++, g++ 14 and clang 18,
-  `fail-fast` off) and Windows (windows-latest, MSVC): full Release build, fails on warnings
-  outside `_deps`, `ctest -LE integration` (19 tests plus the four `_perf` entries each; serial; a
-  failed test executable is rerun once for the wall-time gates), Python tests (only in the g++ job: nothing in them
-  depends on the C++ compiler). Integration tests and the benchmark run only in
-  `docker/ci.sh`. Excluded: `viewer_selftest` on Windows.
+  `fail-fast` off) and Windows (windows-latest, MSVC with Ninja: the VS generator compiles the
+  files of one project one at a time, and ccache works with cl only under Ninja): full Release
+  build through ccache (one cache per job, saved only by master pushes and manual runs), fails on
+  warnings outside `_deps`, `ctest -LE "integration|perf" -j <cores>` (the wall-time gates are not
+  run on the shared 2-core runners: `svkt_client_metrics_tests_perf` failed an attempt on Windows
+  in run 45025373129; a failed test executable is rerun once), Python tests in a separate job per
+  OS (no build). Integration tests, the perf entries and the benchmark run only locally /
+  in `docker/ci.sh`. Excluded: `viewer_selftest` on Windows.
+  Timing (private repo: 2-core runners): before 2026-11-22 a run took 12-13 min (Windows build
+  8.5-9 min with the VS generator, ctest ~3 min serial on every job); run 45025373129 (373976b,
+  faster stress tests, still serial, no cache) 9.3 min, Windows ctest 165 s of which 81 s
+  `svkt_client_fibermeta_tests`: its "concurrent SVKT_FIBER_ZONE" case spun three threads in
+  lockstep without yielding (175 s pinned to 2 cores locally, 0.3 s since it yields after 4096
+  spins). The client tests pinned to 2 cores locally: 59 s serial, 31 s `-j 2`, 37 s `-j 4`;
+  `svkt_client_server_tests` (~28 s, protocol deadlines) is the longest. With ccache, parallel
+  ctest and the yielding fibermeta case (branch `gh-ci-speed`, 2026-11-22): cold cache, run
+  45029239485, 11.4 min (Windows build 572 s with Ninja, no faster than the VS generator on 2
+  cores; Linux builds 209-319 s; ctest 54-64 s per job); warm cache, run 45030276323, **2.0 min**
+  (114 / 114 ccache hits in every job, builds 3-12 s, ctest 51-57 s, no test rerun).
   History: run 44187652950 (2026-11-17) failed on Windows in the reader backpressure test
   (`test_connection.cpp:309`, fixed in 0f2bccc) and in `viewer_selftest` (excluded since);
   fibermeta (`test_fibermeta.cpp:652`) failed its first attempt in runs 44254716270 and
