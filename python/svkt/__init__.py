@@ -54,9 +54,13 @@ def init(process_name=None, port=P.DEFAULT_PORT, **options):
 
     Options (keyword arguments, see :class:`svkt.Config`):
 
-    * ``bind_address`` ("0.0.0.0"), ``port`` (47474; 0 = ephemeral), ``port_range`` (16)
-    * ``enable_server`` (True), ``enable_discovery`` (True: multicast + registry file;
-      multicast only on the interface(s) ``bind_address`` listens on, PROTOCOL 7.1)
+    * ``bind_address`` ("127.0.0.1": only consumers on this machine can connect; the
+      stream is neither authenticated nor encrypted, so "0.0.0.0" or an interface
+      address is an explicit choice; for a remote viewer prefer an SSH tunnel),
+      ``port`` (47474; 0 = ephemeral), ``port_range`` (16)
+    * ``enable_server`` (True), ``enable_discovery`` (True: the local registry file),
+      ``discovery_multicast`` (False; True also announces by multicast, only on the
+      interface(s) ``bind_address`` listens on, PROTOCOL 7.1)
     * ``tiers``: list of ``(capacity_in_records, min_level)``; shared by all threads.
       Default ``[(100000, DETAIL), (50000, NORMAL), (25000, IMPORTANT)]``.
     * ``min_level`` (DETAIL): runtime recording filter.

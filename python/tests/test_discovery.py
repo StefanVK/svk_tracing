@@ -31,7 +31,7 @@ class DiscoveryTests(TracerTestCase):
         self.reg = os.path.join(self.tmp, "registry")
         # Announce to a unicast loopback receiver instead of the real multicast
         # group so the test cannot disturb (or be disturbed by) anything else.
-        self.restart(enable_discovery=True, registry_dir=self.reg,
+        self.restart(enable_discovery=True, discovery_multicast=True, registry_dir=self.reg,
                      discovery_group="127.0.0.1", discovery_port=self.udp.getsockname()[1],
                      discovery_interfaces=["127.0.0.1"])
 
@@ -74,6 +74,40 @@ class DiscoveryTests(TracerTestCase):
         self.assertTrue(busy)
         svkt.shutdown()
         self.assertFalse(os.path.exists(path), "registry file removed on clean exit")
+
+
+class DefaultExposureTests(TracerTestCase):
+    """The defaults keep a producer off the network: loopback listener, registry
+    file only (the stream is neither authenticated nor encrypted)."""
+
+    def test_defaults(self):
+        cfg = svkt.Config()
+        self.assertEqual(cfg.bind_address, "127.0.0.1")
+        self.assertTrue(cfg.enable_discovery)
+        self.assertFalse(cfg.discovery_multicast)
+
+    def test_registry_file_without_multicast(self):
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(udp.close)
+        udp.bind(("127.0.0.1", 0))
+        udp.settimeout(1.5)
+        reg = os.path.join(self.tmp, "registry")
+        # Everything a datagram would need is set up, except discovery_multicast.
+        self.restart(enable_discovery=True, registry_dir=reg, discovery_group="127.0.0.1",
+                     discovery_port=udp.getsockname()[1], discovery_interfaces=["127.0.0.1"])
+        tr = svkt._core.current_tracer()
+        path = os.path.join(reg, "%016x.ann" % tr.instance_id)
+        deadline = time.monotonic() + 5
+        while not os.path.exists(path) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        with open(path, "rb") as f:                 # local consumers still find it
+            self.assertEqual(parse_announcement(f.read())["port"], svkt.port())
+        with self.assertRaises(socket.timeout):     # more than one announce interval
+            udp.recvfrom(4096)
+        a = tr.server.announcer
+        self.assertFalse(a.multicast)
+        self.assertIsNone(a._sock, "no UDP socket is opened")
+        self.assertFalse(any(t.name == "svkt-ifaces" for t in threading.enumerate()))
 
 
 class _RecordingSocket:
@@ -119,7 +153,7 @@ class AnnounceInterfaceTests(TracerTestCase):
         from svkt._discovery import Announcer
         tr = svkt._core.current_tracer()
         for k, v in dict(dict(registry_dir=os.path.join(self.tmp, "registry"),
-                              discovery_interfaces=None), **cfg).items():
+                              discovery_interfaces=None, discovery_multicast=True), **cfg).items():
             setattr(tr.cfg, k, v)
         return Announcer(tr, cfg.get("bind_address"))
 
@@ -129,7 +163,7 @@ class AnnounceInterfaceTests(TracerTestCase):
         udp.bind(("127.0.0.1", 0))
         udp.settimeout(5)
         # No discovery_interfaces: the bind address alone limits the announcement.
-        self.restart(enable_discovery=True, bind_address="127.0.0.1",
+        self.restart(enable_discovery=True, discovery_multicast=True, bind_address="127.0.0.1",
                      registry_dir=os.path.join(self.tmp, "registry"),
                      discovery_group="127.0.0.1", discovery_port=udp.getsockname()[1])
         a = svkt._core.current_tracer().server.announcer

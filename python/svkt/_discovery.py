@@ -153,6 +153,7 @@ class Announcer:
         (announce_interfaces_for_bind)."""
         self.tr = tr
         cfg = tr.cfg
+        self.multicast = bool(cfg.discovery_multicast)   # False: registry file only
         self.group = cfg.discovery_group
         self.port = int(cfg.discovery_port)
         if cfg.discovery_interfaces:
@@ -204,14 +205,17 @@ class Announcer:
         return self._sock
 
     def announce(self, port, busy):
-        """Sends one announcement on every announcement interface (all up
-        interfaces, or only the listener's, see __init__) and refreshes the
-        registry file if the port/busy state changed. Never raises."""
+        """Refreshes the registry file if the port/busy state changed and, with
+        cfg.discovery_multicast, sends one announcement on every announcement
+        interface (all up interfaces, or only the listener's, see __init__).
+        Never raises."""
         data = announcement(self.tr, port, busy)
         state = (port, busy)
         if state != self._last_state:
             self._write_registry(data)
             self._last_state = state
+        if not self.multicast:
+            return
         self._maybe_resolve()
         try:
             s = self._socket()

@@ -10,7 +10,7 @@ or Chrome Trace Event JSON (Perfetto UI / chrome://tracing). Wire format:
 ```python
 import svkt
 
-svkt.init(process_name="inspection")            # TCP 47474 (+15 probing), discovery on
+svkt.init(process_name="inspection")            # TCP 127.0.0.1:47474 (+15 probing), local registry
 
 with svkt.zone("load_image", path=p) as z:      # kwargs become args
     img = load(p)
@@ -47,7 +47,7 @@ Everything is a cheap no-op before `init()` and after `shutdown()`.
 
 | Function | Notes |
 |---|---|
-| `init(process_name=None, port=47474, **options)` | Starts recording + the `svkt-server` thread. Options: `bind_address` ("0.0.0.0"), `port_range` (16), `port=0` (ephemeral), `enable_server`, `enable_discovery`, `tiers`, `min_level`, `stream_interval_ms`, `max_live_records`, `allow_remote_save`, `allow_remote_save_from_network`, `save_directory`, `save_max_files`, `save_max_bytes`. Returns False if already active. |
+| `init(process_name=None, port=47474, **options)` | Starts recording + the `svkt-server` thread. Options: `bind_address` ("127.0.0.1": this machine only; "0.0.0.0" or an interface address to listen on the network, see "Remote access" in the main README), `port_range` (16), `port=0` (ephemeral), `enable_server`, `enable_discovery` (local registry file), `discovery_multicast` (False), `tiers`, `min_level`, `stream_interval_ms`, `max_live_records`, `allow_remote_save`, `allow_remote_save_from_network`, `save_directory`, `save_max_files`, `save_max_bytes`. Returns False if already active. |
 | `shutdown()` | Sends remaining live data + Goodbye, stops the server, removes the registry file. Also registered with `atexit`. |
 | `zone(name, level=NORMAL, color=0, severity=INFO, **args)` | Context manager (`with` / `async with`). Methods: `arg(k, v)`, `set_name(n)`, `severity(s)` (marks the zone `WARNING` / `ERROR` like the `severity` keyword, keeps its level; the last call wins), `flow_begin/step/end(fid)` (all chainable). Exceptions escaping the block are recorded as arg `exception` (`"ValueError: msg"`) and re-raised. |
 | `traced` / `traced("name", level=..., color=...)` | Decorator for sync and `async def` functions (generator functions are returned unchanged). |
@@ -169,16 +169,21 @@ record bodies never exceed 65535 bytes (excess args are dropped, flagged).
   the save directory (default Windows `%TEMP%\svkt`; POSIX `<TMPDIR or /tmp>/svkt-<euid>`,
   created 0700 and refused unless it is a real directory owned by the user),
   1 in flight, >= 5 s apart, quota (50 files / 2 GiB).
-* **Discovery.** Multicast announcement every second (239.255.47.73:47473) on
-  the interface(s) the server listens on (PROTOCOL 7.1, as the C++ client):
-  every up IPv4 interface for `bind_address="0.0.0.0"` (re-enumerated every
-  30 s; Linux via ioctls), only 127.0.0.1 for a loopback bind (not announced
-  on the network), only that interface for any other IPv4 address (nothing is
-  sent if it cannot be selected; never the default route) and none for a
-  specific IPv6 address. Plus a registry file
+* **Discovery.** A registry file
   `<temp>/svkt-registry/<instance_id>.ann` (deleted on exit; written through a
   randomly named O_EXCL temp file; a directory the producer creates is mode
-  1777).
+  1777): how viewers on the same machine find the process. Only with
+  `discovery_multicast=True` also a multicast announcement every second
+  (239.255.47.73:47473) on the interface(s) the server listens on (PROTOCOL
+  7.1, as the C++ client): every up IPv4 interface for
+  `bind_address="0.0.0.0"` (re-enumerated every 30 s; Linux via ioctls), only
+  127.0.0.1 for a loopback bind (not announced on the network), only that
+  interface for any other IPv4 address (nothing is sent if it cannot be
+  selected; never the default route) and none for a specific IPv6 address.
+* **Network exposure.** As the C++ client: the server listens on 127.0.0.1
+  unless `bind_address` says otherwise, because the stream is neither
+  authenticated nor encrypted. For a viewer on another machine use an SSH
+  tunnel ("Remote access" in the main README).
 
 ## Interop: viewing Python and C++ processes together
 
@@ -186,7 +191,7 @@ Python and C++ producers speak the same protocol, so the viewer treats them
 alike:
 
 1. Start the processes normally. Each producer listens on the first free port
-   of 47474..47489 and announces itself (multicast + local registry), so the
+   of 47474..47489 and registers itself (local registry file), so the
    viewer's Sources panel lists all of them; connect to each (or use
    `svkt capture 127.0.0.1:47474 127.0.0.1:47475 -o session.svkt`).
 2. All processes on one machine report the same `clock_domain_id` and use the

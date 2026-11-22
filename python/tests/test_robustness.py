@@ -1336,7 +1336,8 @@ class ForkTests(TracerTestCase):
         udp.bind(("127.0.0.1", 0))
         udp.settimeout(5)
         reg = os.path.join(self.tmp, "registry")
-        self.restart(enable_discovery=True, registry_dir=reg, discovery_group="127.0.0.1",
+        self.restart(enable_discovery=True, discovery_multicast=True, registry_dir=reg,
+                     discovery_group="127.0.0.1",
                      discovery_port=udp.getsockname()[1], discovery_interfaces=["127.0.0.1"])
         udp.recvfrom(4096)                      # the announcer socket exists
         c = Consumer(svkt.port())

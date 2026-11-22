@@ -79,13 +79,19 @@ struct Config {
     // not fit under it. The previous limits are restored if locking fails.
     bool lock_memory = false;
     bool enable_server = true;
-    // IPv4 address the server listens on. Multicast discovery announces only there: on every up
-    // interface for 0.0.0.0, on loopback only for a 127.x.x.x address (the producer is then not
-    // visible on the network), else on that interface only (PROTOCOL 7.1).
-    std::string bind_address = "0.0.0.0";
+    // IPv4 address the server listens on. The default is loopback: only consumers on this machine can
+    // connect. The stream is neither authenticated nor encrypted, so listening on the network is an
+    // explicit choice: "0.0.0.0" (every interface) or one interface's address. For a remote viewer
+    // prefer an SSH tunnel to the loopback port (README "Remote access").
+    std::string bind_address = "127.0.0.1";
     uint16_t port = 47474;  // tries port..port+port_range-1; 0 = ephemeral
     uint16_t port_range = 16;
-    bool enable_discovery = true;                 // multicast announce + local registry file
+    // Local registry file (PROTOCOL 7.2): how consumers on this machine find the process.
+    bool enable_discovery = true;
+    // Also announce by multicast (PROTOCOL 7.1; needs enable_discovery), only where the server listens:
+    // on every up interface for 0.0.0.0, on loopback only for a 127.x.x.x address (the producer is then
+    // not visible on the network), else on that interface only.
+    bool discovery_multicast = false;
     uint32_t stream_interval_ms = 2;              // streamer poll period
     bool use_tsc = true;                          // rdtsc when an invariant TSC is available
     bool allow_remote_save = true;                // SaveRequest from loopback peers
@@ -110,7 +116,7 @@ struct Config {
 // already active returns true and ignores the new config. After shutdown(), init()
 // re-activates recording with the existing pool and takes ONLY min_level from the new
 // config: every other field (memory and tiers, but also enable_server, bind_address, port,
-// enable_discovery and the save settings) keeps the value of the first successful init(),
+// enable_discovery, discovery_multicast and the save settings) keeps the value of the first successful init(),
 // so the server comes back with the first call's network settings (or stays off), and
 // init() still returns true.
 bool init(const Config& cfg = {});

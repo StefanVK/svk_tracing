@@ -105,7 +105,7 @@ int main() {
         {32ull << 20, svkt::Level::Detail},         // tier 0: most recent data, every level
         {16ull << 20, svkt::Level::Normal},         // tier 1: older data, Normal and above
         {8ull << 20, svkt::Level::Important}};      // tier 2: oldest data, Important and above
-    // cfg.bind_address = "127.0.0.1";              // default 0.0.0.0:47474 (+15 probing)
+    // cfg.bind_address = "0.0.0.0";                // default 127.0.0.1:47474 (+15 probing): this machine only
     svkt::init(cfg);
     ...
 }
@@ -229,7 +229,7 @@ two records per command (a runtime-named zone alone: ~35 ns), 392 bytes per `Asy
 ```python
 import sys; sys.path.insert(0, "python")        # or: pip install ./python
 import svkt
-svkt.init(process_name="inspection")            # TCP 47474.., discovery on
+svkt.init(process_name="inspection")            # TCP 127.0.0.1:47474.., listed by local viewers
 
 with svkt.zone("load_image", path=p) as z:      # kwargs become args
     z.arg("bytes", len(img))
@@ -249,7 +249,7 @@ one host). Details: [python/README.md](python/README.md).
 ### View it live
 
 ```bash
-svkt_viewer                      # lists running producers (multicast + local registry); click Connect
+svkt_viewer                      # lists running producers (local registry; multicast if they announce); click Connect
 svkt_viewer --connect 127.0.0.1:47474 --connect 127.0.0.1:47475
 svkt_viewer --open run.svkt other.svkt
 svkt_viewer --demo               # realtime synthetic data, no producer needed
@@ -295,6 +295,37 @@ connection's rate, queue, drops and clock alignment and can ask a producer to sa
 snapshot on its side ("save on producer"). The View menu's settings and those in *View > Settings*
 (except the budgets) are remembered between runs, in `%APPDATA%\svkt\viewer.ini` (Windows) or
 `~/.config/svkt/viewer.ini`; `--no-settings` starts from the defaults without touching it.
+
+### Remote access
+
+The stream has no authentication and no encryption: whoever can connect to a producer's port
+reads the whole retained trace and takes its one consumer slot. So by default a producer listens
+on `127.0.0.1` only and makes itself known only through a registry file on its own machine;
+nothing is reachable or announced on the network unless the application asks for it.
+
+The recommended way to a process on another machine is an SSH tunnel to its loopback port. SSH
+then does the authentication (your keys) and the encryption, and the producer keeps its defaults:
+
+```bash
+ssh -N -L 47474:127.0.0.1:47474 user@machine     # leave it running
+svkt_viewer --connect 127.0.0.1:47474            # or: svkt capture 127.0.0.1:47474 -o run.svkt
+```
+
+* `-L LOCAL:127.0.0.1:REMOTE`: `REMOTE` is the producer's port on that machine (the first free
+  one of 47474..47489; `svkt discover` run there lists the producers and their ports), `LOCAL`
+  any free port here (take another one, e.g. `-L 50001:127.0.0.1:47474`, while a local producer
+  has 47474). Several processes: one `-L` each.
+* Needs an SSH server on the traced machine (OpenSSH on Linux; the optional *OpenSSH Server*
+  feature on Windows) and nothing else: no firewall rule for SVKT.
+* To the producer a tunnelled viewer is a loopback peer, so "save on producer" works as it does
+  locally (`allow_remote_save`); the file is written on the traced machine.
+* The traced machine's `sshd` encrypts the stream, which costs CPU there in proportion to the
+  amount of data streamed.
+
+Without SSH, on a network where everybody may read the trace: `cfg.bind_address = "0.0.0.0"` (or
+one interface's address; Python `bind_address=`) makes the port reachable from that network, and
+`cfg.discovery_multicast = true` (Python `discovery_multicast=True`) announces the process
+(host, process name, pid, port) there every second, so that viewers on the network list it.
 
 ### Capture, inspect, convert (CLI)
 
@@ -434,15 +465,23 @@ Against the design targets: static zones meet ≤ 25 ns with both compilers (the
 
 ## Platform notes
 
-* **Windows firewall**: a producer binds `0.0.0.0:47474` by default and the viewer joins the
-  discovery multicast group on `0.0.0.0:47473`, so Windows Defender Firewall asks once per
-  executable. Use `Config::bind_address = "127.0.0.1"` (Python: `bind_address=`) for local
-  only tracing and `svkt_viewer --no-multicast` (the local registry file still finds local
-  producers). Tests and automated modes only bind 127.0.0.1.
+* **Windows firewall**: a producer binds `127.0.0.1:47474` by default, which needs no firewall
+  rule. Windows Defender Firewall asks once per executable for a producer told to listen on the
+  network (`bind_address`, see Remote access) and for the viewer, which joins the discovery
+  multicast group on `0.0.0.0:47473`; `svkt_viewer --no-multicast` avoids that (the local registry
+  file still finds local producers). Tests and automated modes only bind 127.0.0.1.
+* **Containers**: a published port (`docker run -p`) reaches the container's network interface,
+  not its loopback, so a producer in a container needs `bind_address = "0.0.0.0"`; publish it as
+  `-p 127.0.0.1:47474:47474` to keep it local to the host. A producer in WSL2 needs nothing: its
+  `127.0.0.1` port is reachable from Windows at `127.0.0.1:<port>` (WSL's localhost forwarding);
+  it is not in the Windows registry, so connect by address.
 * **Linux viewer packages**: OpenGL + X11 development packages (see Build). GLFW is built
   for X11 only (works under XWayland). Headless: `xvfb-run -a svkt_viewer --selftest`.
 * **Discovery** is IPv4 only. The local registry lives in `%TEMP%\svkt-registry` (Windows)
-  and literally `/tmp/svkt-registry` (Linux, regardless of `TMPDIR`).
+  and literally `/tmp/svkt-registry` (Linux, regardless of `TMPDIR`). `%TEMP%` is per user: a
+  Windows producer running under another account (a service) is not listed by your viewer; connect
+  to `127.0.0.1:<port>`, or set `discovery_multicast` on the producer (with the default loopback
+  bind it announces on loopback only).
 * **WSL2**: its CLOCK_MONOTONIC changes rate against the TSC in steps of up to ~5 % and its
   wall clock is stepped by the host. SVKT compensates (10 Hz clock samples, consumers
   interpolate instead of extrapolating), which leaves a cross-process placement error of

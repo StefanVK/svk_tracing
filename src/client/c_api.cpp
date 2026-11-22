@@ -92,6 +92,7 @@ void svkt_config_init(svkt_config* c) {
     c->min_level = static_cast<uint8_t>(d.min_level);
     c->metrics_interval_ms = d.metrics_interval_ms;
     c->metrics_important_ms = d.metrics_important_ms;
+    c->discovery_multicast = d.discovery_multicast ? 1 : 0;
 }
 
 int svkt_init(const svkt_config* in) {
@@ -130,6 +131,7 @@ int svkt_init(const svkt_config* in) {
         cfg.min_level = to_level(c.min_level);
         cfg.metrics_interval_ms = c.metrics_interval_ms;
         cfg.metrics_important_ms = c.metrics_important_ms;
+        cfg.discovery_multicast = c.discovery_multicast != 0;
         return svkt::init(cfg) ? 1 : 0;
     } catch (...) {
         return 0;

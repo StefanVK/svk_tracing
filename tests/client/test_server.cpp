@@ -77,6 +77,7 @@ Env& env() {
         c.process_name = "svkt_server_test";
         c.enable_server = true;
         c.enable_discovery = true;
+        c.discovery_multicast = true;  // off by default; restricted to loopback by the bind address
         c.bind_address = "127.0.0.1";
         c.port = 0;
         c.tiers = {
@@ -1069,6 +1070,31 @@ TEST_CASE("discovery: multicast announcements go out only on the interface the s
         d.stop();
         CHECK_FALSE(fs::exists(sd::registry_file_path(info.instance_id)));
     }
+}
+
+TEST_CASE("discovery: the defaults keep a producer off the network") {
+    // Loopback listener, registry file only: nothing listens on or is announced to the network unless the
+    // application asks for it (the stream is neither authenticated nor encrypted).
+    const svkt::Config def;
+    CHECK(def.bind_address == "127.0.0.1");
+    CHECK(def.enable_discovery);
+    CHECK_FALSE(def.discovery_multicast);
+    REQUIRE(env().ok);
+    sd::AnnounceInfo info;
+    info.tcp_port = 1;
+    info.pid = sd::os::process_id();
+    info.instance_id = 0x5EED00000000B1D1ull;  // not this process's
+    info.process_name = "svkt_server_test_nomc";
+    sd::Discovery d;
+    d.start(info, def.discovery_multicast, sd::announce_interface_for_bind("0.0.0.0"));
+    REQUIRE(d.running());
+    CHECK_FALSE(d.multicast());
+    CHECK(fs::exists(sd::registry_file_path(info.instance_id)));  // local consumers still find it
+    d.tick(1);
+    d.tick(2000000000ull);
+    CHECK(d.interfaces().empty());  // tick() never got as far as choosing interfaces to send on
+    d.stop();
+    CHECK_FALSE(fs::exists(sd::registry_file_path(info.instance_id)));
 }
 
 TEST_CASE("a consumer that floods Pings without reading cannot grow the producer's output buffer") {

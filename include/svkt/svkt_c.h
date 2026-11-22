@@ -74,10 +74,10 @@ typedef struct svkt_config {
     uint32_t max_fibers;
     int32_t lock_memory;
     int32_t enable_server;
-    const char* bind_address; /* NULL = "0.0.0.0" */
+    const char* bind_address; /* NULL = "127.0.0.1" (this machine only); "0.0.0.0" = every interface */
     uint16_t port;            /* 0 = ephemeral */
     uint16_t port_range;
-    int32_t enable_discovery;
+    int32_t enable_discovery; /* local registry file */
     uint32_t stream_interval_ms;
     int32_t use_tsc;
     int32_t allow_remote_save;
@@ -89,6 +89,7 @@ typedef struct svkt_config {
     uint8_t min_level;
     uint32_t metrics_interval_ms;  /* process metrics ("sys.*" counters); 0 = off */
     uint32_t metrics_important_ms; /* one sample this often at SVKT_LEVEL_IMPORTANT; 0 = none */
+    int32_t discovery_multicast;   /* also announce by multicast (needs enable_discovery); default 0 */
 } svkt_config;
 
 typedef struct svkt_stats {

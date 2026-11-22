@@ -527,9 +527,12 @@ class Config:
         self.process_name = None
         self.port = P.DEFAULT_PORT
         self.port_range = P.PORT_RANGE
-        self.bind_address = "0.0.0.0"
+        # Loopback: only consumers on this machine can connect (the stream is neither
+        # authenticated nor encrypted). "0.0.0.0" or an interface address opts in to the network.
+        self.bind_address = "127.0.0.1"
         self.enable_server = True
-        self.enable_discovery = True
+        self.enable_discovery = True         # local registry file (PROTOCOL 7.2)
+        self.discovery_multicast = False     # also announce by multicast (PROTOCOL 7.1)
         # Shared tiers: (capacity in records, min_level). Tier 0 receives everything
         # >= its min_level; tier k+1 is fed by demotion out of tier k.
         self.tiers = [(100_000, DETAIL), (50_000, NORMAL), (25_000, IMPORTANT)]
@@ -551,7 +554,8 @@ class Config:
         self.registry_dir = None
         self.discovery_group = P.DISCOVERY_GROUP
         self.discovery_port = P.DISCOVERY_PORT
-        self.discovery_interfaces = None   # None = the listener's (PROTOCOL 7.1: all for 0.0.0.0)
+        # Multicast interfaces: None = the listener's (PROTOCOL 7.1: all for 0.0.0.0)
+        self.discovery_interfaces = None
         self.install_atexit = True
         for k, v in kw.items():
             if not hasattr(self, k):

@@ -259,11 +259,8 @@ the alternative.
 8. **GCC < 12 workaround**: `core.cpp` is compiled with `-fno-tree-slp-vectorize` only for GCC
    < 12 (a 10 ns regression there); measured 2026-11-20 on g++ 13.3 that the flag gives
    nothing. Confirm the gate.
-9. **Network exposure**: `Config::bind_address` defaults to `0.0.0.0` (all interfaces), the
-   stream is unauthenticated, multicast discovery is on by default (`enable_discovery`).
-   `SaveRequest` is accepted from loopback peers (`allow_remote_save`). Production machines
-   probably want `127.0.0.1` or an explicit interface by default: unchanged, confirm. Round 6
-   added decisions 13 and 14 around it.
+9. **Network exposure**: decided by the maintainer 2026-11-22 (change log): `bind_address` defaults to
+   `127.0.0.1`, multicast is opt-in (`discovery_multicast`), SSH tunnels for remote viewing.
 10. **Non-parking thread attach as a public option (CA-1).** Default now: the first event waits
     for the pool lock (HEAD behaviour, nothing dropped). The opt-in internal switch
     `detail::g_attach_never_waits` (50 us spin, drop counted in `events_dropped_no_chunk` with no
@@ -289,7 +286,8 @@ the alternative.
     only, a specific address on that interface only (nothing is sent if it cannot be selected,
     never the default route), `0.0.0.0` on every up interface as before; the Python client does
     the same (a specific IPv6 bind gets only the registry file); an unparsable address means all
-    interfaces. Decision: confirm, and decide on the default address (decision 9).
+    interfaces. Decision: confirm. (The default address is decided: decision 9. Since then the
+    rule only applies to producers that set `discovery_multicast`.)
 14. **Handshake snapshot rate limit (LC-5, deferred).** Every handshake takes a full-pool
     snapshot synchronously on the server thread with no rate limit: a peer can keep it copying.
     Alternative: limit snapshots per peer / per second. Part of decision 9.
@@ -466,7 +464,7 @@ the alternative.
 ## 4. What exists and review history
 
 * `src/client` (`svkt`): C++20 instrumentation library: shared chunk pool with 3 tiers (demotion
-  by level), lock-free chunk hand-off, streaming server (TCP; `bind_address` defaults to `0.0.0.0`, decision 9),
+  by level), lock-free chunk hand-off, streaming server (TCP; `bind_address` defaults to `127.0.0.1`, decision 9),
   snapshots / saves (`.svkt`, Chrome JSON), fibers / coroutines (`svkt/coro.hpp`), C API (static
   library only).
 * `src/reader` (`svkt_reader`), `tools/cli` (`svkt` CLI), `viewer` (Dear ImGui timeline).
@@ -579,6 +577,46 @@ and 24 of 25 tests passed, the failure being `reader_cli_smoke`, since fixed, se
 log).
 
 ## 6. Change log, newest first
+
+### 2026-11-22: producers stay off the network by default (decision 9)
+
+* Decided by the maintainer: there is no authentication or encryption, so a producer is local unless
+  the application says otherwise, and remote viewing goes through an SSH tunnel.
+* `Config::bind_address` defaults to `127.0.0.1` (was `0.0.0.0`); C API `bind_address = NULL` and
+  Python `bind_address` likewise. Listening on the network: `"0.0.0.0"` or an interface address.
+* New `Config::discovery_multicast` (default false; C API field appended at the end of
+  `svkt_config`, so callers built against the older struct get the default; Python
+  `discovery_multicast=False`). `enable_discovery` now means the registry file only, which stays
+  on: viewers on the same machine list a producer as before. With multicast off no UDP socket is
+  opened (Python: also no interface enumeration thread).
+* Not a wire change (no minor revision): PROTOCOL 3 says the stream is unauthenticated and
+  unencrypted and recommends loopback plus a tunnel; 7.1 says announcements are optional.
+* Examples: `--bind` defaults to `127.0.0.1`, new `--multicast`.
+* README "Remote access": the SSH tunnel recipe, what a tunnelled viewer is to the producer (a
+  loopback peer: `allow_remote_save` applies), and the opt-in for a trusted network. Platform
+  notes: containers need `bind_address = "0.0.0.0"` behind a published port; a Windows producer
+  under another account is not in the user's registry directory.
+* Behaviour change for existing applications: a viewer on another machine no longer finds or
+  reaches a producer that relied on the defaults. Either tunnel, or set `bind_address` (and
+  `discovery_multicast` to be listed).
+* Tests: defaults (C++, C, Python); a `Discovery` started without multicast writes the registry
+  file and sends nothing; Python: registry file written, no datagram within 1.5 s, no socket.
+  The existing multicast tests now set `discovery_multicast`.
+* Tunnel recipe checked end to end: Python producer in WSL2 with the defaults (port 47600), a
+  throwaway `sshd` there on 127.0.0.1:2222 (own config and keys), Windows `ssh -N -L
+  50001:127.0.0.1:47600`, `svkt capture 127.0.0.1:50001 --seconds 3`: 1757 zones, 0 dropped; the
+  producer's port was refused on the WSL network address. Also: a service bound to `127.0.0.1`
+  inside WSL2 answers on Windows `127.0.0.1` (localhost forwarding), so a Windows viewer reaches
+  a WSL2 producer by address without a tunnel. Not tried: a Windows OpenSSH server, "save on
+  producer" through a tunnel.
+* Verified: Windows MSVC 19.52 Release (client, reader, client tests, examples; no viewer or CLI
+  build, they are unchanged): 0 warnings outside `_deps`, ctest 17 of 18 in the parallel run
+  while three Docker runs were going, `svkt_client_metrics_tests` (too few samples) passed when
+  rerun alone; Python 3 on Windows 142 tests OK (6 skipped). Docker Ubuntu 24.04 with g++ 13,
+  g++ 14 and clang 18, run side by side: warning-clean, ctest 27 of 27, Python 142 OK (3
+  skipped), `CI OK`, each.
+* Proposed, not decided: the viewer and `svkt capture` opening SSH tunnels themselves
+  (`--connect ssh://user@host`), by running the system `ssh` client.
 
 ### 2026-11-22: viewer: the warnings / errors behind a count chip in its tooltip
 

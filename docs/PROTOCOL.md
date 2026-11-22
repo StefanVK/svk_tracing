@@ -137,6 +137,11 @@ positive `TimeOffset` moves the stream later on the timeline.
 ## 3. Transport
 
 * The **producer listens** on TCP; the consumer connects.
+* The stream is **neither authenticated nor encrypted**. Producers SHOULD listen on the
+  loopback interface unless the application configures another address (the C++ and Python
+  clients do: `bind_address`, default `127.0.0.1`). A consumer on another machine SHOULD
+  reach the producer through an authenticated, encrypted channel that ends on the producer's
+  loopback port, e.g. an SSH tunnel (`ssh -L`).
 * Default base port **47474**; if busy, producers try up to base+15. Windows
   producers MUST set `SO_EXCLUSIVEADDRUSE` and MUST NOT set `SO_REUSEADDR` on
   the listener (otherwise two producers can share a port). Linux: `SO_REUSEADDR`
@@ -403,7 +408,9 @@ tracks carry `FiberSlice` records for the intervals they executed each fiber.
 
 ### 7.1 Multicast announcements
 
-Producers (if enabled) send an announcement every second to IPv4 multicast
+Optional, and off unless the application enables it (`discovery_multicast` in the C++ and
+Python clients; the local registry of 7.2 does not depend on it). Such producers send an
+announcement every second to IPv4 multicast
 group **239.255.47.73**, UDP port **47473**, TTL 1, `IP_MULTICAST_LOOP` on, on
 every up interface the producer listens on (`IP_MULTICAST_IF`): all of them for
 a server bound to 0.0.0.0, only the loopback interface (127.0.0.1) for a

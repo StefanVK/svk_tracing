@@ -8,6 +8,8 @@ int svkt_c_scenario_init(void) {
     svkt_config_init(&cfg);
     if (cfg.struct_size != sizeof(svkt_config)) return 0;
     if (cfg.tier_count < 1 || cfg.port != 47474) return 0;
+    /* defaults keep a producer off the network: loopback listener (NULL), no multicast */
+    if (cfg.bind_address != NULL || !cfg.enable_discovery || cfg.discovery_multicast) return 0;
     cfg.process_name = "svkt_c_test";
     cfg.enable_server = 0;
     cfg.enable_discovery = 0;

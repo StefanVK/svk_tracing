@@ -250,8 +250,9 @@ bool Server::start(Global& g) {
         a.host_name = g.host_name;
         a.clock_domain = g.clock_domain;
         try {
-            // Announced only where the server listens (PROTOCOL 7.1): a loopback bind stays off the network.
-            disc_.start(a, true, announce_interface_for_bind(g.cfg.bind_address));
+            // The registry file always; multicast only on request, and then only where the server listens
+            // (PROTOCOL 7.1): a loopback bind stays off the network.
+            disc_.start(a, g.cfg.discovery_multicast, announce_interface_for_bind(g.cfg.bind_address));
         } catch (...) {
         }
     }

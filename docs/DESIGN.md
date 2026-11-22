@@ -72,10 +72,11 @@ struct Config {
     uint32_t max_fibers = 4096;               // fixed-size fiber metadata table
     bool     lock_memory = false;             // VirtualLock / mlock the chunk pool
     bool     enable_server = true;
-    std::string bind_address = "0.0.0.0";
+    std::string bind_address = "127.0.0.1";   // this machine only; "0.0.0.0" / an interface address = network (1.7)
     uint16_t port = 47474;                    // tries port..port+port_range-1; 0 = ephemeral (tests)
     uint16_t port_range = 16;
-    bool     enable_discovery = true;         // multicast announce + local registry file
+    bool     enable_discovery = true;         // local registry file
+    bool     discovery_multicast = false;     // also announce by multicast, where the server listens
     uint32_t stream_interval_ms = 2;          // streamer poll period
     bool     use_tsc = true;                  // rdtsc when an invariant TSC is available
     bool     allow_remote_save = true;        // SaveRequest from loopback peers
@@ -679,10 +680,20 @@ One background thread (`svkt-server`); a second worker thread executes saves /
 exports so they never stall streaming.
 
 * Binds TCP (Windows `SO_EXCLUSIVEADDRUSE`; port probing over `port_range`;
-  `port = 0` → ephemeral for tests), multicast announcements every 1 s on the
-  interfaces it listens on (a loopback bind announces on loopback only) + registry
-  file (PROTOCOL §7), keeps the free-chunk reserve filled (background demotion),
-  records clock samples.
+  `port = 0` → ephemeral for tests), registry file and, if `discovery_multicast`,
+  multicast announcements every 1 s on the interfaces it listens on (a loopback bind
+  announces on loopback only) (PROTOCOL §7), keeps the free-chunk reserve filled
+  (background demotion), records clock samples.
+* Network exposure: the stream has no authentication and no encryption, and a peer
+  that can connect gets the whole retained history, holds the one consumer slot and
+  makes the server thread copy the pool for its handshake. The defaults therefore
+  keep a producer off the network: it listens on 127.0.0.1 and is announced only by
+  the registry file on its own machine. Listening on the network (`bind_address`) and
+  announcing there (`discovery_multicast`) are separate, explicit choices of the
+  application. Remote viewing is meant to go through an SSH tunnel to the loopback
+  port (README "Remote access"): authentication and encryption are then SSH's, at no
+  cost in the library; the tunnelled consumer is a loopback peer to the producer
+  (`allow_remote_save` applies to it).
 * Accepts one consumer (busy/replace rules, heartbeat timeout, non-blocking sends
   with progress deadline, keepalive — PROTOCOL §3).
 * On connect: Hello, SystemInfo, clock log, HistoryBegin, TierCoverage, then all chunks of

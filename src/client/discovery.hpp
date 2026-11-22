@@ -50,6 +50,8 @@ public:
     // Deletes the registry file (unless another instance rewrote it meanwhile) and closes the socket.
     void stop();
     bool running() const { return running_; }
+    // Whether announcements are also sent by multicast (asked for in start() and the socket opened).
+    bool multicast() const { return multicast_; }
     const std::string& registry_path() const { return path_; }
     // Interfaces the last announcement went out on (empty: default route). For tests.
     const std::vector<uint32_t>& interfaces() const { return ifaces_; }

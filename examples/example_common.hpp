@@ -17,11 +17,12 @@ namespace example {
 struct Options {
     double seconds = 10;  // 0 = until Ctrl+C
     int port = 47474;     // svkt server base port (0 = ephemeral)
-    std::string bind = "0.0.0.0";
-    std::string name;      // process name (default: per example)
-    std::string save;      // save a snapshot here at exit (.svkt, or .json for Chrome JSON)
-    std::string save_dir;  // directory for consumer-requested saves (SaveRequest); default <temp>/svkt
-    bool discovery = true;
+    std::string bind = "127.0.0.1";
+    std::string name;        // process name (default: per example)
+    std::string save;        // save a snapshot here at exit (.svkt, or .json for Chrome JSON)
+    std::string save_dir;    // directory for consumer-requested saves (SaveRequest); default <temp>/svkt
+    bool discovery = true;   // local registry file
+    bool multicast = false;  // also announce by multicast
     bool server = true;
     int cameras = 3, workers = 4, children = 3;
     // multi_process (internal)
@@ -32,10 +33,13 @@ struct Options {
 inline void usage(const char* prog, const char* extra) {
     std::printf(
         "usage: %s [--seconds N] [--port P] [--bind ADDR] [--name NAME] [--save FILE]\n"
-        "          [--save-dir DIR] [--no-discovery] [--no-server]%s\n"
+        "          [--save-dir DIR] [--multicast] [--no-discovery] [--no-server]%s\n"
         "  --seconds N     run time (0 = until Ctrl+C), default 10\n"
         "  --port P        svkt server base port (0 = ephemeral), default 47474\n"
-        "  --bind ADDR     svkt server bind address, default 0.0.0.0 (use 127.0.0.1 for local only)\n"
+        "  --bind ADDR     svkt server bind address, default 127.0.0.1 (this machine only);\n"
+        "                  0.0.0.0 = every interface (the stream is not authenticated)\n"
+        "  --multicast     also announce by multicast where the server listens (default: only the\n"
+        "                  local registry file, which --no-discovery turns off too)\n"
         "  --save FILE     save the retained trace at exit (.json = Chrome Trace Event JSON)\n"
         "  --save-dir DIR  directory for consumer-requested saves (SaveRequest), default <temp>/svkt\n",
         prog, extra);
@@ -58,6 +62,7 @@ inline bool parse(int argc, char** argv, Options& o, const char* extra_usage = "
         else if (!std::strcmp(a, "--save")) o.save = next(a);
         else if (!std::strcmp(a, "--save-dir")) o.save_dir = next(a);
         else if (!std::strcmp(a, "--no-discovery")) o.discovery = false;
+        else if (!std::strcmp(a, "--multicast")) o.multicast = true;
         else if (!std::strcmp(a, "--no-server")) o.server = false;
         else if (!std::strcmp(a, "--cameras")) o.cameras = std::atoi(next(a));
         else if (!std::strcmp(a, "--workers")) o.workers = std::atoi(next(a));
@@ -82,6 +87,7 @@ inline svkt::Config make_config(const Options& o, const std::string& default_nam
     c.process_name = o.name.empty() ? default_name : o.name;
     c.enable_server = o.server;
     c.enable_discovery = o.discovery;
+    c.discovery_multicast = o.multicast;
     c.port = static_cast<uint16_t>(o.port);
     c.bind_address = o.bind;
     if (!o.save_dir.empty()) c.save_directory = o.save_dir;
