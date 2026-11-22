@@ -470,7 +470,9 @@ private:
     bool expand_fiber_group_of(uint32_t ti);
     // Full name of a fiber: its track name, or the name of its first depth-0 zone when the track name is a cut-off
     // prefix of it (producers store at most 47 bytes of a fiber name; coroutine wrappers name the lifetime zone the
-    // same, in full).
+    // same, in full). Only an empty name or one of at least 44 bytes counts as cut off (47 less a UTF-8 character cut
+    // short): a shorter one is complete, so an async zone "Commands" whose zone is named "Commands reset" keeps its
+    // group.
     std::string_view fiber_full_name(const reader::Track& t) const;
     // Short label of a fiber (fiber_short_name), cached by the packing.
     std::string fiber_label(uint32_t track) const;

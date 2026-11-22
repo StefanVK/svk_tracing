@@ -818,6 +818,90 @@ TEST_CASE("fibers: zones across threads keep the fiber track and depth") {
     CHECK(f2.track_end.count(ftrack) == 1);
 }
 
+TEST_CASE("AsyncZone: overlapping zones of one group, each on its own fiber, ended on any thread") {
+    ensure_init();
+    svkt::AsyncZone a, b, filtered;
+    SVKT_ASYNC_BEGIN(a, "Commands", std::string("LoadRecipe")).arg("id", 7);
+    SVKT_ASYNC_BEGIN(b, "Commands", "Commands reset");
+    const uint64_t main_track = svkt::detail::current_track();  // (attached by the begins at the latest)
+    REQUIRE(main_track != 0);
+    REQUIRE(a.active());
+    REQUIRE(b.active());
+    const uint64_t ta = a.fiber()->track_id(), tb = b.fiber()->track_id();
+    CHECK(ta != tb);
+    {
+        // Work on b's fiber from a thread: its zones land on b's track, one level down.
+        std::thread w([&] {
+            svkt::FiberScope s(*b.fiber());
+            CHECK(s.entered());
+            SVKT_ZONE("async_handler");
+        });
+        w.join();
+    }
+    // While open, a snapshot reports both as open zones named after the group.
+    File open = save_and_load("async_open.svkt");
+    check_clean(open);
+    int open_seen = 0;
+    for (const auto& o : open.open_zones)
+        if (o.track == ta || o.track == tb) {
+            CHECK(o.depth == 0);
+            CHECK(open.loc_name(o.loc) == "Commands");
+            ++open_seen;
+        }
+    CHECK(open_seen == 2);
+    std::thread([&] { a.end(); }).join();  // a ends on another thread, after b began: they overlap
+    CHECK_FALSE(a.active());
+    CHECK(a.fiber() == nullptr);
+    a.end();  // a second end does nothing
+    b.end();
+    // Filtered by the runtime level: not active, no fiber, the name is not evaluated.
+    const svkt::Level prev = svkt::min_level();
+    svkt::set_min_level(svkt::Level::Important);
+    bool named = false;
+    SVKT_ASYNC_BEGIN(filtered, "Commands", (named = true, "x"));
+    svkt::set_min_level(prev);
+    CHECK_FALSE(filtered.active());
+    CHECK(filtered.fiber() == nullptr);
+    CHECK_FALSE(named);
+    // Begun again after it ended: a new fiber.
+    SVKT_ASYNC_BEGIN(a, "Commands", "");
+    REQUIRE(a.active());
+    const uint64_t ta2 = a.fiber()->track_id();
+    CHECK(ta2 != ta);
+    a.end();
+
+    File f = save_and_load("async.svkt");
+    check_clean(f);
+    for (uint64_t t : {ta, tb, ta2}) {
+        REQUIRE(f.tracks.count(t));
+        CHECK(f.tracks.at(t).kind == static_cast<uint8_t>(proto::TrackKind::Fiber));
+        CHECK(f.tracks.at(t).name == "Commands");
+        CHECK(f.tracks.at(t).parent == main_track);
+        CHECK(f.track_end.count(t) == 1);
+    }
+    auto za = zones_named(f, "LoadRecipe");
+    auto zb = zones_named(f, "Commands reset");
+    auto zh = zones_named(f, "async_handler");
+    REQUIRE(za.size() == 1);
+    REQUIRE(zb.size() == 1);
+    REQUIRE(zh.size() == 1);
+    CHECK(za[0]->track == ta);
+    CHECK(zb[0]->track == tb);
+    CHECK(zh[0]->track == tb);
+    CHECK(za[0]->depth == 0);
+    CHECK(zb[0]->depth == 0);
+    CHECK(zh[0]->depth == 1);
+    CHECK((za[0]->flags & proto::flags::CrossContext) == 0);
+    CHECK(f.arg(za[0]->args, "id")->u == 7);
+    CHECK(za[0]->t0 < zb[0]->t0);  // overlapping: b began before a ended
+    CHECK(zb[0]->t0 < za[0]->t1);
+    CHECK(f.loc_name(za[0]->loc) == "Commands");
+    int unnamed = 0;  // the third one had an empty name: it keeps the group's
+    for (const auto& z : f.zones)
+        if (z.track == ta2 && f.name_of(z) == "Commands") ++unnamed;
+    CHECK(unnamed == 1);
+}
+
 TEST_CASE("fiber_enter/leave: ordinary zones record on the fiber, slices on the thread") {
     ensure_init();
     svkt::Fiber fiber("entered fiber");

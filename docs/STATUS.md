@@ -553,6 +553,27 @@ log).
 
 ## 6. Change log, newest first
 
+### 2026-11-22: async zones (`svkt::AsyncZone`, `SVKT_ASYNC_BEGIN`) for commands, requests, jobs
+
+* Requested: commands from a client as overlapping bars named at run time in a row of
+  their own. Instead of exposing the protocol's custom track kind (whose zones must nest: the
+  reader moves overlapping ones to overflow rows), each async zone is a fiber named after its
+  group with one zone on it, so the viewer's fiber groups pack them into rows; no protocol,
+  reader or Python change. `SVKT_ASYNC_BEGIN(az, "group", name)` begins, `az.end()` or
+  destruction ends, on any thread; `az.fiber()` for `FiberScope`. A running one shows the group
+  name (the open-zone stack holds only a location id); the command name comes with the end.
+* Viewer: a fiber name under 44 bytes is no longer taken as a cut-off prefix of its depth-0
+  zone's name (a command "Commands reset" in the group "Commands" regrouped the fiber).
+* New example `examples/commands.cpp` (smoke test `svkt_example_commands_smoke`), test
+  "AsyncZone: ..." in `test_api.cpp`, the macro in `macro_patterns.inc` (enabled, stripped,
+  disabled). Measured on Windows (MSVC 19.52, Release, not an idle-machine benchmark): ~113 ns
+  per begin + end, ~35 ns for a runtime-named zone; `sizeof(AsyncZone)` 392.
+* Not done: the C API and the Python client have no async-zone helper (Python has no public
+  fiber API either; each asyncio task gets its own fiber); the custom track kind stays unused
+  by the clients.
+* README "Commands, requests, jobs: async zones", DESIGN 1.1 macro table, 1.8 "Async zones",
+  4 "Timeline".
+
 ### 2026-11-22: viewer: thread / fiber icons are letter chips
 
 * Requested: the wave (thread) and square pulse (fiber) icons had to be decoded each

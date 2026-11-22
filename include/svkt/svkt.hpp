@@ -28,6 +28,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <new>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -425,6 +426,89 @@ private:
     uint32_t entry_ = 0xFFFFFFFFu;
 };
 
+// A zone that is not a scope: a command, request or job that begins in one place and ends in another,
+// possibly on another thread, while others of its kind overlap it (DESIGN 1.8 "Async zones"). Each one
+// is a Fiber named after its group, holding one zone at depth 0; viewers show the group as one fiber
+// group whose rows never put two overlapping ones side by side.
+//
+//   struct Command { std::string name; svkt::AsyncZone trace; ... };
+//   SVKT_ASYNC_BEGIN(cmd.trace, "Commands", cmd.name).arg("id", cmd.id);   // when it arrives
+//   cmd.trace.end();                                                         // when done (any thread)
+//
+// Begun with SVKT_ASYNC_BEGIN (the location lives at the call site); ended by end() or by destruction.
+// begin and end may run on different threads but not at the same time, and the object must stay
+// where it is (not copyable or movable: keep it in the object it traces, a std::optional or a
+// std::unique_ptr). Begin it again after it ended for the next one. A runtime name and args are
+// written with the zone's end: until then (a live view of a running one) the zone is named after the
+// group. fiber() is the fiber, for FiberScope / SVKT_FIBER_ZONE / coro::note_wake while it runs.
+// Not active (no fiber, nothing recorded) when the library is inactive or the level is filtered out.
+class AsyncZone {
+public:
+    AsyncZone() noexcept {}
+    ~AsyncZone() { end(); }
+    AsyncZone(const AsyncZone&) = delete;
+    AsyncZone& operator=(const AsyncZone&) = delete;
+
+    // Ends the previous one if it is still open, then begins: a fiber named loc.name (the group; at
+    // most 47 bytes kept), parent = the calling thread's current track, and a zone at loc on it.
+    AsyncZone& begin(const SourceLoc& loc) noexcept {
+        end();
+        Fiber* f = ::new (static_cast<void*>(fiber_buf_)) Fiber(loc.name ? loc.name : "");
+        ZoneEx* z = ::new (static_cast<void*>(zone_buf_)) ZoneEx(loc, *f);
+        if (!z->active()) {
+            z->~ZoneEx();
+            f->~Fiber();
+            return *this;
+        }
+        open_ = true;
+        return *this;
+    }
+    // Ends the zone and the fiber; does nothing if not open.
+    void end() noexcept {
+        if (!open_) return;
+        open_ = false;
+        zone()->~ZoneEx();
+        std::launder(reinterpret_cast<Fiber*>(fiber_buf_))->~Fiber();
+    }
+    bool active() const noexcept { return open_; }
+    Fiber* fiber() noexcept { return open_ ? std::launder(reinterpret_cast<Fiber*>(fiber_buf_)) : nullptr; }
+
+    // As ZoneEx (copied now, written at the end); an empty name keeps the group's.
+    AsyncZone& name(std::string_view n) noexcept {
+        if (open_ && !n.empty()) zone()->name(n);
+        return *this;
+    }
+    template <class T>
+    AsyncZone& arg(std::string_view key, const T& value) noexcept {
+        if (open_) zone()->arg(key, value);
+        return *this;
+    }
+    template <class... KV>
+    AsyncZone& args(const KV&... kv) noexcept {
+        if (open_) zone()->args(kv...);
+        return *this;
+    }
+    AsyncZone& flow_begin(uint64_t id) noexcept {
+        if (open_) zone()->flow_begin(id);
+        return *this;
+    }
+    AsyncZone& flow_step(uint64_t id) noexcept {
+        if (open_) zone()->flow_step(id);
+        return *this;
+    }
+    AsyncZone& flow_end(uint64_t id) noexcept {
+        if (open_) zone()->flow_end(id);
+        return *this;
+    }
+    AsyncZone& self_() noexcept { return *this; }  // used by SVKT_ASYNC_BEGIN (see ZoneEx::self_)
+
+private:
+    ZoneEx* zone() noexcept { return std::launder(reinterpret_cast<ZoneEx*>(zone_buf_)); }
+    alignas(Fiber) unsigned char fiber_buf_[sizeof(Fiber)];
+    alignas(ZoneEx) unsigned char zone_buf_[sizeof(ZoneEx)];
+    bool open_ = false;
+};
+
 namespace detail {
 
 // Argument sinks of the SVKT_ENABLED=0 macros. They are only named inside `if constexpr (false)`, a
@@ -448,8 +532,9 @@ public:
     constexpr NullZone& name(const T&) noexcept {
         return *this;
     }
-    constexpr NullZone& name(std::string_view) noexcept { return *this; }  // braced lists: name({buf})
-    constexpr NullZone& self_() noexcept { return *this; }                 // used by the macros (see ZoneEx::self_)
+    constexpr NullZone& name(std::string_view) noexcept { return *this; }   // braced lists: name({buf})
+    constexpr NullZone& self_() noexcept { return *this; }                  // used by the macros (see ZoneEx::self_)
+    constexpr NullZone& begin(const SourceLoc&) noexcept { return *this; }  // SVKT_ASYNC_BEGIN, level stripped
     template <class K, class T>
     constexpr NullZone& arg(const K&, const T&) noexcept {
         return *this;
@@ -481,6 +566,14 @@ constexpr decltype(auto) fiber_arg_(Fiber* f) noexcept {
     else return 0;
 }
 
+// SVKT_ASYNC_BEGIN*: the same for the AsyncZone expression; a stripped one gets a NullZone.
+inline AsyncZone* async_ptr_(AsyncZone& a) noexcept { return &a; }
+template <bool On>
+constexpr decltype(auto) async_arg_(AsyncZone* a) noexcept {
+    if constexpr (On) return (*a);
+    else return NullZone{};
+}
+
 inline void instant_args(const SourceLoc& loc) noexcept { instant(loc, nullptr); }
 template <class... KV>
 inline void instant_args(const SourceLoc& loc, const KV&... kv) noexcept {
@@ -496,10 +589,11 @@ inline void instant_args(const SourceLoc& loc, const KV&... kv) noexcept {
 // ---------------------------------------------------------------------------------------
 // Macros
 //
-// One zone macro per source line. SVKT_ZONE*, SVKT_FUNCTION*, SVKT_ZONE_DYN*, SVKT_ZONE_ARGS and
-// SVKT_FIBER_ZONE declare locals named after __LINE__ (svkt_zone_<line>, svkt_fzone_<line>), so two of
-// them on one line, also in nested blocks or a lambda on that line, or a user macro that expands to
-// two of them, fail to compile ("redefinition") or warn about a hidden local (C4456 / -Wshadow).
+// One zone macro per source line. SVKT_ZONE*, SVKT_FUNCTION*, SVKT_ZONE_DYN*, SVKT_ZONE_ARGS,
+// SVKT_FIBER_ZONE and SVKT_ASYNC_BEGIN* declare locals named after __LINE__ (svkt_zone_<line>,
+// svkt_fzone_<line>, svkt_async_<line>), so two of them on one line, also in nested blocks or a
+// lambda on that line, or a user macro that expands to two of them, fail to compile
+// ("redefinition") or warn about a hidden local (C4456 / -Wshadow).
 // (__COUNTER__ is not used: in inline functions of headers it would give different names in
 // different translation units.) The macros that are statements (instants, plots, messages, frames,
 // flows) have no such limit.
@@ -512,16 +606,18 @@ inline void instant_args(const SourceLoc& loc, const KV&... kv) noexcept {
 // - Level stripped (constant level below SVKT_MIN_COMPILE_LEVEL): no argument is evaluated either.
 //   Statement macros become `if constexpr (false)`, zone macros declare a NullZone, and the runtime
 //   name / args / fiber of a zone sit behind a constant-false condition.
-// - Compiled in: the runtime name of SVKT_ZONE_DYN* / SVKT_ZONE_NAMED_DYN and the args of
-//   SVKT_ZONE_ARGS are evaluated only when the zone is active (not filtered by set_min_level(),
+// - Compiled in: the runtime name of SVKT_ZONE_DYN* / SVKT_ZONE_NAMED_DYN / SVKT_ASYNC_BEGIN* and the
+//   args of SVKT_ZONE_ARGS are evaluated only when the zone is active (not filtered by set_min_level(),
 //   library initialized), so an expensive name such as std::format(...) costs nothing in a filtered
-//   zone. Every other argument (the fiber of SVKT_FIBER_ZONE*, instant args, plot values, message
-//   text and format args, flow ids, thread names) is evaluated whenever the macro is compiled in,
+//   zone. Every other argument (the fiber of SVKT_FIBER_ZONE*, the AsyncZone of SVKT_ASYNC_BEGIN*,
+//   instant args, plot values, message text and format args, flow ids, thread names) is evaluated
+//   whenever the macro is compiled in,
 //   like a function argument; the runtime filter is applied inside the call. Calls on a named zone
 //   (z.arg(k, v), z.name(n)) always evaluate their arguments: guard expensive ones with
 //   `if (z.active())`.
-// SVKT_ZONE_DYN*, SVKT_ZONE_NAMED_DYN and SVKT_ZONE_ARGS end in an expression of the zone's type, so
-// a member call can be chained onto them in every mode (SVKT_ZONE_ARGS("step", "id", i).flow_end(f););
+// SVKT_ZONE_DYN*, SVKT_ZONE_NAMED_DYN, SVKT_ZONE_ARGS and SVKT_ASYNC_BEGIN* end in an expression of
+// the zone's type, so a member call can be chained onto them in every mode
+// (SVKT_ZONE_ARGS("step", "id", i).flow_end(f););
 // the other zone macros end in a declaration. A runtime name may be a braced list
 // (SVKT_ZONE_NAMED_DYN(z, {})).
 // ---------------------------------------------------------------------------------------
@@ -668,6 +764,19 @@ inline void instant_args(const SourceLoc& loc, const KV&... kv) noexcept {
         SVKT_CAT_(var, _loc), SVKT_FIBER_ARG_(fiber)                                                      \
     }
 
+// SVKT_ASYNC_BEGIN(async_zone, "group", name_sv): begins svkt::AsyncZone `async_zone` (an lvalue,
+// evaluated once when the macro is compiled in) as a fiber named "group" (a string literal) with a
+// zone named name_sv (evaluated only if the zone is active; empty keeps "group"). Ends in the
+// AsyncZone, so .arg(...) / .flow_begin(id) can be chained.
+#define SVKT_ASYNC_BEGIN(az, group, name_sv) SVKT_ASYNC_BEGIN_L(az, group, name_sv, ::svkt::Level::Normal)
+#define SVKT_ASYNC_BEGIN_L(az, group, name_sv, lvl)                                   \
+    SVKT_LOC_(SVKT_CAT_(SVKT_UNIQ_(svkt_async_), _loc), group, lvl, 0);               \
+    auto&& SVKT_UNIQ_(svkt_async_) = ::svkt::detail::async_arg_<SVKT_LEVEL_ON_(lvl)>( \
+        SVKT_LEVEL_ON_(lvl) ? ::svkt::detail::async_ptr_(az) : nullptr);              \
+    (SVKT_UNIQ_(svkt_async_).begin(SVKT_CAT_(SVKT_UNIQ_(svkt_async_), _loc)).active() \
+         ? SVKT_UNIQ_(svkt_async_).name(name_sv)                                      \
+         : SVKT_UNIQ_(svkt_async_).self_())
+
 #else  // !SVKT_ENABLED
 
 // Every argument is named only inside `if constexpr (false)` (a discarded statement, see
@@ -735,5 +844,11 @@ inline void instant_args(const SourceLoc& loc, const KV&... kv) noexcept {
 #define SVKT_FIBER_ZONE_NAMED(var, fiber, name) \
     SVKT_DISCARD_(fiber, name);                 \
     [[maybe_unused]] ::svkt::detail::NullZone var
+#define SVKT_ASYNC_BEGIN(az, group, name_sv) SVKT_ASYNC_BEGIN_L(az, group, name_sv, ::svkt::Level::Normal)
+#define SVKT_ASYNC_BEGIN_L(az, group, name_sv, lvl) \
+    if constexpr (false) {                          \
+        ::svkt::detail::unused_(az, group, lvl);    \
+        ::svkt::detail::unused_name_(name_sv);      \
+    } else ::svkt::detail::NullZone{}.self_()
 
 #endif  // SVKT_ENABLED

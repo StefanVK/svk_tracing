@@ -178,6 +178,37 @@ svkt::export_chrome_json("run.json");                        // Perfetto / chrom
   plot to pin it (in its process or in all processes) to a band at the top of the timeline that
   does not scroll, or to hide it.
 
+#### Commands, requests, jobs: async zones
+
+Something that is not a scope (it begins in one place, ends in another, perhaps on another
+thread, and others of its kind run at the same time) is an `svkt::AsyncZone`. Keep one in the
+object it traces:
+
+```cpp
+struct Command { std::string name; uint64_t id; svkt::AsyncZone trace; /* ... */ };
+
+// when the command arrives: a bar in the group "Commands", named after the command
+SVKT_ASYNC_BEGIN(cmd.trace, "Commands", cmd.name).arg("id", cmd.id);
+
+// optional, while a thread works on it: that thread's zones go onto the command's row
+if (svkt::Fiber* f = cmd.trace.fiber()) { svkt::FiberScope s(*f); execute(cmd); }
+
+// when it is done, on any thread (destroying the Command does the same)
+cmd.trace.end();
+```
+
+The viewer shows the group "Commands" with its own row label; overlapping commands are packed
+into as many rows as needed, the header strip counts how many are in flight, and each bar runs
+from `SVKT_ASYNC_BEGIN` to `end()`, so the gap before its first zone is the time it waited.
+Rules: the group is a string literal; begin and end may run on different threads but not at the
+same time; an `AsyncZone` cannot be copied or moved (hold the command in a `std::unique_ptr` if
+it travels between queues) and can be begun again after it ended. The command's name and args
+are written when it ends, so a running command in a live view is labelled with the group name.
+Under the hood each one is a fiber ([DESIGN 1.8](docs/DESIGN.md) "Async zones"): about 110 ns and
+two records per command (a runtime-named zone alone: ~35 ns), 392 bytes per `AsyncZone`; at most
+`Config::max_fibers` (4096) running at once keep their own name. Full example:
+[examples/commands.cpp](examples/commands.cpp).
+
 ### Python
 
 ```python

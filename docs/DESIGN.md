@@ -116,7 +116,7 @@ Stats stats();
 Macros (compile to no code when `SVKT_ENABLED` is 0; `SVKT_MIN_COMPILE_LEVEL`
 strips lower-level zones at compile time; `svkt::coro::TracedPromise` compiles out
 the same way, see 1.8). Explicit API objects (`svkt::Fiber`, `svkt::FiberScope`,
-`svkt::Zone`) and the functions stay functional when `SVKT_ENABLED` is 0. Each macro call site defines a
+`svkt::Zone`, `svkt::AsyncZone`) and the functions stay functional when `SVKT_ENABLED` is 0. Each macro call site defines a
 `static constinit svkt::SourceLoc` (name, function, file, line, color, level and an
 `std::atomic<uint32_t> id{0}`); the first execution registers it (slow path: short
 mutex, strings copied into a preallocated arena); afterwards one relaxed load.
@@ -168,6 +168,7 @@ next to the macros instead.
 | `SVKT_FLOW_BEGIN_N("post", id)`, `SVKT_FLOW_STEP_N("name", id)`, `SVKT_FLOW_END_N("name", id)` | the same with a name for the point (a literal; shown next to the point). Names of the macros provisional |
 | `SVKT_THREAD_NAME("name")` | name the current thread |
 | `SVKT_FIBER_ZONE(fiber, "name")`, `SVKT_FIBER_ZONE_NAMED(var, fiber, "name")` | zone recorded on an explicit fiber track (coroutines; see 1.8) |
+| `SVKT_ASYNC_BEGIN(az, "group", name_sv)`, `SVKT_ASYNC_BEGIN_L(az, "group", name_sv, level)` | begins `svkt::AsyncZone az`: a zone that is not a scope (a command, request, job), ended by `az.end()` on any thread; overlapping ones of a group get rows of their own (1.8 "Async zones") |
 
 Args: `zone.arg(key, value)` — key is any string (copied into the payload; the
 server interns it), value is any integer, floating point, bool, or string-like
@@ -1015,6 +1016,32 @@ exports so they never stall streaming.
   ends its lifetime zone at destruction.
   Because of the leave protocol, a `note_wake()` made by an executor *inside*
   `await_suspend` binds its flow point to the thread's current zone.
+* **Async zones** (`svkt::AsyncZone`, `SVKT_ASYNC_BEGIN(az, "group", name)`; asked for to
+  show commands from a client, which begin on one thread, end on another and overlap). One
+  async zone is a `Fiber` named after the group plus one `ZoneEx` at depth 0 on it, held in
+  place in the `AsyncZone` (392 bytes; begun by the macro, ended by `end()` or destruction,
+  begun again for the next one; not copyable or movable, since a `Fiber` is not). **Why a
+  fiber and not the protocol's custom track kind** (`TrackKind::Custom`, which no client
+  sends deliberately): the zones of one track must nest, and the reader moves a zone that
+  overlaps its neighbour at the same depth to an overflow row (2 "per track"); overlapping
+  commands on one custom track would be drawn as a main row plus "overflow" rows. One fiber
+  per command needs no protocol, reader or viewer change and gets what fibers already have:
+  the group packs overlapping ones into rows, its header strip counts how many are in
+  flight, `FiberScope` puts a worker's zones on the command's row with a linked slice on the
+  thread, and the reader's related search crosses between them. The cost is that of a fiber:
+  ~110 ns per begin + end on MSVC 19.52 (a fiber-table entry, a zone, the FiberEnd record;
+  a runtime-named zone alone is ~35 ns), and at most `max_fibers` running at once keep their
+  name. The macro puts the group, a string literal, into the call site's static location as
+  the zone's name: the open-zone stack holds only a location id (1.4), so a running async
+  zone is shown under the group name, and the runtime name (a `Payload`, written with the
+  Zone record at the end) replaces it when it ends; an empty runtime name keeps the group's.
+  Evaluation follows the zone macros: the `AsyncZone` expression whenever the macro is
+  compiled in (like the fiber of `SVKT_FIBER_ZONE`), the name only for an active zone; a
+  zone filtered out at run time or an inactive library leaves no fiber
+  (`tests/client/test_api.cpp` "AsyncZone", `macro_patterns.inc`, `examples/commands.cpp`).
+  Viewer side, one change: a fiber name counts as cut off (and the depth-0 zone's name is
+  used as the full name, 4 "Timeline") only when it is empty or at least 44 bytes long, so a
+  command "Commands reset" in the group "Commands" no longer becomes a group of its own.
 
 ### 1.9 Counters, statistics, flow ids
 
@@ -1331,7 +1358,9 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   **Fibers** are grouped by coroutine function: the key
   is the fiber's full name (the track name, or the name of its first depth-0 zone when
   the track name is a cut-off prefix of it: producers keep 47 bytes, coroutine
-  wrappers name the lifetime zone in full) reduced to the qualified function name
+  wrappers name the lifetime zone in full; a non-empty name under 44 bytes is never
+  taken as cut off, so an async zone's command name does not regroup it, 1.8) reduced
+  to the qualified function name
   (return type, calling convention and parameters of a `__PRETTY_FUNCTION__` /
   `__FUNCSIG__` dropped) with numeric ids replaced by `#` (`conn 17` → `conn #`; not
   the line in the client's name of a lambda coroutine, `fn::<lambda:31>`: each lambda

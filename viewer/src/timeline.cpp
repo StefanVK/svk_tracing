@@ -64,6 +64,9 @@ std::string Timeline::track_label(uint32_t ti) const {
 }
 
 std::string_view Timeline::fiber_full_name(const Track& t) const {
+    // Producers cut fiber names to 47 bytes at a UTF-8 character boundary: a shorter non-empty name is complete.
+    constexpr size_t kMinCutName = 44;
+    if (!t.name.empty() && t.name.size() < kMinCutName) return t.name;
     const Zone* z0 = nullptr;
     if (!t.lanes().empty() && !t.lanes()[0].empty()) z0 = &t.lanes()[0].at(ZoneLane::Pos{0, 0});
     else if (!t.open_zones().empty() && t.open_zones().front().depth == 0) z0 = &t.open_zones().front();

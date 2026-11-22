@@ -36,6 +36,10 @@ Counts g_counts;
     ++g_counts.eager;
     return f;
 }
+[[maybe_unused]] svkt::AsyncZone& eager_async(svkt::AsyncZone& a) {
+    ++g_counts.eager;
+    return a;
+}
 
 // Minimal coroutine that never suspends, and awaitables that count their results.
 struct Eager {
@@ -110,10 +114,18 @@ int probe(svkt::Fiber& fib, uint64_t fid) {
         SVKT_FIBER_ZONE_NAMED(fzn, eager_fiber(fib), "fiber_zone_named");
         fzn.arg("k", 1);
     }
+    {
+        // SVKT_ASYNC_BEGIN*: the AsyncZone is evaluated when compiled in, the name only for an active
+        // zone; members can be chained; the AsyncZone stays functional (end() is always callable).
+        svkt::AsyncZone az;
+        SVKT_ASYNC_BEGIN(eager_async(az), "async_group", lazy_name()).arg("k", 1).flow_step(fid);
+        az.end();
+        SVKT_ASYNC_BEGIN_L(eager_async(az), "async_group", lazy_name(), svkt::Level::Detail).args("k", 2);
+    }
     return frame_count + retries + assigned;  // 5 when compiled in, else 0
 }
-constexpr int kProbeEager = 2;
-constexpr int kProbeLazy = 4;
+constexpr int kProbeEager = 4;
+constexpr int kProbeLazy = 6;
 constexpr int kProbeSideEffects = 5;
 
 // Runs both probes. compiled_in: the including TU compiles the macros in (enabled build, levels
