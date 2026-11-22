@@ -598,6 +598,23 @@ log).
   header is hovered at the top of the tracks only with the setting on, that rows below it still
   hover, and that M toggles the window and indexes messages while the tab is hidden.
 
+### 2026-11-22: machine-wide memory metric
+
+* Requested: whole-machine memory next to the process's resident set. New
+  `sys.machine.mem.used MiB` (gauge): physical RAM in use = total − available. Windows
+  `GlobalMemoryStatusEx` (ullTotalPhys − ullAvailPhys; available = standby + free, so this is
+  Task Manager's In use + Modified), Linux `/proc/meminfo` MemTotal − MemAvailable (the used
+  column of `free`; kept open like the other /proc files; kernels before 3.14 lack MemAvailable
+  and leave the metric out). Reclaimable file cache is not counted. Installed RAM not recorded.
+* Viewer help text ("Whole machine"); the working set / rss texts point to it. DESIGN 1.11
+  (table, cost, record rates: Windows 106 records/s, Linux 139), README.
+* Tests: `svkt_client_metrics_tests` expects the metric on both OSes, at least the 64 MiB the
+  test touches and a value in MiB; the viewer help-text test lists it.
+* Verified: Windows (MSVC, Release) without warnings outside `_deps`; `svkt_client_metrics_tests`,
+  `viewer_tests`, `viewer_selftest` pass; the metric read 29 192 MiB while WMI showed 29 129 MiB
+  used of 32 694. Not verified: Linux (the Docker CI run was stopped for low host memory before
+  its tests ran).
+
 ### 2026-11-22: machine-wide CPU metric; help texts say which metrics are this process only
 
 * Requested: `sys.cpu %` is the traced process alone; add the load of the whole

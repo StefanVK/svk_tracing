@@ -83,8 +83,8 @@ TEST_CASE("process metrics: sys.* counters on the metrics thread, Detail with an
 #if defined(_WIN32)
     const char* mem_name = "sys.mem.working_set MiB";
     const std::vector<std::string> names = {
-        "sys.mem.working_set MiB", "sys.mem.private MiB", "sys.cpu %",         "sys.cpu.kernel %",  "sys.machine.cpu %",
-        "sys.page_faults /s",      "sys.handles",         "sys.io.read MiB/s", "sys.io.write MiB/s"};
+        "sys.mem.working_set MiB",  "sys.mem.private MiB", "sys.cpu %",   "sys.cpu.kernel %",  "sys.machine.cpu %",
+        "sys.machine.mem.used MiB", "sys.page_faults /s",  "sys.handles", "sys.io.read MiB/s", "sys.io.write MiB/s"};
 #else
     const char* mem_name = "sys.mem.rss MiB";
     const std::vector<std::string> names = {"sys.mem.rss MiB",
@@ -92,6 +92,7 @@ TEST_CASE("process metrics: sys.* counters on the metrics thread, Detail with an
                                             "sys.cpu %",
                                             "sys.cpu.kernel %",
                                             "sys.machine.cpu %",
+                                            "sys.machine.mem.used MiB",
                                             "sys.page_faults /s",
                                             "sys.page_faults.major /s",
                                             "sys.ctx_switches.voluntary /s",
@@ -126,6 +127,12 @@ TEST_CASE("process metrics: sys.* counters on the metrics thread, Detail with an
     // The machine counts this process too: its busiest window reads at least about as much. Tick granularity
     // differs (per thread vs. per CPU), hence the margin.
     CHECK(m.at("sys.machine.cpu %").max >= 40.0);
+    // The machine's used RAM holds at least the 64 MiB this process touched (other processes come and go,
+    // so no growth is checked). In MiB: a factor 1024 off either way (bytes, kB, GiB) leaves 64 MiB .. 4 TiB.
+    const Series& machine_mem = m.at("sys.machine.mem.used MiB");
+    CAPTURE(machine_mem.max);
+    CHECK(machine_mem.max >= 64.0);
+    CHECK(machine_mem.max < 4.0 * 1024 * 1024);
 #if !defined(_WIN32)
     CHECK(m.at("sys.threads").max >= 3);  // main, service, metrics
 #endif

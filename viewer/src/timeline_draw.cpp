@@ -2286,14 +2286,16 @@ const char* Timeline::system_counter_help(std::string_view name) {
     };
     static constexpr Help kHelp[] = {
         {"sys.mem.working_set MiB",
-         "This process only. Working set: physical memory (RAM) the process has mapped, shared pages (DLLs, "
-         "mapped files) included. Drops when Windows trims the working set, also when the process frees nothing."},
+         "This process only; the whole machine is sys.machine.mem.used. Working set: physical memory (RAM) the "
+         "process has mapped, shared pages (DLLs, mapped files) included. Drops when Windows trims the working "
+         "set, also when the process frees nothing."},
         {"sys.mem.private MiB",
          "This process only. Private bytes (commit charge): memory committed for the process alone (heap, stacks, "
          "private allocations), in RAM or in the page file. Steady growth hints at a leak."},
         {"sys.mem.rss MiB",
-         "This process only. Resident set size: physical memory (RAM) the process has mapped, file-backed pages "
-         "(executable, libraries, mapped files) and shared memory included."},
+         "This process only; the whole machine is sys.machine.mem.used. Resident set size: physical memory (RAM) "
+         "the process has mapped, file-backed pages (executable, libraries, mapped files) and shared memory "
+         "included."},
         {"sys.mem.anon MiB",
          "This process only. Anonymous resident memory: heap, stacks and other private allocations held in RAM "
          "(resident minus file-backed and shared pages). Steady growth hints at a leak."},
@@ -2309,6 +2311,12 @@ const char* Timeline::system_counter_help(std::string_view name) {
          "over the interval ending at the sample. Same scale as sys.cpu: 100 = one core busy, so a machine with "
          "8 logical cores tops out at 800. The difference to sys.cpu is the load of everything else on the "
          "machine. Linux leaves out I/O wait and steal time (a hypervisor ran another VM)."},
+        {"sys.machine.mem.used MiB",
+         "Whole machine: physical memory (RAM) in use by all processes and the kernel, i.e. installed RAM minus "
+         "what is available for new allocations without swapping or paging. Available counts the file cache that "
+         "can be dropped, so reading large files hardly raises it. Windows: total minus Task Manager's "
+         "Available (= its In use plus Modified). Linux: MemTotal minus MemAvailable, as the used column of "
+         "free. Near the installed RAM: the machine pages or swaps."},
         {"sys.page_faults /s",
          "This process only (all its threads). Page faults per second, soft / minor (page already in RAM, only "
          "mapped in) and hard / major (read from disk). Bursts follow memory touched for the first time, e.g. "
