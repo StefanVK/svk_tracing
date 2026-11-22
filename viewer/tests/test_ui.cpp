@@ -2536,6 +2536,76 @@ TEST_CASE("headless UI: wall-clock tooltip text of a time (Timeline::wall_clock_
     CHECK(tw.time_label(2, t_tl) == format_wall_clock(wall, tz, 6, kWallTime));
 }
 
+TEST_CASE("headless UI: the warnings / errors behind a chip (Timeline::problem_list)") {
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    SynthOptions so;
+    so.zones = 200000;  // (warnings and errors of every kind, deterministic)
+    so.streams = 2;
+    app.add_synthetic(so);
+    load(app);
+    const TraceModel& m = app.model();
+    Timeline& tl = app.timeline();
+    const auto sorted = [](const std::vector<SeverityItem>& v) {
+        for (size_t i = 1; i < v.size(); ++i)
+            if (v[i].t_timeline < v[i - 1].t_timeline) return false;
+        return true;
+    };
+    std::set<ItemKind> kinds;
+    uint32_t tracks_checked = 0;
+    for (uint32_t ti = 0; ti < m.tracks().size(); ++ti) {
+        const Track& t = m.track(ti);
+        for (const auto& [sev, count] :
+             {std::pair(P::Severity::Warning, t.warning_count()), std::pair(P::Severity::Error, t.error_count())}) {
+            if (count == 0) {
+                CHECK(tl.problem_list(t.stream, ti, sev, 10).empty());
+                continue;
+            }
+            // Warnings step over the errors among them: all of them listed while there are few errors.
+            const auto all = tl.problem_list(t.stream, ti, sev, 100000);
+            if (sev == P::Severity::Error || t.error_count() <= 256) CHECK(all.size() == count);
+            CHECK(sorted(all));
+            for (const SeverityItem& it : all) {
+                CHECK(it.severity == sev);
+                CHECK(it.track == ti);
+                kinds.insert(it.kind);
+            }
+            // The first few: the beginning of the whole list.
+            const auto few = tl.problem_list(t.stream, ti, sev, 3);
+            REQUIRE(few.size() == std::min<size_t>(3, all.size()));
+            for (size_t i = 0; i < few.size(); ++i) CHECK(few[i].t_timeline == all[i].t_timeline);
+            for (const SeverityItem& it : few) {
+                const std::string text = tl.problem_item_text(it);
+                CHECK(!text.empty());
+                CHECK(text != "(no longer available)");
+                CHECK(text.find('\n') == std::string::npos);
+            }
+            ++tracks_checked;
+        }
+    }
+    CHECK(tracks_checked > 2);
+    CHECK(kinds.count(ItemKind::Zone));
+    CHECK(kinds.count(ItemKind::Message));
+    CHECK(kinds.count(ItemKind::Counter));
+    // A process: the earliest of its tracks' items; all processes: the earliest of everything.
+    for (uint32_t si = 0; si < m.streams().size(); ++si) {
+        const auto proc = tl.problem_list(si, kNone, P::Severity::Warning, 8);
+        CHECK(proc.size() == std::min<uint64_t>(8, tl.problem_counts(si).warnings));
+        CHECK(sorted(proc));
+        for (const SeverityItem& it : proc) CHECK(it.stream == si);
+        for (uint32_t ti : m.stream(si).tracks())
+            for (const SeverityItem& it : tl.problem_list(si, ti, P::Severity::Warning, 1))
+                if (!proc.empty()) CHECK(it.t_timeline >= proc.front().t_timeline);
+    }
+    const auto everything = tl.problem_list(kNone, kNone, P::Severity::Error, 5);
+    CHECK(everything.size() == std::min<uint64_t>(5, tl.problem_counts().errors));
+    CHECK(sorted(everything));
+    // Drawn as a tooltip without trouble (the chips' tooltips and the toolbar's).
+    for (int i = 0; i < 3; ++i) frame(app);
+}
+
 TEST_CASE("headless UI: sticky process headers; the messages window (M)") {
     Headless h;
     AppOptions ao;

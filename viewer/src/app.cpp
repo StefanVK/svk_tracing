@@ -595,12 +595,18 @@ void App::draw_problem_toolbar() {
         first = false;
         ImGui::TextColored(severity_col4(sev), "%s %s%s", format_count(n).c_str(),
                            sev == proto::Severity::Error ? "error" : "warning", n == 1 ? "" : "s");
-        ImGui::SetItemTooltip(
-            "Records marked as %s by the program (SVKT_%s and the like), in all processes:\n"
-            "zones, instants, messages, counter samples, frames and flow points.\n"
-            "The timeline marks them in %s; E / Shift+E go to the next / previous one.",
-            sev == proto::Severity::Error ? "errors" : "warnings", sev == proto::Severity::Error ? "ERROR" : "WARN",
-            sev == proto::Severity::Error ? "red" : "orange");
+        if (ImGui::BeginItemTooltip()) {
+            // The first of them, then what they are.
+            tl.problem_list_tooltip_body(kNone, kNone, sev, n);
+            ImGui::Separator();
+            ImGui::TextDisabled(
+                "Records marked as %s by the program (SVKT_%s and the like):\n"
+                "zones, instants, messages, counter samples, frames and flow points.\n"
+                "The timeline marks them in %s; the chips on process and track labels count them there.",
+                sev == proto::Severity::Error ? "errors" : "warnings", sev == proto::Severity::Error ? "ERROR" : "WARN",
+                sev == proto::Severity::Error ? "red" : "orange");
+            ImGui::EndTooltip();
+        }
     }
     if (pc.total() > 0) {
         ImGui::SameLine();

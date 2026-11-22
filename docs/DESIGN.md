@@ -1803,7 +1803,12 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   carry chips with the error and warning counts (`Track::error_count` / `warning_count`, O(1)),
   process labels the sums (`Timeline::problem_counts`, one pass over the tracks when the data
   changed, rate-limited once it costs more than 0.2 ms), the toolbar the totals. Tooltips and the
-  Selection panel name the severity.
+  Selection panel name the severity. Hovering a chip (or a toolbar count) lists the first eight
+  items of that severity, in time order with time, thread (process / all), kind and a one-line text
+  (`Timeline::problem_list`, `problem_item_text`): per track `find_next_severity` stepping with
+  that severity as the minimum, so warnings step over the errors among them (at most 256 per
+  track, after which a track lists fewer); a process or the trace merges its tracks' first items.
+  Built only while the tooltip shows.
   **Next / previous problem** (E / Shift+E, the toolbar's arrows, View menu, Selection panel):
   `Timeline::goto_problem` steps from the current problem item, else the selected zone (as a
   `SeverityItem` with its row position), else the view's start (forward) / end (backward), through

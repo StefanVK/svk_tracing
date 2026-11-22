@@ -6,6 +6,7 @@
 #include <svkt/reader/platform.hpp>
 
 #include <algorithm>
+#include <cinttypes>
 #include <cmath>
 #include <functional>
 
@@ -830,6 +831,89 @@ Timeline::ProblemCounts Timeline::problem_counts() {
 Timeline::ProblemCounts Timeline::problem_counts(uint32_t stream) {
     update_problem_counts();
     return stream < stream_problems_.size() ? stream_problems_[stream] : ProblemCounts{};
+}
+
+std::vector<SeverityItem> Timeline::problem_list(uint32_t stream, uint32_t track, proto::Severity sev,
+                                                 size_t max) const {
+    std::vector<SeverityItem> out;
+    if (max == 0 || !is_problem(sev)) return out;
+    // Errors among the warnings stepped over per track, at most this many (a track with thousands of errors before
+    // its first warning lists fewer warnings than it has).
+    constexpr size_t kSkip = 256;
+    auto collect = [&](uint32_t ti) {
+        const Track& t = m_.track(ti);
+        if ((sev == proto::Severity::Error ? t.error_count() : t.warning_count()) == 0) return;
+        size_t found = 0, steps = 0;
+        for (SeverityItem it = m_.find_next_severity(kTimeMin, sev, ti); it.valid() && found < max;
+             it = m_.find_next_severity(it, sev, ti)) {
+            if (it.severity == sev) {
+                out.push_back(it);
+                ++found;
+            } else if (++steps > kSkip) {
+                break;
+            }
+        }
+    };
+    if (track != kNone) {
+        if (track < m_.tracks().size()) collect(track);
+    } else if (stream != kNone) {
+        if (stream < m_.streams().size())
+            for (uint32_t ti : m_.stream(stream).tracks()) collect(ti);
+    } else {
+        for (uint32_t ti = 0; ti < m_.tracks().size(); ++ti) collect(ti);
+    }
+    std::stable_sort(out.begin(), out.end(),
+                     [](const SeverityItem& a, const SeverityItem& b) { return a.t_timeline < b.t_timeline; });
+    if (out.size() > max) out.resize(max);
+    return out;
+}
+
+std::string Timeline::problem_item_text(const SeverityItem& it) const {
+    if (it.stream >= m_.streams().size() || it.track >= m_.tracks().size()) return "(no longer available)";
+    const Stream& s = m_.stream(it.stream);
+    // Positions hold until the model changes: an item is used only when it still has its time there.
+    auto at = [](const auto& series, uint64_t i, int64_t t) -> decltype(&series[0]) {
+        return i < series.size() && series[i].t == t ? &series[i] : nullptr;
+    };
+    std::string text;
+    switch (it.kind) {
+        case ItemKind::Zone:
+            if (const Zone* z = m_.zone_of(it)) text = m_.zone_name(*z);
+            break;
+        case ItemKind::Instant:
+            if (const Instant* i = at(m_.track(it.track).instants(), it.index, it.t_local)) text = instant_name(m_, *i);
+            break;
+        case ItemKind::Message:
+            if (const LogMessage* lm = at(s.messages(), it.index, it.t_local)) text = m_.message_text(it.stream, *lm);
+            break;
+        case ItemKind::Counter:
+            if (it.series < s.counters().size()) {
+                const CounterSeries& c = s.counters()[it.series];
+                text = m_.str(c.name);
+                if (const CounterSample* cs = at(c.samples(), it.index, it.t_local))
+                    text += " = " + format_value(cs->v);
+            }
+            break;
+        case ItemKind::Frame:
+            if (it.series < s.frame_sets().size())
+                text = std::string(m_.str(s.frame_sets()[it.series].name)) + " #" + std::to_string(it.index);
+            break;
+        case ItemKind::Flow:
+            if (it.flow_point < m_.flow_points().size()) {
+                const FlowPointData& fp = m_.flow_points()[it.flow_point];
+                char id[40];
+                std::snprintf(id, sizeof(id), "0x%016" PRIx64, fp.flow_id);
+                text = fp.name ? std::string(m_.str(fp.name)) + " (" + id + ")" : std::string(id);
+            }
+            break;
+    }
+    if (text.empty()) return "(no longer available)";
+    // One line, cut short.
+    constexpr size_t kChars = 90;
+    const size_t nl = text.find_first_of("\r\n");
+    const size_t cut = utf8_prefix_bytes(std::string_view(text).substr(0, nl), kChars);
+    if (cut < text.size()) text = text.substr(0, cut) + " ...";
+    return text;
 }
 
 bool Timeline::screen_pos_of(const ZoneRef& ref, ImVec2& out) const {

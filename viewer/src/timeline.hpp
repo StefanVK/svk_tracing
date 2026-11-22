@@ -356,6 +356,17 @@ public:
     };
     ProblemCounts problem_counts();
     ProblemCounts problem_counts(uint32_t stream);
+    // The first `max` items of exactly severity `sev` (Warning or Error) in time order: on `track`, else on every
+    // track of `stream`, else (both kNone) of all processes. Warnings are found by stepping over the errors among
+    // them, at most a bounded number per track (fewer may be listed than there are).
+    std::vector<reader::SeverityItem> problem_list(uint32_t stream, uint32_t track, proto::Severity sev,
+                                                   size_t max) const;
+    // One line for such an item: a zone's or instant's name, a message's first line, a counter's name and value, a
+    // frame's name and number, a flow point's name; cut short.
+    std::string problem_item_text(const reader::SeverityItem& it) const;
+    // Tooltip body (inside BeginTooltip): the first warnings / errors of problem_list with time, kind and text,
+    // then how many more there are of `count`.
+    void problem_list_tooltip_body(uint32_t stream, uint32_t track, proto::Severity sev, uint64_t count) const;
     bool has_range() const { return range_valid_; }
     int64_t range_begin() const { return range_t0_; }
     int64_t range_end() const { return range_t1_; }
@@ -916,8 +927,15 @@ private:
     int64_t ov_t0_ = 0, ov_t1_ = -1;
     uint64_t ov_gen_ = ~0ull, ov_ns_ = 0, ov_cost_ns_ = 0, ov_offsets_ = 0;
     // Warning / error counts as small chips ("3" on red, "12" on orange) ending at x_right, text line at y; returns
-    // their width (0 when there is nothing to show). dl == nullptr: only measures.
-    float draw_problem_chips(ImDrawList* dl, float x_right, float y, const ProblemCounts& c) const;
+    // their width (0 when there is nothing to show). dl == nullptr: only measures. `bounds` (optional): where each
+    // chip is ([0] warnings, [1] errors; empty when not drawn), for its tooltip (chip_under_mouse).
+    struct ChipBounds {
+        ImVec2 a[2] = {}, b[2] = {};
+    };
+    float draw_problem_chips(ImDrawList* dl, float x_right, float y, const ProblemCounts& c,
+                             ChipBounds* bounds = nullptr) const;
+    // The severity of the chip under the mouse (Info: none), within ImGui's clip rect.
+    static proto::Severity chip_under_mouse(const ChipBounds& c);
     // Tracks with flow points ("all flows in view"), refreshed at a bounded rate.
     std::vector<uint32_t> flow_tracks_;
     size_t flow_tracks_n_ = ~size_t(0), flow_tracks_pts_ = 0;

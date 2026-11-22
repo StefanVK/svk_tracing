@@ -269,8 +269,8 @@ band to put them in the order you want. *Hide idle tracks* (H, on by default, as
 Tracy) lays out only the threads, fibers and depth rows that have something in the visible
 time range. Warnings and errors (`SVKT_WARN`, `SVKT_ERROR`, ...) stand out in orange and red:
 zones get a striped band, also when merged into a block of tiny zones at low zoom; instants,
-messages and frames are drawn in their colour; track labels and the toolbar count them and the
-overview strip marks where they are. E / Shift+E (or the toolbar arrows) go to the next / previous
+messages and frames are drawn in their colour; track labels and the toolbar count them (hover a
+count for the first of them) and the overview strip marks where they are. E / Shift+E (or the toolbar arrows) go to the next / previous
 one, select it and centre the view on it (*errors only* in the toolbar, *this track only* in the
 View menu); Find and Messages filter by severity. Right-click the time ruler (or *View > Time axis*) to label it
 with the wall clock (local time or UTC) instead of seconds from the first event; hovering

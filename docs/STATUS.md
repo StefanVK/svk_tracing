@@ -580,6 +580,16 @@ log).
 
 ## 6. Change log, newest first
 
+### 2026-11-22: viewer: the warnings / errors behind a count chip in its tooltip
+
+* Requested: hovering the orange "4" on a label should show the 4 warnings. Hovering a
+  warning or error chip on a track label, on a process header, or a count in the toolbar lists the
+  first eight items of that severity (time as the time axis shows it, thread, kind, one-line text:
+  zone / instant name, message text, counter value, frame number, flow point), then "... and N
+  more" (`Timeline::problem_list`, `problem_item_text`, `problem_list_tooltip_body`).
+* Test: per track every warning / error listed (sorted, right severity and track), the first few
+  match the whole list, texts present; process and whole-trace lists are the earliest items.
+
 ### 2026-11-22: viewer: message cluster tooltips, message times on the time axis, sticky process headers, message window
 
 * Requested. Hovering a group of message markers on a process header lists its first

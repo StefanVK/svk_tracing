@@ -1013,7 +1013,49 @@ void Timeline::draw_overview(ImDrawList* dl, const ImVec2& p0, float w, float h)
 // ---------------------------------------------------------------------------------------------------------------
 // Row labels (left column)
 // ---------------------------------------------------------------------------------------------------------------
-float Timeline::draw_problem_chips(ImDrawList* dl, float x_right, float y, const ProblemCounts& c) const {
+proto::Severity Timeline::chip_under_mouse(const ChipBounds& c) {
+    for (int k = 1; k >= 0; --k)
+        if (c.b[k].x > c.a[k].x && ImGui::IsMouseHoveringRect(c.a[k], c.b[k]))
+            return k == 1 ? proto::Severity::Error : proto::Severity::Warning;
+    return proto::Severity::Info;
+}
+
+void Timeline::problem_list_tooltip_body(uint32_t stream, uint32_t track, proto::Severity sev, uint64_t count) const {
+    constexpr size_t kShown = 8;
+    const bool err = sev == proto::Severity::Error;
+    ImGui::TextColored(severity_col4(sev), "%s %s%s", format_count(count).c_str(), err ? "error" : "warning",
+                       count == 1 ? "" : "s");
+    ImGui::SameLine();
+    ImGui::TextDisabled("%s", track != kNone    ? "on this track"
+                              : stream != kNone ? "in this process"
+                                                : "in all processes");
+    ImGui::Separator();
+    const std::vector<SeverityItem> items = problem_list(stream, track, sev, kShown);
+    for (const SeverityItem& it : items) {
+        ImGui::TextDisabled("%s", time_label(it.stream, it.t_timeline).c_str());
+        ImGui::SameLine();
+        if (track == kNone) {  // (which thread: the process's or the trace's items come from several)
+            std::string where = stream == kNone ? m_.stream(it.stream).display_name() + " / " + track_label(it.track)
+                                                : track_label(it.track);
+            if (const size_t cut = utf8_prefix_bytes(where, 40); cut < where.size())
+                where = where.substr(0, cut) + "...";
+            ImGui::TextDisabled("%s", where.c_str());
+            ImGui::SameLine();
+        }
+        ImGui::TextDisabled("%s", item_kind_name(it.kind));
+        ImGui::SameLine();
+        ImGui::TextColored(severity_col4(sev), "%s", problem_item_text(it).c_str());
+    }
+    if (count > items.size()) ImGui::TextDisabled("... and %s more", format_count(count - items.size()).c_str());
+    ImGui::TextDisabled(
+        "E / Shift+E go to the next / previous one; Find (Ctrl+F) with '%s' lists the zones among "
+        "them",
+        err ? "errors only" : "warnings + errors");
+}
+
+float Timeline::draw_problem_chips(ImDrawList* dl, float x_right, float y, const ProblemCounts& c,
+                                   ChipBounds* bounds) const {
+    if (bounds) *bounds = ChipBounds{};
     if (c.total() == 0) return 0;
     const float fs = ImGui::GetFontSize();
     ImFont* font = ImGui::GetFont();
@@ -1030,6 +1072,11 @@ float Timeline::draw_problem_chips(ImDrawList* dl, float x_right, float y, const
         const float cw = std::round(tsz.x + fs * 0.55f);
         if (dl) {
             const ImVec2 a(std::round(x - cw), std::round(cy - h * 0.5f));
+            if (bounds) {
+                const int k = sev == proto::Severity::Error ? 1 : 0;
+                bounds->a[k] = ImVec2(a.x - gap * 0.5f, a.y - 1);  // (half the gap each side: no dead spot)
+                bounds->b[k] = ImVec2(std::round(x) + gap * 0.5f, a.y + h + 1);
+            }
             dl->AddRectFilled(a, ImVec2(std::round(x), a.y + h), col32(severity_rgb(sev)), h * 0.3f);
             dl->AddText(font, ts, ImVec2(std::round(a.x + (cw - tsz.x) * 0.5f), std::round(cy - tsz.y * 0.5f)),
                         IM_COL32(28, 18, 14, 255), txt.c_str());
@@ -1143,11 +1190,12 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
             text_at(dl, x0 + 10 + fs * 0.8f + nw, ty, kDimText, pid);
             // Warnings and errors of the process (on a plate where the name runs under them).
             const ProblemCounts probs = problem_counts(r.stream);
+            ChipBounds chips;
             if (const float chips_w = draw_problem_chips(nullptr, 0, 0, probs); chips_w > 0) {
                 if (x0 + 10 + fs * 0.8f + nw + ImGui::CalcTextSize(pid).x + 6 > x0 + w - 6 - chips_w)
                     dl->AddRectFilled(ImVec2(x0 + w - 10 - chips_w, ty - 1), ImVec2(x0 + w - 2, ty + fs + 1),
                                       col32(scale_rgb(pc, 0.35f), 255), 3.0f);
-                draw_problem_chips(dl, x0 + w - 6, ty, probs);
+                draw_problem_chips(dl, x0 + w - 6, ty, probs, &chips);
             }
             if (button("proc", r.stream, r.h)) g.collapsed = !g.collapsed;
             const bool hovered = ImGui::IsItemHovered();
@@ -1155,8 +1203,16 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
             if (hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Right)) ImGui::OpenPopup("##proc_ctx");
             if (hovered && !ImGui::IsPopupOpen("##proc_ctx")) {
                 hover_ = Hover{};
-                hover_.kind = Hover::Kind::ProcessHeader;
-                hover_.stream = r.stream;
+                // Over a warning / error chip: the process's warnings / errors instead of the process tooltip.
+                if (const proto::Severity chip = chip_under_mouse(chips); is_problem(chip)) {
+                    ImGui::BeginTooltip();
+                    problem_list_tooltip_body(r.stream, kNone, chip,
+                                              chip == proto::Severity::Error ? probs.errors : probs.warnings);
+                    ImGui::EndTooltip();
+                } else {
+                    hover_.kind = Hover::Kind::ProcessHeader;
+                    hover_.stream = r.stream;
+                }
             }
             if (ImGui::BeginPopup("##proc_ctx")) {
                 ImGui::TextUnformatted(s.display_name().c_str());
@@ -1237,13 +1293,14 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
             // Warnings and errors of the track: chips at the right end (over the end of a long name, on a plate),
             // the zone count left of them when there is room.
             const ProblemCounts pc{t.warning_count(), t.error_count()};
+            ChipBounds chips;
             const float chips_w = draw_problem_chips(nullptr, 0, 0, pc);
             const float room = w - 6 - name_x - nw - 6;  // right of the name
             if (chips_w > 0) {
                 if (chips_w > room)
                     dl->AddRectFilled(ImVec2(x0 + w - 10 - chips_w, y + 1), ImVec2(x0 + w - 2, y + r.h - 1),
                                       IM_COL32(32, 33, 40, 235), 3.0f);
-                draw_problem_chips(dl, x0 + w - 6, ty, pc);
+                draw_problem_chips(dl, x0 + w - 6, ty, pc, &chips);
             }
             const float used = chips_w > 0 ? chips_w + 6 : 0;
             if (used + cw + 6 < room) text_at(dl, x0 + w - 6 - used - cw, ty, kDimText, cnt);
@@ -1322,7 +1379,14 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
             }
             ImGui::PopID();
             ImGui::PopID();
-            if (hovered && !ctx_open) {
+            // Over a warning / error chip: the track's warnings / errors instead of the track tooltip.
+            const proto::Severity chip = hovered && !ctx_open ? chip_under_mouse(chips) : proto::Severity::Info;
+            if (is_problem(chip)) {
+                ImGui::BeginTooltip();
+                problem_list_tooltip_body(r.stream, r.track, chip,
+                                          chip == proto::Severity::Error ? pc.errors : pc.warnings);
+                ImGui::EndTooltip();
+            } else if (hovered && !ctx_open) {
                 ImGui::BeginTooltip();
                 ImGui::Text("%s", name.c_str());
                 ImGui::TextDisabled("%s track 0x%" PRIx64 ", OS thread %" PRIu64,
