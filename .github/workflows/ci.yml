@@ -1,15 +1,20 @@
 # Build check + quick tests on every push to master and every pull request.
-#   - Linux with g++ (the runner's default, 13), g++ 14 and clang 18 (one job each), Windows with MSVC.
+#   - Linux with g++ (the runner's default, 13), g++ 14 and clang 18 (one job each), Windows with MSVC (Ninja).
 #   - Full tree (libraries, CLI, viewer, examples, bench, tests), Release, warning-clean (outside _deps).
-#   - ctest without the "integration" label (client, reader, viewer unit tests, example smoke tests;
-#     ~3 min on hosted runners),
-#     serial: tests bind 127.0.0.1 ports with short heartbeat deadlines.
-#   - The pure-Python client tests.
+#   - ctest without the "integration" and "perf" labels (client, reader, viewer unit tests, example smoke tests),
+#     in parallel: tests bind 127.0.0.1 port 0 and use private temp dirs. The perf entries enforce wall-time
+#     gates; a shared hosted runner is the wrong place for them (run them locally: ctest -L perf, or Docker
+#     -e PERF=1).
+#   - The pure-Python client tests in a separate job per OS (they need no build).
 # The full Linux run including the integration tests, the viewer selftest and the benchmark stays in docker/ci.sh.
 #
-# Some client tests gate on wall time; a shared runner can miss a gate once (docs/STATUS.md open item 12), so a
-# failed test executable is rerun once (--repeat until-pass:2). The log still shows the first failure, and each
-# test that needed a rerun is also reported as a ::warning:: annotation in the run summary.
+# Compiler cache: ccache (hendrikmuhs/ccache-action), one cache per job, saved only by master pushes (pull requests
+# read master's cache). A cold cache costs a full build (Linux ~3-4 min, Windows ~9 min on the 2-core runners).
+# ccache replays cached compiler output, so the warning check also sees warnings of cache hits.
+#
+# Some client tests have hang guards with wide margins; a shared runner can still miss one once, so a failed test
+# executable is rerun once (--repeat until-pass:2). The log still shows the first failure, and each test that needed
+# a rerun is also reported as a ::warning:: annotation in the run summary.
 #
 # Excluded:
 #   - Windows: viewer_selftest needs an OpenGL context, the hosted runner has none (it runs on Linux under Xvfb).
@@ -51,35 +56,45 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Install dependencies
+        # GLFW is built X11-only (viewer/CMakeLists.txt): no Wayland / xkbcommon packages.
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ${{ matrix.packages }} \
             ninja-build pkg-config \
             libgl-dev libgl1-mesa-dev libglu1-mesa-dev libxrandr-dev libxinerama-dev \
-            libxcursor-dev libxi-dev libxkbcommon-dev libwayland-dev wayland-protocols \
+            libxcursor-dev libxi-dev \
             xvfb xauth libgl1-mesa-dri
+
+      - uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: linux-${{ matrix.cc }}
+          max-size: 500M
+          save: ${{ github.event_name != 'pull_request' }}
 
       - name: Configure
         # CMake takes the compiler from CC / CXX (job env).
         run: |
           "$CXX" --version
           "$CXX" -v -x c++ -E /dev/null -o /dev/null 2>&1 | grep "Selected GCC installation" || true   # clang only
-          cmake -S . -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release
+          echo "cores: $(nproc)"
+          cmake -S . -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
 
       - name: Build (fails on warnings outside _deps)
         run: |
           set -o pipefail
           cmake --build "$BUILD" -j"$(nproc)" 2>&1 | tee "$BUILD/build.log"
+          ccache --show-stats
           if grep -E "warning:" "$BUILD/build.log" | grep -v "/_deps/"; then
             echo "::error::compiler warnings in SVKT sources (see above)"; exit 1
           fi
 
-      - name: Unit tests (ctest, without integration)
+      - name: Unit tests (ctest, without integration and perf)
         # Without a DISPLAY the viewer tests start xvfb-run themselves.
         run: |
           set -o pipefail
           status=0
-          env -u DISPLAY ctest --test-dir "$BUILD" -LE integration \
+          env -u DISPLAY ctest --test-dir "$BUILD" -LE "integration|perf" -j "$(nproc)" \
             --output-on-failure --timeout 600 --no-tests=error --repeat until-pass:2 2>&1 | tee "$BUILD/ctest.log" || status=$?
           # A test that failed on an attempt (even if a rerun passed) shows up in the run summary.
           grep -E 'Test +#[0-9]+: .*\*\*\*(Failed|Timeout|Exception)' "$BUILD/ctest.log" \
@@ -87,15 +102,8 @@ jobs:
             | while read -r t; do echo "::warning title=Test failed on an attempt::$t failed at least once (--repeat until-pass:2 reruns it)"; done || true
           exit $status
 
-      - name: Python client tests
-        if: matrix.name == 'g++'   # pure Python: nothing in it depends on the C++ compiler
-        working-directory: python
-        env:
-          PYTHONDONTWRITEBYTECODE: 1
-        run: python3 -m unittest discover -s tests -v
-
   windows:
-    name: Windows (MSVC)
+    name: Windows (MSVC, Ninja)
     runs-on: windows-latest
     timeout-minutes: 60
     env:
@@ -106,33 +114,62 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v6
+      # Ninja instead of the Visual Studio generator: MSBuild compiles the files of one project one at a time
+      # (no /MP), and ccache works with cl.exe only under Ninja. Local builds still use the VS generator.
+      - uses: ilammy/msvc-dev-cmd@v1
         with:
-          python-version: "3.12"
+          arch: x64
+
+      - uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: windows-msvc
+          max-size: 500M
+          save: ${{ github.event_name != 'pull_request' }}
 
       - name: Configure
-        # Default generator: the newest Visual Studio on the runner.
-        run: cmake -S . -B "$BUILD" -A x64
+        # Explicit cl: bash on the runner also has a MinGW gcc on PATH.
+        run: |
+          echo "cores: $(nproc)"
+          cmake -S . -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
 
       - name: Build (fails on warnings outside _deps)
         run: |
           set -o pipefail
-          cmake --build "$BUILD" --config Release --parallel 2>&1 | tee "$BUILD/build.log"
+          cmake --build "$BUILD" -j"$(nproc)" 2>&1 | tee "$BUILD/build.log"
+          ccache --show-stats
           if grep -E ": warning [A-Z]+[0-9]+" "$BUILD/build.log" | grep -v -E "[\\/]_deps[\\/]"; then
             echo "::error::compiler warnings in SVKT sources (see above)"; exit 1
           fi
 
-      - name: Unit tests (ctest, without integration)
+      - name: Unit tests (ctest, without integration and perf)
         run: |
           set -o pipefail
           status=0
-          ctest --test-dir "$BUILD" -C Release -LE integration -E "^viewer_selftest$" \
+          ctest --test-dir "$BUILD" -LE "integration|perf" -E "^viewer_selftest$" -j "$(nproc)" \
             --output-on-failure --timeout 600 --no-tests=error --repeat until-pass:2 2>&1 | tee "$BUILD/ctest.log" || status=$?
           # A test that failed on an attempt (even if a rerun passed) shows up in the run summary.
           grep -E 'Test +#[0-9]+: .*\*\*\*(Failed|Timeout|Exception)' "$BUILD/ctest.log" \
             | sed -E 's/.*Test +#[0-9]+: ([^ ]+).*/\1/' | sort -u \
             | while read -r t; do echo "::warning title=Test failed on an attempt::$t failed at least once (--repeat until-pass:2 reruns it)"; done || true
           exit $status
+
+  python:
+    # Pure Python, no build: runs beside the C++ jobs instead of after their build.
+    name: Python (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
 
       - name: Python client tests
         working-directory: python

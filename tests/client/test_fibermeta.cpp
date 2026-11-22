@@ -272,9 +272,17 @@ TEST_CASE("concurrent SVKT_FIBER_ZONE from two threads never loses a level bit")
     constexpr int kIters = 3000;
     std::atomic<int> gen{0}, done{0};
     std::atomic<svkt::Fiber*> cur{nullptr};
+    // Spin (the two workers race only while both run), then yield: three threads in lockstep on fewer than three
+    // cores otherwise wait a scheduler quantum per step (2-core hosted Windows runner: 175 s for this case).
+    auto wait_until = [](auto&& ready) {
+        for (int spins = 0; !ready(); ++spins) {
+            if (spins < 4096) sd::cpu_relax();
+            else std::this_thread::yield();
+        }
+    };
     auto worker = [&](int level) {
         for (int k = 1; k <= kIters; ++k) {
-            while (gen.load(std::memory_order_acquire) < k) sd::cpu_relax();
+            wait_until([&] { return gen.load(std::memory_order_acquire) >= k; });
             zone_on(*cur.load(), level);
             done.fetch_add(1, std::memory_order_release);
         }
@@ -285,7 +293,7 @@ TEST_CASE("concurrent SVKT_FIBER_ZONE from two threads never loses a level bit")
         svkt::Fiber f("concurrent");
         cur.store(&f);
         gen.store(k, std::memory_order_release);
-        while (done.load(std::memory_order_acquire) < 2 * k) sd::cpu_relax();
+        wait_until([&] { return done.load(std::memory_order_acquire) >= 2 * k; });
         const uint8_t seen = f.context()->levels_seen.load();
         if ((seen & 6u) != 6u) ++lost;
     }
