@@ -51,11 +51,11 @@ struct Metric {
     double scale;
 };
 
-#define SVKT_METRIC_(name, kind, scale)                                                  \
-    {                                                                                    \
-        {name, "svkt-metrics", __FILE__, __LINE__, 0, Level::Detail},                    \
-            {name, "svkt-metrics", __FILE__, __LINE__, 0, Level::Important}, kind, scale \
-    }
+#define SVKT_METRIC_(name, kind, scale)                               \
+    {{name, "svkt-metrics", __FILE__, __LINE__, 0, Level::Detail},    \
+     {name, "svkt-metrics", __FILE__, __LINE__, 0, Level::Important}, \
+     kind,                                                            \
+     scale}
 
 #if defined(_WIN32)
 
@@ -192,7 +192,7 @@ public:
 
     void read(double (&raw)[kCount]) noexcept {
         std::fill(std::begin(raw), std::end(raw), kNaN);
-        struct rusage ru {};
+        struct rusage ru{};
         if (::getrusage(RUSAGE_SELF, &ru) == 0) {
             const double u = tv_s(ru.ru_utime), k = tv_s(ru.ru_stime);
             raw[kCpu] = u + k;
