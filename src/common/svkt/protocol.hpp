@@ -23,7 +23,7 @@ inline constexpr uint16_t kDefaultPort = 47474;
 inline constexpr uint16_t kPortRange = 16;
 inline constexpr uint16_t kDiscoveryPort = 47473;
 inline constexpr char kDiscoveryGroup[] = "239.255.47.73";
-inline constexpr uint32_t kMinorRevision = 0;
+inline constexpr uint32_t kMinorRevision = 1;  // 1: TrackKind::Async (PROTOCOL 10)
 inline constexpr size_t kMaxRecordBody = 0xFFFF;
 inline constexpr size_t kMaxTextBytes = 4096;
 inline constexpr size_t kEventsSplitSize = 256 * 1024;
@@ -72,7 +72,9 @@ enum class Rec : uint8_t {
     OpenZone = 8,
 };
 
-enum class TrackKind : uint8_t { Thread = 0, Fiber = 1, Custom = 2 };
+// Async (minor revision 1): a fiber-like track holding one operation (a command, request, job) of a group
+// named after the track; consumers show it like a fiber (PROTOCOL 4).
+enum class TrackKind : uint8_t { Thread = 0, Fiber = 1, Custom = 2, Async = 3 };
 enum class FlowPhase : uint8_t { Begin = 1, Step = 2, End = 3 };
 enum class ArgType : uint8_t { I64 = 1, U64 = 2, F64 = 3, Bool = 4, StrInline = 5, StrId = 6 };
 enum class SaveFormat : uint8_t { Native = 0, ChromeJson = 1 };

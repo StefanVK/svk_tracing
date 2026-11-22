@@ -200,7 +200,7 @@ or above 16 MiB is a framing violation (`Error{Protocol}`).
 | 0x02 | ClockSync | `u64 ticks` · `u64 monotonic_ns` · `u64 realtime_ns` |
 | 0x03 | StringDef | `u32 id` · `str text` — defines a non-zero id; `text` may be empty, which defines the empty string (distinct from id 0 = none: a zone whose runtime name is defined as `""` has the empty name and does not fall back to its source location's name) |
 | 0x04 | SourceLocDef | `u32 id` · `u32 name_str` · `u32 function_str` · `u32 file_str` · `u32 line` · `u32 color` (0xRRGGBB, 0 = automatic) · `u8 level` |
-| 0x05 | TrackDef | `u64 track_id` · `u8 track_kind` (0 thread, 1 fiber, 2 custom/async) · `u64 os_thread_id` (0 if n/a) · `u64 parent_track` (0 = none) · `u64 t_create` (ticks, 0 = unknown) · `str name`. May be re-sent (rename). |
+| 0x05 | TrackDef | `u64 track_id` · `u8 track_kind` (0 thread, 1 fiber, 2 custom, 3 async; see below) · `u64 os_thread_id` (0 if n/a) · `u64 parent_track` (0 = none) · `u64 t_create` (ticks, 0 = unknown) · `str name`. May be re-sent (rename). |
 | 0x06 | Events | `u64 track_id` · event records (section 5) until end of message |
 | 0x07 | Dropped | `u64 source_track` (OS-thread track whose buffer lost data) · `u64 count` (records lost) · `u64 t_from` · `u64 t_to` (ticks bounding the gap: the end times of the last record before and the first record after it; 0 = unknown). A producer that reports a gap before any record after it exists may instead set `t_to` to the latest end time of a lost record; it still bounds every lost record. Consumers may merge overlapping or adjacent Dropped ranges of a thread (counts add up); a range with only one known end may be shown as a point at that end. |
 | 0x08 | HistoryBegin | `u8 reason` (0 = on connect, 1 = snapshot file) |
@@ -211,6 +211,15 @@ or above 16 MiB is a framing violation (`Error{Protocol}`).
 | 0x0D | Goodbye | — producer shutting down |
 | 0x0E | Error | `u32 code` (1 Busy, 2 VersionMismatch, 3 Protocol) · `str message` |
 | 0x0F | TierCoverage | `u64 source_track` · `u8 tier` · `u8 min_level` · `u64 t_first` · `u64 t_last` · `u64 discarded` — describes retained history: in [t_first, t_last] this thread's data only contains events with level ≥ min_level (`discarded` = running count of this thread's records that were offered to tier `tier` — recorded into tier 0, or demoted out of tier `tier`−1 — and dropped because their level was below its `min_level`; records ageing out of the last tier are not counted). Per thread, a tier-k range starts after the newest record that has already left tier k (retained in an older tier, or discarded on entry to one) and after the thread's records that aged out of the last tier or were otherwise lost: ranges of different tiers of one thread are disjoint, and no range covers time whose data has left the retained history. TierCoverage describes the history of one connection. A consumer that merges several connections of one instance MUST NOT join ranges of different connections across the gap between them, and detail it already received live for a time span supersedes reduced-detail coverage reported for that span by a later connection. |
+
+Track kinds: a **thread** track belongs to an OS thread (`os_thread_id`); a **fiber** track is a
+virtual track (coroutine, task, connection) whose zones may run on any thread; an **async** track
+(minor revision 1) is a fiber-like track that holds one operation of a group, such as a command or
+request, with the group's name as its track name: its zones are recorded like a fiber's (and a
+thread may run it in FiberSlices), and consumers SHOULD show the tracks of one name together, like
+fibers, with overlapping ones side by side rather than as one track whose zones overlap. A
+**custom** track is any other producer-defined track. Consumers MUST treat an unknown
+`track_kind` as custom.
 
 `TrackEnd` ends a track for good: consumers MUST treat it as ended (not alive),
 e.g. for memory budgets, also when `t = 0` (ended at an unknown time; a consumer
@@ -441,9 +450,9 @@ Exporters (C++ library, reader library, Python client) MUST follow this mapping:
   ns). Exporters may add further keys (`pid`, `host`, `instance_id`,
   `clock_domain_id`, `svkt_alignment`); there is no `svkt_origin_ticks`.
 * `thread_name` metadata args: `name`; `track_kind`: `"thread"` | `"fiber"` |
-  `"custom"`; `os_thread_id` (integer, 0 for fibers); `track_id`: `"0x<16 hex>"`
-  (a string: track ids exceed 2^53, same format as flow ids); `parent_track`:
-  `"0x<16 hex>"` (fibers with a parent only).
+  `"async"` | `"custom"`; `os_thread_id` (integer, 0 for fibers and async tracks); `track_id`:
+  `"0x<16 hex>"` (a string: track ids exceed 2^53, same format as flow ids); `parent_track`:
+  `"0x<16 hex>"` (fibers and async tracks with a parent only).
 * Zone → `"ph":"X"`; Instant → `"ph":"i"`, `"s":"t"`; Counter → `"ph":"C"`,
   `"cat":"counter"` (args `{name: value}`); Message → `"ph":"i"`, `"s":"t"`,
   `"cat":"message"`, args `{text, level}` with `level` the level name
@@ -466,7 +475,7 @@ Exporters (C++ library, reader library, Python client) MUST follow this mapping:
 * Args map 1:1; 64-bit integers with magnitude > 2^53 are written as strings (this includes `svkt_origin_realtime_ns`, which is always above 2^53 and therefore always a string, and `svkt_origin_monotonic_ns`); non-finite floats as the strings `"NaN"`, `"Infinity"`, `"-Infinity"`.
 * Message events are named after their text truncated to 80 bytes (on a code-point boundary; `""` for an empty text); the full text is in `args.text`.
 * Flow points inside a Zone/Instant flows block have no time of their own: `ts` of their `s`/`t`/`f` events is the zone's begin (the instant's time).
-* Fibers become separate tids named `"fiber: <name>"`.
+* Fibers become separate tids named `"fiber: <name>"`, async tracks `"async: <name>"`.
 
 ## 10. Versioning
 
@@ -474,3 +483,6 @@ Exporters (C++ library, reader library, Python client) MUST follow this mapping:
   within version 1 (bump `minor_revision`); consumers skip what they don't know.
 * Appending fields to the end of a message or record body is allowed.
 * Changing or removing existing fields requires a new `version`.
+* Minor revisions: 0 is the first; 1 adds `track_kind` 3 (async; section 4). A consumer that
+  predates a revision shows what it adds as described for unknown values (an async track as a
+  custom one).

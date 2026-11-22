@@ -346,6 +346,52 @@ TEST_CASE("chrome export: valid JSON with all event kinds") {
     CHECK(j2.ph_counts["X"] == 42);
 }
 
+TEST_CASE("async tracks (kind 3) are fiber-like, exported as async; an unknown kind is custom") {
+    std::vector<uint8_t> f;
+    P::write_file_header(f);
+    Builder b;
+    b.hello(100, 1.0, "dom-A", 10, "alpha");
+    b.clock(1000, 1000, kReal + 1000);
+    b.history_begin(1);
+    b.str(1, "LoadRecipe");
+    b.loc(1, 1, 0, 0, 1, 0, 1);
+    b.track(1, P::TrackKind::Thread, "main", 111);
+    b.track(2, P::TrackKind::Async, "Commands", 0, 1, 1500);
+    b.track(3, static_cast<P::TrackKind>(9), "future kind", 0);
+    b.begin_events(2);
+    b.zone(1, 0, 1, 1, 2000, 5000);  // the command: level Normal, depth 0, runtime name "LoadRecipe"
+    b.end_events();
+    b.history_end();
+    b.append_to_file(f, 0);
+    TraceModel m;
+    m.add_file_image(std::move(f), "async");
+    m.ingest_all();
+    REQUIRE(m.streams().size() == 1);
+    const Track* async = nullptr;
+    const Track* unknown = nullptr;
+    for (uint32_t ti : m.stream(0).tracks()) {
+        if (m.track(ti).id == 2) async = &m.track(ti);
+        if (m.track(ti).id == 3) unknown = &m.track(ti);
+    }
+    REQUIRE(async);
+    REQUIRE(unknown);
+    CHECK(async->kind == P::TrackKind::Async);
+    CHECK(async->is_fiber());
+    CHECK(async->is_async());
+    CHECK(async->zone_count() == 1);
+    CHECK(unknown->kind == P::TrackKind::Custom);
+    CHECK_FALSE(unknown->is_fiber());
+    CHECK_FALSE(unknown->is_async());
+    const svkt::test::TempPath tmp_path("test_reader_export_async.json");
+    ChromeJsonExporter ex(m);
+    std::string err;
+    REQUIRE(ex.write(tmp_path.str(), {}, &err));
+    const std::string json = svkt::test::read_file(tmp_path.path());
+    CHECK(json.find("\"track_kind\":\"async\"") != std::string::npos);
+    CHECK(json.find("\"async: Commands\"") != std::string::npos);
+    CHECK(json.find("\"track_kind\":\"custom\"") != std::string::npos);
+}
+
 TEST_CASE("json escaping") {
     std::string out;
     json_escape_append(out, std::string("a\"b\\c\n\t\x01\x7f") + "\xC3\xA9" + "\xC0\xAF" + "\xED\xA0\x80");

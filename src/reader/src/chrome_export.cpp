@@ -275,7 +275,7 @@ bool ChromeJsonExporter::write(std::FILE* f, const ChromeExportOptions& opt, std
             begin_event();
             head("M", tid);
             o.raw(",\"name\":\"thread_name\",\"args\":{\"name\":");
-            o.str(t.is_fiber() ? "fiber: " + t.name : t.name);
+            o.str(t.is_async() ? "async: " + t.name : t.is_fiber() ? "fiber: " + t.name : t.name);
             // Keys as PROTOCOL 9 names them (same set as the C++ library and Python exporters).
             char tidb[24];
             std::snprintf(tidb, sizeof(tidb), "0x%016" PRIx64, t.id);
@@ -284,6 +284,7 @@ bool ChromeJsonExporter::write(std::FILE* f, const ChromeExportOptions& opt, std
             o.raw(",\"track_kind\":");
             o.str(t.kind == proto::TrackKind::Thread  ? "thread"
                   : t.kind == proto::TrackKind::Fiber ? "fiber"
+                  : t.kind == proto::TrackKind::Async ? "async"
                                                       : "custom");
             o.raw(",\"os_thread_id\":");
             o.u64(t.is_fiber() ? 0 : t.os_thread_id);

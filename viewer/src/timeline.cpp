@@ -285,11 +285,12 @@ const std::vector<Timeline::FilterEntry>& Timeline::filter_entries() {
                 const bool fiber = t.is_fiber();
                 auto [it, added] = index[fiber].try_emplace(filter_key(ti), uint32_t(found.size()));
                 if (added) {
-                    found.push_back(FilterEntry{it->first, fiber, false, 0, 0});
+                    found.push_back(FilterEntry{it->first, fiber, false, false, 0, 0});
                     last_stream.push_back(kNone);
                 }
                 filter_entry_of_track_[ti] = it->second;
                 FilterEntry& e = found[it->second];
+                e.async = e.async || t.is_async();
                 ++e.tracks;
                 if (last_stream[it->second] != si) {
                     last_stream[it->second] = si;
@@ -1032,6 +1033,7 @@ void Timeline::pack_fibers(uint32_t si, GroupState& g) {
             Fib& f = fibers[mem[m]];
             const uint32_t r = fg.first_row + row_of[m];
             const Track& t = m_.track(f.track);
+            fg.async = fg.async || t.is_async();  // (a group mixing both is marked async)
             g.fiber_rows[r].push_back(f.track);
             const int64_t prev = g.row_prefix_end[r].empty() ? kTimeMin : g.row_prefix_end[r].back();
             g.row_prefix_end[r].push_back(std::max(prev, f.iv.end));

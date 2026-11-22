@@ -553,6 +553,27 @@ log).
 
 ## 6. Change log, newest first
 
+### 2026-11-22: protocol minor revision 1: async track kind; async zones marked in the viewer
+
+* Requested: an async zone (a command) is not a coroutine, and should not look like one.
+  `TrackDef.track_kind` 3 = async (PROTOCOL 4: a fiber-like track per operation of a group,
+  shown like fibers; unknown kinds stay custom), `minor_revision` 1 (PROTOCOL 10). Kind 2 is
+  now documented as "custom" only (was "custom/async"; no client sends it deliberately).
+* Client: `svkt::FiberKind { Fiber, Async }` and `Fiber(name, parent, kind)`; `AsyncZone`
+  creates Async fibers. The kind lives in bit 61 of the fiber track id (fiber ids now wrap
+  after 2^39 creations instead of 2^40), derived wherever the track id is known: no record,
+  fiber-table or snapshot layout changed.
+* Reader: `Track::is_fiber()` covers both kinds, `is_async()` tells them apart. Chrome JSON
+  (C++ client, reader, Python mapping) and `svkt` CLI: `track_kind` "async", tids
+  `async: <name>`.
+* Viewer: A chip and amber names for async groups (label column, Threads and fibers list),
+  slices on threads `async: <name>`, rows "N async", "async" in menus and tooltips.
+* Tests: test_api "AsyncZone" expects kind Async and checks the client's Chrome JSON;
+  reader test "async tracks (kind 3) ..." (kind 3 fiber-like, kind 9 custom, Chrome
+  export); Python `test_track_kinds_and_minor_revision_match_cpp` compares `_proto.py` with
+  `protocol.hpp`; the decoder test's Hello line expects revision 1.
+* PROTOCOL 4 / 9 / 10, DESIGN 1.2, 1.8 "Async zones", 4 "Label column", README.
+
 ### 2026-11-22: async zones (`svkt::AsyncZone`, `SVKT_ASYNC_BEGIN`) for commands, requests, jobs
 
 * Requested: commands from a client as overlapping bars named at run time in a row of

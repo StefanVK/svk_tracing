@@ -874,7 +874,7 @@ TEST_CASE("AsyncZone: overlapping zones of one group, each on its own fiber, end
     check_clean(f);
     for (uint64_t t : {ta, tb, ta2}) {
         REQUIRE(f.tracks.count(t));
-        CHECK(f.tracks.at(t).kind == static_cast<uint8_t>(proto::TrackKind::Fiber));
+        CHECK(f.tracks.at(t).kind == static_cast<uint8_t>(proto::TrackKind::Async));
         CHECK(f.tracks.at(t).name == "Commands");
         CHECK(f.tracks.at(t).parent == main_track);
         CHECK(f.track_end.count(t) == 1);
@@ -900,6 +900,14 @@ TEST_CASE("AsyncZone: overlapping zones of one group, each on its own fiber, end
     for (const auto& z : f.zones)
         if (z.track == ta2 && f.name_of(z) == "Commands") ++unnamed;
     CHECK(unnamed == 1);
+    // Chrome JSON (PROTOCOL 9): an async track is a tid "async: <name>" with track_kind "async".
+    const std::string json_path = temp_path("async.json");
+    REQUIRE(svkt::export_chrome_json(json_path.c_str()));
+    std::ifstream in(json_path, std::ios::binary);
+    std::stringstream ss;
+    ss << in.rdbuf();
+    CHECK(ss.str().find("\"async: Commands\"") != std::string::npos);
+    CHECK(ss.str().find("\"track_kind\":\"async\"") != std::string::npos);
 }
 
 TEST_CASE("fiber_enter/leave: ordinary zones record on the fiber, slices on the thread") {

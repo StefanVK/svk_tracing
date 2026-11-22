@@ -609,7 +609,8 @@ void App::draw_track_filter() {
                 const float icon_w = track_icon_advance();
                 const float name_w = std::max(fs, w - icon_w - cw - fs * 0.8f);
                 const ImU32 col = e.hidden  ? ImGui::GetColorU32(ImGuiCol_TextDisabled)
-                                  : e.fiber ? ImGui::GetColorU32(ImVec4(170 / 255.f, 200 / 255.f, 240 / 255.f, 1))
+                                  : e.async ? kAsyncNameCol
+                                  : e.fiber ? kFiberNameCol
                                             : ImGui::GetColorU32(ImGuiCol_Text);
                 const std::string shown =
                     e.fiber ? elide_scopes(e.name.size() <= 256 ? std::string_view(e.name)
@@ -618,7 +619,10 @@ void App::draw_track_filter() {
                             : e.name;
                 ImDrawList* dl = ImGui::GetWindowDrawList();
                 const float ty = p.y + ImGui::GetStyle().FramePadding.y;
-                draw_track_icon(dl, p.x, ty, e.fiber ? TrackIcon::Fiber : TrackIcon::Thread,
+                draw_track_icon(dl, p.x, ty,
+                                e.async   ? TrackIcon::Async
+                                : e.fiber ? TrackIcon::Fiber
+                                          : TrackIcon::Thread,
                                 e.fiber && !e.hidden ? col : ImGui::GetColorU32(ImGuiCol_TextDisabled));
                 const float nx = p.x + icon_w;
                 ImGui::PushStyleColor(ImGuiCol_Text, col);
@@ -634,7 +638,10 @@ void App::draw_track_filter() {
                     ImGui::PushTextWrapPos(fs * 40);
                     ImGui::TextUnformatted(e.name.c_str());
                     ImGui::PopTextWrapPos();
-                    if (e.fiber)
+                    if (e.async)
+                        ImGui::TextDisabled("async group: %u operations in %u process%s", e.tracks, e.processes,
+                                            e.processes == 1 ? "" : "es");
+                    else if (e.fiber)
                         ImGui::TextDisabled("fiber group: %u fibers in %u process%s", e.tracks, e.processes,
                                             e.processes == 1 ? "" : "es");
                     else

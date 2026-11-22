@@ -327,6 +327,7 @@ public:
     struct FilterEntry {
         std::string name;
         bool fiber = false;
+        bool async = false;  // a fiber group of async tracks (TrackKind::Async)
         bool hidden = false;
         uint32_t tracks = 0;     // threads of this name / fibers of this group, all processes
         uint32_t processes = 0;  // processes having at least one of them
@@ -386,6 +387,7 @@ private:
             std::string key;
             uint32_t first_row = 0, rows = 0;  // its rows: fiber_rows[first_row, first_row + rows)
             uint32_t fibers = 0, peak = 0;     // fibers, most fibers alive at once
+            bool async = false;                // its fibers are async tracks (one operation each, PROTOCOL 4)
             // Fibers alive over time (local ns): step_n[i] from step_t[i] until step_t[i + 1]; 0 before the first.
             std::vector<int64_t> step_t;
             std::vector<uint32_t> step_n;

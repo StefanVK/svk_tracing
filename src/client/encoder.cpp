@@ -128,10 +128,11 @@ void WireEncoder::send_track_def(uint64_t track, const TrackInfo& info) {
 // Fiber metadata (DESIGN 1.8)
 // ---------------------------------------------------------------------------------------
 namespace {
-TrackInfo fiber_info(uint64_t parent, uint64_t t_create, bool ended, uint64_t t_end, std::string_view name) {
+TrackInfo fiber_info(uint64_t track, uint64_t parent, uint64_t t_create, bool ended, uint64_t t_end,
+                     std::string_view name) {
     TrackInfo i;
     i.known = true;
-    i.kind = proto::TrackKind::Fiber;
+    i.kind = fiber_track_kind(track);
     i.parent = parent;
     i.t_create = t_create;
     i.ended = ended;
@@ -226,7 +227,7 @@ void WireEncoder::end_snapshot_mode() {
     }
     std::sort(ended.begin(), ended.end(), [&](const SnapFiber* a, const SnapFiber* b) { return newer(b, a); });
     for (const SnapFiber* f : ended)
-        cache_ended_fiber(f->track, fiber_info(f->parent, f->t_create, true, f->t_end,
+        cache_ended_fiber(f->track, fiber_info(f->track, f->parent, f->t_create, true, f->t_end,
                                                std::string_view(snap_names_).substr(f->name_off, f->name_len)));
     std::vector<SnapFiber>().swap(snap_meta_);
     std::string().swap(snap_names_);
@@ -262,7 +263,7 @@ TrackInfo WireEncoder::resolve_track(uint64_t track) {
                 TrackInfo now = lookup_track(g_, track);  // alive at the capture: the table may be readable now
                 if (now.known && !now.busy && !now.ended) return now;
             }
-            TrackInfo info = fiber_info(it->parent, it->t_create, it->ended != 0, it->t_end,
+            TrackInfo info = fiber_info(track, it->parent, it->t_create, it->ended != 0, it->t_end,
                                         std::string_view(snap_names_).substr(it->name_off, it->name_len));
             if (it->busy) {
                 info.busy = true;
@@ -294,7 +295,7 @@ void WireEncoder::fiber_end(const rec::View& v) {
     std::string_view name = fiber_end_name(v);
     std::string fb;
     if (name.empty() && fiber_track_slot(track) == kFiberNoSlot) name = fb = fiber_fallback_name(track);
-    TrackInfo info = fiber_info(v.parent, v.t_create, true, v.t0, name);
+    TrackInfo info = fiber_info(track, v.parent, v.t_create, true, v.t0, name);
     auto it = tracks_.find(track);
     if (it != tracks_.end()) {
         // Defined without metadata (or under another name): define it again (PROTOCOL 4 allows re-sending).

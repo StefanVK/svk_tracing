@@ -441,18 +441,19 @@ bool save_chrome_json_impl(const char* path, bool exclusive, bool* created) {
     meta.preload_fibers(snap);
     for (uint64_t track : order) {
         TrackInfo info = meta.resolve_track(track);
-        const bool fiber = info.kind == proto::TrackKind::Fiber;
+        const bool async = info.kind == proto::TrackKind::Async;
+        const bool fiber = info.kind == proto::TrackKind::Fiber || async;  // fiber-like: no OS thread
         if (fiber) fiber_names[track] = info.name;
         sep();
         j.raw("{\"name\":\"thread_name\",\"ph\":\"M\",\"pid\":1,\"tid\":");
         j.u64(tid[track]);
         j.raw(",\"args\":{\"name\":");
-        j.str(fiber ? "fiber: " + info.name : info.name);
+        j.str(async ? "async: " + info.name : fiber ? "fiber: " + info.name : info.name);
         // Key names as in the TrackDef message (PROTOCOL 4) and the reader / Python exporters.
         j.raw(",\"track_id\":");
         j.hex(track);
         j.raw(",\"track_kind\":");
-        j.str(fiber ? "fiber" : info.kind == proto::TrackKind::Thread ? "thread" : "custom");
+        j.str(async ? "async" : fiber ? "fiber" : info.kind == proto::TrackKind::Thread ? "thread" : "custom");
         j.raw(",\"os_thread_id\":");
         j.u64(fiber ? 0 : info.os_tid);
         if (fiber && info.parent) {

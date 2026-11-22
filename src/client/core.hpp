@@ -83,15 +83,19 @@ inline constexpr uint32_t kMaxTiers = 8;
 inline constexpr uint32_t kCtxStackDepth = 16;
 inline constexpr uint32_t kNone = 0xFFFFFFFFu;
 inline constexpr uint64_t kFiberTrackBit = 1ull << 62;
-// Fiber track id = kFiberTrackBit | (id mod 2^40) << kFiberSlotBits | fiber-table slot (DESIGN 1.2/1.8).
-// kFiberNoSlot: the fiber has no table entry (table full of alive fibers). Bit 63 is always 0; the id
-// wraps after 2^40 creations, (id, slot) pairs repeat only then.
+// Fiber track id = kFiberTrackBit | kFiberAsyncBit (async zones only) | (id mod 2^39) << kFiberSlotBits |
+// fiber-table slot (DESIGN 1.2/1.8). kFiberNoSlot: the fiber has no table entry (table full of alive
+// fibers). Bit 63 is always 0; the id wraps after 2^39 creations, (id, slot) pairs repeat only then.
+// The async bit gives the track kind (TrackDef: Async instead of Fiber) wherever only the track id is at
+// hand (table entry, FiberEnd record, snapshot merge, live caches) without storing it anywhere else.
+inline constexpr uint64_t kFiberAsyncBit = 1ull << 61;
 inline constexpr int kFiberSlotBits = 22;
 inline constexpr uint64_t kFiberSlotMask = (1ull << kFiberSlotBits) - 1;
 inline constexpr uint32_t kFiberNoSlot = static_cast<uint32_t>(kFiberSlotMask);
-inline constexpr int kFiberIdBits = 40;
+inline constexpr int kFiberIdBits = 39;
 inline constexpr uint64_t kFiberIdMask = (1ull << kFiberIdBits) - 1;
-static_assert(kFiberSlotBits + kFiberIdBits == 62, "fiber id + slot must fill bits 0..61");
+static_assert(kFiberSlotBits + kFiberIdBits == 61, "fiber id + slot must fill bits 0..60");
+static_assert(((kFiberIdMask << kFiberSlotBits) & kFiberAsyncBit) == 0, "the async bit is not an id bit");
 // Fiber::create scans at most this many consecutive table states for a free entry (next-fit from the
 // thread's block position); fails over to an untracked fiber in O(1) when every entry is alive.
 inline constexpr uint32_t kFiberClaimScan = 16384;
@@ -837,6 +841,10 @@ FiberRead read_fiber_entry(Global& g, uint32_t idx, FiberMetaRead& out, bool may
 void emit_fiber_end(Global& g, Context* c, uint32_t entry, uint64_t track, uint64_t t_end) noexcept;
 inline uint32_t fiber_track_slot(uint64_t track) noexcept { return static_cast<uint32_t>(track & kFiberSlotMask); }
 inline uint64_t fiber_track_id(uint64_t track) noexcept { return (track >> kFiberSlotBits) & kFiberIdMask; }
+// Wire kind of a fiber track id (is_fiber_track): Async for the fiber of an svkt::AsyncZone.
+inline proto::TrackKind fiber_track_kind(uint64_t track) noexcept {
+    return (track & kFiberAsyncBit) ? proto::TrackKind::Async : proto::TrackKind::Fiber;
+}
 
 // ---- locs ----
 // Registers a source location (strings copied into the arena). Thread-safe. Returns the loc id

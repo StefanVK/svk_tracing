@@ -404,11 +404,16 @@ private:
 // Fibers created before init() are inert.
 // Destroying a Fiber that is still entered (fiber_enter without fiber_leave) on the calling
 // thread leaves it there; destroying one that is entered on another thread is a usage error.
+// Kind of a Fiber's track: Fiber (a coroutine, task, connection...), or Async for one operation of a
+// group (a command, request, job; what svkt::AsyncZone creates), which viewers mark as async.
+enum class FiberKind : uint8_t { Fiber, Async };
+
 class Fiber {
 public:
     explicit Fiber(std::string_view name) noexcept;
     // parent_track: 0 = the calling thread's current track.
     Fiber(std::string_view name, uint64_t parent_track) noexcept;
+    Fiber(std::string_view name, uint64_t parent_track, FiberKind kind) noexcept;
     ~Fiber();
     Fiber(const Fiber&) = delete;
     Fiber& operator=(const Fiber&) = delete;
@@ -418,7 +423,7 @@ public:
     detail::Context* context() const noexcept { return ctx_; }
 
 private:
-    void create(std::string_view name, uint64_t parent_track) noexcept;
+    void create(std::string_view name, uint64_t parent_track, FiberKind kind) noexcept;
     detail::Context* ctx_ = nullptr;
     uint64_t track_ = 0;
     // Fallback context (no open-zone stack) used when the fiber table is full.
@@ -428,8 +433,8 @@ private:
 
 // A zone that is not a scope: a command, request or job that begins in one place and ends in another,
 // possibly on another thread, while others of its kind overlap it (DESIGN 1.8 "Async zones"). Each one
-// is a Fiber named after its group, holding one zone at depth 0; viewers show the group as one fiber
-// group whose rows never put two overlapping ones side by side.
+// is a Fiber of kind Async named after its group, holding one zone at depth 0; viewers show the group
+// like a fiber group, marked async, whose rows never put two overlapping ones side by side.
 //
 //   struct Command { std::string name; svkt::AsyncZone trace; ... };
 //   SVKT_ASYNC_BEGIN(cmd.trace, "Commands", cmd.name).arg("id", cmd.id);   // when it arrives
@@ -453,7 +458,7 @@ public:
     // most 47 bytes kept), parent = the calling thread's current track, and a zone at loc on it.
     AsyncZone& begin(const SourceLoc& loc) noexcept {
         end();
-        Fiber* f = ::new (static_cast<void*>(fiber_buf_)) Fiber(loc.name ? loc.name : "");
+        Fiber* f = ::new (static_cast<void*>(fiber_buf_)) Fiber(loc.name ? loc.name : "", 0, FiberKind::Async);
         ZoneEx* z = ::new (static_cast<void*>(zone_buf_)) ZoneEx(loc, *f);
         if (!z->active()) {
             z->~ZoneEx();

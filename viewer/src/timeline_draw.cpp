@@ -23,7 +23,7 @@ namespace {
 constexpr ImU32 kTextCol = IM_COL32(230, 230, 230, 255);
 constexpr ImU32 kDimText = IM_COL32(150, 150, 160, 255);
 constexpr ImU32 kSelCol = IM_COL32(255, 214, 0, 255);
-constexpr ImU32 kFiberCol = IM_COL32(170, 200, 240, 255);  // fiber names and the fiber icon
+constexpr ImU32 kFiberCol = kFiberNameCol;  // fiber names and the fiber icon (async ones: kAsyncNameCol)
 
 // A colour on the highlight wave (Timeline::glow_): g = 0 is `lo`, 0.5 the colour itself, 1 close to white. `lo`
 // defaults to the colour dimmed to a third; a different hue there makes the wave change hue as well.
@@ -878,7 +878,10 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
             draw_arrow_icon(dl, x0 + fs * 0.7f, y + r.h * 0.5f, fs * 0.55f, open, kDimText);
             // What the track is: thread, fiber (in the arranged section) or custom.
             const float name_x = fs * 1.5f + track_icon_advance();
-            draw_track_icon(dl, x0 + fs * 1.5f, ty, track_icon_of(t), t.is_fiber() ? kFiberCol : kDimText);
+            draw_track_icon(dl, x0 + fs * 1.5f, ty, track_icon_of(t),
+                            t.is_async()   ? kAsyncNameCol
+                            : t.is_fiber() ? kFiberCol
+                                           : kDimText);
             text_at(dl, x0 + name_x, ty, kTextCol, name);
             std::string cnt = format_count(t.zone_count());
             if (open && settings.max_depth_shown > 0 && t.lanes().size() > settings.max_depth_shown)
@@ -905,7 +908,9 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
                     track_collapsed_[r.track] = open ? 1 : 0;
                     layout_dirty_ = true;
                 }
-                if (ImGui::MenuItem(t.is_fiber() ? "Hide this fiber group" : "Hide threads with this name"))
+                if (ImGui::MenuItem(t.is_async()   ? "Hide this async group"
+                                    : t.is_fiber() ? "Hide this fiber group"
+                                                   : "Hide threads with this name"))
                     set_name_hidden(t.is_fiber(), key, true);
                 ImGui::SetItemTooltip("Applies to every process. Undo: the Threads and fibers list or 'Show all'.");
                 ImGui::TextDisabled("Threads and fibers panel (left) lists and filters all names");
@@ -917,7 +922,8 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
                 ImGui::BeginTooltip();
                 ImGui::Text("%s", name.c_str());
                 ImGui::TextDisabled("%s track 0x%" PRIx64 ", OS thread %" PRIu64,
-                                    t.is_fiber()                         ? "fiber"
+                                    t.is_async()                         ? "async"
+                                    : t.is_fiber()                       ? "fiber"
                                     : t.kind == proto::TrackKind::Thread ? "thread"
                                                                          : "custom",
                                     t.id, t.os_thread_id);
@@ -935,9 +941,15 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
                     else ImGui::Text("%zu open zones", oz.size());
                 }
                 if (t.t_end != kTimeMax)
-                    ImGui::TextDisabled("%s ended at %s", t.is_fiber() ? "fiber" : "thread",
+                    ImGui::TextDisabled("%s ended at %s",
+                                        t.is_async()   ? "async track"
+                                        : t.is_fiber() ? "fiber"
+                                                       : "thread",
                                         format_axis_time(sat_sub(s.to_timeline(t.t_end), origin_), 1000).c_str());
-                else if (t.ended) ImGui::TextDisabled("%s ended (time unknown)", t.is_fiber() ? "fiber" : "thread");
+                else if (t.ended)
+                    ImGui::TextDisabled("%s ended (time unknown)", t.is_async()   ? "async track"
+                                                                   : t.is_fiber() ? "fiber"
+                                                                                  : "thread");
                 const uint64_t dropped = t.dropped_count();
                 if (dropped)
                     ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), "%s records dropped by the producer",
@@ -984,7 +996,9 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
                     "Fiber / coroutine tracks, grouped by coroutine function (the fiber name without return type and\n"
                     "parameters, numeric ids replaced by #). A group's strip shows how many of its fibers are alive;\n"
                     "expanded, it has a row per fiber alive at the same time (fibers that follow each other share a "
-                    "row).\nGroups with at most %u fibers alive at once start expanded (View > Settings).",
+                    "row).\nGroups with at most %u fibers alive at once start expanded (View > Settings).\n"
+                    "Async groups (A chip) hold one track per operation, such as a command (svkt::AsyncZone),\n"
+                    "packed the same way.",
                     settings.fiber_group_auto_open);
             break;
         }
@@ -997,10 +1011,11 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
             char cnt[32];
             std::snprintf(cnt, sizeof(cnt), "x%u", fg.fibers);
             const float cw = ImGui::CalcTextSize(cnt).x;
-            draw_track_icon(dl, x0 + ind + fs * 1.4f, ty, TrackIcon::Fiber, kFiberCol);
+            const ImU32 gcol = fg.async ? kAsyncNameCol : kFiberCol;
+            draw_track_icon(dl, x0 + ind + fs * 1.4f, ty, fg.async ? TrackIcon::Async : TrackIcon::Fiber, gcol);
             const float lx = x0 + ind + fs * 1.4f + track_icon_advance();
             const float avail = x0 + w - lx - cw - 10;
-            text_at(dl, lx, ty, kFiberCol,
+            text_at(dl, lx, ty, gcol,
                     elide_scopes(fg.key.size() <= 256 ? std::string_view(fg.key) : fit_text(fg.key, avail), avail));
             text_at(dl, x0 + w - cw - 6, ty, kDimText, cnt);
             ImGui::PushID(static_cast<int>(r.stream));
@@ -1025,7 +1040,8 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
                     g.fiber_group_open[key] = !fg.layout_open;
                     layout_dirty_ = true;
                 }
-                if (ImGui::MenuItem("Hide this fiber group")) set_name_hidden(true, key, true);
+                if (ImGui::MenuItem(fg.async ? "Hide this async group" : "Hide this fiber group"))
+                    set_name_hidden(true, key, true);
                 ImGui::SetItemTooltip("Applies to every process. Undo: the Threads and fibers list or 'Show all'.");
                 ImGui::TextDisabled("Threads and fibers panel (left) lists and filters all names");
                 ImGui::EndPopup();
@@ -1036,7 +1052,10 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
             if (hovered && !ctx_open) {
                 ImGui::BeginTooltip();
                 ImGui::TextUnformatted(fg.key.c_str());
-                ImGui::Text("%u fibers, at most %u alive at once", fg.fibers, fg.peak);
+                if (fg.async)
+                    ImGui::Text("async group: %u operations (one track each), at most %u running at once", fg.fibers,
+                                fg.peak);
+                else ImGui::Text("%u fibers, at most %u alive at once", fg.fibers, fg.peak);
                 ImGui::TextDisabled("%u rows when expanded; click to %s, right-click to hide", fg.rows,
                                     fg.layout_open ? "collapse" : "expand");
                 ImGui::EndTooltip();
@@ -1076,7 +1095,10 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
             if (group < g.fiber_groups.size() && label == g.fiber_groups[group].key) label.clear();
             std::string more;
             if (visible > 1)
-                more = label.empty() ? std::to_string(visible) + " fibers" : "+" + std::to_string(visible - 1);
+                more = !label.empty()
+                           ? "+" + std::to_string(visible - 1)
+                           : std::to_string(visible) +
+                                 (group < g.fiber_groups.size() && g.fiber_groups[group].async ? " async" : " fibers");
             const float lx = x0 + fs * 2.3f;
             const float mw = more.empty() ? 0.0f : ImGui::CalcTextSize(more.c_str()).x + 10;
             const float avail = x0 + w - lx - mw - 6;
@@ -1510,7 +1532,7 @@ void Timeline::draw_zone_box(ImDrawList* dl, const Zone& z, uint32_t track, int3
         std::string_view name = fit_text(fiber && !z.name ? std::string_view(fiber_name) : m_.zone_name(z), vx1 - vx0);
         std::string tmp;
         if (fiber) {
-            tmp = "fiber: ";
+            tmp = z.loc < m_.tracks().size() && m_.track(z.loc).is_async() ? "async: " : "fiber: ";
             tmp.append(name.data(), name.size());
             name = tmp;
         }
@@ -2498,8 +2520,9 @@ void Timeline::draw_tooltip() {
         ImGui::TextUnformatted(fg.key.c_str());
         ImGui::Text("%llu alive at %s", static_cast<unsigned long long>(h.count),
                     format_axis_time(sat_sub(h.t0, origin_), std::max<int64_t>(1, sat_llround(npp_))).c_str());
-        ImGui::TextDisabled("%u fibers, at most %u alive at once; click to %s", fg.fibers, fg.peak,
-                            fg.layout_open ? "collapse" : "expand");
+        ImGui::TextDisabled(fg.async ? "%u operations, at most %u running at once; click to %s"
+                                     : "%u fibers, at most %u alive at once; click to %s",
+                            fg.fibers, fg.peak, fg.layout_open ? "collapse" : "expand");
         ImGui::EndTooltip();
         return;
     }

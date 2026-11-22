@@ -1,5 +1,6 @@
 """Protocol primitives, flow ids, size bounds and arg encoding."""
 
+import os
 import re
 import sys
 import threading
@@ -18,6 +19,21 @@ class PrimitiveTests(unittest.TestCase):
         # First output of the reference SplitMix64 generator seeded with 0.
         self.assertEqual(P.splitmix64(0), 0xE220A8397B1DCDAF)
         self.assertEqual(P.splitmix64(P.U64_MASK) >> 64, 0)
+
+    def test_track_kinds_and_minor_revision_match_cpp(self):
+        # The C++ definitions (src/common/svkt/protocol.hpp), when the source tree is there: a kind or
+        # revision added on one side only fails here.
+        hpp = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "src", "common",
+                           "svkt", "protocol.hpp")
+        if not os.path.exists(hpp):
+            self.skipTest("no C++ source tree next to the Python client")
+        with open(hpp, encoding="utf-8") as f:
+            text = f.read()
+        body = re.search(r"enum class TrackKind : uint8_t \{([^}]*)\}", text).group(1)
+        kinds = {k.strip(): int(v) for k, v in (item.split("=") for item in body.split(","))}
+        self.assertEqual(kinds, {"Thread": P.TRACK_THREAD, "Fiber": P.TRACK_FIBER,
+                                 "Custom": P.TRACK_CUSTOM, "Async": P.TRACK_ASYNC})
+        self.assertEqual(int(re.search(r"kMinorRevision = (\d+)", text).group(1)), P.MINOR_REVISION)
 
     def test_flow_id_formula(self):
         inst = 0x0123456789ABCDEF

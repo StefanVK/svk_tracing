@@ -181,7 +181,7 @@ Builder full_sample() {
 }
 
 const std::vector<std::string> kExpected = {
-    "hello 1 0 15 77 11259375 0.5 procname host dom svkt-test 1.0",
+    "hello 1 1 15 77 11259375 0.5 procname host dom svkt-test 1.0",  // version 1, minor revision 1
     "clock 100 200 300",
     "str 1 name",
     "loc 2 1 3 4 55 1122867 2",

@@ -1719,8 +1719,11 @@ namespace svkt {
 using detail::G;
 using namespace detail;
 
-Fiber::Fiber(std::string_view name) noexcept { create(name, 0); }
-Fiber::Fiber(std::string_view name, uint64_t parent_track) noexcept { create(name, parent_track); }
+Fiber::Fiber(std::string_view name) noexcept { create(name, 0, FiberKind::Fiber); }
+Fiber::Fiber(std::string_view name, uint64_t parent_track) noexcept { create(name, parent_track, FiberKind::Fiber); }
+Fiber::Fiber(std::string_view name, uint64_t parent_track, FiberKind kind) noexcept {
+    create(name, parent_track, kind);
+}
 
 // Table claim (DESIGN 1.8): next-fit. Each 64-id block of a thread starts at the global cursor
 // (advanced by 64 per block), the n-th id of the block at cursor + n, so entries are reused in about
@@ -1728,7 +1731,7 @@ Fiber::Fiber(std::string_view name, uint64_t parent_track) noexcept { create(nam
 // kFiberClaimScan consecutive states are scanned (dense array: 16 per cache line), and none when
 // every entry is alive: bounded work on the creating thread. Without a free entry the fiber is
 // untracked (track slot kFiberNoSlot, private context without open-zone tracking).
-void Fiber::create(std::string_view name, uint64_t parent_track) noexcept {
+void Fiber::create(std::string_view name, uint64_t parent_track, FiberKind kind) noexcept {
     Global* g = G();
     if (!g || g_gate.load(std::memory_order_relaxed) == 0xFF) return;  // inert
     ThreadSlot* t = detail::slot_or_attach_quiet();
@@ -1749,7 +1752,8 @@ void Fiber::create(std::string_view name, uint64_t parent_track) noexcept {
         start = g->fiber_cursor.fetch_add(1, std::memory_order_relaxed);
     }
     if (start >= n) start %= n;
-    const uint64_t id_bits = kFiberTrackBit | ((id & kFiberIdMask) << kFiberSlotBits);
+    const uint64_t id_bits =
+        kFiberTrackBit | (kind == FiberKind::Async ? kFiberAsyncBit : 0) | ((id & kFiberIdMask) << kFiberSlotBits);
     if (!parent_track && t) parent_track = t->cur->track.load(std::memory_order_relaxed);
     const uint64_t t_create = now();
 
@@ -2027,7 +2031,7 @@ TrackInfo lookup_track(Global& g, uint64_t track) {
     char buf[64];
     if (is_fiber_track(track)) {
         // O(1): the slot is part of the track id; a reused slot holds another track.
-        info.kind = proto::TrackKind::Fiber;
+        info.kind = fiber_track_kind(track);
         const uint32_t slot = fiber_track_slot(track);
         if (slot < g.max_fibers) {
             FiberMetaRead m;

@@ -329,7 +329,7 @@ void App::draw_selection_panel() {
                 format_wall_clock(wall, 0, 6).c_str());
         }
         row("process", s.display_name());
-        row("track", tl.track_label(ref.track) + (t.is_fiber() ? " (fiber)" : ""));
+        row("track", tl.track_label(ref.track) + (t.is_async() ? " (async)" : t.is_fiber() ? " (fiber)" : ""));
         // A fiber's zone: the thread that ran the fiber when it began, as a link to that fiber slice.
         if (!fiber && !t.fiber_slices().empty()) {
             static constexpr const char* kRanOnTip =
@@ -355,7 +355,8 @@ void App::draw_selection_panel() {
                        "neighbour at its depth, is CROSS_CONTEXT\nor is deeper than the model limit."
                      : "Nesting level on its track (0 = outermost).");
         if (fiber) {
-            row("fiber", tl.track_label(zc.loc),
+            const bool async_slice = zc.loc < model_.tracks().size() && model_.track(zc.loc).is_async();
+            row(async_slice ? "async" : "fiber", tl.track_label(zc.loc),
                 "This is a fiber slice: the thread ran this fiber (coroutine) during it. 'Go to fiber' shows the "
                 "fiber's own zones.");
         } else {

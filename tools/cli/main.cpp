@@ -479,6 +479,7 @@ int cmd_info(int argc, char** argv) {
                 const Track& t = m.track(ti);
                 const char* kind = t.kind == P::TrackKind::Thread  ? "thread"
                                    : t.kind == P::TrackKind::Fiber ? "fiber"
+                                   : t.kind == P::TrackKind::Async ? "async"
                                                                    : "custom";
                 std::printf("    %-6s 0x%-12llx %-20s zones %-9llu depth %-3zu overflow rows %-2zu open %zu%s\n", kind,
                             static_cast<unsigned long long>(t.id), t.name.c_str(),

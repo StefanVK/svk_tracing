@@ -50,19 +50,27 @@ inline void splitter_line(bool vertical) {
 }
 
 // What a track is, for the small pictogram in front of thread names and fiber groups.
-enum class TrackIcon : uint8_t { Thread, Fiber, Custom };
+enum class TrackIcon : uint8_t { Thread, Fiber, Async, Custom };
 
 inline TrackIcon track_icon_of(const reader::Track& t) {
-    return t.is_fiber() ? TrackIcon::Fiber : t.kind == proto::TrackKind::Thread ? TrackIcon::Thread : TrackIcon::Custom;
+    return t.is_async()                         ? TrackIcon::Async
+           : t.is_fiber()                       ? TrackIcon::Fiber
+           : t.kind == proto::TrackKind::Thread ? TrackIcon::Thread
+                                                : TrackIcon::Custom;
 }
+
+// Colors of fiber and async names and icons (label column, Threads and fibers list).
+inline constexpr ImU32 kFiberNameCol = IM_COL32(170, 200, 240, 255);
+inline constexpr ImU32 kAsyncNameCol = IM_COL32(235, 190, 120, 255);
 
 // Width a track icon takes in a row of text (the icon and the gap to the text after it).
 inline float track_icon_advance() { return std::round(ImGui::GetFontSize() * 1.15f); }
 
 // The pictogram of a track kind, at (x, y) = top left of the text line it belongs to: a small rounded chip, filled in
-// `col` with the kind's letter cut out in a dark color ("T" thread, "F" fiber or fiber group); a custom track gets the
-// chip's outline without a letter. Letters rather than pictures: nothing to learn (pictures tried before: a wave for a
-// thread, a square pulse for a fiber, which had to be decoded each time).
+// `col` with the kind's letter cut out in a dark color ("T" thread, "F" fiber or fiber group, "A" async track or group:
+// one operation such as a command each); a custom track gets the chip's outline without a letter. Letters rather than
+// pictures: nothing to learn (pictures tried before: a wave for a thread, a square pulse for a fiber, which had to be
+// decoded each time).
 inline void draw_track_icon(ImDrawList* dl, float x, float y, TrackIcon kind, ImU32 col) {
     const float fs = ImGui::GetFontSize();
     const float s = std::round(fs * 0.8f);
@@ -73,7 +81,7 @@ inline void draw_track_icon(ImDrawList* dl, float x, float y, TrackIcon kind, Im
         return;
     }
     dl->AddRectFilled(ImVec2(bx - 0.5f, by - 0.5f), ImVec2(bx + s, by + s), col, rounding);
-    const char* letter = kind == TrackIcon::Fiber ? "F" : "T";
+    const char* letter = kind == TrackIcon::Fiber ? "F" : kind == TrackIcon::Async ? "A" : "T";
     const float ts = fs * 0.68f;
     ImFont* font = ImGui::GetFont();
     const ImVec2 tsz = font->CalcTextSizeA(ts, FLT_MAX, 0.0f, letter);

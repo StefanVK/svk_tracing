@@ -197,14 +197,15 @@ if (svkt::Fiber* f = cmd.trace.fiber()) { svkt::FiberScope s(*f); execute(cmd); 
 cmd.trace.end();
 ```
 
-The viewer shows the group "Commands" with its own row label; overlapping commands are packed
+The viewer shows the group "Commands" with an amber A (async) chip; overlapping commands are packed
 into as many rows as needed, the header strip counts how many are in flight, and each bar runs
 from `SVKT_ASYNC_BEGIN` to `end()`, so the gap before its first zone is the time it waited.
 Rules: the group is a string literal; begin and end may run on different threads but not at the
 same time; an `AsyncZone` cannot be copied or moved (hold the command in a `std::unique_ptr` if
 it travels between queues) and can be begun again after it ended. The command's name and args
 are written when it ends, so a running command in a live view is labelled with the group name.
-Under the hood each one is a fiber ([DESIGN 1.8](docs/DESIGN.md) "Async zones"): about 110 ns and
+Under the hood each one is a fiber of kind async ([DESIGN 1.8](docs/DESIGN.md) "Async zones";
+Chrome JSON tracks `async: Commands`): about 110 ns and
 two records per command (a runtime-named zone alone: ~35 ns), 392 bytes per `AsyncZone`; at most
 `Config::max_fibers` (4096) running at once keep their own name. Full example:
 [examples/commands.cpp](examples/commands.cpp).
@@ -244,7 +245,7 @@ Timeline basics: wheel and W/S = zoom around the cursor, A/D = pan, drag = pan, 
 select a range (statistics), double-click = zoom to a zone, Ctrl+drag on a process header =
 shift its time offset, *Follow live*, *All flows in view*. Drag the divider right of the track
 names to make room for long names (double-click resets it); a chip in front of a name marks a
-thread (T) or a fiber (F). *Find* (Ctrl+F) searches zone names and, with *args*, argument
+thread (T), a fiber (F) or an async group such as commands (A). *Find* (Ctrl+F) searches zone names and, with *args*, argument
 keys and values (`camera=left`), in the shown processes (*hidden processes*: in all). In the bottom panels every name that stands for a zone (flow
 points, related zones, Find results, the selected zone's name) marks that zone in the timeline while
 hovered; double-click shows it there without changing the selection, right-click opens the zone menu.

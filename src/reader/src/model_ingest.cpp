@@ -257,7 +257,8 @@ void TraceModel::Session::on_source_loc_def(const SourceLocDefMsg& d) {
 
 void TraceModel::Session::on_track_def(const TrackDefMsg& d) {
     Track& t = track(d.track_id);
-    t.kind = d.track_kind <= 2 ? static_cast<proto::TrackKind>(d.track_kind) : proto::TrackKind::Custom;
+    t.kind = d.track_kind <= static_cast<uint8_t>(proto::TrackKind::Async) ? static_cast<proto::TrackKind>(d.track_kind)
+                                                                           : proto::TrackKind::Custom;
     t.os_thread_id = d.os_thread_id;
     t.parent_track = d.parent_track;
     if (d.t_create) t.t_create = ns(d.t_create);

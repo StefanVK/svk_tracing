@@ -192,7 +192,10 @@ public:
     int64_t first_ns() const { return first_; }
     int64_t last_ns() const { return last_; }
     size_t depth_count() const { return lanes_.size(); }
-    bool is_fiber() const { return kind == proto::TrackKind::Fiber; }
+    // Fiber-like (no OS thread; zones grouped and packed by name): a fiber, or an async track (one
+    // operation of a group, PROTOCOL 4), which is_async() tells apart.
+    bool is_fiber() const { return kind == proto::TrackKind::Fiber || kind == proto::TrackKind::Async; }
+    bool is_async() const { return kind == proto::TrackKind::Async; }
 
 private:
     friend class TraceModel;

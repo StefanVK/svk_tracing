@@ -245,12 +245,15 @@ def write_chrome_json(tr, f):
             kind, os_tid, parent, tname = info[0], info[1], info[2], info[4]
         if kind == P.TRACK_FIBER:
             tname = "fiber: %s" % (tname or "fiber %d" % track)
-        kind_s = {P.TRACK_THREAD: "thread", P.TRACK_FIBER: "fiber"}.get(kind, "custom")
+        elif kind == P.TRACK_ASYNC:
+            tname = "async: %s" % tname
+        kind_s = {P.TRACK_THREAD: "thread", P.TRACK_FIBER: "fiber", P.TRACK_ASYNC: "async"}.get(kind, "custom")
         # PROTOCOL 9: track ids as "0x<16 hex>" strings (they may exceed 2^53).
-        extra = (',"parent_track":"0x%016x"' % parent) if kind == P.TRACK_FIBER and parent else ""
+        fiber_like = kind in (P.TRACK_FIBER, P.TRACK_ASYNC)
+        extra = (',"parent_track":"0x%016x"' % parent) if fiber_like and parent else ""
         w('{"name":"thread_name","ph":"M","pid":1,"tid":%d,"args":{"name":%s,"track_id":"0x%016x",'
           '"track_kind":"%s","os_thread_id":%d%s}}'
-          % (tid, _jstr(tname), track, kind_s, 0 if kind == P.TRACK_FIBER else os_tid, extra))
+          % (tid, _jstr(tname), track, kind_s, 0 if fiber_like else os_tid, extra))
         w('{"name":"thread_sort_index","ph":"M","pid":1,"tid":%d,"args":{"sort_index":%d}}'
           % (tid, tid))
 

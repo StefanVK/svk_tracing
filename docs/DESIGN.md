@@ -277,10 +277,14 @@ Memory model (similar to Perfetto's shared-memory buffer / LTTng sub-buffers):
   reused in FIFO order afterwards, and on reuse the old slot's metadata (track id,
   name, tid) moves to a graveyard ring of `4 × max_threads` (min 256) entries so
   records still in the tiers keep resolving their names. Thread track id =
-  `(generation << 20) | slot` (never reused). Fiber track id = `bit62 | (id mod 2^40) << 22 |
-  fiber-table slot`, where slot `2^22-1` means "no table entry" (untracked fiber);
-  `max_fibers` is clamped to `2^22-2`; fiber ids wrap after 2^40 creations (static_assert
-  that slot + id bits fit in 62).
+  `(generation << 20) | slot` (never reused). Fiber track id = `bit62 | async << 61 |
+  (id mod 2^39) << 22 | fiber-table slot`, where slot `2^22-1` means "no table entry"
+  (untracked fiber); `max_fibers` is clamped to `2^22-2`; fiber ids wrap after 2^39
+  creations (static_asserts: slot + id bits fit in 61, the async bit is none of them).
+  Bit 61 marks the fiber of an `svkt::AsyncZone` (1.8 "Async zones"): the TrackDef kind
+  (Async or Fiber) is derived from the track id wherever the client has one (fiber-table
+  entry, FiberEnd record, snapshot merge, the encoder's live caches), so no record or table
+  layout carries it separately.
   Note: `FlsAlloc` callbacks are per Win32 fiber: they also fire when a fiber
   holding the value is deleted (`DeleteFiber`), on the deleting thread. The callback
   acts only on the calling thread's own slot (TLS match) and only if the thread is
@@ -1018,17 +1022,27 @@ exports so they never stall streaming.
   `await_suspend` binds its flow point to the thread's current zone.
 * **Async zones** (`svkt::AsyncZone`, `SVKT_ASYNC_BEGIN(az, "group", name)`; asked for to
   show commands from a client, which begin on one thread, end on another and overlap). One
-  async zone is a `Fiber` named after the group plus one `ZoneEx` at depth 0 on it, held in
+  async zone is a `Fiber` of kind `FiberKind::Async` named after the group plus one `ZoneEx`
+  at depth 0 on it, held in
   place in the `AsyncZone` (392 bytes; begun by the macro, ended by `end()` or destruction,
   begun again for the next one; not copyable or movable, since a `Fiber` is not). **Why a
-  fiber and not the protocol's custom track kind** (`TrackKind::Custom`, which no client
-  sends deliberately): the zones of one track must nest, and the reader moves a zone that
-  overlaps its neighbour at the same depth to an overflow row (2 "per track"); overlapping
-  commands on one custom track would be drawn as a main row plus "overflow" rows. One fiber
-  per command needs no protocol, reader or viewer change and gets what fibers already have:
-  the group packs overlapping ones into rows, its header strip counts how many are in
-  flight, `FiberScope` puts a worker's zones on the command's row with a linked slice on the
-  thread, and the reader's related search crosses between them. The cost is that of a fiber:
+  fiber per operation and not one track for the group** (e.g. the custom kind, which no
+  client sends deliberately): the zones of one track must nest, and the reader moves a zone
+  that overlaps its neighbour at the same depth to an overflow row (2 "per track");
+  overlapping commands on one track would be drawn as a main row plus "overflow" rows. One
+  fiber per command gets what fibers already have: the group packs overlapping ones into
+  rows, its header strip counts how many are in flight, `FiberScope` puts a worker's zones
+  on the command's row with a linked slice on the thread, and the reader's related search
+  crosses between them. **Marked as async** (requested: a command is not a
+  coroutine): its track goes out as `TrackKind::Async` (PROTOCOL 4, minor revision 1)
+  instead of `Fiber`. The client keeps the kind in bit 61 of the track id (1.2), so nothing
+  else stores it. The reader's `Track::is_fiber()` is true for both kinds (packing,
+  slices, related search unchanged) and `is_async()` tells them apart; the viewer gives an
+  async group the A chip and amber names, labels its slices `async: <name>` and its rows
+  "N async", and says "async" where it says "fiber" for a fiber; Chrome JSON and the CLI
+  say "async". A reader that predates revision 1 shows each one as a custom track of its
+  own (a track header per command, not packed), which is what PROTOCOL 4 asks of unknown
+  kinds. The cost is that of a fiber:
   ~110 ns per begin + end on MSVC 19.52 (a fiber-table entry, a zone, the FiberEnd record;
   a runtime-named zone alone is ~35 ns), and at most `max_fibers` running at once keep their
   name. The macro puts the group, a string literal, into the call site's static location as
@@ -1396,8 +1410,9 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   **Label column**: the track
   names left of the timeline area. A small chip in front of a name says what the track is
   (`draw_track_icon`, `timeline_util.hpp`): a filled rounded square with a dark letter, T
-  for a thread, F for a fiber or fiber group (in the fiber color), and the chip's outline
-  without a letter for a custom track. Letters because they need no learning: the first
+  for a thread, F for a fiber or fiber group (in the fiber color), A for an async track or
+  group (one operation each, 1.8 "Async zones"; amber, also its group name), and the chip's
+  outline without a letter for a custom track. Letters because they need no learning: the first
   icons were pictures (a wave for a thread, a square pulse for a fiber: it runs in
   slices), and the user found they had to work out each time which was which. There is no
   common pictogram for thread vs fiber to borrow. The same icons mark thread names and
