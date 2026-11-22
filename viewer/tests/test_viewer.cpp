@@ -894,6 +894,25 @@ TEST_CASE("process metrics: every sys.* counter the library records has a toolti
     CHECK(Timeline::system_counter_help("queue depth") == nullptr);
 }
 
+TEST_CASE("SystemInfo: whole-machine plots scale to the machine's capacity; the summary names the machine") {
+    StreamInfo none;
+    CHECK(Timeline::system_counter_ceiling("sys.machine.mem.used MiB", none) == 0);
+    CHECK(Timeline::system_summary(none).empty());
+    StreamInfo info;
+    info.system = {{"os", "TestOS 2"},           {"arch", "x86_64"},    {"cpu", "Test CPU"}, {"logical_cpus", "12"},
+                   {"ram_bytes", "34359738368"}, {"page_size", "4096"}, {"gpu", "none"}};
+    CHECK(Timeline::system_counter_ceiling("sys.machine.mem.used MiB", info) == 32768.0);
+    CHECK(Timeline::system_counter_ceiling("sys.machine.cpu %", info) == 1200.0);
+    // Process metrics keep their own scale (a busy thread must not look flat against all cores).
+    CHECK(Timeline::system_counter_ceiling("sys.cpu %", info) == 0);
+    CHECK(Timeline::system_counter_ceiling("sys.mem.working_set MiB", info) == 0);
+    CHECK(Timeline::system_summary(info) == "TestOS 2, x86_64\nTest CPU, 12 logical CPUs\n32.0 GiB RAM\ngpu: none");
+    // A value that is not a number counts as absent (PROTOCOL 4).
+    info.system = {{"ram_bytes", "lots"}, {"logical_cpus", "-1"}};
+    CHECK(Timeline::system_counter_ceiling("sys.machine.mem.used MiB", info) == 0);
+    CHECK(Timeline::system_counter_ceiling("sys.machine.cpu %", info) == 0);
+}
+
 TEST_CASE("statistics data version follows process time offsets") {
     Loaded L;
     SynthOptions so;

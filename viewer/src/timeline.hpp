@@ -250,6 +250,13 @@ public:
     static bool is_system_counter(std::string_view name) { return name.substr(0, 4) == "sys."; }
     // What a process metric measures (for tooltips); nullptr for a name the viewer does not know.
     static const char* system_counter_help(std::string_view name);
+    // The highest value a whole-machine metric can reach on the producer's machine, from its SystemInfo (PROTOCOL
+    // 4): installed RAM for sys.machine.mem.used MiB, logical CPUs x 100 for sys.machine.cpu %. 0 = none (other
+    // counters, or no SystemInfo). The plot scale starts there, so the plot shows how full the machine is.
+    static double system_counter_ceiling(std::string_view name, const reader::StreamInfo& info);
+    // The producer machine in a few lines for tooltips and the Sources panel ("" without a SystemInfo):
+    // os, cpu with its logical processors, RAM; further keys as "key: value".
+    static std::string system_summary(const reader::StreamInfo& info);
     // ---- pinned band (DESIGN 4 "Pinned band") ----
     // Counter plots, thread tracks and fiber groups pinned to a band at the top of the tracks area that does not
     // scroll, in the order of pins() (the user sorts it: drag a label in the band, or its menu). A pin in all

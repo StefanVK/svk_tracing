@@ -208,6 +208,19 @@ bool decode_message(uint8_t type, const uint8_t* payload, size_t size, DecodeHan
             h.on_hello(m);
             return true;
         }
+        case proto::Msg::SystemInfo: {
+            SystemInfoMsg m;
+            const uint16_t n = r.u16();
+            m.entries.reserve(std::min<size_t>(n, r.remaining() / 4));  // each entry takes at least 4 bytes
+            for (uint16_t i = 0; i < n && r.ok(); ++i) {
+                const std::string_view k = r.str();
+                const std::string_view v = r.str();
+                if (r.ok()) m.entries.emplace_back(k, v);
+            }
+            if (!r.ok()) return bad("truncated SystemInfo");
+            h.on_system_info(m);
+            return true;
+        }
         case proto::Msg::ClockSync: {
             ClockSyncMsg m;
             m.ticks = r.u64();
@@ -448,6 +461,7 @@ bool StreamDecoder::feed(const uint8_t* data, size_t n, DecodeHandler& h) {
 const char* msg_type_name(uint8_t type) {
     switch (static_cast<proto::Msg>(type)) {
         case proto::Msg::Hello: return "Hello";
+        case proto::Msg::SystemInfo: return "SystemInfo";
         case proto::Msg::ClockSync: return "ClockSync";
         case proto::Msg::StringDef: return "StringDef";
         case proto::Msg::SourceLocDef: return "SourceLocDef";

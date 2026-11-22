@@ -19,7 +19,7 @@ MSG_NAMES = {
     0x01: "Hello", 0x02: "ClockSync", 0x03: "StringDef", 0x04: "SourceLocDef",
     0x05: "TrackDef", 0x06: "Events", 0x07: "Dropped", 0x08: "HistoryBegin",
     0x09: "HistoryEnd", 0x0A: "TrackEnd", 0x0B: "Pong", 0x0C: "Response",
-    0x0D: "Goodbye", 0x0E: "Error", 0x0F: "TierCoverage", 0x20: "TimeOffset",
+    0x0D: "Goodbye", 0x0E: "Error", 0x0F: "TierCoverage", 0x10: "SystemInfo", 0x20: "TimeOffset",
     0x21: "StreamAlignment",
 }
 REC_NAMES = {1: "Zone", 2: "Instant", 3: "Counter", 4: "Message", 5: "Frame", 6: "Flow",
@@ -249,6 +249,15 @@ def decode_message(mtype, payload):
     elif mtype == 0x0F:
         (m["source_track"], m["tier"], m["min_level"], m["t_first"], m["t_last"],
          m["discarded"]) = r.unpack("QBBQQQ")
+    elif mtype == 0x10:
+        entries = []
+        for _ in range(r.u16()):
+            key = r.str()
+            value = r.str()
+            if len(key.encode("utf-8")) > 4096 or len(value.encode("utf-8")) > 4096:
+                raise DecodeError("SystemInfo string > 4096 bytes")
+            entries.append((key, value))
+        m["entries"] = entries
     else:
         m["raw_type"] = mtype
         return m
@@ -262,6 +271,7 @@ class Model:
     def __init__(self):
         self.messages = []
         self.hello = None
+        self.system_info = None  # {key: value} of the latest SystemInfo (last value of a key wins)
         self.clock = []
         self.strings = {}
         self.locs = {}
@@ -300,6 +310,9 @@ class Model:
         t = m["type"]
         if t == "Hello":
             self.hello = m
+        elif t == "SystemInfo":
+            # PROTOCOL 4: replaces any earlier SystemInfo of the stream.
+            self.system_info = dict(m["entries"])
         elif t == "ClockSync":
             self.clock.append((m["ticks"], m["monotonic_ns"], m["realtime_ns"]))
         elif t == "StringDef":

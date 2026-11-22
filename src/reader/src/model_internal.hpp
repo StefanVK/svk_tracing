@@ -99,6 +99,7 @@ struct TraceModel::Session final : DecodeHandler {
     void close_live_span();
 
     void on_hello(const HelloMsg&) override;
+    void on_system_info(const SystemInfoMsg&) override;
     void on_clock_sync(const ClockSyncMsg&) override;
     void on_string_def(uint32_t id, std::string_view text) override;
     void on_source_loc_def(const SourceLocDefMsg&) override;

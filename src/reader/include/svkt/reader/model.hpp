@@ -35,6 +35,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace svkt::reader {
@@ -343,6 +344,30 @@ struct StreamInfo {
     uint64_t instance_id = 0;
     double ns_per_tick = 1.0;
     std::string process_name, host_name, clock_domain_id, client_library;
+    // SystemInfo (PROTOCOL 4): the producer machine's facts, in message order, each key once (its last value);
+    // empty if the producer sent none. At most kMaxSystemInfo entries are kept.
+    std::vector<std::pair<std::string, std::string>> system;
+    static constexpr size_t kMaxSystemInfo = 256;
+
+    // The value of a SystemInfo key, "" if absent.
+    std::string_view system_value(std::string_view key) const {
+        for (const auto& [k, v] : system)
+            if (k == key) return v;
+        return {};
+    }
+    // A numeric SystemInfo value (decimal), 0 if absent or not a number.
+    uint64_t system_number(std::string_view key) const {
+        const std::string_view v = system_value(key);
+        if (v.empty() || v.size() > 20) return 0;
+        uint64_t n = 0;
+        for (char c : v) {
+            if (c < '0' || c > '9') return 0;
+            const uint64_t d = static_cast<uint64_t>(c - '0');
+            if (n > (UINT64_MAX - d) / 10) return 0;
+            n = n * 10 + d;
+        }
+        return n;
+    }
 };
 
 class Stream {

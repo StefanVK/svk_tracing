@@ -219,6 +219,18 @@ void TraceModel::Session::on_hello(const HelloMsg& h) {
     if (src.kind == SourceKind::Live) s.live = true;
 }
 
+void TraceModel::Session::on_system_info(const SystemInfoMsg& msg) {
+    if (stream == kNone) return;  // belongs to a Hello (PROTOCOL 3.1): none seen on this session yet
+    // Replaces an earlier SystemInfo; a repeated key keeps its first position and takes its last value.
+    std::vector<std::pair<std::string, std::string>> sys;
+    for (const auto& [k, v] : msg.entries) {
+        auto it = std::find_if(sys.begin(), sys.end(), [&](const auto& e) { return e.first == k; });
+        if (it != sys.end()) it->second = std::string(v);
+        else if (sys.size() < StreamInfo::kMaxSystemInfo) sys.emplace_back(std::string(k), std::string(v));
+    }
+    m.stream_mut(stream).info.system = std::move(sys);
+}
+
 void TraceModel::Session::on_clock_sync(const ClockSyncMsg& c) {
     S().clock.add(ClockSample{c.ticks, c.monotonic_ns, c.realtime_ns});
 }

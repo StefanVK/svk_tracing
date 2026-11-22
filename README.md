@@ -182,7 +182,10 @@ svkt::export_chrome_json("run.json");                        // Perfetto / chrom
   counters every 100 ms, one per second of them for the long-term tier (`Config::metrics_interval_ms`, 0 = off;
   [DESIGN 1.11](docs/DESIGN.md)). The viewer shows them under "process metrics"; right-click a
   plot to pin it (in its process or in all processes) to a band at the top of the timeline that
-  does not scroll, or to hide it.
+  does not scroll, or to hide it. Each producer (C++ and Python) also reports its machine once
+  per connection (OS, CPU model, logical CPUs, RAM; PROTOCOL 4 SystemInfo): shown in the process
+  header's tooltip, the Sources panel and `svkt info`, and used as the top of the
+  whole-machine plots.
 
 #### Commands, requests, jobs: async zones
 

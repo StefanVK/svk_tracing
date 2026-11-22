@@ -172,7 +172,7 @@ positive `TimeOffset` moves the stream later on the timeline.
 1. Consumer connects and sends the 8-byte stream header:
    `"SVKT"` · `u16 version = 1` · `u16 role = 1 (consumer)`.
 2. Producer replies `"SVKT"` · `u16 version = 1` · `u16 role = 0 (producer)` and then:
-   `Hello` · all retained `ClockSync` · `HistoryBegin` · (`TierCoverage`, definitions,
+   `Hello` · `SystemInfo` (optional, minor revision 3) · all retained `ClockSync` · `HistoryBegin` · (`TierCoverage`, definitions,
    `Events`, `OpenZone` records…) · `HistoryEnd` · live data.
 3. Version mismatch → the detecting side sends `Error{VersionMismatch}` and closes.
    Feature evolution within version 1 uses `Hello.minor_revision` and
@@ -211,6 +211,23 @@ or above 16 MiB is a framing violation (`Error{Protocol}`).
 | 0x0D | Goodbye | — producer shutting down |
 | 0x0E | Error | `u32 code` (1 Busy, 2 VersionMismatch, 3 Protocol) · `str message` |
 | 0x0F | TierCoverage | `u64 source_track` · `u8 tier` · `u8 min_level` · `u64 t_first` · `u64 t_last` · `u64 discarded` — describes retained history: in [t_first, t_last] this thread's data only contains events with level ≥ min_level (`discarded` = running count of this thread's records that were offered to tier `tier` — recorded into tier 0, or demoted out of tier `tier`−1 — and dropped because their level was below its `min_level`; records ageing out of the last tier are not counted). Per thread, a tier-k range starts after the newest record that has already left tier k (retained in an older tier, or discarded on entry to one) and after the thread's records that aged out of the last tier or were otherwise lost: ranges of different tiers of one thread are disjoint, and no range covers time whose data has left the retained history. TierCoverage describes the history of one connection. A consumer that merges several connections of one instance MUST NOT join ranges of different connections across the gap between them, and detail it already received live for a time span supersedes reduced-detail coverage reported for that span by a later connection. |
+| 0x10 | SystemInfo | `u16 count` · `count` × (`str key` · `str value`) — static facts about the producer's machine (minor revision 3), see below |
+
+**SystemInfo** describes the machine the producer runs on, once per stream: producers that send it
+send it right after `Hello` (also in files), and a consumer reads it as replacing any earlier
+SystemInfo of the stream. Values are UTF-8 text; numbers are decimal integers. A producer leaves
+out a key it cannot determine; consumers MUST ignore unknown keys (or show them as they are),
+treat a number that does not parse as absent, and use the last value of a key that appears twice.
+Defined keys:
+
+| key | value |
+|-----|-------|
+| `os` | operating system name and version, for display (e.g. `"Windows 11 (10.0.26200)"`, `"Ubuntu 24.04.1 LTS (Linux 6.6.87)"`) |
+| `arch` | CPU architecture: `"x86_64"`, `"aarch64"`, … |
+| `cpu` | CPU model name, for display |
+| `logical_cpus` | logical processors of the machine (not limited by the process's affinity) |
+| `ram_bytes` | physical memory the OS can use, bytes (the total of `sys.machine.mem.used MiB`) |
+| `page_size` | memory page size, bytes |
 
 Track kinds: a **thread** track belongs to an OS thread (`os_thread_id`); a **fiber** track is a
 virtual track (coroutine, task, connection) whose zones may run on any thread; an **async** track
@@ -426,7 +443,7 @@ repeat until EOF:
   clocks). An application snapshot has one stream (id 0); a viewer session with
   several processes is saved as several streams. A truncated last record MUST be
   tolerated.
-* Each stream contains: Hello, all retained ClockSync, HistoryBegin{1},
+* Each stream contains: Hello, SystemInfo (if the producer sent one), all retained ClockSync, HistoryBegin{1},
   TierCoverage, definitions, Events (including OpenZone records for zones open at
   save time), HistoryEnd.
 * File-only record types:
@@ -449,7 +466,10 @@ Exporters (C++ library, reader library, Python client) MUST follow this mapping:
   event per process with args `svkt_origin_realtime_ns` (realtime of the origin)
   and `svkt_origin_monotonic_ns` (the origin in that process's monotonic clock,
   ns). Exporters may add further keys (`pid`, `host`, `instance_id`,
-  `clock_domain_id`, `svkt_alignment`); there is no `svkt_origin_ticks`.
+  `clock_domain_id`, `svkt_alignment`); there is no `svkt_origin_ticks`. A stream with a
+  SystemInfo adds its entries to these args as an object `"system": {key: value, …}` (values
+  as strings, in message order, a repeated key once with its last value); without one there
+  is no `system` key.
 * `thread_name` metadata args: `name`; `track_kind`: `"thread"` | `"fiber"` |
   `"async"` | `"custom"`; `os_thread_id` (integer, 0 for fibers and async tracks); `track_id`:
   `"0x<16 hex>"` (a string: track ids exceed 2^53, same format as flow ids); `parent_track`:
@@ -492,4 +512,5 @@ Exporters (C++ library, reader library, Python client) MUST follow this mapping:
 * Minor revisions: 0 is the first; 1 adds `track_kind` 3 (async; section 4). A consumer that
   predates a revision shows what it adds as described for unknown values (an async track as a
   custom one). 2 adds the severity bits of the record flags (section 5.1); a consumer that predates
-  it ignores them and shows every record as Info.
+  it ignores them and shows every record as Info. 3 adds the `SystemInfo` message (section 4),
+  which older consumers skip as an unknown type.

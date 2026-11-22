@@ -58,6 +58,27 @@ class MalformedInputTests(unittest.TestCase):
             with self.assertRaisesRegex(D.DecodeError, "reserved severity 3"):
                 D.Model().apply(0x06, events(kind, body(0x30)))
 
+    def test_system_info_decoded_and_truncation_is_a_decode_error(self):
+        def s(text):
+            b = text.encode("utf-8")
+            return struct.pack("<H", len(b)) + b
+        payload = (struct.pack("<H", 3) + s("os") + s("Linux 6.6") + s("cpu") + s("x é")
+                   + s("os") + s("later"))
+        m = D.Model()
+        msg = m.apply(0x10, payload)
+        self.assertEqual(msg["entries"], [("os", "Linux 6.6"), ("cpu", "x é"), ("os", "later")])
+        self.assertEqual(m.system_info, {"os": "later", "cpu": "x é"})   # last value of a key
+        m.apply(0x10, struct.pack("<H", 1) + s("arch") + s("x86_64"))
+        self.assertEqual(m.system_info, {"arch": "x86_64"})   # replaces the earlier one
+        self.assertEqual(D.Model().apply(0x10, struct.pack("<H", 0))["entries"], [])
+        for n in range(len(payload)):   # every truncation: DecodeError, nothing else
+            with self.assertRaises(D.DecodeError):
+                D.Model().apply(0x10, payload[:n])
+        with self.assertRaisesRegex(D.DecodeError, "UTF-8"):
+            D.Model().apply(0x10, struct.pack("<H", 1) + s("k") + struct.pack("<H", 2) + b"\xff\xfe")
+        with self.assertRaisesRegex(D.DecodeError, "> 4096"):
+            D.Model().apply(0x10, struct.pack("<H", 1) + s("k") + s("v" * 4097))
+
     def _file(self, records):
         path = os.path.join(self.tmp, "f.svkt")
         with open(path, "wb") as f:

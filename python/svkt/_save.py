@@ -14,6 +14,7 @@ import time
 from . import _clock
 from . import _proto as P
 from ._encode import Encoder, int_text
+from ._sysinfo import system_info
 
 _SANITIZE_RE = re.compile(r"[^A-Za-z0-9_-]")
 
@@ -239,11 +240,15 @@ def write_chrome_json(tr, f):
     w('{"name":"process_name","ph":"M","pid":1,"tid":0,"args":{"name":%s,"pid":%d,"host":%s,'
       '"instance_id":"0x%016x"}}' % (_jstr(tr.process_name), tr.pid,
                                      _jstr(tr.host_name), tr.instance_id))
+    # PROTOCOL 9: the SystemInfo entries as "system" (strings, as the native file has them).
+    info = system_info()
+    system = (',"system":{%s}' % ",".join("%s:%s" % (_jstr(k), _jstr(v)) for k, v in info)
+              if info else "")
     w('{"name":"process_labels","ph":"M","pid":1,"tid":0,"args":{"labels":%s,'
-      '"svkt_origin_realtime_ns":%s,"svkt_origin_monotonic_ns":%s,"clock_domain_id":%s}}'
+      '"svkt_origin_realtime_ns":%s,"svkt_origin_monotonic_ns":%s,"clock_domain_id":%s%s}}'
       % (json.dumps("svkt pid %d" % tr.pid), json.dumps(str(origin_real)),
          _jnum(origin + _clock.MONO_OFFSET),
-         json.dumps(tr.clock_domain_id)))
+         json.dumps(tr.clock_domain_id), system))
     w('{"name":"process_sort_index","ph":"M","pid":1,"tid":0,"args":{"sort_index":1}}')
     for track, tid in tids.items():
         info = tr.track_info(track)

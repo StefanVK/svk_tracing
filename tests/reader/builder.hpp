@@ -92,6 +92,15 @@ public:
         w.str("svkt-test 1.0");
         w.end_message(t);
     }
+    void system_info(const std::vector<std::pair<std::string, std::string>>& entries) {
+        size_t t = w.begin_message(P::Msg::SystemInfo);
+        w.u16(static_cast<uint16_t>(entries.size()));
+        for (const auto& [k, v] : entries) {
+            w.str(k);
+            w.str(v);
+        }
+        w.end_message(t);
+    }
     void clock(uint64_t ticks, uint64_t mono, uint64_t real) {
         size_t t = w.begin_message(P::Msg::ClockSync);
         w.u64(ticks);

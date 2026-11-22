@@ -36,8 +36,13 @@ class SaveRoundTripTests(TracerTestCase):
             th.join()
         types = [x["type"] for x in m.messages]
         self.assertEqual(types[0], "Hello")
-        self.assertEqual(types[1], "ClockSync")
+        self.assertEqual(types[1], "SystemInfo")   # PROTOCOL 8: right after Hello in files too
+        self.assertEqual(types[2], "ClockSync")
         self.assertEqual(types[-1], "HistoryEnd")
+        self.assertEqual(types.count("SystemInfo"), 1)
+        for k in ("os", "arch", "logical_cpus", "ram_bytes", "page_size"):
+            self.assertTrue(m.system_info.get(k), k)
+        self.assertGreater(int(m.system_info["ram_bytes"]), 0)
         self.assertEqual(m.history_begin, 1)
         self.assertEqual(m.hello["process_name"], "svkt_test")
         a = m.zones("a")[0]
@@ -46,6 +51,30 @@ class SaveRoundTripTests(TracerTestCase):
         opens = [o["name"] for s in m.open_sets.values() for o in s]
         self.assertEqual(opens, ["open_at_save"])
         self.assertTrue(m.coverage)
+
+    def test_system_info_in_native_file_and_chrome_json(self):
+        # PROTOCOL 8: SystemInfo right after Hello; PROTOCOL 9: the same entries, in message
+        # order and as strings, as process_labels.args.system after the other keys.
+        with svkt.zone("z"):
+            pass
+        native_path = os.path.join(self.tmp, "sys.svkt")
+        svkt.save(native_path)
+        native = read_file(native_path)[0]
+        entries = [x for x in native.messages if x["type"] == "SystemInfo"][0]["entries"]
+        path = os.path.join(self.tmp, "sys.json")
+        svkt.export_chrome_json(path)
+        with open(path, encoding="utf-8") as f:
+            doc = json.load(f, object_pairs_hook=lambda pairs: pairs)
+        events = [dict(e) for e in dict(doc)["traceEvents"]]
+        labels = [e for e in events if e["name"] == "process_labels"][0]["args"]
+        self.assertEqual(labels[-1][0], "system")
+        self.assertEqual(labels[-1][1], entries)
+        system = dict(labels[-1][1])
+        for k in ("os", "arch", "logical_cpus", "ram_bytes", "page_size"):
+            self.assertIsInstance(system[k], str)
+            self.assertTrue(system[k], k)
+        for k in ("logical_cpus", "ram_bytes", "page_size"):
+            self.assertGreater(int(system[k]), 0)
 
     def test_truncated_file_tolerated(self):
         for i in range(50):

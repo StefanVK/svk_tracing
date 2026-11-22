@@ -270,6 +270,18 @@ bool ChromeJsonExporter::write(std::FILE* f, const ChromeExportOptions& opt, std
         o.i64(sat_sub(origin, off));  // origin in the stream's own monotonic clock (local ns)
         o.raw(",\"svkt_alignment\":");
         o.str(align_method_name(s.alignment.method));
+        if (!s.info.system.empty()) {  // PROTOCOL 9 (the model keeps each key once)
+            o.raw(",\"system\":{");
+            bool first_key = true;
+            for (const auto& [k, v] : s.info.system) {
+                if (!first_key) o.raw(",");
+                first_key = false;
+                o.str(k);
+                o.raw(":");
+                o.str(v);
+            }
+            o.raw("}");
+        }
         o.raw("}}");
 
         uint32_t next_tid = 1;

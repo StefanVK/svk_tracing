@@ -230,12 +230,22 @@ TEST_CASE("handshake, Hello, clock log, history, live events, definitions, open 
     CHECK(c.header_role == static_cast<uint16_t>(proto::Role::Producer));
     REQUIRE(!f.msg_types.empty());
     CHECK(f.msg_types[0] == static_cast<uint8_t>(proto::Msg::Hello));
-    // Hello, all retained ClockSync, HistoryBegin
+    // Hello, SystemInfo, all retained ClockSync, HistoryBegin
     size_t hb = 0;
     while (hb < f.msg_types.size() && f.msg_types[hb] != static_cast<uint8_t>(proto::Msg::HistoryBegin)) ++hb;
     REQUIRE(hb < f.msg_types.size());
-    CHECK(hb >= 2);
-    for (size_t i = 1; i < hb; ++i) CHECK(f.msg_types[i] == static_cast<uint8_t>(proto::Msg::ClockSync));
+    CHECK(hb >= 3);
+    CHECK(f.msg_types[1] == static_cast<uint8_t>(proto::Msg::SystemInfo));
+    for (size_t i = 2; i < hb; ++i) CHECK(f.msg_types[i] == static_cast<uint8_t>(proto::Msg::ClockSync));
+    CHECK(f.hello.minor == proto::kMinorRevision);
+    // The machine facts every supported OS provides (PROTOCOL 4); cpu may be missing (e.g. some VMs).
+    std::map<std::string, std::string> si(f.system_info.begin(), f.system_info.end());
+    CHECK(si.size() == f.system_info.size());  // no repeated keys
+    CHECK(!si["os"].empty());
+    CHECK(!si["arch"].empty());
+    CHECK(std::stoull(si["logical_cpus"]) >= 1);
+    CHECK(std::stoull(si["ram_bytes"]) >= (64ull << 20));
+    CHECK(std::stoull(si["page_size"]) >= 4096);
     CHECK(f.history_reason == 0);
     CHECK(f.hello.instance == svkt::instance_id());
     CHECK(f.hello.process == "svkt_server_test");

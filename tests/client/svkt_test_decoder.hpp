@@ -142,6 +142,8 @@ struct File {
     bool has_hello = false, history_begin = false, history_end = false;
     uint8_t history_reason = 0xFF;
     Hello hello;
+    bool has_system_info = false;
+    std::vector<std::pair<std::string, std::string>> system_info;  // SystemInfo entries in message order
     std::vector<ClockSync> clocks;
     std::map<uint32_t, std::string> strings;
     std::map<uint32_t, LocDef> locs;
@@ -402,6 +404,18 @@ inline void decode_message(File& f, Reader& m, uint32_t size) {
             f.hello.domain = std::string(m.str());
             f.hello.lib = std::string(m.str());
             break;
+        case svkt::proto::Msg::SystemInfo: {
+            f.has_system_info = true;
+            f.system_info.clear();  // replaces an earlier one (PROTOCOL 4)
+            const uint16_t n = m.u16();
+            for (uint16_t i = 0; i < n && m.ok(); ++i) {
+                std::string k(m.str());
+                std::string v(m.str());
+                if (m.ok()) f.system_info.emplace_back(std::move(k), std::move(v));
+            }
+            if (!m.ok()) f.errors.push_back("truncated SystemInfo");
+            break;
+        }
         case svkt::proto::Msg::ClockSync: {
             ClockSync c;
             c.ticks = m.u64();

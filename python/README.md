@@ -140,12 +140,19 @@ record bodies never exceed 65535 bytes (excess args are dropped, flagged).
   (init + one per sample interval for 60 s + 1/min ring of 1024) and sent on connect and
   in every saved file. `clock_domain_id`: Linux boot_id, Windows
   `MachineGuid-<boot time s>`.
+* **SystemInfo.** Right after Hello, on every connection and in every saved
+  file (PROTOCOL 4): `os`, `arch`, `cpu`, `logical_cpus`, `ram_bytes`,
+  `page_size`, in the C++ client's formats (Windows version from
+  `RtlGetVersion`, architecture from `GetNativeSystemInfo`; Linux
+  `/etc/os-release`, `/proc/cpuinfo`, `/proc/meminfo`). Gathered once per
+  process at the first connect or save; a key that cannot be determined is
+  left out. Chrome JSON: `process_labels` args `"system": {...}`.
 * **Server.** One consumer at a time (second one gets `Error{Busy}` right after
   accept unless the first was silent > 5 s), heartbeat timeout 10 s, a connection whose sends
   make no progress for 5 s *and* that sent nothing for 5 s is closed (a consumer
   that still pings but stopped reading is kept and gets `Dropped` reports),
   TCP keepalive, Windows `SO_EXCLUSIVEADDRUSE`. When a track's open zones are
-  all gone an empty OpenZone set is sent (PROTOCOL 5.1). On connect: Hello, clock log,
+  all gone an empty OpenZone set is sent (PROTOCOL 5.1). On connect: Hello, SystemInfo, clock log,
   history (oldest tier first, TierCoverage, open zones), then live data.
   Slow consumers get `Dropped` reports instead of stalling the application;
   while 8 MiB are unsent nothing else is queued for them either (no Pongs,

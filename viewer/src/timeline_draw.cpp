@@ -1741,6 +1741,8 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
             std::snprintf(buf, sizeof(buf), "%s .. %s", format_value(c.min_value()).c_str(),
                           format_value(c.max_value()).c_str());
             std::string sub = buf;
+            if (const double cap = system_counter_ceiling(cname, s.info); cap > 0)
+                sub += " of " + format_value(cap);  // the machine's capacity, the top of the plot
             if (in_band && m_.streams().size() > 1) sub = s.display_name() + "  " + sub;
             text_at(dl, x0 + fs * 1.5f, y + 3 + fs, kDimText, fit_text(sub, w));
             // (Per process and counter: one menu per plot.)
@@ -2413,6 +2415,44 @@ const char* Timeline::system_counter_help(std::string_view name) {
     return nullptr;
 }
 
+double Timeline::system_counter_ceiling(std::string_view name, const StreamInfo& info) {
+    if (name == "sys.machine.mem.used MiB") return static_cast<double>(info.system_number("ram_bytes")) / 1048576.0;
+    if (name == "sys.machine.cpu %") return static_cast<double>(info.system_number("logical_cpus")) * 100.0;
+    return 0;
+}
+
+std::string Timeline::system_summary(const StreamInfo& info) {
+    if (info.system.empty()) return {};
+    std::string out;
+    auto line = [&](const std::string& l) {
+        if (l.empty()) return;
+        if (!out.empty()) out += '\n';
+        out += l;
+    };
+    std::string os(info.system_value("os"));
+    if (const std::string_view a = info.system_value("arch"); !a.empty())
+        os += (os.empty() ? "" : ", ") + std::string(a);
+    line(os);
+    std::string cpu(info.system_value("cpu"));
+    if (const uint64_t n = info.system_number("logical_cpus"))
+        cpu += (cpu.empty() ? "" : ", ") + std::to_string(n) + " logical CPU" + (n == 1 ? "" : "s");
+    line(cpu);
+    std::string mem;
+    if (const uint64_t ram = info.system_number("ram_bytes")) {
+        char buf[48];
+        std::snprintf(buf, sizeof buf, "%.1f GiB RAM", static_cast<double>(ram) / (1024.0 * 1024.0 * 1024.0));
+        mem = buf;
+    }
+    // Only unusual page sizes are worth a mention (4 KiB is the default on x86-64 and most ARM64 systems).
+    if (const uint64_t ps = info.system_number("page_size"); ps && ps != 4096)
+        mem += (mem.empty() ? "" : ", ") + std::to_string(ps / 1024) + " KiB pages";
+    line(mem);
+    for (const auto& [k, v] : info.system)
+        if (k != "os" && k != "arch" && k != "cpu" && k != "logical_cpus" && k != "ram_bytes" && k != "page_size")
+            line(k + ": " + v);
+    return out;
+}
+
 void Timeline::draw_counter(ImDrawList* dl, const Row& r, float y) {
     const Stream& s = m_.stream(r.stream);
     const CounterSeries& c = s.counters()[r.track];
@@ -2446,6 +2486,8 @@ void Timeline::draw_counter(ImDrawList* dl, const Row& r, float y) {
     };
     fold(c.min_value());
     fold(c.max_value());
+    // A whole-machine metric scales to the machine's capacity (installed RAM, all cores), higher values still fit.
+    if (is_system_counter(m_.str(c.name))) fold(system_counter_ceiling(m_.str(c.name), s.info));
     for (const B& b : bs)
         for (double v : {b.mn, b.mx, b.first, b.last}) fold(v);
     if (!(vmax > vmin)) vmax = 1;  // all zero (or nothing finite)
@@ -3287,6 +3329,7 @@ void Timeline::draw_tooltip() {
         ImGui::BeginTooltip();
         ImGui::Text("%s", s.display_name().c_str());
         ImGui::TextDisabled("host %s, %s", s.info.host_name.c_str(), s.info.client_library.c_str());
+        if (const std::string sys = system_summary(s.info); !sys.empty()) ImGui::TextDisabled("%s", sys.c_str());
         ImGui::Text("clock domain: %s", s.info.clock_domain_id.empty() ? "(unknown)" : s.info.clock_domain_id.c_str());
         ImGui::Text("alignment: %s, offset %s%s%s", align_method_name(s.alignment.method),
                     format_duration_precise(s.alignment.offset_ns).c_str(),

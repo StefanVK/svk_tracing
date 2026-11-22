@@ -113,6 +113,14 @@ bool save_svkt(const TraceModel& m, const std::string& path, std::string* error,
         w.str(s.info.clock_domain_id);
         w.str(s.info.client_library);
         emit(sid, proto::Msg::Hello);
+        if (!s.info.system.empty()) {                            // right after Hello (PROTOCOL 8)
+            w.u16(static_cast<uint16_t>(s.info.system.size()));  // <= StreamInfo::kMaxSystemInfo
+            for (const auto& [k, v] : s.info.system) {
+                w.str(k);
+                w.str(v);
+            }
+            emit(sid, proto::Msg::SystemInfo);
+        }
 
         // The clock log as identity samples (ticks = monotonic ns = the stored time base): the realtime offsets
         // they carry give the wall clock (nearest sample) and the realtime / same-domain alignment, so they must

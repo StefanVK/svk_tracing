@@ -68,6 +68,7 @@ void check_clean(const File& f) {
     for (const auto& e : f.errors) FAIL_CHECK(e);
     CHECK(f.errors.empty());
     CHECK(f.has_hello);
+    CHECK(f.has_system_info);  // right after Hello in saves too (PROTOCOL 8)
     CHECK(f.history_begin);
     CHECK(f.history_end);
     CHECK(f.undefined_refs == 0);
@@ -1601,7 +1602,15 @@ TEST_CASE("Chrome JSON export is valid and contains the expected events") {
             CHECK(e.s("bp") == "e");
         }
         if (ph == "M" && name == "thread_name" && e.get("args")->s("name") == "json \"worker\"\n") worker_named = true;
-        if (ph == "M" && name == "process_labels" && e.get("args")->get("svkt_origin_realtime_ns")) origin = true;
+        if (ph == "M" && name == "process_labels" && e.get("args")->get("svkt_origin_realtime_ns")) {
+            origin = true;
+            // PROTOCOL 9: the SystemInfo entries as an object of strings
+            const json::Value* sys = e.get("args")->get("system");
+            REQUIRE(sys);
+            CHECK(!sys->s("os").empty());
+            CHECK(!sys->s("arch").empty());
+            CHECK(!sys->s("ram_bytes").empty());
+        }
     }
     CHECK(producer_args);
     CHECK(consumer_args);

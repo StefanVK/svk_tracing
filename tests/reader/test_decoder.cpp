@@ -55,6 +55,11 @@ struct Recorder : DecodeHandler {
             sv(m.process_name).c_str(), sv(m.host_name).c_str(), sv(m.clock_domain_id).c_str(),
             sv(m.client_library).c_str());
     }
+    void on_system_info(const SystemInfoMsg& m) override {
+        std::string s = "sysinfo";
+        for (const auto& [k, v] : m.entries) s += " " + sv(k) + "=" + sv(v);
+        add("%s", s.c_str());
+    }
     void on_clock_sync(const ClockSyncMsg& m) override {
         add("clock %llu %llu %llu", (unsigned long long)m.ticks, (unsigned long long)m.monotonic_ns,
             (unsigned long long)m.realtime_ns);
@@ -145,6 +150,7 @@ struct Recorder : DecodeHandler {
 Builder full_sample() {
     Builder b;
     b.hello(0xABCDEF, 0.5, "dom", 77, "procname");
+    b.system_info({{"os", "TestOS 1"}, {"ram_bytes", "1024"}, {"", ""}});
     b.clock(100, 200, 300);
     b.str(1, "name");
     b.loc(2, 1, 3, 4, 55, 0x112233, 2);
@@ -181,7 +187,8 @@ Builder full_sample() {
 }
 
 const std::vector<std::string> kExpected = {
-    "hello 1 2 15 77 11259375 0.5 procname host dom svkt-test 1.0",  // version 1, minor revision 2
+    "hello 1 3 15 77 11259375 0.5 procname host dom svkt-test 1.0",  // version 1, minor revision 3
+    "sysinfo os=TestOS 1 ram_bytes=1024 =",
     "clock 100 200 300",
     "str 1 name",
     "loc 2 1 3 4 55 1122867 2",
@@ -225,6 +232,36 @@ TEST_CASE("decoder: every message and record kind round-trips") {
     CHECK(r.malformed == 0);
     REQUIRE(r.log.size() == kExpected.size());
     for (size_t i = 0; i < kExpected.size(); ++i) CHECK(r.log[i] == kExpected[i]);
+}
+
+TEST_CASE("decoder: a SystemInfo whose entries run past the message is malformed, not delivered") {
+    for (size_t cut = 0; cut < 12; ++cut) {
+        CAPTURE(cut);
+        std::vector<uint8_t> m;
+        P::Writer w(m);
+        size_t tok = w.begin_message(P::Msg::SystemInfo);
+        w.u16(2);  // two entries announced
+        w.str("os");
+        w.str("TestOS");
+        w.str("arch");
+        w.str("x");
+        w.end_message(tok);
+        // Drop `cut` bytes from the end of the payload and patch the size (cut 0: intact).
+        m.resize(m.size() - cut);
+        const uint32_t size = static_cast<uint32_t>(m.size() - 4);
+        std::memcpy(m.data(), &size, 4);
+        Recorder r;
+        StreamDecoder d(false);
+        d.feed(m.data(), m.size(), r);
+        if (cut == 0) {
+            CHECK(r.malformed == 0);
+            REQUIRE(r.log.size() == 1);
+            CHECK(r.log[0] == "sysinfo os=TestOS arch=x");
+        } else {
+            CHECK(r.malformed == 1);
+            CHECK(r.log.empty());
+        }
+    }
 }
 
 TEST_CASE("decoder: byte-at-a-time feeding gives identical results") {

@@ -32,9 +32,10 @@ class StreamTests(TracerTestCase):
         self.assertEqual(c.header, (b"SVKT", 1, 0))
         types = [m["type"] for m in c.model.messages]
         self.assertEqual(types[0], "Hello")
-        self.assertEqual(types[1], "ClockSync")
+        self.assertEqual(types[1], "SystemInfo")
+        self.assertEqual(types[2], "ClockSync")
         hb = types.index("HistoryBegin")
-        self.assertTrue(all(t == "ClockSync" for t in types[1:hb]))
+        self.assertTrue(all(t == "ClockSync" for t in types[2:hb]))
         self.assertEqual(c.model.history_begin, 0)
         h = c.model.hello
         tr = svkt._core.current_tracer()
@@ -65,6 +66,33 @@ class StreamTests(TracerTestCase):
         # history reports coverage of the current thread's tier 0
         self.assertTrue(any(cv["source_track"] == z[0]["track"] and cv["tier"] == 0
                             for cv in c.model.coverage))
+
+    def test_system_info_right_after_hello_on_every_connect(self):
+        # PROTOCOL 3.1 / 4: SystemInfo follows Hello on each connection (revision 3).
+        for _ in range(2):
+            c = self.connect()
+            self.assertTrue(c.wait_for(history_done))
+            self.assertEqual([m["type"] for m in c.model.messages[:2]], ["Hello", "SystemInfo"])
+            self.assertGreaterEqual(c.model.hello["minor_revision"], 3)
+            info = c.model.system_info
+            keys = [k for k, _v in c.model.messages[1]["entries"]]
+            self.assertEqual(len(keys), len(set(keys)), "no repeated keys")
+            self.assertTrue(set(keys) <= {"os", "arch", "cpu", "logical_cpus", "ram_bytes",
+                                          "page_size"}, keys)
+            self.assertTrue(info["os"])
+            self.assertTrue(info["arch"])
+            self.assertNotEqual(info["arch"].lower(), "amd64")   # normalised spelling
+            for k in ("logical_cpus", "ram_bytes", "page_size"):
+                self.assertRegex(info[k], r"^[1-9][0-9]*$", k)   # decimal, > 0
+            if sys.platform == "win32":
+                self.assertRegex(info["os"], r"^Windows .+ \(\d+\.\d+\.\d+\)$")
+            elif sys.platform.startswith("linux"):
+                self.assertRegex(info["os"], r"Linux ")
+            if "cpu" in info:
+                self.assertEqual(info["cpu"], info["cpu"].strip())
+            c.bye()
+            self.assertTrue(c.wait_closed())   # the producer closed it: free for the next one
+            c.close()
 
     def test_clock_sync_cadence_follows_tick_identity(self):
         # PROTOCOL 2.2: a sample per second while ticks are the monotonic clock

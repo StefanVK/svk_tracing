@@ -510,6 +510,10 @@ int cmd_info(int argc, char** argv) {
         std::printf("  instance 0x%016llx, host '%s', library '%s', protocol %u.%u\n",
                     static_cast<unsigned long long>(s.info.instance_id), s.info.host_name.c_str(),
                     s.info.client_library.c_str(), s.info.protocol_version, s.info.minor_revision);
+        if (!s.info.system.empty()) {  // SystemInfo (PROTOCOL 4), one line per key
+            std::printf("  system:\n");
+            for (const auto& [k, v] : s.info.system) std::printf("    %s: %s\n", k.c_str(), v.c_str());
+        }
         std::printf("  clock domain '%s', ns/tick %.6g, %zu clock samples%s\n", s.info.clock_domain_id.c_str(),
                     s.info.ns_per_tick, s.clock.size(), s.synchronized() ? "" : " (unsynchronised)");
         std::printf("  alignment: %s, offset %s%s%s, user offset %s\n", align_method_name(s.alignment.method),

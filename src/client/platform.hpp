@@ -6,6 +6,8 @@
 #include <cstdio>
 #include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 #if !defined(_WIN32)
 #include <condition_variable>
 #include <mutex>
@@ -17,6 +19,10 @@ uint64_t thread_id() noexcept;  // OS thread id (Windows TID, Linux gettid)
 uint32_t process_id() noexcept;
 std::string executable_name();  // base name without extension
 std::string host_name();
+// Static facts about the machine for the SystemInfo message (PROTOCOL 4), with the keys defined
+// there (os, arch, cpu, logical_cpus, ram_bytes, page_size); a key that cannot be determined is
+// left out. Reads the registry / /proc: call once (init).
+std::vector<std::pair<std::string, std::string>> system_info();
 // Linux: /proc/sys/kernel/random/boot_id. Windows: MachineGuid + "-" + boot time seconds
 // where boot time = round((realtime_ns - monotonic_ns) / 1e9). Empty if unknown.
 std::string clock_domain_id(uint64_t realtime_ns, uint64_t monotonic_ns);

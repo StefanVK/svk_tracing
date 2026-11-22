@@ -8,7 +8,7 @@ import time
 import unittest
 
 import svkt
-from svkt import _clock
+from svkt import _clock, _encode, _sysinfo
 from svkt import _proto as P
 from svkt._clock import clock_domain_id
 from helpers import TracerTestCase, system_monotonic_ns as qpc_ns
@@ -34,6 +34,11 @@ class PrimitiveTests(unittest.TestCase):
         self.assertEqual(kinds, {"Thread": P.TRACK_THREAD, "Fiber": P.TRACK_FIBER,
                                  "Custom": P.TRACK_CUSTOM, "Async": P.TRACK_ASYNC})
         self.assertEqual(int(re.search(r"kMinorRevision = (\d+)", text).group(1)), P.MINOR_REVISION)
+        # Message types (enum class Msg): SystemInfo -> P.MSG_SYSTEM_INFO etc.
+        body = re.search(r"enum class Msg : uint8_t \{([^}]*)\}", text).group(1)
+        msgs = {"MSG_" + re.sub(r"(?<!^)(?=[A-Z])", "_", k).upper(): int(v, 0)
+                for k, v in re.findall(r"(\w+) = (0x[0-9A-Fa-f]+|\d+)", body)}
+        self.assertEqual(msgs, {k: getattr(P, k) for k in dir(P) if k.startswith("MSG_")})
         # Record flags (namespace flags) and severities (revision 2).
         body = re.search(r"namespace flags \{(.*?)\}\s*// namespace flags", text, re.S).group(1)
         flags = {k: int(v, 0) for k, v in
@@ -86,6 +91,45 @@ class PrimitiveTests(unittest.TestCase):
             q = qpc_ns()
             boot_s = (time.time_ns() - q + 500_000_000) // 1_000_000_000
             self.assertLessEqual(abs(int(cid.rsplit("-", 1)[1]) - boot_s), 1)
+
+    def test_system_info_formats_and_failures_omit_keys(self):
+        info = dict(_sysinfo.system_info())
+        self.assertEqual(_sysinfo.system_info(), _sysinfo.system_info())   # cached
+        if sys.platform == "win32":
+            # PROTOCOL 4 / the C++ client: "Windows 11 (10.0.26200)", 11 from build 22000.
+            v = sys.getwindowsversion()
+            name = ("11" if v.build >= 22000 else "10") if v.major == 10 else "%d.%d" % (v.major, v.minor)
+            self.assertEqual(info["os"], "Windows %s (%d.%d.%d)" % (name, v.major, v.minor, v.build))
+        elif sys.platform.startswith("linux"):
+            self.assertRegex(info["os"], r"^(.+ \(Linux \S+\)|Linux \S+)$")
+        self.assertEqual(info["arch"], info["arch"].lower())
+        self.assertNotIn(info["arch"], ("amd64", "x64", "arm64"))   # normalised spellings
+        self.assertEqual(info["logical_cpus"], str(os.cpu_count()))
+        import mmap
+        self.assertEqual(info["page_size"], str(mmap.PAGESIZE))
+        # A failing probe only omits its key; gathering never raises.
+        saved = (_sysinfo._cpu, _sysinfo._ram_bytes, _sysinfo._os_name, _sysinfo._cache)
+        self.addCleanup(lambda: (setattr(_sysinfo, "_cpu", saved[0]),
+                                 setattr(_sysinfo, "_ram_bytes", saved[1]),
+                                 setattr(_sysinfo, "_os_name", saved[2]),
+                                 setattr(_sysinfo, "_cache", saved[3])))
+
+        def boom():
+            raise OSError("no")
+        _sysinfo._cpu = boom
+        _sysinfo._ram_bytes = lambda: 0
+        _sysinfo._os_name = lambda: "x" + "é" * 3000
+        _sysinfo._cache = None
+        keys = [k for k, _v in _sysinfo.system_info()]
+        self.assertNotIn("cpu", keys)
+        self.assertNotIn("ram_bytes", keys)
+        self.assertIn("page_size", keys)
+        # Encoded like every other str: at most 4096 bytes, cut on a code point boundary.
+        payload = _encode.system_info_payload()
+        self.assertEqual(P.S_U16.unpack_from(payload, 0)[0], len(keys))
+        self.assertEqual(payload[2:6], P.S_U16.pack(2) + b"os")
+        self.assertEqual(P.S_U16.unpack_from(payload, 6)[0], 4095)   # 4096 would split an "é"
+        self.assertEqual(payload[8:8 + 4095].decode("utf-8"), "x" + "é" * 2047)
 
     @unittest.skipUnless(sys.platform == "win32", "Windows QPC")
     def test_monotonic_ns_is_system_wide_qpc_on_windows(self):
@@ -251,7 +295,8 @@ class SeverityTests(TracerTestCase):
         svkt.error_message("em")
         line = sys._getframe().f_lineno - 1
         m = self.roundtrip()
-        self.assertEqual(m.hello["minor_revision"], 2)
+        self.assertEqual(m.hello["minor_revision"], P.MINOR_REVISION)
+        self.assertGreaterEqual(P.MINOR_REVISION, 2)   # severity bits are revision 2
         inst = {r["name"]: r for r in m.of_kind("Instant")}
         msgs = {r["text"]: r for r in m.of_kind("Message")}
         got = {n: (r["severity"], r["level"]) for n, r in list(inst.items()) + list(msgs.items())}

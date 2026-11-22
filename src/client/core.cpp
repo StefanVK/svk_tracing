@@ -2637,6 +2637,7 @@ bool init(const Config& cfg_in) {
     g->process_name = cfg.process_name;
     try {
         g->host_name = os::host_name();
+        g->system_info = os::system_info();
         clk::Sample s0 = clk::take_sample();
         g->clock_domain = os::clock_domain_id(s0.real_ns, s0.mono_ns);
         g->clock_log.set_init(s0);

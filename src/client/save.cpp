@@ -442,6 +442,16 @@ bool save_chrome_json_impl(const char* path, bool exclusive, bool* created) {
     j.hex(g->instance_id);
     j.raw(",\"clock_domain_id\":");
     j.str(g->clock_domain);
+    if (!g->system_info.empty()) {  // PROTOCOL 9: the SystemInfo entries (no repeated keys here)
+        j.raw(",\"system\":{");
+        for (size_t i = 0; i < g->system_info.size(); ++i) {
+            if (i) j.raw(",");
+            j.str(g->system_info[i].first);
+            j.raw(":");
+            j.str(g->system_info[i].second);
+        }
+        j.raw("}");
+    }
     j.raw("}}");
     std::unordered_map<uint64_t, std::string> fiber_names;
     // Track metadata as in a native save (fiber table captures + FiberEnd records, DESIGN 1.8).

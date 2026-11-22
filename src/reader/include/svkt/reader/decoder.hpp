@@ -21,6 +21,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace svkt::reader {
@@ -36,6 +37,10 @@ struct HelloMsg {
     uint64_t instance_id = 0;
     double ns_per_tick = 1.0;
     std::string_view process_name, host_name, clock_domain_id, client_library;
+};
+// SystemInfo (minor revision 3): key / value pairs in message order, repeats included (PROTOCOL 4).
+struct SystemInfoMsg {
+    std::vector<std::pair<std::string_view, std::string_view>> entries;
 };
 struct ClockSyncMsg {
     uint64_t ticks = 0, monotonic_ns = 0, realtime_ns = 0;
@@ -238,6 +243,7 @@ public:
     virtual ~DecodeHandler() = default;
     // producer -> consumer
     virtual void on_hello(const HelloMsg&) {}
+    virtual void on_system_info(const SystemInfoMsg&) {}
     virtual void on_clock_sync(const ClockSyncMsg&) {}
     virtual void on_string_def(uint32_t /*id*/, std::string_view /*text*/) {}
     virtual void on_source_loc_def(const SourceLocDefMsg&) {}

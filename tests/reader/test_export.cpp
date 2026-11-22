@@ -28,6 +28,9 @@ std::vector<uint8_t> two_stream_file() {
     for (uint32_t sidx = 0; sidx < 2; ++sidx) {
         Builder b;
         b.hello(100 + sidx, 0.5, sidx == 0 ? "dom-A" : "dom-B", 10 + sidx, sidx == 0 ? "alpha" : "beta");
+        // Stream 0 has a SystemInfo with a repeated key (the last value counts); stream 1 none.
+        if (sidx == 0)
+            b.system_info({{"os", "Test \"OS\""}, {"ram_bytes", "1"}, {"x-key", "v"}, {"ram_bytes", "2048"}});
         b.clock(2000, 1000, kReal + 1000);
         b.clock(2000000002000ull, 1000000001000ull, kReal + 1000000001000ull);
         b.history_begin(1);
@@ -231,6 +234,13 @@ TEST_CASE("file: multi-stream load, save_svkt and reload preserve the model") {
     REQUIRE(a.streams().size() == 2);
     CHECK(a.stream(0).info.process_name == "alpha");
     CHECK(a.stream(1).user_offset_ns == 1234);
+    const std::vector<std::pair<std::string, std::string>> sys = {
+        {"os", "Test \"OS\""}, {"ram_bytes", "2048"}, {"x-key", "v"}};
+    CHECK(a.stream(0).info.system == sys);
+    CHECK(a.stream(0).info.system_number("ram_bytes") == 2048);
+    CHECK(a.stream(0).info.system_number("os") == 0);
+    CHECK(a.stream(0).info.system_value("missing").empty());
+    CHECK(a.stream(1).info.system.empty());
     // Cross-stream flow: begin in stream 0, end bound in stream 1.
     auto chain = a.flow_chain(P::make_flow_id(100, 1));
     REQUIRE(chain.size() == 2);
@@ -258,6 +268,7 @@ TEST_CASE("file: multi-stream load, save_svkt and reload preserve the model") {
         CHECK(y.alignment.from_file);
         CHECK(x.user_offset_ns == y.user_offset_ns);
         CHECK(x.clock.realtime_offset_ns() == y.clock.realtime_offset_ns());
+        CHECK(x.info.system == y.info.system);
     }
     const Track* t = b.find_track(0, 1);
     REQUIRE(t);
@@ -335,6 +346,10 @@ TEST_CASE("chrome export: valid JSON with all event kinds") {
     CHECK(json.find("\"ts\":-") == std::string::npos);  // relative to the earliest event
     CHECK(json.find("\\ufffd") == std::string::npos);   // invalid UTF-8 is replaced by the raw U+FFFD bytes
     CHECK(json.find("\xEF\xBF\xBD") != std::string::npos);
+    // SystemInfo of stream 0 as a "system" object, each key once (PROTOCOL 9); stream 1 has none.
+    CHECK(json.find("\"system\":{\"os\":\"Test \\\"OS\\\"\",\"ram_bytes\":\"2048\",\"x-key\":\"v\"}") !=
+          std::string::npos);
+    CHECK(json.find("\"system\":") == json.rfind("\"system\":"));
     // Range-limited export.
     ChromeExportOptions o;
     o.streams = {0};

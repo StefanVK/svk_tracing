@@ -23,7 +23,8 @@ inline constexpr uint16_t kDefaultPort = 47474;
 inline constexpr uint16_t kPortRange = 16;
 inline constexpr uint16_t kDiscoveryPort = 47473;
 inline constexpr char kDiscoveryGroup[] = "239.255.47.73";
-inline constexpr uint32_t kMinorRevision = 2;  // 1: TrackKind::Async, 2: severity flag bits (PROTOCOL 10)
+// 1: TrackKind::Async, 2: severity flag bits, 3: SystemInfo message (PROTOCOL 10)
+inline constexpr uint32_t kMinorRevision = 3;
 inline constexpr size_t kMaxRecordBody = 0xFFFF;
 inline constexpr size_t kMaxTextBytes = 4096;
 inline constexpr size_t kEventsSplitSize = 256 * 1024;
@@ -51,6 +52,7 @@ enum class Msg : uint8_t {
     Goodbye = 0x0D,
     Error = 0x0E,
     TierCoverage = 0x0F,
+    SystemInfo = 0x10,  // minor revision 3
     // file only
     TimeOffset = 0x20,
     StreamAlignment = 0x21,

@@ -608,6 +608,34 @@ log).
   header is hovered at the top of the tracks only with the setting on, that rows below it still
   hover, and that M toggles the window and indexes messages while the tab is hidden.
 
+### 2026-11-22: SystemInfo message (protocol minor revision 3)
+
+* Requested: send static machine facts once, e.g. as the maximum of the machine plots.
+  New message `0x10 SystemInfo` (`u16 count` × (`str key`, `str value`)), right after Hello on
+  every connection and in files; older consumers skip it. Keys: `os`, `arch`, `cpu`,
+  `logical_cpus`, `ram_bytes`, `page_size` (PROTOCOL 4); unknown keys are kept and shown.
+  Chrome JSON: `process_labels` args `"system": {…}` (PROTOCOL 9).
+* C++ client: `os::system_info()` at `init()`, `WireEncoder::hello()` writes it, Chrome JSON
+  in `save.cpp`. Python client (`svkt/_sysinfo.py`, gathered at the first connect / save, about
+  10 ms): same keys and formats (Windows `RtlGetVersion` / `GetNativeSystemInfo` via ctypes,
+  as `sys.getwindowsversion()` and `platform.machine()` can be wrong or slow). Linux: os-release
+  `PRETTY_NAME` (either quote style; `/usr/lib/os-release` fallback) + uname release.
+* Reader: decoder, `StreamInfo::system` (+ `system_value` / `system_number`), session saves,
+  Chrome export, `svkt info`. Viewer: machine summary in the process header tooltip and the
+  Sources panel; `sys.machine.mem.used MiB` scales to the RAM, `sys.machine.cpu %` to cores ×
+  100, label "min .. max of capacity".
+* Tests: client server test (order Hello, SystemInfo, ClockSync…; keys present and plausible),
+  native save and Chrome JSON in `test_api`; reader decoder round trip, truncation, model
+  de-duplication, save / reload, Chrome export; viewer ceilings and summary; Python stream,
+  save, decoder and protocol-constant tests (every `Msg` checked against `protocol.hpp`).
+* Verified: Windows (MSVC 19.52) full tree without warnings outside `_deps`, ctest 28/28,
+  Python 133 tests OK (6 skipped); C++ and Python report identical values on this machine;
+  viewer screenshots of the tooltip and the pinned machine plots. Linux (Docker, three compilers
+  side by side, JOBS=4 each): g++ 13 and clang 18 `CI OK` (ctest 27/27, Python 133 OK); g++ 14
+  failed once in `reader_tests` on the connection test's wall-clock bound (`rtt_ns` 20.04 ms vs
+  < 20 ms, under the load of the three runs), solo rerun `CI OK`. The machine-memory metric
+  below is thereby verified on Linux too.
+
 ### 2026-11-22: machine-wide memory metric
 
 * Requested: whole-machine memory next to the process's resident set. New

@@ -620,6 +620,7 @@ struct Global {
     // cfg.min_level as read by svkt::min_level() without the init mutex.
     std::atomic<uint8_t> min_level_pub{0};
     std::string process_name, host_name, clock_domain;
+    std::vector<std::pair<std::string, std::string>> system_info;  // SystemInfo message (PROTOCOL 4), set at init
     uint64_t instance_id = 0;
     double ns_per_tick = 1.0;
     bool using_tsc = false;

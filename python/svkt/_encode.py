@@ -10,6 +10,7 @@ import struct
 
 from . import _proto as P
 from . import _core as C
+from ._sysinfo import system_info
 
 _ZONE = struct.Struct("<BHHIIQQ")      # level depth flags loc name t_begin t_end
 _INSTANT = struct.Struct("<BHIIQ")     # level flags loc name t
@@ -52,6 +53,15 @@ def hello_payload(tr):
                       tr.instance_id, 1.0)
     for s in (tr.process_name, tr.host_name, tr.clock_domain_id, C.CLIENT_LIBRARY):
         out += P.pack_str(s, 0xFFFF)[0]
+    return out
+
+
+def system_info_payload():
+    """SystemInfo (PROTOCOL 4): u16 count, then (str key, str value) pairs."""
+    info = system_info()
+    out = P.S_U16.pack(len(info))
+    for k, v in info:
+        out += P.pack_str(k)[0] + P.pack_str(v)[0]
     return out
 
 
@@ -195,7 +205,9 @@ class Encoder:
 
     # ------------------------------------------------------------------ messages
     def hello(self):
+        """Hello, then SystemInfo (PROTOCOL 3.1 / 8: right after Hello, also in files)."""
         self._msg(P.MSG_HELLO, hello_payload(self.tr))
+        self._msg(P.MSG_SYSTEM_INFO, system_info_payload())
 
     def clock_sync(self, s):
         self._msg(P.MSG_CLOCK_SYNC, _CLOCK.pack(s[0], s[1], s[2]))

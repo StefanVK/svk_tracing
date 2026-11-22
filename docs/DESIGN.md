@@ -685,7 +685,7 @@ exports so they never stall streaming.
   records clock samples.
 * Accepts one consumer (busy/replace rules, heartbeat timeout, non-blocking sends
   with progress deadline, keepalive — PROTOCOL §3).
-* On connect: Hello, clock log, HistoryBegin, TierCoverage, then all chunks of
+* On connect: Hello, SystemInfo, clock log, HistoryBegin, TierCoverage, then all chunks of
   tier N-1 … 0 plus every thread's current (partial) chunk — each pinned, copied
   (up to `committed`), unpinned — open zones, HistoryEnd. It remembers, per thread,
   the last sent `seq`, and per chunk how far it has been streamed.
@@ -1142,7 +1142,13 @@ All rows but `sys.machine.*` count this process alone; the viewer's help texts s
 up to 800), so the two plots compare directly: the difference is everything else on the machine.
 `sys.machine.mem.used MiB` leaves out the file cache the OS can drop (it is available), so it
 rises with allocations, not with file reads; near the installed RAM the machine pages or swaps.
-The installed RAM itself is not recorded (a constant).
+The installed RAM and the core count are not metrics (constants): the SystemInfo message
+(PROTOCOL 4) carries them once per connection and file, gathered at `init()`
+(`os::system_info()`: registry / RtlGetVersion / GlobalMemoryStatusEx on Windows, os-release,
+uname, /proc/cpuinfo, /proc/meminfo on Linux) and written by `WireEncoder::hello()` right after
+Hello. The viewer scales `sys.machine.mem.used MiB` to the RAM and `sys.machine.cpu %` to
+logical CPUs × 100 (`Timeline::system_counter_ceiling`), so the plot shows how full the machine
+is; process metrics keep their own scale.
 
 Cost per sample: Windows 6 calls, Linux `getrusage` plus 5 `pread`s of /proc files kept open
 (a file that cannot be opened leaves its metrics out), all on the metrics thread; nothing on
@@ -1188,7 +1194,8 @@ Used by the viewer and CLI; no GUI dependency.
   makes the producer lap and report `Dropped` (the correct overload path).
 * `Discovery` — multicast listener + local registry scanner; dedupe by instance_id.
 * `TraceModel`:
-  * per stream (process instance): Hello, clock log + piecewise mapping, alignment
+  * per stream (process instance): Hello, SystemInfo (`StreamInfo::system`: each key once with its
+    last value, at most 256 entries), clock log + piecewise mapping, alignment
     (method, offset, rtt; PROTOCOL §2.3), user offset, string/loc tables, tracks.
     Reconnecting to the same `instance_id` merges into the existing stream.
   * Stored times are **stream-local monotonic ns (int64)**; the per-stream offset

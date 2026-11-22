@@ -2,6 +2,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 
@@ -19,6 +21,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 #include <cerrno>
 #include <climits>
@@ -70,6 +73,51 @@ std::string host_name() {
     n = static_cast<DWORD>(sizeof(buf) / sizeof(buf[0]));
     if (GetComputerNameW(buf, &n) && n > 0) return wide_to_utf8(buf, static_cast<int>(n));
     return "localhost";
+}
+
+std::vector<std::pair<std::string, std::string>> system_info() {
+    std::vector<std::pair<std::string, std::string>> out;
+    // RtlGetVersion: GetVersionEx reports the version the executable's manifest declares, not the real one.
+    using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOW*);
+    const auto rtl_get_version = reinterpret_cast<RtlGetVersionFn>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion")));
+    OSVERSIONINFOW vi{};
+    vi.dwOSVersionInfoSize = sizeof vi;
+    if (rtl_get_version && rtl_get_version(&vi) == 0) {
+        char buf[96];
+        const unsigned long mj = vi.dwMajorVersion, mn = vi.dwMinorVersion, build = vi.dwBuildNumber;
+        if (mj == 10) {
+            // Windows 11 kept major version 10; its builds start at 22000.
+            std::snprintf(buf, sizeof buf, "Windows %s (%lu.%lu.%lu)", build >= 22000 ? "11" : "10", mj, mn, build);
+        } else {
+            std::snprintf(buf, sizeof buf, "Windows %lu.%lu (%lu.%lu.%lu)", mj, mn, mj, mn, build);
+        }
+        out.emplace_back("os", buf);
+    }
+    SYSTEM_INFO si{};
+    GetNativeSystemInfo(&si);
+    switch (si.wProcessorArchitecture) {
+        case PROCESSOR_ARCHITECTURE_AMD64: out.emplace_back("arch", "x86_64"); break;
+        case PROCESSOR_ARCHITECTURE_ARM64: out.emplace_back("arch", "aarch64"); break;
+        case PROCESSOR_ARCHITECTURE_INTEL: out.emplace_back("arch", "x86"); break;
+        default: break;
+    }
+    wchar_t cpu[128];
+    DWORD bytes = sizeof(cpu);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", L"ProcessorNameString",
+                     RRF_RT_REG_SZ, nullptr, cpu, &bytes) == ERROR_SUCCESS) {
+        std::string s = wide_to_utf8(cpu, static_cast<int>(wcsnlen(cpu, sizeof(cpu) / sizeof(cpu[0]))));
+        const size_t b = s.find_first_not_of(" \t"), e = s.find_last_not_of(" \t");
+        if (b != std::string::npos) out.emplace_back("cpu", s.substr(b, e - b + 1));
+    }
+    const DWORD cpus = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    if (cpus > 0) out.emplace_back("logical_cpus", std::to_string(cpus));
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof ms;
+    if (GlobalMemoryStatusEx(&ms) && ms.ullTotalPhys > 0)
+        out.emplace_back("ram_bytes", std::to_string(ms.ullTotalPhys));
+    if (si.dwPageSize > 0) out.emplace_back("page_size", std::to_string(si.dwPageSize));
+    return out;
 }
 
 std::string clock_domain_id(uint64_t realtime_ns, uint64_t monotonic_ns) {
@@ -355,6 +403,62 @@ std::string host_name() {
     char buf[256] = {};
     if (::gethostname(buf, sizeof(buf) - 1) == 0 && buf[0]) return buf;
     return "localhost";
+}
+
+namespace {
+// The value of the first line "key<sep>value" of a text file (sep: '=' or ':' with optional blanks), trimmed,
+// with one matching pair of surrounding quotes (" or ', as os-release allows) removed. Empty if absent;
+// *exists (if given) tells whether the file could be opened.
+std::string text_file_value(const char* path, const char* key, char sep, bool* exists = nullptr) {
+    FILE* f = std::fopen(path, "r");
+    if (exists) *exists = f != nullptr;
+    if (!f) return {};
+    char line[512];
+    std::string v;
+    const size_t klen = std::strlen(key);
+    while (std::fgets(line, sizeof line, f)) {
+        if (std::strncmp(line, key, klen) != 0) continue;
+        const char* p = line + klen;
+        while (*p == ' ' || *p == '\t') ++p;
+        if (*p != sep) continue;  // a longer key with the same prefix
+        ++p;
+        v = p;
+        break;
+    }
+    std::fclose(f);
+    const size_t b = v.find_first_not_of(" \t\r\n");
+    if (b == std::string::npos) return {};
+    v = v.substr(b, v.find_last_not_of(" \t\r\n") - b + 1);
+    if (v.size() >= 2 && (v.front() == '"' || v.front() == '\'') && v.back() == v.front()) {
+        v = v.substr(1, v.size() - 2);
+        const size_t qb = v.find_first_not_of(" \t");
+        v = qb == std::string::npos ? std::string() : v.substr(qb, v.find_last_not_of(" \t") - qb + 1);
+    }
+    return v;
+}
+}  // namespace
+
+std::vector<std::pair<std::string, std::string>> system_info() {
+    std::vector<std::pair<std::string, std::string>> out;
+    struct utsname u{};
+    const bool have_uname = ::uname(&u) == 0;
+    // os-release(5): /etc/os-release, else /usr/lib/os-release.
+    bool etc_exists = false;
+    std::string os = text_file_value("/etc/os-release", "PRETTY_NAME", '=', &etc_exists);
+    if (!etc_exists) os = text_file_value("/usr/lib/os-release", "PRETTY_NAME", '=');
+    if (have_uname) os = os.empty() ? std::string("Linux ") + u.release : os + " (Linux " + u.release + ")";
+    if (!os.empty()) out.emplace_back("os", os);
+    if (have_uname && u.machine[0]) out.emplace_back("arch", u.machine);
+    std::string cpu = text_file_value("/proc/cpuinfo", "model name", ':');
+    if (!cpu.empty()) out.emplace_back("cpu", cpu);
+    const long cpus = ::sysconf(_SC_NPROCESSORS_ONLN);
+    if (cpus > 0) out.emplace_back("logical_cpus", std::to_string(cpus));
+    const std::string mem_kb = text_file_value("/proc/meminfo", "MemTotal", ':');  // "16318480 kB"
+    const unsigned long long kb = std::strtoull(mem_kb.c_str(), nullptr, 10);
+    if (kb > 0) out.emplace_back("ram_bytes", std::to_string(kb * 1024));
+    const long page = ::sysconf(_SC_PAGESIZE);
+    if (page > 0) out.emplace_back("page_size", std::to_string(page));
+    return out;
 }
 
 std::string clock_domain_id(uint64_t, uint64_t) {
