@@ -744,6 +744,19 @@ extern std::atomic<bool> g_process_exiting;
 
 inline Global* G() noexcept { return g_global.load(std::memory_order_acquire); }
 
+// Application entries of the SystemInfo message (svkt::set_system_info, PROTOCOL 4). Process-global, set before or
+// after init() from any thread, read by the server thread and saves; never destroyed (like Global).
+struct AppInfo {
+    std::mutex mu;
+    std::vector<std::pair<std::string, std::string>> entries;  // in first-set order
+    std::atomic<uint64_t> version{0};                          // bumped on every change (under mu)
+    static constexpr size_t kMaxEntries = 128;                 // + the machine keys <= the reader's 256
+};
+AppInfo& app_info();
+// The SystemInfo entries to send: the machine's (Global::system_info) then the application's. *version (if given)
+// is the AppInfo version they correspond to.
+std::vector<std::pair<std::string, std::string>> system_info_entries(const Global& g, uint64_t* version = nullptr);
+
 inline uint64_t make_thread_track(uint32_t slot, uint32_t gen) noexcept {
     return (static_cast<uint64_t>(gen) << kSlotBits) | slot;
 }

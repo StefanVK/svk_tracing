@@ -10,10 +10,12 @@
 #include "test_common.hpp"
 
 #include <svkt/coro.hpp>
+#include <svkt/svkt_c.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -1621,6 +1623,60 @@ TEST_CASE("Chrome JSON export is valid and contains the expected events") {
     CHECK(count["C:json_counter"] == 1);
     CHECK(count["i:json_frame"] == 1);
     CHECK(count["M:process_name"] == 1);
+}
+
+TEST_CASE("set_system_info: refused keys, limit, order; saves and Chrome JSON carry the entries") {
+    ensure_init();
+    // Refused: empty key, the machine's keys (PROTOCOL 4).
+    CHECK(!svkt::set_system_info("", "x"));
+    for (const char* k : {"os", "arch", "cpu", "logical_cpus", "ram_bytes", "page_size"})
+        CHECK(!svkt::set_system_info(k, "x"));
+    CHECK(svkt::set_system_info("never_set", ""));  // removing an absent key is fine
+    // 128 application keys at most; replacing one of them still works at the limit.
+    for (int i = 0; i < 128; ++i) REQUIRE(svkt::set_system_info("k" + std::to_string(i), "v"));
+    CHECK(!svkt::set_system_info("k128", "v"));
+    CHECK(svkt::set_system_info("k5", "changed"));
+    for (int i = 0; i < 128; ++i) REQUIRE(svkt::set_system_info("k" + std::to_string(i), ""));
+    // The C API: NULL value removes, NULL key is refused.
+    CHECK(svkt_set_system_info("config", "fast\nmode=2") == 1);
+    CHECK(svkt_set_system_info(nullptr, "x") == 0);
+    CHECK(svkt_set_system_info("c_removed", "1") == 1);
+    CHECK(svkt_set_system_info("c_removed", nullptr) == 1);
+    CHECK(svkt::set_system_info("version", "2.3.1"));
+
+    const std::string native = temp_path("sysinfo.svkt");
+    REQUIRE(svkt::save(native.c_str()));
+    const File f = load(native);
+    check_clean(f);
+    REQUIRE(f.system_info.size() >= 3);
+    CHECK(f.system_info.front().first == "os");
+    CHECK(f.system_info[f.system_info.size() - 2] == std::pair<std::string, std::string>("config", "fast\nmode=2"));
+    CHECK(f.system_info.back() == std::pair<std::string, std::string>("version", "2.3.1"));
+    for (const auto& e : f.system_info) CHECK(e.first != "c_removed");
+
+    const std::string chrome = temp_path("sysinfo.json");
+    REQUIRE(svkt::export_chrome_json(chrome.c_str()));
+    std::ifstream in(chrome, std::ios::binary);
+    std::stringstream ss;
+    ss << in.rdbuf();
+    json::Value v;
+    std::string err;
+    REQUIRE_MESSAGE(json::parse(ss.str(), v, err), err);
+    bool found = false;
+    for (const auto& e : v.get("traceEvents")->arr) {
+        if (e.s("name") != "process_labels") continue;
+        const json::Value* sys = e.get("args")->get("system");
+        REQUIRE(sys);
+        CHECK(sys->s("config") == "fast\nmode=2");
+        CHECK(sys->s("version") == "2.3.1");
+        CHECK(sys->keys.back() == "version");
+        found = true;
+    }
+    CHECK(found);
+    CHECK(svkt::set_system_info("config", ""));
+    CHECK(svkt::set_system_info("version", ""));
+    std::remove(native.c_str());
+    std::remove(chrome.c_str());
 }
 
 TEST_CASE("multi-threaded stress with concurrent snapshots and saves") {

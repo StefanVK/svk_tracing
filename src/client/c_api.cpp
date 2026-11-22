@@ -142,6 +142,9 @@ void svkt_set_min_level(uint8_t level) { svkt::set_min_level(to_level(level)); }
 uint8_t svkt_min_level(void) { return static_cast<uint8_t>(svkt::min_level()); }
 void svkt_set_thread_name(const char* name) { svkt::set_thread_name(key_sv(name)); }
 void svkt_register_thread(const char* name) { svkt::register_thread(key_sv(name)); }
+int svkt_set_system_info(const char* key, const char* value) {
+    return svkt::set_system_info(key_sv(key), key_sv(value)) ? 1 : 0;
+}
 
 uint32_t svkt_loc_register(const char* name, const char* function, const char* file, uint32_t line, uint32_t color,
                            uint8_t level) {

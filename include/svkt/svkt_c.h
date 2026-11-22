@@ -122,6 +122,9 @@ void svkt_set_min_level(uint8_t level);
 uint8_t svkt_min_level(void);
 void svkt_set_thread_name(const char* name);
 void svkt_register_thread(const char* name); /* name may be NULL */
+/* svkt::set_system_info: adds / replaces a line of the reported system info (e.g. "version"); value NULL or ""
+   removes it. 1 on success, 0 for a NULL / empty or reserved key or too many keys. */
+int svkt_set_system_info(const char* key, const char* value);
 
 /* ---- source locations ---- */
 /* Registers a location (strings copied/interned once). Returns its id, 0 if not initialized.

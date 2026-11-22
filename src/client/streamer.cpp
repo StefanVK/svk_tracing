@@ -652,6 +652,12 @@ void Streamer::clock_sync() {
     enc_.clock_sync(clk::take_sample(3));
 }
 
+void Streamer::system_info_if_changed() {
+    // One atomic load per call; the complete SystemInfo replaces the consumer's earlier one (PROTOCOL 4).
+    if (!active_ || app_info().version.load(std::memory_order_acquire) == enc_.system_info_version()) return;
+    enc_.system_info(true);
+}
+
 void Streamer::open_zones() {
     if (!active_ || history_) return;
     oz_.clear();
@@ -785,6 +791,7 @@ void Streamer::response(uint32_t request_id, uint8_t status, std::string_view me
 }
 
 void Streamer::goodbye() {
+    if (!history_) system_info_if_changed();  // a set_system_info just before shutdown still arrives
     enc_.flush();
     Writer w(enc_.out());
     size_t tok = w.begin_message(Msg::Goodbye);

@@ -372,13 +372,19 @@ void WireEncoder::hello(uint64_t capabilities) {
     w.str("svkt-cpp 0.1.0");
     end_msg(tok);
     // SystemInfo right after Hello (PROTOCOL 3.1, 4), on every connection and in saves.
-    if (g_.system_info.empty()) return;
-    tok = begin_msg(Msg::SystemInfo);
-    const size_t n = std::min<size_t>(g_.system_info.size(), 0xFFFF);
+    system_info(false);
+}
+
+void WireEncoder::system_info(bool even_if_empty) {
+    const auto entries = system_info_entries(g_, &system_info_version_);
+    if (entries.empty() && !even_if_empty) return;
+    size_t tok = begin_msg(Msg::SystemInfo);
+    Writer w(out_);
+    const size_t n = std::min<size_t>(entries.size(), 0xFFFF);
     w.u16(static_cast<uint16_t>(n));
     for (size_t i = 0; i < n; ++i) {
-        w.str(g_.system_info[i].first, proto::kMaxTextBytes);
-        w.str(g_.system_info[i].second, proto::kMaxTextBytes);
+        w.str(entries[i].first, proto::kMaxTextBytes);
+        w.str(entries[i].second, proto::kMaxTextBytes);
     }
     end_msg(tok);
 }

@@ -7,7 +7,7 @@ import time
 import unittest
 
 import svkt
-from svkt import _proto as P
+from svkt import _proto as P, _sysinfo
 from svkt._save import SaveManager, sanitize, save_file_name, save_to_path
 from helpers import TracerTestCase
 from svkt_decoder import Consumer, read_file
@@ -75,6 +75,27 @@ class SaveRoundTripTests(TracerTestCase):
             self.assertTrue(system[k], k)
         for k in ("logical_cpus", "ram_bytes", "page_size"):
             self.assertGreater(int(system[k]), 0)
+
+    def test_application_system_info_in_native_file_and_chrome_json(self):
+        # set_system_info() entries follow the machine's, in insertion order, in both formats.
+        self.addCleanup(_sysinfo._reset_app_info)
+        svkt.set_system_info("version", "2.3.1")
+        svkt.set_system_info("config", "Ünïcødé €")
+        svkt.set_system_info("version", "2.3.2")   # keeps its place
+        machine = list(_sysinfo.system_info())
+        app = [("version", "2.3.2"), ("config", "Ünïcødé €")]
+        native_path = os.path.join(self.tmp, "app.svkt")
+        svkt.save(native_path)
+        native = read_file(native_path)[0]
+        infos = [x["entries"] for x in native.messages if x["type"] == "SystemInfo"]
+        self.assertEqual(infos, [machine + app])
+        path = os.path.join(self.tmp, "app.json")
+        svkt.export_chrome_json(path)
+        with open(path, encoding="utf-8") as f:
+            doc = json.load(f, object_pairs_hook=lambda pairs: pairs)
+        events = [dict(e) for e in dict(doc)["traceEvents"]]
+        labels = [e for e in events if e["name"] == "process_labels"][0]["args"]
+        self.assertEqual(labels[-1], ("system", machine + app))
 
     def test_truncated_file_tolerated(self):
         for i in range(50):

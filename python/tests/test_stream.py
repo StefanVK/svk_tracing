@@ -8,7 +8,7 @@ import time
 import unittest
 
 import svkt
-from svkt import _clock
+from svkt import _clock, _sysinfo
 from svkt import _proto as P
 from helpers import TracerTestCase
 from svkt_decoder import Consumer
@@ -93,6 +93,46 @@ class StreamTests(TracerTestCase):
             c.bye()
             self.assertTrue(c.wait_closed())   # the producer closed it: free for the next one
             c.close()
+
+    def test_set_system_info_before_init_and_resent_live(self):
+        # PROTOCOL 4: entries set before init() are in the first SystemInfo; a change while
+        # a consumer is connected resends the complete SystemInfo, which replaces the earlier one.
+        self.addCleanup(_sysinfo._reset_app_info)
+        svkt.shutdown()
+        self.assertTrue(svkt.set_system_info("config", "line 3"))   # not initialised
+        self.start()
+        machine = list(_sysinfo.system_info())
+
+        def infos(m):
+            return [x["entries"] for x in m.messages if x["type"] == "SystemInfo"]
+        c = self.connect()
+        self.assertTrue(c.wait_for(history_done))
+        self.assertEqual(c.model.messages[1]["type"], "SystemInfo")
+        self.assertEqual(infos(c.model), [machine + [("config", "line 3")]])
+
+        self.assertTrue(svkt.set_system_info("version", "1.2"))
+        self.assertTrue(c.wait_for(lambda m: len(infos(m)) >= 2, ping_every=0.5))
+        self.assertEqual(infos(c.model)[1], machine + [("config", "line 3"), ("version", "1.2")])
+        self.assertEqual(c.model.system_info["version"], "1.2")
+        # The same value again is no change: nothing is resent.
+        self.assertTrue(svkt.set_system_info("version", "1.2"))
+        with svkt.zone("marker"):
+            pass
+        self.assertTrue(c.wait_for(lambda m: m.zones("marker"), ping_every=0.5))
+        self.assertEqual(len(infos(c.model)), 2)
+
+        self.assertTrue(svkt.set_system_info("version", ""))
+        self.assertTrue(c.wait_for(lambda m: len(infos(m)) >= 3, ping_every=0.5))
+        self.assertEqual(infos(c.model)[2], machine + [("config", "line 3")])
+        self.assertNotIn("version", c.model.system_info)
+        self.assertEqual(c.model.undefined, [])
+        # A new connection gets the current entries right after Hello.
+        c.bye()
+        self.assertTrue(c.wait_closed())
+        c.close()
+        c2 = self.connect()
+        self.assertTrue(c2.wait_for(history_done))
+        self.assertEqual(infos(c2.model), [machine + [("config", "line 3")]])
 
     def test_clock_sync_cadence_follows_tick_identity(self):
         # PROTOCOL 2.2: a sample per second while ticks are the monotonic clock

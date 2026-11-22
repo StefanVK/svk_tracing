@@ -71,7 +71,12 @@ public:
     std::vector<uint8_t>& out() { return out_; }
     EncoderOptions& options() { return opts_; }
 
-    void hello(uint64_t capabilities);
+    void hello(uint64_t capabilities);  // Hello, then SystemInfo
+    // SystemInfo: the machine's entries and the application's (set_system_info) as they are now. Skipped when
+    // there are none unless even_if_empty (a resend after the last application entry was removed).
+    void system_info(bool even_if_empty);
+    // The AppInfo version of the last SystemInfo written.
+    uint64_t system_info_version() const { return system_info_version_; }
     void clock_sync(const clk::Sample& s);
     void clock_log(const std::vector<clk::Sample>& samples);
     void history_begin(uint8_t reason);
@@ -137,6 +142,7 @@ private:
 
     Global& g_;
     EncoderOptions opts_;
+    uint64_t system_info_version_ = 0;
     std::vector<uint8_t> out_;
     std::unordered_map<std::string, uint32_t> strings_;
     size_t string_bytes_ = 0;

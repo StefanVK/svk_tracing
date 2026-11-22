@@ -608,6 +608,29 @@ log).
   header is hovered at the top of the tracks only with the setting on, that rows below it still
   hover, and that M toggles the window and indexes messages while the tab is hidden.
 
+### 2026-11-22: application entries in SystemInfo (`set_system_info`)
+
+* Requested: let applications add their own lines, e.g. their version name or
+  configuration. `svkt::set_system_info(key, value)` (C `svkt_set_system_info`, Python
+  `svkt.set_system_info`): before or after `init()`, any thread; a key set again keeps its place,
+  an empty value (C: also NULL) removes it; refused (false): empty key, the six machine keys, a
+  new key beyond 128. Entries follow the machine's in every SystemInfo, saves and Chrome JSON.
+  While a consumer is connected, a change resends the complete SystemInfo (checked in the server
+  thread's 100 ms open-zone step, Python every server pass; also before Goodbye at shutdown;
+  setting the same value again sends nothing). Python extras: `None` also removes, non-`str`
+  keys / values go through `str()` like `set_thread_name`. No protocol
+  revision: PROTOCOL 4 already let consumers keep unknown keys and replace a SystemInfo by a
+  later one; the text now names application keys and the resend.
+* Viewer / reader / CLI unchanged apart from the Sources tooltip text: application keys were
+  already shown as "key: value" lines after the machine.
+* Tests: C++ API contract (refusals, the 128 limit, replace at the limit, C API NULLs, order in
+  native saves and Chrome JSON); live resend over the wire (before-connect entry, change, no
+  resend for the same value, position kept, removal); the C scenario (compiled as C). Python:
+  API contract incl. 8 threads at once, live resend, saves, the entries surviving fork().
+* Verified: Windows (MSVC 19.52) without warnings outside `_deps`, ctest 28/28, Python 140 OK
+  (6 skipped; WSL Python 3.10: 140 OK incl. the fork test); Linux Docker g++ 13, g++ 14,
+  clang 18 side by side (JOBS=4 each): `CI OK` all three.
+
 ### 2026-11-22: SystemInfo message (protocol minor revision 3)
 
 * Requested: send static machine facts once, e.g. as the maximum of the machine plots.

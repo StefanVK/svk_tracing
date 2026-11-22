@@ -57,6 +57,7 @@ Everything is a cheap no-op before `init()` and after `shutdown()`.
 | `new_flow_id()` | PROTOCOL 5.4 normative formula (`splitmix64(instance_id) + counter * 0x9E3779B97F4A7C15`). |
 | `save(path=None)`, `export_chrome_json(path)` | Snapshots of all tiers + open zones + clock log; run on the calling thread. |
 | `wsgi_middleware(app)` | One zone per request (method, path, query, status, remote_addr). Flask: `app.wsgi_app = svkt.wsgi_middleware(app.wsgi_app)`. Header `X-SVKT-Flow: <id>` ends that flow in the request zone. |
+| `set_system_info(key, value)` | Adds a line to the SystemInfo (PROTOCOL 4), e.g. `set_system_info("version", "2.3.1")` or the configuration in use: shown with the machine in the viewer and `svkt info`, kept in saves and Chrome exports. Works before `init()`, from any thread, and across `shutdown()` / `init()`. An existing key keeps its place and takes the new value; an empty value (or `None`) removes the key; a connected viewer gets the change at once. Returns False for an empty key, a machine key (`os`, `arch`, `cpu`, `logical_cpus`, `ram_bytes`, `page_size`) or a new key beyond 128 application keys. Non-`str` keys / values are converted with `str()`. |
 | `set_thread_name`, `set_min_level`, `stats()`, `port()`, `is_active()` | |
 
 Levels: `DETAIL` (0), `NORMAL` (1, default), `IMPORTANT` (2), `CRITICAL` (3).
@@ -146,7 +147,12 @@ record bodies never exceed 65535 bytes (excess args are dropped, flagged).
   `RtlGetVersion`, architecture from `GetNativeSystemInfo`; Linux
   `/etc/os-release`, `/proc/cpuinfo`, `/proc/meminfo`). Gathered once per
   process at the first connect or save; a key that cannot be determined is
-  left out. Chrome JSON: `process_labels` args `"system": {...}`.
+  left out. Then the application's entries (`set_system_info`) in insertion
+  order. When an entry changes while a consumer is connected, the server
+  thread sends the complete SystemInfo again at its next pass (every
+  `stream_interval_ms`; it compares a version counter, and like ClockSync it
+  waits while the consumer is backpressured). Chrome JSON: `process_labels`
+  args `"system": {...}` with the same entries in the same order.
 * **Server.** One consumer at a time (second one gets `Error{Busy}` right after
   accept unless the first was silent > 5 s), heartbeat timeout 10 s, a connection whose sends
   make no progress for 5 s *and* that sent nothing for 5 s is closed (a consumer

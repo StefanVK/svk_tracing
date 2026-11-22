@@ -29,6 +29,21 @@ std::atomic<Global*> g_global{nullptr};
 std::atomic<uint8_t> g_gate{0xFF};
 std::atomic<bool> g_process_exiting{false};
 
+AppInfo& app_info() {
+    // Never destroyed: the server thread may read it during exit (a Windows DLL unload leaks these few bytes).
+    static AppInfo* const ai = new AppInfo;
+    return *ai;
+}
+
+std::vector<std::pair<std::string, std::string>> system_info_entries(const Global& g, uint64_t* version) {
+    std::vector<std::pair<std::string, std::string>> out = g.system_info;
+    AppInfo& ai = app_info();
+    std::lock_guard<std::mutex> lk(ai.mu);
+    out.insert(out.end(), ai.entries.begin(), ai.entries.end());
+    if (version) *version = ai.version.load(std::memory_order_relaxed);
+    return out;
+}
+
 namespace {
 
 // ---------------------------------------------------------------------------------------
@@ -2733,6 +2748,33 @@ uint64_t now_ticks() { return clk::ticks(); }
 double ns_per_tick() {
     Global* g = G();
     return g ? g->ns_per_tick : 1.0;
+}
+
+bool set_system_info(std::string_view key, std::string_view value) {
+    // The machine keys the library reports itself (os::system_info, PROTOCOL 4).
+    static constexpr std::string_view kReserved[] = {"os", "arch", "cpu", "logical_cpus", "ram_bytes", "page_size"};
+    if (key.empty()) return false;
+    for (std::string_view r : kReserved)
+        if (key == r) return false;
+    try {
+        detail::AppInfo& ai = detail::app_info();
+        std::lock_guard<std::mutex> lk(ai.mu);
+        auto it = std::find_if(ai.entries.begin(), ai.entries.end(), [&](const auto& e) { return e.first == key; });
+        if (value.empty()) {
+            if (it == ai.entries.end()) return true;  // nothing to remove
+            ai.entries.erase(it);
+        } else if (it != ai.entries.end()) {
+            if (it->second == value) return true;  // unchanged: no resend
+            it->second.assign(value);
+        } else {
+            if (ai.entries.size() >= detail::AppInfo::kMaxEntries) return false;
+            ai.entries.emplace_back(std::string(key), std::string(value));
+        }
+        ai.version.fetch_add(1, std::memory_order_release);
+        return true;
+    } catch (...) {  // out of memory
+        return false;
+    }
 }
 
 uint64_t instance_id() {

@@ -186,6 +186,11 @@ svkt::export_chrome_json("run.json");                        // Perfetto / chrom
   per connection (OS, CPU model, logical CPUs, RAM; PROTOCOL 4 SystemInfo): shown in the process
   header's tooltip, the Sources panel and `svkt info`, and used as the top of the
   whole-machine plots.
+* **Your own lines in that system info**: `svkt::set_system_info("version", "2.3.1")` (C
+  `svkt_set_system_info`, Python `svkt.set_system_info`), e.g. the build, the configuration in
+  use or the camera serial. Callable before `init()` and from any thread; setting a key again
+  replaces its value, an empty value removes it, and a connected viewer sees the change within
+  about 100 ms. Saves and Chrome exports carry the entries too.
 
 #### Commands, requests, jobs: async zones
 

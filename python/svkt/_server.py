@@ -19,14 +19,16 @@ from . import _proto as P
 from ._clock import sample as clock_sample
 from ._encode import Encoder, error as error_msg, pong as pong_msg, response as response_msg
 from ._save import SaveManager
+from ._sysinfo import app_version as app_info_version
 
 _PING = struct.Struct("<QQ")
 _SAVE = struct.Struct("<IB")
 
 # Outbound queue bound. At or above it the producer stops producing for the
 # consumer (PROTOCOL 3 backpressure): no live records (they lap -> Dropped), no
-# Pongs, ClockSync or OpenZone sets (the latest clock sample is kept and sent
-# later; open-zone sets are recomputed once below). Only a handshake's history
+# Pongs, ClockSync, SystemInfo or OpenZone sets (the latest clock sample is kept
+# and sent later; SystemInfo and open-zone sets are sent current once below).
+# Only a handshake's history
 # and save Responses (rate limited) can exceed it.
 OUT_HIGH_WATER = 8 << 20
 COALESCE_BYTES = 64 << 10         # small messages are merged into chunks of this size
@@ -215,6 +217,8 @@ class Server(threading.Thread):
             try:
                 # Final live records, then Goodbye; best-effort blocking flush.
                 self._pump_live(c, time.monotonic(), force=True)
+                if c.encoder.system_info_version != app_info_version():
+                    c.encoder.system_info()
                 c.encoder.goodbye()
                 c.push(c.encoder.take(), time.monotonic())
                 c.sock.setblocking(True)
@@ -542,6 +546,10 @@ class Server(threading.Thread):
             if c.clock_pending is not None and not backpressured:
                 enc.clock_sync(c.clock_pending)
                 c.clock_pending = None
+            if enc.system_info_version != app_info_version() and not backpressured:
+                # set_system_info() changed an entry: the complete SystemInfo again
+                # (PROTOCOL 4; it replaces the earlier one at the consumer).
+                enc.system_info()
             if now >= self._next_open and not backpressured:
                 # Snapshot open zones BEFORE taking live records, so a zone that
                 # closes in between is superseded by its Zone record afterwards.

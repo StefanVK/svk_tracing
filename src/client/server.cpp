@@ -627,6 +627,7 @@ void Server::service_conn(uint64_t now, std::vector<uint8_t>& rbuf) {
     if (room && !st.in_history()) {
         if (now >= next_open_) {
             st.open_zones();  // before the pass: zones that closed meanwhile follow as Zone records
+            st.system_info_if_changed();
             next_open_ = now + 100000000ull;
         }
         if (now >= next_tracks_) {

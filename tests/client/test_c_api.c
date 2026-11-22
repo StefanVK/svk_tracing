@@ -36,6 +36,8 @@ int svkt_c_scenario(const char* save_path, const char* json_path, uint64_t* out_
 
     if (!svkt_is_active()) return 0;
     svkt_set_thread_name("c main");
+    if (!svkt_set_system_info("c_version", "1.0")) return 0;
+    if (svkt_set_system_info("os", "refused")) return 0;
     loc_zone = svkt_loc_register("c_zone", "svkt_c_scenario", __FILE__, __LINE__, 0x112233, SVKT_LEVEL_NORMAL);
     loc_inner = svkt_loc_register("c_inner", "svkt_c_scenario", __FILE__, __LINE__, 0, SVKT_LEVEL_DETAIL);
     loc_instant = svkt_loc_register("c_instant", "svkt_c_scenario", __FILE__, __LINE__, 0, SVKT_LEVEL_IMPORTANT);

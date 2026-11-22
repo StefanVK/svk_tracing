@@ -12,6 +12,7 @@ from svkt import _clock, _encode, _sysinfo
 from svkt import _proto as P
 from svkt._clock import clock_domain_id
 from helpers import TracerTestCase, system_monotonic_ns as qpc_ns
+from svkt_decoder import decode_message
 
 
 class PrimitiveTests(unittest.TestCase):
@@ -145,6 +146,105 @@ class PrimitiveTests(unittest.TestCase):
             self.assertLessEqual(before - 1000, mono)
             self.assertLessEqual(mono, after + 1000)
         self.assertEqual(_clock.MONO_OFFSET == 0, sys.version_info >= (3, 10))
+
+
+class AppSystemInfoTests(unittest.TestCase):
+    """svkt.set_system_info(): the application's SystemInfo entries (PROTOCOL 4)."""
+
+    def setUp(self):
+        _sysinfo._reset_app_info()
+        self.addCleanup(_sysinfo._reset_app_info)
+
+    def app(self):
+        """The application entries; checks that the machine's come first."""
+        info = _sysinfo.entries()
+        machine = _sysinfo.system_info()
+        self.assertEqual(info[:len(machine)], machine)
+        return list(info[len(machine):])
+
+    def test_set_replace_remove_and_version(self):
+        self.assertIn("set_system_info", svkt.__all__)
+        v = _sysinfo.app_version()
+        self.assertTrue(svkt.set_system_info("version", "1.0"))
+        self.assertTrue(svkt.set_system_info("config", "fast"))
+        self.assertEqual(self.app(), [("version", "1.0"), ("config", "fast")])
+        self.assertGreater(_sysinfo.app_version(), v)
+        # Replacing keeps the key's position.
+        v = _sysinfo.app_version()
+        self.assertTrue(svkt.set_system_info("version", "2.0"))
+        self.assertEqual(self.app(), [("version", "2.0"), ("config", "fast")])
+        self.assertNotEqual(_sysinfo.app_version(), v)
+        # The same value again is no change: nothing to resend.
+        v = _sysinfo.app_version()
+        self.assertTrue(svkt.set_system_info("version", "2.0"))
+        self.assertEqual(_sysinfo.app_version(), v)
+        # An empty value (or None) removes the key; removing a missing key is no change.
+        self.assertTrue(svkt.set_system_info("version", ""))
+        self.assertEqual(self.app(), [("config", "fast")])
+        self.assertNotEqual(_sysinfo.app_version(), v)
+        v = _sysinfo.app_version()
+        self.assertTrue(svkt.set_system_info("version", ""))
+        self.assertTrue(svkt.set_system_info("never_set", None))
+        self.assertEqual(_sysinfo.app_version(), v)
+        self.assertTrue(svkt.set_system_info("config", None))
+        self.assertEqual(self.app(), [])
+        # Added again after removal: at the end.
+        svkt.set_system_info("b", "1")
+        svkt.set_system_info("a", "2")
+        svkt.set_system_info("b", "")
+        svkt.set_system_info("b", "3")
+        self.assertEqual(self.app(), [("a", "2"), ("b", "3")])
+        # Other types are converted with str(), like set_thread_name.
+        self.assertTrue(svkt.set_system_info("workers", 8))
+        self.assertEqual(self.app()[-1], ("workers", "8"))
+
+    def test_reserved_and_empty_keys_refused(self):
+        v = _sysinfo.app_version()
+        self.assertFalse(svkt.set_system_info("", "x"))
+        for k in ("os", "arch", "cpu", "logical_cpus", "ram_bytes", "page_size"):
+            self.assertFalse(svkt.set_system_info(k, "fake"), k)
+            self.assertFalse(svkt.set_system_info(k, ""), k)
+        self.assertEqual(_sysinfo.app_version(), v)
+        self.assertEqual(self.app(), [])
+        self.assertTrue(svkt.set_system_info("OS", "keys are case-sensitive"))
+
+    def test_at_most_128_application_keys(self):
+        for i in range(128):
+            self.assertTrue(svkt.set_system_info("k%d" % i, "v"))
+        v = _sysinfo.app_version()
+        self.assertFalse(svkt.set_system_info("k128", "v"))
+        self.assertEqual(_sysinfo.app_version(), v)
+        self.assertTrue(svkt.set_system_info("k5", "replaced"))   # an existing key still changes
+        self.assertEqual(self.app()[5], ("k5", "replaced"))
+        self.assertTrue(svkt.set_system_info("k128", ""))         # removing a missing key: fine
+        self.assertTrue(svkt.set_system_info("k0", ""))
+        self.assertTrue(svkt.set_system_info("k128", "v"))        # room again
+        app = self.app()
+        self.assertEqual(len(app), 128)
+        self.assertEqual(app[-1], ("k128", "v"))
+        # The u16 count holds the machine's entries plus all 128.
+        msg = decode_message(P.MSG_SYSTEM_INFO, _encode.system_info_payload())
+        self.assertEqual(msg["entries"], list(_sysinfo.entries()))
+
+    def test_non_ascii_and_long_values_on_the_wire(self):
+        svkt.set_system_info("größe", "Ünïcødé € \U0001F600")
+        svkt.set_system_info("long", "é" * 3000)
+        entries = decode_message(P.MSG_SYSTEM_INFO, _encode.system_info_payload())["entries"]
+        self.assertEqual(entries[-2], ("größe", "Ünïcødé € \U0001F600"))
+        # Cut to 4096 bytes on a code-point boundary on the wire; the stored value is whole.
+        self.assertEqual(entries[-1], ("long", "é" * 2048))
+        self.assertEqual(self.app()[-1], ("long", "é" * 3000))
+
+    def test_concurrent_setters(self):
+        def setter(n):
+            for i in range(200):
+                svkt.set_system_info("t%d" % n, str(i))
+        threads = [threading.Thread(target=setter, args=(n,)) for n in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(sorted(self.app()), sorted(("t%d" % n, "199") for n in range(8)))
 
 
 class FlowIdTests(TracerTestCase):

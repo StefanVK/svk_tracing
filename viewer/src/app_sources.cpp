@@ -379,8 +379,10 @@ void App::draw_sources_panel() {
             if (open) {
                 text_disabled_tip(nullptr, "%s  |  %s", s.info.host_name.c_str(), s.info.client_library.c_str());
                 if (const std::string sys = Timeline::system_summary(s.info); !sys.empty())
-                    text_disabled_tip("The producer's machine, as it reported it when it connected.", "%s",
-                                      sys.c_str());
+                    text_disabled_tip(
+                        "The producer's machine, then the entries its application added "
+                        "(set_system_info: version, configuration, ...).",
+                        "%s", sys.c_str());
                 text_disabled_tip(nullptr, "%s zones, %s events%s", format_count(s.zone_count()).c_str(),
                                   format_count(s.event_count()).c_str(), s.live ? ", live" : "");
                 if (s.dropped_count()) {

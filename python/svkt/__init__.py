@@ -32,6 +32,8 @@ from ._core import (  # noqa: F401 - public re-exports
     error_message, flow_begin, flow_end, flow_step, frame, instant, message, new_flow_id,
     now_ticks, plot, set_min_level, set_thread_name, traced, warn, warn_message, zone,
 )
+from . import _sysinfo
+from ._sysinfo import set_system_info  # noqa: F401
 from ._wsgi import wsgi_middleware  # noqa: F401
 from ._logging import LoggingHandler  # noqa: F401
 
@@ -39,8 +41,8 @@ __all__ = [
     "init", "shutdown", "is_active", "port", "stats", "zone", "traced", "instant", "warn",
     "error", "plot", "message", "warn_message", "error_message", "frame", "flow_begin",
     "flow_step", "flow_end", "new_flow_id", "save", "export_chrome_json", "wsgi_middleware",
-    "set_thread_name", "set_min_level", "now_ticks", "LoggingHandler", "Config", "DETAIL",
-    "NORMAL", "IMPORTANT", "CRITICAL", "INFO", "WARNING", "ERROR", "__version__",
+    "set_thread_name", "set_min_level", "set_system_info", "now_ticks", "LoggingHandler",
+    "Config", "DETAIL", "NORMAL", "IMPORTANT", "CRITICAL", "INFO", "WARNING", "ERROR", "__version__",
 ]
 
 _init_lock = threading.Lock()
@@ -179,8 +181,10 @@ def _after_fork_in_child():
     # does not exist there: tracing is off in the child until init() is called.
     # The child's copies of the parent's sockets are closed (no traffic), so a
     # long-lived child does not keep the parent's port listening.
+    # set_system_info() entries stay (process state); only their lock is renewed.
     global _init_lock
     _init_lock = threading.Lock()
+    _sysinfo._after_fork_in_child()
     tr = _core._tracer
     _core._set_tracer(None)
     srv = getattr(tr, "server", None)

@@ -442,13 +442,15 @@ bool save_chrome_json_impl(const char* path, bool exclusive, bool* created) {
     j.hex(g->instance_id);
     j.raw(",\"clock_domain_id\":");
     j.str(g->clock_domain);
-    if (!g->system_info.empty()) {  // PROTOCOL 9: the SystemInfo entries (no repeated keys here)
+    // PROTOCOL 9: the SystemInfo entries, machine then application (no repeated keys: set_system_info keeps
+    // each key once and refuses the machine's).
+    if (const auto sys = system_info_entries(*g); !sys.empty()) {
         j.raw(",\"system\":{");
-        for (size_t i = 0; i < g->system_info.size(); ++i) {
+        for (size_t i = 0; i < sys.size(); ++i) {
             if (i) j.raw(",");
-            j.str(g->system_info[i].first);
+            j.str(sys[i].first);
             j.raw(":");
-            j.str(g->system_info[i].second);
+            j.str(sys[i].second);
         }
         j.raw("}");
     }

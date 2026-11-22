@@ -26,6 +26,8 @@ TEST_CASE("C API: init, locations, zones with args/flows, events, fibers, save/e
     for (const auto& e : f.errors) FAIL_CHECK(e);
     CHECK(f.undefined_refs == 0);
     CHECK(f.hello.process == "svkt_c_test");
+    REQUIRE(!f.system_info.empty());
+    CHECK(f.system_info.back() == std::pair<std::string, std::string>("c_version", "1.0"));
 
     const Zone* z = nullptr;
     size_t inner_thread = 0, inner_fiber = 0;

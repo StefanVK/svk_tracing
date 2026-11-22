@@ -211,11 +211,14 @@ or above 16 MiB is a framing violation (`Error{Protocol}`).
 | 0x0D | Goodbye | — producer shutting down |
 | 0x0E | Error | `u32 code` (1 Busy, 2 VersionMismatch, 3 Protocol) · `str message` |
 | 0x0F | TierCoverage | `u64 source_track` · `u8 tier` · `u8 min_level` · `u64 t_first` · `u64 t_last` · `u64 discarded` — describes retained history: in [t_first, t_last] this thread's data only contains events with level ≥ min_level (`discarded` = running count of this thread's records that were offered to tier `tier` — recorded into tier 0, or demoted out of tier `tier`−1 — and dropped because their level was below its `min_level`; records ageing out of the last tier are not counted). Per thread, a tier-k range starts after the newest record that has already left tier k (retained in an older tier, or discarded on entry to one) and after the thread's records that aged out of the last tier or were otherwise lost: ranges of different tiers of one thread are disjoint, and no range covers time whose data has left the retained history. TierCoverage describes the history of one connection. A consumer that merges several connections of one instance MUST NOT join ranges of different connections across the gap between them, and detail it already received live for a time span supersedes reduced-detail coverage reported for that span by a later connection. |
-| 0x10 | SystemInfo | `u16 count` · `count` × (`str key` · `str value`) — static facts about the producer's machine (minor revision 3), see below |
+| 0x10 | SystemInfo | `u16 count` · `count` × (`str key` · `str value`) — facts about the producer's machine and entries its application added (minor revision 3), see below |
 
-**SystemInfo** describes the machine the producer runs on, once per stream: producers that send it
-send it right after `Hello` (also in files), and a consumer reads it as replacing any earlier
-SystemInfo of the stream. Values are UTF-8 text; numbers are decimal integers. A producer leaves
+**SystemInfo** describes the machine the producer runs on (the keys below) and carries entries the
+application adds under keys of its own, such as its version or configuration (C++
+`svkt::set_system_info`, Python `svkt.set_system_info`). Producers that send it send it right after
+`Hello` (also in files) and again, complete, whenever an entry changes while a consumer is
+connected; a consumer reads each SystemInfo as replacing any earlier one of the stream (an entry
+missing from the new one was removed). Application keys never use the names in the table below. Values are UTF-8 text; numbers are decimal integers. A producer leaves
 out a key it cannot determine; consumers MUST ignore unknown keys (or show them as they are),
 treat a number that does not parse as absent, and use the last value of a key that appears twice.
 Defined keys:

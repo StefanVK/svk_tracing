@@ -145,6 +145,15 @@ uint64_t now_ticks();                                // current timestamp in pro
 double ns_per_tick();                                // calibrated tick period
 uint64_t instance_id();                              // random per process run, non-zero
 
+// Adds a line to the system info the producer reports (PROTOCOL 4 SystemInfo, next to the machine's OS, CPU and
+// RAM), e.g. set_system_info("version", "2.3.1") or the configuration in use. Shown in the viewer (process tooltip,
+// Sources panel) and by `svkt info`, kept in saves and Chrome exports. May be called before init() and from any
+// thread; a key set again keeps its place and takes the new value, an empty value removes it, and a connected
+// viewer gets the change within about 100 ms. Returns false for an empty key, a key the library reports itself
+// (os, arch, cpu, logical_cpus, ram_bytes, page_size), a new key beyond 128, or when out of memory. Key and value
+// are copied (UTF-8; on the wire each is cut to 4096 bytes). Not for hot paths: it locks and allocates.
+bool set_system_info(std::string_view key, std::string_view value);
+
 struct Stats {
     uint64_t events_written, events_demoted, events_discarded, events_streamed, events_dropped_stream,
         events_dropped_no_chunk, events_dropped_reentrant;

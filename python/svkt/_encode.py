@@ -10,7 +10,7 @@ import struct
 
 from . import _proto as P
 from . import _core as C
-from ._sysinfo import system_info
+from . import _sysinfo
 
 _ZONE = struct.Struct("<BHHIIQQ")      # level depth flags loc name t_begin t_end
 _INSTANT = struct.Struct("<BHIIQ")     # level flags loc name t
@@ -56,9 +56,11 @@ def hello_payload(tr):
     return out
 
 
-def system_info_payload():
-    """SystemInfo (PROTOCOL 4): u16 count, then (str key, str value) pairs."""
-    info = system_info()
+def system_info_payload(info=None):
+    """SystemInfo (PROTOCOL 4): u16 count, then (str key, str value) pairs.
+    ``info``: the entries (default: the machine's, then the application's)."""
+    if info is None:
+        info = _sysinfo.entries()
     out = P.S_U16.pack(len(info))
     for k, v in info:
         out += P.pack_str(k)[0] + P.pack_str(v)[0]
@@ -118,6 +120,7 @@ class Encoder:
         self._pending = {}            # track -> bytearray of encoded records
         self.records = 0
         self.bad_records = 0          # records that could not be encoded (skipped)
+        self.system_info_version = None   # _sysinfo version of the last SystemInfo written
 
     # ------------------------------------------------------------------ output
     def take(self):
@@ -207,7 +210,15 @@ class Encoder:
     def hello(self):
         """Hello, then SystemInfo (PROTOCOL 3.1 / 8: right after Hello, also in files)."""
         self._msg(P.MSG_HELLO, hello_payload(self.tr))
-        self._msg(P.MSG_SYSTEM_INFO, system_info_payload())
+        self.system_info()
+
+    def system_info(self):
+        """A complete SystemInfo of the current entries (also resent live when they
+        change, PROTOCOL 4). Remembers the version it describes: the entries and
+        the version are taken together, so a change made after this is newer."""
+        version, info = _sysinfo.snapshot()
+        self._msg(P.MSG_SYSTEM_INFO, system_info_payload(info))
+        self.system_info_version = version
 
     def clock_sync(self, s):
         self._msg(P.MSG_CLOCK_SYNC, _CLOCK.pack(s[0], s[1], s[2]))

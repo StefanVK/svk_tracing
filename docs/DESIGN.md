@@ -1146,7 +1146,11 @@ The installed RAM and the core count are not metrics (constants): the SystemInfo
 (PROTOCOL 4) carries them once per connection and file, gathered at `init()`
 (`os::system_info()`: registry / RtlGetVersion / GlobalMemoryStatusEx on Windows, os-release,
 uname, /proc/cpuinfo, /proc/meminfo on Linux) and written by `WireEncoder::hello()` right after
-Hello. The viewer scales `sys.machine.mem.used MiB` to the RAM and `sys.machine.cpu %` to
+Hello. Applications add entries of their own with `svkt::set_system_info(key, value)` (version,
+configuration): a process-global `AppInfo` (mutex, never destroyed, so it works before `init()`
+and across shutdown / init) with a version counter; the server thread compares it with the
+version it last sent in its 100 ms open-zone step (one atomic load) and resends the complete
+SystemInfo after a change, which the reader takes as replacing the earlier one. The viewer scales `sys.machine.mem.used MiB` to the RAM and `sys.machine.cpu %` to
 logical CPUs × 100 (`Timeline::system_counter_ceiling`), so the plot shows how full the machine
 is; process metrics keep their own scale.
 

@@ -1350,6 +1350,10 @@ class ForkTests(TracerTestCase):
         inodes = {os.fstat(s.fileno()).st_ino for s in socks}
         registry = srv.announcer.registry_path
         self.assertTrue(os.path.exists(registry))
+        # set_system_info() entries are process state: the child keeps them (with a usable lock).
+        from svkt import _sysinfo
+        self.addCleanup(_sysinfo._reset_app_info)
+        self.assertTrue(svkt.set_system_info("role", "parent"))
 
         r, w = os.pipe()
         with warnings.catch_warnings():
@@ -1365,22 +1369,27 @@ class ForkTests(TracerTestCase):
                             left += 1
                     except OSError:
                         pass
+                kept = int(dict(_sysinfo.entries()).get("role") == "parent"
+                           and svkt.set_system_info("role", "child")
+                           and dict(_sysinfo.entries()).get("role") == "child")
                 reinit = svkt.init("svkt_child", port=0, bind_address="127.0.0.1",
                                    enable_discovery=False, install_atexit=False)
                 child_port = svkt.port()
                 svkt.shutdown()
-                os.write(w, ("%d %d %d" % (left, reinit, child_port)).encode())
+                os.write(w, ("%d %d %d %d" % (left, reinit, child_port, kept)).encode())
                 code = 0
             finally:
                 os._exit(code)
         os.close(w)
         with os.fdopen(r, "rb") as f:
-            left, reinit, child_port = (int(x) for x in f.read().split())
+            left, reinit, child_port, kept = (int(x) for x in f.read().split())
         _, status = os.waitpid(pid, 0)
         self.assertEqual(status, 0)
         self.assertEqual(left, 0, "child kept the parent's sockets open")
         self.assertEqual(reinit, 1)
         self.assertNotEqual(child_port, 0)
+        self.assertEqual(kept, 1, "child lost or could not change its SystemInfo entries")
+        self.assertEqual(dict(_sysinfo.entries()).get("role"), "parent")
         self.assertTrue(os.path.exists(registry), "child removed the parent's registry file")
         # The parent's server still answers on its connection (selector intact).
         with svkt.zone("after_fork"):

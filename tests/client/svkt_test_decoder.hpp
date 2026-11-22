@@ -143,6 +143,7 @@ struct File {
     uint8_t history_reason = 0xFF;
     Hello hello;
     bool has_system_info = false;
+    size_t system_info_count = 0;  // SystemInfo messages received (each replaces the previous one)
     std::vector<std::pair<std::string, std::string>> system_info;  // SystemInfo entries in message order
     std::vector<ClockSync> clocks;
     std::map<uint32_t, std::string> strings;
@@ -406,6 +407,7 @@ inline void decode_message(File& f, Reader& m, uint32_t size) {
             break;
         case svkt::proto::Msg::SystemInfo: {
             f.has_system_info = true;
+            ++f.system_info_count;
             f.system_info.clear();  // replaces an earlier one (PROTOCOL 4)
             const uint16_t n = m.u16();
             for (uint16_t i = 0; i < n && m.ok(); ++i) {

@@ -86,9 +86,10 @@ public:
     void pump(size_t high_water);
 
     // Periodic messages (live; the server decides the cadence).
-    void clock_sync();         // ClockSync with a fresh bracketed sample
-    void open_zones();         // OpenZone sets of tracks whose open-zone stack changed (~10 Hz)
-    void track_maintenance();  // TrackDef re-send on rename, TrackEnd for ended tracks (~1 Hz)
+    void clock_sync();              // ClockSync with a fresh bracketed sample
+    void system_info_if_changed();  // SystemInfo again when set_system_info changed it since the last one sent
+    void open_zones();              // OpenZone sets of tracks whose open-zone stack changed (~10 Hz)
+    void track_maintenance();       // TrackDef re-send on rename, TrackEnd for ended tracks (~1 Hz)
 
     // Control replies (written immediately into out()).
     void pong(uint64_t token, uint64_t consumer_ns);

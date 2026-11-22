@@ -583,6 +583,46 @@ TEST_CASE("SetStreamLevel filters this connection only") {
     wait_disconnected();
 }
 
+TEST_CASE("set_system_info: application entries follow the machine's; a change while connected is resent") {
+    REQUIRE(env().ok);
+    auto value = [](const File& x, std::string_view key) {
+        for (const auto& [k, v] : x.system_info)
+            if (k == key) return v;
+        return std::string();
+    };
+    REQUIRE(svkt::set_system_info("before_connect", "1"));
+    Consumer c;
+    REQUIRE(connect_history(c));
+    CHECK(c.f.system_info_count == 1);
+    REQUIRE(!c.f.system_info.empty());
+    CHECK(c.f.system_info.front().first == "os");  // the machine's entries first
+    CHECK(c.f.system_info.back().first == "before_connect");
+    CHECK(value(c.f, "before_connect") == "1");
+
+    REQUIRE(svkt::set_system_info("version", "2.3.1 \xC3\xA9"));
+    REQUIRE(c.pump_until([&](const File& x) { return value(x, "version") == "2.3.1 \xC3\xA9"; }, 3000));
+    CHECK(c.f.system_info_count == 2);
+    CHECK(value(c.f, "before_connect") == "1");  // complete, not just the change
+    CHECK(c.f.system_info.back().first == "version");
+    // Setting the same value again changes nothing: no resend.
+    CHECK(svkt::set_system_info("version", "2.3.1 \xC3\xA9"));
+    c.pump_for(300);
+    CHECK(c.f.system_info_count == 2);
+    // Replacing keeps the position; removing (empty value) drops the entry from the next SystemInfo.
+    REQUIRE(svkt::set_system_info("before_connect", "2"));
+    REQUIRE(c.pump_until([&](const File& x) { return value(x, "before_connect") == "2"; }, 3000));
+    CHECK(c.f.system_info.back().first == "version");
+    REQUIRE(svkt::set_system_info("version", ""));
+    REQUIRE(svkt::set_system_info("before_connect", ""));
+    REQUIRE(c.pump_until(
+        [&](const File& x) { return value(x, "version").empty() && value(x, "before_connect").empty(); }, 3000));
+    CHECK(!value(c.f, "os").empty());
+    CHECK(c.f.errors.empty());
+    c.bye();
+    c.pump_for(200);
+    wait_disconnected();
+}
+
 TEST_CASE("severity over the wire: live records keep it, warn / error pass a Critical stream level") {
     REQUIRE(env().ok);
     Consumer a;
