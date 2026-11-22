@@ -553,6 +553,16 @@ log).
 
 ## 6. Change log, newest first
 
+### 2026-11-22: viewer: thread / fiber icons are letter chips
+
+* Requested: the wave (thread) and square pulse (fiber) icons had to be decoded each
+  time. Now a small filled chip with a dark letter, T for a thread, F for a fiber or fiber group
+  (in the fiber color); a custom track gets the chip's outline without a letter. Same places as
+  before: the timeline's label column and the "Threads and fibers" list. Chosen from
+  screenshots of four variants (the old icons, an outlined letter box, solid vs dashed line,
+  the filled chip); the dashed line was dropped because it looks like the `..` of a shortened
+  fiber group name. DESIGN 4 "Label column", README.
+
 ### 2026-11-22: viewer: counter plots pinned to the top or hidden
 
 * Requested: counters and process metrics moved down and out of view as threads or

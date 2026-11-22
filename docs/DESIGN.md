@@ -1365,10 +1365,13 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   thread as a zone link; both use the slice the zone began in (`fiber_slice_at`, so also
   off screen).
   **Label column**: the track
-  names left of the timeline area. A small pictogram in front of a name says what the
-  track is (`draw_track_icon`, `timeline_util.hpp`; drawn with lines, the font has no
-  icons): a wave for a thread, a square pulse for a fiber or fiber group (it runs in
-  slices), an outlined square for a custom track; the same icons mark thread names and
+  names left of the timeline area. A small chip in front of a name says what the track is
+  (`draw_track_icon`, `timeline_util.hpp`): a filled rounded square with a dark letter, T
+  for a thread, F for a fiber or fiber group (in the fiber color), and the chip's outline
+  without a letter for a custom track. Letters because they need no learning: the first
+  icons were pictures (a wave for a thread, a square pulse for a fiber: it runs in
+  slices), and the user found they had to work out each time which was which. There is no
+  common pictogram for thread vs fiber to borrow. The same icons mark thread names and
   fiber groups in the Sources panel's "Threads and fibers" list. They matter most where
   both kinds mix: the arranged section and that list. The divider between the column
   and the area is a splitter (drag: 8 font sizes to half of the timeline; double-click:

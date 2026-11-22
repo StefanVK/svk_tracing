@@ -212,8 +212,8 @@ svkt_viewer --demo               # realtime synthetic data, no producer needed
 Timeline basics: wheel and W/S = zoom around the cursor, A/D = pan, drag = pan, right-drag / Shift+drag =
 select a range (statistics), double-click = zoom to a zone, Ctrl+drag on a process header =
 shift its time offset, *Follow live*, *All flows in view*. Drag the divider right of the track
-names to make room for long names (double-click resets it); a wave in front of a name marks a
-thread, a square pulse a fiber. *Find* (Ctrl+F) searches zone names and, with *args*, argument
+names to make room for long names (double-click resets it); a chip in front of a name marks a
+thread (T) or a fiber (F). *Find* (Ctrl+F) searches zone names and, with *args*, argument
 keys and values (`camera=left`), in the shown processes (*hidden processes*: in all). In the bottom panels every name that stands for a zone (flow
 points, related zones, Find results, the selected zone's name) marks that zone in the timeline while
 hovered; double-click shows it there without changing the selection, right-click opens the zone menu.
