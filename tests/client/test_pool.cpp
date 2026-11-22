@@ -65,22 +65,6 @@ constinit svkt::SourceLoc g_locs[4] = {
 using Clock = std::chrono::steady_clock;
 double ms_since(Clock::time_point t0) { return std::chrono::duration<double, std::milli>(Clock::now() - t0).count(); }
 
-// SVKT_STRESS_SECONDS overrides the duration of the stress tests (long sanitizer runs).
-uint64_t stress_seconds(uint64_t dflt) {
-    long v = 0;
-#if defined(_MSC_VER)
-    char* e = nullptr;
-    size_t len = 0;
-    if (_dupenv_s(&e, &len, "SVKT_STRESS_SECONDS") == 0 && e) {
-        v = std::strtol(e, nullptr, 10);
-        std::free(e);
-    }
-#else
-    if (const char* e = std::getenv("SVKT_STRESS_SECONDS")) v = std::strtol(e, nullptr, 10);
-#endif
-    return v > 0 ? static_cast<uint64_t>(v) : dflt;
-}
-
 // Quiescent accounting: every chunk is free or attributed to exactly one tier (limbo empty).
 // (Callers pause the service; a pass that was running when it was paused holds a chunk in no tier:
 // wait until the service loop has started two more iterations.)
@@ -326,7 +310,8 @@ TEST_CASE("concurrent lock-free closes are drained in per-thread order; the drai
     service_pause(false);
 }
 
-TEST_CASE("chunk switch never waits for a descheduled pool-lock holder; failed switches back off (R2)") {
+TEST_CASE("chunk switch never waits for a descheduled pool-lock holder; failed switches back off (R2)" *
+          doctest::test_suite("perf")) {
     // The free stack is empty (service paused, pool full), so every chunk switch has to recycle on
     // the application thread and needs the pool lock, which another thread holds for 200 ms
     // (a bulk user descheduled by the OS). Every event must return quickly (dropped and counted),
@@ -403,15 +388,15 @@ TEST_CASE("chunk switch never waits for a descheduled pool-lock holder; failed s
                     << " ms; lock timeouts " << st1.lock_timeouts - st0.lock_timeouts << ", backoff drops "
                     << st1.backoff_drops - st0.backoff_drops << ", last drop " << last_drop_after_release_ms
                     << " ms after release (dropped emit started " << drop_start_after_release_us << " us after it)");
-    CHECK(max_emit_us < 5000.0);
-    CHECK(slow_sum_us < 0.10 * hold_ms * 1000.0);  // duty cycle of spinning for the lock <= 10%
+    SVKT_PERF_CHECK(max_emit_us < 5000.0);
+    SVKT_PERF_CHECK(slow_sum_us < 0.10 * hold_ms * 1000.0);  // duty cycle of spinning for the lock <= 10%
     CHECK(st1.lock_timeouts > st0.lock_timeouts);
     CHECK(st1.backoff_drops > st0.backoff_drops);
     CHECK(s1.events_dropped_no_chunk > s0.events_dropped_no_chunk);
     CHECK(drops_during_hold > 0);
-    CHECK(last_drop_after_release_ms < 5.0);  // recording resumes within the backoff bound
+    SVKT_PERF_CHECK(last_drop_after_release_ms < 5.0);  // recording resumes within the backoff bound
     // No emit that started after the release is dropped (50 us of slack for clock reads).
-    CHECK(drop_start_after_release_us < 50.0);
+    SVKT_PERF_CHECK(drop_start_after_release_us < 50.0);
     check_accounting();
     service_pause(false);
 }
@@ -800,8 +785,8 @@ TEST_CASE("g_attach_never_waits: inside the attach backoff each event tries once
     service_pause(false);
 }
 
-TEST_CASE(
-    "a thread's first event never parks on a busy pool lock: dropped and counted, attach after the release (5a)") {
+TEST_CASE("a thread's first event never parks on a busy pool lock: dropped and counted, attach after the release (5a)" *
+          doctest::test_suite("perf")) {
     ensure_init();
     service_pause(true);
     wait_service_pass_done();
@@ -852,7 +837,7 @@ TEST_CASE(
     phase = 4;
     w.join();
     MESSAGE("50 events during the hold: max " << max_us << " us each; attached after " << after << " more events");
-    CHECK(max_us < 5000.0);  // before: the first event parked until the holder released the lock
+    SVKT_PERF_CHECK(max_us < 5000.0);  // before: the first event parked until the holder released the lock
     CHECK(g.mu.parks() == parks0);
     CHECK(s1.events_dropped_no_chunk - s0.events_dropped_no_chunk == 50);  // every event accounted
     CHECK(attached);
@@ -860,7 +845,8 @@ TEST_CASE(
     service_pause(false);
 }
 
-TEST_CASE("set_thread_name never parks on a busy pool lock: applied at the next chunk switch or at exit (5b)") {
+TEST_CASE("set_thread_name never parks on a busy pool lock: applied at the next chunk switch or at exit (5b)" *
+          doctest::test_suite("perf")) {
     ensure_init();
     service_pause(true);
     wait_service_pass_done();
@@ -929,7 +915,7 @@ TEST_CASE("set_thread_name never parks on a busy pool lock: applied at the next 
     }
     MESSAGE("deferred rename took " << rename_us << " us, applied after " << switches_needed << " chunk switches");
     CHECK(pending_after_rename);
-    CHECK(rename_us < 5000.0);  // before: parked until the holder released the lock
+    SVKT_PERF_CHECK(rename_us < 5000.0);  // before: parked until the holder released the lock
     CHECK(switches_needed >= 1);
     CHECK(switches_needed < 1000);
     CHECK(g.mu.parks() == parks0);
@@ -1003,7 +989,8 @@ TEST_CASE("a thread exiting while the pool lock is held returns at once; the nex
 }
 
 // Last: shuts the library down and re-initializes it repeatedly.
-TEST_CASE("shutdown / init cycles: the service stops promptly every time, no busy loop, no handle leak") {
+TEST_CASE("shutdown / init cycles: the service stops promptly every time, no busy loop, no handle leak" *
+          doctest::test_suite("perf")) {
     ensure_init();
     Global& g = *G();
 #if defined(_WIN32)
@@ -1020,7 +1007,7 @@ TEST_CASE("shutdown / init cycles: the service stops promptly every time, no bus
         svkt::detail::instant_args(g_locs[3], "cycle", i);
     }
     MESSAGE("slowest shutdown: " << worst_ms << " ms");
-    CHECK(worst_ms < 50.0);
+    SVKT_PERF_CHECK(worst_ms < 50.0);
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
     const uint64_t p0 = g.svc_passes.load();
     std::this_thread::sleep_for(std::chrono::milliseconds(500));

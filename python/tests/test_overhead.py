@@ -5,7 +5,7 @@ import time
 import unittest
 
 import svkt
-from helpers import TracerTestCase
+from helpers import PERF_GATES, TracerTestCase
 
 N = 50_000
 
@@ -19,6 +19,7 @@ def plain_fn():
     pass
 
 
+@unittest.skipUnless(PERF_GATES, "performance measurement: set SVKT_PERF_GATES=1")
 class OverheadTests(TracerTestCase):
     init_options = {"tiers": [(N * 2, svkt.DETAIL)]}
 

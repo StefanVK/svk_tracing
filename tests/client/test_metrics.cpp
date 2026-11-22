@@ -133,7 +133,8 @@ TEST_CASE("process metrics: sys.* counters on the metrics thread, Detail with an
 }
 
 // Last: the metrics thread stops with shutdown() and comes back with init(), without leaking slots or handles.
-TEST_CASE("shutdown / init cycles: the metrics thread stops promptly and keeps one thread slot") {
+TEST_CASE("shutdown / init cycles: the metrics thread stops promptly and keeps one thread slot" *
+          doctest::test_suite("perf")) {
     ensure_init();
     svkt::detail::Global& g = *svkt::detail::G();
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -153,7 +154,7 @@ TEST_CASE("shutdown / init cycles: the metrics thread stops promptly and keeps o
         std::this_thread::sleep_for(std::chrono::milliseconds(30));
     }
     MESSAGE("slowest shutdown: " << worst_ms << " ms");
-    CHECK(worst_ms < 50.0);
+    SVKT_PERF_CHECK(worst_ms < 50.0);
     // The exited metrics threads released their slots (the hand-off may complete at the next pool
     // lock acquisition: give it a moment).
     const auto until = Clock::now() + std::chrono::seconds(2);

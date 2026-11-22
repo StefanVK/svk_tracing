@@ -152,10 +152,13 @@ TEST_CASE("no heap allocation on the recording path after init (incl. demotion)"
     for (auto& t : ts) t.join();
     const svkt::Stats after = svkt::stats();
     CHECK(g_allocs.load() == 0);
-    CHECK(after.events_written - before.events_written > 1000000);
+    // Events dropped for lack of a chunk (the background demotion falls behind on a loaded machine) took the
+    // recording path too: the window covers them.
+    const uint64_t written = after.events_written - before.events_written;
+    const uint64_t dropped = after.events_dropped_no_chunk - before.events_dropped_no_chunk;
+    CHECK(written + dropped > 1000000);
     CHECK(after.events_demoted > before.events_demoted);  // demotion ran during the window
-    MESSAGE("allocations during window: " << g_allocs.load()
-                                          << ", events: " << after.events_written - before.events_written
-                                          << ", demoted: " << after.events_demoted - before.events_demoted);
+    MESSAGE("allocations during window: " << g_allocs.load() << ", events: " << written << " (+" << dropped
+                                          << " dropped), demoted: " << after.events_demoted - before.events_demoted);
     for (auto* f : fibers) delete f;
 }

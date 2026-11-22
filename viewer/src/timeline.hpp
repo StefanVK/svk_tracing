@@ -136,7 +136,10 @@ public:
     void zoom_to_zone(const reader::ZoneRef& ref, bool animate = true);
     void center_on(int64_t t, bool animate = true);
     void set_view(int64_t start, double ns_per_px);  // immediate, no animation (selftest)
-    void zoom_at(double factor, float x_px);         // factor < 1 zooms in, around x (pixels from area left)
+    // Rebuilds the layout at the next frame. Without it a view change reaches the rows (hide_idle_tracks) at the
+    // throttled rate of build_layout: a headless test that jumps the view and draws a few frames may see old rows.
+    void invalidate_layout() { layout_dirty_ = true; }
+    void zoom_at(double factor, float x_px);  // factor < 1 zooms in, around x (pixels from area left)
     // Mouse wheel zoom around x: a short animation; notches during it compound onto its target.
     void wheel_zoom(float wheel, float x_px);
     void pan_px(double dx);

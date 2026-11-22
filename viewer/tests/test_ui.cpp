@@ -1659,6 +1659,7 @@ TEST_CASE("headless UI: hide idle tracks lays out only what is in view, keeping 
     auto view = [&](int64_t a, int64_t e) {
         const Stream& s = m.stream(0);
         tl.zoom_to(s.to_timeline(a), s.to_timeline(e), false);
+        tl.invalidate_layout();  // (a layout build over 1 ms, e.g. on a loaded machine, throttles the rebuild)
         for (int i = 0; i < 3; ++i) frame(app);
     };
     const ZoneRef w1 = ref_on(3, 1200), w5 = ref_on(7, 5200), deep0 = ref_on(100, 1200, 0),
@@ -2181,6 +2182,7 @@ TEST_CASE("headless UI: the names that change the timeline when toggled (filter_
     auto view = [&](int64_t a, int64_t e) {
         const Stream& s = m.stream(0);
         tl.zoom_to(s.to_timeline(a), s.to_timeline(e), false);
+        tl.invalidate_layout();  // (a layout build over 1 ms, e.g. on a loaded machine, throttles the rebuild)
         settle();
     };
     // The relevant names, as "fiber:name" / "name", sorted like the entries.
