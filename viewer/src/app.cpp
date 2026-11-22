@@ -700,11 +700,16 @@ void App::draw_dialogs() {
                 {"Ctrl + drag process header", "adjust that process's time offset"},
                 {"Click track / process label", "collapse / expand"},
                 {"Right-click track / fiber group label",
-                 "hide that thread name / fiber group (Sources panel: "
-                 "Threads and fibers lists and filters all names)"},
+                 "pin it to the top (this thread or every thread of its name; a fiber group in this process or in "
+                 "all), or hide that thread name / fiber group (Sources panel: Threads and fibers lists and "
+                 "filters all names)"},
                 {"Right-click counter / metric label",
                  "pin it to the top in this process or in all (it stays in view while scrolling), or hide it"},
                 {"Right-click counters / metrics header", "show, hide or pin each of its plots"},
+                {"Drag a label in the pinned band", "reorder the band (also: right-click > Move up / down)"},
+                {"Pinned band: drag its bottom edge", "resize it (double-click: default height)"},
+                {"Pinned band: wheel over its labels", "scroll it when its items need more room (or its scrollbar)"},
+                {"Click \"+N pinned\" in the band", "list of all pins: go to one, unpin, reorder"},
                 {"F / L / G / Z / Esc", "fit all / follow live / all flows / zoom to range / clear"},
                 {"H", "hide idle tracks: only rows with something in the visible time range (on / off)"},
                 {"R / Shift+R", "arrange the tracks of the selection's related zones at the top / clear"},

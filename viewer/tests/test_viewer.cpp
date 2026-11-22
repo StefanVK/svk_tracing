@@ -921,20 +921,35 @@ TEST_CASE("settings file: format, parse, malformed lines, unknown keys") {
     s.lod_px = 3.5f;
     s.max_depth_shown = 7;
     // Names with the list's separator, the escape character, spaces, control characters and UTF-8.
-    s.pinned_counters = {"sys.cpu", "a,b", "100%", " queue depth ", "tab\there", "\xe6\xb8\xac\xe8\xa9\xa6"};
+    s.pinned = {"counter:sys.cpu",       "thread:a,b",       "fibers:100%",
+                "counter: queue depth ", "thread:tab\there", "counter:\xe6\xb8\xac\xe8\xa9\xa6"};
     s.hidden_counters = {"sys.mem.rss"};
+    s.pinned_band_share = 0.3f;
     TimelineSettings r;
-    CHECK(parse_prefs(format_prefs(s), r) == 13);  // every field
+    CHECK(parse_prefs(format_prefs(s), r) == 14);  // every field
     CHECK(r == s);
-    CHECK(format_prefs(s).find("pinned_counters=sys.cpu,a%2Cb,100%25,%20queue%20depth%20,tab%09here,") !=
-          std::string::npos);
+    CHECK(format_prefs(s).find("pinned=counter:sys.cpu,thread:a%2Cb,fibers:100%25,counter:%20queue%20depth%20,"
+                               "thread:tab%09here,") != std::string::npos);
+    CHECK(format_prefs(s).find("pinned_counters") == std::string::npos);  // (read only)
     // Lists: empty value = empty list; empty names and duplicates dropped; a bad escape keeps the list as it was.
     TimelineSettings l;
-    CHECK(parse_prefs("pinned_counters=x,,y,x,%41\nhidden_counters=", l) == 2);
-    CHECK(l.pinned_counters == std::vector<std::string>{"x", "y", "A"});
+    CHECK(parse_prefs("pinned=x,,y,x,%41\nhidden_counters=", l) == 2);
+    CHECK(l.pinned == std::vector<std::string>{"x", "y", "A"});
     CHECK(l.hidden_counters.empty());
-    CHECK(parse_prefs("pinned_counters=a%4\nhidden_counters=b%zz", l) == 0);
-    CHECK(l.pinned_counters == std::vector<std::string>{"x", "y", "A"});
+    CHECK(parse_prefs("pinned=a%4\nhidden_counters=b%zz", l) == 0);
+    CHECK(l.pinned == std::vector<std::string>{"x", "y", "A"});
+    // The older key of counter plots pinned in all processes: taken over into "pinned", after what it holds.
+    TimelineSettings o;
+    o.pinned = {"thread:main", "counter:queue"};
+    CHECK(parse_prefs("pinned_counters=load,queue,%41", o) == 1);
+    CHECK(o.pinned == std::vector<std::string>{"thread:main", "counter:queue", "counter:load", "counter:A"});
+    // Pin texts: kind and name (a name may hold ':'); anything else is not a pin.
+    Timeline::PinKind kind = Timeline::PinKind::Counter;
+    std::string name;
+    CHECK(Timeline::parse_pin_text("fibers:ns::run(#)", kind, name));
+    CHECK((kind == Timeline::PinKind::Fibers && name == "ns::run(#)"));
+    CHECK(Timeline::pin_text(Timeline::PinKind::Thread, "main") == "thread:main");
+    for (const char* bad : {"thread:", "main", "zone:x", ""}) CHECK(!Timeline::parse_pin_text(bad, kind, name));
 
     // CRLF, blanks, comments, spaces around '=': read. Malformed values keep the default; numbers are clamped.
     TimelineSettings d;

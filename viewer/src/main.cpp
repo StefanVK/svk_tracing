@@ -65,6 +65,7 @@ struct Options {
     bool arrange = false;           // --arrange: arrange the tracks of its related zones at the top
     std::vector<std::string> hide;  // --hide: hide thread names / fiber groups containing this text
     std::vector<std::string> pin_counters, hide_counters;  // --pin-counter / --hide-counter NAME
+    std::vector<std::string> pin_threads, pin_fibers;      // --pin-thread NAME / --pin-fibers KEY
     bool all_tracks = false;                               // --all-tracks: also lay out tracks idle in the view
     bool arrange_only = false;  // --arrange-only: --arrange, then show only the arranged tracks
     // Given on the command line: override the saved settings for this run.
@@ -115,6 +116,9 @@ void usage() {
         "     --hide TEXT            hide thread names and fiber groups containing TEXT (repeatable)\n"
         "     --pin-counter NAME     pin the counter plots named NAME to the band at the top (repeatable)\n"
         "     --hide-counter NAME    hide the counter plots named NAME (repeatable)\n"
+        "     --pin-thread NAME      pin the threads named NAME to the band at the top (repeatable)\n"
+        "     --pin-fibers KEY       pin the fiber group KEY (as its header shows it) to the band (repeatable)\n"
+        "                            (pins in the order given: counters, then threads, then fiber groups)\n"
         "     --all-tracks           also show tracks with nothing in the view (turns off 'Hide idle tracks')\n"
         "  --max-depth N             show at most N depth rows per track (0 = all)\n"
         "  --time-axis seconds|local|utc  time ruler: seconds from the origin (default) or wall clock\n"
@@ -240,6 +244,10 @@ bool parse_args(int argc, char** argv, Options& o) {
             const char* v = next(a == "--pin-counter" ? "--pin-counter" : "--hide-counter");
             if (!v) return false;
             (a == "--pin-counter" ? o.pin_counters : o.hide_counters).push_back(v);
+        } else if (a == "--pin-thread" || a == "--pin-fibers") {
+            const char* v = next(a == "--pin-thread" ? "--pin-thread" : "--pin-fibers");
+            if (!v) return false;
+            (a == "--pin-thread" ? o.pin_threads : o.pin_fibers).push_back(v);
         } else if (a == "--tab") {
             const char* v = next("--tab");
             if (!v) return false;
@@ -597,6 +605,8 @@ int run_screenshot(GLFWwindow* window, App& app, const Options& o) {
     }
     for (const std::string& c : o.pin_counters) tl.set_counter_pinned(c, true);
     for (const std::string& c : o.hide_counters) tl.set_counter_hidden(c, true);
+    for (const std::string& t : o.pin_threads) tl.set_thread_name_pinned(t, true);
+    for (const std::string& f : o.pin_fibers) tl.set_fibers_pinned(f, true);
     // Settle the layout.
     for (int i = 0; i < 2; ++i) render_frame(window, app, nullptr, nullptr, o.width, o.height);
     const int64_t first = m.timeline_first(), last = m.timeline_last();

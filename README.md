@@ -256,7 +256,10 @@ the zones preceding / following the selected one (through nesting and flow arrow
 highlights them; *arrange tracks* (R) moves their threads and fibers to the top of the
 timeline in flow order (also a thread that a flow only passes outside any zone), and *only these* (O) hides everything else while they are arranged. *Threads and fibers* in the Sources panel lists every thread name
 and fiber group with a text filter, to show or hide them one by one or all listed at once
-(right-click a track label to hide it directly). *Hide idle tracks* (H, on by default, as in
+(right-click a track label to hide it directly). Right-click a thread, fiber group or counter
+label to pin it to a band at the top of the timeline that does not scroll (one thread, every
+thread of its name, or an item in this process or in all processes); drag the labels in the
+band to put them in the order you want. *Hide idle tracks* (H, on by default, as in
 Tracy) lays out only the threads, fibers and depth rows that have something in the visible
 time range. Right-click the time ruler (or *View > Time axis*) to label it
 with the wall clock (local time or UTC) instead of seconds from the first event; hovering

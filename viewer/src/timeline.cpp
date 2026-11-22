@@ -101,6 +101,12 @@ bool Timeline::expand_fiber_group_of(uint32_t ti) {
         return true;
     }
     const GroupState::FiberGroup& fg = g.fiber_groups[it->second.group];
+    if (g.band_gen == layout_gen_ && fg.layout_band) {  // in the pinned band: only the group itself opens
+        if (fiber_group_open(g, fg)) return false;
+        g.fiber_group_open[fg.key] = true;
+        layout_dirty_ = true;
+        return true;
+    }
     if (!g.fibers_collapsed && fiber_group_open(g, fg)) return false;
     g.fibers_collapsed = false;
     g.fiber_group_open[fg.key] = true;
@@ -171,15 +177,162 @@ bool list_set(std::vector<std::string>& v, std::string_view name, bool in) {
 
 }  // namespace
 
-bool Timeline::counter_pinned(std::string_view name) const { return list_has(settings.pinned_counters, name); }
+// ---- pinned band ----
+
+std::string Timeline::pin_text(PinKind kind, std::string_view name) {
+    const char* prefix = kind == PinKind::Counter ? "counter:" : kind == PinKind::Thread ? "thread:" : "fibers:";
+    return prefix + std::string(name);
+}
+
+bool Timeline::parse_pin_text(std::string_view text, PinKind& kind, std::string& name) {
+    for (const PinKind k : {PinKind::Counter, PinKind::Thread, PinKind::Fibers}) {
+        const std::string prefix = pin_text(k, {});
+        if (text.size() > prefix.size() && text.substr(0, prefix.size()) == prefix) {
+            kind = k;
+            name = std::string(text.substr(prefix.size()));
+            return true;
+        }
+    }
+    return false;
+}
+
+size_t Timeline::find_pin(const Pin& p) const {
+    for (size_t i = 0; i < pins_.size(); ++i)
+        if (pins_[i] == p) return i;
+    return SIZE_MAX;
+}
+
+void Timeline::sync_pins() {
+    if (settings.pinned == pinned_seen_) return;
+    // settings.pinned changed from outside (loaded preferences): the pins in all processes follow it, in its order,
+    // in the places such pins had among the pins in one process (more of them at the end). Pins in one process of a
+    // name now pinned in all processes go, as when pinning it here.
+    std::vector<Pin> want;
+    for (const std::string& s : settings.pinned) {
+        Pin p;
+        if (!parse_pin_text(s, p.kind, p.name) || std::find(want.begin(), want.end(), p) != want.end()) continue;
+        want.push_back(std::move(p));
+    }
+    std::vector<Pin> out;
+    size_t k = 0;
+    for (Pin& p : pins_) {
+        if (p.stream != kNone) out.push_back(std::move(p));
+        else if (k < want.size()) out.push_back(want[k++]);
+    }
+    for (; k < want.size(); ++k) out.push_back(want[k]);
+    pins_ = std::move(out);
+    std::erase_if(pins_, [&](const Pin& p) {
+        return p.stream != kNone && std::find_if(want.begin(), want.end(), [&](const Pin& w) {
+                                        return w.kind == p.kind && w.name == p.name;
+                                    }) != want.end();
+    });
+    pinned_seen_ = settings.pinned;
+    ++pin_serial_;
+    layout_dirty_ = true;
+}
+
+void Timeline::pins_changed() {
+    settings.pinned.clear();
+    for (const Pin& p : pins_)
+        if (p.stream == kNone) settings.pinned.push_back(pin_text(p.kind, p.name));
+    pinned_seen_ = settings.pinned;
+    ++pin_serial_;
+    layout_dirty_ = true;
+}
+
+void Timeline::move_pin(size_t from, size_t to) {
+    if (from >= pins_.size() || to >= pins_.size() || from == to) return;
+    Pin p = std::move(pins_[from]);
+    pins_.erase(pins_.begin() + std::ptrdiff_t(from));
+    pins_.insert(pins_.begin() + std::ptrdiff_t(to), std::move(p));
+    pins_changed();
+}
+
+void Timeline::remove_pin(size_t index) {
+    if (index >= pins_.size()) return;
+    pins_.erase(pins_.begin() + std::ptrdiff_t(index));
+    pins_changed();
+}
+
+bool Timeline::item_in(PinKind kind, uint32_t stream, std::string_view name) const {
+    if (stream >= m_.streams().size()) return false;
+    switch (kind) {
+        case PinKind::Counter: return counter_index(stream, name) != UINT32_MAX;
+        case PinKind::Fibers:
+            if (stream < groups_.size())
+                for (const GroupState::FiberGroup& fg : groups_[stream].fiber_groups)
+                    if (fg.key == name) return true;
+            return false;
+        case PinKind::Thread:
+            for (uint32_t ti : m_.stream(stream).tracks())
+                if (!m_.track(ti).is_fiber() && track_label(ti) == name) return true;
+            return false;
+    }
+    return false;
+}
+
+void Timeline::show_pinned_name(PinKind kind, std::string_view name) {
+    if (kind == PinKind::Counter) {
+        if (list_set(settings.hidden_counters, name, false)) layout_dirty_ = true;
+    } else {
+        set_name_hidden(kind == PinKind::Fibers, name, false);
+    }
+}
+
+void Timeline::set_pinned_all(PinKind kind, std::string_view name, bool pinned) {
+    sync_pins();
+    auto in_one = [&](const Pin& p) { return p.kind == kind && p.stream != kNone && p.name == name; };
+    const Pin all{kind, kNone, kNone, std::string(name)};
+    bool changed = false;
+    if (const size_t at = find_pin(all); pinned && at == SIZE_MAX) {
+        // In the place of its first pin in one process, if it has one.
+        const auto first = std::find_if(pins_.begin(), pins_.end(), in_one);
+        pins_.insert(first, all);
+        changed = true;
+    } else if (!pinned && at != SIZE_MAX) {
+        pins_.erase(pins_.begin() + std::ptrdiff_t(at));
+        changed = true;
+    }
+    // (Pinned in all processes or in none: either way its pins in one process go.)
+    changed = std::erase_if(pins_, in_one) != 0 || changed;
+    if (pinned) show_pinned_name(kind, name);
+    if (changed) pins_changed();
+}
+
+void Timeline::set_pinned_in(PinKind kind, uint32_t stream, std::string_view name, bool pinned) {
+    sync_pins();
+    const Pin one{kind, stream, kNone, std::string(name)};
+    bool changed = false;
+    if (size_t at = find_pin(Pin{kind, kNone, kNone, std::string(name)}); at != SIZE_MAX) {
+        // From all processes to pins in one process, in its place: this one only, or each other process that has it.
+        pins_.erase(pins_.begin() + std::ptrdiff_t(at));
+        if (pinned) {
+            pins_.insert(pins_.begin() + std::ptrdiff_t(at), one);
+        } else {
+            for (uint32_t si : order_)
+                if (si != stream && item_in(kind, si, name))
+                    pins_.insert(pins_.begin() + std::ptrdiff_t(at++), Pin{kind, si, kNone, std::string(name)});
+        }
+        changed = true;
+    } else if (at = find_pin(one); pinned && at == SIZE_MAX) {
+        pins_.push_back(one);
+        changed = true;
+    } else if (!pinned && at != SIZE_MAX) {
+        pins_.erase(pins_.begin() + std::ptrdiff_t(at));
+        changed = true;
+    }
+    if (pinned) show_pinned_name(kind, name);
+    if (changed) pins_changed();
+}
+
+bool Timeline::counter_pinned(std::string_view name) const {
+    return list_has(settings.pinned, pin_text(PinKind::Counter, name));
+}
 
 bool Timeline::counter_hidden(std::string_view name) const { return list_has(settings.hidden_counters, name); }
 
 bool Timeline::counter_pinned_in(uint32_t stream, std::string_view name) const {
-    if (counter_pinned(name)) return true;
-    for (const ProcessPin& p : process_pins_)
-        if (p.stream == stream && p.name == name) return true;
-    return false;
+    return counter_pinned(name) || has_pin(Pin{PinKind::Counter, stream, kNone, std::string(name)});
 }
 
 uint32_t Timeline::counter_index(uint32_t stream, std::string_view name) const {
@@ -191,44 +344,96 @@ uint32_t Timeline::counter_index(uint32_t stream, std::string_view name) const {
 }
 
 void Timeline::set_counter_pinned(std::string_view name, bool pinned) {
-    bool changed = list_set(settings.pinned_counters, name, pinned);
-    if (pinned) changed = list_set(settings.hidden_counters, name, false) || changed;
-    // (Pinned in all processes or in none: either way its one-process pins go.)
-    changed = std::erase_if(process_pins_, [&](const ProcessPin& p) { return p.name == name; }) != 0 || changed;
-    if (changed) layout_dirty_ = true;
+    set_pinned_all(PinKind::Counter, name, pinned);
 }
 
 void Timeline::set_counter_pinned_in(uint32_t stream, std::string_view name, bool pinned) {
-    bool changed = false;
-    if (counter_pinned(name)) {
-        // From all processes to one-process pins: this one only, or each other process that has it.
-        list_set(settings.pinned_counters, name, false);
-        changed = true;
-        if (!pinned)
-            for (uint32_t si : order_)
-                if (si != stream && counter_index(si, name) != UINT32_MAX)
-                    process_pins_.push_back({si, std::string(name)});
-    }
-    const auto it = std::find_if(process_pins_.begin(), process_pins_.end(),
-                                 [&](const ProcessPin& p) { return p.stream == stream && p.name == name; });
-    if (pinned && it == process_pins_.end()) {
-        process_pins_.push_back({stream, std::string(name)});
-        changed = true;
-    } else if (!pinned && it != process_pins_.end()) {
-        process_pins_.erase(it);
-        changed = true;
-    }
-    if (pinned) changed = list_set(settings.hidden_counters, name, false) || changed;
-    if (changed) layout_dirty_ = true;
+    set_pinned_in(PinKind::Counter, stream, name, pinned);
 }
 
 void Timeline::set_counter_hidden(std::string_view name, bool hidden) {
-    bool changed = list_set(settings.hidden_counters, name, hidden);
-    if (hidden) {
-        changed = list_set(settings.pinned_counters, name, false) || changed;
-        changed = std::erase_if(process_pins_, [&](const ProcessPin& p) { return p.name == name; }) != 0 || changed;
+    sync_pins();
+    if (list_set(settings.hidden_counters, name, hidden)) layout_dirty_ = true;
+    if (hidden && std::erase_if(pins_, [&](const Pin& p) { return p.kind == PinKind::Counter && p.name == name; }))
+        pins_changed();
+}
+
+bool Timeline::fibers_pinned(std::string_view key) const {
+    return list_has(settings.pinned, pin_text(PinKind::Fibers, key));
+}
+
+bool Timeline::fibers_pinned_in(uint32_t stream, std::string_view key) const {
+    return fibers_pinned(key) || has_pin(Pin{PinKind::Fibers, stream, kNone, std::string(key)});
+}
+
+void Timeline::set_fibers_pinned(std::string_view key, bool pinned) { set_pinned_all(PinKind::Fibers, key, pinned); }
+
+void Timeline::set_fibers_pinned_in(uint32_t stream, std::string_view key, bool pinned) {
+    set_pinned_in(PinKind::Fibers, stream, key, pinned);
+}
+
+bool Timeline::thread_name_pinned(std::string_view name) const {
+    return list_has(settings.pinned, pin_text(PinKind::Thread, name));
+}
+
+bool Timeline::thread_pinned(uint32_t track) const {
+    if (track >= m_.tracks().size()) return false;
+    const std::string label = track_label(track);
+    return thread_name_pinned(label) || has_pin(Pin{PinKind::Thread, m_.track(track).stream, track, label});
+}
+
+void Timeline::set_thread_name_pinned(std::string_view name, bool pinned) {
+    set_pinned_all(PinKind::Thread, name, pinned);
+}
+
+void Timeline::set_thread_pinned(uint32_t track, bool pinned) {
+    if (track >= m_.tracks().size() || m_.track(track).is_fiber()) return;
+    sync_pins();
+    const Pin one{PinKind::Thread, m_.track(track).stream, track, track_label(track)};
+    bool changed = false;
+    if (size_t at = find_pin(Pin{PinKind::Thread, kNone, kNone, one.name}); at != SIZE_MAX) {
+        // Pinned by its name: from the name to its threads one by one, in its place (this one, or every other one).
+        pins_.erase(pins_.begin() + std::ptrdiff_t(at));
+        for (uint32_t si : order_) {
+            if (si >= m_.streams().size()) continue;
+            for (uint32_t ti : m_.stream(si).tracks()) {
+                if (m_.track(ti).is_fiber() || (ti == track) != pinned || track_label(ti) != one.name) continue;
+                pins_.insert(pins_.begin() + std::ptrdiff_t(at++), Pin{PinKind::Thread, si, ti, one.name});
+            }
+        }
+        changed = true;
+    } else if (at = find_pin(one); pinned && at == SIZE_MAX) {
+        pins_.push_back(one);
+        changed = true;
+    } else if (!pinned && at != SIZE_MAX) {
+        pins_.erase(pins_.begin() + std::ptrdiff_t(at));
+        changed = true;
     }
-    if (changed) layout_dirty_ = true;
+    if (pinned) show_pinned_name(PinKind::Thread, one.name);
+    if (changed) pins_changed();
+}
+
+bool Timeline::track_in_band(uint32_t ti) const {
+    if (ti >= m_.tracks().size()) return false;
+    if (ti < track_band_.size() && track_band_[ti]) return true;
+    const Track& t = m_.track(ti);
+    if (!t.is_fiber() || t.stream >= groups_.size() || is_arranged(ti)) return false;
+    const GroupState& g = groups_[t.stream];
+    if (g.band_gen != layout_gen_) return false;
+    const auto it = g.fiber_life.find(ti);
+    return it != g.fiber_life.end() && it->second.group < g.fiber_groups.size() &&
+           g.fiber_groups[it->second.group].layout_band;
+}
+
+std::string Timeline::pin_title(size_t pin) const {
+    if (pin >= pins_.size()) return {};
+    const Pin& p = pins_[pin];
+    std::string s = p.kind == PinKind::Counter ? "counter " : p.kind == PinKind::Fibers ? "fiber group " : "thread ";
+    if (p.kind == PinKind::Thread && p.stream == kNone) s = "threads named ";
+    s += fit_text(p.name, ImGui::GetFontSize() * 30);
+    if (p.stream == kNone) s += ", all processes";
+    else if (p.stream < m_.streams().size()) s += ", " + m_.stream(p.stream).display_name();
+    return s;
 }
 
 void Timeline::show_all_names() {
@@ -870,7 +1075,9 @@ void Timeline::ensure_groups() {
         arranged_.clear();
         track_arranged_.clear();
         ++arrange_serial_;
-        process_pins_.clear();  // (by stream index; the ones by name stay)
+        // Pins in one process go (by stream and track index); the ones by name stay.
+        if (std::erase_if(pins_, [](const Pin& p) { return p.stream != kNone; })) pins_changed();
+        track_band_.clear();
     }
     while (groups_.size() < ns) {
         order_.push_back(static_cast<uint32_t>(groups_.size()));
@@ -915,6 +1122,27 @@ bool Timeline::geom_of(uint32_t ti, TrackGeom& out) const {
     const uint32_t si = m_.track(ti).stream;
     if (si >= groups_.size()) return false;
     const GroupState& g = groups_[si];
+    auto it = g.fiber_life.find(ti);
+    // A fiber of a group in the pinned band (whether its process is collapsed or laid out at all): where draw() put
+    // the band's rows in this frame.
+    if (g.band_gen == layout_gen_ && it != g.fiber_life.end() && it->second.group < g.fiber_groups.size() &&
+        g.fiber_groups[it->second.group].layout_band) {
+        const GroupState::FiberGroup& fg = g.fiber_groups[it->second.group];
+        if (!fg.band_shown) return false;
+        out = TrackGeom{};
+        out.frame = layout_gen_;
+        if (!fg.layout_open) {
+            out.header_y = out.lanes_y = fg.y + lane_h_ * 0.5f;
+            out.collapsed = true;
+            return true;
+        }
+        const uint32_t r = it->second.row;
+        if (r >= g.band_row_y.size() || r >= g.row_lanes.size() || g.band_row_y[r] == kNoRowY) return false;
+        out.header_y = g.band_row_y[r] + lane_h_ * 0.5f;
+        out.lanes_y = g.band_row_y[r];
+        out.lanes = g.row_lanes[r];
+        return true;
+    }
     if (g.layout_gen != layout_gen_) return false;
     out = TrackGeom{};
     out.frame = layout_gen_;
@@ -923,7 +1151,6 @@ bool Timeline::geom_of(uint32_t ti, TrackGeom& out) const {
         out.collapsed = true;
         return true;
     }
-    auto it = g.fiber_life.find(ti);
     if (it == g.fiber_life.end()) return false;
     if (it->second.group < g.fiber_groups.size() &&
         (g.fiber_groups[it->second.group].layout_hidden || g.fiber_groups[it->second.group].layout_idle))
@@ -1118,11 +1345,32 @@ Timeline::ViewUse Timeline::view_use(const Track& t, int64_t l0, int64_t l1) con
     return u;
 }
 
+// ---- Selection row (hide_idle_tracks) ----
+// The selection's track is compacted to what is in view like any other, but always keeps the row of the selected
+// zone (and the depth rows above it), so that the zone is drawn there when it comes into view and anchors its flow
+// arrows (the thread loop keeps the track even when nothing of it is in view). The row follows zone_row_y: a depth
+// lane, an open zone at its depth (capped like the open-zone rows), or an overflow row. Also applied in the arranged
+// section and the pinned band.
+void Timeline::keep_selection_row(uint32_t ti, const Track& t, ViewUse& use) const {
+    if (ti != selected_.track) return;
+    if (selected_.lane >= 0) {
+        use.depth_rows = std::max(use.depth_rows, uint32_t(selected_.lane) + 1);
+    } else if (selected_.lane == ZoneRef::kOpenLane) {
+        if (const Zone* z = m_.resolve(selected_))
+            use.depth_rows = std::max(use.depth_rows, std::min(uint32_t(z->depth) + 1, depth_rows(t)));
+    } else {
+        use.overflow = true;
+    }
+}
+// ---- end selection row ----
+
 Timeline::ScrollAnchor Timeline::pick_scroll_anchor(float scroll, float view_h) const {
     // The selection's track while its header is on screen, else the first track or process header at or below the
     // top of the view.
+    // (Not a track in the pinned band: it does not scroll.)
     TrackGeom g;
-    if (selected_.valid() && geom_of(selected_.track, g) && g.header_y >= scroll && g.header_y < scroll + view_h)
+    if (selected_.valid() && !track_in_band(selected_.track) && geom_of(selected_.track, g) && g.header_y >= scroll &&
+        g.header_y < scroll + view_h)
         return ScrollAnchor{ScrollAnchor::Kind::Track, selected_.track, g.header_y};
     auto it = std::lower_bound(rows_.begin(), rows_.end(), scroll, [](const Row& r, float y) { return r.y < y; });
     for (int k = 0; it != rows_.end() && it->y < scroll + view_h && k < 256; ++it, ++k) {
@@ -1177,13 +1425,11 @@ uint64_t Timeline::layout_signature() const {
     // (and the selected zone's row on it: keep_selection_row)
     if (settings.hide_idle_tracks) mix(uint64_t(uint32_t(selected_.lane)) ^ uint64_t(selected_.begin) << 20);
     for (float f : {lane_h_, header_h_, proc_h_, frame_h_, counter_h_}) mix(uint64_t(std::lround(f * 16)));
-    // Pinned and hidden counters (a few names; settings may also change from outside, e.g. loaded preferences).
-    for (const auto* list : {&settings.pinned_counters, &settings.hidden_counters}) {
-        mix(list->size());
-        for (const std::string& n : *list) mix(std::hash<std::string>{}(n));
-    }
-    mix(process_pins_.size());
-    for (const ProcessPin& p : process_pins_) mix(std::hash<std::string>{}(p.name) ^ p.stream);
+    // Pins (build_layout takes over a change to settings.pinned first) and hidden counters (a few names; settings
+    // may also change from outside, e.g. loaded preferences).
+    mix(pin_serial_);
+    mix(settings.hidden_counters.size());
+    for (const std::string& n : settings.hidden_counters) mix(std::hash<std::string>{}(n));
     return h;
 }
 
@@ -1193,6 +1439,7 @@ void Timeline::build_layout() {
     // while that is cheap, and otherwise at most every max(100 ms, 20 x its cost) so that live data (new tracks,
     // deeper lanes) shows up shortly while idle frames stay cheap.
     const uint64_t now = monotonic_ns();
+    sync_pins();
     const uint64_t sig = layout_signature();
     const bool forced = layout_dirty_ || sig != layout_sig_ || rows_.empty();
     // (Fiber packing and track classification only advance here too, so the rows always match them.)
@@ -1206,24 +1453,18 @@ void Timeline::build_layout() {
     update_track_filter();
     track_relevant_.assign(m_.tracks().size(), 0);  // filter_relevance
     rows_.clear();
-    // Pinned band: per pinned name (in pin order), its plot in each shown process (in process order), whether the
-    // process is collapsed or not and also while the arranged section has the focus. draw() sizes the rows.
-    pinned_rows_.clear();
-    for (const std::string& name : settings.pinned_counters) {
-        if (counter_hidden(name)) continue;  // (only from a hand-edited settings file: hidden wins)
-        for (uint32_t si : order_) {
-            if (si >= m_.streams().size() || si >= groups_.size() || !groups_[si].visible) continue;
-            const auto& cs = m_.stream(si).counters();
-            for (uint32_t i = 0; i < cs.size(); ++i)
-                if (m_.str(cs[i].name) == name) pinned_rows_.push_back(Row{RowType::Counter, 0, 0, si, i, 1, 0});
-        }
+    // Track classification and fiber packing of the shown processes, before anything is laid out: the band takes
+    // threads and fiber groups out of their processes (a process that is collapsed is packed only for the band).
+    bool fiber_pins = false;
+    for (const Pin& p : pins_) fiber_pins = fiber_pins || p.kind == PinKind::Fibers;
+    for (uint32_t si : order_) {
+        if (si >= m_.streams().size() || si >= groups_.size() || !groups_[si].visible) continue;
+        GroupState& g = groups_[si];
+        classify_tracks(si, g);
+        if (!g.collapsed || fiber_pins) pack_fibers(si, g);
+        mark_band_groups(si, g);
     }
-    // Then those pinned in one process, in pin order.
-    for (const ProcessPin& p : process_pins_) {
-        if (counter_hidden(p.name) || p.stream >= groups_.size() || !groups_[p.stream].visible) continue;
-        if (const uint32_t i = counter_index(p.stream, p.name); i != UINT32_MAX)
-            pinned_rows_.push_back(Row{RowType::Counter, 0, 0, p.stream, i, 1, 0});
-    }
+    build_band();
     float y = 0;
     const float gap = std::round(lane_h_ * 0.3f);
     // A track as a header row and one row holding all its lanes (depth lanes, then the overflow rows), of which only
@@ -1266,29 +1507,11 @@ void Timeline::build_layout() {
         rows_.push_back(Row{RowType::Gap, y, 3, si, ti, 0, 0});
         y += 3;
     };
-    // ---- Selection row (hide_idle_tracks) ----
-    // The selection's track is compacted to what is in view like any other, but always keeps the row of the selected
-    // zone (and the depth rows above it), so that the zone is drawn there when it comes into view and anchors its
-    // flow arrows (the thread loop keeps the track even when nothing of it is in view). The row follows zone_row_y: a
-    // depth lane, an open zone at its depth (capped like the open-zone rows), or an overflow row. Also applied in
-    // the arranged section.
-    auto keep_selection_row = [&](uint32_t ti, const Track& t, ViewUse& use) {
-        if (ti != selected_.track) return;
-        if (selected_.lane >= 0) {
-            use.depth_rows = std::max(use.depth_rows, uint32_t(selected_.lane) + 1);
-        } else if (selected_.lane == ZoneRef::kOpenLane) {
-            if (const Zone* z = m_.resolve(selected_))
-                use.depth_rows = std::max(use.depth_rows, std::min(uint32_t(z->depth) + 1, depth_rows(t)));
-        } else {
-            use.overflow = true;
-        }
-    };
-    // ---- end selection row ----
     // Arranged section: the tracks of the related zones in flow order (hidden processes and names stay hidden).
     if (!arranged_.empty()) {
         const size_t hdr = rows_.size();
         for (uint32_t ti : arranged_) {
-            if (ti >= m_.tracks().size()) continue;
+            if (ti >= m_.tracks().size() || track_band_[ti]) continue;  // (pinned: in the band)
             const uint32_t si = m_.track(ti).stream;
             if (si >= groups_.size() || !groups_[si].visible) continue;
             track_relevant_[ti] = 1;
@@ -1325,8 +1548,7 @@ void Timeline::build_layout() {
         const float proc_y = y;
         rows_.push_back(Row{RowType::ProcHeader, y, proc_h_, si, 0, 0, 0});
         y += proc_h_;
-        classify_tracks(si, g);
-        g.layout_gen = layout_gen_;
+        g.layout_gen = layout_gen_;  // (classified and packed above)
         g.layout_collapsed = g.collapsed;
         g.layout_fibers_collapsed = false;
         g.row_y.clear();
@@ -1344,11 +1566,12 @@ void Timeline::build_layout() {
         }
         int64_t l0 = 0, l1 = 0;
         local_view(si, l0, l1);
-        // Thread (and custom) tracks, except those in the arranged section. Idle ones (hide_idle_tracks) are left
-        // out, except the selection's track; tracks without any data follow show_empty_tracks.
+        // Thread (and custom) tracks, except those in the arranged section or the pinned band. Idle ones
+        // (hide_idle_tracks) are left out, except the selection's track; tracks without any data follow
+        // show_empty_tracks.
         for (uint32_t ti : g.thread_tracks) {
             const Track& t = m_.track(ti);
-            if (t.is_fiber() || is_arranged(ti)) continue;
+            if (t.is_fiber() || is_arranged(ti) || track_band_[ti]) continue;
             const bool has_data = track_has_data(t);
             const bool filtered = track_filtered(ti);
             if (!settings.show_empty_tracks && !has_data) {
@@ -1378,29 +1601,14 @@ void Timeline::build_layout() {
         // fibers leave a gap in their row). Groups hidden by the filter are left out, and the whole section when
         // all are.
         // With hide_idle_tracks only fiber rows holding a fiber alive in view (or the selection) are laid out, and
-        // only groups having such a row.
-        pack_fibers(si, g);
+        // only groups having such a row. Groups in the pinned band are not in their process.
         std::vector<uint8_t> row_active;
-        if (idle) {
-            row_active.assign(g.fiber_rows.size(), 0);
-            for (size_t r = 0; r < g.fiber_rows.size(); ++r) {
-                // Fibers of a row do not overlap and are sorted by begin: the first one ending at or after l0 decides.
-                const auto& row = g.fiber_rows[r];
-                const auto& pend = g.row_prefix_end[r];
-                const size_t i = size_t(std::lower_bound(pend.begin(), pend.end(), l0) - pend.begin());
-                if (i >= row.size()) continue;
-                auto it = g.fiber_life.find(row[i]);
-                row_active[r] = it != g.fiber_life.end() && it->second.first <= l1 ? 1 : 0;
-            }
-            if (selected_.valid() && selected_.track < m_.tracks().size() && m_.track(selected_.track).stream == si) {
-                auto it = g.fiber_life.find(selected_.track);
-                if (it != g.fiber_life.end() && it->second.row < row_active.size()) row_active[it->second.row] = 1;
-            }
-        }
+        if (idle) active_fiber_rows(si, g, row_active);
         size_t shown_groups = 0;
         for (GroupState::FiberGroup& fg : g.fiber_groups) {
             fg.layout_hidden = name_hidden(true, fg.key);
             fg.layout_idle = false;
+            if (fg.layout_band) continue;
             if (idle) {
                 fg.layout_idle = true;
                 for (uint32_t r = fg.first_row; r < fg.first_row + fg.rows && r < row_active.size(); ++r)
@@ -1419,6 +1627,7 @@ void Timeline::build_layout() {
                 g.row_y.assign(g.fiber_rows.size(), -1.0f);
                 for (uint32_t gi = 0; gi < g.fiber_groups.size(); ++gi) {
                     GroupState::FiberGroup& fg = g.fiber_groups[gi];
+                    if (fg.layout_band) continue;  // (laid out by build_band)
                     if (fg.layout_hidden || fg.layout_idle) {
                         fg.layout_open = false;
                         continue;
@@ -1463,6 +1672,158 @@ void Timeline::build_layout() {
     layout_cost_ns_ = monotonic_ns() - now;
 }
 
+void Timeline::mark_band_groups(uint32_t si, GroupState& g) {
+    g.band_gen = layout_gen_;
+    bool any = false;
+    for (GroupState::FiberGroup& fg : g.fiber_groups) {
+        // (Pinning shows a hidden group again; hiding it later wins.)
+        fg.layout_band = !name_hidden(true, fg.key) && fibers_pinned_in(si, fg.key);
+        fg.band_shown = false;
+        any = any || fg.layout_band;
+    }
+    g.band_row_y.assign(any ? g.fiber_rows.size() : 0, kNoRowY);
+}
+
+void Timeline::active_fiber_rows(uint32_t si, const GroupState& g, std::vector<uint8_t>& out) const {
+    const int64_t off = m_.stream(si).display_offset();
+    const int64_t l0 = sat_sub(start_, off), l1 = sat_sub(view_end(), off);
+    out.assign(g.fiber_rows.size(), 0);
+    for (size_t r = 0; r < g.fiber_rows.size(); ++r) {
+        // Fibers of a row do not overlap and are sorted by begin: the first one ending at or after l0 decides.
+        const auto& row = g.fiber_rows[r];
+        const auto& pend = g.row_prefix_end[r];
+        const size_t i = size_t(std::lower_bound(pend.begin(), pend.end(), l0) - pend.begin());
+        if (i >= row.size()) continue;
+        auto it = g.fiber_life.find(row[i]);
+        out[r] = it != g.fiber_life.end() && it->second.first <= l1 ? 1 : 0;
+    }
+    if (selected_.valid() && selected_.track < m_.tracks().size() && m_.track(selected_.track).stream == si) {
+        auto it = g.fiber_life.find(selected_.track);
+        if (it != g.fiber_life.end() && it->second.row < out.size()) out[it->second.row] = 1;
+    }
+}
+
+void Timeline::build_band() {
+    // Per pin (in band order), what it stands for in each shown process (in process order), whether the process is
+    // collapsed or not and also while the arranged section has the focus; an item pinned twice (a thread by its
+    // name and on its own) is shown once, at its first pin. Hidden names stay hidden.
+    pinned_rows_.clear();
+    band_items_.clear();
+    track_band_.assign(m_.tracks().size(), 0);
+    const bool idle = settings.hide_idle_tracks;
+    std::vector<uint8_t> row_active;
+    auto begin_item = [&](uint32_t si) {
+        BandItem it;
+        it.first_row = static_cast<uint32_t>(pinned_rows_.size());
+        it.stream = si;
+        return it;
+    };
+    auto end_item = [&](BandItem& it, float h) {
+        it.rows = static_cast<uint32_t>(pinned_rows_.size()) - it.first_row;
+        it.h = h;
+        band_items_.push_back(it);
+    };
+    // A thread: its header and its rows (depth rows, then overflow rows), with hide_idle_tracks those in view as in
+    // its process (it stays when idle, as in the arranged section). TrackGeom positions are set by draw() for the
+    // band's place on screen.
+    auto add_thread = [&](uint32_t si, uint32_t ti, uint32_t pi) {
+        if (ti >= m_.tracks().size() || track_band_[ti]) return;
+        const Track& t = m_.track(ti);
+        if (t.is_fiber() || t.stream != si || track_filtered(ti)) return;
+        if (!settings.show_empty_tracks && !track_has_data(t)) return;
+        track_band_[ti] = 1;
+        track_relevant_[ti] = 1;
+        BandItem it = begin_item(si);
+        it.track = ti;
+        TrackGeom& tg = geom_[ti];
+        tg.frame = layout_gen_;
+        pinned_rows_.push_back(Row{RowType::TrackHeader, 0, header_h_, si, ti, kBandLane, pi});
+        float y = header_h_;
+        tg.collapsed = track_collapsed_[ti] != 0;
+        tg.lanes = tg.overflow = 0;
+        if (!tg.collapsed) {
+            ViewUse use;
+            if (idle) {
+                const int64_t off = m_.stream(si).display_offset();
+                use = view_use(t, sat_sub(start_, off), sat_sub(view_end(), off));
+                keep_selection_row(ti, t, use);
+            }
+            tg.lanes = idle ? std::min(depth_rows(t), use.depth_rows) : depth_rows(t);
+            tg.overflow = settings.max_depth_shown > 0 || (idle && !use.overflow)
+                              ? 0
+                              : static_cast<uint32_t>(t.overflow_lanes().size());
+            if (const uint32_t n = tg.lanes + tg.overflow; n > 0) {
+                pinned_rows_.push_back(Row{RowType::Lanes, y, lane_h_ * float(n), si, ti, int32_t(tg.lanes), n});
+                y += lane_h_ * float(n);
+            }
+        }
+        pinned_rows_.push_back(Row{RowType::Gap, y, 3, si, ti, 0, 0});
+        end_item(it, y + 3);
+    };
+    // A fiber group: its header (alive-count strip) and, expanded, its rows as in the process.
+    auto add_group = [&](uint32_t si, GroupState& g, uint32_t gi, uint32_t pi) {
+        GroupState::FiberGroup& fg = g.fiber_groups[gi];
+        fg.layout_open = fiber_group_open(g, fg);
+        fg.layout_hidden = fg.layout_idle = false;
+        BandItem it = begin_item(si);
+        it.group = gi;
+        pinned_rows_.push_back(Row{RowType::FiberGroup, 0, lane_h_, si, gi, kBandLane, pi});
+        float y = lane_h_;
+        if (fg.layout_open) {
+            if (idle) active_fiber_rows(si, g, row_active);
+            for (uint32_t r = fg.first_row; r < fg.first_row + fg.rows && r < g.fiber_rows.size(); ++r) {
+                if (idle && !row_active[r]) continue;
+                const float h = lane_h_ * float(g.row_lanes[r]);
+                pinned_rows_.push_back(Row{RowType::FiberRow, y, h, si, r, kBandLane, pi});
+                y += h;
+            }
+        }
+        pinned_rows_.push_back(Row{RowType::Gap, y, 3, si, 0, 0, 0});
+        end_item(it, y + 3);
+    };
+    std::vector<std::pair<uint32_t, uint32_t>> groups_added;  // (stream, group)
+    for (uint32_t pi = 0; pi < pins_.size(); ++pi) {
+        const Pin& p = pins_[pi];
+        if (p.kind == PinKind::Counter && counter_hidden(p.name)) continue;
+        for (uint32_t si : order_) {
+            if (si >= m_.streams().size() || si >= groups_.size() || !groups_[si].visible) continue;
+            if (p.stream != kNone && p.stream != si) continue;
+            GroupState& g = groups_[si];
+            switch (p.kind) {
+                case PinKind::Counter: {
+                    const auto& cs = m_.stream(si).counters();
+                    for (uint32_t i = 0; i < cs.size(); ++i) {
+                        if (m_.str(cs[i].name) != p.name) continue;
+                        BandItem it = begin_item(si);
+                        it.counter = true;
+                        pinned_rows_.push_back(Row{RowType::Counter, 0, 0, si, i, kBandLane, pi});
+                        end_item(it, 0);
+                    }
+                    break;
+                }
+                case PinKind::Thread:
+                    if (p.track != kNone) {
+                        add_thread(si, p.track, pi);
+                    } else {
+                        for (uint32_t ti : g.thread_tracks)
+                            if (!track_band_[ti] && !m_.track(ti).is_fiber() && track_label(ti) == p.name)
+                                add_thread(si, ti, pi);
+                    }
+                    break;
+                case PinKind::Fibers:
+                    for (uint32_t gi = 0; gi < g.fiber_groups.size(); ++gi) {
+                        if (!g.fiber_groups[gi].layout_band || g.fiber_groups[gi].key != p.name) continue;
+                        const std::pair<uint32_t, uint32_t> key{si, gi};
+                        if (std::find(groups_added.begin(), groups_added.end(), key) != groups_added.end()) continue;
+                        groups_added.push_back(key);
+                        add_group(si, g, gi, pi);
+                    }
+                    break;
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Input
 // ---------------------------------------------------------------------------------------------------------------
@@ -1472,9 +1833,15 @@ void Timeline::handle_input(const ImVec2& amin, const ImVec2& amax, bool hovered
     const bool in_area = hovered && mp.x >= amin.x && mp.x < amax.x && mp.y >= amin.y && mp.y < amax.y;
     const bool in_labels = hovered && mp.x < amin.x && mp.y >= amin.y && mp.y < amax.y;
 
-    // Wheel: zoom around the cursor; Shift/Ctrl+wheel or wheel over the labels scrolls vertically.
+    // Wheel: zoom around the cursor; Shift/Ctrl+wheel or wheel over the labels scrolls vertically: the pinned band
+    // on its own while the mouse is over it and it scrolls (also the wheel over its scrollbar), else the rows.
+    const bool over_band = mp.y >= band_y0_screen_ && mp.y < band_y1_screen_;
     if ((in_area || in_labels) && io.MouseWheel != 0.0f) {
-        if (in_labels || io.KeyShift || io.KeyCtrl) {
+        if (over_band && band_content_h_ > band_view_h_ &&
+            (in_labels || io.KeyShift || io.KeyCtrl || band_bar_active_ || band_ui_hot_)) {
+            band_scroll_ =
+                std::clamp(band_scroll_ - io.MouseWheel * lane_h_ * 3.0f, 0.0f, band_content_h_ - band_view_h_);
+        } else if (in_labels || io.KeyShift || io.KeyCtrl) {
             ImGui::SetScrollY(std::max(0.0f, ImGui::GetScrollY() - io.MouseWheel * lane_h_ * 3.0f));
         } else {
             wheel_zoom(io.MouseWheel, mp.x - area_x0_);
@@ -1482,7 +1849,7 @@ void Timeline::handle_input(const ImVec2& amin, const ImVec2& amax, bool hovered
     }
     if (in_area && io.MouseWheelH != 0.0f) pan_px(double(io.MouseWheelH) * 40.0);
 
-    if (drag_button_ < 0 && in_area) {
+    if (drag_button_ < 0 && in_area && !band_ui_hot_) {  // (not on the band's edge or scrollbar)
         for (int b = 0; b < 3; ++b) {
             if (!ImGui::IsMouseClicked(b)) continue;
             drag_button_ = b;
