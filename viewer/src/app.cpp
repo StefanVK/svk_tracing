@@ -45,6 +45,9 @@ constexpr const char* kAllFlowsHelp =
 constexpr const char* kHideIdleHelp =
     "Show only threads, fibers and depth rows with something in the visible time range (H).\n"
     "The selected zone's track and arranged tracks stay.";
+constexpr const char* kMsgWindowHelp =
+    "A movable window with the log messages of the selected time range,\n"
+    "or while there is none, of the time the timeline shows (M).";
 constexpr const char* kNoRangeHelp = "No time range selected: right-drag or Shift+drag in the timeline to select one.";
 constexpr const char* kNextProblemHelp =
     "Go to the next warning or error (E): after the selected zone or problem, else from the start of the view.\n"
@@ -304,6 +307,7 @@ void App::frame() {
     draw_status_bar();
     ImGui::End();
 
+    draw_message_window();
     update_jobs();
     draw_dialogs();
     if (show_metrics_) ImGui::ShowMetricsWindow(&show_metrics_);
@@ -346,6 +350,7 @@ void App::handle_shortcuts() {
     if (ImGui::IsKeyPressed(ImGuiKey_G, false)) tl.settings.all_flows_in_view = !tl.settings.all_flows_in_view;
     if (ImGui::IsKeyPressed(ImGuiKey_N, false)) tl.settings.flow_labels = !tl.settings.flow_labels;
     if (ImGui::IsKeyPressed(ImGuiKey_H, false)) tl.settings.hide_idle_tracks = !tl.settings.hide_idle_tracks;
+    if (ImGui::IsKeyPressed(ImGuiKey_M, false)) show_msg_window_ = !show_msg_window_;
     if (ImGui::IsKeyPressed(ImGuiKey_O, false)) tl.set_arrange_focus(!tl.arrange_focus());
     if (ImGui::IsKeyPressed(ImGuiKey_R, false)) {
         if (io.KeyShift) tl.clear_arrangement();
@@ -439,6 +444,10 @@ void App::draw_menu_bar() {
         ImGui::SetItemTooltip("%s", kHideIdleHelp);
         ImGui::MenuItem("Show empty tracks", nullptr, &tl.settings.show_empty_tracks);
         ImGui::SetItemTooltip("Also show threads and fibers that have recorded nothing (yet).");
+        ImGui::MenuItem("Sticky process headers", nullptr, &tl.settings.sticky_process_headers);
+        ImGui::SetItemTooltip(
+            "A process's header bar (its name and message markers) stays at the top of the tracks\n"
+            "while its threads are scrolled past, until the next process's header comes up.");
         if (ImGui::BeginMenu("Time axis")) {
             if (ImGui::MenuItem("Seconds from origin", nullptr, tl.settings.time_axis == TimeAxis::Relative))
                 tl.settings.time_axis = TimeAxis::Relative;
@@ -451,6 +460,8 @@ void App::draw_menu_bar() {
         ImGui::Separator();
         ImGui::MenuItem("Sources panel", nullptr, &show_sources_);
         ImGui::MenuItem("Details panel", nullptr, &show_bottom_);
+        ImGui::MenuItem("Messages in view window", "M", &show_msg_window_);
+        ImGui::SetItemTooltip("%s", kMsgWindowHelp);
         if (ImGui::BeginMenu("Processes")) {
             for (uint32_t si : tl.stream_order()) {
                 if (si >= model_.streams().size()) continue;
@@ -517,6 +528,9 @@ void App::draw_toolbar() {
                                     ? "Remove the selected time range (Esc clears the range and the selection)."
                                     : kNoRangeHelp);
     ImGui::EndDisabled();
+    ImGui::SameLine();
+    ImGui::Checkbox("Messages window", &show_msg_window_);
+    ImGui::SetItemTooltip("%s", kMsgWindowHelp);
     draw_problem_toolbar();
     // Hidden thread names / fiber groups (Threads and fibers panel): never hidden without a visible hint.
     if (const size_t hidden = tl.hidden_name_count()) {
@@ -712,7 +726,7 @@ void App::update_jobs() {
         find_.start(model_, find_.query(), find_.exact(), find_.fiber_slices(), find_.keep(), find_.args(),
                     find_skip_streams(), find_.min_severity());
     if (find_.running()) find_.advance(model_, 3.0);
-    if (msgs_visible_ || msgs_.building()) {
+    if (msgs_visible_ || show_msg_window_ || msgs_.building()) {
         msgs_.set_filter(msg_filter_, static_cast<uint8_t>(msg_level_), static_cast<proto::Severity>(msg_severity_));
         msgs_.update(model_, 2.0);
     }
@@ -798,6 +812,7 @@ void App::draw_dialogs() {
                 {"Click \"+N pinned\" in the band", "list of all pins: go to one, unpin, reorder"},
                 {"F / L / G / Z / Esc", "fit all / follow live / all flows / zoom to range / clear"},
                 {"H", "hide idle tracks: only rows with something in the visible time range (on / off)"},
+                {"M", "messages window: the log messages of the selected range, else of the visible time (on / off)"},
                 {"R / Shift+R", "arrange the tracks of the selection's related zones at the top / clear"},
                 {"O", "only the arranged tracks: hide everything else while tracks are arranged (on / off)"},
                 {"E / Shift+E",

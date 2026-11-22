@@ -1195,24 +1195,37 @@ void App::draw_messages_panel() {
     ImGui::SameLine();
     ImGui::TextDisabled("%s of %s messages%s", format_count(msgs_.rows().size()).c_str(),
                         format_count(msgs_.total_messages()).c_str(), msgs_.building() ? " (updating)" : "");
+    draw_message_table("##msgs", 0, msgs_.rows().size(), msg_autoscroll_);
+}
+
+void App::draw_message_table(const char* id, size_t begin, size_t end, bool autoscroll) {
+    const float fs = ImGui::GetFontSize();
     const auto& rows = msgs_.rows();
-    if (ImGui::BeginTable("##msgs", 4,
+    end = std::min(end, rows.size());
+    begin = std::min(begin, end);
+    // Times as the time axis shows them (View > Time axis). The table's ID differs per form, so that each gets the
+    // initial width of its time column.
+    const bool wall = timeline_.settings.time_axis != TimeAxis::Relative;
+    ImGui::PushID(wall ? "wall" : "rel");
+    if (ImGui::BeginTable(id, 4,
                           ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable |
                               ImGuiTableFlags_BordersInnerV)) {
         ImGui::TableSetupScrollFreeze(0, 1);
-        ImGui::TableSetupColumn("Time", ImGuiTableColumnFlags_WidthFixed, fs * 8);
+        ImGui::TableSetupColumn("Time", ImGuiTableColumnFlags_WidthFixed, fs * (wall ? 8.5f : 8.0f));
         ImGui::TableSetupColumn("Process / thread", ImGuiTableColumnFlags_WidthFixed, fs * 13);
         ImGui::TableSetupColumn("Level", ImGuiTableColumnFlags_WidthFixed, fs * 7);
         ImGui::TableSetupColumn("Message", ImGuiTableColumnFlags_WidthStretch);
-        headers_row(
-            {"Time from the origin (hover a time for its wall clock).\n"
-             "Click a row to show that moment in the timeline.",
-             nullptr, nullptr, nullptr});
+        headers_row({wall ? "Wall clock time of day, as on the time axis (View > Time axis); hover a time for its date "
+                            "and its time from the origin.\nClick a row to show that moment in the timeline."
+                          : "Time from the origin, as on the time axis (View > Time axis); hover a time for its wall "
+                            "clock.\nClick a row to show that moment in the timeline.",
+                     nullptr, nullptr, nullptr});
         ImGuiListClipper clip;
-        clip.Begin(static_cast<int>(rows.size()));
+        clip.Begin(static_cast<int>(end - begin));
         while (clip.Step()) {
-            for (int i = clip.DisplayStart; i < clip.DisplayEnd; ++i) {
-                const MessageRow& r = rows[size_t(i)];
+            for (int k = clip.DisplayStart; k < clip.DisplayEnd; ++k) {
+                const size_t i = begin + size_t(k);
+                const MessageRow& r = rows[i];
                 const LogMessage* mp = MessageIndex::resolve(model_, r);
                 ImGui::TableNextRow();
                 ImGui::TableNextColumn();
@@ -1223,8 +1236,8 @@ void App::draw_messages_panel() {
                 const Stream& s = model_.stream(r.stream);
                 const LogMessage& m = *mp;
                 const int64_t t_tl = s.to_timeline(m.t);  // current alignment, not the one at indexing time
-                ImGui::PushID(i);
-                if (ImGui::Selectable(format_timestamp(sat_sub(t_tl, timeline_.origin())).c_str(), false,
+                ImGui::PushID(static_cast<int>(i));
+                if (ImGui::Selectable(timeline_.time_label(r.stream, t_tl).c_str(), false,
                                       ImGuiSelectableFlags_SpanAllColumns)) {
                     timeline_.center_on(t_tl, true);
                     timeline_.flash_time(t_tl);
@@ -1234,7 +1247,7 @@ void App::draw_messages_panel() {
                 // message that is cut off.
                 const bool row_hovered = ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip);
                 const bool time_hovered = row_hovered && ImGui::TableGetHoveredColumn() == 0;
-                time_tooltip(time_hovered, timeline_, r.stream, t_tl, 6);
+                if (time_hovered) ImGui::SetTooltip("%s", timeline_.time_label_tip(r.stream, t_tl).c_str());
                 ImGui::PopID();
                 // Warnings and errors: the row tinted, "warning" / "error" after the level and the text in their
                 // colour.
@@ -1273,10 +1286,58 @@ void App::draw_messages_panel() {
                 }
             }
         }
-        if (msg_autoscroll_ && timeline_.follow_live && ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - fs * 3)
+        if (autoscroll && timeline_.follow_live && ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - fs * 3)
             ImGui::SetScrollHereY(1.0f);
         ImGui::EndTable();
     }
+    ImGui::PopID();
+}
+
+void App::draw_message_window() {
+    if (!show_msg_window_) return;
+    const float fs = ImGui::GetFontSize();
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowSize(ImVec2(fs * 46, fs * 16), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x - fs * 1.5f, vp->WorkPos.y + fs * 5),
+                            ImGuiCond_FirstUseEver, ImVec2(1, 0));
+    ImGui::SetNextWindowBgAlpha(0.94f);
+    if (!ImGui::Begin("Messages in view###msg_window", &show_msg_window_, ImGuiWindowFlags_NoCollapse)) {
+        ImGui::End();
+        return;
+    }
+    // The time span: the selected range, else what the timeline shows.
+    const Timeline& tl = timeline_;
+    const bool range = tl.has_range();
+    const int64_t t0 = range ? tl.range_begin() : tl.view_begin(), t1 = range ? tl.range_end() : tl.view_end();
+    const auto& rows = msgs_.rows();
+    const auto by_time = [](const MessageRow& r, int64_t t) { return r.t_tl < t; };
+    const size_t begin = size_t(std::lower_bound(rows.begin(), rows.end(), t0, by_time) - rows.begin());
+    const size_t end =
+        size_t(std::lower_bound(rows.begin() + ptrdiff_t(begin), rows.end(), sat_add(t1, 1), by_time) - rows.begin());
+    ImGui::SetNextItemWidth(fs * 10);
+    ImGui::InputTextWithHint("##mw_filter", "filter text", msg_filter_, sizeof(msg_filter_));
+    ImGui::SetItemTooltip(
+        "Show only messages containing this text (case-insensitive).\nShared with the Messages tab, "
+        "as its level and severity filters are.");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(fs * 9.5f);
+    ImGui::Combo("##mw_sev", &msg_severity_, "any severity\0warnings + errors\0errors only\0");
+    ImGui::SetItemTooltip("Only messages the program marked as warnings or errors (shared with the Messages tab).");
+    ImGui::SameLine();
+    ImGui::TextDisabled("%s in the %s%s", format_count(end - begin).c_str(), range ? "selected range" : "visible time",
+                        msgs_.building() ? " (updating)" : "");
+    ImGui::SetItemTooltip(
+        "Messages of all processes between %s and %s: the selected time range,\nor while there is none, the time the "
+        "timeline shows (follows zooming and panning).\nFilters as in the Messages tab (also its minimum level).",
+        tl.time_label(kNone, t0).c_str(), tl.time_label(kNone, t1).c_str());
+    if (begin == end) {
+        ImGui::TextDisabled("%s", msgs_.building() && rows.empty() ? "Indexing messages..."
+                                  : range                          ? "No messages in the selected range."
+                                                                   : "No messages in view.");
+    } else {
+        draw_message_table("##mw_table", begin, end, true);
+    }
+    ImGui::End();
 }
 
 // ---------------------------------------------------------------------------------------------------------------
