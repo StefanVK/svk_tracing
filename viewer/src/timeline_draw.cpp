@@ -11,6 +11,7 @@
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <unordered_set>
 
@@ -74,6 +75,17 @@ void caution_band(ImDrawList* dl, float x0, float x1, float y0, float y1, uint32
         dl->AddQuadFilled(ImVec2(x, y1), ImVec2(x + w, y1), ImVec2(x + w + h, y0), ImVec2(x + h, y0), col);
     dl->PopClipRect();
 }
+
+constexpr uint32_t kBandEdgeRgb = 0x5a8fe0;  // the pinned band's bottom edge (and its "+N pinned" badge)
+
+// Tooltips of the "Pin to top" menu entries (pinned band).
+constexpr const char* kPinTip =
+    "Keep it in a band at the top of the timeline that does not scroll, so that it\n"
+    "stays in view while threads and fibers come and go (until the viewer closes).\n"
+    "Drag the labels in the band to reorder them.";
+constexpr const char* kPinAllTip =
+    "The same in every process that has it, also processes that connect later\n"
+    "(kept for the next start).";
 
 }  // namespace
 
@@ -218,28 +230,52 @@ void Timeline::draw(const ImVec2& size) {
     if (reveal_.valid() && !animating_) layout_dirty_ = true;
     build_layout();
     // ---- pinned band ----
-    // The pinned counter plots sit at the top of the child and do not scroll; the rows scroll in the view below it
-    // (view_h high). The band takes at most ~45% of the height: its rows shrink down to two lines of text, then the
-    // last ones are left out (counted on the band's last label). No band in a window too low for it.
+    // The pinned items sit at the top of the child and do not scroll with the rows; the rows scroll in the view below
+    // it (view_h high). The band is as high as its items, at most settings.pinned_band_share of the height (the user
+    // drags its bottom edge): beyond that counter plots shrink down to two lines of text, then the band scrolls on its
+    // own (band_scroll_). Items out of its view are counted on its last label. No band in a window too low for it.
     size_t pin_shown = 0;
-    pin_h_ = 0;
-    if (!pinned_rows_.empty()) {
-        const size_t n = pinned_rows_.size();
-        const float cap = std::floor(child_h * 0.45f) - 2;  // (2: the divider below it)
+    uint32_t band_gen = 0;  // layout the band was sized for (a reveal below may lay out again)
+    auto size_band = [&] {
+        band_gen = layout_gen_;
+        pin_shown = 0;
+        pin_h_ = 0;
+        band_tracks_ = false;
+        band_content_h_ = band_view_h_ = 0;
+        for (BandItem& it : band_items_) it.shown = false;
+        if (band_items_.empty()) return;
+        const float share = std::isfinite(settings.pinned_band_share) ? settings.pinned_band_share : kDefaultBandShare;
+        const float max_h =
+            std::min(std::floor(child_h * std::clamp(share, 0.05f, 0.95f)), child_h - lane_h_ * 3) - kBandEdge;
+        if (max_h < lane_h_) return;
+        float fixed = 0;
+        size_t n_counters = 0;
+        for (const BandItem& it : band_items_) {
+            fixed += it.counter ? 0.0f : it.h;
+            n_counters += it.counter ? 1 : 0;
+        }
         const float hi = counter_h_, lo = std::min(hi, std::round(fs * 2 + 8));
-        const float row_h = std::clamp(std::floor(cap / float(n)), lo, hi);
-        pin_shown = std::min(n, size_t(std::max(1.0f, std::floor(cap / row_h))));
-        pin_h_ = float(pin_shown) * row_h + 2;
-        if (pin_h_ > child_h - lane_h_ * 2) {
-            pin_h_ = 0;
-            pin_shown = 0;
+        const float row_h = n_counters ? std::clamp(std::floor((max_h - fixed) / float(n_counters)), lo, hi) : hi;
+        float by = 0;
+        for (BandItem& it : band_items_) {
+            it.y = by;
+            if (it.counter) pinned_rows_[it.first_row].h = row_h;
+            by += it.counter ? row_h : it.h;
         }
-        for (size_t k = 0; k < n; ++k) {
-            pinned_rows_[k].y = float(k) * row_h;
-            pinned_rows_[k].h = row_h;
+        band_content_h_ = by;
+        band_view_h_ = std::min(by, max_h);
+        band_scroll_ = std::clamp(band_scroll_, 0.0f, band_content_h_ - band_view_h_);
+        for (BandItem& it : band_items_) {
+            const float h = it.counter ? row_h : it.h;
+            it.shown = it.y < band_scroll_ + band_view_h_ && it.y + h > band_scroll_;
+            pin_shown += it.shown ? 1 : 0;
+            band_tracks_ = band_tracks_ || (it.shown && !it.counter);
         }
-    }
-    const float view_h = child_h - pin_h_;
+        pin_h_ = band_view_h_ + kBandEdge;
+    };
+    size_band();
+    pin_left_out_ = pin_h_ > 0 ? band_items_.size() - pin_shown : 0;
+    float view_h = child_h - pin_h_;
     // ---- end pinned band ----
     if (anchor.kind != ScrollAnchor::Kind::None && layout_gen_ != gen_before) {
         float y = 0;
@@ -270,11 +306,41 @@ void Timeline::draw(const ImVec2& size) {
         };
         show_track(rt);
         if (reveal_also_.valid()) show_track(reveal_also_.track);
+        if (layout_gen_ != band_gen) {
+            size_band();
+            view_h = child_h - pin_h_;
+        }
+        // A row in the pinned band: the band scrolls (on its own) to show its item, as far as it fits.
+        if (const uint32_t bt = track_in_band(rt) ? rt : kNone; bt != kNone) {
+            const Track& t = m_.track(bt);
+            for (const BandItem& it : band_items_) {
+                bool match = it.track == bt;
+                if (!match && t.is_fiber() && it.group != kNone && it.stream == t.stream &&
+                    it.stream < groups_.size()) {
+                    const auto f = groups_[it.stream].fiber_life.find(bt);
+                    match = f != groups_[it.stream].fiber_life.end() && f->second.group == it.group;
+                }
+                if (!match) continue;
+                const float h = std::min(it.h, band_view_h_);
+                if (it.y < band_scroll_) band_scroll_ = it.y;
+                else if (it.y + h > band_scroll_ + band_view_h_) band_scroll_ = it.y + h - band_view_h_;
+                size_band();
+                break;
+            }
+        }
+        // A row in the pinned band needs no scrolling of the rows: scroll them only for the other one, if any.
+        ZoneRef primary = reveal_, toward = reveal_also_;
+        if (track_in_band(primary.track)) {
+            primary = toward.valid() && !track_in_band(toward.track) ? toward : ZoneRef{};
+            toward = {};
+        } else if (toward.valid() && track_in_band(toward.track)) {
+            toward = {};
+        }
         TrackGeom rg;
-        if (geom_of(rt, rg)) {
+        if (primary.valid() && geom_of(primary.track, rg)) {
             const float half = lane_h_ * 0.5f;
             float y = rg.header_y, s = scroll;
-            if (!zone_row_y(reveal_, y)) {
+            if (!zone_row_y(primary, y)) {
                 // Its row is not laid out (collapsed track or process): the track header goes to the upper third.
                 if (y < scroll + lane_h_ || y > scroll + view_h - lane_h_ * 2) s = y - view_h * 0.3f;
             } else if (y + half <= scroll || y - half >= scroll + view_h) {
@@ -291,7 +357,7 @@ void Timeline::draw(const ImVec2& size) {
             // margin (nothing moves when both already are); else the zone's row near the edge away from the other
             // row, so that most of the view shows the direction the flow goes.
             float y2 = 0, y1 = 0;
-            if (reveal_also_.valid() && zone_row_y(reveal_, y1) && zone_row_y(reveal_also_, y2) && y1 != y2) {
+            if (toward.valid() && zone_row_y(primary, y1) && zone_row_y(toward, y2) && y1 != y2) {
                 const float lo = std::min(y1, y2) - half, hi = std::max(y1, y2) + half;
                 if (hi - lo <= view_h) {
                     const float m = std::min(lane_h_, (view_h - (hi - lo)) * 0.5f);
@@ -315,6 +381,31 @@ void Timeline::draw(const ImVec2& size) {
     content_top_screen_ = wpos.y + pin_h_ - scroll;
     view_y0_ = scroll;
     view_y1_ = scroll + view_h;
+    // Where the band's threads and fiber rows are this frame, in content coordinates as the scrolled rows (screen y
+    // = content_top_screen_ + y), for flows, marks and geom_of; those scrolled out of the band's view are not laid
+    // out.
+    {
+        const float to_content = scroll - pin_h_ - band_scroll_;  // item y -> content y
+        for (const BandItem& it : band_items_) {
+            if (it.track != kNone) {
+                TrackGeom& tg = geom_[it.track];
+                tg.frame = it.shown ? layout_gen_ : 0;
+                tg.header_y = it.y + header_h_ * 0.5f + to_content;
+                tg.lanes_y = it.y + header_h_ + to_content;
+            } else if (it.group != kNone && it.stream < groups_.size()) {
+                GroupState& g = groups_[it.stream];
+                if (it.group >= g.fiber_groups.size()) continue;
+                GroupState::FiberGroup& fg = g.fiber_groups[it.group];
+                fg.band_shown = it.shown;
+                fg.y = it.y + to_content;
+                for (uint32_t k = it.first_row; k < it.first_row + it.rows; ++k) {
+                    const Row& r = pinned_rows_[k];
+                    if (r.type == RowType::FiberRow && r.track < g.band_row_y.size())
+                        g.band_row_y[r.track] = it.shown ? it.y + r.y + to_content : kNoRowY;
+                }
+            }
+        }
+    }
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const float band_y0 = wpos.y;
     const float clip_y0 = wpos.y + pin_h_, clip_y1 = wpos.y + child_h;
@@ -325,10 +416,60 @@ void Timeline::draw(const ImVec2& size) {
     // label buttons it overlaps do not react. While it is dragged nothing else in the timeline is hovered.
     const int tracks_split = label_splitter("##label_split", wpos.x, band_y0, child_h);
     label_split_state_ = std::max(corner_split, tracks_split);
+    // The pinned band's bottom edge (a splitter: drag to resize the band, double-click for the default height) and,
+    // when the band scrolls, its scrollbar at the right of the band area. Also before the row labels.
+    band_edge_state_ = 0;
+    band_y0_screen_ = band_y0;
+    band_y1_screen_ = pin_h_ > 0 ? clip_y0 - kBandEdge : -1e9f;
+    bool band_bar_hovered = false;
+    float bar_thumb_y = 0, bar_thumb_h = 0, bar_scroll = band_scroll_;
+    const float bar_w = std::round(fs * 0.55f), bar_x0 = area_x1 - bar_w - 1;
+    const bool band_scrolls = pin_h_ > 0 && band_content_h_ > band_view_h_ + 0.5f;
+    if (pin_h_ > 0) {
+        const float ey0 = clip_y0 - kBandEdge - 2, ey1 = clip_y0 + 3;
+        ImGui::SetCursorScreenPos(ImVec2(wpos.x, ey0));
+        ImGui::InvisibleButton("##band_edge", ImVec2(area_x1 - wpos.x, ey1 - ey0));
+        const bool hovered = ImGui::IsItemHovered(), active = ImGui::IsItemActive();
+        if (hovered || active) {
+            band_edge_state_ = active ? 2 : 1;
+            ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
+        }
+        if (hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+            settings.pinned_band_share = kDefaultBandShare;
+        } else if (active && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0.0f)) {
+            // (The band then is as high as its items, at most this.)
+            const float want = ImGui::GetIO().MousePos.y - band_y0 + kBandEdge * 0.5f;
+            settings.pinned_band_share = std::clamp(want / child_h, 0.05f, 0.95f);
+        }
+        if (hovered && !active)
+            ImGui::SetTooltip(
+                "Pinned band: drag its edge to make it higher or lower, double-click for the default height.\n"
+                "It scrolls when its items need more room (wheel over its labels, or its scrollbar).");
+    }
+    if (band_scrolls) {
+        const float range = band_content_h_ - band_view_h_;
+        bar_thumb_h = std::max(fs, band_view_h_ * band_view_h_ / band_content_h_);
+        bar_thumb_y = band_y0 + (band_view_h_ - bar_thumb_h) * band_scroll_ / range;
+        ImGui::SetCursorScreenPos(ImVec2(bar_x0, band_y0));
+        ImGui::InvisibleButton("##band_bar", ImVec2(bar_w, band_view_h_));
+        const float my = ImGui::GetIO().MousePos.y;
+        if (ImGui::IsItemActivated())  // grabbed at the thumb: keep that point under the mouse; else centre it there
+            band_bar_grab_ =
+                my >= bar_thumb_y && my < bar_thumb_y + bar_thumb_h ? my - bar_thumb_y : bar_thumb_h * 0.5f;
+        band_bar_active_ = ImGui::IsItemActive();
+        band_bar_hovered = ImGui::IsItemHovered() || band_bar_active_;
+        if (band_bar_active_)  // (applied after this frame: its band is laid out for the offset it began with)
+            bar_scroll = std::clamp(
+                (my - band_bar_grab_ - band_y0) / std::max(1.0f, band_view_h_ - bar_thumb_h) * range, 0.0f, range);
+    } else {
+        band_bar_active_ = false;
+    }
+    band_ui_hot_ = band_edge_state_ != 0 || band_bar_hovered;
     const bool child_hovered = ImGui::IsWindowHovered() && corner_split < 2 && tracks_split < 2;
     mouse_x_ = ImGui::GetIO().MousePos.x;
     mouse_y_ = ImGui::GetIO().MousePos.y;
-    if (!child_hovered || mouse_x_ < area_x0_ || mouse_x_ >= area_x1 || mouse_y_ < band_y0 || mouse_y_ >= clip_y1)
+    if (!child_hovered || band_ui_hot_ || mouse_x_ < area_x0_ || mouse_x_ >= area_x1 || mouse_y_ < band_y0 ||
+        mouse_y_ >= clip_y1)
         mouse_x_ = mouse_y_ = -1e9f;
     // Over the band the mouse is only the band's: rows passing under it are not hovered there (the cursor line
     // follows mouse_x_ in both).
@@ -351,24 +492,26 @@ void Timeline::draw(const ImVec2& size) {
         draw_row_label(dl, r, wpos.x, y, label_w);
         dl->PopClipRect();
     };
+    // A row at screen y; of a Lanes row (all lanes of a possibly very deep track) only the lanes visible in [cy0, cy1).
+    auto draw_row = [&](const Row& r, float y, float cy0, float cy1) {
+        if (r.type != RowType::Lanes) {
+            draw_one(r, y, cy0, cy1);
+            return;
+        }
+        const float n = float(r.count);
+        const uint32_t l0 = static_cast<uint32_t>(std::clamp(std::floor((cy0 - y) / lane_h_), 0.0f, n));
+        const uint32_t l1 = static_cast<uint32_t>(std::clamp(std::ceil((cy1 - y) / lane_h_), 0.0f, n));
+        for (uint32_t li = l0; li < l1; ++li) {
+            const int32_t lane = int32_t(li) < r.lane ? int32_t(li) : -1 - (int32_t(li) - r.lane);
+            const float ly = lane_h_ * float(li);
+            draw_one(Row{RowType::Lane, r.y + ly, lane_h_, r.stream, r.track, lane, 0}, y + ly, cy0, cy1);
+        }
+    };
     // (ImGui's clip rect, not only the draw list's: label buttons of rows under the band must not take the mouse.)
     ImGui::PushClipRect(ImVec2(wpos.x, clip_y0), ImVec2(wpos.x + size.x, clip_y1), true);
     for (auto it = first; it != rows_.end() && it->y < view_y1_; ++it) {
         const Row& r = *it;
-        if (r.type == RowType::Lanes) {
-            // Only the visible lanes of a (possibly very deep) track.
-            const float n = float(r.count);
-            const uint32_t l0 = static_cast<uint32_t>(std::clamp(std::floor((view_y0_ - r.y) / lane_h_), 0.0f, n));
-            const uint32_t l1 = static_cast<uint32_t>(std::clamp(std::ceil((view_y1_ - r.y) / lane_h_), 0.0f, n));
-            for (uint32_t li = l0; li < l1; ++li) {
-                const int32_t lane = int32_t(li) < r.lane ? int32_t(li) : -1 - (int32_t(li) - r.lane);
-                const float ly = r.y + lane_h_ * float(li);
-                draw_one(Row{RowType::Lane, ly, lane_h_, r.stream, r.track, lane, 0}, content_top_screen_ + ly, clip_y0,
-                         clip_y1);
-            }
-        } else {
-            draw_one(r, content_top_screen_ + r.y, clip_y0, clip_y1);
-        }
+        draw_row(r, content_top_screen_ + r.y, clip_y0, clip_y1);
         if ((r.type == RowType::TrackHeader || r.type == RowType::Lanes) &&
             (shade_tracks.empty() || shade_tracks.back() != r.track))
             shade_tracks.push_back(r.track);
@@ -400,48 +543,110 @@ void Timeline::draw(const ImVec2& size) {
             dl->AddLine(ImVec2(mouse_x_, y0), ImVec2(mouse_x_, y1), IM_COL32(255, 255, 255, 60));
     };
     time_marks(clip_y0, clip_y1);
-    draw_flows(dl, content_top_screen_);
-    draw_related(dl, content_top_screen_);  // after draw_flows: it resets the per-frame chain build budget
-    draw_fiber_links(dl, content_top_screen_, clip_y0, clip_y1);
-    draw_selection(dl, content_top_screen_, clip_y0, clip_y1);
-    draw_flow_labels(dl);  // over the selection mark
-    cursor_line(clip_y0, clip_y1);
     dl->PopClipRect();
 
     // ---- pinned band ----
+    // Its rows (before the overlays, which are drawn over the band's rows as over the scrolled ones).
+    const float by1 = clip_y0 - kBandEdge;  // (the line at the bottom of the band)
     if (pin_h_ > 0) {
-        const float by1 = clip_y0 - 2;  // (the divider below)
         mouse_y_ = band_mouse_y;
         ImGui::PushClipRect(ImVec2(wpos.x, band_y0), ImVec2(wpos.x + size.x, clip_y0), true);
-        ImGui::PushID("pinned");  // (its rows' label buttons and menus apart from the same counter's in a process)
-        for (size_t k = 0; k < pin_shown; ++k) {
-            const Row& r = pinned_rows_[k];
-            if (r.stream >= m_.streams().size() || r.track >= m_.stream(r.stream).counters().size()) continue;
-            draw_one(r, band_y0 + r.y, band_y0, by1);
-        }
-        if (pin_shown < pinned_rows_.size()) {
-            // Left out for lack of room: say so at the bottom right of the label column.
-            char more[64];
-            std::snprintf(more, sizeof(more), "+%zu pinned", pinned_rows_.size() - pin_shown);
+        ImGui::PushID("pinned");  // (its rows' label buttons and menus apart from the same item's in a process)
+        // Items out of the band's view: a badge at the bottom right of the label column that opens the list of all
+        // pins. (Its button goes before the rows' labels: the first item under the mouse takes the hover.)
+        const size_t left_out = band_items_.size() - pin_shown;
+        char more[64] = "";
+        ImVec2 ba, bb;
+        if (left_out) {
+            std::snprintf(more, sizeof(more), "+%zu pinned", left_out);
             const ImVec2 ts = ImGui::CalcTextSize(more);
-            const ImVec2 a(area_x0_ - ts.x - 10, by1 - ts.y - 2);
-            dl->AddRectFilled(a, ImVec2(area_x0_ - 2, by1), IM_COL32(40, 40, 46, 230), 3.0f);
-            text_at(dl, a.x + 4, a.y + 1, IM_COL32(170, 230, 170, 255), more);
-            if (ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(a, ImVec2(area_x0_ - 2, by1)))
+            bb = ImVec2(area_x0_ - kLabelSplitW - 1, by1 - 1);
+            ba = ImVec2(bb.x - ts.x - 8, bb.y - ts.y - 2);
+            ImGui::SetCursorScreenPos(ba);
+            if (ImGui::InvisibleButton("##pins_more", ImVec2(bb.x - ba.x, bb.y - ba.y))) open_pinned_list();
+            if (ImGui::IsItemHovered())
                 ImGui::SetTooltip(
-                    "%zu more pinned plots do not fit: the band takes at most about half the height.\n"
-                    "Make the window taller, or unpin some (right-click a plot's label).",
-                    pinned_rows_.size() - pin_shown);
+                    "%zu more pinned items are out of the band's view.\n"
+                    "Click for the list of all pinned items (go to one, unpin, reorder); or scroll the band\n"
+                    "(wheel over its labels, or its scrollbar), or drag its bottom edge down.",
+                    left_out);
+        }
+        for (const BandItem& it : band_items_) {
+            if (!it.shown || it.stream >= m_.streams().size()) continue;
+            for (uint32_t k = it.first_row; k < it.first_row + it.rows; ++k) {
+                const Row& r = pinned_rows_[k];
+                const float y = band_y0 + it.y - band_scroll_ + r.y;
+                if (y >= by1) break;
+                if (y + r.h <= band_y0) continue;  // (scrolled above the band's top)
+                if (r.type == RowType::Gap ||
+                    (r.type == RowType::Counter && r.track >= m_.stream(r.stream).counters().size()))
+                    continue;
+                draw_row(r, y, band_y0, by1);
+            }
+        }
+        if (left_out) {
+            const bool hot = ImGui::IsMouseHoveringRect(ba, bb) && ImGui::IsWindowHovered();
+            dl->AddRectFilled(ba, bb, hot ? IM_COL32(60, 64, 80, 240) : IM_COL32(40, 40, 46, 230), 3.0f);
+            dl->AddRect(ba, bb, col32(kBandEdgeRgb, hot ? 255 : 150), 3.0f);
+            text_at(dl, ba.x + 4, ba.y + 1, IM_COL32(170, 230, 170, 255), more);
         }
         dl->PushClipRect(ImVec2(area_x0_, band_y0), ImVec2(area_x1, by1), true);
+        for (const BandItem& it : band_items_) {
+            const float iy = band_y0 + it.y - band_scroll_;
+            if (it.shown && it.track != kNone) draw_track_shading(dl, it.track, iy, iy + it.h - 3);
+        }
         time_marks(band_y0, by1);
-        cursor_line(band_y0, by1);
         dl->PopClipRect();
-        dl->AddRectFilled(ImVec2(wpos.x, by1), ImVec2(wpos.x + size.x, clip_y0),
-                          ImGui::GetColorU32(ImGuiCol_Separator));
+        // The band's bottom edge: a line in an accent colour between dark ones, across labels and timeline (the
+        // rows below pass under it; a shadow on them follows), lighter while the mouse is on it (a splitter).
+        const uint32_t edge_rgb = band_edge_state_ ? mix_rgb(kBandEdgeRgb, 0xffffff, 0.45f) : kBandEdgeRgb;
+        dl->AddRectFilled(ImVec2(wpos.x, by1), ImVec2(wpos.x + size.x, clip_y0), IM_COL32(12, 13, 17, 255));
+        dl->AddRectFilled(ImVec2(wpos.x, by1 + 1), ImVec2(wpos.x + size.x, clip_y0 - 1), col32(edge_rgb));
         ImGui::PopID();
         ImGui::PopClipRect();
         mouse_y_ = band_mouse_y < clip_y0 ? -1e9f : band_mouse_y;
+    }
+
+    // ---- overlays ----
+    // Flows, related and selection marks, fiber links: clipped to the scrolled rows, and while the band holds
+    // threads or fiber groups, to the band or both by where they are (set_overlay_clip).
+    band_mouse_y_ = band_mouse_y < clip_y0 ? band_mouse_y : -1e9f;
+    overlay_rects_[1][0] = ImVec2(area_x0_, clip_y0);
+    overlay_rects_[1][1] = ImVec2(area_x1, clip_y1);
+    overlay_rects_[2][0] = ImVec2(area_x0_, band_y0);
+    overlay_rects_[2][1] = ImVec2(area_x1, std::max(band_y0, by1));
+    overlay_rects_[3][0] = ImVec2(area_x0_, band_y0);
+    overlay_rects_[3][1] = ImVec2(area_x1, clip_y1);
+    dl->PushClipRect(overlay_rects_[1][0], overlay_rects_[1][1], true);
+    overlay_clip_ = 1;
+    const float ov_y0 = band_tracks_ ? band_y0 : clip_y0;  // top of what overlays may cover
+    draw_flows(dl, content_top_screen_);
+    draw_related(dl, content_top_screen_);  // after draw_flows: it resets the per-frame chain build budget
+    draw_fiber_links(dl, content_top_screen_, ov_y0, clip_y1);
+    draw_selection(dl, content_top_screen_, ov_y0, clip_y1);
+    draw_flow_labels(dl);  // over the selection mark
+    set_overlay_clip(dl, 1);
+    cursor_line(clip_y0, clip_y1);
+    dl->PopClipRect();
+    if (pin_h_ > 0) {
+        dl->PushClipRect(ImVec2(area_x0_, band_y0), ImVec2(area_x1, by1), true);
+        cursor_line(band_y0, by1);
+        dl->PopClipRect();
+        // A shadow below the band's edge, over the rows passing under it.
+        const ImU32 dark = IM_COL32(0, 0, 0, 120), clear = IM_COL32(0, 0, 0, 0);
+        dl->AddRectFilledMultiColor(ImVec2(wpos.x, clip_y0), ImVec2(wpos.x + size.x, clip_y0 + 7), dark, dark, clear,
+                                    clear);
+    }
+    if (band_scrolls) {
+        // The band's scrollbar (over everything drawn in the band).
+        const float by_end = band_y0 + band_view_h_;
+        dl->AddRectFilled(ImVec2(bar_x0, band_y0), ImVec2(bar_x0 + bar_w, by_end), IM_COL32(20, 22, 28, 200),
+                          bar_w * 0.5f);
+        const ImU32 thumb = band_bar_active_   ? IM_COL32(200, 205, 215, 255)
+                            : band_bar_hovered ? IM_COL32(160, 165, 178, 255)
+                                               : IM_COL32(110, 114, 126, 230);
+        dl->AddRectFilled(ImVec2(bar_x0 + 1, bar_thumb_y), ImVec2(bar_x0 + bar_w - 1, bar_thumb_y + bar_thumb_h), thumb,
+                          bar_w * 0.5f);
     }
 
     if (rows_.empty()) {
@@ -454,6 +659,7 @@ void Timeline::draw(const ImVec2& size) {
     draw_divider(dl, band_y0, clip_y1, label_split_state_);
 
     // (The band too: wheel zoom, dragging and range selection work over the pinned plots as over the rows.)
+    if (band_bar_active_) band_scroll_ = bar_scroll;
     handle_input(ImVec2(area_x0_, band_y0), ImVec2(area_x1, clip_y1), child_hovered);
 
     // (Scrolled content: the band, then the rows.)
@@ -463,6 +669,8 @@ void Timeline::draw(const ImVec2& size) {
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 0));
     ImGui::EndChild();
     ImGui::PopStyleVar(2);
+
+    draw_pinned_list();
 
     // Zone context menu.
     if (open_ctx_) {
@@ -955,8 +1163,10 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
             const bool open = !track_collapsed_[r.track];
             std::string name = track_label(r.track);
             if (r.track == link_fiber_) link_mark();  // a fiber in the arranged section
-            if (r.lane == 1) {  // arranged section: process color, process name when there are several
-                if (r.track == arranged_from_.track)
+            const bool in_band = r.lane == kBandLane;
+            // Arranged section and pinned band: process color, process name when there are several.
+            if (r.lane == 1 || in_band) {
+                if (r.lane == 1 && r.track == arranged_from_.track)
                     dl->AddRectFilled(ImVec2(x0, y), ImVec2(x0 + w, y + r.h), IM_COL32(110, 95, 170, 90));
                 dl->AddRectFilled(ImVec2(x0, y), ImVec2(x0 + 3, y + r.h), col32(stream_color(r.stream)));
                 if (m_.streams().size() > 1)
@@ -994,6 +1204,7 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
                 layout_dirty_ = true;
             }
             const bool hovered = ImGui::IsItemHovered();
+            band_drag_drop(r);
             ImGui::PushID("trk_ctx");
             ImGui::PushID(static_cast<int>(r.track));
             if (hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Right)) ImGui::OpenPopup("##trk_ctx");
@@ -1007,6 +1218,52 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
                     track_collapsed_[r.track] = open ? 1 : 0;
                     layout_dirty_ = true;
                 }
+                // Pinning: a thread on its own or by its name; a fiber or async track (in the arranged section) by
+                // its group.
+                ImGui::Separator();
+                if (t.is_fiber()) {
+                    if (fibers_pinned_in(r.stream, key)) {
+                        ImGui::TextDisabled(t.is_async() ? "its async group is pinned to the top"
+                                                         : "its fiber group is pinned to the top");
+                    } else {
+                        if (ImGui::MenuItem(t.is_async() ? "Pin its async group to top: this process"
+                                                         : "Pin its fiber group to top: this process"))
+                            set_fibers_pinned_in(r.stream, key, true);
+                        ImGui::SetItemTooltip(kPinTip);
+                        if (ImGui::MenuItem(t.is_async() ? "Pin its async group to top: all processes"
+                                                         : "Pin its fiber group to top: all processes"))
+                            set_fibers_pinned(key, true);
+                        ImGui::SetItemTooltip(kPinAllTip);
+                    }
+                } else if (!in_band) {
+                    if (ImGui::MenuItem("Pin to top: this thread")) set_thread_pinned(r.track, true);
+                    ImGui::SetItemTooltip(kPinTip);
+                    if (ImGui::MenuItem("Pin to top: all threads of this name")) set_thread_name_pinned(key, true);
+                    ImGui::SetItemTooltip(kPinAllTip);
+                } else if (thread_name_pinned(key)) {
+                    if (ImGui::MenuItem("Unpin all threads of this name")) set_thread_name_pinned(key, false);
+                    ImGui::SetItemTooltip("Put them back into their processes, in every process.");
+                    // (Another thread of this name, in any process.)
+                    bool others = false;
+                    for (uint32_t ti = 0; ti < m_.tracks().size() && !others; ++ti)
+                        others = ti != r.track && !m_.track(ti).is_fiber() && track_label(ti) == key;
+                    if (others) {
+                        if (ImGui::MenuItem("Unpin this thread only")) set_thread_pinned(r.track, false);
+                        ImGui::SetItemTooltip(
+                            "The other threads of this name stay pinned, each on its own,\nuntil the viewer closes.");
+                        if (ImGui::MenuItem("Keep pinned: this thread only")) set_thread_pinned(r.track, true);
+                        ImGui::SetItemTooltip(
+                            "Unpins the other threads of this name; this one stays pinned\n"
+                            "until the viewer closes.");
+                    }
+                } else {
+                    if (ImGui::MenuItem("Unpin")) set_thread_pinned(r.track, false);
+                    ImGui::SetItemTooltip("Put it back into its process.");
+                    if (ImGui::MenuItem("Pin all threads of this name")) set_thread_name_pinned(key, true);
+                    ImGui::SetItemTooltip(kPinAllTip);
+                }
+                band_menu_items(r);
+                ImGui::Separator();
                 if (ImGui::MenuItem(t.is_async()   ? "Hide this async group"
                                     : t.is_fiber() ? "Hide this fiber group"
                                                    : "Hide threads with this name"))
@@ -1027,6 +1284,9 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
                                                                          : "custom",
                                     t.id, t.os_thread_id);
                 if (r.lane == 1) ImGui::TextDisabled("in the arranged section (process: %s)", s.display_name().c_str());
+                if (in_band)
+                    ImGui::TextDisabled("pinned to the top (process: %s); drag the label to reorder",
+                                        s.display_name().c_str());
                 ImGui::Text("%s zones, max depth %zu, %zu overflow rows", format_count(t.zone_count()).c_str(),
                             t.lanes().size(), t.overflow_lanes().size());
                 if (pc.total() > 0) {
@@ -1060,7 +1320,8 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
                 if (dropped)
                     ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), "%s records dropped by the producer",
                                        format_count(dropped).c_str());
-                ImGui::TextDisabled("click to collapse / expand, right-click to hide");
+                ImGui::TextDisabled("click to collapse / expand, right-click to %s or hide",
+                                    in_band ? "unpin, move" : "pin to the top");
                 ImGui::EndTooltip();
             }
             break;
@@ -1083,14 +1344,18 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
         case RowType::FiberHeader: {
             if (linked && g.fibers_collapsed && !is_arranged(link_fiber_)) link_mark();
             draw_arrow_icon(dl, x0 + fs * 0.7f, y + r.h * 0.5f, fs * 0.55f, !g.fibers_collapsed, kDimText);
-            size_t hidden = 0, idle = 0;
+            size_t hidden = 0, idle = 0, pinned = 0;
+            const bool band_current = g.band_gen == layout_gen_;
             for (const GroupState::FiberGroup& fg : g.fiber_groups) {
-                hidden += fg.layout_hidden ? 1 : 0;
-                idle += !fg.layout_hidden && fg.layout_idle ? 1 : 0;
+                const bool in_band = band_current && fg.layout_band;
+                pinned += in_band ? 1 : 0;
+                hidden += !in_band && fg.layout_hidden ? 1 : 0;
+                idle += !in_band && !fg.layout_hidden && fg.layout_idle ? 1 : 0;
             }
             std::string buf = "fibers (" + std::to_string(g.fiber_life.size()) + " in " +
                               std::to_string(g.fiber_groups.size()) +
                               (g.fiber_groups.size() == 1 ? " group" : " groups");
+            if (pinned) buf += ", " + std::to_string(pinned) + " pinned";
             if (hidden) buf += ", " + std::to_string(hidden) + " hidden";
             if (idle) buf += ", " + std::to_string(idle) + " idle";
             buf += ")";
@@ -1112,6 +1377,8 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
             if (r.track >= g.fiber_groups.size()) break;
             const GroupState::FiberGroup& fg = g.fiber_groups[r.track];
             if (linked && !fg.layout_open && link->second.group == r.track && !is_arranged(link_fiber_)) link_mark();
+            const bool in_band = r.lane == kBandLane;
+            if (in_band) dl->AddRectFilled(ImVec2(x0, y), ImVec2(x0 + 3, y + r.h), col32(stream_color(r.stream)));
             const float ind = fs * 0.9f;
             draw_arrow_icon(dl, x0 + ind + fs * 0.6f, y + r.h * 0.5f, fs * 0.5f, fg.layout_open, kDimText);
             char cnt[32];
@@ -1132,6 +1399,7 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
                 layout_dirty_ = true;
             }
             const bool hovered = ImGui::IsItemHovered();
+            band_drag_drop(r);
             ImGui::PushID("fgr_ctx");
             ImGui::PushID(static_cast<int>(r.stream));
             ImGui::PushID(static_cast<int>(r.track));
@@ -1139,13 +1407,41 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
             const bool ctx_open = ImGui::BeginPopup("##fgr_ctx");
             if (ctx_open) {
                 const std::string key = fg.key;  // (hiding it below must not invalidate what is shown)
+                const bool was_open = fg.layout_open;
                 const std::string_view title = fit_text(key, fs * 40);
                 ImGui::TextUnformatted(title.data(), title.data() + title.size());
                 ImGui::Separator();
-                if (ImGui::MenuItem(fg.layout_open ? "Collapse" : "Expand")) {
-                    g.fiber_group_open[key] = !fg.layout_open;
+                if (ImGui::MenuItem(was_open ? "Collapse" : "Expand")) {
+                    g.fiber_group_open[key] = !was_open;
                     layout_dirty_ = true;
                 }
+                // Pinned in this process only or in all of them (by key: also processes that connect later).
+                ImGui::Separator();
+                if (!in_band) {
+                    if (ImGui::MenuItem("Pin to top: this process")) set_fibers_pinned_in(r.stream, key, true);
+                    ImGui::SetItemTooltip(kPinTip);
+                    if (ImGui::MenuItem("Pin to top: all processes")) set_fibers_pinned(key, true);
+                    ImGui::SetItemTooltip(kPinAllTip);
+                } else if (fibers_pinned(key)) {
+                    if (ImGui::MenuItem("Unpin in all processes")) set_fibers_pinned(key, false);
+                    ImGui::SetItemTooltip("Put it back under the fibers of each process.");
+                    size_t n_procs = 0;
+                    for (uint32_t si : order_) n_procs += item_in(PinKind::Fibers, si, key) ? 1 : 0;
+                    if (n_procs > 1) {
+                        if (ImGui::MenuItem("Unpin in this process only")) set_fibers_pinned_in(r.stream, key, false);
+                        ImGui::SetItemTooltip("It stays pinned in the other processes, until the viewer closes.");
+                        if (ImGui::MenuItem("Keep pinned in this process only"))
+                            set_fibers_pinned_in(r.stream, key, true);
+                        ImGui::SetItemTooltip("Unpins it in the other processes; pinned here until the viewer closes.");
+                    }
+                } else {
+                    if (ImGui::MenuItem("Unpin")) set_fibers_pinned_in(r.stream, key, false);
+                    ImGui::SetItemTooltip("Put it back under the fibers of its process.");
+                    if (ImGui::MenuItem("Pin in all processes")) set_fibers_pinned(key, true);
+                    ImGui::SetItemTooltip(kPinAllTip);
+                }
+                band_menu_items(r);
+                ImGui::Separator();
                 if (ImGui::MenuItem(fg.async ? "Hide this async group" : "Hide this fiber group"))
                     set_name_hidden(true, key, true);
                 ImGui::SetItemTooltip("Applies to every process. Undo: the Threads and fibers list or 'Show all'.");
@@ -1162,8 +1458,11 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
                     ImGui::Text("async group: %u operations (one track each), at most %u running at once", fg.fibers,
                                 fg.peak);
                 else ImGui::Text("%u fibers, at most %u alive at once", fg.fibers, fg.peak);
-                ImGui::TextDisabled("%u rows when expanded; click to %s, right-click to hide", fg.rows,
-                                    fg.layout_open ? "collapse" : "expand");
+                if (in_band)
+                    ImGui::TextDisabled("pinned to the top (process: %s); drag the label to reorder",
+                                        s.display_name().c_str());
+                ImGui::TextDisabled("%u rows when expanded; click to %s, right-click to %s or hide", fg.rows,
+                                    fg.layout_open ? "collapse" : "expand", in_band ? "unpin, move" : "pin to the top");
                 ImGui::EndTooltip();
             }
             break;
@@ -1322,7 +1621,7 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
         case RowType::Counter: {
             const CounterSeries& c = s.counters()[r.track];
             const std::string_view cname = m_.str(c.name);
-            const bool in_band = r.lane == 1;
+            const bool in_band = r.lane == kBandLane;
             // In the pinned band: its process's colour on the left, and its process named when there are several.
             if (in_band) dl->AddRectFilled(ImVec2(x0, y), ImVec2(x0 + 3, y + r.h), col32(stream_color(r.stream)));
             text_at(dl, x0 + fs * 1.5f, y + 3, kTextCol, fit_text(cname, w));
@@ -1335,8 +1634,9 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
             // (Per process and counter: one menu per plot.)
             ImGui::PushID(static_cast<int>(r.stream));
             ImGui::PushID(static_cast<int>(r.track));
-            button("cnt", r.track, r.h);  // (for the hover and the menu; a click does nothing)
+            button("cnt", r.track, r.h);  // (for the hover, the menu and dragging it in the band; a click does nothing)
             const bool hovered = ImGui::IsItemHovered();
+            band_drag_drop(r);
             if (hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Right)) ImGui::OpenPopup("##cnt_ctx");
             const bool ctx_open = ImGui::BeginPopup("##cnt_ctx");
             const bool pinned_all = counter_pinned(cname);
@@ -1377,6 +1677,8 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
                         "Pin this plot in every process that has it, also processes that\n"
                         "connect later (kept for the next start).");
                 }
+                band_menu_items(r);
+                ImGui::Separator();
                 if (ImGui::MenuItem("Hide in all processes")) set_counter_hidden(cname, true);
                 ImGui::SetItemTooltip("Show it again: right-click the counters header of a process.");
                 ImGui::EndPopup();
@@ -1396,7 +1698,8 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
                 }
                 ImGui::TextDisabled("lowest .. highest value in the trace: %s", buf);
                 ImGui::TextDisabled("the plot runs from 0 to the highest value");
-                ImGui::TextDisabled("right-click to %s or hide", in_band ? "unpin" : "pin to the top");
+                ImGui::TextDisabled("right-click to %s or hide", in_band ? "unpin, move" : "pin to the top");
+                if (in_band) ImGui::TextDisabled("drag the label to reorder the band");
                 ImGui::EndTooltip();
             }
             break;
@@ -1710,7 +2013,8 @@ void Timeline::draw_zone_box(ImDrawList* dl, const Zone& z, uint32_t track, int3
         ++stats_.labels;
     }
     if (fiber && !open_zone && slices_drawn_.size() < kMaxDrawnSlices)
-        slices_drawn_.push_back(DrawnSlice{z.loc, rgb, z.begin, z.end, xa, xb, y});
+        slices_drawn_.push_back(
+            DrawnSlice{z.loc, rgb, z.begin, z.end, xa, xb, y, static_cast<uint8_t>(overlay_region(track))});
     // Hover (the selection is marked by draw_selection, on top of everything).
     const bool sel = selected_.track == track && selected_.lane == lane_id && selected_.begin == z.begin;
     if (in_rect(ImVec2(mouse_x_, mouse_y_), xa, y0, std::max(xb, xa + 2), y1 + 1)) {
@@ -2282,6 +2586,7 @@ void Timeline::draw_flow_chain(ImDrawList* dl, uint64_t id, float content_top, b
         float x, y;
         bool ok, bound;
         uint8_t phase;
+        uint8_t region;  // set_overlay_clip: the scrolled rows or the pinned band
         uint32_t name;
     };
     std::vector<P> pts;
@@ -2295,12 +2600,14 @@ void Timeline::draw_flow_chain(ImDrawList* dl, uint64_t id, float content_top, b
         q.x = x_of(sat_add(p.t, off));
         q.bound = p.bound;
         q.phase = p.phase;
+        q.region = static_cast<uint8_t>(q.ok ? overlay_region(p.track) : 1);
         q.name = p.name;
         pts.push_back(q);
         if (highlight && q.ok && p.bound) {
             const float xa = x_of(sat_add(p.zb, off));
             const float xb = p.ze == kTimeMax ? x_of(m_.timeline_now()) : x_of(sat_add(p.ze, off));
             const float hy = lane_h_ * 0.5f;
+            set_overlay_clip(dl, q.region);
             dl->AddRect(ImVec2(xa - 1, q.y - hy), ImVec2(std::max(xb, xa + 2) + 1, q.y + hy), col, 0, 0,
                         emphasis ? 2.0f : 1.5f);
         }
@@ -2317,11 +2624,13 @@ void Timeline::draw_flow_chain(ImDrawList* dl, uint64_t id, float content_top, b
         const float steep = std::clamp((std::fabs(dy) / std::max(adx, 1.0f) - 1.0f) / 3.0f, 0.0f, 1.0f);
         const float hs = std::min(std::clamp(adx * 0.4f, 15.0f, 120.0f), adx);
         const float hx = std::copysign(hs + (adx / 3.0f - hs) * steep, dx), hy = dy * steep / 3.0f;
+        set_overlay_clip(dl, a.region | b.region);
         dl->AddBezierCubic(ImVec2(a.x, a.y), ImVec2(a.x + hx, a.y + hy), ImVec2(b.x - hx, b.y - hy), ImVec2(b.x, b.y),
                            col, th);
         // An emphasized link on screen keeps the window redrawing for the highlight animation.
         if (emphasis && std::max(a.x, b.x) >= area_x0_ && std::min(a.x, b.x) <= area_x0_ + area_w_ &&
-            std::max(a.y, b.y) >= view_top && std::min(a.y, b.y) <= view_bottom)
+            std::max(a.y, b.y) >= (band_tracks_ ? overlay_rects_[2][0].y : view_top) &&
+            std::min(a.y, b.y) <= view_bottom)
             animated_ = true;
         // Arrow head pointing into the target along the curve's end tangent.
         const float s = emphasis ? 9.0f : highlight ? 7.0f : 5.0f;
@@ -2335,11 +2644,13 @@ void Timeline::draw_flow_chain(ImDrawList* dl, uint64_t id, float content_top, b
     constexpr float kHitR = 7.0f;  // a point (dot or arrow head) under the mouse emphasizes its flow next frame
     for (const P& p : pts) {
         if (!p.ok) continue;
-        const float dx = p.x - mouse_x_, dy = p.y - mouse_y_;
+        // (A point in the band takes the mouse over the band, one in the scrolled rows only below it.)
+        const float dx = p.x - mouse_x_, dy = p.y - (p.region == 2 ? band_mouse_y_ : mouse_y_);
         if (dx * dx + dy * dy <= kHitR * kHitR) {
             arrow_hover_ = id;
             arrow_hover_set_ = true;
         }
+        set_overlay_clip(dl, p.region);
         if (p.bound) dl->AddCircleFilled(ImVec2(p.x, p.y), emphasis ? 4.0f : highlight ? 3.0f : 2.0f, col);
         else dl->AddCircle(ImVec2(p.x, p.y), 4.0f, col, 0, 1.5f);  // no zone at this point
     }
@@ -2350,10 +2661,12 @@ void Timeline::draw_flow_chain(ImDrawList* dl, uint64_t id, float content_top, b
         const ImU32 label_col = emphasis ? col32(base_rgb, 255) : col;
         for (const P& p : pts) {
             if (!p.ok || !p.name) continue;
-            if (p.x < area_x0_ || p.x > area_x0_ + area_w_ || p.y < view_top || p.y > view_bottom) continue;
+            const float top = p.region == 2 ? overlay_rects_[2][0].y : view_top;
+            const float bottom = p.region == 2 ? overlay_rects_[2][1].y : view_bottom;
+            if (p.x < area_x0_ || p.x > area_x0_ + area_w_ || p.y < top || p.y > bottom) continue;
             if (flow_labels_.size() >= 4096) break;
             flow_labels_.push_back(
-                FlowLabel{p.x, p.y, p.name, label_col, p.phase == uint8_t(proto::FlowPhase::End), highlight});
+                FlowLabel{p.x, p.y, p.name, label_col, p.phase == uint8_t(proto::FlowPhase::End), highlight, p.region});
         }
     }
 }
@@ -2369,6 +2682,7 @@ void Timeline::draw_flow_labels(ImDrawList* dl) {
         if (s.empty()) continue;
         const ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, s.data(), s.data() + s.size());
         const float tx = l.x + 6, ty = l.below ? l.y + 4 : l.y - 4 - ts.y;
+        set_overlay_clip(dl, l.region);
         const ImU32 plate = IM_COL32(16, 18, 24, l.highlight ? 225 : 170);
         dl->AddRectFilled(ImVec2(tx - 3, ty - 1), ImVec2(tx + ts.x + 3, ty + ts.y + 1), plate, 3.0f);
         dl->AddText(font, fs, ImVec2(tx, ty), l.col, s.data(), s.data() + s.size());
@@ -2398,6 +2712,7 @@ void Timeline::draw_related(ImDrawList* dl, float content_top) {
             if (xb < xmin || xa > xmax) continue;
             float y = 0;
             if (!row_y_for(rz.ref.track, int(rz.depth), rz.ref.lane, content_top, y)) continue;
+            set_overlay_clip(dl, overlay_region(rz.ref.track));
             const ImVec2 a(xa - 1, y - hy), b(std::max(xb, xa + 2) + 1, y + hy);
             dl->AddRectFilled(a, b, fill);
             dl->AddRect(a, b, col, 0, 0, 2.0f);
@@ -2468,6 +2783,7 @@ void Timeline::draw_fiber_links(ImDrawList* dl, float content_top, float clip_y0
         const int64_t zb = z.begin, ze = z.end == kTimeMax ? s.to_local(stream_now(s)) : z.end;
         float zy = 0;  // centre of the source zone's row (its track header when that row is not shown)
         if (!row_y_for(ref.track, int(z.depth), ref.lane, content_top, zy)) continue;
+        const int zr = overlay_region(ref.track);
 
         if (z.flags & zflags::FiberSlice) {
             // A slice: its time span on the fiber's rows (one row when the fiber's group is collapsed).
@@ -2480,7 +2796,10 @@ void Timeline::draw_fiber_links(ImDrawList* dl, float content_top, float clip_y0
             const float xa = x_of(s.to_timeline(zb)), xb = std::max(x_of(s.to_timeline(ze)), xa + 1);
             if (xb < ax0 - 2 || xa > ax1 + 2) continue;
             const uint32_t rgb = m_.zone_color(z);
+            const int fr = overlay_region(f);
+            set_overlay_clip(dl, fr);
             mark(xa, xb, fy0 + 1, fy1 - 1, rgb);
+            set_overlay_clip(dl, zr | fr);
             connect(xa, xb, zy - hy, zy + hy, fy0, fy1, rgb);
             continue;
         }
@@ -2495,7 +2814,9 @@ void Timeline::draw_fiber_links(ImDrawList* dl, float content_top, float clip_y0
             if (d.fiber != ref.track || d.b >= ze || d.e <= zb) continue;
             const float xa = std::max(d.xa, x_of(s.to_timeline(std::max(d.b, zb))));
             const float xb = std::min(d.xb, std::max(x_of(s.to_timeline(std::min(d.e, ze))), xa + 1));
+            set_overlay_clip(dl, d.region);
             mark(xa, xb, d.y + 1, d.y + lane_h_ - 1, d.rgb);
+            set_overlay_clip(dl, d.region | zr);
             if (matches <= kMaxConnected) connect(xa, xb, d.y, d.y + lane_h_, zy - hy, zy + hy, d.rgb);
         }
     }
@@ -2514,9 +2835,11 @@ void Timeline::draw_selection(ImDrawList* dl, float content_top, float clip_y0, 
         xb = std::max(x_of(z->end == kTimeMax ? stream_now(s) : s.to_timeline(z->end)), xa + 1);
         return true;
     };
+    // (Also sets the clip to where its row is: the scrolled rows or the pinned band.)
     auto box = [&](const ZoneRef& ref, ImVec2& a, ImVec2& b) {
         float xa = 0, xb = 0, y = 0;
         if (!span(ref, xa, xb) || !zone_row_y(ref, y)) return false;
+        set_overlay_clip(dl, overlay_region(ref.track));
         if (xb - xa < kMinW) {
             const float c = (xa + xb) * 0.5f;
             xa = c - kMinW * 0.5f;
@@ -2538,6 +2861,7 @@ void Timeline::draw_selection(ImDrawList* dl, float content_top, float clip_y0, 
     float sa = 0, sb = 0;
     if (span(selected_, sa, sb)) {
         const ImU32 guide = (kSelCol & ~IM_COL32_A_MASK) | IM_COL32(0, 0, 0, 70);
+        set_overlay_clip(dl, 3);
         dl->AddLine(ImVec2(sa, clip_y0), ImVec2(sa, clip_y1), guide);
         if (sb - sa >= 2) dl->AddLine(ImVec2(sb, clip_y0), ImVec2(sb, clip_y1), guide);
         ImVec2 a, b;
@@ -2590,6 +2914,7 @@ void Timeline::draw_selection(ImDrawList* dl, float content_top, float clip_y0, 
         }
     } else if (panel_mark_ == PanelMark::Time) {
         const float x = x_of(panel_t_);
+        set_overlay_clip(dl, 3);
         dl->AddLine(ImVec2(x, clip_y0), ImVec2(x, clip_y1), IM_COL32(255, 255, 255, 140), 1.5f);
     }
     panel_mark_ = PanelMark::None;
@@ -2606,6 +2931,119 @@ void Timeline::draw_selection(ImDrawList* dl, float content_top, float clip_y0, 
     } else {
         flash_ref_ = {};
     }
+}
+
+void Timeline::set_overlay_clip(ImDrawList* dl, int region) {
+    // (draw() pushed the scrolled rows' clip rect for the overlays: switching replaces it, and only when it changes,
+    // so that a frame without anything in the band keeps one draw command.)
+    if (!band_tracks_) return;
+    region = std::clamp(region, 1, 3);
+    if (region == overlay_clip_) return;
+    dl->PopClipRect();
+    dl->PushClipRect(overlay_rects_[region][0], overlay_rects_[region][1], true);
+    overlay_clip_ = region;
+}
+
+void Timeline::band_drag_drop(const Row& r) {
+    // On the label button just submitted: drag it, drop it onto another label in the band; the dragged pin takes
+    // that pin's place (above it when moved up, below when moved down).
+    if (r.lane != kBandLane || r.count >= pins_.size()) return;
+    if (ImGui::BeginDragDropSource()) {
+        const uint32_t pin = r.count;
+        ImGui::SetDragDropPayload("svkt_pin", &pin, sizeof pin);
+        ImGui::TextUnformatted(pin_title(pin).c_str());
+        ImGui::TextDisabled("drop onto another pinned item to move it there");
+        ImGui::EndDragDropSource();
+    }
+    if (ImGui::BeginDragDropTarget()) {
+        if (const ImGuiPayload* p = ImGui::AcceptDragDropPayload("svkt_pin");
+            p && p->DataSize == int(sizeof(uint32_t))) {
+            uint32_t from = 0;
+            std::memcpy(&from, p->Data, sizeof from);
+            move_pin(from, r.count);
+        }
+        ImGui::EndDragDropTarget();
+    }
+}
+
+void Timeline::band_menu_items(const Row& r) {
+    // Moving a pin (with everything it stands for: a name pinned in all processes moves all of them).
+    if (r.lane != kBandLane || r.count >= pins_.size()) return;
+    const size_t i = r.count, n = pins_.size();
+    ImGui::Separator();
+    if (n > 1) {
+        if (ImGui::MenuItem("Move up", nullptr, false, i > 0)) move_pin(i, i - 1);
+        if (ImGui::MenuItem("Move down", nullptr, false, i + 1 < n)) move_pin(i, i + 1);
+        if (ImGui::MenuItem("Move to the top", nullptr, false, i > 0)) move_pin(i, 0);
+        if (ImGui::MenuItem("Move to the bottom", nullptr, false, i + 1 < n)) move_pin(i, n - 1);
+        ImGui::TextDisabled("or drag its label up or down in the band");
+    }
+    if (ImGui::MenuItem("All pinned items...")) open_pinned_list();
+    ImGui::SetItemTooltip("Every pin, also those with no room in the band: unpin or reorder them.");
+}
+
+void Timeline::scroll_band_to_pin(size_t pin) {
+    // (The next frame clamps it to the band's range.)
+    for (const BandItem& it : band_items_)
+        if (it.first_row < pinned_rows_.size() && pinned_rows_[it.first_row].count == pin) {
+            band_scroll_ = it.y;
+            return;
+        }
+}
+
+void Timeline::draw_pinned_list() {
+    // Every pin, top to bottom, also those left out of the band for lack of room (they cannot be reached there):
+    // a checkbox to unpin, the name to drag up or down.
+    if (open_pins_list_) {
+        ImGui::OpenPopup("##pinned_list");
+        open_pins_list_ = false;
+    }
+    if (!ImGui::BeginPopup("##pinned_list")) return;
+    ImGui::TextUnformatted("Pinned to the top");
+    ImGui::TextDisabled("top to bottom: click a name to scroll the band to it, drag it to move it; uncheck to unpin");
+    ImGui::Separator();
+    if (pins_.empty()) ImGui::TextDisabled("Nothing pinned: right-click a thread, fiber group or counter label.");
+    // Per pin: the items it stands for in the band and whether one of them has room there.
+    std::vector<uint32_t> items(pins_.size(), 0);
+    std::vector<uint8_t> shown(pins_.size(), 0);
+    for (const BandItem& it : band_items_) {
+        const uint32_t p = it.first_row < pinned_rows_.size() ? pinned_rows_[it.first_row].count : kNone;
+        if (p >= pins_.size()) continue;
+        ++items[p];
+        shown[p] = shown[p] || it.shown;
+    }
+    size_t remove = SIZE_MAX, from = SIZE_MAX, to = SIZE_MAX;
+    for (size_t i = 0; i < pins_.size(); ++i) {
+        const std::string title = pin_title(i);
+        ImGui::PushID(title.c_str());  // (by pin, not index: the dragged row keeps its ID when it moves)
+        bool on = true;
+        if (ImGui::Checkbox("##on", &on)) remove = i;
+        ImGui::SetItemTooltip(pins_[i].stream == kNone ? "Unpin it in all processes." : "Unpin it.");
+        ImGui::SameLine();
+        if (ImGui::Selectable(title.c_str(), false, ImGuiSelectableFlags_NoAutoClosePopups)) scroll_band_to_pin(i);
+        if (ImGui::IsItemHovered() && !ImGui::IsItemActive())
+            ImGui::SetTooltip("Click to scroll the band to it, drag up or down to move it.");
+        if (ImGui::IsItemActive() && !ImGui::IsItemHovered()) {
+            const float dy = ImGui::GetMouseDragDelta(ImGuiMouseButton_Left).y;
+            if (dy < 0 && i > 0) to = i - 1;
+            if (dy > 0 && i + 1 < pins_.size()) to = i + 1;
+            if (to != SIZE_MAX) {
+                from = i;
+                ImGui::ResetMouseDragDelta(ImGuiMouseButton_Left);
+            }
+        }
+        if (items[i] == 0) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("(not in a shown process)");
+        } else if (!shown[i]) {
+            ImGui::SameLine();
+            ImGui::TextColored(ImVec4(0.67f, 0.9f, 0.67f, 1), "(out of the band's view)");
+        }
+        ImGui::PopID();
+    }
+    if (remove != SIZE_MAX) remove_pin(remove);
+    else if (from != SIZE_MAX) move_pin(from, to);
+    ImGui::EndPopup();
 }
 
 void Timeline::draw_flows(ImDrawList* dl, float content_top) {

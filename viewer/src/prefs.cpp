@@ -15,12 +15,39 @@ namespace svkt::viewer {
 
 namespace {
 
-// One persisted field: its key, its value as text, and the parse of that text (false: malformed, s unchanged).
+// One persisted field: its key, its value as text, and the parse of that text (false: malformed, s unchanged). A key
+// that is only read (an older version's, taken over into a newer one) has no `get` and is not written.
 struct Field {
     const char* key;
     std::string (*get)(const TimelineSettings&);
     bool (*set)(TimelineSettings&, std::string_view);
 };
+
+// A list of names as one value (list_field): false if malformed.
+bool parse_list(std::string_view v, std::vector<std::string>& names) {
+    auto hex = [](char c) {
+        return c >= '0' && c <= '9'   ? c - '0'
+               : c >= 'A' && c <= 'F' ? c - 'A' + 10
+               : c >= 'a' && c <= 'f' ? c - 'a' + 10
+                                      : -1;
+    };
+    names.clear();
+    std::string cur;
+    for (size_t i = 0; i <= v.size(); ++i) {
+        if (i == v.size() || v[i] == ',') {
+            // (No empty names, no duplicates.)
+            if (!cur.empty() && std::find(names.begin(), names.end(), cur) == names.end()) names.push_back(cur);
+            cur.clear();
+        } else if (v[i] == '%') {
+            if (i + 2 >= v.size() || hex(v[i + 1]) < 0 || hex(v[i + 2]) < 0) return false;
+            cur += static_cast<char>(hex(v[i + 1]) * 16 + hex(v[i + 2]));
+            i += 2;
+        } else {
+            cur += v[i];
+        }
+    }
+    return true;
+}
 
 template <bool TimelineSettings::* M>
 constexpr Field bool_field(const char* key) {
@@ -70,28 +97,8 @@ constexpr Field list_field(const char* key) {
                 return out;
             },
             [](TimelineSettings& s, std::string_view v) {
-                auto hex = [](char c) {
-                    return c >= '0' && c <= '9'   ? c - '0'
-                           : c >= 'A' && c <= 'F' ? c - 'A' + 10
-                           : c >= 'a' && c <= 'f' ? c - 'a' + 10
-                                                  : -1;
-                };
                 std::vector<std::string> names;
-                std::string cur;
-                for (size_t i = 0; i <= v.size(); ++i) {
-                    if (i == v.size() || v[i] == ',') {
-                        // (No empty names, no duplicates.)
-                        if (!cur.empty() && std::find(names.begin(), names.end(), cur) == names.end())
-                            names.push_back(cur);
-                        cur.clear();
-                    } else if (v[i] == '%') {
-                        if (i + 2 >= v.size() || hex(v[i + 1]) < 0 || hex(v[i + 2]) < 0) return false;
-                        cur += static_cast<char>(hex(v[i + 1]) * 16 + hex(v[i + 2]));
-                        i += 2;
-                    } else {
-                        cur += v[i];
-                    }
-                }
+                if (!parse_list(v, names)) return false;
                 s.*M = std::move(names);
                 return true;
             }};
@@ -142,8 +149,33 @@ const Field kFields[] = {
     u32_field<&TimelineSettings::fiber_group_auto_open, 0, 1000000>("expand_fiber_groups_up_to"),
     u32_field<&TimelineSettings::max_depth_shown, 0, 4096>("max_depth_shown"),
     u32_field<&TimelineSettings::max_flows_in_view, 10, 1000000>("max_flows_in_view"),
-    list_field<&TimelineSettings::pinned_counters>("pinned_counters"),
+    list_field<&TimelineSettings::pinned>("pinned"),
+    {"pinned_band_share",
+     [](const TimelineSettings& s) {
+         char buf[32];
+         const auto r = std::to_chars(buf, buf + sizeof buf, s.pinned_band_share);
+         return std::string(buf, r.ptr);
+     },
+     [](TimelineSettings& s, std::string_view v) {
+         float f = 0;
+         const auto r = std::from_chars(v.data(), v.data() + v.size(), f);
+         if (r.ec != std::errc() || r.ptr != v.data() + v.size() || !std::isfinite(f)) return false;
+         s.pinned_band_share = std::clamp(f, 0.05f, 0.95f);
+         return true;
+     }},
     list_field<&TimelineSettings::hidden_counters>("hidden_counters"),
+    // Read only: counter plots pinned in all processes, from before threads and fiber groups could be pinned too.
+    // Taken over into "pinned" (after its entries, unless there already); the next write has only "pinned".
+    {"pinned_counters", nullptr,
+     [](TimelineSettings& s, std::string_view v) {
+         std::vector<std::string> names;
+         if (!parse_list(v, names)) return false;
+         for (const std::string& n : names) {
+             std::string e = Timeline::pin_text(Timeline::PinKind::Counter, n);
+             if (std::find(s.pinned.begin(), s.pinned.end(), e) == s.pinned.end()) s.pinned.push_back(std::move(e));
+         }
+         return true;
+     }},
 };
 
 std::string_view trim(std::string_view s) {
@@ -171,6 +203,7 @@ std::filesystem::path default_prefs_path() {
 std::string format_prefs(const TimelineSettings& s) {
     std::string out;
     for (const Field& f : kFields) {
+        if (!f.get) continue;  // (read only)
         out += f.key;
         out += '=';
         out += f.get(s);
@@ -228,6 +261,7 @@ void PrefsFile::start(const TimelineSettings& s) { seen_ = s; }
 void PrefsFile::update(const TimelineSettings& s, uint64_t now_ns) {
     if (!(s == seen_)) {
         for (const Field& f : kFields) {
+            if (!f.get) continue;
             const std::string v = f.get(s);
             if (v != f.get(seen_)) f.set(saved_, v);
         }

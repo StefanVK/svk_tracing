@@ -560,7 +560,7 @@ TEST_CASE("headless UI: pinned counters sit in a band at the top, hidden ones ar
     for (int i = 0; i < 2; ++i) frame(app);
     // Both leave the process's counters; the pinned one is drawn in the band.
     CHECK(tl.pinned_height() > 0);
-    CHECK(tl.pinned_height() <= counter_h + 2);
+    CHECK(tl.pinned_height() <= counter_h + Timeline::kBandEdge);
     CHECK(tl.content_height() == doctest::Approx(h0 - 2 * counter_h));
     CHECK(tl.stats().items > 0);
     // Pinning a hidden name shows it, hiding a pinned one unpins it.
@@ -569,7 +569,7 @@ TEST_CASE("headless UI: pinned counters sit in a band at the top, hidden ones ar
     CHECK(!tl.counter_hidden("hidden_one"));
     tl.set_counter_hidden("pinned_one", true);
     CHECK(!tl.counter_pinned("pinned_one"));
-    CHECK(tl.settings.pinned_counters == std::vector<std::string>{"hidden_one"});
+    CHECK(tl.settings.pinned == std::vector<std::string>{"counter:hidden_one"});
     for (int i = 0; i < 2; ++i) frame(app);
     CHECK(tl.pinned_height() > 0);
     CHECK(tl.content_height() == doctest::Approx(h0 - 2 * counter_h));
@@ -595,8 +595,9 @@ TEST_CASE("headless UI: pinned counters sit in a band at the top, hidden ones ar
     REQUIRE(g.OpenPopupStack.Size == 1);
     const ImGuiWindow* popup = g.OpenPopupStack[0].Window;
     REQUIRE(popup != nullptr);
-    // Title, separator, Pin / Unpin, Hide and a note: well under 8 lines (three plots' items were ~3x that).
-    CHECK(popup->ContentSize.y < ImGui::GetFontSize() * 8);
+    // Title, Pin / Unpin, the four move entries and a note, Hide: well under 16 lines (three plots' items stacked
+    // were ~3x that).
+    CHECK(popup->ContentSize.y < ImGui::GetFontSize() * 16);
     key(app, ImGuiKey_Escape);
     frame(app);
     CHECK(!ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel));
@@ -638,7 +639,7 @@ TEST_CASE("headless UI: a counter pinned in one process or in all of them") {
     tl.set_counter_pinned_in(0, "load", true);
     settle();
     CHECK(pinned_in({true, false, false}));
-    CHECK(tl.settings.pinned_counters.empty());
+    CHECK(tl.settings.pinned.empty());
     CHECK(tl.pinned_height() > 0);
     CHECK(tl.content_height() == doctest::Approx(h0 - counter_h));
     const float band1 = tl.pinned_height();
@@ -647,7 +648,7 @@ TEST_CASE("headless UI: a counter pinned in one process or in all of them") {
     tl.set_counter_pinned("load", true);
     settle();
     CHECK(pinned_in({true, true, true}));
-    CHECK(tl.settings.pinned_counters == std::vector<std::string>{"load"});
+    CHECK(tl.settings.pinned == std::vector<std::string>{"counter:load"});
     CHECK(tl.pinned_height() > band1);
     CHECK(tl.content_height() == doctest::Approx(h0 - 3 * counter_h));
 
@@ -655,7 +656,7 @@ TEST_CASE("headless UI: a counter pinned in one process or in all of them") {
     tl.set_counter_pinned_in(1, "load", false);
     settle();
     CHECK(pinned_in({true, false, true}));
-    CHECK(tl.settings.pinned_counters.empty());
+    CHECK(tl.settings.pinned.empty());
     CHECK(tl.content_height() == doctest::Approx(h0 - 2 * counter_h));
 
     // Kept pinned in one process only.
@@ -663,7 +664,7 @@ TEST_CASE("headless UI: a counter pinned in one process or in all of them") {
     tl.set_counter_pinned_in(2, "load", true);
     settle();
     CHECK(pinned_in({false, false, true}));
-    CHECK(tl.settings.pinned_counters.empty());
+    CHECK(tl.settings.pinned.empty());
     CHECK(tl.content_height() == doctest::Approx(h0 - counter_h));
     CHECK(tl.pinned_height() == doctest::Approx(band1));
 
@@ -688,6 +689,299 @@ TEST_CASE("headless UI: a counter pinned in one process or in all of them") {
     CHECK(!tl.counter_pinned_in(0, "queue"));
     CHECK(tl.pinned_height() == 0);
     CHECK(tl.content_height() == doctest::Approx(h0));
+    CHECK(draw_data_finite());
+}
+
+TEST_CASE("headless UI: threads and fiber groups pinned to the band, in the order the user sorts them") {
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    // main, three threads named "worker", one "io"; three "upload" fibers; a counter "load". A flow goes from io to
+    // the first worker.
+    const uint64_t F = P::make_flow_id(1, 61);
+    Builder b = r3_stream();
+    for (uint64_t t = 2; t <= 4; ++t) b.track(t, P::TrackKind::Thread, "worker", t);
+    b.track(5, P::TrackKind::Thread, "io", 5);
+    for (uint64_t i = 0; i < 3; ++i) b.track(0x200 + i, P::TrackKind::Fiber, "upload", 0, 1, 1000 + i * 1000);
+    b.str(2, "load");
+    auto events = [&](uint64_t track, uint64_t tb, uint64_t te, const svkt::test::Flows& fl = {}) {
+        b.begin_events(track);
+        b.zone(1, 0, 1, 0, tb, te, fl);
+        b.end_events();
+    };
+    events(1, 50, 20000);
+    events(5, 100, 500, {{1, F}});
+    events(2, 1000, 2000, {{3, F}});
+    events(3, 1100, 2100);
+    events(4, 1200, 2200);
+    for (uint64_t i = 0; i < 3; ++i) events(0x200 + i, 1000 + i * 1000, 1500 + i * 1000);
+    b.begin_events(1);
+    for (uint64_t i = 0; i < 20; ++i) b.counter(2, 100 + i * 1000, double(i));
+    b.end_events();
+    r3_feed(app, b);
+    TraceModel& m = app.model();
+    Timeline& tl = app.timeline();
+    tl.settings.fiber_group_auto_open = 100;  // every fiber group expanded
+    auto settle = [&] {
+        for (int i = 0; i < 3; ++i) frame(app);
+    };
+    settle();
+    auto ref_on = [&](uint64_t id, int64_t t) {
+        const Track* tr = m.find_track(0, id);
+        REQUIRE(tr);
+        const ZoneRef r = m.zone_at(tr->index, t, 0);
+        REQUIRE(r.valid());
+        return r;
+    };
+    const ZoneRef zio = ref_on(5, 200), zw2 = ref_on(2, 1500), zw3 = ref_on(3, 1500), zw4 = ref_on(4, 1500),
+                  zup = ref_on(0x200, 1200);
+    // Where a zone is drawn: -1 not at all, 1 in the scrolled rows, 2 in the band (its screen y with it).
+    auto where = [&](const ZoneRef& r, float* y = nullptr) {
+        ImVec2 p;
+        if (!tl.screen_pos_of(r, p)) return -1;
+        if (y) *y = p.y;
+        if (p.y >= tl.tracks_view_top()) return 1;
+        return p.y >= tl.tracks_view_top() - tl.pinned_height() ? 2 : 0;
+    };
+    const float h0 = tl.content_height();
+    for (const ZoneRef& r : {zio, zw2, zw3, zup}) CHECK(where(r) == 1);
+    CHECK(tl.pinned_height() == 0);
+
+    // A thread by its name and a fiber group, in all processes: both leave their process for the band, in pin
+    // order, and are kept for the next start.
+    tl.set_thread_name_pinned("io", true);
+    tl.set_fibers_pinned("upload", true);
+    settle();
+    float y_io = 0, y_up = 0;
+    CHECK(where(zio, &y_io) == 2);
+    CHECK(where(zup, &y_up) == 2);
+    CHECK(y_io < y_up);
+    CHECK(where(zw2) == 1);
+    CHECK(tl.content_height() < h0);
+    CHECK(tl.settings.pinned == std::vector<std::string>{"thread:io", "fibers:upload"});
+    CHECK(tl.track_in_band(zio.track));
+    CHECK(tl.track_in_band(zup.track));
+    CHECK(!tl.track_in_band(zw2.track));
+    // The flow from the band (io) to the scrolled rows (worker): both ends drawn where their zones are.
+    tl.select(zio, false);
+    settle();
+    const auto anchors = tl.flow_anchors(F);
+    REQUIRE(anchors.size() == 2);
+    CHECK(anchors[0].pos.y == doctest::Approx(y_io));
+    CHECK(anchors[1].pos.y >= tl.tracks_view_top());
+    tl.clear_selection();
+    // A zone in the band takes the mouse there.
+    {
+        ImVec2 p;
+        REQUIRE(tl.screen_pos_of(zio, p));
+        frame(app, &p);
+        frame(app, &p);
+        CHECK(tl.hover().kind == Hover::Kind::Zone);
+        CHECK(tl.hover().ref == zio);
+    }
+
+    // Sorted: the fiber group to the top (with all it stands for); the order is kept.
+    tl.move_pin(1, 0);
+    settle();
+    CHECK(where(zio, &y_io) == 2);
+    CHECK(where(zup, &y_up) == 2);
+    CHECK(y_up < y_io);
+    CHECK(tl.settings.pinned == std::vector<std::string>{"fibers:upload", "thread:io"});
+
+    // Dragging a label in the band onto another moves its pin there: io's header (now second) onto the group's
+    // header (first).
+    {
+        const float band_top = tl.tracks_view_top() - tl.pinned_height();
+        const float x = tl.area_left() - 40;
+        const ImVec2 from(x, y_io - ImGui::GetFontSize() * 0.5f - 8);  // io's header row, above its lane
+        const ImVec2 to(x, band_top + 6);                              // the group's header row
+        frame(app, &from);
+        frame(app, &from, 0, false);
+        for (int k = 1; k <= 6; ++k) {
+            const ImVec2 p(x, from.y + (to.y - from.y) * float(k) / 6.0f);
+            frame(app, &p);
+        }
+        frame(app, &to, 0, true);
+        settle();
+        CHECK(tl.settings.pinned == std::vector<std::string>{"thread:io", "fibers:upload"});
+    }
+
+    // One thread, then its name: the name's pin replaces the thread's, in its place; keeping one thread of the
+    // name, and unpinning one, go back to pins of single threads (not kept).
+    tl.set_thread_pinned(zw2.track, true);
+    settle();
+    CHECK(where(zw2) == 2);
+    CHECK(where(zw3) == 1);
+    CHECK(tl.pins().size() == 3);
+    CHECK(tl.settings.pinned == std::vector<std::string>{"thread:io", "fibers:upload"});
+    tl.move_pin(2, 0);
+    tl.set_thread_name_pinned("worker", true);
+    settle();
+    CHECK(where(zw2) == 2);
+    CHECK(where(zw3) == 2);
+    CHECK(tl.settings.pinned == std::vector<std::string>{"thread:worker", "thread:io", "fibers:upload"});
+    tl.set_thread_pinned(zw3.track, false);
+    settle();
+    CHECK(where(zw2) == 2);
+    CHECK(where(zw3) == 1);
+    CHECK(tl.thread_pinned(zw2.track));
+    CHECK(!tl.thread_pinned(zw3.track));
+    CHECK(tl.settings.pinned == std::vector<std::string>{"thread:io", "fibers:upload"});
+    REQUIRE(tl.pins().size() == 4);  // worker 2, worker 4, io, upload
+    CHECK(tl.pins()[0].track == zw2.track);
+    CHECK(tl.pins()[1].track == zw4.track);
+    CHECK(where(zw4) == 2);
+    tl.set_thread_pinned(zw4.track, false);
+    settle();
+    CHECK(where(zw4) == 1);
+    REQUIRE(tl.pins().size() == 3);
+    CHECK(tl.pins()[0].track == zw2.track);
+    // Keeping one thread of a pinned name: only it stays, in the name's place.
+    tl.set_thread_name_pinned("worker", true);
+    tl.set_thread_pinned(zw4.track, true);
+    settle();
+    CHECK(where(zw2) == 1);
+    CHECK(where(zw4) == 2);
+    REQUIRE(tl.pins().size() == 3);
+    CHECK(tl.pins()[0].track == zw4.track);
+    tl.set_thread_pinned(zw4.track, false);
+    tl.set_thread_pinned(zw2.track, true);
+    tl.move_pin(2, 0);
+    settle();
+    REQUIRE(tl.pins().size() == 3);
+    CHECK(tl.pins()[0].track == zw2.track);
+
+    // Counter plots share the band and its order.
+    tl.set_counter_pinned("load", true);
+    tl.move_pin(3, 0);
+    settle();
+    CHECK(tl.settings.pinned == std::vector<std::string>{"counter:load", "thread:io", "fibers:upload"});
+    float y_w2 = 0;
+    CHECK(where(zw2, &y_w2) == 2);
+    CHECK(where(zio, &y_io) == 2);
+    CHECK(y_w2 < y_io);
+
+    // A hidden name stays hidden (pinned or not); pinning it again shows it.
+    tl.set_name_hidden(false, "io", true);
+    settle();
+    CHECK(where(zio) == -1);
+    tl.set_thread_name_pinned("io", true);
+    CHECK(!tl.name_hidden(false, "io"));
+    settle();
+    CHECK(where(zio) == 2);
+
+    // Right-click on a thread's label in the band: its menu only (with the move entries).
+    {
+        float y = 0;
+        REQUIRE(where(zw2, &y) == 2);
+        const ImVec2 mouse(tl.area_left() - 40, y - ImGui::GetFontSize() * 0.5f - 8);
+        frame(app, &mouse);
+        frame(app, &mouse, 1, false);
+        frame(app, &mouse, 1, true);
+        for (int i = 0; i < 2; ++i) frame(app, &mouse);
+        const ImGuiContext& g = *ImGui::GetCurrentContext();
+        REQUIRE(g.OpenPopupStack.Size == 1);
+        const ImGuiWindow* popup = g.OpenPopupStack[0].Window;
+        REQUIRE(popup != nullptr);
+        CHECK(popup->ContentSize.y < ImGui::GetFontSize() * 20);
+        key(app, ImGuiKey_Escape);
+        frame(app);
+    }
+
+    // Too many for the band (a lower window): the items that have no room cannot be reached in the band, so its
+    // "+N pinned" badge opens the list of all pins (a row each: unpin, drag to move).
+    {
+        ImGuiIO& io = ImGui::GetIO();
+        const ImVec2 full = io.DisplaySize;
+        for (float hgt = full.y; hgt >= 300 && (tl.pinned_left_out() == 0 || tl.pinned_height() == 0); hgt -= 20) {
+            io.DisplaySize = ImVec2(full.x, hgt);
+            settle();
+        }
+        REQUIRE(tl.pinned_height() > 0);
+        REQUIRE(tl.pinned_left_out() > 0);
+        REQUIRE(tl.pinned_content_height() > tl.pinned_height());
+        // The band scrolls on its own: the wheel over its labels.
+        CHECK(tl.pinned_scroll() == 0);
+        {
+            const ImVec2 over(tl.area_left() - 60, tl.tracks_view_top() - tl.pinned_height() + 10);
+            frame(app, &over);
+            io.AddMouseWheelEvent(0, -1);
+            frame(app, &over);
+            settle();
+            CHECK(tl.pinned_scroll() > 0);
+            io.AddMouseWheelEvent(0, 5);
+            frame(app, &over);
+            settle();
+            CHECK(tl.pinned_scroll() == 0);
+        }
+        // Its bottom edge is a splitter: dragged down, the band gets higher (kept as a share of the height);
+        // double-clicked, back to the default.
+        {
+            const float h1 = tl.pinned_height();
+            const ImVec2 edge(tl.area_left() + 200, tl.tracks_view_top() - Timeline::kBandEdge * 0.5f);
+            frame(app, &edge);
+            frame(app, &edge, 0, false);
+            for (int k = 1; k <= 4; ++k) {
+                const ImVec2 p(edge.x, edge.y + 10.0f * float(k));
+                frame(app, &p);
+            }
+            const ImVec2 end(edge.x, edge.y + 40);
+            frame(app, &end, 0, true);
+            settle();
+            CHECK(tl.pinned_height() > h1 + 30);
+            CHECK(tl.settings.pinned_band_share > Timeline::kDefaultBandShare);
+            const ImVec2 edge2(edge.x, tl.tracks_view_top() - Timeline::kBandEdge * 0.5f);
+            frame(app, &edge2);
+            for (int k = 0; k < 2; ++k) {
+                frame(app, &edge2, 0, false);
+                frame(app, &edge2, 0, true);
+            }
+            settle();
+            CHECK(tl.settings.pinned_band_share == Timeline::kDefaultBandShare);
+            CHECK(tl.pinned_height() == doctest::Approx(h1));
+        }
+        const ImVec2 badge(tl.area_left() - 10, tl.tracks_view_top() - Timeline::kBandEdge - 4);
+        frame(app, &badge);
+        frame(app, &badge, 0, false);
+        frame(app, &badge, 0, true);
+        for (int i = 0; i < 2; ++i) frame(app, &badge);
+        const ImGuiContext& g = *ImGui::GetCurrentContext();
+        REQUIRE(g.OpenPopupStack.Size == 1);
+        const ImGuiWindow* list = g.OpenPopupStack[0].Window;
+        REQUIRE(list != nullptr);
+        CHECK(list->ContentSize.y > ImGui::GetFontSize() * float(tl.pins().size() + 2));  // a row per pin
+        key(app, ImGuiKey_Escape);
+        frame(app);
+        io.DisplaySize = full;
+        settle();
+        CHECK(tl.pinned_left_out() == 0);
+    }
+
+    // Preferences loaded from outside: the pins in all processes follow settings.pinned; pins in one process
+    // keep their places.
+    tl.settings.pinned = {"fibers:upload", "thread:main"};
+    settle();
+    const ZoneRef zmain = ref_on(1, 1000);
+    CHECK(where(zmain) == 2);
+    CHECK(where(zio) == 1);
+    CHECK(where(zup) == 2);
+    // (Before: load, worker 2, io, upload; the first and third were in all processes.)
+    REQUIRE(tl.pins().size() == 3);
+    CHECK(tl.pins()[0].name == "upload");
+    CHECK(tl.pins()[1].track == zw2.track);
+    CHECK(tl.pins()[2].name == "main");
+
+    // Unpinned: everything back in its process, no band.
+    tl.set_fibers_pinned("upload", false);
+    tl.set_thread_name_pinned("main", false);
+    tl.set_thread_pinned(zw2.track, false);
+    tl.set_counter_pinned("load", false);
+    settle();
+    CHECK(tl.pins().empty());
+    CHECK(tl.pinned_height() == 0);
+    CHECK(tl.content_height() == doctest::Approx(h0));
+    for (const ZoneRef& r : {zio, zw2, zw3, zup, zmain}) CHECK(where(r) == 1);
     CHECK(draw_data_finite());
 }
 

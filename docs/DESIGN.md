@@ -1407,24 +1407,59 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   vertically (collapsible, reorderable), each with frame-set rows, thread tracks,
   fiber tracks, counter plots (the application's counters, then the `sys.*` process
   metrics of 1.11 under their own header "process metrics (n)", collapsed at first).
-  **Pinned counters**: a counter plot can be pinned (right-click its label, or the
-  checkboxes in the menu of its header) to a band at the top of the tracks area that
-  does not scroll, so that it stays in view while thread, fiber and depth rows come
-  and go above it (`hide_idle_tracks` lays out only what is in the view, and the
-  scroll anchor holds the first track header in view still: rows growing between it
-  and the counters pushed them out of view). The band is the top of the tracks child,
-  above the scrolled rows (which are clipped below it, labels' hit tests included);
-  it takes at most ~45% of the height, its rows shrinking to two text lines before the
-  last ones are left out ("+N pinned"). A plot is pinned in its process only or in all
-  processes: by name, also in processes that connect later, and kept in the settings
-  file (`pinned_counters`). Pinning in one process is for several processes or past
-  sessions with the same counters, where pinning by name would fill the band with
-  copies; those pins are by stream index (a reconnecting process keeps its stream) and
-  last until the viewer closes, since processes do not outlive it. The band shows the
-  names pinned in all processes first, then the one-process pins, each in pin order.
-  Plots can be hidden too, by name in all processes (`hidden_counters`); hiding unpins
-  a name everywhere and pinning shows it again. The header counts the pinned and hidden
-  ones. The settings lists are comma-separated and `%XX`-escaped.
+  **Pinned band**: counter plots, thread tracks and fiber groups can be pinned
+  (right-click a label; counters also through the checkboxes in the menu of their
+  header) to a band at the top of the tracks area that does not scroll, so that they
+  stay in view while thread, fiber and depth rows come and go (`hide_idle_tracks` lays
+  out only what is in the view, and the scroll anchor holds the first track header in
+  view still: rows growing between it and the counters pushed them out of view). The
+  band is the top of the tracks child, above the scrolled rows (which are clipped
+  below it, labels' hit tests included). One ordered list of pins (`Timeline::pins`)
+  sets the band's order, and the user sorts it: drag a label in the band onto another
+  (ImGui drag and drop; the dragged pin takes the other's place), or Move up / down /
+  to the top / to the bottom in a band label's menu. A pin is in one process or in all
+  processes: by name (a counter name, a thread name as its label shows it, a fiber
+  group key), also in processes that connect later, and kept in the settings file
+  (`pinned`, entries `counter:NAME`, `thread:NAME`, `fibers:KEY`, in band order; the
+  older `pinned_counters` key is read and taken over). A pin in all processes stands
+  for the item in each shown process, in process order. A thread can also be pinned on
+  its own (by track index: threads of one name are often many, `worker`). Pins in one
+  process are for several processes or past sessions with the same names, where
+  pinning by name would fill the band with copies; they are by stream / track index
+  (a reconnecting process keeps its stream) and last until the viewer closes or the
+  data is cleared. Pinning in all processes replaces the item's pins in one process,
+  in the place of the first; turning a pin in all processes into pins in one process
+  (unpin here / keep pinned here only; for a thread name: unpin this thread / keep
+  only this one) puts them in its place. A change of `settings.pinned` from outside
+  (preferences loaded) is taken over at the next layout: the pins in all processes
+  follow it, in the places such pins had. Pinned items stay when idle (as arranged
+  tracks); with `hide_idle_tracks` a thread's depth rows and a fiber group's rows
+  follow the view as in the process. The band is as high as its items, at most a
+  share of the tracks area (`pinned_band_share`, 45% by default, kept): its bottom
+  edge is a splitter (drag to resize, double-click for the default), a 4 px line in an
+  accent colour with a shadow on the rows below, so that the band's end is easy to
+  see. Beyond that share counter plots shrink to two text lines, then the band
+  scrolls on its own (`band_scroll_`): the wheel over its labels (Shift/Ctrl + wheel
+  over its timeline area), a thin scrollbar at the right of the band area, a reveal of
+  a zone in it. Items out of its view are counted on a "+N pinned" badge; the badge
+  (and "All pinned items..." in a band label's menu) opens a list of every pin, top to
+  bottom: click a name to scroll the band to it, drag it up or down to move it, a
+  checkbox to unpin it. Its rows are laid
+  out per item (`build_band`, before the processes, which then leave those threads and
+  groups out) with y relative to the item; draw() places the items each frame and
+  sets the threads' TrackGeom and the groups' rows (`band_row_y`) in content
+  coordinates for the band's place on screen (content y = item y - band scroll + rows'
+  scroll - band height; items scrolled out of the band's view are not laid out), so
+  that flows, related outlines, selection marks and fiber links find
+  them as any other row. Those overlays are drawn after the band's rows and clipped
+  by where they are (`set_overlay_clip`): to the scrolled rows, to the band, or to
+  both for a flow link or fiber connector between the two (a point of a row scrolled
+  under the band stays hidden there); the clip rect only changes while the band holds
+  a thread or fiber group. A revealed zone in the band needs no scrolling. Hidden
+  names win over pins (pinning shows a name again). Plots can be hidden by name in
+  all processes (`hidden_counters`); hiding unpins a counter name everywhere. The
+  counters header counts the pinned and hidden plots, the fibers header the pinned
+  groups. The settings lists are comma-separated and `%XX`-escaped.
   **Fibers** are grouped by coroutine function: the key
   is the fiber's full name (the track name, or the name of its first depth-0 zone when
   the track name is a cut-off prefix of it: producers keep 47 bytes, coroutine

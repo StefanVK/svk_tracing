@@ -679,6 +679,47 @@ Viewer:
   `protocol.hpp`; the decoder test's Hello line expects revision 1.
 * PROTOCOL 4 / 9 / 10, DESIGN 1.2, 1.8 "Async zones", 4 "Label column", README.
 
+### 2026-11-22: viewer: threads and fiber groups pinned to the top; the band sorted by the user
+
+* Requested: "pin to top for threads and fibers as well" and "user sortable pinned
+  tracks". The band at the top that does not scroll (counter plots until now) takes thread
+  tracks and fiber groups too, from the right-click menu of their labels: a thread on its own
+  (until the viewer closes) or every thread of its name in all processes (kept); a fiber group
+  in this process or in all processes (kept), as counters. One ordered pin list sets the band's
+  order: drag a label in the band onto another, or Move up / down / to the top / to the bottom
+  in its menu; the order of the pins in all processes is kept in the settings file (new key
+  `pinned` with `counter:` / `thread:` / `fibers:` entries; the older `pinned_counters` key is
+  read and taken over).
+* Threads and fiber groups in the band show their rows as in the process (with *Hide idle
+  tracks*, the depth rows / fiber rows in view), stay when idle, and keep everything rows do:
+  zone hover and selection, flows (a link between the band and the scrolled rows crosses the
+  band's edge; the overlays are clipped per item, so a row scrolled under the band stays
+  hidden), related outlines, fiber slice marks, track shading. The item that crosses the
+  band's bottom (at most ~45% of the height) is cut off there instead of being left out.
+* Then requested (after trying it): a more noticeable line at the bottom of the band
+  (now a 4 px accent line with a shadow on the rows below), and a way to reach items that do not
+  fit (the band did not scroll, so they had no label to right-click; the user reached for a
+  splitter or a scrollbar): the band's edge is a splitter (drag to resize, double-click for
+  the default; the share is kept, `pinned_band_share`), and the band scrolls on its own when
+  its items need more (wheel over its labels, a scrollbar at its right, reveal). The
+  "+N pinned" badge, and "All pinned items..." in a band label's menu, open a list of every
+  pin (click to scroll the band to it, drag to move it, uncheck to unpin).
+* Async groups (protocol minor revision 1, above) are pinned as fiber groups (`fibers:` entries).
+* Screenshot options `--pin-thread NAME`, `--pin-fibers KEY`. DESIGN 4 "Pinned band".
+* Tests: viewer `threads and fiber groups pinned to the band, in the order the user sorts them`
+  (band vs scrolled rows by screen position, a flow from the band to the rows, hover in the
+  band, `move_pin`, a drag of one band label onto another, thread vs name pins and their
+  conversions, counters in the same order, hidden names, a low window: the band scrolls with
+  the wheel over its labels, its edge dragged / double-clicked, the "+N pinned" badge opens the
+  list; preferences changed from outside, unpin all); the settings file test covers `pinned`,
+  `pinned_band_share`, the old key and pin texts. Not covered by a test: dragging the band's
+  scrollbar.
+* Verified on the tree merged with the async track kind: Windows MSVC 19.52 full build
+  warning-clean, ctest 28/28; Docker clang 18 (`CTEST_ARGS="-R viewer"`, `SKIP_BENCH=1`):
+  warning-clean, `CI OK` (g++ 13 likewise before the scrolling band and the merge); screenshots
+  of pinned threads and fiber groups, a flow from the band into the rows, the scrolled band. The
+  user tried it by hand (band edge, scrolling, list). Not run: g++ 14.
+
 ### 2026-11-22: async zones (`svkt::AsyncZone`, `SVKT_ASYNC_BEGIN`) for commands, requests, jobs
 
 * Requested: commands from a client as overlapping bars named at run time in a row of

@@ -55,4 +55,4 @@ Goal: tracing must never stall the traced application.
 - `.vscode/` is the user's and stays uncommitted.
 - Commit style: plain descriptive subject (no conventional-commit prefix), bullet-list body; docs (`STATUS.md`, `DESIGN.md`, `PROTOCOL.md`, `README.md`) are updated in the same commit as the code they describe.
 - `.gitattributes` forces LF for `*.sh`, `*.py` and `Dockerfile`.
-- C/C++ is formatted with clang-format **22** and `.clang-format` (other versions format differently). A PostToolUse hook (`.claude/hooks/clang-format.ps1`) formats every edited C/C++ file; if an edit's old_string misses after a hook run, re-read the file. Manual run: `<VS 2026>\VC\Tools\Llvm\x64\bin\clang-format.exe -i --style=file <files>`. `SortIncludes` is off on purpose (Windows include order).
+- C/C++ is formatted with clang-format **22** and `.clang-format` (other versions format differently). Format edited C/C++ files before committing: `<VS 2026>\VC\Tools\Llvm\x64\bin\clang-format.exe -i --style=file <files>`. `SortIncludes` is off on purpose (Windows include order).

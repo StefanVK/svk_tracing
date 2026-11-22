@@ -59,11 +59,14 @@ struct TimelineSettings {
     // the selection / the current problem item.
     bool problems_errors_only = false;
     bool problems_this_track = false;
-    // Counter plots by name, in every process: pinned ones sit in a band at the top of the tracks that does not
-    // scroll (in pin order, each name's processes in process order, then those pinned in one process only), hidden
-    // ones are not drawn. A name is in at most one of the two lists (Timeline::set_counter_pinned / _hidden).
-    std::vector<std::string> pinned_counters;
+    // Pinned in every process, by name, in band order (top to bottom; Timeline::pins): "counter:NAME" (counter
+    // plots), "thread:NAME" (thread tracks named so) and "fibers:KEY" (a fiber group). Pins in one process are not
+    // kept (Timeline::Pin). Hidden counter plots are not drawn; a counter name is pinned or hidden, not both.
+    std::vector<std::string> pinned;
     std::vector<std::string> hidden_counters;
+    // Highest the pinned band may get, as a share of the tracks area (drag its bottom edge; it scrolls when its
+    // items need more).
+    float pinned_band_share = 0.45f;
 
     // (Persisted between runs by prefs.cpp: a new field needs its entry there.)
     bool operator==(const TimelineSettings&) const = default;
@@ -238,10 +241,35 @@ public:
     static bool is_system_counter(std::string_view name) { return name.substr(0, 4) == "sys."; }
     // What a process metric measures (for tooltips); nullptr for a name the viewer does not know.
     static const char* system_counter_help(std::string_view name);
-    // Counter plots pinned to the band at the top / hidden. Pinned in all processes by name (settings.pinned_counters,
-    // kept for the next start) or in one process (this run only); hidden by name (settings.hidden_counters).
-    // Pinning shows a name again, hiding one unpins it everywhere. Pinning a name in all processes replaces its
-    // one-process pins; unpinning it there drops them too.
+    // ---- pinned band (DESIGN 4 "Pinned band") ----
+    // Counter plots, thread tracks and fiber groups pinned to a band at the top of the tracks area that does not
+    // scroll, in the order of pins() (the user sorts it: drag a label in the band, or its menu). A pin in all
+    // processes goes by name (kept for the next start, settings.pinned) and stands for that item in every shown
+    // process, in process order; a pin in one process lasts until the viewer closes or the data is cleared. Pinning
+    // in all processes replaces the item's pins in one process (at the place of the first), unpinning there drops
+    // them too; pinning a name shows it again (counter plots, thread names, fiber groups).
+    enum class PinKind : uint8_t { Counter, Thread, Fibers };
+    struct Pin {
+        PinKind kind = PinKind::Counter;
+        uint32_t stream = reader::kNone;  // kNone: in all processes, by name
+        uint32_t track = reader::kNone;   // Thread in one process: that thread track (the name is its label)
+        std::string name;                 // counter name, thread name (track_label) or fiber group key
+        bool operator==(const Pin&) const = default;
+    };
+    const std::vector<Pin>& pins() const { return pins_; }
+    // Moves the pin at `from` to index `to` (both into pins()): what is shown for it moves with it.
+    void move_pin(size_t from, size_t to);
+    // Removes the pin at this index (a pin in all processes: everywhere).
+    void remove_pin(size_t index);
+    // Opens the list of all pins (also those that do not fit in the band): unpin, reorder. The band's "+N pinned"
+    // badge and the menus of its labels open it.
+    void open_pinned_list() { open_pins_list_ = true; }
+    // Height of the line at the bottom of the band (part of pinned_height()).
+    static constexpr float kBandEdge = 4.0f;
+    // Its settings.pinned text ("counter:NAME", ...), and back (false: not a pin text).
+    static std::string pin_text(PinKind kind, std::string_view name);
+    static bool parse_pin_text(std::string_view text, PinKind& kind, std::string& name);
+    // Counter plots: hidden by name (settings.hidden_counters); hiding a name unpins it everywhere.
     bool counter_pinned(std::string_view name) const;  // in all processes
     bool counter_hidden(std::string_view name) const;
     // Pinned in this process, in all processes or in this one only.
@@ -251,8 +279,29 @@ public:
     // pinned in the other processes that have it (as one-process pins).
     void set_counter_pinned_in(uint32_t stream, std::string_view name, bool pinned);
     void set_counter_hidden(std::string_view name, bool hidden);
+    // Fiber groups, by key: as counter plots (in all processes / in this one).
+    bool fibers_pinned(std::string_view key) const;
+    bool fibers_pinned_in(uint32_t stream, std::string_view key) const;
+    void set_fibers_pinned(std::string_view key, bool pinned);
+    void set_fibers_pinned_in(uint32_t stream, std::string_view key, bool pinned);
+    // Thread tracks: one thread (in its process), or every thread of a name in all processes (track_label).
+    // Pinning a name replaces the pins of its threads one by one. For a thread pinned by its name, the name's pin
+    // becomes pins of single threads in its place: set_thread_pinned(track, true) keeps this thread only, false
+    // every other thread of the name.
+    bool thread_name_pinned(std::string_view name) const;
+    bool thread_pinned(uint32_t track) const;  // this thread, or by its name
+    void set_thread_name_pinned(std::string_view name, bool pinned);
+    void set_thread_pinned(uint32_t track, bool pinned);
+    // In the band as of the last layout (a thread track, or a fiber of a pinned group).
+    bool track_in_band(uint32_t track) const;
     // Height of the pinned band in the last frame (0: nothing pinned in a shown process).
     float pinned_height() const { return pin_h_; }
+    // Items of the band out of its view in the last frame ("+N pinned"; the band scrolls).
+    size_t pinned_left_out() const { return pin_left_out_; }
+    // The band's own scroll offset (pixels; 0 while everything fits) and the height of all its items.
+    float pinned_scroll() const { return band_scroll_; }
+    float pinned_content_height() const { return band_content_h_; }
+    static constexpr float kDefaultBandShare = 0.45f;
     bool related_busy() const;  // also while an arrangement waits for its searches
     // Advances the related searches (draw() calls it; tools may call it to finish them) and applies a pending
     // arrangement whose searches are done.
@@ -387,6 +436,7 @@ public:
     uint64_t filter_relevance_version() const { return filter_rel_version_; }
 
 private:
+    static constexpr float kNoRowY = -1e30f;  // a band row that is not drawn (band content y can be < 0)
     struct GroupState {
         bool visible = true;
         bool collapsed = false;
@@ -427,7 +477,9 @@ private:
             bool layout_open = false;
             bool layout_hidden = false;  // hidden by the track filter (not laid out)
             bool layout_idle = false;    // no fiber alive in the view (hide_idle_tracks; not laid out)
-            float y = 0;                 // content y of the group's header row
+            bool layout_band = false;    // pinned: in the band, not in the process (with band_gen)
+            bool band_shown = false;     // in the band and drawn in the last frame (it fits)
+            float y = 0;                 // content y of the group's header row (in the band: set by draw())
         };
         std::vector<FiberGroup> fiber_groups;
         // Expanded / collapsed by the user, per group key (groups without an entry follow fiber_group_auto_open).
@@ -438,6 +490,10 @@ private:
         float collapsed_y = 0, fibers_collapsed_y = 0;
         std::vector<float> row_y;  // content y of each fiber row (< 0: not laid out)
         uint32_t idle_tracks = 0;  // thread tracks hidden by hide_idle_tracks in the last layout
+        // Fiber groups in the pinned band: layout generation their layout_band flags belong to, and the content y of
+        // their rows (set by draw() for the band's place on screen; kNoRowY: not in the band or not drawn).
+        uint32_t band_gen = 0;
+        std::vector<float> band_row_y;
     };
     struct TrackGeom {
         uint32_t frame = 0;     // layout generation stamp when valid
@@ -468,9 +524,11 @@ private:
         uint32_t stream;
         uint32_t track;  // track index (TrackHeader / Lanes / Lane), fiber group / row index, set/counter index
         int32_t lane;    // Lane: depth lane (>=0) or overflow (-1 - i); Lanes: number of depth lanes;
-                         // TrackHeader: 1 in the arranged section; Counter: 1 in the pinned band
-        uint32_t count;  // Lanes: depth lanes + overflow rows
+                         // TrackHeader: 1 in the arranged section; kBandLane: in the pinned band (TrackHeader,
+                         // FiberGroup, FiberRow, Counter)
+        uint32_t count;  // Lanes: depth lanes + overflow rows; in the band: index of its pin in pins_
     };
+    static constexpr int32_t kBandLane = 2;
 
     void ensure_groups();
     void update_origin();
@@ -489,6 +547,8 @@ private:
         bool any() const { return depth_rows > 0 || overflow || instants; }
     };
     ViewUse view_use(const reader::Track& t, int64_t l0, int64_t l1) const;
+    // The selection's track keeps the row of the selected zone (hide_idle_tracks).
+    void keep_selection_row(uint32_t track, const reader::Track& t, ViewUse& use) const;
     // Scroll anchoring across layout rebuilds: a track (or process header) on screen keeps its screen position.
     struct ScrollAnchor {
         enum class Kind : uint8_t { None, Track, Process } kind = Kind::None;
@@ -554,6 +614,7 @@ private:
         uint32_t name;
         ImU32 col;
         bool below, highlight;
+        uint8_t region;  // set_overlay_clip
     };
     std::vector<FlowLabel> flow_labels_;
     // Fiber slices drawn in this frame (draw_zone_box), for draw_fiber_links; bounded by kMaxDrawnSlices.
@@ -562,6 +623,7 @@ private:
         uint32_t rgb;     // the slice's colour
         int64_t b, e;     // local ns
         float xa, xb, y;  // screen span and lane top
+        uint8_t region;   // of its thread (set_overlay_clip)
     };
     static constexpr size_t kMaxDrawnSlices = 8192;
     std::vector<DrawnSlice> slices_drawn_;
@@ -595,16 +657,72 @@ private:
     std::vector<uint8_t> track_collapsed_;
     std::vector<TrackGeom> geom_;
     std::vector<Row> rows_;
-    // The pinned band (build_layout): a Counter row (lane 1) per pinned counter of a shown process, y and h set by
-    // draw() to fit the band; pin_h_ is the band's height in the last frame.
-    std::vector<Row> pinned_rows_;
-    float pin_h_ = 0;
-    // Counters pinned in one process (set_counter_pinned_in), in pin order; never a name pinned in all processes.
-    struct ProcessPin {
-        uint32_t stream;
-        std::string name;
+    // ---- pinned band ----
+    // Pins in band order. Those in all processes are mirrored to settings.pinned (pinned_seen_: as last written or
+    // taken over; a change from outside, e.g. loaded preferences, is taken over by sync_pins).
+    std::vector<Pin> pins_;
+    std::vector<std::string> pinned_seen_;
+    uint64_t pin_serial_ = 0;  // changes with pins_ (layout signature)
+    void sync_pins();
+    void pins_changed();                  // after a change to pins_: settings.pinned, layout
+    size_t find_pin(const Pin& p) const;  // index in pins_, or SIZE_MAX
+    bool has_pin(const Pin& p) const { return find_pin(p) != SIZE_MAX; }
+    // Generic forms of the counter / fiber group functions (an item of a process found by name).
+    bool item_in(PinKind kind, uint32_t stream, std::string_view name) const;
+    void set_pinned_all(PinKind kind, std::string_view name, bool pinned);
+    void set_pinned_in(PinKind kind, uint32_t stream, std::string_view name, bool pinned);
+    void show_pinned_name(PinKind kind, std::string_view name);  // pinning shows a hidden name again
+    std::string pin_title(size_t pin) const;                     // e.g. "thread main (all processes)"
+    // The band (build_layout): per pin, what it stands for in each shown process, as items of rows (pinned_rows_,
+    // y relative to the item): a Counter row; a thread's header and its lanes; a fiber group's header and, expanded,
+    // its rows (with hide_idle_tracks: the depth rows / fiber rows in view, as in the process; the item stays when
+    // idle). draw() sizes and places the items each frame (BandItem::y in all items, counter rows' heights); the band
+    // shows [band_scroll_, band_scroll_ + band_view_h_) of them; pin_h_ is the band's height in the last frame.
+    struct BandItem {
+        uint32_t first_row = 0, rows = 0;  // in pinned_rows_
+        float h = 0;                       // fixed height (tracks, fiber groups); counters: sized by draw()
+        bool counter = false;
+        uint32_t stream = 0;
+        uint32_t track = reader::kNone;  // thread track
+        uint32_t group = reader::kNone;  // fiber group index
+        float y = 0;                     // y in all items (draw(); the band scrolls over them)
+        bool shown = false;              // in the band's view, at least partly (draw())
     };
-    std::vector<ProcessPin> process_pins_;
+    std::vector<BandItem> band_items_;
+    std::vector<Row> pinned_rows_;
+    std::vector<uint8_t> track_band_;  // per thread track: in the band (last layout)
+    bool band_tracks_ = false;         // a thread or fiber group is shown in the band (this frame)
+    float pin_h_ = 0;
+    size_t pin_left_out_ = 0;
+    // The band scrolls when its items are higher than it may be (settings.pinned_band_share): its offset, the height
+    // of all items, of its view, and its view's bottom on screen in the last frame (handle_input: the wheel over the
+    // band's labels scrolls it). Its bottom edge is a splitter (band_edge_state_: 1 hovered, 2 dragged), a thin
+    // scrollbar at the right of the band area appears when it scrolls.
+    float band_scroll_ = 0, band_content_h_ = 0, band_view_h_ = 0;
+    float band_y0_screen_ = 0, band_y1_screen_ = -1e9f;
+    int band_edge_state_ = 0;
+    bool band_bar_active_ = false;
+    bool band_ui_hot_ = false;  // the mouse is on the band's edge or scrollbar (no zone hover, no pan / range drag)
+    float band_bar_grab_ = 0;
+    void scroll_band_to_pin(size_t pin);  // its first item at the top of the band's view
+    void build_band();
+    void mark_band_groups(uint32_t stream, GroupState& g);  // FiberGroup::layout_band from the pins
+    // Per fiber row of the stream: a fiber alive in the view, or the selection (hide_idle_tracks).
+    void active_fiber_rows(uint32_t stream, const GroupState& g, std::vector<uint8_t>& out) const;
+    // Overlays (flows, related and selection marks, fiber links) are clipped to the scrolled rows, to the band or to
+    // both, by where their ends are (a flow from a pinned thread to a fiber below crosses the band's edge); only
+    // while band_tracks_. Bit 1: the scrolled rows, bit 2: the band.
+    int overlay_clip_ = 1;
+    ImVec2 overlay_rects_[4][2] = {};
+    float band_mouse_y_ = -1e9f;  // mouse y while over the band, else far away
+    int overlay_region(uint32_t track) const { return band_tracks_ && track_in_band(track) ? 2 : 1; }
+    void set_overlay_clip(ImDrawList* dl, int region);
+    // A band label: drag it onto another to reorder, its menu's move entries.
+    void band_drag_drop(const Row& r);
+    void band_menu_items(const Row& r);
+    // The list of all pins (open_pinned_list), drawn by draw() outside the tracks child.
+    bool open_pins_list_ = false;
+    void draw_pinned_list();
     // The index of a stream's counter of this name in its counters(); UINT32_MAX if it has none.
     uint32_t counter_index(uint32_t stream, std::string_view name) const;
     float content_h_ = 0;
