@@ -58,8 +58,9 @@ Final tree = the working tree after both fix rounds (79 files), committed unchan
    warnings, 0 ASan/UBSan reports in the library, the only LSan report is the harness' own
    vector in `pure_writer` (`stress.cpp`); the silent-hole check of item 10 failed in both (TSan
    1 hole, ASan about 13.6k). 2026-11-23 on ab0c5c3 (change log): TSan full ctest and 300 s stress 0
-   warnings; the first Windows contention soak since round 4 ran 17 of 30 minutes (stopped by the
-   host's memory, not a failure) with no lost records; the 30-minute run itself is still to do.
+   warnings; the 30-minute Windows contention soak (4 CPUs + 4 hogs) passes: no lost records, drops 0,
+   no stall attributed to svkt, handles / threads flat (see the change log). Still not done: the
+   adversarial review of `streamer.cpp` and the fiber-metadata code, a soak on Linux.
 2. closed 2026-11-20: the coroutines example fix (2026-11-17) is confirmed on the hosted Linux
    runner (7 consecutive green runs with `svkt_example_coroutines_flows` in the set), and the
    same post-inside-the-`FiberScope` pattern in `tests/soak/fm_soak.cpp` / `soak_app.cpp`
@@ -200,8 +201,8 @@ Final tree = the working tree after both fix rounds (79 files), committed unchan
     `.svkt` under `tests/` would be dropped by `.dockerignore` (add `!tests/**/fixtures/*.svkt`);
     `.vscode/` is not in `.gitignore` on purpose.
 19. **Not verified on the final tree** (see "Verification of the final tree" for what ran):
-    the full ASan suite after the second fix round (TSan: done 2026-11-23 on ab0c5c3, 0 warnings),
-    a complete 30-minute soak (17 minutes ran 2026-11-23), and by hand in the
+    the full ASan suite after the second fix round (TSan: done 2026-11-23 on ab0c5c3, 0 warnings;
+    the 30-minute Windows soak passed 2026-11-23), and by hand in the
     viewer:
     clicking a name in the related list, Z / toolbar / View menu with follow live in a live
     session, the ruler at the deepest zoom-out with a wall-clock axis, tooltips, a live session
@@ -603,6 +604,28 @@ and 24 of 25 tests passed, the failure being `reader_cli_smoke`, since fixed, se
 log).
 
 ## 6. Change log, newest first
+
+### 2026-11-23: full 30-minute contention soak passes (with a symmetric level allowance in the validator)
+
+Windows, `driver.py --minutes 30` on 67f4ff6 + this change, CPUs 0-3 with 4 busy-loop hogs, machine
+otherwise idle (no WSL / Docker work):
+
+- Ran 1838 s, 11 captures (2 killed by the driver on purpose), save requests, misbehaving consumers, level
+  changes. Drops 0 (`events_dropped_no_chunk`, `events_dropped_stream`), self-recycles 29, chunks dropped 0,
+  max chunk switch 366 us. Outliers > 1 ms among the timed app calls: 11 (frame max 18.1 ms), all classified
+  off-CPU preemption with no context switch counted and no chunk switch (none attributed to svkt). Handles
+  113-114 and 26 threads throughout; RSS 102 MB at start, 196-220 MB once the chunk pool had filled
+  (~10 minutes: free chunks 2831 -> 48-130), no trend after that, 112 MB at the end. App queue drops 46575
+  (counted, flows ended), HTTP failures 0.
+- 5 `PROBLEM:` lines (cap_1, 4, 5, 7, 11), all orphan flow ends (`ph3` / `ph2ph3`) 1-4 s after a
+  `min_level -> 0`: frames whose begin fell into the level-2 range (filtered) and ended after it. The
+  allowance of the earlier change applied only before a reduced-level range; `soak_ctl validate` now extends
+  the range by the pipeline latency on both sides. Re-validated: all 5 OK (pipeline latency 5.3-9.1 s).
+  Note: a capture's timeline starts at the oldest data of any stream (here the Python stream's history), so
+  its times are not the app's `since_start` times of `soak_app.log`.
+- `fm_soak` 60 s, same setup, with the harness fix of the entry below: 2917 fibers/s, named 99.981% (worst
+  file 99.95%), mismatched 0, TrackEnd for 100% of 555834 dead fibers, alive-but-ended 0, `fiber_meta_lost`
+  0, dropped 0.
 
 ### 2026-11-23: soak and TSan runs on ab0c5c3; harness and test fixes from them
 

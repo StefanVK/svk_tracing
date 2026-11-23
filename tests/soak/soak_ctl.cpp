@@ -230,11 +230,12 @@ int validate(const std::string& path, int64_t W) {
     std::vector<uint64_t> unexpl_ids;
     for (auto& [id, a] : flows) {
         if ((a.phases & 0x2) && (a.phases & 0x8)) continue;
-        // A frame that entered the pipeline up to one pipeline latency before the level was raised reaches its
-        // later stages inside the reduced range (filtered there): also explained.
+        // A frame in the pipeline when the level changes has stages on both sides: one that entered up to one
+        // pipeline latency before the level was raised reaches its later stages inside the reduced range, one
+        // whose begin was filtered there ends up to one latency after it. Both are explained.
         auto in_lvl = [&](int64_t x) {
             for (const auto& r : lvl_reduced)
-                if (x >= sat_sub(r.first, E) && x <= r.second) return true;
+                if (x >= sat_sub(r.first, E) && x <= sat_add(r.second, E)) return true;
             return false;
         };
         if (a.tmax < sat_add(first_complete, E) || (head_cut != kTimeMin && a.tmin < sat_add(head_cut, E))) ++inc_head;
