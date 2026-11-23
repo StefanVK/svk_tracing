@@ -58,8 +58,9 @@ Final tree = the working tree after both fix rounds (79 files), committed unchan
    warnings, 0 ASan/UBSan reports in the library, the only LSan report is the harness' own
    vector in `pure_writer` (`stress.cpp`); the silent-hole check of item 10 failed in both (TSan
    1 hole, ASan about 13.6k). 2026-11-23 on ab0c5c3 (change log): TSan full ctest and 300 s stress 0
-   warnings; the 30-minute Windows contention soak (4 CPUs + 4 hogs) passes: no lost records, drops 0,
-   no stall attributed to svkt, handles / threads flat (see the change log). Still not done: the
+   warnings; the 30-minute Windows contention soak (4 CPUs + 4 hogs): drops 0, no stall attributed to
+   svkt, handles / threads flat, zones / nesting / Dropped accounting clean; its flows were judged with a
+   validator rule found too lax afterwards (change log). Still not done: the
    adversarial review of `streamer.cpp` and the fiber-metadata code, a soak on Linux.
 2. closed 2026-11-20: the coroutines example fix (2026-11-17) is confirmed on the hosted Linux
    runner (7 consecutive green runs with `svkt_example_coroutines_flows` in the set), and the
@@ -225,8 +226,8 @@ Final tree = the working tree after both fix rounds (79 files), committed unchan
     use `-Og` or leave `svkt_set_site()` out of that build.
 21. closed 2026-11-23: the Python `test_robustness` lock flake under CPU load was a test race with
     the tracer's server thread (it drains under the tier lock every 0.25 s also with
-    `enable_server=False`); `assert_lock_clean` now has another thread acquire the lock (5 s) instead
-    of reading `locked()` at an instant. See the change log of 2026-11-23.
+    `enable_server=False`); `assert_lock_clean` now polls `locked()` for up to 5 s instead of reading
+    it at an instant. Linux under load: old 7 of 30 failed, new 0 of 30. See the change log of 2026-11-23.
 
 ## 2. Open decisions for the user
 
@@ -605,10 +606,44 @@ log).
 
 ## 6. Change log, newest first
 
-### 2026-11-23: full 30-minute contention soak passes (with a symmetric level allowance in the validator)
+### 2026-11-23: soak validator judges in-flight frames by FIFO order (after an adversarial review)
 
-Windows, `driver.py --minutes 30` on 67f4ff6 + this change, CPUs 0-3 with 4 busy-loop hogs, machine
-otherwise idle (no WSL / Docker work):
+A review of the two entries below found the validator change too lax: one file-wide allowance E (the longest
+camera-to-end latency, 5-9 s) was applied to every incomplete flow, whatever phase it missed, at the head,
+the tail and both sides of every level range, including `min_level -> 1` ranges that filter no flow point
+(flow points are Normal). About a quarter of a 300 s level cycle and ~18 s of each capture were excused, so
+a silent hole there would have been counted as explained. `soak_ctl validate` now (E removed, the latency is
+only printed; a new count `in-flight-at-cut`):
+- level ranges count for flows only at level >= 2;
+- the reference frames are the published ones (camera begin, end not on a camera / decode / worker track):
+  frames dropped at a full queue end at once on the dropping thread and overtake the queued ones (a first
+  version that used them excused nothing at the tail and failed 5 of 9 files of a 6-minute run);
+- a flow begun but not ended is in flight at a cut x (the tail, a raise to level >= 2) only if it began after
+  the newest begin among published frames that ended by x, minus `--edge-ms` (the queues are FIFO, the
+  workers reorder by milliseconds); also explained: it began before the first published frame (its end fell
+  into an older, filtered tier);
+- a flow ended but not begun had its begin cut at y (the head, a restore below level 2) only if it ended
+  before the earliest end of a published frame begun at or after y, plus `--edge-ms`; in a file of the C++
+  process only, a frame without begin whose last point is a publisher step (sent by HTTP) ended in the
+  Python app (14 such flows in each of two saves, also seen as `ph2` in the 17-minute run);
+- every frontier is clamped to the longest latency seen from its cut (without that, where older tiers hold no
+  Normal records, a restore at 100 s took a frontier at 345 s and excused 245 s);
+- the frontiers are printed (`in-flight frontiers: ...`); the 1 s rules of before are unchanged.
+Checked on a new 6-minute run (Windows, CPUs 0-3 + 4 hogs, one level-2 cycle, 4 captures, 3 saves; app: drops
+0, 2 outliers > 1 ms, both off-CPU): all 9 files OK (in-flight 0-2227 per file). Mutation test: publisher
+Zone / Flow records cut from a save and a capture (a silent hole, no Dropped record): 4 of 4 holes inside the
+judged range failed validation (down to 4 records cut); not flagged: one hole in the head region (the
+unchanged 1 s head rule excuses partial data before every pipeline track has full detail), one within 1 s of
+the tail frontier (the reorder slack), and two that cut no flow point. The 30-minute files below were deleted
+before this change. Also from the review: `assert_lock_clean` polls `locked()` from the test thread instead of
+acquiring from another thread (on Linux a new thread can reuse a dead holder's ident and the RLock counts
+that as recursion: the probe passed although the lock stayed held, measured by the reviewer on WSL), and the
+discovery busy case checks that `heartbeat_timeouts` / `connections_replaced` did not change.
+
+### 2026-11-23: full 30-minute contention soak (judged with the validator rule replaced above)
+
+Windows, `driver.py --minutes 30` on 67f4ff6 + the then-validator change, CPUs 0-3 with 4 busy-loop hogs,
+machine otherwise idle (no WSL / Docker work):
 
 - Ran 1838 s, 11 captures (2 killed by the driver on purpose), save requests, misbehaving consumers, level
   changes. Drops 0 (`events_dropped_no_chunk`, `events_dropped_stream`), self-recycles 29, chunks dropped 0,
@@ -618,9 +653,10 @@ otherwise idle (no WSL / Docker work):
   (~10 minutes: free chunks 2831 -> 48-130), no trend after that, 112 MB at the end. App queue drops 46575
   (counted, flows ended), HTTP failures 0.
 - 5 `PROBLEM:` lines (cap_1, 4, 5, 7, 11), all orphan flow ends (`ph3` / `ph2ph3`) 1-4 s after a
-  `min_level -> 0`: frames whose begin fell into the level-2 range (filtered) and ended after it. The
-  allowance of the earlier change applied only before a reduced-level range; `soak_ctl validate` now extends
-  the range by the pipeline latency on both sides. Re-validated: all 5 OK (pipeline latency 5.3-9.1 s).
+  `min_level -> 0`: frames whose begin fell into the level-2 range (filtered) and ended after it. With the
+  level range extended by E on both sides all 5 validated OK (pipeline latency 5.3-9.1 s), but that rule was
+  too lax (entry above): these files were not judged by the FIFO rule, so "no unexplained flows" holds only
+  for the lax rule; drops 0, zones / nesting / Dropped accounting clean hold regardless.
   Note: a capture's timeline starts at the oldest data of any stream (here the Python stream's history), so
   its times are not the app's `since_start` times of `soak_app.log`.
 - `fm_soak` 60 s, same setup, with the harness fix of the entry below: 2917 fibers/s, named 99.981% (worst
@@ -648,21 +684,21 @@ producer). No library change.
   track) was right. Harness fix: the parent is read after the `Fiber` constructor when it was 0.
 - `soak_app` soak (Windows, CPUs 0-3 with 4 hogs, TSan running in WSL meanwhile): stopped after 17 of 30
   minutes by a memory reaper (host RAM, captures of 150-700 MiB), not by a failure. 8 `PROBLEM:`
-  lines, all "UNEXPLAINED pipeline" flows (13-845 per file), all validator heuristics, no lost records: under
+  lines, all "UNEXPLAINED pipeline" flows (13-845 per file), explained by the data, not by a loss: under
   this contention the pipeline latency (camera to publisher) was 3-8.5 s, longer than the fixed 1 s
   head / tail allowance, so frames in flight at a capture's or save's start / end (`ph1ph2` at the tail, `ph3`
   / `ph2ph3` at the head) were unexplained, and in cap_1 35 frames sent 1.6 s before `min_level -> 2` (their
-  Normal `publish` zone filtered) too. `soak_ctl validate` fix: head / tail allowance = max(`--edge-ms`, the
-  longest camera-to-end latency of a complete flow in the file, printed), and a flow up to that allowance
-  before a reduced-level range counts as in it. With it all 8 files validate OK (and app_0 still does);
-  zones, nesting, Dropped accounting and process zones were clean in every file before the change already.
+  Normal `publish` zone filtered) too. The validator change made here (a file-wide allowance E) was replaced
+  by the FIFO rule (entry above); with it all 8 files had validated OK. Zones, nesting, Dropped accounting and
+  process zones were clean in every file before any validator change.
   RSS / handle flatness and `analyze.py` were not evaluated (the run did not finish).
 - Python `test_robustness` (open item 21): closed. The tracer's server thread runs also with
   `enable_server=False` (no listener) and calls `tr.drain(maintain=True)` under the tier lock every 0.25 s;
   `assert_lock_clean` checked `lk.locked()` at an instant, which races with it (more often under CPU load,
-  when that drain takes longer). Now: not held by the test thread, and another thread acquires it within 5 s.
-  Shown with a scratch holder thread (20 ms held / 20 ms free): old check 200 of 200 fail, new 0 of 200; a
-  lock left held by a thread that exited still fails the new check. Python suite 148 OK (6 skipped), Windows.
+  when that drain takes longer). Now: not held by the test thread, and `locked()` reads False within 5 s
+  (polled from the test thread; see the review entry above for why not a probe thread). Measured on Linux
+  (WSL, Python 3.10, the one test, 12 busy-loop hogs on 12 CPUs): old test 7 of 30 failed (line 189, the
+  original failure), new 0 of 30. Python suite 148 OK (6 skipped), Windows.
 
 ### 2026-11-22: the chainable macros replace the SVKT_* macro variants (decision 33)
 

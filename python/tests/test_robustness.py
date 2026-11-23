@@ -114,7 +114,8 @@ class ReentrancyTests(TracerTestCase):
 
     def use_locks(self, cls):
         """Replaces both tracer locks by instances of the _TracerLock subclass
-        ``cls`` (tracer without server thread, so nothing else holds them)."""
+        ``cls`` (tracer without a listener; its server thread still drains under
+        the tier lock every 0.25 s)."""
         self.restart(enable_server=False)
         tr = _core.current_tracer()
         tr.lock, tr.loc_lock = cls("tier"), cls("loc")
@@ -185,21 +186,16 @@ class ReentrancyTests(TracerTestCase):
         self.assertEqual(len(m.of_kind("Message")), len(ran))
 
     def assert_lock_clean(self, lk):
-        # Not left held for good: another thread gets it. Not "lk.locked() is False": the tracer's
-        # server thread runs also with enable_server=False and drains under the tier lock every
-        # 0.25 s, so an instant check races with it (failed now and then under CPU load).
+        # Not left held for good: it is seen free within 5 s. Not "free at this instant": the
+        # tracer's server thread runs also with enable_server=False and drains under the tier lock
+        # every 0.25 s, so an instant check races with it (failed now and then under CPU load).
+        # Not "another thread acquires it" either: on Linux a new thread can reuse the ident of a
+        # dead holder, and the RLock then counts the acquire as a recursion.
         self.assertFalse(lk.held_by_me())
-        got = []
-
-        def probe():
-            ok = lk.acquire(timeout=5)
-            if ok:
-                lk.release()
-            got.append(ok)
-        th = threading.Thread(target=probe)
-        th.start()
-        th.join(10)
-        self.assertEqual(got, [True])
+        deadline = time.monotonic() + 5
+        while lk.locked() and time.monotonic() < deadline:
+            time.sleep(0.001)
+        self.assertFalse(lk.locked())
 
     def test_release_paths_cannot_be_preempted(self):
         # An asynchronous exception can be raised at the start of any Python

@@ -178,6 +178,8 @@ int validate(const std::string& path, int64_t W) {
         uint32_t streams = 0;    // bitmask
         bool thread_pt = false;  // has a point on a thread track (pipeline flow); else fiber wake flow
         bool camera = false;     // begins on a camera track (a frame through the pipeline)
+        bool dropped = false;    // ended on a camera / decode / worker track: a queue-full drop, not published
+        bool pub_step = false;   // a step on the publisher: sent by HTTP, the Python app ends it
     };
     std::unordered_map<uint64_t, FlowAgg> flows;
     flows.reserve(m.flow_points().size() / 3 + 16);
@@ -192,6 +194,10 @@ int validate(const std::string& path, int64_t W) {
         a.streams |= 1u << (t.stream & 31);
         if (!t.is_fiber()) a.thread_pt = true;
         if (fp.phase == 1 && !t.is_fiber() && t.name.rfind("camera", 0) == 0) a.camera = true;
+        if (fp.phase == 3 && !t.is_fiber() &&
+            (t.name.rfind("camera", 0) == 0 || t.name.rfind("decode", 0) == 0 || t.name.rfind("worker", 0) == 0))
+            a.dropped = true;
+        if (fp.phase == 2 && !t.is_fiber() && t.name.rfind("publisher", 0) == 0) a.pub_step = true;
     }
     int64_t head_cut = kTimeMin, tail_cut = kTimeMax;
     for (uint32_t ti = 0; ti < m.tracks().size(); ++ti) {
@@ -207,7 +213,10 @@ int validate(const std::string& path, int64_t W) {
                 head_cut == kTimeMin ? 0.0 : double(head_cut - m.timeline_first()) / 1e9,
                 tail_cut == kTimeMax ? 0.0 : double(tail_cut - m.timeline_first()) / 1e9);
     int64_t first_complete = kTimeMax, last_complete = kTimeMin;
-    int64_t latency_max = 0;  // longest begin-to-end of a complete pipeline flow
+    int64_t latency_max = 0;  // longest begin-to-end of a complete frame (reported only)
+    // Published frames (camera begin, end), sorted by begin. Not the frames dropped at a full queue: they end at
+    // once on the dropping thread and would overtake every frame still queued for the publisher.
+    std::vector<std::pair<int64_t, int64_t>> frames;
     uint64_t complete = 0, cross_stream = 0;
     for (auto& [id, a] : flows) {
         if ((a.phases & 0x2) && (a.phases & 0x8)) {
@@ -215,33 +224,103 @@ int validate(const std::string& path, int64_t W) {
             if (a.thread_pt) {
                 first_complete = std::min(first_complete, a.tmin);
                 last_complete = std::max(last_complete, a.tmax);
-                if (a.camera) latency_max = std::max(latency_max, a.tmax - a.tmin);
+                if (a.camera && !a.dropped) {
+                    latency_max = std::max(latency_max, a.tmax - a.tmin);
+                    frames.push_back({a.tmin, a.tmax});
+                }
             }
             if ((a.streams & (a.streams - 1)) != 0) ++cross_stream;
         }
     }
-    // Frames in flight when the data begins or ends (queued in the pipeline: seconds under CPU contention) are
-    // incomplete without any loss: the head / tail allowance is the longest pipeline latency seen, at least W.
-    const int64_t E = std::max(W, latency_max);
-    std::printf("pipeline latency max %.3f s: head / tail allowance %.3f s\n", double(latency_max) / 1e9,
-                double(E) / 1e9);
+    std::sort(frames.begin(), frames.end());
+    std::printf("pipeline latency max %.3f s (complete frames %zu)\n", double(latency_max) / 1e9, frames.size());
+    // Frames in flight at a cut (the data's head or tail, or a min_level change that filters their Normal flow
+    // points): the publisher drains its queue in order (the soak's queues are FIFO, the workers reorder by
+    // milliseconds), so whether a frame was in flight is judged against its neighbours, not a fixed window:
+    // - begun, not ended, cut at x: it began after the newest frame that completed by x (minus W);
+    // - ended, not begun, its begin cut at y: it ended before the first frame begun after y completed (plus W).
+    auto newest_begin_done_by = [&](int64_t x) {  // newest begin among complete frames that ended by x
+        int64_t r = kTimeMin;
+        for (const auto& f : frames)
+            if (f.second <= x) r = std::max(r, f.first);
+        return r;
+    };
+    auto first_end_begun_after = [&](int64_t y) {  // earliest end among complete frames begun at or after y
+        int64_t r = kTimeMax;
+        for (auto it = std::lower_bound(frames.begin(), frames.end(), std::make_pair(y, kTimeMin)); it != frames.end();
+             ++it)
+            r = std::min(r, it->second);
+        return r;
+    };
+    // Flow points are Normal: only min_level >= 2 filters them. Ranges [raise, restore]; a reduced level already
+    // active when the data begins (its "-> N" message aged out) is unknown: treated as filtering.
+    struct Cut {
+        int64_t at, frontier;
+    };
+    std::vector<Cut> raises, restores;  // begun-not-ended cut at a raise; begin cut before a restore
+    for (size_t i = 0; i < lvl_changes.size(); ++i) {
+        const bool filtering = lvl_changes[i].second >= 2;
+        if (filtering) raises.push_back({lvl_changes[i].first, newest_begin_done_by(lvl_changes[i].first)});
+        if (lvl_changes[i].second < 2 && (i > 0 ? lvl_changes[i - 1].second >= 2 : true))
+            restores.push_back({lvl_changes[i].first, first_end_begun_after(lvl_changes[i].first)});
+    }
+    int64_t tail_frontier = newest_begin_done_by(kTimeMax);
+    int64_t head_frontier = first_end_begun_after(head_cut == kTimeMin ? kTimeMin : head_cut);
+    // No frame takes longer than the longest latency seen: a frontier never lies further from its cut (where no
+    // published frame is near a cut, e.g. older tiers without Normal records, the neighbour would be far off).
+    for (Cut& c : raises) c.frontier = std::max(c.frontier, sat_sub(c.at, latency_max));
+    for (Cut& c : restores) c.frontier = std::min(c.frontier, sat_add(c.at, latency_max));
+    if (tail_cut != kTimeMax) tail_frontier = std::max(tail_frontier, sat_sub(tail_cut, latency_max));
+    if (head_cut != kTimeMin) head_frontier = std::min(head_frontier, sat_add(head_cut, latency_max));
+    const bool has_begin_any = !frames.empty();
+    if (has_begin_any) {
+        const auto rel = [&](int64_t x) { return double(x - m.timeline_first()) / 1e9; };
+        std::printf("in-flight frontiers: first published frame begun %.3f s, head %.3f s, tail %.3f s",
+                    rel(frames.front().first), head_frontier == kTimeMax ? 0.0 : rel(head_frontier),
+                    rel(tail_frontier));
+        for (const Cut& c : raises) std::printf(", raise %.3f (%.3f)", rel(c.at), rel(c.frontier));
+        for (const Cut& c : restores) std::printf(", restore %.3f (%.3f)", rel(c.at), rel(c.frontier));
+        std::printf("\n");
+    }
+    auto end_cut_explained = [&](const FlowAgg& a) {  // begun, end missing: in flight at the tail or a raise
+        if (!has_begin_any) return false;
+        if (a.tmin > sat_sub(tail_frontier, W)) return true;
+        if (a.tmin < sat_add(frames.front().first, W)) return true;  // its end fell before the data (older tier)
+        for (const Cut& c : raises)
+            if (a.tmin > sat_sub(c.frontier, W) && a.tmin <= sat_add(c.at, W)) return true;
+        return false;
+    };
+    auto begin_cut_explained = [&](const FlowAgg& a) {  // begin missing: cut at the head or inside a range
+        if (!has_begin_any) return false;
+        if (a.tmax < sat_add(head_frontier, W)) return true;
+        for (const Cut& c : restores)
+            if (a.tmax >= sat_sub(c.at, W) && a.tmax < sat_add(c.frontier, W)) return true;
+        return false;
+    };
     uint64_t inc_head = 0, inc_tail = 0, inc_edge = 0, inc_unexpl = 0, inc_unexpl_wake = 0, inc_xproc = 0, inc_lvl = 0;
+    uint64_t inc_flight = 0;
     std::map<std::string, uint64_t> unexpl_kind;
     std::vector<uint64_t> unexpl_ids;
     for (auto& [id, a] : flows) {
         if ((a.phases & 0x2) && (a.phases & 0x8)) continue;
-        // A frame in the pipeline when the level changes has stages on both sides: one that entered up to one
-        // pipeline latency before the level was raised reaches its later stages inside the reduced range, one
-        // whose begin was filtered there ends up to one latency after it. Both are explained.
-        auto in_lvl = [&](int64_t x) {
-            for (const auto& r : lvl_reduced)
-                if (x >= sat_sub(r.first, E) && x <= sat_add(r.second, E)) return true;
-            return false;
+        auto in_lvl = [&](int64_t x) {  // a point inside a filtering range (level >= 2)
+            for (size_t i = 0; i < lvl_changes.size(); ++i) {
+                if (lvl_changes[i].second < 2) continue;
+                const int64_t end = i + 1 < lvl_changes.size() ? lvl_changes[i + 1].first : kTimeMax;
+                if (x >= lvl_changes[i].first && x <= sat_add(end, W)) return true;
+            }
+            return !lvl_changes.empty() && lvl_changes.front().second == 0 &&
+                   x <= sat_add(lvl_changes.front().first, W);
         };
-        if (a.tmax < sat_add(first_complete, E) || (head_cut != kTimeMin && a.tmin < sat_add(head_cut, E))) ++inc_head;
-        else if (a.tmin > sat_sub(last_complete, E) || (tail_cut != kTimeMax && a.tmax > sat_sub(tail_cut, E)))
+        const bool no_begin = !(a.phases & 0x2), no_end = !(a.phases & 0x8);
+        if (a.tmax < sat_add(first_complete, W) || (head_cut != kTimeMin && a.tmin < sat_add(head_cut, W))) ++inc_head;
+        else if (a.tmin > sat_sub(last_complete, W) || (tail_cut != kTimeMax && a.tmax > sat_sub(tail_cut, W)))
             ++inc_tail;
         else if (in_lvl(a.tmin) || in_lvl(a.tmax)) ++inc_lvl;
+        // (begin cut, sent by HTTP: in a file of this process only, the end is in the Python app's stream)
+        else if (a.thread_pt && (!no_begin || begin_cut_explained(a)) &&
+                 (!no_end || end_cut_explained(a) || (no_begin && m.streams().size() == 1 && a.pub_step)))
+            ++inc_flight;
         else if (global.near(a.tmin, W) || global.near(a.tmax, W)) ++inc_edge;
         else if (m.streams().size() == 1 && (a.phases & 0x2) && (a.phases & 0x4) && !(a.phases & 0x8) && a.npts >= 4)
             ++inc_xproc;
@@ -259,12 +338,12 @@ int validate(const std::string& path, int64_t W) {
     }
     std::printf(
         "flows: %zu ids, %zu points, complete %llu (cross-stream %llu), incomplete: before-first-complete %llu, "
-        "after-last-complete %llu, near-edge %llu, in-reduced-level %llu, other-process-end %llu, UNEXPLAINED pipeline "
-        "%llu, unexplained fiber-only (wake) %llu\n",
+        "after-last-complete %llu, near-edge %llu, in-reduced-level %llu, in-flight-at-cut %llu, other-process-end "
+        "%llu, UNEXPLAINED pipeline %llu, unexplained fiber-only (wake) %llu\n",
         flows.size(), m.flow_points().size(), (unsigned long long)complete, (unsigned long long)cross_stream,
         (unsigned long long)inc_head, (unsigned long long)inc_tail, (unsigned long long)inc_edge,
-        (unsigned long long)inc_lvl, (unsigned long long)inc_xproc, (unsigned long long)inc_unexpl,
-        (unsigned long long)inc_unexpl_wake);
+        (unsigned long long)inc_lvl, (unsigned long long)inc_flight, (unsigned long long)inc_xproc,
+        (unsigned long long)inc_unexpl, (unsigned long long)inc_unexpl_wake);
     for (const auto& [k, v] : unexpl_kind)
         std::printf("  unexplained kind %s: %llu\n", k.c_str(), (unsigned long long)v);
     const int64_t origin = m.timeline_first();

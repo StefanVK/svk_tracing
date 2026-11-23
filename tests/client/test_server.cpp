@@ -1256,6 +1256,7 @@ TEST_CASE("discovery: registry file announces port, pid, instance and busy state
         }
         return cs[k].f.history_end;
     };
+    const auto before = sd::server_details();
     for (size_t k = 0; k + 1 < slots; ++k) REQUIRE(connect_next(k));
     bool got_busy = false;
     for (int i = 0; i < 15 && !got_busy; ++i) {  // > 1 announcement period (the file is rewritten on changes)
@@ -1265,6 +1266,9 @@ TEST_CASE("discovery: registry file announces port, pid, instance and busy state
     CHECK_FALSE(got_busy);
     REQUIRE(connect_next(slots - 1));
     for (auto& c : cs) REQUIRE_FALSE(c.closed());
+    // a consumer of this case closed by the server for silence, or replaced, would make it never busy
+    CHECK(sd::server_details().heartbeat_timeouts == before.heartbeat_timeouts);
+    CHECK(sd::server_details().connections_replaced == before.connections_replaced);
     for (int i = 0; i < 100 && !got_busy; ++i) {
         pump_all(20);
         got_busy = parse(busy, port, pid, inst, proc) && busy == 1;
