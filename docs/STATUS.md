@@ -1,4 +1,4 @@
-# SVKT status (updated 2026-11-22)
+# SVKT status (updated 2026-11-23)
 
 State: review round 6 (a review of every component, a fix round, an adversarial re-review and
 a second fix round) is on `master` (75a252e..1b7b4af, 2026-11-20); the hosted CI run on 1b7b4af
@@ -57,7 +57,9 @@ Final tree = the working tree after both fix rounds (79 files), committed unchan
    `build/r5-verify-concurrency`, which may be deleted, see decision 22): 0 ThreadSanitizer
    warnings, 0 ASan/UBSan reports in the library, the only LSan report is the harness' own
    vector in `pure_writer` (`stress.cpp`); the silent-hole check of item 10 failed in both (TSan
-   1 hole, ASan about 13.6k).
+   1 hole, ASan about 13.6k). 2026-11-23 on ab0c5c3 (change log): TSan full ctest and 300 s stress 0
+   warnings; the first Windows contention soak since round 4 ran 17 of 30 minutes (stopped by the
+   host's memory, not a failure) with no lost records; the 30-minute run itself is still to do.
 2. closed 2026-11-20: the coroutines example fix (2026-11-17) is confirmed on the hosted Linux
    runner (7 consecutive green runs with `svkt_example_coroutines_flows` in the set), and the
    same post-inside-the-`FiberScope` pattern in `tests/soak/fm_soak.cpp` / `soak_app.cpp`
@@ -198,7 +200,8 @@ Final tree = the working tree after both fix rounds (79 files), committed unchan
     `.svkt` under `tests/` would be dropped by `.dockerignore` (add `!tests/**/fixtures/*.svkt`);
     `.vscode/` is not in `.gitignore` on purpose.
 19. **Not verified on the final tree** (see "Verification of the final tree" for what ran):
-    the full TSan / ASan suites after the second fix round, the soak, and by hand in the
+    the full ASan suite after the second fix round (TSan: done 2026-11-23 on ab0c5c3, 0 warnings),
+    a complete 30-minute soak (17 minutes ran 2026-11-23), and by hand in the
     viewer:
     clicking a name in the related list, Z / toolbar / View menu with follow live in a live
     session, the ruler at the deepest zoom-out with a wall-clock axis, tooltips, a live session
@@ -219,18 +222,10 @@ Final tree = the working tree after both fix rounds (79 files), committed unchan
     and later, whether a GCC bug report exists, a workaround. CI did not see it because
     every Linux build is Release. Until solved: an application built with g++ 13 at `-O0` has to
     use `-Og` or leave `svkt_set_site()` out of that build.
-21. **Python `test_robustness` "one async exception at any bytecode never leaves a lock held" fails
-    now and then under CPU load** (found 2026-11-21 in a Docker CI run next to two others and a
-    Windows ctest; no Python file was changed). The final `assert_lock_clean(tr.lock)` sees the
-    tier lock locked: `lk.locked()` true on the test thread (`test_robustness.py` line 189), or
-    from a second thread (line 194, `[False] != [True]`). Measured in the Linux container (Python
-    3.12), the one test alone: idle 15 of 15 OK; four containers at once, each with 6 busy-loop
-    processes, 15 runs each: 4 of 60 and 2 of 60 failed. Not investigated: whether a thread of
-    the tracer or of an earlier `inject()` step still holds the lock for a moment when the test
-    looks (a test race), or an injected exception leaves it held for good with no owner recorded
-    (a client bug: the per-bytecode `held_by_me()` checks would not see that). Not measured on
-    Windows or on other Python versions. 2026-11-22: also on master (an image of master, Python
-    suite run alone after `ctest -R tier`), and in a clang 18 CI run next to two others.
+21. closed 2026-11-23: the Python `test_robustness` lock flake under CPU load was a test race with
+    the tracer's server thread (it drains under the tier lock every 0.25 s also with
+    `enable_server=False`); `assert_lock_clean` now has another thread acquire the lock (5 s) instead
+    of reading `locked()` at an instant. See the change log of 2026-11-23.
 
 ## 2. Open decisions for the user
 
@@ -608,6 +603,43 @@ and 24 of 25 tests passed, the failure being `reader_cli_smoke`, since fixed, se
 log).
 
 ## 6. Change log, newest first
+
+### 2026-11-23: soak and TSan runs on ab0c5c3; harness and test fixes from them
+
+Runs on a `git archive` snapshot of ab0c5c3 (the chainable macros merged with several consumers per
+producer). No library change.
+
+- TSan (WSL, g++-12, full tree, `setarch x86_64 -R`): ctest 31 of 32, 0 `WARNING: ThreadSanitizer`, 12
+  `-Wtsan` notes (as expected); `svkt_stress --seconds=300` on 4 CPUs: `fails=0`, holes 0, 0 warnings. The one
+  failure, `svkt_client_server_tests` "discovery: registry file announces ... busy state" (`got_busy` false,
+  multicast busy 0), ran while the soak below loaded the host; alone 8 of 8 passes, and 6 of 6 on 2 CPUs with 4
+  hogs. Cause by reading (the full binary rerun under load was stopped by a memory reaper, so not
+  reproduced): the case connected the `max_consumers` consumers one by one with `connect_history`, which pumps
+  only the new one, while the test heartbeat timeout is 1.5 s; a slow history transfer let the server close
+  an earlier, unread consumer, so never every slot streamed. Test fix: the earlier consumers are pumped while
+  the next one connects, and none may be closed before the busy check.
+- `fm_soak` (Windows, 60 s, CPUs 0-3 with 4 hogs): 2879 fibers/s, named 99.974% (worst file 99.90%), TrackEnd
+  for 100% of 578586 dead fibers, alive-but-ended 0, `fiber_meta_lost` 0, but 9 "mismatched" (3 fibers in
+  `s1` / `h1` / `l1`): the ground truth's parent was 0 because `set_thread_name` does not attach a thread, so
+  `current_track()` was 0 before the first `Fiber` of the churn threads; the trace's parent (the thread's own
+  track) was right. Harness fix: the parent is read after the `Fiber` constructor when it was 0.
+- `soak_app` soak (Windows, CPUs 0-3 with 4 hogs, TSan running in WSL meanwhile): stopped after 17 of 30
+  minutes by a memory reaper (host RAM, captures of 150-700 MiB), not by a failure. 8 `PROBLEM:`
+  lines, all "UNEXPLAINED pipeline" flows (13-845 per file), all validator heuristics, no lost records: under
+  this contention the pipeline latency (camera to publisher) was 3-8.5 s, longer than the fixed 1 s
+  head / tail allowance, so frames in flight at a capture's or save's start / end (`ph1ph2` at the tail, `ph3`
+  / `ph2ph3` at the head) were unexplained, and in cap_1 35 frames sent 1.6 s before `min_level -> 2` (their
+  Normal `publish` zone filtered) too. `soak_ctl validate` fix: head / tail allowance = max(`--edge-ms`, the
+  longest camera-to-end latency of a complete flow in the file, printed), and a flow up to that allowance
+  before a reduced-level range counts as in it. With it all 8 files validate OK (and app_0 still does);
+  zones, nesting, Dropped accounting and process zones were clean in every file before the change already.
+  RSS / handle flatness and `analyze.py` were not evaluated (the run did not finish).
+- Python `test_robustness` (open item 21): closed. The tracer's server thread runs also with
+  `enable_server=False` (no listener) and calls `tr.drain(maintain=True)` under the tier lock every 0.25 s;
+  `assert_lock_clean` checked `lk.locked()` at an instant, which races with it (more often under CPU load,
+  when that drain takes longer). Now: not held by the test thread, and another thread acquires it within 5 s.
+  Shown with a scratch holder thread (20 ms held / 20 ms free): old check 200 of 200 fail, new 0 of 200; a
+  lock left held by a thread that exited still fails the new check. Python suite 148 OK (6 skipped), Windows.
 
 ### 2026-11-22: the chainable macros replace the SVKT_* macro variants (decision 33)
 

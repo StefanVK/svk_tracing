@@ -177,6 +177,7 @@ int validate(const std::string& path, int64_t W) {
         uint32_t npts = 0;
         uint32_t streams = 0;    // bitmask
         bool thread_pt = false;  // has a point on a thread track (pipeline flow); else fiber wake flow
+        bool camera = false;     // begins on a camera track (a frame through the pipeline)
     };
     std::unordered_map<uint64_t, FlowAgg> flows;
     flows.reserve(m.flow_points().size() / 3 + 16);
@@ -190,6 +191,7 @@ int validate(const std::string& path, int64_t W) {
         a.npts++;
         a.streams |= 1u << (t.stream & 31);
         if (!t.is_fiber()) a.thread_pt = true;
+        if (fp.phase == 1 && !t.is_fiber() && t.name.rfind("camera", 0) == 0) a.camera = true;
     }
     int64_t head_cut = kTimeMin, tail_cut = kTimeMax;
     for (uint32_t ti = 0; ti < m.tracks().size(); ++ti) {
@@ -205,6 +207,7 @@ int validate(const std::string& path, int64_t W) {
                 head_cut == kTimeMin ? 0.0 : double(head_cut - m.timeline_first()) / 1e9,
                 tail_cut == kTimeMax ? 0.0 : double(tail_cut - m.timeline_first()) / 1e9);
     int64_t first_complete = kTimeMax, last_complete = kTimeMin;
+    int64_t latency_max = 0;  // longest begin-to-end of a complete pipeline flow
     uint64_t complete = 0, cross_stream = 0;
     for (auto& [id, a] : flows) {
         if ((a.phases & 0x2) && (a.phases & 0x8)) {
@@ -212,22 +215,30 @@ int validate(const std::string& path, int64_t W) {
             if (a.thread_pt) {
                 first_complete = std::min(first_complete, a.tmin);
                 last_complete = std::max(last_complete, a.tmax);
+                if (a.camera) latency_max = std::max(latency_max, a.tmax - a.tmin);
             }
             if ((a.streams & (a.streams - 1)) != 0) ++cross_stream;
         }
     }
+    // Frames in flight when the data begins or ends (queued in the pipeline: seconds under CPU contention) are
+    // incomplete without any loss: the head / tail allowance is the longest pipeline latency seen, at least W.
+    const int64_t E = std::max(W, latency_max);
+    std::printf("pipeline latency max %.3f s: head / tail allowance %.3f s\n", double(latency_max) / 1e9,
+                double(E) / 1e9);
     uint64_t inc_head = 0, inc_tail = 0, inc_edge = 0, inc_unexpl = 0, inc_unexpl_wake = 0, inc_xproc = 0, inc_lvl = 0;
     std::map<std::string, uint64_t> unexpl_kind;
     std::vector<uint64_t> unexpl_ids;
     for (auto& [id, a] : flows) {
         if ((a.phases & 0x2) && (a.phases & 0x8)) continue;
+        // A frame that entered the pipeline up to one pipeline latency before the level was raised reaches its
+        // later stages inside the reduced range (filtered there): also explained.
         auto in_lvl = [&](int64_t x) {
             for (const auto& r : lvl_reduced)
-                if (x >= r.first && x <= r.second) return true;
+                if (x >= sat_sub(r.first, E) && x <= r.second) return true;
             return false;
         };
-        if (a.tmax < sat_add(first_complete, W) || (head_cut != kTimeMin && a.tmin < sat_add(head_cut, W))) ++inc_head;
-        else if (a.tmin > sat_sub(last_complete, W) || (tail_cut != kTimeMax && a.tmax > sat_sub(tail_cut, W)))
+        if (a.tmax < sat_add(first_complete, E) || (head_cut != kTimeMin && a.tmin < sat_add(head_cut, E))) ++inc_head;
+        else if (a.tmin > sat_sub(last_complete, E) || (tail_cut != kTimeMax && a.tmax > sat_sub(tail_cut, E)))
             ++inc_tail;
         else if (in_lvl(a.tmin) || in_lvl(a.tmax)) ++inc_lvl;
         else if (global.near(a.tmin, W) || global.near(a.tmax, W)) ++inc_edge;

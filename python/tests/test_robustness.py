@@ -185,13 +185,21 @@ class ReentrancyTests(TracerTestCase):
         self.assertEqual(len(m.of_kind("Message")), len(ran))
 
     def assert_lock_clean(self, lk):
+        # Not left held for good: another thread gets it. Not "lk.locked() is False": the tracer's
+        # server thread runs also with enable_server=False and drains under the tier lock every
+        # 0.25 s, so an instant check races with it (failed now and then under CPU load).
         self.assertFalse(lk.held_by_me())
-        self.assertFalse(lk.locked())
-        free = []
-        th = threading.Thread(target=lambda: free.append(not lk.locked()))
+        got = []
+
+        def probe():
+            ok = lk.acquire(timeout=5)
+            if ok:
+                lk.release()
+            got.append(ok)
+        th = threading.Thread(target=probe)
         th.start()
-        th.join(5)
-        self.assertEqual(free, [True])
+        th.join(10)
+        self.assertEqual(got, [True])
 
     def test_release_paths_cannot_be_preempted(self):
         # An asynchronous exception can be raised at the start of any Python

@@ -68,8 +68,10 @@ void truth(char kind, uint64_t track, uint64_t parent, uint64_t t0, uint64_t t1,
 uint64_t cur_track() { return svkt::detail::current_track(); }
 struct TrackedFiber {
     svkt::Fiber f;
+    // parent_now is 0 on a thread without a slot yet (set_thread_name does not attach): the Fiber
+    // constructor attaches it, and the parent is then the thread's own track, read afterwards.
     explicit TrackedFiber(const std::string& name, uint64_t parent_now, uint64_t t0) : f(name) {
-        truth('C', f.track_id(), parent_now, t0, svkt::now_ticks(), name);
+        truth('C', f.track_id(), parent_now ? parent_now : cur_track(), t0, svkt::now_ticks(), name);
     }
     ~TrackedFiber() { truth('D', f.track_id(), 0, svkt::now_ticks(), 0, ""); }
 };

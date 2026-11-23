@@ -1244,14 +1244,27 @@ TEST_CASE("discovery: registry file announces port, pid, instance and busy state
         for (auto& c : cs)
             if (!c.closed()) c.pump_for(ms);
     };
-    for (size_t k = 0; k + 1 < slots; ++k) REQUIRE(connect_history(cs[k]));
+    // One at a time while the earlier ones keep reading and pinging: a history transfer can take longer than the
+    // test heartbeat timeout (TSan, loaded host), and a starved consumer would be closed (then never busy).
+    const auto connect_next = [&](size_t k) {
+        if (!cs[k].connect(env().port)) return false;
+        const auto end = Clock::now() + std::chrono::seconds(20);
+        while (!cs[k].f.history_end && !cs[k].closed() && Clock::now() < end) {
+            cs[k].pump_for(10);
+            for (size_t j = 0; j < k; ++j)
+                if (!cs[j].closed()) cs[j].pump_for(5);
+        }
+        return cs[k].f.history_end;
+    };
+    for (size_t k = 0; k + 1 < slots; ++k) REQUIRE(connect_next(k));
     bool got_busy = false;
     for (int i = 0; i < 15 && !got_busy; ++i) {  // > 1 announcement period (the file is rewritten on changes)
         pump_all(20);
         got_busy = parse(busy, port, pid, inst, proc) && busy == 1;
     }
     CHECK_FALSE(got_busy);
-    REQUIRE(connect_history(cs[slots - 1]));
+    REQUIRE(connect_next(slots - 1));
+    for (auto& c : cs) REQUIRE_FALSE(c.closed());
     for (int i = 0; i < 100 && !got_busy; ++i) {
         pump_all(20);
         got_busy = parse(busy, port, pid, inst, proc) && busy == 1;
