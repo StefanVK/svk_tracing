@@ -637,6 +637,8 @@ private:
     void draw_fiber_group(ImDrawList* dl, const Row& r, float y);
     void draw_counter(ImDrawList* dl, const Row& r, float y);
     void draw_track_shading(ImDrawList* dl, uint32_t track, float y0, float y1);
+    // The memory budget's horizons of stream `s` over the rows [y0, y1) (labels in the top header_h_ if `labels`).
+    void draw_evicted_shading(ImDrawList* dl, const reader::Stream& s, float y0, float y1, bool labels);
     void draw_flows(ImDrawList* dl, float content_top);
     void draw_related(ImDrawList* dl, float content_top);
     // Marks linking a fiber slice on a thread with the fiber's own track, for the selected and hovered zones: a slice

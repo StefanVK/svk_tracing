@@ -509,6 +509,7 @@ void Timeline::draw(const ImVec2& size) {
     sticky_h_ = rows_y0 - clip_y0;
     if (mouse_y_ < rows_y0) mouse_y_ = -1e9f;
     std::vector<uint32_t> shade_tracks;
+    std::vector<const Row*> shade_rows;
     // A row at screen y, clipped to [cy0, cy1) (the scrolled view or the band).
     auto draw_one = [&](const Row& r, float y, float cy0, float cy1) {
         ++stats_.rows_drawn;
@@ -544,6 +545,20 @@ void Timeline::draw(const ImVec2& size) {
         if ((r.type == RowType::TrackHeader || r.type == RowType::Lanes) &&
             (shade_tracks.empty() || shade_tracks.back() != r.track))
             shade_tracks.push_back(r.track);
+        // Rows of a stream outside its track blocks (fiber groups, counters, frame sets): the memory budget's
+        // horizons are the stream's.
+        switch (r.type) {
+            case RowType::FiberHeader:
+            case RowType::FiberGroup:
+            case RowType::FiberRow:
+            case RowType::CounterHeader:
+            case RowType::Counter:
+            case RowType::FrameSet:
+                if (r.stream < m_.streams().size() && m_.stream(r.stream).evicted_low_before() != kTimeMin)
+                    shade_rows.push_back(&r);
+                break;
+            default: break;
+        }
     }
     ImGui::PopClipRect();
     // Shading of dropped / reduced-detail / evicted ranges over each visible track block.
@@ -553,6 +568,11 @@ void Timeline::draw(const ImVec2& size) {
         const float y0 = content_top_screen_ + g.header_y - header_h_ * 0.5f;
         const float y1 = content_top_screen_ + g.lanes_y + lane_h_ * float(g.collapsed ? 0 : g.lanes + g.overflow);
         draw_track_shading(dl, ti, y0, y1);
+    }
+    for (const Row* r : shade_rows) {
+        const float y = content_top_screen_ + r->y;
+        draw_evicted_shading(dl, m_.stream(r->stream), y, y + r->h,
+                             r->type == RowType::FiberHeader || r->type == RowType::CounterHeader);
     }
     // Range selection and flash marker (over the rows and over the band).
     auto time_marks = [&](float y0, float y1) {
@@ -812,6 +832,18 @@ void Timeline::draw_ruler(ImDrawList* dl, const ImVec2& p0, float w, float h) {
     dl->AddRectFilled(p0, ImVec2(x1, p0.y + h), IM_COL32(28, 30, 36, 255));
     dl->AddLine(ImVec2(p0.x, p0.y + h - 1), ImVec2(x1, p0.y + h - 1), IM_COL32(70, 72, 80, 255));
     if (origin_ == kTimeMax) return;
+    // The memory budget's horizons: a bar along the bottom edge, light where everything was evicted, grey where only
+    // data at or above a level is left (the rows below are shaded alike, with tooltips).
+    for (const auto& sp : m_.streams()) {
+        const Stream& s = *sp;
+        if (s.evicted_low_before() == kTimeMin) continue;
+        const float yb0 = p0.y + h - 5, yb1 = p0.y + h - 1;
+        const float xl = std::min(x_of(s.to_timeline(s.evicted_low_before())), x1);
+        const float xh = s.evicted_before() == kTimeMin ? p0.x : std::min(x_of(s.to_timeline(s.evicted_before())), x1);
+        if (xl > std::max(xh, p0.x))
+            dl->AddRectFilled(ImVec2(std::max(xh, p0.x), yb0), ImVec2(xl, yb1), IM_COL32(140, 140, 150, 160));
+        if (xh > p0.x) dl->AddRectFilled(ImVec2(p0.x, yb0), ImVec2(xh, yb1), IM_COL32(215, 215, 225, 220));
+    }
     const float fs = ImGui::GetFontSize();
     const bool wall = settings.time_axis != TimeAxis::Relative;
     // Tick values are times relative to `base`: the origin, or for the wall-clock axis the timeline time of
@@ -2535,8 +2567,8 @@ void Timeline::draw_counter(ImDrawList* dl, const Row& r, float y) {
 
 void Timeline::draw_track_shading(ImDrawList* dl, uint32_t ti, float y0, float y1) {
     const Track& t = m_.track(ti);
-    if (t.tier_coverage().empty() && t.dropped().empty() && t.evicted_before() == kTimeMin) return;
     const Stream& s = m_.stream(t.stream);
+    if (t.tier_coverage().empty() && t.dropped().empty() && s.evicted_low_before() == kTimeMin) return;
     const float fs = ImGui::GetFontSize();
     const float ax1 = area_x0_ + area_w_;
     const ImVec2 mp(mouse_x_, mouse_y_);
@@ -2618,16 +2650,68 @@ void Timeline::draw_track_shading(ImDrawList* dl, uint32_t ti, float y0, float y
                           " records of this thread here (consumer too slow or buffer recycled before streaming).";
         }
     }
-    if (t.evicted_before() != kTimeMin) {
-        float xa, xb;
-        if (xr(kTimeMin, t.evicted_before(), xa, xb)) {
-            dl->AddRectFilled(ImVec2(xa, y0), ImVec2(xb, y1), IM_COL32(128, 128, 128, 40));
-            if (mouse_on_header && mp.x < xb && hover_.kind == Hover::Kind::None) {
-                hover_.kind = Hover::Kind::Shading;
-                hover_.text =
-                    "Data of this track before here was partly evicted by the viewer's memory budget\n"
-                    "(oldest blocks first; some depths may still be complete).";
-            }
+    draw_evicted_shading(dl, s, y0, y1, true);
+}
+
+void Timeline::draw_evicted_shading(ImDrawList* dl, const Stream& s, float y0, float y1, bool labels) {
+    if (s.evicted_low_before() == kTimeMin) return;
+    const float fs = ImGui::GetFontSize();
+    const float ax1 = area_x0_ + area_w_;
+    const float xh = s.evicted_before() == kTimeMin ? area_x0_ - 5 : x_of(s.to_timeline(s.evicted_before()));
+    const float xl = x_of(s.to_timeline(s.evicted_low_before()));
+    if (xl < area_x0_ && xh < area_x0_) return;  // all of it left of the view
+    const ImVec2 mp(mouse_x_, mouse_y_);
+    const bool mouse_in = mp.y >= y0 && mp.y < y1 && mp.x >= area_x0_ && mp.x < ax1 && hover_.kind == Hover::Kind::None;
+    const float ly = y0 + (std::min(header_h_, y1 - y0) - fs) * 0.5f;
+    // The long text if it fits, else the short one.
+    auto label = [&](float xa, float xb, const std::string& text, size_t short_len, ImU32 bg, ImU32 fg) {
+        if (!labels) return;
+        xa = std::max(xa, area_x0_);
+        xb = std::min(xb, ax1);
+        std::string t = text;
+        float tw = ImGui::CalcTextSize(t.c_str()).x;
+        if (xb - xa < tw + 16) {
+            t.resize(short_len);
+            tw = ImGui::CalcTextSize(t.c_str()).x;
+            if (xb - xa < tw + 16) return;
+        }
+        const float tx = xb - tw - 8;
+        dl->AddRectFilled(ImVec2(tx - 4, y0 + 1), ImVec2(tx + tw + 4, y0 + header_h_ - 1), bg, 3);
+        text_at(dl, tx, ly, fg, t);
+    };
+    // Below the threshold level only: what ended before the low horizon was evicted.
+    if (xl > xh) {
+        const float xa = std::max(xh, area_x0_), xb = std::min(xl, ax1);
+        dl->AddRectFilled(ImVec2(xa, y0), ImVec2(xb, y1), IM_COL32(150, 150, 160, 22));
+        for (float x = xa - std::fmod(xa, 14.0f); x < xb; x += 14.0f)
+            dl->AddLine(ImVec2(std::max(x, xa), y0 + header_h_), ImVec2(std::min(x + 6, xb), y0 + header_h_ - 6),
+                        IM_COL32(170, 170, 180, 70));
+        if (xl <= ax1) dl->AddLine(ImVec2(xl, y0), ImVec2(xl, y1), IM_COL32(170, 170, 180, 110));
+        const std::string only = std::string(level_name(s.evicted_low_level())) + "+ only";
+        label(xa, xb, only + " (memory budget)", only.size(), IM_COL32(45, 45, 52, 230), IM_COL32(200, 200, 210, 255));
+        if (mouse_in && mp.x >= xh && mp.x < xl) {
+            hover_.kind = Hover::Kind::Shading;
+            hover_.text =
+                std::string("Reduced by the viewer's memory budget: before here, zones and messages below ") +
+                level_name(s.evicted_low_level()) +
+                " were evicted (the same time on every track).\nRaise the budget in View > Settings to keep more.";
+        }
+    }
+    // Everything: what ended before the horizon was evicted (zones that began earlier but ended later stay).
+    if (s.evicted_before() != kTimeMin && xh >= area_x0_) {
+        const float xb = std::min(xh, ax1);
+        dl->AddRectFilled(ImVec2(area_x0_, y0), ImVec2(xb, y1), IM_COL32(0, 0, 0, 90));
+        for (float x = area_x0_ - std::fmod(area_x0_, 10.0f); x < xb; x += 10.0f)
+            dl->AddLine(ImVec2(std::max(x, area_x0_), y0 + header_h_), ImVec2(std::min(x + 6, xb), y0 + header_h_ - 6),
+                        IM_COL32(150, 150, 160, 90));
+        if (xh <= ax1) dl->AddLine(ImVec2(xh, y0), ImVec2(xh, y1), IM_COL32(200, 200, 210, 170));
+        label(area_x0_, xb, "evicted (memory budget)", 7, IM_COL32(35, 35, 40, 235), IM_COL32(210, 210, 220, 255));
+        if (mouse_in && mp.x < xh) {
+            hover_.kind = Hover::Kind::Shading;
+            hover_.text =
+                "Evicted by the viewer's memory budget: what ended before here is no longer held\n"
+                "(the same time on every track; the newest data is kept).\n"
+                "Raise the budget in View > Settings to keep more.";
         }
     }
 }

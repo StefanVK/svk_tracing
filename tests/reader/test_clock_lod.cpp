@@ -365,6 +365,108 @@ TEST_CASE("series: out-of-order flush, near-duplicate handling and eviction") {
     CHECK(s.lower_bound_index(0) == 0);
 }
 
+TEST_CASE("series: eviction by time keeps blocks, summaries and indices consistent") {
+    // Zone every 100 ns, 50 ns long; every third one Important, every 1000th a (level 0) fiber slice.
+    ZoneLane l;
+    constexpr int N = int(ZoneLane::kBlockZones) * 2 + 7000;
+    for (int i = 0; i < N; ++i) {
+        Zone z;
+        z.begin = int64_t(i) * 100;
+        z.end = z.begin + 50;
+        z.level = i % 3 == 0 ? 2 : 0;
+        z.flags = i % 1000 == 0 ? zflags::FiberSlice : uint8_t(0);
+        if (i % 7 == 0) z.flags |= zflags::severity_bits(svkt::proto::Severity::Warning);
+        REQUIRE(l.append(z, 0) == ZoneLane::AddResult::Appended);
+    }
+    auto check_consistent = [&](const ZoneLane& lane) {
+        uint64_t idx = 0;
+        int64_t prev = kTimeMin;
+        for (size_t bi = 0; bi < lane.blocks().size(); ++bi) {
+            const ZoneLane::Block& b = lane.blocks()[bi];
+            REQUIRE_FALSE(b.z.empty());
+            CHECK(b.groups.size() == (b.z.size() + ZoneLane::kGroupZones - 1) / ZoneLane::kGroupZones);
+            int64_t mn = kTimeMax, mx = kTimeMin;
+            uint8_t lvl = 0, sev = 0;
+            for (size_t i = 0; i < b.z.size(); ++i) {
+                const Zone& z = b.z[i];
+                CHECK(z.begin >= prev);
+                prev = z.begin;
+                mn = std::min(mn, z.begin);
+                mx = std::max(mx, z.end);
+                lvl = std::max(lvl, z.level);
+                sev = std::max(sev, uint8_t(z.severity()));
+                CHECK(lane.index_of(ZoneLane::Pos{uint32_t(bi), uint32_t(i)}) == idx);
+                CHECK(lane.pos_of(idx) == ZoneLane::Pos{uint32_t(bi), uint32_t(i)});
+                ++idx;
+            }
+            CHECK(b.min_begin == mn);
+            CHECK(b.max_end == mx);
+            CHECK(b.max_level == lvl);
+            CHECK(b.max_severity == sev);
+        }
+        CHECK(idx == lane.size());
+    };
+    // Below Important, before zone 10000: the Important zones and the fiber slices stay.
+    std::vector<Zone> out;
+    size_t expect = 0;
+    for (int i = 0; i < 10000; ++i) expect += (i % 3 != 0 && i % 1000 != 0) ? 1 : 0;
+    CHECK(l.evict_before(int64_t(10000) * 100, 2, &out) == expect);
+    CHECK(out.size() == expect);
+    CHECK(l.size() == size_t(N) - expect);
+    for (const Zone& z : out) CHECK((z.level < 2 && (z.flags & zflags::FiberSlice) == 0 && z.end < 1000000));
+    check_consistent(l);
+    CHECK(l.find_containing(998 * 100 + 10) == nullptr);      // zone 998 (level 0) went
+    REQUIRE(l.find_containing(996 * 100 + 10) != nullptr);    // zone 996 (Important) stayed
+    REQUIRE(l.find_containing(10001 * 100 + 10) != nullptr);  // after the horizon: untouched
+    // Again with nothing left to remove there: a no-op.
+    CHECK(l.evict_before(int64_t(10000) * 100, 2) == 0);
+    // Everything that ended before zone 20000 began (the zone ending exactly at the horizon stays).
+    out.clear();
+    CHECK(l.evict_before(int64_t(20000) * 100 - 50, ZoneLane::kEvictAll, &out) > 0);
+    REQUIRE_FALSE(l.empty());
+    CHECK(l.first_begin() == int64_t(19999) * 100);
+    CHECK(l.size() == size_t(N - 19999));
+    check_consistent(l);
+    size_t n = 0;
+    l.for_each_visible(kTimeMin, kTimeMax, [&](const Zone&) { ++n; });
+    CHECK(n == l.size());
+    // All of it, then appending again works.
+    CHECK(l.evict_before(kTimeMax, ZoneLane::kEvictAll) == size_t(N - 19999));
+    CHECK(l.empty());
+    CHECK(l.blocks().empty());
+    Zone z;
+    z.begin = 5;
+    z.end = 6;
+    CHECK(l.append(z, 0) == ZoneLane::AddResult::Appended);
+    check_consistent(l);
+
+    // BlockSeries: filtered in place, block severities and indices follow, empty blocks go.
+    BlockSeries<Instant> s;
+    for (int i = 0; i < 4096 * 3; ++i) {
+        Instant e;
+        e.t = int64_t(i) * 10;
+        e.level = i % 2 ? 2 : 0;
+        if (i == 4 || i == 4101) e.flags = zflags::severity_bits(svkt::proto::Severity::Error);
+        s.push(e);
+    }
+    const uint64_t gen = s.evict_generation();
+    std::vector<Instant> gone;
+    CHECK(s.evict_before(4096 * 10 + 100, [](const Instant& e) { return e.level < 2; }, &gone) == 2048 + 5);
+    CHECK(gone.size() == 2048 + 5);
+    CHECK(s.evict_generation() != gen);
+    CHECK(s.size() == size_t(4096 * 3 - 2048 - 5));
+    CHECK(s.block_max_severity()[0] == 0);                                      // its Error instant (4, level 0) went
+    CHECK(s.block_max_severity()[1] == uint8_t(svkt::proto::Severity::Error));  // 4101 (Important) stayed
+    CHECK(s.lower_bound_index(0) == 0);
+    CHECK(s[0].t == 10);
+    // Everything before the third block: the first two blocks go whole.
+    CHECK(s.evict_before(4096 * 2 * 10, [](const Instant&) { return true; }) > 0);
+    REQUIRE(s.blocks().size() == 1);
+    CHECK(s.size() == 4096);
+    CHECK(s[0].t == 4096 * 2 * 10);
+    CHECK(s.lower_bound_index(4096 * 2 * 10 + 15) == 2);
+}
+
 TEST_CASE("wall clock: nearest clock sample, wall-clock steps, model fallback") {
     ClockMap c;
     CHECK(c.realtime_offset_at(123) == 0);

@@ -97,7 +97,8 @@ void usage() {
         "                            threads and fibers per process (default 3/8/6; --demo: at most 4 threads)\n"
         "  --no-discovery            do not scan for producers;  --no-multicast: registry only\n"
         "  --ingest-budget-ms X      time slice per frame for ingestion (default 6)\n"
-        "  --memory-budget-mb N      model memory budget while live (default unlimited)\n"
+        "  --memory-budget-mb N      model memory budget while live (default unlimited); --screenshot of files\n"
+        "                            or --synth applies it once after loading\n"
         "  --scale S                 UI scale (default: monitor content scale)\n"
         "  --selftest                headless performance self test (synthetic data), exit 0/1\n"
         "     --zones N              zones to generate (default 2e6; accepts 1e7)\n"
@@ -637,6 +638,14 @@ int run_screenshot(GLFWwindow* window, App& app, const Options& o) {
     const double wait = o.wait_s >= 0 ? o.wait_s : (live ? 3.0 : 0.0);
     for (uint64_t tw = monotonic_ns(); double(monotonic_ns() - tw) / 1e9 < wait;)
         render_frame(window, app, nullptr, nullptr, o.width, o.height);
+    if (!live && o.memory_budget_bytes != 0) {
+        // The model enforces its budget only while live: show what a live viewer with this budget would hold (down
+        // to 90 %, as while live; nothing is kept back from the end, the data may be shorter than a second).
+        const size_t before = m.memory_usage();
+        m.evict_to(static_cast<size_t>(o.memory_budget_bytes / 10 * 9));
+        std::printf("screenshot: memory budget applied: %.1f -> %.1f MiB\n", double(before) / 1048576.0,
+                    double(m.memory_usage()) / 1048576.0);
+    }
     if (!live) tl.set_auto_fit(false);
     tl.settings.all_flows_in_view = o.flows;
     tl.settings.flow_labels = o.flow_labels;

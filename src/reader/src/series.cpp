@@ -395,17 +395,47 @@ void ZoneLane::force_insert(const Zone& z) {
     rebuild_index();
 }
 
-bool ZoneLane::pop_front_block(std::vector<Zone>* out) {
-    if (blocks_.empty()) return false;
-    if (out) out->insert(out->end(), blocks_.front().z.begin(), blocks_.front().z.end());
-    blocks_.erase(blocks_.begin());
-    if (blocks_.empty()) {  // fully evicted (an ended track): release the block tables too
-        blocks_.shrink_to_fit();
-        block_start_.clear();
-        block_start_.shrink_to_fit();
+size_t ZoneLane::evict_before(int64_t t, uint8_t keep_level, std::vector<Zone>* out) {
+    const bool all = keep_level == kEvictAll;
+    auto gone = [&](const Zone& z) {
+        return z.end < t && (all || (z.level < keep_level && (z.flags & zflags::FiberSlice) == 0));
+    };
+    size_t removed = 0;
+    bool emptied = false;
+    // Zones are sorted by begin across blocks: a block beginning at or after t holds nothing that ended before t.
+    for (size_t bi = 0; bi < blocks_.size() && blocks_[bi].min_begin < t; ++bi) {
+        Block& b = blocks_[bi];
+        if (all && b.max_end < t) {  // the whole block
+            if (out) out->insert(out->end(), b.z.begin(), b.z.end());
+            removed += b.z.size();
+            b.z.clear();
+        } else {
+            const auto first = std::find_if(b.z.begin(), b.z.end(), gone);
+            if (first == b.z.end()) continue;
+            if (out) std::copy_if(first, b.z.end(), std::back_inserter(*out), gone);
+            const auto keep_end = std::remove_if(first, b.z.end(), gone);
+            removed += size_t(b.z.end() - keep_end);
+            b.z.erase(keep_end, b.z.end());
+        }
+        if (b.z.empty()) {
+            emptied = true;
+            continue;
+        }
+        b.z.shrink_to_fit();
+        recompute_block(b);
+    }
+    if (removed == 0) return 0;
+    if (emptied) {
+        blocks_.erase(std::remove_if(blocks_.begin(), blocks_.end(), [](const Block& b) { return b.z.empty(); }),
+                      blocks_.end());
+        if (blocks_.empty()) {  // release the block tables too (many short-lived tracks)
+            blocks_.shrink_to_fit();
+            block_start_.clear();
+            block_start_.shrink_to_fit();
+        }
     }
     rebuild_index();
-    return true;
+    return removed;
 }
 
 void ZoneLane::clear() {

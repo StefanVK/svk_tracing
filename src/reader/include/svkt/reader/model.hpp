@@ -194,9 +194,13 @@ public:
     // with both ends unknown is kept as one entry (kTimeMin, kTimeMax) at the front.
     const std::vector<DroppedRange>& dropped() const { return dropped_; }
     uint64_t dropped_count() const { return dropped_count_; }  // sum of dropped()[i].count
-    // Data evicted by the memory budget before this local time (kTimeMin = nothing evicted). Eviction works per
-    // lane block, so before this time the track's data is incomplete (some depths may still be fully present).
+    // Memory budget (TraceModel::evict_to): everything that ended before evicted_before() was evicted, and before
+    // evicted_low_before() (>= evicted_before()) also the zones below level evicted_low_level() (local ns; kTimeMin =
+    // nothing evicted). Zones that began earlier but ended later are kept. The horizons are common to the whole
+    // model (the same timeline time on every track); Stream has them too.
     int64_t evicted_before() const { return evicted_before_; }
+    int64_t evicted_low_before() const { return evicted_low_before_; }
+    uint8_t evicted_low_level() const { return evicted_low_level_; }
 
     uint64_t zone_count() const { return zone_count_; }
     // Items of this track with severity Warning / Error: its zones, instants and standalone flow points, plus the
@@ -233,6 +237,8 @@ private:
     uint64_t dropped_count_ = 0;
     std::vector<Zone> overflow_pending_;
     int64_t evicted_before_ = kTimeMin;
+    int64_t evicted_low_before_ = kTimeMin;
+    uint8_t evicted_low_level_ = 0;
     int64_t instants_evicted_before_ = kTimeMin;  // instants up to this time were evicted
     uint64_t zone_count_ = 0;
     uint64_t warnings_ = 0, errors_ = 0;  // TraceModel::count_severity
@@ -401,6 +407,12 @@ public:
     // Extent of all data (local ns); first > last when empty.
     int64_t first_ns() const { return first_; }
     int64_t last_ns() const { return last_; }
+    // The memory budget's horizons in this stream's local time (see Track::evicted_before): before evicted_before()
+    // nothing that had ended is held; before evicted_low_before() only data at or above evicted_low_level(). Counter
+    // series keep whole blocks (and always their newest one), so some samples before the horizon may remain.
+    int64_t evicted_before() const { return evicted_before_; }
+    int64_t evicted_low_before() const { return evicted_low_before_; }
+    uint8_t evicted_low_level() const { return evicted_low_level_; }
     uint64_t zone_count() const { return zones_; }
     uint64_t event_count() const { return events_; }
     uint64_t dropped_count() const { return dropped_total_; }
@@ -435,6 +447,8 @@ private:
     size_t arena_bytes_ = 0;
     size_t arena_live_ = 0;  // sum of Page::live
     int64_t first_ = kTimeMax, last_ = kTimeMin;
+    int64_t evicted_before_ = kTimeMin, evicted_low_before_ = kTimeMin;
+    uint8_t evicted_low_level_ = 0;
     uint64_t zones_ = 0, events_ = 0, dropped_total_ = 0, dups_ = 0, overflow_zones_ = 0, malformed_ = 0;
     int in_history_ = 0;  // sessions currently inside HistoryBegin..HistoryEnd (merging is deferred meanwhile)
     // Local time spans for which a live connection delivered complete (streamed) data: from its HistoryEnd to its
@@ -601,8 +615,10 @@ struct ModelOptions {
     int64_t dedupe_tolerance_ns = 1000;  // duplicates: same name/loc, begin and end within this tolerance
     uint32_t max_depth = 1024;           // deeper zones go to the overflow rows
     uint32_t max_overflow_lanes = 32;
-    uint64_t memory_budget_bytes = 0;                        // 0 = unlimited. Enforced while live sources are attached.
-    uint8_t evict_level_threshold = proto::kLevelImportant;  // evict blocks below this level first
+    uint64_t memory_budget_bytes = 0;  // 0 = unlimited. Enforced while live sources are attached.
+    // Zones and messages below this level are evicted further back in time than the rest: at most the older half
+    // of the time span still held is reduced to this level and above (0 = no level preference).
+    uint8_t evict_level_threshold = proto::kLevelImportant;
 };
 
 class TraceModel {
@@ -758,10 +774,12 @@ public:
     // ---- memory ----
     size_t memory_usage() const;  // approximate bytes held by the model
     void set_memory_budget(uint64_t bytes, uint8_t level_threshold = proto::kLevelImportant);
-    // Evicts until memory_usage() <= target (normally done by ingest()). Returns bytes freed (approx). Payload refs of
-    // retained zones / instants / messages may change (arena compaction): re-read them from the model, not from
-    // copies taken before the call.
-    size_t evict_to(size_t target_bytes);
+    // Evicts until memory_usage() <= target (normally done by ingest()). Returns bytes freed (approx). Eviction
+    // advances a common time horizon over all tracks and streams (oldest data first, everywhere alike; see
+    // ModelOptions::evict_level_threshold), never into the last keep_recent_ns before the newest data (ingest()
+    // keeps the last second). Payload refs of retained zones / instants / messages may change (arena compaction):
+    // re-read them from the model, not from copies taken before the call.
+    size_t evict_to(size_t target_bytes, int64_t keep_recent_ns = 0);
 
     // ---- misc ----
     uint64_t total_zones() const;
@@ -814,6 +832,9 @@ private:
     // Moves the payloads left on mostly unreferenced arena pages of `s` to fresh pages, freeing the old ones (see
     // model.cpp). Returns the arena bytes freed.
     size_t compact_payloads(Stream& s);
+    // One eviction step: on every track and stream, removes what ended before the timeline time h - everything
+    // (keep_level ZoneLane::kEvictAll) or only the zones and messages below keep_level.
+    void evict_horizon(int64_t h, uint8_t keep_level);
     void compact_flows();
     // Drops the front blocks of fiber slice indices whose slices are all evicted (after an eviction).
     void prune_slice_index();
@@ -843,7 +864,10 @@ private:
     size_t cached_memory_ = 0;
     uint64_t next_budget_check_ns_ = 0;  // enforce_budget: consumer monotonic time of the next check
     size_t budget_stuck_usage_ = 0;      // usage after an eviction that could not reach the budget (0 = none)
-    size_t rr_next_ = 0;                 // round-robin start so one busy source cannot starve the others
+    // Eviction horizons (timeline ns): everything ended before evict_horizon_, and the zones / messages below the
+    // level threshold before evict_low_horizon_ (>= evict_horizon_), were evicted. kTimeMin = none yet.
+    int64_t evict_horizon_ = kTimeMin, evict_low_horizon_ = kTimeMin;
+    size_t rr_next_ = 0;  // round-robin start so one busy source cannot starve the others
     // Depth lanes allocated over all tracks, and zones routed to depth lanes (see add_zone: lane allowance).
     uint64_t lanes_total_ = 0;
     uint64_t lane_zones_ = 0;

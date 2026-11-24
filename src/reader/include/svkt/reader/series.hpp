@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <concepts>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <vector>
 
@@ -189,8 +190,11 @@ public:
     bool contains_dup(const Zone& z, int64_t tol) const;
     // Inserts unconditionally (catch-all overflow row) - marks the row as may_overlap if needed.
     void force_insert(const Zone& z);
-    // Removes the oldest block (eviction). Returns its zones through `out` (for payload release).
-    bool pop_front_block(std::vector<Zone>* out = nullptr);
+    // Eviction by time: removes the zones that ended before t (local ns) whose level is below keep_level
+    // (kEvictAll: every zone; otherwise fiber slices stay, they hold the fiber rows together). Blocks are trimmed or
+    // filtered in place (those left empty are dropped). Appends the removed zones to `out`; returns their number.
+    static constexpr uint8_t kEvictAll = 0xFF;
+    size_t evict_before(int64_t t, uint8_t keep_level, std::vector<Zone>* out = nullptr);
     void clear();
     // Calls f(uint32_t& payload) for every zone held, pending ones included (payload arena compaction).
     template <class F>
@@ -441,6 +445,63 @@ public:
         dirty_from_ = dirty_from_ > 0 ? dirty_from_ - 1 : 0;
         ++evict_generation_;
         return true;
+    }
+    // Eviction by time: removes the items with t < time for which gone(item) is true. Blocks are filtered in place
+    // (those left empty are dropped). Appends the removed items to `out`; returns their number. Not for series with
+    // per-block summaries (CounterSeries: whole blocks only, pop_front_block).
+    template <class Gone>
+    size_t evict_before(int64_t time, Gone&& gone, std::vector<T>* out = nullptr) {
+        auto pred = [&](const T& x) { return x.t < time && gone(x); };
+        size_t removed = 0;
+        bool emptied = false;
+        for (size_t b = 0; b < blocks_.size() && blocks_[b].front().t < time; ++b) {
+            auto& v = blocks_[b];
+            const auto first = std::find_if(v.begin(), v.end(), pred);
+            if (first == v.end()) continue;
+            if (out) std::copy_if(first, v.end(), std::back_inserter(*out), pred);
+            const auto keep_end = std::remove_if(first, v.end(), pred);
+            removed += size_t(v.end() - keep_end);
+            v.erase(keep_end, v.end());
+            if (v.empty()) {
+                emptied = true;
+                continue;
+            }
+            v.shrink_to_fit();
+            if constexpr (kHasSeverity) {
+                uint8_t m = 0;
+                for (const T& x : v) m = std::max(m, static_cast<uint8_t>(x.severity()));
+                block_sev_[b] = m;
+            }
+        }
+        if (removed == 0) return 0;
+        if (emptied) {
+            size_t w = 0;
+            for (size_t b = 0; b < blocks_.size(); ++b) {
+                if (blocks_[b].empty()) continue;
+                if (w != b) {
+                    blocks_[w] = std::move(blocks_[b]);
+                    block_sev_[w] = block_sev_[b];
+                }
+                ++w;
+            }
+            blocks_.resize(w);
+            block_sev_.resize(w);
+            block_start_.resize(w);
+            if (blocks_.empty()) {
+                blocks_.shrink_to_fit();
+                block_start_.shrink_to_fit();
+                block_sev_.shrink_to_fit();
+            }
+        }
+        uint64_t acc = 0;
+        for (size_t b = 0; b < blocks_.size(); ++b) {
+            block_start_[b] = acc;
+            acc += blocks_[b].size();
+        }
+        size_ = acc;
+        dirty_from_ = 0;  // block indices changed (only series with derived summaries use the mark)
+        ++evict_generation_;
+        return removed;
     }
     void clear() {
         blocks_.clear();

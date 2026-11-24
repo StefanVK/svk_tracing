@@ -549,45 +549,102 @@ TEST_CASE("model: counters, messages, frames, dropped, tiers, track end") {
     CHECK(t.t_end == 200000);
 }
 
-TEST_CASE("model: memory budget eviction removes oldest low-level blocks first") {
+namespace {
+// A slow thread (track 100: one zone per ms) and a busy fiber (track 200: one zone per us, with args) over 200 ms.
+constexpr uint64_t kEvenBase = 1000000, kEvenSpan = 200000000;
+Builder even_span_trace(uint8_t thread_level, uint8_t fiber_level) {
     Builder b = preamble();
-    // Track 100: 4 blocks of Detail zones (old) ; track 200: 4 blocks of Critical zones (older still).
-    const int N = int(ZoneLane::kBlockZones) * 4;
-    b.begin_events(200);
-    for (int i = 0; i < N; ++i) b.zone(3, 0, 1, 0, 1000 + uint64_t(i) * 100, 1000 + uint64_t(i) * 100 + 50);
-    b.end_events();
-    b.begin_events(100);
-    for (int i = 0; i < N; ++i) {
-        if (i % 2000 == 0) {
-            b.end_events();
-            b.begin_events(100);
-        }
-        b.zone(0, 0, 3, 0, 100000000 + uint64_t(i) * 100, 100000000 + uint64_t(i) * 100 + 50, {}, {TestArg::I(4, i)});
+    b.track(200, P::TrackKind::Fiber, "busy", 0);
+    for (uint64_t t = kEvenBase; t < kEvenBase + kEvenSpan; t += 1000000) {
+        b.begin_events(200);
+        for (uint64_t k = 0; k < 1000; ++k)
+            b.zone(fiber_level, 0, 3, 0, t + k * 1000, t + k * 1000 + 500, {}, {TestArg::I(4, int64_t(k))});
+        b.end_events();
+        b.begin_events(100);
+        b.zone(thread_level, 0, 1, 0, t + 100, t + 900);
+        b.end_events();
     }
-    b.end_events();
-    TraceModel m;
-    ingest(m, b);
-    const Track& det = T(m, 100);
-    const Track& crit = T(m, 200);
-    CHECK(det.zone_count() == uint64_t(N));
-    size_t before = m.memory_usage();
-    size_t freed = m.evict_to(before - 2 * ZoneLane::kBlockZones * sizeof(Zone));
-    CHECK(freed > 0);
-    // Detail blocks go first even though the Critical ones are older.
-    CHECK(det.zone_count() < uint64_t(N));
-    CHECK(crit.zone_count() == uint64_t(N));
-    CHECK(det.evicted_before() > kTimeMin);
-    CHECK(m.memory_usage() < before);
-    // Evicting much more also takes Critical blocks, but always keeps the newest block of each lane.
-    m.evict_to(0);
-    CHECK(det.lanes()[0].blocks().size() == 1);
-    CHECK(crit.lanes()[0].blocks().size() == 1);
+    return b;
+}
+int64_t first_begin(const Track& t) { return t.lanes()[0].empty() ? kTimeMax : t.lanes()[0].first_begin(); }
+}  // namespace
+
+TEST_CASE("model: memory budget eviction keeps the same time span on every track") {
+    // Evicting the oldest block of every lane (as before) kept the slow thread's only block - all 200 ms - while the
+    // busy fiber was cut down to its newest block (16 ms): the viewer showed 350 s of one thread and seconds of a
+    // fiber. Eviction now moves one horizon over all tracks.
+    SUBCASE("same levels") {
+        TraceModel m;
+        ingest(m, even_span_trace(1, 1));
+        const Track& slow = T(m, 100);
+        const Track& busy = T(m, 200);
+        const size_t before = m.memory_usage();
+        m.evict_to(before / 2);
+        CHECK(m.memory_usage() <= before / 2);
+        CHECK(m.memory_usage() > before / 3);  // paced: not much more than needed
+        // Half of the memory is the fiber's older half (or so): both tracks start at about the same time.
+        const int64_t fs = first_begin(slow), fb = first_begin(busy);
+        CHECK(fb > int64_t(kEvenBase + kEvenSpan / 4));
+        CHECK(fb < int64_t(kEvenBase + kEvenSpan * 3 / 4));
+        CHECK(std::abs(fs - fb) <= 1000000);
+        // The horizons are common: the same on both tracks and the stream; the older part holds Important+ only.
+        CHECK(slow.evicted_low_before() == busy.evicted_low_before());
+        CHECK(slow.evicted_before() == busy.evicted_before());
+        CHECK(m.stream(0).evicted_before() == busy.evicted_before());
+        CHECK(m.stream(0).evicted_low_before() == busy.evicted_low_before());
+        CHECK(busy.evicted_low_before() >= busy.evicted_before());
+        CHECK(busy.evicted_low_level() == P::kLevelImportant);
+        // Nothing that ended at or after the low horizon was evicted.
+        CHECK(busy.lanes()[0].size() >= size_t((kEvenBase + kEvenSpan - busy.evicted_low_before()) / 1000));
+    }
+    SUBCASE("below the threshold first, but only in the older half") {
+        TraceModel m;
+        ingest(m, even_span_trace(P::kLevelImportant, 1));
+        const Track& slow = T(m, 100);
+        const Track& busy = T(m, 200);
+        const int64_t end = int64_t(kEvenBase + kEvenSpan);
+        // A little: Normal zones of the oldest part go, the Important thread is complete.
+        m.evict_to(m.memory_usage() - (1u << 20));
+        CHECK(slow.zone_count() == kEvenSpan / 1000000);
+        CHECK(busy.zone_count() < kEvenSpan / 1000);
+        CHECK(busy.evicted_before() == kTimeMin);
+        CHECK(busy.evicted_low_before() > int64_t(kEvenBase));
+        // Much more: the thread loses its oldest part too, and the fiber keeps at least the newer half of the span
+        // the thread keeps (it used to lose everything but its newest block first).
+        m.evict_to(m.memory_usage() / 8);
+        const int64_t fs = first_begin(slow), fb = first_begin(busy);
+        CHECK(fs > int64_t(kEvenBase));
+        CHECK(fb - fs <= (end - fs) / 2 + 1000000);
+        CHECK(busy.evicted_before() > int64_t(kEvenBase));
+        CHECK(busy.evicted_low_before() - busy.evicted_before() <= (end - busy.evicted_before()) / 2 + 1000000);
+    }
+    SUBCASE("the last keep_recent_ns stay") {
+        TraceModel m;
+        ingest(m, even_span_trace(1, 1));
+        const Track& slow = T(m, 100);
+        const Track& busy = T(m, 200);
+        const int64_t hi = m.stream(0).last_ns(), keep = 20000000;
+        m.evict_to(0, keep);
+        // Everything that ended before the limit went, everything after it stayed, on both tracks.
+        CHECK(busy.evicted_before() == hi - keep);
+        CHECK(slow.evicted_before() == hi - keep);
+        for (const Track* t : {&slow, &busy}) {
+            REQUIRE_FALSE(t->lanes()[0].empty());
+            CHECK(t->lanes()[0].blocks().front().z.front().end >= hi - keep);
+        }
+        CHECK(busy.zone_count() == 20001);  // 20 ms, plus the zone ending exactly at the limit
+        CHECK(slow.zone_count() == 20);
+        // Without a span to keep, everything that ended goes.
+        m.evict_to(0);
+        CHECK(m.total_zones() == 0);
+    }
 }
 
-TEST_CASE("model: eviction frees payload memory pinned by a slow track's retained block") {
-    // A fast track with large args interleaved with a slow track that records one small-arg zone now and then
-    // (about one per payload page). The slow track's only block stays (live track), and must not keep the
-    // fast track's evicted payloads alive (seen in the viewer: 10.7 GiB held under a 1 GiB budget).
+TEST_CASE("model: eviction frees payload memory pinned by a slow track's retained zones") {
+    // A fast track of Detail zones with large args interleaved with a slow track that records one small-arg Critical
+    // zone now and then (about one per payload page). The slow zones outlive the fast ones (the low-level horizon
+    // runs ahead) and must not keep the fast track's evicted payloads alive (seen in the viewer: 10.7 GiB held under
+    // a 1 GiB budget).
     Builder b = preamble();
     const int kFast = int(ZoneLane::kBlockZones) * 4, kEvery = 200;
     for (int i = 0; i < kFast; i += kEvery) {
@@ -602,15 +659,13 @@ TEST_CASE("model: eviction frees payload memory pinned by a slow track's retaine
     }
     const size_t kSlow = size_t(kFast + kEvery - 1) / kEvery;
     // Every retained zone still has its own args (payloads moved by the compaction are rewritten in place).
-    auto check_args = [&](const TraceModel& m) {
+    auto check_args = [&](const TraceModel& m, bool slow_complete) {
         const Track& slow = T(m, 200);
-        REQUIRE(slow.lanes()[0].size() == kSlow);
-        size_t k = 0;
+        if (slow_complete) REQUIRE(slow.lanes()[0].size() == kSlow);
         for (const Zone& z : lane_zones(slow.lanes()[0])) {
             const Payload p = m.payload(slow.stream, z.payload);
             REQUIRE(p.args.size() == 1);
-            CHECK(p.args[0].i == int64_t(k * kEvery));
-            ++k;
+            CHECK(p.args[0].i == (int64_t(z.begin) - 1060) / 100);
         }
         const Track& fast = T(m, 100);
         for (const Zone& z : lane_zones(fast.lanes()[0])) {
@@ -622,8 +677,8 @@ TEST_CASE("model: eviction frees payload memory pinned by a slow track's retaine
         }
     };
     {
-        // Part of the history has to go: the estimate counts the payload memory freed, so no more than needed is
-        // evicted (it used to count only the zone tables and evict every evictable block).
+        // Part of the history has to go, below the threshold only (the Critical slow zones all stay): the steps are
+        // paced by the memory actually freed, payload pages included, so no more than about what is needed goes.
         TraceModel m;
         ingest(m, b);
         const size_t before = m.memory_usage();
@@ -631,18 +686,22 @@ TEST_CASE("model: eviction frees payload memory pinned by a slow track's retaine
         m.evict_to(before - (20u << 20));
         CHECK(m.memory_usage() <= before - (20u << 20));
         CHECK(T(m, 100).zone_count() >= 2 * ZoneLane::kBlockZones);
-        check_args(m);
+        CHECK(T(m, 100).evicted_low_before() > kTimeMin);
+        CHECK(T(m, 100).evicted_before() == kTimeMin);
+        check_args(m, true);
     }
     TraceModel m;
     ingest(m, b);
     const size_t before = m.memory_usage();
-    m.evict_to(0);
-    // What stays: the newest fast block (16384 zones with 1 KB args), the slow block and some slack.
+    m.evict_to(before / 4);
     const size_t after = m.memory_usage();
     MESSAGE("before ", before >> 20, " MiB, after ", after >> 20, " MiB");
-    CHECK(T(m, 100).lanes()[0].blocks().size() == 1);
-    CHECK(after < size_t(ZoneLane::kBlockZones) * 1100 + (4u << 20));
-    check_args(m);
+    CHECK(after <= before / 4);
+    // Not much more than needed went: the newer half or so of the slow track is still there.
+    MESSAGE("slow zones left: ", T(m, 200).zone_count(), " of ", kSlow);
+    CHECK(T(m, 200).zone_count() > kSlow / 4);
+    CHECK(after > before / 8);
+    check_args(m, false);
 }
 
 TEST_CASE("model: alignment rules (same domain, realtime agreement, files, foreign domains)") {
@@ -871,11 +930,11 @@ TEST_CASE("model: eviction keeps flow points whose zones are still present") {
     constexpr uint64_t kBase = 10000;
     auto F = [](uint64_t k) { return P::make_flow_id(1, 100 + k); };
     const uint64_t Fs = P::make_flow_id(1, 1), Fgone = P::make_flow_id(1, 2);
-    // Depth 0: 100 sparse zones (one block, never evicted while the track is alive), each carrying a flow.
+    // Depth 0: 100 sparse Important zones (kept while the Detail zones below the threshold go), each with a flow.
     b.begin_events(100);
-    for (uint64_t k = 0; k < 100; ++k) b.zone(1, 0, 1, 0, kBase + k * 100000, kBase + k * 100000 + 99000, {{1, F(k)}});
+    for (uint64_t k = 0; k < 100; ++k) b.zone(2, 0, 1, 0, kBase + k * 100000, kBase + k * 100000 + 99000, {{1, F(k)}});
     b.end_events();
-    // Depth 1: three blocks of dense Detail zones over the same span (the first block is the eviction candidate).
+    // Depth 1: three blocks of dense Detail zones over the same span (evicted from the oldest on).
     const int N = int(ZoneLane::kBlockZones) * 3;
     for (int i = 0; i < N; ++i) {
         if (i % 4000 == 0) b.begin_events(100);
@@ -893,11 +952,13 @@ TEST_CASE("model: eviction keeps flow points whose zones are still present") {
     REQUIRE(t.lanes()[1].blocks().size() == 3);
     REQUIRE(m.flow_chain(Fgone).size() == 1);
     CHECK(m.flow_chain(Fgone)[0].zone.lane == 1);
-    m.evict_to(m.memory_usage() - 1);
-    CHECK(t.lanes()[1].blocks().size() == 2);
+    // About a third of the Detail zones' memory.
+    m.evict_to(m.memory_usage() - ZoneLane::kBlockZones * sizeof(Zone));
+    CHECK(t.lanes()[1].size() < size_t(N));
     CHECK(t.lanes()[0].size() == 100);
-    // The horizon is far into the track (the deep lane's first block), but depth 0 is complete...
-    REQUIRE(t.evicted_before() > int64_t(kBase + 3000000));
+    // The low-level horizon is far into the track, but depth 0 is complete...
+    CHECK(t.evicted_before() == kTimeMin);
+    REQUIRE(t.evicted_low_before() > int64_t(kBase + 3000000));
     // ...so the flows of all retained depth-0 zones remain, and a standalone point rebinds to depth 0.
     for (uint64_t k = 0; k < 100; ++k) {
         auto c = m.flow_chain(F(k));
@@ -916,19 +977,19 @@ TEST_CASE("model: eviction keeps flow points whose zones are still present") {
     CHECK(m.evicted_flow_points() == 1);
 }
 
-TEST_CASE("model: eviction honours levels for instants and frees ended tracks completely") {
+TEST_CASE("model: eviction takes instants with everything else and frees ended tracks completely") {
     Builder b = preamble();
-    // Track 100: 2+ blocks of Critical instants (old). Track 200: 3 blocks of Detail zones (newer).
+    // Track 100: 2+ blocks of Critical instants. Track 200: 3 blocks of Detail zones over the same span.
     const int NI = 4096 * 2 + 10;
     for (int i = 0; i < NI; ++i) {
         if (i % 4000 == 0) b.begin_events(100);
-        b.instant(3, 1, 0, 1000 + uint64_t(i) * 10);
+        b.instant(3, 1, 0, 1000 + uint64_t(i) * 600);
         if (i % 4000 == 3999 || i == NI - 1) b.end_events();
     }
     const int NZ = int(ZoneLane::kBlockZones) * 3;
     for (int i = 0; i < NZ; ++i) {
         if (i % 4000 == 0) b.begin_events(200);
-        b.zone(0, 0, 3, 0, 10000000 + uint64_t(i) * 100, 10000000 + uint64_t(i) * 100 + 50);
+        b.zone(0, 0, 3, 0, 1000 + uint64_t(i) * 100, 1000 + uint64_t(i) * 100 + 50);
         if (i % 4000 == 3999 || i == NZ - 1) b.end_events();
     }
     // Track 300: a short-lived task (one block) that ended.
@@ -944,15 +1005,18 @@ TEST_CASE("model: eviction honours levels for instants and frees ended tracks co
     const Track& tf = T(m, 300);
     REQUIRE(ti.instants().size() == size_t(NI));
     m.evict_to(m.memory_usage() - 1);
-    // Detail zone blocks go before the (older) Critical instants.
+    // Detail zones go before the Critical instants of the same time; the ended Critical task stays.
     CHECK(ti.instants().size() == size_t(NI));
     CHECK(tz.zone_count() < uint64_t(NZ));
-    // Everything evictable goes, including the only block of the ended task; live tracks keep their newest block.
+    CHECK(tf.zone_count() == 100);
+    CHECK(tz.evicted_before() == kTimeMin);
+    // Everything that ended goes, the ended task's lane tables included.
     m.evict_to(0);
     CHECK(tf.zone_count() == 0);
     CHECK(tf.lanes()[0].empty());
-    CHECK(tz.lanes()[0].blocks().size() == 1);
-    CHECK(ti.instants().blocks().size() == 1);
+    CHECK(tf.lanes()[0].blocks().capacity() == 0);
+    CHECK(tz.zone_count() == 0);
+    CHECK(ti.instants().empty());
 }
 
 TEST_CASE("model: TierCoverage of a reconnect is not joined across the gap nor over data received live") {

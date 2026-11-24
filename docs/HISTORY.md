@@ -548,6 +548,35 @@ requests); since d95554b every run is green (7 green Linux runs in a row at ac11
 
 ## 6. Change log, newest first
 
+### 2026-11-24: memory budget evicts by a common time horizon, and the viewer marks it
+
+Seen in the viewer after the arena fix below: one thread still showed 350 s while a fiber lost data a few seconds
+old, and nothing showed where data had gone. Causes: eviction removed the oldest block (16384 zones) of each lane
+and kept the newest block of every live lane, whatever time it spanned (a slow thread's one block covered
+hundreds of seconds, a busy fiber's a second or two); and every block below the level threshold went before any
+block holding an Important zone, however recent. The only marking was a grey of alpha 40 on thread blocks, none on
+packed fiber rows.
+- `evict_to` advances two horizons over all tracks and streams: everything that ended before `evict_horizon_`, and
+  the zones and messages below the threshold before `evict_low_horizon_` (at most half the held span ahead). Lane
+  blocks are trimmed / filtered in place (`ZoneLane::evict_before`, `BlockSeries::evict_before`); no block is
+  exempt. Steps are paced by the bytes the previous step of the same kind freed (see DESIGN 2, memory budget), and
+  the live check keeps the last second (`evict_to(target, keep_recent_ns)`).
+- Two pacing bugs found while testing and fixed before the commit: a step of everything over the sparse data
+  between the horizons extrapolated its low rate through the dense data beyond (evicted everything); and flow
+  points were freed only after the loop, so a flow-heavy trace (coroutines example) overshot from a 3.9 MiB target
+  to 2.0 MiB. Now a step of everything stops at the low horizon, its rate counts the low step that follows, and
+  flow points are compacted in the loop when they hold an eighth of the memory. `compact_flows` releases the
+  capacity of the evicted points (it kept it).
+- Track and Stream expose `evicted_before`, `evicted_low_before`, `evicted_low_level`; the viewer shades
+  "evicted" (dark, hatched) and "Important+ only" (light) on thread blocks, fiber groups and rows, counters and
+  frame sets, labelled in headers, with tooltips, and a bar along the ruler. `--screenshot` of a file / `--synth`
+  applies `--memory-budget-mb` once after loading.
+- Tests: the slow thread / busy fiber case (both start within 1 ms of each other after evicting half; before, 200
+  vs 16 ms), the level rule (a Normal fiber keeps at least the newer half of the Important thread's span), the
+  1 s keep, `evict_before` consistency (block summaries, groups, indices, severities); the eviction tests that
+  encoded "the newest block stays" now check the horizons. Coroutines trace at a 4.3 MiB budget: 3 steps, 5.4 ->
+  3.9 MiB, 12k of 17k zones kept.
+
 ### 2026-11-24: memory budget held by pinned payload pages (viewer showed 10.69 GiB / 1.00 GiB)
 
 The payload arena (args, flows, message text) is per stream, in refcounted pages of up to 256 KiB, and a page is

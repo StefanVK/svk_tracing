@@ -816,7 +816,8 @@ void App::draw_dialogs() {
                 {"Pinned band: drag its bottom edge", "resize it (double-click: default height)"},
                 {"Pinned band: wheel over its labels", "scroll it when its items need more room (or its scrollbar)"},
                 {"Click \"+N pinned\" in the band", "list of all pins: go to one, unpin, reorder"},
-                {"F / L / G / Z / Esc", "fit all / follow live / all flows / zoom to range / clear range and selection"},
+                {"F / L / G / Z / Esc",
+                 "fit all / follow live / all flows / zoom to range / clear range and selection"},
                 {"H", "hide idle tracks: only rows with something in the visible time range (on / off)"},
                 {"M", "messages window: the log messages of the selected range, else of the visible time (on / off)"},
                 {"R / Shift+R", "arrange the tracks of the selection's related zones at the top / clear"},
@@ -883,8 +884,10 @@ void App::draw_dialogs() {
                 "Upper limit for the trace data the viewer keeps in memory (current use: status bar, 'model').\n"
                 "0: no limit.");
             ImGui::TextDisabled(
-                "The memory budget is enforced while live sources are attached:\nlow-level data is evicted first, then "
-                "the oldest.");
+                "The memory budget is enforced while live sources are attached: the oldest data\n"
+                "is evicted first, at the same time on every track (the last second always stays).\n"
+                "Below Important it goes earlier: the older half of what is kept may hold\n"
+                "Important+ only. The timeline shades both ranges.");
         }
         ImGui::End();
     }

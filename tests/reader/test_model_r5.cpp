@@ -165,8 +165,8 @@ TEST_CASE("r5: HistoryBegin starts a new epoch within a session") {
 }
 
 TEST_CASE("r5: flow compaction after eviction keeps the ingest epochs of the remaining points") {
-    // A depth-0 zone keeps its standalone point alive; dense depth-1 Detail zones make the eviction drop another
-    // point, so compact_flows() rebuilds the track indices.
+    // A depth-0 Important zone keeps its standalone point alive; dense depth-1 Detail zones make the eviction (below
+    // the threshold) drop another point, so compact_flows() rebuilds the track indices.
     Builder b = r5_preamble();
     b.str(3, "detail");
     b.loc(3, 3, 0, 0, 11, 0, 0);
@@ -174,7 +174,7 @@ TEST_CASE("r5: flow compaction after eviction keeps the ingest epochs of the rem
     const uint64_t Fs = P::make_flow_id(1, 1), Fgone = P::make_flow_id(1, 2), Fnew = P::make_flow_id(1, 3);
     b.begin_events(100);
     for (uint64_t k = 0; k < 100; ++k)
-        b.zone(1, 0, 1, 0, kBase + k * 100000, kBase + k * 100000 + 99000, {{1, P::make_flow_id(1, 100 + k)}});
+        b.zone(2, 0, 1, 0, kBase + k * 100000, kBase + k * 100000 + 99000, {{1, P::make_flow_id(1, 100 + k)}});
     b.end_events();
     const int N = int(ZoneLane::kBlockZones) * 3;
     for (int i = 0; i < N; ++i) {
@@ -189,7 +189,7 @@ TEST_CASE("r5: flow compaction after eviction keeps the ingest epochs of the rem
     TraceModel m;
     const SourceId s = m.add_manual_source("r5");
     r5_feed(m, s, b);
-    m.evict_to(m.memory_usage() - 1);
+    m.evict_to(m.memory_usage() - ZoneLane::kBlockZones * sizeof(Zone));
     REQUIRE(m.evicted_flow_points() == 1);
     REQUIRE(m.flow_chain_size(Fs) == 1);
     // The same session sends a distinct step of Fs 300 ns later, late on the track: kept (same epoch).
@@ -261,7 +261,7 @@ TEST_CASE("r5: TrackEnd t = 0 ends a track at an unknown time") {
             if (z % 4000 == 3999 || z == kZones - 1) b.end_events();
         }
     };
-    fill(kAlive, 10000);  // never ended: keeps its newest block
+    fill(kAlive, 10000);  // never ended
     for (uint64_t f = 0; f < kFibers; ++f) {
         fill(2000 + f, 10000 + f * 7);
         b.track_end(2000 + f, f % 2 ? 0 : 10000 + f * 7 + kZones * 100);  // half of them: time unknown
@@ -298,12 +298,12 @@ TEST_CASE("r5: TrackEnd t = 0 ends a track at an unknown time") {
     }
     CHECK_FALSE(r.find_track(0, kAlive)->ended);
 
-    // Memory budget: every ended track is evicted completely (also those whose end time is unknown); the alive
-    // track keeps its newest block.
+    // Memory budget: ended tracks are evicted completely (also those whose end time is unknown), live ones too once
+    // the horizon passes their data.
     m.evict_to(0);
     for (uint64_t f = 0; f < kFibers; ++f) CHECK(m.find_track(0, 2000 + f)->zone_count() == 0);
-    CHECK(alive->zone_count() > 0);
-    CHECK(m.total_zones() == alive->zone_count());
+    CHECK(alive->zone_count() == 0);
+    CHECK(m.total_zones() == 0);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
