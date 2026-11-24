@@ -175,8 +175,8 @@ std::vector<ResolvedFlowPoint> TraceModel::flow_chain(uint64_t flow_id) const { 
 
 std::vector<ResolvedFlowPoint> TraceModel::flow_chain(uint64_t flow_id, size_t max_points) const {
     std::vector<ResolvedFlowPoint> out;
-    auto it = flow_map_.find(flow_id);
-    if (it == flow_map_.end() || max_points == 0) return out;
+    const FlowChain* chain = flow_map_.find(flow_id);
+    if (!chain || max_points == 0) return out;
     // Ordered by phase first (begin, steps, end), then time among equal phases (cross-host clock error must not
     // reverse arrows), then storage order. The key needs no binding: select first, bind only what is returned.
     struct Key {
@@ -186,8 +186,8 @@ std::vector<ResolvedFlowPoint> TraceModel::flow_chain(uint64_t flow_id, size_t m
         uint32_t point;
     };
     std::vector<Key> keys;
-    keys.reserve(std::min<size_t>(it->second.count, 100000));
-    for (uint32_t i = it->second.head; i != kNone && keys.size() < 100000; i = flows_[i].next) {
+    keys.reserve(std::min<size_t>(chain->count, 100000));
+    for (uint32_t i = chain->head; i != kNone && keys.size() < 100000; i = flows_[i].next) {
         const FlowPointData& fp = flows_[i];
         const Stream& s = *streams_[tracks_[fp.track]->stream];
         keys.push_back(Key{fp.phase, s.to_timeline(fp.t), static_cast<uint32_t>(keys.size()), i});
@@ -209,8 +209,8 @@ std::vector<ResolvedFlowPoint> TraceModel::flow_chain(uint64_t flow_id, size_t m
 }
 
 uint32_t TraceModel::flow_chain_size(uint64_t flow_id) const {
-    auto it = flow_map_.find(flow_id);
-    return it == flow_map_.end() ? 0 : it->second.count;
+    const FlowChain* chain = flow_map_.find(flow_id);
+    return chain ? chain->count : 0;
 }
 
 std::vector<uint64_t> TraceModel::zone_flows(const ZoneRef& r) const {

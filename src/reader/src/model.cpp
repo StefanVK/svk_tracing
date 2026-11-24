@@ -8,8 +8,23 @@
 #include <cstdio>
 #include <queue>
 #include <utility>
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <xmmintrin.h>
+#endif
 
 namespace svkt::reader {
+
+namespace {
+void prefetch(const void* p) {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    if (p) _mm_prefetch(static_cast<const char*>(p), _MM_HINT_T0);
+#elif defined(__GNUC__)
+    if (p) __builtin_prefetch(p);
+#else
+    (void)p;
+#endif
+}
+}  // namespace
 
 uint64_t fnv1a(const void* p, size_t n, uint64_t h) {
     const auto* b = static_cast<const uint8_t*>(p);
@@ -125,7 +140,7 @@ void TraceModel::clear() {
     stream_by_instance_.clear();
     tracks_.clear();
     flows_.clear();
-    flow_map_.clear();
+    flow_map_.reset();
     dirty_tracks_.clear();
     strings_ = StringTable();
     locs_.resize(1);
@@ -816,7 +831,7 @@ void TraceModel::update_alignments() {
 // ---------------------------------------------------------------------------------------------------------------
 size_t TraceModel::memory_usage() const {
     size_t b = strings_.memory_bytes() + locs_.capacity() * sizeof(LocInfo) + loc_by_key_.size() * 64;
-    b += flows_.capacity() * sizeof(FlowPointData) + flow_map_.size() * 48;
+    b += flows_.capacity() * sizeof(FlowPointData) + flow_map_.memory_bytes();
     for (const auto& tp : tracks_) {
         const Track& t = *tp;
         b += sizeof(Track) + t.name.capacity();
@@ -1044,16 +1059,19 @@ size_t TraceModel::evict_to(size_t target, int64_t keep_recent_ns) {
                 L = std::max(L, H);
             }
             evicted_any = true;
-            // Pages that only retained payloads hold now are compacted before more data is evicted. Flow points of
-            // evicted data go too when they are a large part of the memory (else only at the end): the pacing has
-            // to see what a step frees.
+            // Pages that only retained payloads hold now are compacted before more data is evicted. The flow points
+            // of evicted data go only at the end: compact_flows() rebuilds the flow tables, O(all points) (a call per
+            // step made one eviction take over a second with 600K points). When they are a large part of the memory
+            // the pacing still has to see what a step frees: `usage` leaves out what their compaction will free.
             for (auto& sp : streams_) compacted += compact_payloads(*sp);
-            if (flows_.capacity() * sizeof(FlowPointData) + flow_map_.size() * 48 >= usage / 8) {
-                compact_flows();
+            size_t flow_free = 0;
+            if (flows_.capacity() * sizeof(FlowPointData) + flow_map_.memory_bytes() >= usage / 8) {
+                flow_free = evicted_flow_bytes();
                 prune_slice_index();
             }
             const size_t before = usage;
             usage = memory_usage();
+            usage -= std::min(usage, flow_free);
             p.rate = before > usage ? double(before - usage) / double(step) : 0;
             p.step = step;
         }
@@ -1165,56 +1183,104 @@ bool TraceModel::flow_point_retained(const FlowPointData& f) const {
     return find_zone_for_flow(f, nullptr) != nullptr;  // its zone (bound) / a zone to bind to
 }
 
-// Drops flow points whose data was evicted and rebuilds the id map / track indices.
-void TraceModel::compact_flows() {
-    std::vector<uint8_t> keep(flows_.size(), 1);
-    size_t dropped = 0;
-    for (size_t i = 0; i < flows_.size(); ++i) {
-        if (flow_point_retained(flows_[i])) continue;
-        keep[i] = 0;
-        ++dropped;
-        if (flows_[i].bound == 0) count_severity(flows_[i].track, flows_[i].severity(), false);
-    }
-    if (dropped == 0) return;
-    // The ingest epoch of every point lives in its track's index entry (dedupe of re-sent copies): carry it over.
-    std::vector<uint32_t> epoch_of(flows_.size(), 0);
-    for (auto& tp : tracks_) {
-        const auto& ix = tp->flow_index_;
-        for (const auto& blk : ix.blocks())
-            for (const FlowIndexEntry& e : blk)
-                if (e.point < epoch_of.size()) epoch_of[e.point] = e.epoch;
-        for (const FlowIndexEntry& e : ix.pending)
-            if (e.point < epoch_of.size()) epoch_of[e.point] = e.epoch;
-    }
-    std::vector<FlowPointData> kept;
-    std::vector<uint32_t> kept_epoch;
-    kept.reserve(flows_.size() - dropped);
-    kept_epoch.reserve(flows_.size() - dropped);
-    for (size_t i = 0; i < flows_.size(); ++i)
-        if (keep[i]) {
-            kept.push_back(flows_[i]);
-            kept_epoch.push_back(epoch_of[i]);
+// The points compact_flows() drops: all of them lie before their track's low eviction horizon (a point at or after it
+// is retained, and the instant horizon is never ahead of it), and every point is in its track's time index exactly
+// once (index entries carry the point number, so the index never merges two). Cost: the entries before the horizons.
+template <class F>
+void TraceModel::for_each_evicted_flow_point(F&& f) const {
+    for (const auto& tp : tracks_) {
+        const Track& t = *tp;
+        const int64_t lim = t.evicted_low_before_;
+        if (lim == kTimeMin) continue;
+        auto visit = [&](const FlowIndexEntry& e) {
+            if (e.point < flows_.size() && !flow_point_retained(flows_[e.point])) f(e.point);
+        };
+        for (const auto& blk : t.flow_index_.blocks()) {
+            if (blk.empty() || blk.front().t >= lim) break;
+            for (const FlowIndexEntry& e : blk) {
+                if (e.t >= lim) break;
+                visit(e);
+            }
         }
+        for (const FlowIndexEntry& e : t.flow_index_.pending)
+            if (e.t < lim) visit(e);
+    }
+}
+
+size_t TraceModel::evicted_flow_bytes() const {
+    size_t n = 0;
+    for_each_evicted_flow_point([&](uint32_t) { ++n; });
+    if (n == 0 || flows_.empty()) return 0;
+    n = std::min(n, flows_.size());
+    // As memory_usage() counts them: the points' vector shrinks to the kept ones (its spare capacity goes too), the id
+    // table is rebuilt for the ids estimated to remain, the index entries go one by one.
+    const size_t kept = flows_.size() - n;
+    const size_t map_after = FlowChainMap::bytes_for(kept_flow_ids_estimate(kept));
+    const size_t map_now = flow_map_.memory_bytes();
+    return (flows_.capacity() - kept) * sizeof(FlowPointData) + (map_now > map_after ? map_now - map_after : 0) +
+           n * sizeof(FlowIndexEntry);
+}
+
+// Ids left when `kept` of the points remain: in proportion (the table is sized by ids, not points: a flow with many
+// points has one entry). An underestimate only lets the rebuilt table grow once.
+size_t TraceModel::kept_flow_ids_estimate(size_t kept) const {
+    if (flows_.empty()) return 0;
+    return std::min(kept, size_t(double(flow_map_.size()) * double(kept) / double(flows_.size())) + 1);
+}
+
+// Drops flow points whose data was evicted and rebuilds the id map / track indices with the kept points renumbered.
+void TraceModel::compact_flows() {
+    // remap: old point index -> new index; kNone = dropped.
+    std::vector<uint32_t> remap;
+    size_t dropped = 0;
+    for_each_evicted_flow_point([&](uint32_t p) {
+        if (remap.empty()) remap.assign(flows_.size(), 0);
+        if (remap[p] == kNone) return;
+        remap[p] = kNone;
+        ++dropped;
+        if (flows_[p].bound == 0) count_severity(flows_[p].track, flows_[p].severity(), false);
+    });
+    if (dropped == 0) return;
+    const size_t ids_estimate = kept_flow_ids_estimate(flows_.size() - dropped);
+    std::vector<FlowPointData> kept;
+    kept.reserve(flows_.size() - dropped);
+    for (size_t i = 0; i < flows_.size(); ++i) {
+        if (remap[i] == kNone) continue;
+        remap[i] = static_cast<uint32_t>(kept.size());
+        kept.push_back(flows_[i]);
+        kept.back().next = kNone;
+    }
     evicted_flow_points_ += dropped;
     ++flow_generation_;
-    // Fresh tables, not clear(): the memory of the evicted points goes back (clear() keeps the capacity / buckets).
-    flows_ = std::vector<FlowPointData>();
-    flows_.reserve(kept.size());
-    flow_map_ = decltype(flow_map_)();
-    for (auto& tp : tracks_) tp->flow_index_.clear();
-    for (size_t k = 0; k < kept.size(); ++k) {
-        FlowPointData& f = kept[k];
-        f.next = kNone;
-        uint32_t idx = static_cast<uint32_t>(flows_.size());
-        flows_.push_back(f);
-        FlowChain& c = flow_map_[f.flow_id];
+    // Fresh tables: the memory of the evicted points goes back (clear() keeps the capacity).
+    flows_ = std::move(kept);
+    flow_map_.reset();
+    flow_map_.reserve(ids_estimate);
+    constexpr size_t kAhead = 16;  // (a slot load is a cache miss: ~1.6x faster with the next ones in flight)
+    for (size_t i = 0; i < flows_.size(); ++i) {
+        if (i + kAhead < flows_.size()) prefetch(flow_map_.home_slot(flows_[i + kAhead].flow_id));
+        const uint32_t idx = static_cast<uint32_t>(i);
+        FlowChain& c = flow_map_[flows_[i].flow_id];
         if (c.head == kNone) c.head = idx;
         else flows_[c.tail].next = idx;
         c.tail = idx;
         ++c.count;
-        tracks_[f.track]->flow_index_.push(FlowIndexEntry{f.t, idx, kept_epoch[k]});
     }
-    for (auto& tp : tracks_) tp->flow_index_.flush(0);
+    // The track indices keep their order and each entry its ingest epoch (dedupe of re-sent copies).
+    for (auto& tp : tracks_) {
+        BlockSeries<FlowIndexEntry>& ix = tp->flow_index_;
+        if (ix.empty() && ix.pending.empty()) continue;
+        BlockSeries<FlowIndexEntry> fresh;
+        auto carry = [&](const FlowIndexEntry& e) {
+            if (e.point < remap.size() && remap[e.point] != kNone)
+                fresh.push(FlowIndexEntry{e.t, remap[e.point], e.epoch});
+        };
+        for (const auto& blk : ix.blocks())
+            for (const FlowIndexEntry& e : blk) carry(e);
+        for (const FlowIndexEntry& e : ix.pending) carry(e);
+        fresh.flush(0);
+        ix = std::move(fresh);
+    }
 }
 
 // Index entries are not removed with their slice zone: front blocks whose slices are all gone are dropped here. A

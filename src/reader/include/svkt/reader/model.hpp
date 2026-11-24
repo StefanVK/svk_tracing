@@ -529,6 +529,81 @@ struct ResolvedFlowPoint {
     proto::Severity severity = proto::Severity::Info;  // FlowPointData::severity() of the point
 };
 
+// Flow id -> the chain of its points (TraceModel internal). Open addressing with linear probing in one array: no
+// allocation per id, so the table that compact_flows() builds anew after an eviction costs a fraction of a node-based
+// map to fill and nothing to free (with ~600K ids, std::unordered_map took ~130 ms per rebuild).
+class FlowChainMap {
+public:
+    struct Chain {
+        uint32_t head = kNone, tail = kNone, count = 0;
+    };
+    // The chain of `id`; inserts an empty one (head kNone, count 0) if there is none.
+    Chain& operator[](uint64_t id) {
+        if ((size_ + 1) * 2 > slots_.size()) grow((size_ + 1) * 2);
+        Slot& s = slots_[probe(id)];
+        if (!s.used) {
+            s = Slot{id, Chain{}, 1};
+            ++size_;
+        }
+        return s.chain;
+    }
+    const Chain* find(uint64_t id) const {
+        if (slots_.empty()) return nullptr;
+        const Slot& s = slots_[probe(id)];
+        return s.used ? &s.chain : nullptr;
+    }
+    // Where the lookup of `id` starts (to prefetch: a table of millions of ids is far larger than the caches).
+    const void* home_slot(uint64_t id) const { return slots_.empty() ? nullptr : &slots_[home(id)]; }
+    size_t size() const { return size_; }
+    size_t memory_bytes() const { return slots_.capacity() * sizeof(Slot); }
+    // What a table reserved for n ids takes.
+    static size_t bytes_for(size_t n) { return n == 0 ? 0 : slots_for(n * 2) * sizeof(Slot); }
+    // Room for n ids without growing.
+    void reserve(size_t n) {
+        if (n * 2 > slots_.size()) grow(n * 2);
+    }
+    // Empty, with the memory released.
+    void reset() {
+        slots_ = std::vector<Slot>();
+        size_ = 0;
+    }
+
+private:
+    struct Slot {
+        uint64_t key = 0;
+        Chain chain;
+        uint32_t used = 0;
+    };
+    // Every bit of the id reaches the slot (ids come from producers: sequential, salted per process, or anything).
+    size_t home(uint64_t id) const {
+        uint64_t h = id ^ (id >> 33);
+        h *= 0xFF51AFD7ED558CCDull;
+        h ^= h >> 33;
+        h *= 0xC4CEB9FE1A85EC53ull;
+        h ^= h >> 33;
+        return size_t(h) & (slots_.size() - 1);
+    }
+    static size_t slots_for(size_t min_slots) {
+        size_t n = 16;
+        while (n < min_slots) n *= 2;
+        return n;
+    }
+    size_t probe(uint64_t id) const {
+        const size_t mask = slots_.size() - 1;
+        size_t i = home(id);
+        while (slots_[i].used && slots_[i].key != id) i = (i + 1) & mask;
+        return i;
+    }
+    void grow(size_t min_slots) {
+        std::vector<Slot> old = std::move(slots_);
+        slots_.assign(slots_for(min_slots), Slot{});
+        for (const Slot& s : old)
+            if (s.used) slots_[probe(s.key)] = s;
+    }
+    std::vector<Slot> slots_;  // power-of-two size, at most half full
+    size_t size_ = 0;
+};
+
 // ---------------------------------------------------------------------------------------------------------------
 // Severity search (warnings / errors)
 // ---------------------------------------------------------------------------------------------------------------
@@ -835,7 +910,14 @@ private:
     // One eviction step: on every track and stream, removes what ended before the timeline time h - everything
     // (keep_level ZoneLane::kEvictAll) or only the zones and messages below keep_level.
     void evict_horizon(int64_t h, uint8_t keep_level);
+    // Drops the flow points whose data was evicted and rebuilds the flow tables (O(all points): once per eviction).
     void compact_flows();
+    // The flow points compact_flows() would drop: f(point index) for each. O(points before the eviction horizons).
+    template <class F>
+    void for_each_evicted_flow_point(F&& f) const;
+    // Memory compact_flows() would free now (estimate).
+    size_t evicted_flow_bytes() const;
+    size_t kept_flow_ids_estimate(size_t kept_points) const;
     // Drops the front blocks of fiber slice indices whose slices are all evicted (after an eviction).
     void prune_slice_index();
     bool flow_point_retained(const FlowPointData& f) const;
@@ -851,10 +933,8 @@ private:
     std::vector<std::unique_ptr<Source>> sources_;
     std::vector<SourceInfo> sources_info_;
     std::vector<FlowPointData> flows_;
-    struct FlowChain {
-        uint32_t head = kNone, tail = kNone, count = 0;
-    };
-    std::unordered_map<uint64_t, FlowChain> flow_map_;
+    using FlowChain = FlowChainMap::Chain;
+    FlowChainMap flow_map_;
     std::vector<uint32_t> dirty_tracks_;
     std::vector<std::string> log_;
     uint64_t evicted_flow_points_ = 0;

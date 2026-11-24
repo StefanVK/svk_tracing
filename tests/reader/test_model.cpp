@@ -1133,6 +1133,115 @@ TEST_CASE("model: eviction keeps flow points whose zones are still present") {
     CHECK(m.evicted_flow_points() == 1);
 }
 
+// compact_flows() renumbers the kept points: chains that lose their older points, the id table and the per-track
+// indices must all follow, and points arriving afterwards must append to the renumbered chains.
+TEST_CASE("model: flow compaction keeps partly evicted chains and indices consistent") {
+    Builder b = preamble();
+    constexpr uint64_t kBase = 10000;
+    constexpr uint64_t kN = 3 * ZoneLane::kBlockZones;
+    auto F = [](uint64_t k) { return P::make_flow_id(1, 1000 + k); };  // begin on main, end on worker
+    const uint64_t G = P::make_flow_id(1, 1);                          // a step on every 64th worker zone
+    const uint8_t kBegin = uint8_t(P::FlowPhase::Begin), kStep = uint8_t(P::FlowPhase::Step),
+                  kEnd = uint8_t(P::FlowPhase::End);
+    uint64_t g_points = 0;
+    auto add = [&](Builder& bb, uint64_t from, uint64_t to) {
+        for (uint64_t k = from; k < to; k += 2000) {
+            const uint64_t e = std::min(to, k + 2000);
+            bb.begin_events(100);
+            for (uint64_t i = k; i < e; ++i)
+                bb.zone(1, 0, 1, 0, kBase + i * 1000, kBase + i * 1000 + 500, {{kBegin, F(i)}});
+            bb.end_events();
+            bb.begin_events(200);
+            for (uint64_t i = k; i < e; ++i) {
+                svkt::test::Flows fl{{kEnd, F(i)}};
+                if (i % 64 == 0) {
+                    fl.push_back({kStep, G});
+                    ++g_points;
+                }
+                bb.zone(1, 0, 2, 0, kBase + i * 1000 + 600, kBase + i * 1000 + 900, fl);
+            }
+            bb.end_events();
+        }
+    };
+    add(b, 0, kN);
+    TraceModel m;
+    const SourceId s = m.add_manual_source("test");
+    m.feed(s, 0, b.out.data(), b.out.size());
+    m.ingest_all();
+    REQUIRE(m.flow_points().size() == 2 * kN + g_points);
+    REQUIRE(m.flow_chain_size(G) == g_points);
+
+    auto check_consistent = [&](const char* when) {
+        INFO(when);
+        const auto& pts = m.flow_points();
+        size_t indexed = 0;
+        for (uint64_t id : {100ull, 200ull}) {
+            const Track& t = T(m, id);
+            const auto& ix = t.flow_points();
+            REQUIRE(ix.pending.empty());
+            for (const auto& blk : ix.blocks())
+                for (const FlowIndexEntry& e : blk) {
+                    REQUIRE(e.point < pts.size());
+                    CHECK(pts[e.point].track == t.index);
+                    CHECK(pts[e.point].t == e.t);
+                    ++indexed;
+                }
+        }
+        CHECK(indexed == pts.size());
+        // Every point is on its id's chain, once: the chain sizes add up and each chain holds only its own id.
+        size_t chained = 0;
+        std::vector<uint64_t> ids;
+        for (const FlowPointData& p : pts) ids.push_back(p.flow_id);
+        std::sort(ids.begin(), ids.end());
+        ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+        for (uint64_t id : ids) {
+            const auto c = m.flow_chain(id);
+            CHECK(c.size() == m.flow_chain_size(id));
+            for (const ResolvedFlowPoint& r : c) CHECK(r.flow_id == id);
+            chained += c.size();
+        }
+        CHECK(chained == pts.size());
+    };
+
+    m.evict_to(m.memory_usage() / 2);
+    const Track& worker = T(m, 200);
+    const int64_t h = worker.evicted_low_before();  // (level 1 is below the threshold: the low horizon moves)
+    REQUIRE(h > int64_t(kBase));
+    REQUIRE(h < int64_t(kBase + kN * 1000));
+    REQUIRE(m.evicted_flow_points() > 0);
+    check_consistent("after the eviction");
+    // G lost its older steps only: the rest are still there, in time order.
+    const auto g = m.flow_chain(G);
+    REQUIRE(!g.empty());
+    CHECK(g.size() < g_points);
+    for (size_t i = 0; i < g.size(); ++i) {
+        CHECK(g[i].t_local >= h);
+        if (i > 0) CHECK(g[i].t_local > g[i - 1].t_local);
+    }
+    // A flow id whose points are all gone has no chain left; the newest flows are complete.
+    CHECK(m.flow_chain_size(F(0)) == 0);
+    CHECK(m.flow_chain_size(F(kN - 1)) == 2);
+
+    // More data: new steps of G append behind its renumbered tail.
+    const size_t g_before = g.size();
+    const uint64_t g_old = g_points;
+    Builder more;
+    add(more, kN, kN + 4096);
+    m.feed(s, 0, more.out.data(), more.out.size());
+    m.ingest_all();
+    check_consistent("after more data");
+    const auto g2 = m.flow_chain(G);
+    REQUIRE(g2.size() == g_before + (g_points - g_old));
+    CHECK(g2.back().t_local == int64_t(kBase + (kN + 4096 - 64) * 1000 + 600));
+    for (size_t i = 1; i < g2.size(); ++i) CHECK(g2[i].t_local > g2[i - 1].t_local);
+    CHECK(m.flow_chain_size(F(kN + 4095)) == 2);
+
+    // A second eviction over the renumbered tables.
+    m.evict_to(m.memory_usage() / 2);
+    check_consistent("after a second eviction");
+    m.end_manual_source(s);
+}
+
 TEST_CASE("model: eviction takes instants with everything else and frees ended tracks completely") {
     Builder b = preamble();
     // Track 100: 2+ blocks of Critical instants. Track 200: 3 blocks of Detail zones over the same span.
