@@ -18,7 +18,7 @@ was not run.
   2026-11-23); 30-minute Windows contention soak on 67f4ff6, drops 0, no stall attributed to svkt
   (its flows were judged by a validator rule replaced since, item 1); ASan: not since round 6
   (item 19).
-* Closed items (notes in HISTORY): 2, 6, 11, 16, 21.
+* Closed items (notes in HISTORY): 2, 6, 11, 15, 16, 21. Done decisions: 21.
 
 ## 1. Open items
 
@@ -32,8 +32,10 @@ was not run.
    the first poll can come up to 16 ms after a burst starts. After > 10 s of low rate the headroom
    target is 0 and the free stack sits at the reserve (16 chunks): bursts above about 1 chunk/ms
    (~32 MB/s) self-recycle for their first 16 ms (bounded switches, not drops). Options: a longer
-   peak memory, a larger reserve, a shorter idle poll cap (16 -> 4 ms). Not measured without the
-   CONC-2 bias (item 15); no harness measures a burst after idle yet. Needs decisions 2 / 4.
+   peak memory, a larger reserve, a shorter idle poll cap (16 -> 4 ms). Measured 2026-11-24 (DESIGN
+   1.3): cold-start bursts 0-675 self-recycles per `svkt_bench` run; `svkt_tp5` bimodal (0-99 or
+   23-37 K per 24 reps, cause unknown). No harness measures a burst after > 10 s idle yet. Needs
+   decisions 2 / 4.
 4. **R2 residual:** single tries in the backoff window do not register as waiters, so a bulk user
    making a long run of short holds can win most of them. Proposed, not implemented: a
    time-bounded "app in backoff" hint for `lock_bulk` (clear on success; measure with
@@ -64,8 +66,10 @@ was not run.
     for a descheduled pool-lock holder" emitted 6-11 ms against its 5 ms gate about five times
     (mostly while the host compiled; never on hosted runners; isolated reruns pass);
     (b) `svkt_switch_latency --oncpu` shows 2.3-8.1 ms on-CPU for the worst event in the container
-    vs. 28 us - 1.35 ms in WSL; (c) 54-99 events > 1 ms per 20 s vs. <= 2 at the round-5 baseline.
-    Hyper-V hides steal time: needs native Linux or a profiler.
+    vs. 28 us - 1.35 ms in WSL; (c) 54-99 events > 1 ms per 20 s vs. <= 2 at the round-5 baseline:
+    explained 2026-11-24 as machine state, not the library (on Windows the round-5 commit and HEAD
+    both give ~330 events > 1 ms today, worst on-CPU < 60 us). Hyper-V hides steal time: (a) and
+    (b) need native Linux or a profiler.
 13. **Client clock mapper precision.** `clk::Mapper::to_ns` (`src/client/clock.cpp`) computes
     `double(t) - double(a.ticks)`, so raw TSC values above 2^53 (about 34 days at 3 GHz uptime)
     lose precision before the subtraction. The reader (`ClockMap`, RD-3) keeps the base in
@@ -75,9 +79,6 @@ was not run.
     discarded. Plan (all in `src/reader`): `ConnectionStatus::stream_level`, a level on
     `Stream::live_spans_`, `on_tier_coverage` keeps pieces inside a filtered span with
     `min_level = min(piece.min_level, L)`; test with a manual source. Decision 20.
-15. **Benchmark numbers need re-measuring** on an idle machine: CONC-2 (fixed 2026-11-20) biased
-    every benchmark that calls `reset_slow_path_stats()`, and the README numbers are partly from
-    MSVC 19.38 / g++ 11. Then update README "Performance", DESIGN 1.3 and the harness READMEs.
 17. **CI coverage gaps.** Not in CI: clang with libc++, clang 14/15, g++ 11/12 (the macro header was
     checked by hand with those), clang sanitizer builds, the minimum Python (3.8, run only locally),
     `viewer_selftest` on the hosted Windows runner (no OpenGL), integration tests and perf gates on
@@ -99,6 +100,10 @@ was not run.
     address of an immediate function" (no line given). g++ 11.4, 12.3, 14.2 and clang 18.1 compile
     it at `-O0`; 13.3 compiles at `-Og` and above. Workaround: `-Og`, or no `svkt_set_site()` in
     that build. Not checked: other 13.x, g++ 15, an existing GCC bug report.
+22. **Reader slower than at round 5** (found 2026-11-24, interleaved A/B on one file): `svkt info
+    --bench` load +21% (1.09 -> 1.32 s for 10 M zones), range statistics +24% (full) / +32% (1%),
+    model +1%; LOD queries +7-9% on wide windows only. The README viewer / reader table is still
+    the round-5 one. Being bisected.
 
 ## 2. Open decisions for the user
 
@@ -142,7 +147,6 @@ full text of each as of 2026-11-23 is in HISTORY 3.
     3.8 CI job. Also `flow_step(None)` / `flow_end(None)` record nothing silently / `TypeError`.
 19. **`init()` after `shutdown()`** applies only `min_level` / apply network and save fields, or warn.
 20. **RD-4:** when a stream-level change takes effect on the stream-local timeline (item 14).
-21. **Re-measure benchmarks** (item 15).
 22. **Clean up** (yours to do): `build/` holds 3.2 GB in ~390 entries (keep `vs2026`); untracked
     `session.svkt`, `test_*.svkt`, `out/`, `build_RelWithDebInfo_...` in the repo root; about 20
     local branches merged into `master` (`git branch --merged master`) and their worktrees under

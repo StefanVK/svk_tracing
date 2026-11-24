@@ -548,6 +548,30 @@ requests); since d95554b every run is green (7 green Linux runs in a row at ac11
 
 ## 6. Change log, newest first
 
+### 2026-11-24: benchmarks re-measured after the CONC-2 fix (item 15 closed)
+
+Idle machine (background 10-20% CPU: browser, editor), Windows MSVC 19.52, Docker Ubuntu 24.04 g++ 13.3, WSL2
+g++ 11.4; 3+ runs each, min / median / max; raw logs were in the job's scratch directory (not kept).
+- `svkt_bench --quick` single-thread, Windows / Docker medians: static zone 22.3 / 21.3 ns, zone + 2 numeric args
+  27.1 / 25.5, zone + std::string 28.7 / 32.9, runtime-named + 2 args 35.0 / 34.0, `SVKT_ZONE_NAMED` + 2 args
+  35.5 / 29.3, instant 13.1 / 11.6, plot 14.7 / 12.3, filtered 2.3 / 2.2; throughput 44 / 79 / 157 / 223 and
+  47 / 87 / 159 / 240 M zones/s at 1 / 2 / 4 / 8 threads. WSL g++ 11.4 within ±2 ns of Docker. README updated.
+- 4 writers with demotion (1 M events each): p99.99 379-789 ns (Windows), 470-740 ns (Docker), max 98-187 us, 0
+  events > 1 ms; with a concurrent save p99.99 1.26-1.35 us (Windows), 2.0-2.3 us (Docker and WSL, about 4x the old
+  README's 555 ns). Self-recycles per run 0-675 (Windows), 48-651 (Docker); 8 threads 158-428 (Windows).
+- Stress harnesses (tests/stress/README.md "Baselines"): hp5 0 self-recycles over 880 M events with the writer
+  pinned alone (pinning the whole process to one CPU gives ~935 K: the service then shares the writer's CPU);
+  tp5 drop rate 0-0.00008% (was 0.009%), self-recycles bimodal over 6 runs (4 runs 0-99 per 24 reps, 2 runs
+  23.6 K / 36.8 K, cause unknown; item 3); fm_cost TracedPromise 264-266 ns.
+- `svkt_switch_latency --hold-ms 50 --hogs 4 --cpus 4` on Windows: max 37-59 ms, 317-351 events > 1 ms per 20 s,
+  against the round-5 baseline of 0.7-5 ms / <= 2. An interleaved A/B with the round-5 commit 487615b (4 runs
+  each, `--oncpu` 3 each) showed the same in both builds, worst on-CPU 56-59 us: machine / OS state, not the
+  library. Docker: max 8-19 ms.
+- Same A/B, reader: `svkt info --bench` on one 10 M-zone file from 487615b's `svkt gen`: load 1.089 -> 1.320 s
+  (+21%), range statistics 164 -> 204 ms (+24%) and 2.01 -> 2.66 ms over 1% (+32%), spread 1-2%: a regression
+  (item 22). The README viewer / reader table is still the round-5 one.
+- No harness measures a burst after a long idle period (item 3).
+
 ### 2026-11-24: STATUS.md split into STATUS (current) and HISTORY (this file)
 
 STATUS.md had grown to 2006 lines, 1360 of them change log, and its open items carried closed entries

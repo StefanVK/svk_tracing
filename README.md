@@ -451,40 +451,39 @@ The Python client has its own suite: `cd python && python -m unittest discover -
 ## Performance
 
 Measured on one machine (12 hardware threads, invariant TSC 3.6 GHz), Release builds;
-Windows 11 with MSVC 19.38, Linux = WSL2 Ubuntu 22.04 with g++ 11.4 (`svkt_bench`,
-`svkt info --bench`, `svkt_viewer --selftest`).
+instrumentation cost and latency on 2026-11-24 with Windows 11 / MSVC 19.52 and Linux = Ubuntu
+24.04 / g++ 13.3 in Docker (inside the WSL2 VM) (`svkt_bench`); the viewer and reader table with
+MSVC 19.38 and WSL2 Ubuntu 22.04 / g++ 11.4 (`svkt info --bench`, `svkt_viewer --selftest`).
 
 **Instrumentation cost** (single thread, per operation, incl. two timestamp reads per zone;
-median of three `svkt_bench --quick` runs; WSL2 timings vary by ±10–20 % between runs, the
-"named zone + 2 args" row on Linux by more):
+median of three `svkt_bench --quick` runs, which spread by about ±1 ns; WSL2 with g++ 11.4 is
+within ±2 ns of the Linux column):
 
 | | Windows | Linux |
 |---|---:|---:|
-| `now_ticks()` (rdtsc) | 9.6 ns | 9.4 ns |
-| static zone `SVKT_ZONE` | 23.2 ns | 23.6 ns (best run 21.5 ns) |
-| zone + 2 numeric args, `SVKT_ZONE("x").args(...)` \* | 27.9 ns | 27.2 ns |
-| zone + 1 `std::string` arg \* | 30.8 ns | 35.9 ns |
-| runtime-named zone + 2 args, `.name(s).args(...)` \* | 37.1 ns | 36.2 ns |
-| `SVKT_ZONE_NAMED` + 2 args added later \* | 37.2 ns | 31.5 ns |
-| instant / plot | 13.6 / 14.6 ns | 12.9 / 12.7 ns |
-| zone filtered out by level | 2.3 ns | 2.3 ns |
-| throughput, 1 / 2 / 4 / 8 threads (M zones/s) | 42 / 80 / 151 / 220 | 42 / 83 / 148 / 230 |
+| `now_ticks()` (rdtsc) | 9.5 ns | 9.4 ns |
+| static zone `SVKT_ZONE` | 22.3 ns | 21.3 ns |
+| zone + 2 numeric args, `SVKT_ZONE("x").args(...)` | 27.1 ns | 25.5 ns |
+| zone + 1 `std::string` arg | 28.7 ns | 32.9 ns |
+| runtime-named zone + 2 args, `.name(s).args(...)` | 35.0 ns | 34.0 ns |
+| `SVKT_ZONE_NAMED` + 2 args added later | 35.5 ns | 29.3 ns |
+| instant / plot | 13.1 / 14.7 ns | 11.6 / 12.3 ns |
+| zone filtered out by level | 2.3 ns | 2.2 ns |
+| throughput, 1 / 2 / 4 / 8 threads (M zones/s) | 44 / 79 / 157 / 223 | 47 / 87 / 159 / 240 |
 
-\* Measured 2026-11-22 after the macros became chainable (one `svkt_bench --quick` run each; Windows
-MSVC 19.52, Linux g++ 13.3 in Docker). With the previous macros the comparable rows were 47.6 / 58.8
-ns (named zone + 2 args) and 53.3 / 45.4 ns (runtime-named zone + 2 args) on the setup above.
+Before the macros became chainable (2026-11-22) the "+ 2 args" rows cost 47.6 / 58.8 ns (named
+zone) and 53.3 / 45.4 ns (runtime-named zone).
 
-**Latency under load** (4 writer threads × 5 M static zones, pool full so demotion runs
-continuously; per-event p50 / p99 / p99.9 / p99.99 / max):
+**Latency under load** (4 writer threads × 1 M static zones each, `svkt_bench --quick`, pool full
+so demotion runs continuously; per-event p50 / p99 / p99.9 / p99.99 / max, median of three runs):
 
 | | Windows | Linux |
 |---|---|---|
-| with background demotion | 49 / 69 / 219 / 559 ns / 169 µs | 29 / 49 / 228 / 1209 ns / 216 µs |
-| + concurrent 88 MiB `save()` loop | 49 / 79 / 249 / 949 ns / 181 µs | 29 / 89 / 228 / 555 ns / 439 µs |
+| with background demotion | 29 / 49 / 189 / 399 ns / 141 µs | 30 / 50 / 220 / 520 ns / 118 µs |
+| + concurrent 88 MiB `save()` loop | 29 / 49 / 189 / 1289 ns / 148 µs | 30 / 60 / 330 / 2090 ns / 158 µs |
 | events slower than 1 ms | 0 | 0 |
 
-The rare >100 µs outliers (4–33 of 20 M) coincide with OS preemption (these rows were
-measured before the round-5 chunk switch below).
+The rare >100 µs outliers (4–5 of 4 M per run) coincide with OS preemption.
 
 **Chunk switch** (once per ~1000 small events, the only slow path of a recording thread):
 it takes no lock in the common case (lock-free free stack and closed list, no syscall).

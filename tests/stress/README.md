@@ -46,6 +46,26 @@ Output is a long log; failures print lines starting with `FAIL`, the exit code i
 Count `WARNING: ThreadSanitizer`, `ERROR: AddressSanitizer`, `runtime error`
 and `ERROR: LeakSanitizer` in the log.
 
+## Baselines
+
+2026-11-24, Windows, MSVC 19.52, idle machine, after the CONC-2 fix (3 runs each unless
+stated; the round-5 lines below were measured with the CONC-2 bias):
+
+* `svkt_hp5 50 2000000 10` (the harness pins only its writer to CPU 10; do not pin the whole
+  process, or the service shares the writer's CPU: ~935 K self-recycles per run): static zone
+  22.1-22.3 ns, named + 2 args 33.6-34.3, runtime-named + 2 args 32.8-33.8, instant 12.9-13.0,
+  plot 14.2-14.4, filtered 2.24, in fiber 23.3-23.4; over 880 M events self-recycles 0,
+  dropped 0.
+* `svkt_tp5 24 3 8` (process affinity CPUs 4-11): 194-197 Mz/s; drop rate 0 in 4 of 6 runs,
+  mean 0.00002% / 0.00008% (max rep 0.0003%) in the other 2; lost_demote 0 in 144 reps;
+  self-recycles bimodal: 0-99 per 24 reps in 4 runs, 23.6 K and 36.8 K in 2 runs (no
+  difference in setup or measured load found; STATUS item 3).
+* `svkt_drain_cost`: hold median 0.3-2.4 us for K = 16..700, max 5.1 us.
+* `svkt_fm_cost 2000000 7 10` (medians): fiber create+destroy 39.4 ns, +1 fiber zone 94-97,
+  FiberScope + zone 124, TracedPromise 264-266 (without the creation flow 227, named by
+  `svkt_set_site()` 281-283), cold ring with zone 140-141, nearly full table 1.71 us, full table
+  23-25 ns.
+
 ## Baselines (round 5)
 
 * TSan, g++-12/gcc-12: client tests 0 warnings in every run; 300 s stress of the free stack
@@ -78,3 +98,8 @@ and `ERROR: LeakSanitizer` in the log.
   HEAD (round 4) max event 63.7 ms, 74 events > 1 ms; round 5 max 0.7-5 ms, <= 2 events
   > 1 ms, on-CPU time of the worst event 11 us (the rest is OS preemption), at the price of
   ~16% accounted drops while the holder holds the lock and the free stack is empty.
+  Not reproducible on this machine any more: on 2026-11-24 the round-5 commit (487615b) and
+  HEAD, interleaved 4 runs each on Windows, both gave max 37-59 ms and 317-351 events > 1 ms per
+  20 s (drops 14.4-14.9%); with `--oncpu` the worst on-CPU time of any event > 1 ms was 56-59 us
+  in every run of both, so the outliers are preemption by the hogs (OS / machine state), not the
+  library. Compare a change with an interleaved A/B on the same day, not with these numbers.

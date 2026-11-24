@@ -491,8 +491,9 @@ Memory model (similar to Perfetto's shared-memory buffer / LTTng sub-buffers):
   used; doubling while idle; otherwise the time the writers need to use half the
   target at the last period's chunk rate **minus the worst wake-up lateness seen**
   (without that margin a late wake-up regularly found the free stack empty: a
-  single writer at full rate self-recycled 1500–2650 chunks per 528 M events, now 0
-  on Windows and WSL). **Dynamic headroom**:
+  single writer at full rate self-recycled 1500–2650 chunks per 528 M events; now 0 per
+  880 M events, Windows 2026-11-24, with the service on a CPU of its own: pinning the
+  whole process to the writer's one CPU gives ~935 K). **Dynamic headroom**:
   from the peak chunk rate of the last ~10 s and the worst wake-up lateness seen, the
   service keeps `headroom = clamp(2 × peak rate × (16 ms + lateness) − reserve, 0,
   pool / 16)` extra free chunks, lent from tier 0's budget (tier 0's effective budget =
@@ -503,19 +504,21 @@ Memory model (similar to Perfetto's shared-memory buffer / LTTng sub-buffers):
   effective only with `CAP_SYS_NICE`; never a real-time class). `shutdown()` interrupts
   its wait at once (stop event / condition variable); a service thread detached by a
   stop that timed out is reused by the next `init()` rather than started twice.
-  *Open item (round 5):* because writers never wake the service, the first poll
-  after an idle period can come up to 16 ms after a burst starts. A burst faster than
-  the headroom covers (cap pool / 16, e.g. 177 chunks at the defaults, i.e. bursts
-  above about 11 chunks/ms ≈ 350 MB/s) therefore makes application threads
-  self-recycle until the service catches up (svkt_bench, 4 writers at full rate:
-  0–620 self-recycles per run, as before this fix; each is a bounded switch, not a
-  drop). Caveat: these figures and the "now 0" above were measured while
-  `reset_slow_path_stats()` (called by the benchmarks before each run) made the service
-  read an astronomically large chunk rate, pinning the headroom at its cap and the
-  period at 1 ms for ~10 s (fixed: a counter below the service's last reading counts
-  from 0); they need re-measuring. Remedies, each a trade-off for the user to decide: a shorter idle period
-  (more idle wake-ups), a larger headroom cap (shorter tier-0 history while bursts are
-  seen), or a wake-up from the writer (a syscall on the switch path, see above).
+  *Open item (STATUS 3):* because writers never wake the service, the first poll
+  after an idle period can come up to 16 ms after a burst starts. After more than
+  ~10 s of low rate the headroom target is 0 and the free stack sits at the reserve
+  (16 chunks), so a burst above about 1 chunk/ms (~32 MB/s) makes application threads
+  self-recycle until the service catches up (each a bounded switch, not a drop). With
+  the headroom at its cap (pool / 16, 177 chunks at the defaults) the threshold is
+  about 11 chunks/ms. Measured 2026-11-24 (after the CONC-2 fix, which had pinned the
+  headroom at its cap for ~10 s after every `reset_slow_path_stats()`): `svkt_bench
+  --quick`, 4 writers at full rate from a cold start, 0–675 self-recycles per run on
+  Windows, 48–651 on Linux (Docker), 375–904 / 357–473 with a concurrent save;
+  `svkt_tp5` 8 writers: 0–99 per 24 reps in 4 of 6 runs, 23–37 K in the other 2. A burst
+  after a long idle period is not measured (no harness yet). Remedies, each a trade-off
+  for the user to decide: a shorter idle period (more idle wake-ups), a larger reserve
+  or headroom cap (shorter tier-0 history), or a wake-up from the writer (a syscall on
+  the switch path, see above).
 * **Reentrancy**: a per-thread `in_write` flag (with signal fence) guards record
   appends; a re-entrant call (signal handler, APC) drops its event
   (`events_dropped_reentrant`).
