@@ -281,8 +281,10 @@ size_t RelatedSearch::flow_points(const TraceModel& m, size_t budget) {
     if (!c.fp_started) {
         c.fp_started = true;
         c.ids.clear();
-        if (c.z.payload) {
-            const Payload p = m.payload(t.stream, c.z.payload);
+        // From the model, not c.z: eviction may have moved the payload since c.z was copied (arena compaction).
+        const Zone* z = m.resolve(c.n.ref);
+        if (z && z->payload) {
+            const Payload p = m.payload(t.stream, z->payload);
             for (const auto& f : p.flows) c.ids.push_back(f.second);
         }
         c.fp_t = c.z.begin;

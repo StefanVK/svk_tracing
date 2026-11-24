@@ -192,6 +192,13 @@ public:
     // Removes the oldest block (eviction). Returns its zones through `out` (for payload release).
     bool pop_front_block(std::vector<Zone>* out = nullptr);
     void clear();
+    // Calls f(uint32_t& payload) for every zone held, pending ones included (payload arena compaction).
+    template <class F>
+    void for_each_payload(F&& f) {
+        for (Block& b : blocks_)
+            for (Zone& z : b.z) f(z.payload);
+        for (Zone& z : pending) f(z.payload);
+    }
 
     // Pending (unsorted) zones: history staging + live late arrivals. Merged by TraceModel.
     std::vector<Zone> pending;
@@ -442,6 +449,14 @@ public:
         pending.clear();
         size_ = 0;
         dirty_from_ = 0;
+    }
+    // Calls f(uint32_t& payload) for every item held, pending ones included (payload arena compaction; only for item
+    // types with a payload reference).
+    template <class F>
+    void for_each_payload(F&& f) {
+        for (auto& b : blocks_)
+            for (T& x : b) f(x.payload);
+        for (T& x : pending) f(x.payload);
     }
     // Lowest block index modified since the last clear_dirty() (used to maintain derived summaries).
     size_t dirty_from() const { return dirty_from_; }

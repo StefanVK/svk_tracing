@@ -584,6 +584,67 @@ TEST_CASE("model: memory budget eviction removes oldest low-level blocks first")
     CHECK(crit.lanes()[0].blocks().size() == 1);
 }
 
+TEST_CASE("model: eviction frees payload memory pinned by a slow track's retained block") {
+    // A fast track with large args interleaved with a slow track that records one small-arg zone now and then
+    // (about one per payload page). The slow track's only block stays (live track), and must not keep the
+    // fast track's evicted payloads alive (seen in the viewer: 10.7 GiB held under a 1 GiB budget).
+    Builder b = preamble();
+    const int kFast = int(ZoneLane::kBlockZones) * 4, kEvery = 200;
+    for (int i = 0; i < kFast; i += kEvery) {
+        b.begin_events(100);
+        for (int k = i; k < i + kEvery; ++k)
+            b.zone(0, 0, 3, 0, 1000 + uint64_t(k) * 100, 1000 + uint64_t(k) * 100 + 50, {},
+                   {TestArg::S(4, std::string(1000, char('a' + k % 26)))});
+        b.end_events();
+        b.begin_events(200);
+        b.zone(3, 0, 1, 0, 1000 + uint64_t(i) * 100 + 60, 1000 + uint64_t(i) * 100 + 70, {}, {TestArg::I(4, i)});
+        b.end_events();
+    }
+    const size_t kSlow = size_t(kFast + kEvery - 1) / kEvery;
+    // Every retained zone still has its own args (payloads moved by the compaction are rewritten in place).
+    auto check_args = [&](const TraceModel& m) {
+        const Track& slow = T(m, 200);
+        REQUIRE(slow.lanes()[0].size() == kSlow);
+        size_t k = 0;
+        for (const Zone& z : lane_zones(slow.lanes()[0])) {
+            const Payload p = m.payload(slow.stream, z.payload);
+            REQUIRE(p.args.size() == 1);
+            CHECK(p.args[0].i == int64_t(k * kEvery));
+            ++k;
+        }
+        const Track& fast = T(m, 100);
+        for (const Zone& z : lane_zones(fast.lanes()[0])) {
+            const Payload p = m.payload(fast.stream, z.payload);
+            REQUIRE(p.args.size() == 1);
+            const auto i = (int64_t(z.begin) - 1000) / 100;
+            REQUIRE(p.args[0].s.size() == 1000);
+            CHECK(p.args[0].s[999] == char('a' + i % 26));
+        }
+    };
+    {
+        // Part of the history has to go: the estimate counts the payload memory freed, so no more than needed is
+        // evicted (it used to count only the zone tables and evict every evictable block).
+        TraceModel m;
+        ingest(m, b);
+        const size_t before = m.memory_usage();
+        REQUIRE(before > size_t(kFast) * 1000);
+        m.evict_to(before - (20u << 20));
+        CHECK(m.memory_usage() <= before - (20u << 20));
+        CHECK(T(m, 100).zone_count() >= 2 * ZoneLane::kBlockZones);
+        check_args(m);
+    }
+    TraceModel m;
+    ingest(m, b);
+    const size_t before = m.memory_usage();
+    m.evict_to(0);
+    // What stays: the newest fast block (16384 zones with 1 KB args), the slow block and some slack.
+    const size_t after = m.memory_usage();
+    MESSAGE("before ", before >> 20, " MiB, after ", after >> 20, " MiB");
+    CHECK(T(m, 100).lanes()[0].blocks().size() == 1);
+    CHECK(after < size_t(ZoneLane::kBlockZones) * 1100 + (4u << 20));
+    check_args(m);
+}
+
 TEST_CASE("model: alignment rules (same domain, realtime agreement, files, foreign domains)") {
     const std::string& local = local_clock_domain_id();
     const int64_t lrt = local_realtime_offset_ns();

@@ -548,6 +548,24 @@ requests); since d95554b every run is green (7 green Linux runs in a row at ac11
 
 ## 6. Change log, newest first
 
+### 2026-11-24: memory budget held by pinned payload pages (viewer showed 10.69 GiB / 1.00 GiB)
+
+The payload arena (args, flows, message text) is per stream, in refcounted pages of up to 256 KiB, and a page is
+freed only when nothing on it is referenced. Eviction keeps the newest block of every live lane / instant series
+(up to 16384 zones / 4096 instants) and the last message block, so a slow track (or occasional log messages) left
+one payload on nearly every page a fast track filled meanwhile: evicting the fast track's blocks freed almost
+nothing (a stream can pin up to its 16383 pages, 4 GiB, after which new args are dropped). Also, the eviction loop's
+estimate subtracted only the zone tables of a block, not its payload memory, so with arg-heavy data it evicted every
+evictable block before re-measuring.
+- Pages count their live bytes; `compact_payloads()` moves the payloads left on pages under half in use to fresh
+  pages (rewriting the one holder of each reference) when that frees at least a quarter of the stream's arena and
+  1 MiB. `evict_to` compacts before evicting and after each evicted block of the stream, and its estimate counts
+  the arena bytes freed.
+- `RelatedSearch` reads its zone's flows from the model, not from the zone copy (references can move on eviction).
+- The "cannot be evicted" log line reports the payload arena and how much of it is in use.
+- Test: a fast track with 1 KB args interleaved with a slow track. Before: `evict_to(0)` went from 65 to 63 MiB;
+  after: under 1 MiB, and a partial target keeps the blocks it does not need to evict; all args read back intact.
+
 ### 2026-11-24: streamer accounting and output-bound fixes (adversarial review of `streamer.cpp`, item 1)
 
 An adversarial review of the streaming path (item 1's missing review) found no crash, use-after-free or app-thread

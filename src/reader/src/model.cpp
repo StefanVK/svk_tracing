@@ -220,6 +220,7 @@ uint32_t TraceModel::alloc_payload(Stream& s, const uint8_t* data, size_t n) {
         p.cap = cap;
         p.used = 0;
         p.refs = 0;
+        p.live = 0;
         s.arena_bytes_ += cap;
         // The previous current page may already be unreferenced (everything on it was evicted/dropped).
         if (s.cur_page_ != 0) {
@@ -242,20 +243,31 @@ uint32_t TraceModel::alloc_payload(Stream& s, const uint8_t* data, size_t n) {
     std::memcpy(p.data.get() + off, &len, 4);
     if (n) std::memcpy(p.data.get() + off + 4, data, n);
     p.used += static_cast<uint32_t>(n + 4);
+    p.live += static_cast<uint32_t>(n + 4);
+    s.arena_live_ += n + 4;
     ++p.refs;
     return (s.cur_page_ << kPageBits) | off;
 }
 
 void TraceModel::release_payload(Stream& s, uint32_t ref) {
     if (ref == 0) return;
-    uint32_t page = ref >> kPageBits;
+    uint32_t page = ref >> kPageBits, off = ref & (kPageSize - 1);
     if (page == 0 || page >= s.pages_.size()) return;
     Stream::Page& p = s.pages_[page];
     if (!p.data || p.refs == 0) return;
-    if (--p.refs == 0 && page != s.cur_page_) {
-        p.data.reset();
-        s.arena_bytes_ -= p.cap;
-        s.free_pages_.push_back(page);
+    uint32_t n = 0;
+    if (off + 4 <= p.used) std::memcpy(&n, p.data.get() + off, 4);
+    const uint32_t bytes = std::min(p.live, n + 4);
+    p.live -= bytes;
+    s.arena_live_ -= std::min<size_t>(s.arena_live_, bytes);
+    if (--p.refs == 0) {
+        s.arena_live_ -= std::min<size_t>(s.arena_live_, p.live);  // 0 unless a ref was released twice
+        p.live = 0;
+        if (page != s.cur_page_) {
+            p.data.reset();
+            s.arena_bytes_ -= p.cap;
+            s.free_pages_.push_back(page);
+        }
     }
 }
 
@@ -854,11 +866,16 @@ void TraceModel::enforce_budget() {
     const size_t after = cached_memory_;
     if (after > opt_.memory_budget_bytes) {
         if (budget_stuck_usage_ == 0) {
-            char buf[200];
+            size_t arena = 0, arena_live = 0;
+            for (const auto& sp : streams_) {
+                arena += sp->arena_bytes_;
+                arena_live += sp->arena_live_;
+            }
+            char buf[300];
             std::snprintf(buf, sizeof(buf),
                           "memory budget: %zu MiB are held by data that cannot be evicted (newest blocks of live "
-                          "tracks, track / flow / string tables)",
-                          after >> 20);
+                          "tracks, track / flow / string tables; payload arena %zu MiB, %zu MiB of it in use)",
+                          after >> 20, arena >> 20, arena_live >> 20);
             log(buf);
         }
         budget_stuck_usage_ = after;
@@ -867,11 +884,74 @@ void TraceModel::enforce_budget() {
     }
 }
 
+// A payload page is freed only once nothing on it is referenced, and the pages of a stream are shared by all its
+// tracks. Eviction keeps the newest block of every live lane / series, so a slow track (a zone with args now and then)
+// leaves one retained payload on almost every page that a fast track filled meanwhile: evicting the fast track's
+// blocks then frees next to no arena memory (seen: 10.7 GiB held under a 1 GiB budget). This moves the payloads still
+// on mostly dead pages to fresh pages, which frees the old ones. A stream is compacted only when that recovers at
+// least a quarter of its arena (and 1 MiB), so the pass over its items is paid for by the memory it returns.
+// Payload references change: every holder is updated here (each reference has exactly one holder, as the release on
+// eviction already assumes); copies of zones taken outside the model must be re-read.
+size_t TraceModel::compact_payloads(Stream& s) {
+    constexpr size_t kMinGain = size_t(1) << 20;
+    const size_t dead = s.arena_bytes_ - std::min(s.arena_bytes_, s.arena_live_);
+    const size_t want = std::max(kMinGain, s.arena_bytes_ / 4);
+    if (dead < want) return 0;
+    // No page index left to move payloads to: every pass would fail at its first move (until eviction frees a page).
+    if (s.free_pages_.empty() && s.pages_.size() > kMaxPages) return 0;
+    std::vector<uint8_t> sparse(s.pages_.size(), 0);
+    size_t gain = 0;
+    for (uint32_t i = 1; i < s.pages_.size(); ++i) {
+        const Stream::Page& p = s.pages_[i];
+        if (i == s.cur_page_ || !p.data || p.refs == 0 || size_t(p.live) * 2 >= p.cap) continue;
+        sparse[i] = 1;
+        gain += p.cap - p.live;
+    }
+    if (gain < want) return 0;
+    const size_t before = s.arena_bytes_;
+    bool full = false;
+    auto move = [&](uint32_t& ref) {
+        const uint32_t page = ref >> kPageBits;
+        if (full || ref == 0 || page >= sparse.size() || !sparse[page]) return;
+        size_t n = 0;
+        const uint8_t* data = payload_ptr(s, ref, &n);
+        if (!data) return;
+        // The source page is neither the current page nor freed by opening a new one (it still has refs), and page
+        // data does not move when pages_ grows.
+        const uint32_t moved = alloc_payload(s, data, n);
+        if (moved == 0) {  // no page index left: the rest stays where it is
+            full = true;
+            return;
+        }
+        release_payload(s, ref);
+        ref = moved;
+        // A page freed above can be reopened as the destination: it is not sparse any more.
+        if ((moved >> kPageBits) < sparse.size()) sparse[moved >> kPageBits] = 0;
+    };
+    for (uint32_t ti : s.tracks_) {
+        Track& t = *tracks_[ti];
+        for (auto& l : t.lanes_) l.for_each_payload(move);
+        for (auto& l : t.overflow_) l.for_each_payload(move);
+        for (Zone& z : t.open_) move(z.payload);
+        for (Zone& z : t.overflow_pending_) move(z.payload);
+        t.instants_.for_each_payload(move);
+    }
+    s.messages_.for_each_payload(move);
+    return before > s.arena_bytes_ ? before - s.arena_bytes_ : 0;
+}
+
 size_t TraceModel::evict_to(size_t target) {
     size_t usage = memory_usage();
     cached_memory_ = usage;
     if (usage <= target) return 0;
     const size_t start = usage;
+    // Dead arena space goes first: compacting it loses no data.
+    size_t compacted = 0;
+    for (auto& sp : streams_) compacted += compact_payloads(*sp);
+    if (compacted != 0) {
+        usage = memory_usage();
+        cached_memory_ = usage;
+    }
     // Candidates: the oldest block of every lane / series. The newest block of a lane / series is kept while its
     // track (stream) is alive - it is being appended to; tracks that ended (TrackEnd: finished threads, fibers /
     // tasks) can be evicted completely. Priority: blocks below the level threshold first (mirrors producer tiers),
@@ -931,6 +1011,10 @@ size_t TraceModel::evict_to(size_t target) {
         Cand c = pq.top();
         pq.pop();
         size_t before = 0, after = 0;
+        Stream& owner_stream = c.kind == LaneK || c.kind == OverflowK || c.kind == InstantK
+                                   ? *streams_[tracks_[c.owner]->stream]
+                                   : *streams_[c.owner];
+        const size_t arena_before = owner_stream.arena_bytes_;
         if (c.kind == LaneK || c.kind == OverflowK) {
             Track& t = *tracks_[c.owner];
             Stream& s = *streams_[t.stream];
@@ -1007,9 +1091,23 @@ size_t TraceModel::evict_to(size_t target) {
                 push_series_cand(CounterK, s.index, c.idx, cs.samples_.blocks().front().back().t, s.index);
         }
         evicted_any = true;
-        usage -= std::min(usage, before > after ? before - after : 0);
-        // Payload pages freed are not tracked per block; re-measure occasionally.
+        // Pages that only retained payloads hold now are compacted before more data is evicted. The estimate counts
+        // the arena pages freed (by the eviction or the compaction) exactly; the rest is re-measured when it says
+        // the target is reached.
+        compacted += compact_payloads(owner_stream);
+        const size_t arena_after = owner_stream.arena_bytes_;
+        usage -= std::min(usage, (before > after ? before - after : 0) +
+                                     (arena_before > arena_after ? arena_before - arena_after : 0));
         if (usage <= target) usage = memory_usage();
+    }
+    if (!evicted_any && compacted != 0) {
+        ++data_generation_;
+        cached_memory_ = usage;
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "memory budget: compacted the payload arena by %zu KiB (now %zu MiB)",
+                      compacted / 1024, usage >> 20);
+        log(buf);
+        return start > usage ? start - usage : 0;
     }
     if (evicted_any) {
         ++data_generation_;

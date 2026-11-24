@@ -425,13 +425,15 @@ private:
         std::unique_ptr<uint8_t[]> data;
         uint32_t used = 0;
         uint32_t refs = 0;
-        uint32_t cap = 0;  // bytes allocated (pages grow geometrically up to 256 KiB, see alloc_payload)
+        uint32_t cap = 0;   // bytes allocated (pages grow geometrically up to 256 KiB, see alloc_payload)
+        uint32_t live = 0;  // bytes of the payloads still referenced (4-byte length prefixes included)
     };
     std::vector<Page> pages_;  // payload arena (args, flows, message text); page 0 is unused (ref 0 = none)
     std::vector<uint32_t> free_pages_;
     uint32_t cur_page_ = 0;
     uint32_t next_page_cap_ = 0;  // capacity of the next page (0 = first page)
     size_t arena_bytes_ = 0;
+    size_t arena_live_ = 0;  // sum of Page::live
     int64_t first_ = kTimeMax, last_ = kTimeMin;
     uint64_t zones_ = 0, events_ = 0, dropped_total_ = 0, dups_ = 0, overflow_zones_ = 0, malformed_ = 0;
     int in_history_ = 0;  // sessions currently inside HistoryBegin..HistoryEnd (merging is deferred meanwhile)
@@ -735,8 +737,7 @@ public:
     // timestamp (a coarse producer clock) are all visited. Invalid if `after` / `before` is invalid or there is none.
     SeverityItem find_next_severity(const SeverityItem& after, proto::Severity min_severity = proto::Severity::Warning,
                                     uint32_t track = kNone) const;
-    SeverityItem find_prev_severity(const SeverityItem& before,
-                                    proto::Severity min_severity = proto::Severity::Warning,
+    SeverityItem find_prev_severity(const SeverityItem& before, proto::Severity min_severity = proto::Severity::Warning,
                                     uint32_t track = kNone) const;
     // The retained items with severity >= min_severity whose time (a zone's begin) lies in [t0, t1] (timeline), on
     // one track or all (kNone), sorted in item order; at most the first max_items.
@@ -757,7 +758,9 @@ public:
     // ---- memory ----
     size_t memory_usage() const;  // approximate bytes held by the model
     void set_memory_budget(uint64_t bytes, uint8_t level_threshold = proto::kLevelImportant);
-    // Evicts until memory_usage() <= target (normally done by ingest()). Returns bytes freed (approx).
+    // Evicts until memory_usage() <= target (normally done by ingest()). Returns bytes freed (approx). Payload refs of
+    // retained zones / instants / messages may change (arena compaction): re-read them from the model, not from
+    // copies taken before the call.
     size_t evict_to(size_t target_bytes);
 
     // ---- misc ----
@@ -808,6 +811,9 @@ private:
     void process_message(Source& src, uint32_t stream_id, uint8_t type, const uint8_t* p, size_t n, IngestStats& st);
     void finish_source(Source& src, IngestStats* st = nullptr);
     void enforce_budget();
+    // Moves the payloads left on mostly unreferenced arena pages of `s` to fresh pages, freeing the old ones (see
+    // model.cpp). Returns the arena bytes freed.
+    size_t compact_payloads(Stream& s);
     void compact_flows();
     // Drops the front blocks of fiber slice indices whose slices are all evicted (after an eviction).
     void prune_slice_index();

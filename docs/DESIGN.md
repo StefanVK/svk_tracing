@@ -1535,8 +1535,21 @@ Used by the viewer and CLI; no GUI dependency.
     The newest block of a lane stays while its track is alive; tracks that ended
     (TrackEnd) can be evicted completely. A track's `evicted_before` marks the time
     before which its data may be incomplete (some depths can still be complete).
-    Flow points stay while the zone or instant they bind to is retained. Budget
-    checks are throttled; if nothing more is evictable, the check backs off until
+    Flow points stay while the zone or instant they bind to is retained. Payloads
+    (args, flows, message text) live in a per-stream arena of refcounted pages (up
+    to 256 KiB) shared by all tracks of the stream; a page is freed when nothing on
+    it is referenced. A slow track's retained newest block (or the last message
+    blocks) would leave one payload on almost every page a fast track filled, so
+    evicting the fast track's blocks freed next to nothing (10.7 GiB held under a
+    1 GiB budget). Pages therefore count their live bytes, and eviction first
+    compacts a stream whose mostly-dead pages (under half in use) hold at least a
+    quarter of its arena and 1 MiB: the payloads left on them move to fresh pages
+    and every holder's reference is rewritten (each reference has exactly one
+    holder: lane blocks and pending zones, instants, messages). The eviction
+    estimate counts the arena bytes each block frees, so payload-heavy data is not
+    over-evicted. Payload references can change on eviction: users re-read zones
+    from the model instead of keeping copies (`RelatedSearch` re-resolves its zone).
+    Budget checks are throttled; if nothing more is evictable, the check backs off until
     the model grows. Track objects, string/location tables and the flow map are not
     reclaimed (retiring tracks would renumber global track indices): a track costs
     about 1.2 KB with a few zones and about 0.7 KB after full eviction (measured,
