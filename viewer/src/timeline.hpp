@@ -529,6 +529,7 @@ private:
         uint32_t layout_gen = 0;
         bool layout_collapsed = false, layout_fibers_collapsed = false;
         float collapsed_y = 0, fibers_collapsed_y = 0;
+        float proc_y = 0;          // content y of the process header row
         std::vector<float> row_y;  // content y of each fiber row (< 0: not laid out)
         uint32_t idle_tracks = 0;  // thread tracks hidden by hide_idle_tracks in the last layout
         // Fiber groups in the pinned band: layout generation their layout_band flags belong to, and the content y of
@@ -590,14 +591,38 @@ private:
     ViewUse view_use(const reader::Track& t, int64_t l0, int64_t l1) const;
     // The selection's track keeps the row of the selected zone (hide_idle_tracks).
     void keep_selection_row(uint32_t track, const reader::Track& t, ViewUse& use) const;
-    // Scroll anchoring across layout rebuilds: a track (or process header) on screen keeps its screen position.
+    // Scroll anchoring across layout rebuilds: an item on screen (a track, a process header, a fiber group, a counter
+    // plot, ...) keeps its screen position. Several candidates in order of preference: the first one still laid out
+    // after the rebuild is held (the preferred one may itself have gone idle).
     struct ScrollAnchor {
-        enum class Kind : uint8_t { None, Track, Process } kind = Kind::None;
-        uint32_t id = 0;
-        float y = 0;  // content y in the old layout
+        enum class Kind : uint8_t { None, Track, Process, Row } kind = Kind::None;
+        RowType type = RowType::Gap;  // Row: the row's type
+        uint32_t stream = 0;          // Process, Row
+        uint64_t id = 0;              // Track: track index; Row: the row within its stream (row_anchor)
+        float y = 0;                  // content y in the old layout
+        bool same(const ScrollAnchor& o) const {
+            if (kind != o.kind) return false;
+            if (kind == Kind::Track) return id == o.id;
+            if (kind == Kind::Process) return stream == o.stream;
+            return type == o.type && stream == o.stream && id == o.id;
+        }
     };
-    ScrollAnchor pick_scroll_anchor(float scroll, float view_h) const;
-    bool anchor_y(const ScrollAnchor& a, float& y) const;
+    struct ScrollAnchors {
+        static constexpr uint32_t kMax = 10;
+        ScrollAnchor a[kMax];
+        uint32_t n = 0;
+        void add(const ScrollAnchor& c) {
+            if (c.kind == ScrollAnchor::Kind::None || n == kMax) return;
+            for (uint32_t i = 0; i < n; ++i)
+                if (a[i].same(c)) return;
+            a[n++] = c;
+        }
+    };
+    ScrollAnchor row_anchor(const Row& r) const;  // the item row r belongs to (None: a gap)
+    // focus_y: content y the user looks at (the mouse over the rows), < 0: none (the top of the view counts).
+    ScrollAnchors pick_scroll_anchors(float scroll, float view_h, float focus_y) const;
+    // The first candidate still laid out: its index (-1: none) and its content y now.
+    int resolve_scroll_anchor(const ScrollAnchors& c, float& y) const;
     void pack_fibers(uint32_t stream, GroupState& g);
     bool fiber_group_open(const GroupState& g, const GroupState::FiberGroup& fg) const;
     // Expands the fiber group (and the fibers section) holding fiber track ti, or requests a re-pack if the fiber is

@@ -224,11 +224,22 @@ void Timeline::draw(const ImVec2& size) {
         pending_scroll_ = -1;
     }
     float scroll = ImGui::GetScrollY();
-    // Rows come and go while panning (hide_idle_tracks), with live data and on collapse: keep a track on screen (the
-    // selection's, else the first one at the top) where it was, unless the view is at the top.
+    // Rows come and go while panning (hide_idle_tracks), with live data and on collapse: keep an item on screen (the
+    // one under the mouse, else the selection's track, else the first one at the top) where it was, unless the view
+    // is at the top.
     // (The view height below the pinned band as of the last frame: the band is sized after the layout.)
-    const ScrollAnchor anchor = scroll > 0 ? pick_scroll_anchor(scroll, child_h - pin_h_) : ScrollAnchor{};
+    float focus_y = -1;
+    {
+        const ImVec2 mp = ImGui::GetIO().MousePos;
+        const float rows_y0 = ImGui::GetWindowPos().y + pin_h_, rows_y1 = ImGui::GetWindowPos().y + child_h;
+        const bool drag = drag_button_ >= 0 && dragging_;  // (the dragged rows, also with the mouse outside)
+        if ((drag || (ImGui::IsWindowHovered() && mp.x < area_x0_ + area_w_)) && rows_y1 > rows_y0 + 1 &&
+            (drag || (mp.y >= rows_y0 && mp.y < rows_y1)))
+            focus_y = std::clamp(mp.y, rows_y0, rows_y1 - 1) - rows_y0 + scroll;
+    }
+    const ScrollAnchors anchors = scroll > 0 ? pick_scroll_anchors(scroll, child_h - pin_h_, focus_y) : ScrollAnchors{};
     const uint32_t gen_before = layout_gen_;
+    const float pin_before = pin_h_;
     // A reveal that finishes in this frame (no zoom animation running) needs the rows of the view as it is now: an
     // expensive layout is otherwise rebuilt at a limited rate and can still show the rows of an earlier view.
     if (reveal_.valid() && !animating_) layout_dirty_ = true;
@@ -281,10 +292,17 @@ void Timeline::draw(const ImVec2& size) {
     pin_left_out_ = pin_h_ > 0 ? band_items_.size() - pin_shown : 0;
     float view_h = child_h - pin_h_;
     // ---- end pinned band ----
-    if (anchor.kind != ScrollAnchor::Kind::None && layout_gen_ != gen_before) {
-        float y = 0;
-        if (anchor_y(anchor, y) && y != anchor.y) {
-            scroll = std::clamp(scroll + (y - anchor.y), 0.0f, std::max(0.0f, content_h_ - view_h));
+    if (anchors.n > 0 && (layout_gen_ != gen_before || pin_h_ != pin_before)) {
+        // The anchor keeps its screen position (wpos.y + pin_h_ - scroll + y), also when the band's height changed.
+        // The view may then reach past the end of the rows (rows below it went idle): that empty space stays until
+        // the user scrolls up, instead of the rows on screen moving down. Nothing left to hold: the rows end at the
+        // bottom of the view at most.
+        float y = 0, s = std::min(scroll, std::max(0.0f, content_h_ - view_h));
+        if (const int k = resolve_scroll_anchor(anchors, y); k >= 0)
+            s = std::max(0.0f, scroll + (y - anchors.a[k].y) + (pin_h_ - pin_before));
+        if (s != scroll) {
+            if (drag_button_ >= 0) drag_start_scroll_ += s - scroll;  // (a drag sets the scroll from its start)
+            scroll = s;
             ImGui::SetScrollY(scroll);
         }
     }
@@ -730,8 +748,9 @@ void Timeline::draw(const ImVec2& size) {
     if (band_bar_active_) band_scroll_ = bar_scroll;
     handle_input(ImVec2(area_x0_, band_y0), ImVec2(area_x1, clip_y1), child_hovered);
 
-    // (Scrolled content: the band, then the rows.)
-    ImGui::SetCursorPos(ImVec2(0, content_h_ + pin_h_));
+    // (Scrolled content: the band, then the rows; at least down to the view, which the scroll anchoring may have left
+    // past the end of the rows.)
+    ImGui::SetCursorPos(ImVec2(0, std::max(content_h_, scroll + view_h) + pin_h_));
     ImGui::Dummy(ImVec2(1, 1));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 0));

@@ -1790,6 +1790,134 @@ TEST_CASE("headless UI: hide idle tracks lays out only what is in view, keeping 
     CHECK(draw_data_finite());
 }
 
+TEST_CASE("headless UI: hide idle tracks keeps the rows on screen still when the anchor track goes idle") {
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    app.show_sources_panel(false);
+    // 120 threads, all with a zone at [100000, 100500] (view A); in view B ([150000, 300000]) only those with a zone
+    // at [200000, 200500]: kept[i].
+    constexpr uint64_t kThreads = 120;
+    auto kept = [](uint64_t i) { return (i >= 20 && i < 35) || (i >= 45 && i < 110); };
+    Builder b = r3_stream();
+    for (uint64_t i = 0; i < kThreads; ++i) b.track(2 + i, P::TrackKind::Thread, "w" + std::to_string(i), 2 + i);
+    for (uint64_t i = 0; i < kThreads; ++i) {
+        b.begin_events(2 + i);
+        b.zone(1, 0, 1, 0, 100000, 100500);
+        if (kept(i)) b.zone(1, 0, 1, 0, 200000, 200500);
+        b.end_events();
+    }
+    r3_feed(app, b);
+    TraceModel& m = app.model();
+    Timeline& tl = app.timeline();
+    tl.set_auto_fit(false);
+    REQUIRE(tl.settings.hide_idle_tracks);
+    auto ref_on = [&](uint64_t i, int64_t t) {
+        const Track* tr = m.find_track(0, 2 + i);
+        REQUIRE(tr);
+        const ZoneRef r = m.zone_at(tr->index, t, 0);
+        REQUIRE(r.valid());
+        return r;
+    };
+    auto view = [&](int64_t a, int64_t e) {
+        const Stream& s = m.stream(0);
+        tl.zoom_to(s.to_timeline(a), s.to_timeline(e), false);
+        tl.invalidate_layout();
+        for (int i = 0; i < 3; ++i) frame(app);
+    };
+    auto screen_y = [&](const ZoneRef& r) {
+        ImVec2 p(0, -1e9f);
+        REQUIRE(tl.screen_pos_of(r, p));
+        return p.y;
+    };
+
+    // A: the first track header on screen (and its neighbours) go idle together with tracks above the view: the
+    // tracks that stay keep their screen position.
+    view(0, 300000);
+    tl.scroll_tracks_to(0);
+    for (int i = 0; i < 2; ++i) frame(app);
+    tl.scroll_tracks_to(screen_y(ref_on(40, 100000)) - screen_y(ref_on(0, 100000)));
+    for (int i = 0; i < 2; ++i) frame(app);
+    const ZoneRef w50a = ref_on(50, 100000), w50b = ref_on(50, 200000);
+    const float y_a = screen_y(w50a);
+    view(150000, 300000);
+    const float y_b = screen_y(w50b);
+    CHECK(std::fabs(y_b - y_a) < 0.5f);
+
+    // B: scrolled to the bottom, tracks below the ones in view go idle: the rows in view stay where they are
+    // (instead of the scroll being clamped to the shorter content, which moves everything down).
+    view(0, 300000);
+    tl.scroll_tracks_to(1e9f);
+    for (int i = 0; i < 3; ++i) frame(app);
+    const float y_c = screen_y(ref_on(105, 100000));
+    view(150000, 300000);
+    const float y_d = screen_y(ref_on(105, 200000));
+    CHECK(std::fabs(y_d - y_c) < 0.5f);
+    CHECK(draw_data_finite());
+}
+
+TEST_CASE("headless UI: hide idle tracks: the rows under the mouse stay under it while dragging the view") {
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    app.show_sources_panel(false);
+    // As above, with a track between the top of the view and the mouse going idle too (w43).
+    constexpr uint64_t kThreads = 120;
+    auto kept = [](uint64_t i) { return (i >= 20 && i < 35) || i == 42 || (i >= 44 && i < 110); };
+    Builder b = r3_stream();
+    for (uint64_t i = 0; i < kThreads; ++i) b.track(2 + i, P::TrackKind::Thread, "w" + std::to_string(i), 2 + i);
+    for (uint64_t i = 0; i < kThreads; ++i) {
+        b.begin_events(2 + i);
+        b.zone(1, 0, 1, 0, 100000, 100500);
+        if (kept(i)) b.zone(1, 0, 1, 0, 200000, 200500);
+        b.end_events();
+    }
+    r3_feed(app, b);
+    TraceModel& m = app.model();
+    Timeline& tl = app.timeline();
+    tl.set_auto_fit(false);
+    auto ref_on = [&](uint64_t i, int64_t t) {
+        const Track* tr = m.find_track(0, 2 + i);
+        REQUIRE(tr);
+        const ZoneRef r = m.zone_at(tr->index, t, 0);
+        REQUIRE(r.valid());
+        return r;
+    };
+    auto pos = [&](const ZoneRef& r) {
+        ImVec2 p(0, -1e9f);
+        REQUIRE(tl.screen_pos_of(r, p));
+        return p;
+    };
+    const Stream& s = m.stream(0);
+    tl.zoom_to(s.to_timeline(0), s.to_timeline(300000), false);
+    for (int i = 0; i < 3; ++i) frame(app);
+    tl.scroll_tracks_to(pos(ref_on(40, 100000)).y - pos(ref_on(0, 100000)).y);
+    for (int i = 0; i < 2; ++i) frame(app);
+    // Grab w45's later zone and drag the view left until the zones at 100000 are out of it: w0 .. w19, w35 .. w41
+    // (the top of the view) and w43 (between it and the mouse) go idle. Before, the drag set the scroll from where
+    // it started and undid the scroll anchoring on every layout change.
+    const ZoneRef w45 = ref_on(45, 200000);
+    const ImVec2 p0 = pos(w45);
+    ImVec2 p = p0;
+    frame(app, &p);
+    REQUIRE(tl.hover().kind == Hover::Kind::Zone);  // (on screen)
+    frame(app, &p, 0);
+    const float dx = pos(ref_on(45, 100000)).x - p0.x - 200;  // (the zone at 100000 ends 200 px left of the view)
+    for (int i = 1; i <= 10; ++i) {
+        p = ImVec2(p0.x + dx * float(i) / 10, p0.y);
+        frame(app, &p);
+    }
+    frame(app, &p, 0, true);
+    for (int i = 0; i < 2; ++i) frame(app, &p);
+    CHECK_FALSE(tl.screen_pos_of(ref_on(43, 100000), p));  // (gone)
+    const ImVec2 p1 = pos(w45);
+    CHECK(std::fabs(p1.x - (p0.x + dx)) < 2.0f);
+    CHECK(std::fabs(p1.y - p0.y) < 0.5f);
+    CHECK(draw_data_finite());
+}
+
 TEST_CASE("headless UI: zoom to zone scrolls the zone's row into view") {
     Headless h;
     AppOptions ao;
