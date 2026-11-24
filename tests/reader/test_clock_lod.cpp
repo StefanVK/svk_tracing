@@ -103,6 +103,37 @@ TEST_CASE("clock: 1 ns resolution after a long producer uptime (monotonic ns bey
     }
 }
 
+TEST_CASE("clock: the cached segment's inline path at its limits") {
+    // Saturation just above a segment base near the top of int64.
+    const uint64_t big = uint64_t(kTimeMax) - 1000;
+    ClockMap top;
+    top.add({0, big, 0});
+    top.add({1000, big + 500, 0});  // slope 0.5
+    CHECK(top.to_ns(1000) == int64_t(big + 500));
+    CHECK(top.to_ns(2000) == kTimeMax);  // exactly big + 1000
+    CHECK(top.to_ns(1999) == kTimeMax - 1);
+    CHECK(top.to_ns(2002) == kTimeMax);  // saturates
+    CHECK(top.to_ns(~0ull) == kTimeMax);
+    // A (wire) base beyond int64 takes the general path and is clamped.
+    ClockMap wire;
+    wire.add({0, ~0ull - 10, 0});
+    wire.add({10, ~0ull - 5, 0});
+    CHECK(wire.to_ns(5) == kTimeMax);
+    // A single sample: the cached segment follows set_ns_per_tick, a second sample and clear().
+    ClockMap one;
+    one.add({1000, 5000, 0});
+    CHECK(one.to_ns(3000) == 7000);
+    one.set_ns_per_tick(0.4);
+    CHECK(one.to_ns(3000) == 5800);
+    CHECK(one.to_ns(1001) == 5000);  // floor(0.4)
+    CHECK(one.to_ns(999) == 4999);   // floor(-0.4): monotonic across the sample
+    one.add({2000, 5500, 0});        // slope 0.5
+    CHECK(one.to_ns(3000) == 6000);
+    CHECK(one.to_ns(1001) == 5000);
+    one.clear();
+    CHECK(one.to_ns(3001) == 1200);  // no samples: ticks * ns_per_tick, truncated
+}
+
 TEST_CASE("ping estimator: min RTT, freeze after history, explicit refinement") {
     PingEstimator p;
     CHECK_FALSE(p.has_estimate());

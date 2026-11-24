@@ -18,7 +18,7 @@ was not run.
   2026-11-23); 30-minute Windows contention soak on 67f4ff6, drops 0, no stall attributed to svkt
   (its flows were judged by a validator rule replaced since, item 1); ASan: not since round 6
   (item 19).
-* Closed items (notes in HISTORY): 2, 6, 11, 13, 15, 16, 18, 21. Done decisions: 21.
+* Closed items (notes in HISTORY): 2, 6, 11, 13, 15, 16, 18, 21, 22. Done decisions: 21.
 
 ## 1. Open items
 
@@ -90,10 +90,6 @@ was not run.
     address of an immediate function" (no line given). g++ 11.4, 12.3, 14.2 and clang 18.1 compile
     it at `-O0`; 13.3 compiles at `-Og` and above. Workaround: `-Og`, or no `svkt_set_site()` in
     that build. Not checked: other 13.x, g++ 15, an existing GCC bug report.
-22. **Reader slower than at round 5** (found 2026-11-24, interleaved A/B on one file): `svkt info
-    --bench` load +21% (1.09 -> 1.32 s for 10 M zones), range statistics +24% (full) / +32% (1%),
-    model +1%; LOD queries +7-9% on wide windows only. The README viewer / reader table is still
-    the round-5 one. Being bisected.
 
 ## 2. Open decisions for the user
 
@@ -226,6 +222,10 @@ Decided, nothing left open: 9 (network exposure: loopback default, multicast opt
   setting off to follow a long arrow); with thousands of tracks rebuilds follow the view at most
   every max(100 ms, 20 x their cost), so rows lag behind a fast pan.
 * Related zones: a live session with the panel open (the refresh path is only unit-reasoned).
+* Statistics speed: the viewer's `StatsJob` (`viewer/src/jobs.cpp`) still accumulates per zone
+  through `zone_name_id` and a map keyed by text; the reader's `range_statistics` now keys by the
+  raw name reference and resolves text once per key (full range 0.54x the time it took before,
+  2026-11-24): port it.
 * Statistics: persisting the shown percentile columns (and the panel's other options); clicking a
   bar of the distribution to list the zones of that duration in Find (needs a pinned view);
   percentiles in the `svkt` CLI (it uses `range_statistics` only in `info --bench`).

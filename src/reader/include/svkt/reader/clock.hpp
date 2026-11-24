@@ -41,7 +41,19 @@ public:
     double ns_per_tick() const { return ns_per_tick_; }
     // Adds a sample. Returns true if it was inserted (false for duplicates / inconsistent samples).
     bool add(const ClockSample& s);
-    int64_t to_ns(uint64_t ticks) const;
+    // The mapping: the segment start's monotonic ns (an integer) plus floor(tick delta * slope). Inline: ticks at or
+    // after the start of the cached segment (twice per zone on ingest); the rest, and the first call in a segment,
+    // in to_ns_slow(). Both give the same result.
+    int64_t to_ns(uint64_t ticks) const {
+        if (ticks >= cache_.fast_lo && ticks < cache_.fast_hi) {
+            const double d = static_cast<double>(ticks - cache_.fast_lo) * cache_.slope;
+            if (d < 9.2e18) {                               // false for +inf too
+                const int64_t x = static_cast<int64_t>(d);  // floor: d >= 0
+                return x <= cache_.room ? cache_.base + x : kTimeMax;
+            }
+        }
+        return to_ns_slow(ticks);
+    }
     // Inverse mapping (approximate; used when re-encoding).
     uint64_t to_ticks(int64_t ns) const;
     bool synchronized() const { return samples_.size() >= 2; }
@@ -76,16 +88,23 @@ private:
         bool operator()(MonoKey k, const ClockSample& a) const { return k.ns < 0 || uint64_t(k.ns) < a.monotonic_ns; }
     };
     using Set = std::set<ClockSample, Less>;
-    // Segment [a, b) of two consecutive samples; the first segment extends to -inf, the last one to +inf.
+    // Segment [a, b) of two consecutive samples; the first segment extends to -inf, the last one to +inf. With a
+    // single sample, the whole range around it. A default-constructed Segment is invalid (the cache is empty).
     struct Segment {
         bool valid = false;
         bool open_lo = true, open_hi = true;
         uint64_t lo = 0, hi = 0;  // a.ticks, b.ticks
         uint64_t a_mono = 0;
         double slope = 1.0;  // ns per tick
+        // to_ns()'s inline range [fast_lo, fast_hi): from lo to the segment's end, empty while invalid or when
+        // a_mono exceeds int64 (base_plus's all-double sum). base = a_mono, room = kTimeMax - base.
+        uint64_t fast_lo = ~0ull, fast_hi = 0;
+        int64_t base = 0, room = 0;
+        void set_fast();
     };
     Segment segment_from(Set::const_iterator a) const;  // a: first sample of the segment; requires size() >= 2
     double slope_between(const ClockSample& a, const ClockSample& b) const;
+    int64_t to_ns_slow(uint64_t ticks) const;
     Set samples_;
     double ns_per_tick_ = 1.0;
     mutable Segment cache_;

@@ -548,6 +548,27 @@ requests); since d95554b every run is green (7 green Linux runs in a row at ac11
 
 ## 6. Change log, newest first
 
+### 2026-11-24: reader load and range statistics back to round-5 speed or better (item 22 closed)
+
+Found by the benchmark re-measurement (entry below): on one 10 M-zone file from 487615b's `svkt gen`, HEAD loaded
+21% slower and computed range statistics 24-32% slower than 487615b. Bisect (interleaved A/X pairs pinned to CPUs
+8-11, X/A median ratios): load stepped at 52ef093 (exact clock mapping; a7cc33e before it 1.02-1.03, 52ef093 1.17),
+range statistics at 6ecdae2 (duration histograms; 8649623 before it 1.00 / 0.95, 6ecdae2 1.26 / 1.39).
+- Load: `ClockMap::to_ns` (2 calls per zone) paid `std::floor`, a base range check and `sat_add` per call in
+  `base_plus` (a counting build: 20.25 M calls; `BlockSeries::equal_tol`, the other suspect, 0 calls). Now the
+  cached segment precomputes its integer base and headroom and `to_ns` inlines the common case (delta >= 0 inside
+  the segment: multiply, truncate, compare); the rest goes through `to_ns_slow` with bit-identical results;
+  `base_plus` uses an exact inline floor; a single-sample map caches its segment too.
+- Range statistics: per zone the histogram add came on top of `zone_name_id`, an `unordered_map` lookup by text
+  and a `std::string` for fiber slices. `range_statistics` now keys accumulators by the raw name reference (an
+  open-addressing table of indices), resolves the text once per key at the end and merges by text as before;
+  `DurationHistogram::add` uses a branch-free `bucket_of` (`bit_width`) and one bounds compare.
+- Result (5 interleaved pairs, two series, busy machine): load 1.001 / 1.013 of 487615b, range statistics 0.675 /
+  0.678 (full) and 0.858 / 0.852 (1%); model +1% (unchanged by this). Tests: `test_model` "range statistics equal a
+  per-zone computation by name text" (120+ keys, shared texts, fiber slices, clipped and contained-only),
+  `test_clock_lod` "the cached segment's inline path at its limits"; reader tests and the CLI smoke test pass,
+  warning-clean. The README viewer / reader table (round 5) holds again for load; not re-measured.
+
 ### 2026-11-24: small leftovers (item 18 closed)
 
 - `docker/Dockerfile`: `python3-pip`, `mesa-utils`, `libxkbcommon-dev`, `libwayland-dev`, `wayland-protocols`

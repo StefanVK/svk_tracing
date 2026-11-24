@@ -8,7 +8,9 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <map>
 #include <random>
+#include <string>
 
 using namespace svkt::reader;
 using svkt::test::Builder;
@@ -400,6 +402,94 @@ TEST_CASE("model: range statistics are keyed by name text across streams") {
     auto f = m.range_statistics(kTimeMin, kTimeMax, o);
     REQUIRE(f.size() == 1);
     CHECK(f[0].name == "inner");
+}
+
+TEST_CASE("model: range statistics equal a per-zone computation by name text") {
+    // Many names (runtime names and source-location names, texts shared between ids and with a fiber track),
+    // fiber slices, durations from 0 to 2^30 ns: the result must match accumulating each visible zone under
+    // zone_name() directly, histogram included.
+    Builder b = preamble(1);
+    std::mt19937_64 rng(11);
+    for (uint32_t k = 0; k < 60; ++k) {
+        b.str(10 + k, "n" + std::to_string(k));
+        b.loc(10 + k, 10 + k, 0, 0, k);
+    }
+    b.str(70, "n5");   // a second id of one text
+    b.str(71, "fib");  // the fiber track's name
+    b.track(300, P::TrackKind::Fiber, "fib", 0, 1);
+    uint64_t t = 10000;
+    for (int i = 0; i < 4000; ++i) {
+        const uint64_t d = uint64_t(1) << (rng() % 31), dur = i % 97 == 0 ? 0 : d + rng() % d;
+        const uint32_t k = uint32_t(rng() % 60);
+        const int how = int(rng() % 4);
+        uint32_t loc = 10 + k, name = 0;  // named by its source location
+        if (how == 0) {
+            loc = 1;  // a runtime name
+            name = 10 + k;
+        } else if (how == 1 && k < 6) {
+            name = 70 + k % 2;  // "n5" under its second id, or the fiber track's name
+        }
+        b.zone_msg(100, 0, loc, name, t, t + dur);
+        if (i % 3 == 0) {
+            b.begin_events(200);
+            b.fiber_slice(300, 0, t, t + dur / 2);
+            b.end_events();
+        }
+        t += dur + 1 + rng() % 1000;
+    }
+    TraceModel m;
+    ingest(m, b);
+    auto reference = [&](int64_t t0, int64_t t1, const StatsOptions& o) {
+        std::map<std::string, NameStats> ref;
+        for (const auto& tp : m.tracks()) {
+            const Stream& s = m.stream(tp->stream);
+            const int64_t l0 = s.to_local(t0), l1 = s.to_local(t1);
+            auto lane = [&](const ZoneLane& l) {
+                l.for_each_visible(l0, l1, [&](const Zone& z) {
+                    if ((z.flags & zflags::FiberSlice) && !o.include_fiber_slices) return;
+                    if (o.contained_only && (z.begin < l0 || z.end > l1)) return;
+                    const int64_t d = std::max<int64_t>(
+                        o.clip ? sat_sub(std::min(z.end, l1), std::max(z.begin, l0)) : z.duration(), 0);
+                    NameStats& r = ref[std::string(m.zone_name(z))];
+                    ++r.count;
+                    r.total_ns = sat_add(r.total_ns, d);
+                    r.min_ns = std::min(r.min_ns, d);
+                    r.max_ns = std::max(r.max_ns, d);
+                    r.hist.add(d);
+                });
+            };
+            for (const ZoneLane& l : tp->lanes()) lane(l);
+            for (const ZoneLane& l : tp->overflow_lanes()) lane(l);
+        }
+        return ref;
+    };
+    const Stream& s0 = m.stream(0);
+    const int64_t mid0 = s0.to_timeline(int64_t(t / 3)), mid1 = s0.to_timeline(int64_t(t / 2));
+    uint64_t fib_count[2] = {0, 0};
+    for (int variant = 0; variant < 4; ++variant) {
+        StatsOptions o;
+        o.include_fiber_slices = variant >= 1;
+        o.clip = variant == 2;
+        o.contained_only = variant == 3;
+        const int64_t t0 = variant >= 2 ? mid0 : kTimeMin, t1 = variant >= 2 ? mid1 : kTimeMax;
+        const auto got = m.range_statistics(t0, t1, o);
+        const auto ref = reference(t0, t1, o);
+        INFO("variant " << variant);
+        CHECK(got.size() == ref.size());
+        CHECK(got.size() > 50);
+        if (variant < 2 && ref.count("fib")) fib_count[variant] = ref.at("fib").count;
+        for (const NameStats& st : got) {
+            INFO("name " << st.name);
+            auto it = ref.find(st.name);
+            REQUIRE(it != ref.end());
+            CHECK(st.count == it->second.count);
+            CHECK(st.total_ns == it->second.total_ns);
+            CHECK(st.min_ns == it->second.min_ns);
+            CHECK(st.max_ns == it->second.max_ns);
+            CHECK(st.hist == it->second.hist);
+        }
+    }
+    CHECK(fib_count[1] > fib_count[0] + 1000);  // the fiber slices, merged with the zones named "fib"
 }
 
 TEST_CASE("model: counters, messages, frames, dropped, tiers, track end") {

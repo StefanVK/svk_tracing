@@ -21,22 +21,39 @@ int64_t clamp_to_i64(double v) {
 // integer and only the delta from it goes through double: summing in double would round the result to the
 // precision of the base, 2 ns and more once the producer's monotonic clock passes 2^53 ns (104 days of uptime).
 // A wire base beyond int64 keeps the former all-double sum (no real clock gets there; it must only not overflow).
+// ClockMap::to_ns() inlines the common case (non-negative delta, base in int64) with the same result.
 int64_t base_plus(uint64_t base, double delta) {
     if (base > uint64_t(std::numeric_limits<int64_t>::max())) return clamp_to_i64(static_cast<double>(base) + delta);
     // floor: the same result as the truncated double sum for every non-negative time, and monotonic across the base.
-    return sat_add(static_cast<int64_t>(base), clamp_to_i64(std::floor(delta)));
+    // clamp_to_i64(std::floor(delta)) without the library call: truncate, then step down for a negative fraction.
+    int64_t f;
+    if (delta > -9.2e18 && delta < 9.2e18) {
+        f = static_cast<int64_t>(delta);
+        if (static_cast<double>(f) > delta) --f;
+    } else {
+        f = clamp_to_i64(delta);  // beyond int64 (whole numbers: floor changes nothing) or NaN (0 either way)
+    }
+    return sat_add(static_cast<int64_t>(base), f);
 }
 }  // namespace
+
+void ClockMap::Segment::set_fast() {
+    if (a_mono > uint64_t(kTimeMax)) return;  // the inline range stays empty
+    fast_lo = lo;
+    fast_hi = open_hi ? ~0ull : hi;
+    base = static_cast<int64_t>(a_mono);
+    room = kTimeMax - base;
+}
 
 void ClockMap::set_ns_per_tick(double v) {
     // Reject nonsense (0, negative, NaN, inf); keep 1.0 then.
     ns_per_tick_ = (std::isfinite(v) && v > 0) ? v : 1.0;
-    cache_.valid = false;  // the slope fallback depends on it
+    cache_ = Segment{};  // the slope fallback depends on it
 }
 
 void ClockMap::clear() {
     samples_.clear();
-    cache_.valid = false;
+    cache_ = Segment{};
 }
 
 bool ClockMap::add(const ClockSample& s) {
@@ -46,7 +63,7 @@ bool ClockMap::add(const ClockSample& s) {
     if (it != samples_.begin() && std::prev(it)->monotonic_ns >= s.monotonic_ns) return false;
     if (it != samples_.end() && it->monotonic_ns <= s.monotonic_ns) return false;
     samples_.insert(it, s);
-    cache_.valid = false;
+    cache_ = Segment{};
     return true;
 }
 
@@ -68,22 +85,30 @@ ClockMap::Segment ClockMap::segment_from(Set::const_iterator a) const {
     g.hi = b->ticks;
     g.a_mono = a->monotonic_ns;
     g.slope = slope_between(*a, *b);
+    g.set_fast();
     return g;
 }
 
-int64_t ClockMap::to_ns(uint64_t ticks) const {
+int64_t ClockMap::to_ns_slow(uint64_t ticks) const {
     const size_t n = samples_.size();
     if (n == 0) {
         if (ns_per_tick_ == 1.0) return base_plus(ticks, 0.0);  // identity: exact
         return clamp_to_i64(static_cast<double>(ticks) * ns_per_tick_);
     }
     if (n == 1) {
-        const ClockSample& s = *samples_.begin();
-        double d = ticks >= s.ticks ? static_cast<double>(ticks - s.ticks) : -static_cast<double>(s.ticks - ticks);
-        return base_plus(s.monotonic_ns, d * ns_per_tick_);
-    }
-    // Segment [samples[i].ticks, samples[i+1].ticks). Consecutive lookups are almost always in the cached segment.
-    if (!cache_.valid || (!cache_.open_lo && ticks < cache_.lo) || (!cache_.open_hi && ticks >= cache_.hi)) {
+        // One segment around the sample, cached for the inline path (add() and clear() reset the cache).
+        if (!cache_.valid) {
+            const ClockSample& s = *samples_.begin();
+            Segment g;
+            g.valid = true;
+            g.lo = g.hi = s.ticks;
+            g.a_mono = s.monotonic_ns;
+            g.slope = ns_per_tick_;
+            g.set_fast();
+            cache_ = g;
+        }
+    } else if (!cache_.valid || (!cache_.open_lo && ticks < cache_.lo) || (!cache_.open_hi && ticks >= cache_.hi)) {
+        // Segment [samples[i].ticks, samples[i+1].ticks). Consecutive lookups are almost always in the cached one.
         auto it = samples_.upper_bound(ClockSample{ticks, 0, 0});  // first sample with ticks > t
         cache_ = segment_from(it == samples_.begin() ? it : std::prev(it));
     }

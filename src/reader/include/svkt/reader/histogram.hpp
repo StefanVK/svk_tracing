@@ -21,11 +21,12 @@ public:
     static constexpr uint32_t kSubBits = 4;
     static constexpr uint32_t kSub = 1u << kSubBits;
 
-    // Bucket of a value; for int64 durations (< 2^63) at most 959.
+    // Bucket of a value; for int64 durations (< 2^63) at most 959. Values >= kSub: shift = bit length - 1 - kSubBits,
+    // bucket = (shift + 1) * kSub + (v >> shift) - kSub. Without a branch: v | kSub has the bit length of v there,
+    // and gives shift 0 below kSub, where the bucket is v itself.
     static constexpr uint32_t bucket_of(uint64_t v) {
-        if (v < kSub) return static_cast<uint32_t>(v);
-        const uint32_t shift = static_cast<uint32_t>(std::bit_width(v)) - 1 - kSubBits;
-        return (shift + 1) * kSub + static_cast<uint32_t>(v >> shift) - kSub;
+        const uint32_t shift = static_cast<uint32_t>(std::bit_width(v | kSub)) - 1 - kSubBits;
+        return shift * kSub + static_cast<uint32_t>(v >> shift);
     }
     // Smallest value in bucket b, and the number of values in it (b <= 959: lo + width <= 2^63).
     static constexpr uint64_t bucket_lo(uint32_t b) {
@@ -36,9 +37,11 @@ public:
     // Adds n durations of v ns (negative counts as 0).
     void add(int64_t v, uint64_t n = 1) {
         if (n == 0) return;
-        if (v < 0) v = 0;
+        v = std::max<int64_t>(v, 0);
         const uint32_t b = bucket_of(static_cast<uint64_t>(v));
-        if (counts_.empty() || b < first_ || b >= end_bucket()) grow(b);
+        // One unsigned compare covers an empty histogram and b on either side of the range (b < first_ wraps).
+        if (b - first_ >= counts_.size()) [[unlikely]]
+            grow(b);
         counts_[b - first_] += n;
         count_ += n;
         min_ = std::min(min_, v);

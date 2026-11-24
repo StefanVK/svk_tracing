@@ -623,18 +623,37 @@ std::vector<SeverityItem> TraceModel::severity_items(int64_t t0, int64_t t1, pro
 // ---------------------------------------------------------------------------------------------------------------
 std::vector<NameStats> TraceModel::range_statistics(int64_t t0, int64_t t1, const StatsOptions& opt) const {
     struct Acc {
-        uint64_t count = 0;
-        int64_t total = 0, mn = kTimeMax, mx = 0;
-        DurationHistogram hist;
+        int64_t total = 0;
+        DurationHistogram hist;     // also the count, minimum and maximum
+        const Zone* rep = nullptr;  // a zone of the key (names the accumulator)
     };
-    std::unordered_map<uint32_t, Acc> by_id;       // canonical string id -> stats
-    std::unordered_map<std::string, Acc> by_text;  // fiber slices (named after tracks)
-    auto add = [](Acc& a, int64_t d) {
-        ++a.count;
-        a.total = sat_add(a.total, d);
-        a.mn = std::min(a.mn, d);
-        a.mx = std::max(a.mx, d);
-        a.hist.add(d);
+    // Accumulators by the zone's raw name reference: z.name if set, else its source location (1 << 32 | loc) or,
+    // for a fiber slice, its fiber track (2 << 32 | loc). The texts are resolved once per key afterwards: per zone
+    // only a multiply and (usually) one probe of an open-addressing table, at most half full, of indices into accs.
+    constexpr uint64_t kEmptyKey = ~0ull;
+    struct Slot {
+        uint64_t key = kEmptyKey;
+        uint32_t acc = 0;
+    };
+    std::vector<Acc> accs;
+    std::vector<Slot> table(64);
+    int shift = 64 - 6;  // table.size() == 1 << (64 - shift)
+    auto slot_of = [&](uint64_t key) {
+        size_t i = static_cast<size_t>((key * 0x9e3779b97f4a7c15ull) >> shift);
+        while (table[i].key != key && table[i].key != kEmptyKey) i = (i + 1) & (table.size() - 1);
+        return i;
+    };
+    auto add_key = [&](uint64_t key, const Zone& z) -> Acc& {
+        if ((accs.size() + 1) * 2 > table.size()) {
+            std::vector<Slot> old(table.size() * 2);
+            old.swap(table);
+            --shift;
+            for (const Slot& s : old)
+                if (s.key != kEmptyKey) table[slot_of(s.key)] = s;
+        }
+        table[slot_of(key)] = Slot{key, static_cast<uint32_t>(accs.size())};
+        accs.push_back(Acc{0, {}, &z});
+        return accs.back();
     };
     auto visit_track = [&](const Track& t) {
         const Stream& s = *streams_[t.stream];
@@ -646,8 +665,11 @@ std::vector<NameStats> TraceModel::range_statistics(int64_t t0, int64_t t1, cons
                 if (opt.contained_only && (z.begin < l0 || z.end > l1)) return;
                 int64_t d = opt.clip ? sat_sub(std::min(z.end, l1), std::max(z.begin, l0)) : z.duration();
                 if (d < 0) d = 0;
-                if (fiber && !z.name) add(by_text[std::string(zone_name(z))], d);
-                else add(by_id[zone_name_id(z)], d);
+                const uint64_t key = z.name ? z.name : ((fiber ? 2ull : 1ull) << 32 | z.loc);
+                const Slot& sl = table[slot_of(key)];
+                Acc& a = sl.key == key ? accs[sl.acc] : add_key(key, z);  // used before the next add_key
+                a.total = sat_add(a.total, d);
+                a.hist.add(d);
             });
         };
         for (const ZoneLane& l : t.lanes_) visit_lane(l);
@@ -667,28 +689,28 @@ std::vector<NameStats> TraceModel::range_statistics(int64_t t0, int64_t t1, cons
         std::transform(n.begin(), n.end(), n.begin(), [](unsigned char c) { return char(std::tolower(c)); });
         return n.find(filter) != std::string::npos;
     };
-    // Merge by text (canonical ids already merge equal texts; placeholders resolved later keep distinct ids but
-    // equal text, so a final merge by text is needed to honour "keyed by text").
+    // Merge by text: a canonical string id (zone_name_id) for named zones, the fiber's track name for unnamed fiber
+    // slices. Several keys can share a text (a name and a source location's name, placeholders resolved later to
+    // distinct ids of equal text), so the merge by text honours "keyed by text".
     std::unordered_map<std::string, Acc> merged;
-    auto merge_into = [](Acc& dst, const Acc& a) {
-        dst.count += a.count;
+    for (Acc& a : accs) {
+        const Zone& z = *a.rep;
+        const bool by_track = (z.flags & zflags::FiberSlice) && !z.name;
+        Acc& dst = merged[std::string(by_track ? zone_name(z) : strings_.text(zone_name_id(z)))];
         dst.total = sat_add(dst.total, a.total);
-        dst.mn = std::min(dst.mn, a.mn);
-        dst.mx = std::max(dst.mx, a.mx);
-        dst.hist.merge(a.hist);
-    };
-    for (auto& [id, a] : by_id) merge_into(merged[std::string(strings_.text(id))], a);
-    for (auto& [name, a] : by_text) merge_into(merged[name], a);
+        if (dst.hist.empty()) dst.hist = std::move(a.hist);  // the usual case: one key per text
+        else dst.hist.merge(a.hist);
+    }
     std::vector<NameStats> out;
     out.reserve(merged.size());
     for (auto& [name, a] : merged) {
         if (!passes(name)) continue;
         NameStats ns;
         ns.name = name;
-        ns.count = a.count;
+        ns.count = a.hist.count();
         ns.total_ns = a.total;
-        ns.min_ns = a.mn;
-        ns.max_ns = a.mx;
+        ns.min_ns = a.hist.min_value();
+        ns.max_ns = a.hist.max_value();
         ns.hist = std::move(a.hist);
         out.push_back(std::move(ns));
     }
