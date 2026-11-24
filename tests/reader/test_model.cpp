@@ -7,6 +7,7 @@
 #include <svkt/reader/platform.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <map>
 #include <random>
@@ -675,6 +676,123 @@ TEST_CASE("model: eviction derives its horizons from the data on every call") {
         CHECK(m.memory_usage() <= before / 10 * 9);
         CHECK(T(m, 200).zone_count() >= kEvenSpan / 1000 * 3 / 4);  // about a tenth went, not half
         CHECK(T(m, 300).zone_count() == 1);
+    }
+}
+
+TEST_CASE("model: eviction never removes a zone that ended at or after its horizon") {
+    // Random nesting (long zones over many short ones), levels and cross-context zones, fed in close order in
+    // batches with an eviction after each: every zone that ended at or after the track's horizon (below the threshold
+    // level: the low horizon) must still be held.
+    struct Z {
+        uint64_t track;
+        uint16_t depth;
+        uint8_t level;
+        uint16_t flags;
+        int64_t begin, end;
+    };
+    for (uint32_t seed = 1; seed <= 6; ++seed) {
+        CAPTURE(seed);
+        std::mt19937_64 rng(seed);
+        auto rnd = [&](int64_t lo, int64_t hi) { return std::uniform_int_distribution<int64_t>(lo, hi)(rng); };
+        std::vector<Z> all;
+        constexpr int64_t kBase = 1000000, kEnd = kBase + 400000000;
+        // Children of [b, e] at depth d: back-to-back with gaps, inside the parent.
+        auto children = [&](auto&& self, uint64_t track, uint16_t d, int64_t b, int64_t e) -> void {
+            if (d > 4 || e - b < 4) return;
+            int64_t t = b + rnd(0, (e - b) / 4);
+            while (t < e - 1) {
+                const int64_t len = std::min<int64_t>(e - t - 1, rnd(1, std::max<int64_t>(1, (e - b) / rnd(2, 6))));
+                if (len < 1) break;
+                all.push_back(Z{track, d, uint8_t(rnd(0, 3)), 0, t, t + len});
+                self(self, track, uint16_t(d + 1), t, t + len);
+                t += len + rnd(0, std::max<int64_t>(1, len / 2));
+            }
+        };
+        for (uint64_t track : {100, 200}) {
+            int64_t t = kBase;
+            while (t < kEnd) {
+                const int64_t len = rnd(0, 9) == 0 ? rnd(20000000, 150000000) : rnd(10000, 2000000);
+                all.push_back(Z{track, 0, uint8_t(rnd(0, 3)), 0, t, t + len});
+                children(children, track, 1, t, t + len);
+                t += len + rnd(0, 2000000);
+            }
+        }
+        // Overlapping cross-context zones (overflow rows), some long.
+        for (int i = 0; i < 2000; ++i) {
+            const int64_t b = rnd(kBase, kEnd);
+            const int64_t len = rnd(0, 19) == 0 ? rnd(10000000, 100000000) : rnd(1000, 3000000);
+            all.push_back(Z{100, uint16_t(rnd(0, 2)), uint8_t(rnd(0, 3)), P::flags::CrossContext, b, b + len});
+        }
+        // Close order: by end, the inner zone first.
+        std::sort(all.begin(), all.end(),
+                  [](const Z& a, const Z& b) { return a.end != b.end ? a.end < b.end : a.depth > b.depth; });
+
+        TraceModel m;
+        const SourceId src = m.add_manual_source("test");
+        {
+            Builder b = preamble();
+            m.feed(src, 0, b.out.data(), b.out.size());
+        }
+        auto held = [&](const Z& z) {
+            const Track* t = m.find_track(0, z.track);
+            if (!t) return false;
+            auto in = [&](const ZoneLane& l) {
+                for (ZoneLane::Pos p = l.lower_bound_begin(z.begin); l.valid(p) && l.at(p).begin == z.begin; l.next(p))
+                    if (l.at(p).end == z.end && l.at(p).depth == z.depth) return true;
+                return false;
+            };
+            if (z.depth < t->lanes().size() && in(t->lanes()[z.depth])) return true;
+            for (const ZoneLane& l : t->overflow_lanes())
+                if (in(l)) return true;
+            return false;
+        };
+        size_t fed = 0, missing = 0, evictions = 0;
+        std::vector<size_t> watch;  // fed zones that must still be held (the horizons only move forward)
+        while (fed < all.size()) {
+            const size_t n = std::min<size_t>(all.size() - fed, size_t(rnd(100, 2000)));
+            Builder b;
+            for (size_t i = fed; i < fed + n; ++i) {
+                const Z& z = all[i];
+                b.zone_msg(z.track, z.depth, 1, 0, uint64_t(z.begin), uint64_t(z.end), z.flags, z.level);
+            }
+            m.feed(src, 0, b.out.data(), b.out.size());
+            m.ingest_all();
+            for (size_t i = fed; i < fed + n; ++i) watch.push_back(i);
+            fed += n;
+            const int64_t keep = std::array<int64_t, 3>{0, 5000000, 30000000}[size_t(rnd(0, 2))];
+            m.evict_to(size_t(double(m.memory_usage()) * double(rnd(50, 95)) / 100), keep);
+            ++evictions;
+            size_t w = 0;
+            for (size_t i : watch) {
+                const Z& z = all[i];
+                const Track& t = *m.find_track(0, z.track);  // (fed in the preamble)
+                const bool must = z.end >= t.evicted_before() &&
+                                  (z.level >= t.evicted_low_level() || z.end >= t.evicted_low_before());
+                if (!must) continue;
+                if (held(z)) {
+                    watch[w++] = i;
+                    continue;
+                }
+                if (++missing <= 5) {
+                    CAPTURE(evictions);
+                    CAPTURE(z.track);
+                    CAPTURE(z.depth);
+                    CAPTURE(int(z.level));
+                    CAPTURE(z.flags);
+                    CAPTURE(z.begin);
+                    CAPTURE(z.end);
+                    CAPTURE(t.evicted_before());
+                    CAPTURE(t.evicted_low_before());
+                    CAPTURE(int(t.evicted_low_level()));
+                    FAIL_CHECK("a zone that ended after the horizon was evicted");
+                }
+            }
+            watch.resize(w);
+        }
+        CAPTURE(all.size());
+        CAPTURE(evictions);
+        m.end_manual_source(src);
+        CHECK(missing == 0);
     }
 }
 
