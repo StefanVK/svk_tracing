@@ -1546,9 +1546,11 @@ Used by the viewer and CLI; no GUI dependency.
     only data at or above the threshold is left, so a rate measured there would
     carry it far into dense data), and once the low horizon is at the middle,
     moving everything's horizon by d lets the low one follow by d/2 (its rate counts
-    half). Memory is re-measured after every step; flow points of evicted data are
-    compacted inside the loop when they hold an eighth of the memory, else once at
-    the end. The horizons are derived on every call, not kept in timeline time (user
+    half). Memory is re-measured after every step. Flow points of evicted data are
+    compacted once, at the end (`compact_flows()` renumbers every kept point: O(all
+    points)); when they hold an eighth of the memory, each re-measurement leaves out
+    what that compaction will free (`evicted_flow_bytes()`, counted from the track
+    flow indices up to the eviction horizons: O(points before them)). The horizons are derived on every call, not kept in timeline time (user
     offsets and alignment move streams between calls): H starts at the earliest end
     of anything still evictable (not `Stream::first_`, which never shrinks and
     includes open zones' begins), L at the lowest low horizon the streams recorded,

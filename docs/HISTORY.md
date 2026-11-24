@@ -548,6 +548,34 @@ requests); since d95554b every run is green (7 green Linux runs in a row at ac11
 
 ## 6. Change log, newest first
 
+### 2026-11-24: memory-budget eviction froze the viewer for over a second with many flow points
+
+Reported: viewer frames over 2 s under more than 100k events/s. Reproduced with a paced producer (new
+`svkt_example_load_gen`: 200k events/s, a flow per tree of 10 zones, 4 threads) and the viewer's `--screenshot
+--wait` loop with per-phase frame timing (scratch). Without a budget frames stayed under 200 ms for 240 s (44M
+zones); with `--memory-budget-mb 200` every eviction pass froze one frame for 0.9-1.4 s inside `ingest()`. Cause:
+`compact_flows()` rebuilt the flow tables from scratch (with ~600K points: `std::unordered_map` 25 ms to free and
+80-115 ms to fill; deciding what to drop took only ~3 ms), and `evict_to` called it after every step (up to 8 per
+pass) while flow points held an eighth of the memory.
+- `evict_to` compacts flow points once per pass; a step's re-measurement leaves out what that compaction will free
+  (`evicted_flow_bytes()`), so the pacing still sees it (DESIGN 2, memory budget).
+- `compact_flows()` finds the points to drop from each track's flow index up to its low eviction horizon (no
+  point at or after it is dropped, and every point is in its track's index once), returns at once when there are
+  none, renumbers through a remap array and rebuilds each track index from its sorted entries (the ingest epochs
+  carried along: no separate pass).
+- `flow_map_` is a `FlowChainMap` (open addressing, one array, filled with prefetch): 76-81 ms instead of
+  117-135 ms for ~1.3M ids, nothing to free. From an adversarial review (no data-integrity findings): the
+  rebuilt table is sized by the ids expected to remain, not by points (a flow with many points needs one entry;
+  sized by points, a compaction could grow it and the budget then evicted data for empty slots), the pacing
+  estimate uses the same size, and the slot hash mixes all 64 bits of the id (ids differing only in high bits
+  shared a home slot).
+- Measured (Windows MSVC, the harness above, one run each): 200 MiB budget, eviction frames 0.9-1.4 s -> 40-54 ms;
+  1 GiB (~3M flow points), 175-210 ms per pass (open item 23). The old code was not run at 1 GiB (its per-point
+  cost suggests seconds).
+- Test "model: flow compaction keeps partly evicted chains and indices consistent" (chains losing their older
+  points across two tracks, new points appended after the compaction, a second eviction); it catches both faults
+  injected to check it (index entries keeping old point numbers; a chain tail not renumbered).
+
 ### 2026-11-24: memory budget evicts by a common time horizon, and the viewer marks it
 
 Seen in the viewer after the arena fix below: one thread still showed 350 s while a fiber lost data a few seconds
