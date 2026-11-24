@@ -864,10 +864,8 @@ private:
     size_t cached_memory_ = 0;
     uint64_t next_budget_check_ns_ = 0;  // enforce_budget: consumer monotonic time of the next check
     size_t budget_stuck_usage_ = 0;      // usage after an eviction that could not reach the budget (0 = none)
-    // Eviction horizons (timeline ns): everything ended before evict_horizon_, and the zones / messages below the
-    // level threshold before evict_low_horizon_ (>= evict_horizon_), were evicted. kTimeMin = none yet.
-    int64_t evict_horizon_ = kTimeMin, evict_low_horizon_ = kTimeMin;
-    size_t rr_next_ = 0;  // round-robin start so one busy source cannot starve the others
+    bool evict_unfinished_ = false;      // the last evict_to ran out of steps before reaching its target
+    size_t rr_next_ = 0;                 // round-robin start so one busy source cannot starve the others
     // Depth lanes allocated over all tracks, and zones routed to depth lanes (see add_zone: lane allowance).
     uint64_t lanes_total_ = 0;
     uint64_t lane_zones_ = 0;

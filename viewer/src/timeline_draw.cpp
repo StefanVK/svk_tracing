@@ -2661,7 +2661,10 @@ void Timeline::draw_evicted_shading(ImDrawList* dl, const Stream& s, float y0, f
     const float xl = x_of(s.to_timeline(s.evicted_low_before()));
     if (xl < area_x0_ && xh < area_x0_) return;  // all of it left of the view
     const ImVec2 mp(mouse_x_, mouse_y_);
-    const bool mouse_in = mp.y >= y0 && mp.y < y1 && mp.x >= area_x0_ && mp.x < ax1 && hover_.kind == Hover::Kind::None;
+    // Tooltips on the header band only (where the labels are), as for the tier shading: elsewhere a hover would keep
+    // a click on empty space from clearing the selection.
+    const bool mouse_in = labels && mp.y >= y0 && mp.y < std::min(y1, y0 + header_h_) && mp.x >= area_x0_ &&
+                          mp.x < ax1 && hover_.kind == Hover::Kind::None;
     const float ly = y0 + (std::min(header_h_, y1 - y0) - fs) * 0.5f;
     // The long text if it fits, else the short one.
     auto label = [&](float xa, float xb, const std::string& text, size_t short_len, ImU32 bg, ImU32 fg) {

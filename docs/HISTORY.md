@@ -567,6 +567,15 @@ packed fiber rows.
   to 2.0 MiB. Now a step of everything stops at the low horizon, its rate counts the low step that follows, and
   flow points are compacted in the loop when they hold an eighth of the memory. `compact_flows` releases the
   capacity of the evicted points (it kept it).
+- Fixes from an adversarial review of the first version (separate commit): the horizons were kept in timeline
+  time, so a stream moved earlier by an offset or alignment change stalled eviction (horizon past the end) or, moved
+  by about half the held span, lost the kept last second; and `Stream::first_` / `last_` (sticky, open zones'
+  begins included) set the span, so a zone begun a month earlier made dozens of empty steps and then stripped half
+  the low-level data for a 10 % deficit. Now H / L are derived from the data on every call, the end is clamped to
+  now + 10 s while live, a call out of steps is retried on the next ingest, the `int64` cast of a step is bounded,
+  sparse blocks release their group tables, and the shading tooltips stay on the header band (a click on empty
+  row space clears the selection again). Tests: a stream moved by -150 / -60 / +80 ms between evictions (the
+  -150 ms case failed before), and a zone spanning a month before the data (failed before).
 - Track and Stream expose `evicted_before`, `evicted_low_before`, `evicted_low_level`; the viewer shades
   "evicted" (dark, hatched) and "Important+ only" (light) on thread blocks, fiber groups and rows, counters and
   frame sets, labelled in headers, with tooltips, and a bar along the ruler. `--screenshot` of a file / `--synth`

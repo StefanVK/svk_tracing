@@ -552,10 +552,10 @@ TEST_CASE("model: counters, messages, frames, dropped, tiers, track end") {
 namespace {
 // A slow thread (track 100: one zone per ms) and a busy fiber (track 200: one zone per us, with args) over 200 ms.
 constexpr uint64_t kEvenBase = 1000000, kEvenSpan = 200000000;
-Builder even_span_trace(uint8_t thread_level, uint8_t fiber_level) {
+Builder even_span_trace(uint8_t thread_level, uint8_t fiber_level, uint64_t base = kEvenBase) {
     Builder b = preamble();
     b.track(200, P::TrackKind::Fiber, "busy", 0);
-    for (uint64_t t = kEvenBase; t < kEvenBase + kEvenSpan; t += 1000000) {
+    for (uint64_t t = base; t < base + kEvenSpan; t += 1000000) {
         b.begin_events(200);
         for (uint64_t k = 0; k < 1000; ++k)
             b.zone(fiber_level, 0, 3, 0, t + k * 1000, t + k * 1000 + 500, {}, {TestArg::I(4, int64_t(k))});
@@ -637,6 +637,44 @@ TEST_CASE("model: memory budget eviction keeps the same time span on every track
         // Without a span to keep, everything that ended goes.
         m.evict_to(0);
         CHECK(m.total_zones() == 0);
+    }
+}
+
+TEST_CASE("model: eviction derives its horizons from the data on every call") {
+    SUBCASE("a stream moved on the timeline between evictions") {
+        // The horizons used to be kept in timeline time: moved earlier by more than the span still held, a stream
+        // stalled eviction (the horizon was past the end); moved by about half of it, the last 20 ms went too.
+        for (int64_t shift : {int64_t(-150000000), int64_t(-60000000), int64_t(80000000)}) {
+            CAPTURE(shift);
+            TraceModel m;
+            ingest(m, even_span_trace(1, 1));
+            const Track& busy = T(m, 200);
+            const int64_t keep = 20000000, hi = m.stream(0).last_ns();
+            m.evict_to(m.memory_usage() / 2, keep);
+            m.set_user_offset(0, shift);
+            const size_t before = m.memory_usage();
+            m.evict_to(before / 2, keep);
+            CHECK(m.memory_usage() <= before / 2);
+            REQUIRE_FALSE(busy.lanes()[0].empty());
+            CHECK(busy.lanes()[0].last_end() == hi);  // the newest data stays
+            CHECK(busy.zone_count() >= keep / 1000);  // and the last 20 ms
+        }
+    }
+    SUBCASE("a zone that began long before the data") {
+        // A thread's zone spanning a month before the data (attached to a long-running process): the span from its
+        // begin used to drive the pacing (dozens of empty steps, then half of the low-level data in one).
+        constexpr uint64_t kMonth = 2592000000000000ull;
+        Builder b = even_span_trace(1, 1, kMonth);
+        b.begin_events(300);
+        b.zone(2, 0, 1, 0, 1000, kMonth + kEvenSpan);
+        b.end_events();
+        TraceModel m;
+        ingest(m, b);
+        const size_t before = m.memory_usage();
+        m.evict_to(before / 10 * 9, 20000000);
+        CHECK(m.memory_usage() <= before / 10 * 9);
+        CHECK(T(m, 200).zone_count() >= kEvenSpan / 1000 * 3 / 4);  // about a tenth went, not half
+        CHECK(T(m, 300).zone_count() == 1);
     }
 }
 

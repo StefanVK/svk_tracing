@@ -1548,7 +1548,14 @@ Used by the viewer and CLI; no GUI dependency.
     moving everything's horizon by d lets the low one follow by d/2 (its rate counts
     half). Memory is re-measured after every step; flow points of evicted data are
     compacted inside the loop when they hold an eighth of the memory, else once at
-    the end. The earlier policy evicted the oldest block of each lane (16K zones),
+    the end. The horizons are derived on every call, not kept in timeline time (user
+    offsets and alignment move streams between calls): H starts at the earliest end
+    of anything still evictable (not `Stream::first_`, which never shrinks and
+    includes open zones' begins), L at the lowest low horizon the streams recorded,
+    clamped to the limit; the end of the data is clamped to 10 s after now while live
+    (a bogus future timestamp would void the kept last second). A call that runs out
+    of steps (64) before its target is retried on the next ingest instead of backing
+    off as "cannot be evicted". The earlier policy evicted the oldest block of each lane (16K zones),
     the lowest level first, and kept the newest block of every live lane: a slow
     thread kept hundreds of seconds while a busy fiber kept seconds, and a Normal
     fiber lost everything but its newest block before an Important thread lost

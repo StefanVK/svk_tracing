@@ -133,7 +133,7 @@ void TraceModel::clear() {
     log_.clear();
     next_budget_check_ns_ = 0;
     budget_stuck_usage_ = 0;
-    evict_horizon_ = evict_low_horizon_ = kTimeMin;
+    evict_unfinished_ = false;
     cached_memory_ = 0;
     lanes_total_ = 0;
     lane_zones_ = 0;
@@ -867,7 +867,10 @@ void TraceModel::enforce_budget() {
     constexpr int64_t kKeepRecentNs = 1'000'000'000;
     evict_to(static_cast<size_t>(opt_.memory_budget_bytes / 10 * 9), kKeepRecentNs);
     const size_t after = cached_memory_;
-    if (after > opt_.memory_budget_bytes) {
+    if (after > opt_.memory_budget_bytes && evict_unfinished_) {
+        next_budget_check_ns_ = 0;  // ran out of steps (wide time span): continue on the next ingest()
+        budget_stuck_usage_ = 0;
+    } else if (after > opt_.memory_budget_bytes) {
         if (budget_stuck_usage_ == 0) {
             size_t arena = 0, arena_live = 0;
             for (const auto& sp : streams_) {
@@ -888,9 +891,10 @@ void TraceModel::enforce_budget() {
 }
 
 // A payload page is freed only once nothing on it is referenced, and the pages of a stream are shared by all its
-// tracks. Eviction keeps the newest block of every live lane / series, so a slow track (a zone with args now and then)
-// leaves one retained payload on almost every page that a fast track filled meanwhile: evicting the fast track's
-// blocks then frees next to no arena memory (seen: 10.7 GiB held under a 1 GiB budget). This moves the payloads still
+// tracks. A slow track whose zones outlive a fast track's (Important zones between the eviction horizons, a zone now
+// and then with args) leaves one retained payload on almost every page that the fast track filled meanwhile: evicting
+// the fast track then frees next to no arena memory (seen: 10.7 GiB held under a 1 GiB budget, when eviction still
+// kept the newest block of every live lane). This moves the payloads still
 // on mostly dead pages to fresh pages, which frees the old ones. A stream is compacted only when that recovers at
 // least a quarter of its arena (and 1 MiB), so the pass over its items is paid for by the memory it returns.
 // Payload references change: every holder is updated here (each reference has exactly one holder, as the release on
@@ -947,10 +951,11 @@ size_t TraceModel::compact_payloads(Stream& s) {
 // stream, what ended before it, so all tracks keep the same span of time. (Evicting the oldest block of each lane,
 // as before, kept the newest block of every live lane: a slow thread kept 16K zones over hundreds of seconds while
 // a busy fiber kept a few seconds; and every block below the level threshold went before any other, however recent.)
-// Two horizons: the zones and messages below the level threshold go up to evict_low_horizon_, which runs ahead of
-// evict_horizon_ (everything) by at most half of the span still held, so the older half of the retained time may be
-// reduced to the threshold level and above, like the producer's tiers. A step's length comes from the bytes freed
-// per ns by the previous step of the same kind (the first one assumes the data is spread evenly in time); each step
+// Two horizons: the zones and messages below the level threshold go up to L, which runs ahead of H (everything) by
+// at most half of the span still held, so the older half of the retained time may be reduced to the threshold level
+// and above, like the producer's tiers. Both are derived from the data on every call (Stream::evicted_*_before_ in
+// local time are the record; the timeline moves under them). A step's length comes from the bytes freed per ns by
+// the previous step of the same kind (the first one assumes the data is spread evenly in time); each step
 // re-measures.
 size_t TraceModel::evict_to(size_t target, int64_t keep_recent_ns) {
     size_t usage = memory_usage();
@@ -964,21 +969,45 @@ size_t TraceModel::evict_to(size_t target, int64_t keep_recent_ns) {
         usage = memory_usage();
         cached_memory_ = usage;
     }
-    int64_t lo = kTimeMax, hi = kTimeMin;  // extent of the data on the timeline
+    // Time base, derived anew on every call (offsets and alignments move streams on the timeline between calls):
+    // lo = the earliest end of anything still evictable (everything before it is gone already), hi = the latest data.
+    // Stream::first_ / last_ are not used for lo: they never shrink, and first_ includes the begin of open zones.
+    int64_t lo = kTimeMax, hi = kTimeMin, low_done = kTimeMax;
     for (const auto& sp : streams_) {
-        if (sp->first_ > sp->last_) continue;
-        lo = std::min(lo, sp->to_timeline(sp->first_));
-        hi = std::max(hi, sp->to_timeline(sp->last_));
+        const Stream& s = *sp;
+        if (s.first_ > s.last_) continue;
+        hi = std::max(hi, s.to_timeline(s.last_));
+        // The low horizon reached on every stream so far (data below the threshold is gone before it).
+        low_done =
+            std::min(low_done, s.evicted_low_before_ == kTimeMin ? kTimeMin : s.to_timeline(s.evicted_low_before_));
+        auto first = [&](int64_t local_end) { lo = std::min(lo, s.to_timeline(local_end)); };
+        for (uint32_t ti : s.tracks_) {
+            const Track& t = *tracks_[ti];
+            // A lane's first zone ends first (overflow rows: about first; a later step catches the rest).
+            for (const auto& l : t.lanes_)
+                if (!l.empty()) first(l.blocks().front().z.front().end);
+            for (const auto& l : t.overflow_)
+                if (!l.empty()) first(l.blocks().front().z.front().end);
+            if (!t.instants_.empty()) first(t.instants_.front().t);
+        }
+        if (!s.messages_.empty()) first(s.messages_.front().t);
+        for (const FrameSet& fs : s.frames_)
+            if (!fs.marks.empty()) first(fs.marks.front().t);
+        for (const CounterSeries& cs : s.counters_)
+            if (cs.samples_.blocks().size() >= 2) first(cs.samples_.blocks().front().back().t);
     }
+    // While live, a timestamp far in the future (a bad producer clock) must not move the end: the "last second" would
+    // then lie beyond all real data. Data up to 10 s ahead of now is taken as it is (alignment still settling).
+    if (any_live()) hi = std::min(hi, sat_add(timeline_now(), 10'000'000'000));
     bool evicted_any = false;
+    evict_unfinished_ = false;
+    int64_t H = lo, L = lo;  // the horizons (timeline): everything / below the threshold evicted before them
     if (lo <= hi) {
         // Evict what ended before `limit`: without a recent span to keep, everything that ended by hi.
         const int64_t limit = keep_recent_ns > 0 ? sat_sub(hi, keep_recent_ns) : sat_add(hi, 1);
         const uint8_t thr = opt_.evict_level_threshold;
-        int64_t& H = evict_horizon_;
-        int64_t& L = evict_low_horizon_;
-        H = std::max(H, lo);
-        L = std::max(L, H);
+        L = std::min(std::max(low_done, H), std::max(limit, H));
+
         struct Pace {
             double rate = 0;   // bytes freed per ns by the last step of this kind (0: it freed nothing)
             int64_t step = 0;  // that step's length (0: none yet)
@@ -1004,7 +1033,7 @@ size_t TraceModel::evict_to(size_t target, int64_t keep_recent_ns) {
             // A rate measured over sparse data (a quiet period) would extrapolate far into a dense one: grow by at
             // most twice the previous step beyond the even estimate.
             if (p.step > 0) d = std::min(d, std::max(even, double(p.step) * 2));
-            d = std::min(std::max(d, min_step), room);
+            d = std::min(std::min(std::max(d, min_step), room), 9.0e18);  // (room may round up to 2^63)
             const int64_t step = std::max<int64_t>(1, int64_t(d));
             const int64_t to = sat_add(from, step);
             evict_horizon(to, low ? thr : ZoneLane::kEvictAll);
@@ -1028,6 +1057,8 @@ size_t TraceModel::evict_to(size_t target, int64_t keep_recent_ns) {
             p.rate = before > usage ? double(before - usage) / double(step) : 0;
             p.step = step;
         }
+        // Out of steps, not out of data: enforce_budget retries soon instead of backing off.
+        evict_unfinished_ = usage > target && H < limit;
         cached_memory_ = usage;
     }
     if (!evicted_any) {
@@ -1045,8 +1076,8 @@ size_t TraceModel::evict_to(size_t target, int64_t keep_recent_ns) {
     const size_t now = memory_usage();
     char buf[200];
     std::snprintf(buf, sizeof(buf), "memory budget: evicted %zu KiB (now %zu MiB, holding the last %.1f s%s)",
-                  (start > now ? start - now : 0) / 1024, now >> 20, double(sat_sub(hi, evict_horizon_)) / 1e9,
-                  evict_low_horizon_ > evict_horizon_ ? ", the older part reduced to higher levels" : "");
+                  (start > now ? start - now : 0) / 1024, now >> 20, double(sat_sub(hi, H)) / 1e9,
+                  L > H ? ", the older part reduced to higher levels" : "");
     log(buf);
     cached_memory_ = now;
     return start > now ? start - now : 0;

@@ -423,6 +423,7 @@ size_t ZoneLane::evict_before(int64_t t, uint8_t keep_level, std::vector<Zone>* 
         }
         b.z.shrink_to_fit();
         recompute_block(b);
+        b.groups.shrink_to_fit();  // (clear() in recompute_block keeps the capacity of the full block's groups)
     }
     if (removed == 0) return 0;
     if (emptied) {
