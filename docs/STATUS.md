@@ -107,6 +107,13 @@ was not run.
     address of an immediate function" (no line given). g++ 11.4, 12.3, 14.2 and clang 18.1 compile
     it at `-O0`; 13.3 compiles at `-Og` and above. Workaround: `-Og`, or no `svkt_set_site()` in
     that build. Not checked: other 13.x, g++ 15, an existing GCC bug report.
+23. **Memory-budget eviction still costs O(retained flow points) in one frame.** After the
+    2026-11-24 fix (HISTORY) one eviction pass takes ~45 ms at a 200 MiB budget and 175-210 ms at
+    1 GiB with ~3M flow points (renumbering: copy ~30, id table ~80, track indices ~30 ms; plus
+    `evict_horizon` 35-55 ms), once per pass (~10 s apart at 200k events/s). Next step: stable flow
+    point indices (block storage + tombstones) so a pass costs only the evicted points, or spread the
+    pass over frames. Without a budget, single ingest frames reach ~190 ms at ~9M flow points, growing
+    with the count (unconfirmed: `flows_` reallocation copying every point).
 
 ## 2. Open decisions for the user
 
