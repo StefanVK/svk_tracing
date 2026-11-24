@@ -32,7 +32,8 @@ a GUI from several processes at once, and saves whatever is retained on demand.
 Documentation: [docs/DESIGN.md](docs/DESIGN.md) (components) ·
 [docs/PROTOCOL.md](docs/PROTOCOL.md) (normative wire/file format) ·
 [python/README.md](python/README.md) (Python client) ·
-[docs/STATUS.md](docs/STATUS.md) (project status, review history, open items and decisions, how to run the soak/stress harnesses).
+[docs/STATUS.md](docs/STATUS.md) (project status, open items and decisions) ·
+[docs/HISTORY.md](docs/HISTORY.md) (change log, review rounds, measurement history).
 
 ---
 

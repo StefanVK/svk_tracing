@@ -54,6 +54,6 @@ Goal: tracing must never stall the traced application.
 ## Repo
 
 - `.vscode/` is the user's and stays uncommitted.
-- Commit style: plain descriptive subject (no conventional-commit prefix), bullet-list body; docs (`STATUS.md`, `DESIGN.md`, `PROTOCOL.md`, `README.md`) are updated in the same commit as the code they describe.
+- Commit style: plain descriptive subject (no conventional-commit prefix), bullet-list body; docs (`STATUS.md`, `DESIGN.md`, `PROTOCOL.md`, `README.md`) are updated in the same commit as the code they describe. `STATUS.md` holds only the current state, open items and decisions (keep each item short: state, what is left, next step); a closed item is removed (its number stays reserved), and its closing note plus measurements and investigation detail go into the change log of `docs/HISTORY.md`.
 - `.gitattributes` forces LF for `*.sh`, `*.py` and `Dockerfile`.
 - C/C++ is formatted with clang-format **22** and `.clang-format` (other versions format differently). Format edited C/C++ files before committing: `<VS 2026>\VC\Tools\Llvm\x64\bin\clang-format.exe -i --style=file <files>`. `SortIncludes` is off on purpose (Windows include order).

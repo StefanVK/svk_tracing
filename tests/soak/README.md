@@ -79,7 +79,16 @@ directory: it writes `<prefix>.truth`, `<prefix>.saves`, `<prefix>_s1.svkt`) the
 * fm_soak: named >= 99.9%, mismatched 0, anonymous-and-not-ended 0, TrackDef after first
   reference 0, TrackEnd for 100% of fibers dead before the save, alive-but-ended 0.
 
-## Baselines (round 4 and 5, 12-thread desktop; see docs/STATUS.md)
+## Baselines (12-thread desktop; details in the change log of docs/HISTORY.md)
+
+* 2026-11-23, `driver.py --minutes 30` on 67f4ff6 (Windows, CPUs 0-3 + 4 hogs, machine otherwise
+  idle): 1838 s, 11 captures; drops 0, self-recycles 29, max chunk switch 366 us; 11 outliers
+  > 1 ms among the timed app calls (frame max 18.1 ms), all off-CPU preemption, none attributed
+  to svkt; handles 113-114, 26 threads; RSS 102 MB -> 196-220 MB once the pool had filled
+  (~10 min), flat after that. Its flows were judged by a validator rule replaced since (632604d,
+  FIFO frontiers): STATUS item 1.
+* 2026-11-23, `fm_soak` 60 s, same setup: 2917 fibers/s, named 99.981% (worst file 99.95%),
+  mismatched 0, TrackEnd for 100% of 555834 dead fibers, `fiber_meta_lost` 0, dropped 0.
 
 * round-4 `soak_app`, 30 min, saves every 180 s (Windows): RSS 102 -> 108 MB, handle count
   120 -> 120, 0 drops; fiber names 99.97-99.99% named with parent in every save;
@@ -87,5 +96,3 @@ directory: it writes `<prefix>.truth`, `<prefix>.saves`, `<prefix>_s1.svkt`) the
 * round-5 `fm_soak`, 60 s, 3130 fibers/s, default tiers: named 99.97-99.99% (Windows),
   99.9% (WSL), 0 misattributed, TrackEnd for 100% of dead fibers.
 * hot-path overhead of the instrumented app calls: see `tests/stress/README.md`.
-* Not re-run against the final round-5 tree (a 20-minute contention re-soak was planned
-  and cut): the first thing to do after real-world use.

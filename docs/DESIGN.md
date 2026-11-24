@@ -577,7 +577,7 @@ Memory model (similar to Perfetto's shared-memory buffer / LTTng sub-buffers):
   macros): static zone +0.3 / +0.1 / +0.1 (within the A/A noise), zone + 2 numeric args
   -11.5 / -21.5 / -7.1, runtime name + 2 args -10.8 / -16.0 / -6.6, zone + 1 `std::string`
   arg -0.5 / -5.7 / -4.1. Stack per nesting level, zone + 2 numeric args: 416 -> 160, 432 ->
-  128, 336 -> 112 bytes. (Details: STATUS.md change log 2026-11-22.)
+  128, 336 -> 112 bytes. (Details: HISTORY.md change log 2026-11-22.)
 * **Instants** use the same chain with `InstantHead ->* Builder`, but as a single statement
   that records right away: the payload goes into a stack buffer sized by the chain and
   `instant_x` writes the record (no object outlives the statement).

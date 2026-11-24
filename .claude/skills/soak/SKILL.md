@@ -5,7 +5,7 @@ disable-model-invocation: true
 argument-hint: "[soak|fm|stress] [minutes] [windows|wsl]"
 ---
 
-Run the requested harness: $ARGUMENTS (default: `soak 30 windows`). Full details: `tests/soak/README.md`, `tests/stress/README.md`; baselines to compare against are in those files and `docs/STATUS.md`.
+Run the requested harness: $ARGUMENTS (default: `soak 30 windows`). Full details: `tests/soak/README.md`, `tests/stress/README.md`; baselines to compare against are in those files (older ones: `docs/HISTORY.md` section 4).
 
 Before starting, tell the user the expected wall-clock time and that it occupies 4 CPUs plus hogs; long runs go in the background.
 

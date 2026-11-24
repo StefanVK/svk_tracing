@@ -50,9 +50,12 @@ and `ERROR: LeakSanitizer` in the log.
 
 * TSan, g++-12/gcc-12: client tests 0 warnings in every run; 300 s stress of the free stack
   and closed list, ~1.03e9 pop/push operations with concurrent writer, drains and
-  service passes: 0 warnings. Two 16-minute `svkt_stress` runs (TSan and ASan) were still
-  in flight when the round was cut; their logs are `build/r5-verify-concurrency/*-long.log`
-  (read them before trusting the round: see docs/STATUS.md).
+  service passes: 0 warnings. Two 16-minute `svkt_stress` runs (TSan and ASan, 12 writers + 3
+  mixed + 4 fiber workers, 100-chunk pool): 0 TSan warnings, 0 ASan / UBSan reports in the
+  library (one LSan report in the harness' `pure_writer`); the silent-hole check failed in both
+  (TSan 1 hole, ASan ~13.6k: STATUS item 10, before the round-6 snapshot fixes).
+* 2026-11-23 on ab0c5c3 (WSL, TSan g++-12): full ctest 0 warnings; `svkt_stress --seconds=300`
+  on 4 CPUs `fails=0`, holes 0, 0 warnings.
 * Hot path, pinned, static zone: MSVC 21.2-21.9 ns, g++-11 and g++-12 20.8-21.3 ns;
   named + 2 args MSVC 42-43 ns, g++-12 34-35 ns, g++-11 34 ns (needs `-fno-tree-slp-vectorize`,
   applied automatically); instant 12.3-12.5 ns MSVC; level-filtered 2.2 ns.
