@@ -106,6 +106,7 @@ struct Conn {
     std::vector<uint8_t> in;
     // periodic schedule of this connection
     uint64_t next_pass = 0, next_clock = 0, next_open = 0, next_tracks = 0;
+    uint64_t next_exits = 0;  // exit observation alone while track maintenance waits (history, full queue)
 };
 
 struct Lingering {
@@ -723,7 +724,13 @@ void Server::service_conn(size_t i, uint64_t now, std::vector<uint8_t>& rbuf) {
         if (now >= c.next_tracks) {
             st.track_maintenance();
             c.next_tracks = now + 1000000000ull;
+            c.next_exits = c.next_tracks;
         }
+    } else if (now >= c.next_exits) {
+        // Track maintenance waits, but thread exits are still observed (it emits nothing): an exit whose slot is
+        // reused meanwhile then keeps its final seq, and its TrackEnd follows once maintenance runs again.
+        st.observe_exits();
+        c.next_exits = now + 1000000000ull;
     }
     if (out.size() - c.sent < kLowWater && (st.in_history() || now >= c.next_pass)) {
         if (c.sent > 0) {
@@ -810,6 +817,7 @@ void Server::handshake(size_t i, uint64_t now) {
     c.next_clock = now + kClockSyncIntervalNs;
     c.next_open = 0;
     c.next_tracks = now + 1000000000ull;
+    c.next_exits = c.next_tracks;
     connected_.store(true, std::memory_order_relaxed);
 }
 
@@ -902,6 +910,14 @@ void Server::handle_save(size_t i, uint32_t request_id, uint8_t format, std::str
     if (!loopback && !cfg.allow_remote_save_from_network)
         return refuse("save requests from non-loopback peers are not allowed");
     if (format > static_cast<uint8_t>(proto::SaveFormat::ChromeJson)) return refuse("unknown save format");
+    // Built before the busy flag is set: an allocation failure here (the tag) drops the connection but must not
+    // leave the flag set (every later save would be refused as "in progress").
+    SaveJob j;
+    j.conn_id = c.id;
+    j.request_id = request_id;
+    j.format = format;
+    if (hooks_.throw_in_save_job) throw std::bad_alloc();
+    j.tag = std::string(tag);
     {
         std::lock_guard<std::mutex> lk(save_mu_);
         if (save_busy_) return refuse("another save is in progress");
@@ -915,12 +931,7 @@ void Server::handle_save(size_t i, uint32_t request_id, uint8_t format, std::str
         }
         save_busy_ = true;
         last_save_start_ = now;
-        SaveJob j;
-        j.conn_id = c.id;
-        j.request_id = request_id;
-        j.format = format;
-        j.tag = std::string(tag);
-        job_ = std::move(j);
+        job_ = std::move(j);  // (moves strings: no allocation)
     }
     save_cv_.notify_one();
 }

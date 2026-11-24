@@ -23,10 +23,13 @@
 #include <atomic>
 #include <chrono>
 #include <clocale>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <map>
+#include <mutex>
 #include <set>
 #include <thread>
 #include <vector>
@@ -159,6 +162,7 @@ void wait_disconnected() {
 void check_clean(const File& f) {
     for (const auto& e : f.errors) FAIL_CHECK(e);
     CHECK(f.undefined_refs == 0);
+    CHECK(f.thread_data_after_end == 0);  // a thread's TrackEnd follows its records (PROTOCOL 4)
 }
 
 std::vector<uint8_t> read_all(const std::string& p) { return read_file(p); }
@@ -1490,6 +1494,43 @@ TEST_CASE("an exception on the server thread drops the connection, not the appli
     wait_disconnected();
 }
 
+TEST_CASE("an allocation failure while a save job is built does not block later saves") {
+    Env& e = env();
+    REQUIRE(e.ok);
+    wait_disconnected();
+    std::error_code ec;
+    fs::remove_all(e.save_dir, ec);
+    const uint64_t ex0 = sd::server_details().exceptions;
+    sd::ServerTestHooks h = test_hooks();
+    // std::bad_alloc where the request's tag is copied into the job. (The hook was added with the fix; the test
+    // failed against the old order only because the hook was placed at the old copy site, after the busy flag.)
+    h.throw_in_save_job = true;
+    sd::server_set_test_hooks(h);
+    {
+        Consumer a;
+        REQUIRE(connect_history(a));
+        a.save_request(1, 0, "doomed");
+        a.pump_until([](const File&) { return false; }, 2000);
+        CHECK(a.closed());  // the exception boundary dropped the connection
+    }
+    sd::server_set_test_hooks(test_hooks());
+    CHECK(sd::server_details().exceptions == ex0 + 1);
+    wait_disconnected();
+    Consumer b;
+    REQUIRE(connect_history(b));
+    b.pump_for(1100);  // (rate limit, in case the failed request counted as a start)
+    b.save_request(2, 0, "after");
+    REQUIRE(b.pump_until([](const File& x) { return !x.responses.empty(); }, 20000));
+    REQUIRE(b.f.responses.size() == 1);
+    INFO(b.f.responses[0].message);
+    CHECK(b.f.responses[0].status == static_cast<uint8_t>(proto::ResponseStatus::Ok));
+    check_clean(b.f);
+    b.bye();
+    b.pump_for(200);
+    wait_disconnected();
+    fs::remove_all(e.save_dir, ec);
+}
+
 namespace {
 // Moves the calling thread's record sequence counter (owner-thread state) close to the 40-bit wrap.
 // (Runs on worker threads: no doctest assertions here.)
@@ -1747,12 +1788,12 @@ void finish_history(sd::Streamer& st, File& f) {
     }
 }
 
-// Live passes as the server runs them (track maintenance about every 10th pass here).
-void live_passes(sd::Streamer& st, File& f, int n) {
+// Live passes as the server runs them (track maintenance about every 10th pass here, or every `maint_every`th).
+void live_passes(sd::Streamer& st, File& f, int n, int maint_every = 10) {
     for (int i = 0; i < n; ++i) {
         st.pump(64u << 20);
         feed(f, st.out());
-        if (i % 10 == 9) {
+        if (i % maint_every == maint_every - 1) {
             st.track_maintenance();
             feed(f, st.out());
         }
@@ -1768,7 +1809,7 @@ void exit_rec_zones(int n) {
 
 // A thread records `pre` zones (streamed while it runs), then 10 more, and exits; another thread then overruns
 // tier 0 before the streamer gets to the exited thread's last chunk.
-void exited_thread_scenario(int level, int pre) {
+void exited_thread_scenario(int level, int pre, int maint_every = 10) {
     sd::Global* g = sd::G();
     REQUIRE(g);
     sd::Streamer st(*g);
@@ -1811,9 +1852,12 @@ void exited_thread_scenario(int level, int pre) {
     w.join();
     st.track_maintenance();  // sees the thread ended
     feed(f, st.out());
+    const uint64_t drops0 = sd::G()->chunks_dropped.load(), lost0 = sd::G()->events_lost_demote.load();
     filler_go.open();  // pushes w's last chunk out of tier 0 (4 MiB) many times over
     filler.join();
-    live_passes(st, f, 40);
+    const uint64_t drops = sd::G()->chunks_dropped.load() - drops0;
+    const uint64_t lost_demote = sd::G()->events_lost_demote.load() - lost0;
+    live_passes(st, f, 40, maint_every);
     check_clean(f);
 
     uint64_t received = 0, dropped = 0, dropped_msgs = 0;
@@ -1824,16 +1868,60 @@ void exited_thread_scenario(int level, int pre) {
             ++dropped_msgs;
             CHECK(d.t_from <= d.t_to);
         }
-    INFO("level " << level << " pre " << pre << ": received " << received << " dropped " << dropped);
+    INFO("level " << level << " pre " << pre << ": received " << received << " dropped " << dropped
+                  << " chunks dropped undemoted during the overrun " << drops << ", records lost mid-demotion "
+                  << lost_demote << ", recovery scans " << st.counters().recovery_scans << " recovered "
+                  << st.counters().records_recovered);
     CHECK(received + dropped == static_cast<uint64_t>(pre) + 10);
     if (level == static_cast<int>(svkt::Level::Important)) {
-        CHECK(received == static_cast<uint64_t>(pre) + 10);  // retained in tier 1: recovered
+        // Retained in tier 1: recovered - unless the producer lost them while demoting them (an application
+        // thread's bounded demotion copy gave up under contention). Such records are counted in
+        // events_lost_demote, and w is the only writer here whose records qualify for tier 1 (the filler's are
+        // Detail), so w's Dropped records are at most that count; chunks dropped without demotion
+        // (chunks_dropped) are not in it, so the bound only holds without those.
+        if (drops == 0) CHECK(dropped <= lost_demote);
     } else {
         CHECK(received == static_cast<uint64_t>(pre));  // Detail records do not leave tier 0
         CHECK(dropped_msgs == 1);
     }
-    CHECK(f.track_end.count(tr) == 1);  // after its records
+    CHECK(f.track_end_count[tr] == 1);  // once, after its records (check_clean: nothing of it follows)
     st.stop();
+}
+
+// Spawns short-lived recording threads until `track`'s thread slot holds another thread (the track then lives on
+// in the graveyard only). Returns false if that never happened.
+bool churn_threads_until_reused(uint64_t track) {
+    sd::Global* g = sd::G();
+    const sd::ThreadSlot& s = g->slots[track & (sd::kMaxThreadsLimit - 1)];
+    for (uint32_t i = 0; i < 8 * g->max_threads; ++i) {
+        if (s.ctx.track.load() != track) return true;
+        std::thread([] { SVKT_INSTANT("slot_churn", svkt::Level::Detail); }).join();
+    }
+    return s.ctx.track.load() != track;
+}
+
+// Records of `src` received (zones + instants) and lost (Dropped counts).
+void account_src(const File& f, uint64_t src, uint64_t& received, uint64_t& dropped, uint64_t& dropped_msgs) {
+    received = dropped = dropped_msgs = 0;
+    for (const auto& z : f.zones) received += z.track == src;
+    for (const auto& in : f.instants) received += in.track == src;
+    for (const auto& d : f.dropped)
+        if (d.src == src) {
+            dropped += d.count;
+            ++dropped_msgs;
+            CHECK(d.t_from <= d.t_to);
+        }
+}
+
+// Fills tier 0 (4 MiB) many times over with Detail zones, which no lower tier retains.
+void overrun_tier0(const char* thread_name) {
+    std::thread filler([thread_name] {
+        svkt::set_thread_name(thread_name);
+        for (int i = 0; i < 1000000; ++i) {
+            SVKT_ZONE("tier0_overrun", svkt::Level::Detail);
+        }
+    });
+    filler.join();
 }
 }  // namespace
 
@@ -2022,6 +2110,597 @@ TEST_CASE("an exited thread's records recycled out of tier 0 before streaming ar
     wait_disconnected();
     for (int level : {static_cast<int>(svkt::Level::Important), static_cast<int>(svkt::Level::Detail)})
         for (int pre : {0, 5}) exited_thread_scenario(level, pre);
+}
+
+TEST_CASE("an exited thread's TrackEnd waits until the gap at its end is recovered") {
+    REQUIRE(env().ok);
+    wait_disconnected();
+    // Track maintenance after every pass: it runs between the pass that resolves the exit (and opens the gap) and
+    // the pass that recovers it.
+    for (int pre : {0, 5}) exited_thread_scenario(static_cast<int>(svkt::Level::Important), pre, 1);
+}
+
+TEST_CASE("connect history: a thread that exits after the snapshot cut is ended after its live records") {
+    REQUIRE(env().ok);
+    wait_disconnected();
+    sd::Global* g = sd::G();
+    Latch recorded, go;
+    std::atomic<uint64_t> track{0};
+    std::thread t([&] {
+        svkt::set_thread_name("exits after the cut");
+        {
+            SVKT_ZONE("cut_before");
+        }
+        track.store(sd::current_track());
+        recorded.open();
+        go.wait();
+        for (int i = 0; i < 10; ++i) {
+            SVKT_ZONE("cut_after");
+        }
+    });
+    recorded.wait();
+    sd::Streamer st(*g);
+    // The thread is alive at the cut (its first zone is in the history) and exits while the snapshot is taken,
+    // before its TrackDef (with the TierCoverage) is encoded: that TrackDef finds it exited.
+    struct Ctx {
+        Latch* go;
+        std::thread* t;
+    } ctx{&go, &t};
+    st.test_after_snapshot_arg = &ctx;
+    st.test_after_snapshot = [](void* p) {
+        Ctx* c = static_cast<Ctx*>(p);
+        c->go->open();
+        c->t->join();
+    };
+    st.start(0);
+    REQUIRE_FALSE(t.joinable());
+    File f;
+    finish_history(st, f);
+    REQUIRE_FALSE(st.in_history());
+    live_passes(st, f, 30);
+    check_clean(f);
+    const uint64_t tr = track.load();
+    size_t before = 0, after = 0;
+    for (const auto& z : f.zones)
+        if (z.track == tr) (f.name_of(z) == "cut_before" ? before : after) += 1;
+    CHECK(before == 1);
+    CHECK(after == 10);
+    CHECK(f.track_end_count[tr] == 1);
+    st.stop();
+}
+
+TEST_CASE("a thread started after connecting and first streamed after its exit is tracked from its first record") {
+    REQUIRE(env().ok);
+    wait_disconnected();
+    sd::Global* g = sd::G();
+    sd::Streamer st(*g);
+    st.start(0);
+    File f;
+    finish_history(st, f);
+    REQUIRE_FALSE(st.in_history());
+    live_passes(st, f, 2);
+    constexpr int kFirst = 5000, kRest = 10;  // kFirst: several 32 KiB chunks
+    Latch first_done, go_rest;
+    std::atomic<uint64_t> track{0};
+    std::thread w([&] {
+        svkt::set_thread_name("late starter");
+        for (int i = 0; i < kFirst; ++i) {
+            SVKT_ZONE("late_start", svkt::Level::Detail);
+        }
+        track.store(sd::current_track());
+        first_done.open();
+        go_rest.wait();
+        for (int i = 0; i < kRest; ++i) {
+            SVKT_ZONE("late_start", svkt::Level::Detail);
+        }
+    });
+    first_done.wait();
+    overrun_tier0("late starter filler");  // its closed chunks leave tier 0 unstreamed (Detail: not retained)
+    go_rest.open();
+    w.join();
+    // No track maintenance before the first pass: the tier-0 walk meets the thread's last chunk before its exit
+    // is observed.
+    live_passes(st, f, 40);
+    check_clean(f);
+    uint64_t received = 0, dropped = 0, msgs = 0;
+    account_src(f, track.load(), received, dropped, msgs);
+    INFO("received " << received << " dropped " << dropped);
+    CHECK(received + dropped == static_cast<uint64_t>(kFirst + kRest));
+    CHECK(dropped > 0);
+    st.stop();
+}
+
+TEST_CASE("an exited thread whose slot was reused before its exit was observed: the lost tail is reported") {
+    REQUIRE(env().ok);
+    wait_disconnected();
+    sd::Global* g = sd::G();
+    sd::Streamer st(*g);
+    st.start(0);
+    File f;
+    finish_history(st, f);
+    live_passes(st, f, 2);
+    Latch pre_done, go_rest;
+    std::atomic<uint64_t> track{0};
+    std::thread w([&] {
+        svkt::set_thread_name("reused slot writer");
+        for (int i = 0; i < 5; ++i) {
+            SVKT_ZONE("reuse_tail", svkt::Level::Detail);
+        }
+        track.store(sd::current_track());
+        pre_done.open();
+        go_rest.wait();
+        for (int i = 0; i < 10; ++i) {
+            SVKT_ZONE("reuse_tail", svkt::Level::Detail);
+        }
+    });
+    pre_done.wait();
+    const uint64_t tr = track.load();
+    live_passes(st, f, 2);  // the first records are streamed: the source has a cursor
+    go_rest.open();
+    w.join();
+    // Not observed (no track maintenance: as during a history or a full output queue): its last chunk leaves tier
+    // 0 unstreamed and its slot goes to another thread. The thread has a source, so this case needs only the final
+    // seq in its graveyard entry (exit_pending's lookup); the graveyard scan is what the next test needs.
+    overrun_tier0("reused slot filler");
+    REQUIRE(churn_threads_until_reused(tr));
+    live_passes(st, f, 40);
+    check_clean(f);
+    uint64_t received = 0, dropped = 0, msgs = 0;
+    account_src(f, tr, received, dropped, msgs);
+    INFO("received " << received << " dropped " << dropped);
+    CHECK(received == 5);
+    CHECK(dropped == 10);
+    CHECK(f.track_end_count[tr] == 1);
+    st.stop();
+}
+
+TEST_CASE("a thread never streamed whose slot was reused before its exit was observed is reported lost") {
+    REQUIRE(env().ok);
+    wait_disconnected();
+    sd::Global* g = sd::G();
+    sd::Streamer st(*g);
+    st.start(0);
+    File f;
+    finish_history(st, f);
+    live_passes(st, f, 2);
+    constexpr int kN = 3000;
+    std::atomic<uint64_t> track{0};
+    std::thread w([&] {
+        svkt::set_thread_name("unseen writer");
+        for (int i = 0; i < kN; ++i) {
+            SVKT_ZONE("unseen_zone", svkt::Level::Detail);
+        }
+        track.store(sd::current_track());
+    });
+    w.join();
+    const uint64_t tr = track.load();
+    overrun_tier0("unseen filler");  // every chunk of it leaves tier 0 unstreamed
+    // No source and no defined track: only the exit scan's graveyard step (scan_graveyard) can find it.
+    REQUIRE(churn_threads_until_reused(tr));
+    live_passes(st, f, 40);
+    check_clean(f);
+    uint64_t received = 0, dropped = 0, msgs = 0;
+    account_src(f, tr, received, dropped, msgs);
+    INFO("received " << received << " dropped " << dropped);
+    CHECK(received + dropped == static_cast<uint64_t>(kN));
+    CHECK(received == 0);
+    CHECK(f.tracks.count(tr) == 1);
+    CHECK(f.track_end_count[tr] == 1);
+    st.stop();
+}
+
+TEST_CASE("recovery of a large gap is spread over passes: the output per pump stays bounded") {
+    REQUIRE(env().ok);
+    wait_disconnected();
+    sd::Global* g = sd::G();
+    sd::Streamer st(*g);
+    st.start(0);
+    File f;
+    finish_history(st, f);
+    live_passes(st, f, 2);
+    // Normal instants, several times tier 0 (4 MiB): most of them are recycled into tier 1 (2 MiB) before the
+    // streamer runs. The writer stays alive (its records are walked as those of a running thread).
+    constexpr uint64_t kN = 200000;
+    Latch written, release;
+    std::atomic<uint64_t> track{0};
+    std::thread w([&] {
+        svkt::set_thread_name("bulk recovery writer");
+        for (uint64_t i = 0; i < kN; ++i) SVKT_INSTANT("bulk_recovery").args("i", i);
+        track.store(sd::current_track());
+        written.open();
+        release.wait();
+    });
+    written.wait();
+    const uint64_t tr = track.load();
+    constexpr size_t kHighWater = 256u << 10;
+    size_t max_out = 0;
+    int recovering_pumps = 0;
+    uint64_t received = 0, dropped = 0, msgs = 0;
+    for (int i = 0; i < 20000; ++i) {
+        const uint64_t rec0 = st.counters().records_recovered;
+        st.pump(kHighWater);
+        max_out = std::max(max_out, st.out().size());
+        recovering_pumps += st.counters().records_recovered > rec0;
+        feed(f, st.out());
+        if (i % 10 == 9) {
+            st.track_maintenance();
+            feed(f, st.out());
+        }
+        account_src(f, tr, received, dropped, msgs);
+        if (received + dropped >= kN) break;
+    }
+    release.open();
+    w.join();
+    check_clean(f);
+    MESSAGE("received " << received << " dropped " << dropped << " recovered " << st.counters().records_recovered
+                        << " max out " << max_out << " recovering pumps " << recovering_pumps);
+    CHECK(received + dropped == kN);
+    CHECK(st.counters().records_recovered > 0);
+    CHECK(max_out <= kHighWater + (512u << 10));
+    CHECK(recovering_pumps >= 2);
+    std::set<uint64_t> idx;
+    bool dup = false;
+    for (const auto& in : f.instants)
+        if (in.track == tr && f.name_of(in) == "bulk_recovery") {
+            const Arg* a = f.arg(in.args, "i");
+            REQUIRE(a);
+            dup = dup || !idx.insert(a->u).second;
+        }
+    CHECK_FALSE(dup);
+    st.stop();
+}
+
+TEST_CASE("a recovery round finishes while new chunks keep entering the tier it scans") {
+    REQUIRE(env().ok);
+    wait_disconnected();
+    sd::Global* g = sd::G();
+    sd::Streamer st(*g);
+    st.start(0);
+    File f;
+    finish_history(st, f);
+    live_passes(st, f, 2);
+    constexpr uint64_t kN = 200000;  // Normal instants, several times tier 0: a large gap with records in tier 1
+    Latch written, release;
+    std::atomic<uint64_t> track{0};
+    std::thread w([&] {
+        svkt::set_thread_name("round churn gap writer");
+        for (uint64_t i = 0; i < kN; ++i) SVKT_INSTANT("round_gap").args("i", i);
+        track.store(sd::current_track());
+        written.open();
+        release.wait();
+    });
+    written.wait();
+    const uint64_t tr = track.load();
+    // Two chunks per recovery step, while about ten chunks of Normal records enter tier 1 between two passes (this
+    // thread writes them; tier 0 is full, so each new chunk pushes an old one down).
+    st.test_recover_max_chunks = 2;
+    // Chunks that entered tier 1 since completion seq `mark` (still in its FIFO: a lower bound).
+    auto entered_tier1 = [g](uint64_t mark) {
+        sd::BulkLock lk(g->mu);
+        size_t n = 0;
+        for (uint32_t c = g->tiers[1].tail; c != sd::kNone && g->chunks[c].close_seq > mark; c = g->chunks[c].prev) ++n;
+        return n;
+    };
+    auto close_seq_now = [g] {
+        sd::BulkLock lk(g->mu);
+        return g->close_seq;
+    };
+    size_t max_entered = 0;  // per pump
+    uint64_t received = 0, dropped = 0, msgs = 0;
+    int pumps = 0;
+    uint64_t mark = close_seq_now();
+    for (; pumps < 3000; ++pumps) {
+        for (int i = 0; i < 15000; ++i) SVKT_INSTANT("round_churn");
+        // Since the previous pump (demotion runs asynchronously: whatever entered by now).
+        max_entered = std::max(max_entered, entered_tier1(mark));
+        mark = close_seq_now();
+        st.pump(1u << 20);
+        feed(f, st.out());
+        if (pumps % 10 == 9) {
+            st.track_maintenance();
+            feed(f, st.out());
+        }
+        account_src(f, tr, received, dropped, msgs);
+        if (received + dropped >= kN) break;
+    }
+    release.open();
+    w.join();
+    check_clean(f);
+    MESSAGE("received " << received << " dropped " << dropped << " after " << pumps << " pumps, recovery rounds "
+                        << st.counters().recovery_scans << ", up to " << max_entered
+                        << " chunks entered tier 1 between two pumps");
+    CHECK(max_entered > 2);           // the premise: tier 1 filled faster than a recovery step scans
+    CHECK(received + dropped == kN);  // the round finished: its gap is recovered or reported
+    CHECK(pumps < 3000);
+    st.stop();
+}
+
+namespace {
+// A thread that runs the given steps one at a time, each when the test asks for it (run(i) returns once step i
+// has finished).
+class Stepper {
+public:
+    Stepper(const char* name, std::vector<std::function<void()>> steps) : steps_(std::move(steps)) {
+        t_ = std::thread([this, name] {
+            svkt::set_thread_name(name);
+            for (int i = 0; i < static_cast<int>(steps_.size()); ++i) {
+                {
+                    std::unique_lock<std::mutex> lk(mu_);
+                    cv_.wait(lk, [&] { return next_ > i; });
+                }
+                steps_[static_cast<size_t>(i)]();
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    done_ = i;
+                }
+                cv_.notify_all();
+            }
+        });
+    }
+    ~Stepper() {
+        run(static_cast<int>(steps_.size()) - 1);
+        t_.join();
+    }
+    void run(int i) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            next_ = std::max(next_, i + 1);
+        }
+        cv_.notify_all();
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_.wait(lk, [&] { return done_ >= i; });
+    }
+
+private:
+    std::vector<std::function<void()>> steps_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    int next_ = 0, done_ = -1;
+    std::thread t_;
+};
+}  // namespace
+
+TEST_CASE("records demoted after a recovery round began are recovered when the round's open gap gets bounded") {
+    REQUIRE(env().ok);
+    wait_disconnected();
+    sd::Global* g = sd::G();
+    sd::Streamer st(*g);
+    st.start(0);
+    File f;
+    finish_history(st, f);
+    live_passes(st, f, 2);
+    constexpr uint64_t kPre = 5, kBulk = 200000, kLate = 500, kTail = 10;
+    std::atomic<uint64_t> track{0};
+    uint64_t next = 0;  // unique arg of every instant (written by the stepper thread only)
+    Stepper s("open gap writer", {[&] {
+                                      for (uint64_t i = 0; i < kPre; ++i) SVKT_INSTANT("og_pre").args("i", next++);
+                                      track.store(sd::current_track());
+                                  },
+                                  [&] {
+                                      for (uint64_t i = 0; i < kBulk; ++i) SVKT_INSTANT("og_bulk").args("i", next++);
+                                      sd::flush_current_thread();  // nothing of it stays in a writing chunk
+                                  },
+                                  [&] {
+                                      for (uint64_t i = 0; i < kLate; ++i) SVKT_INSTANT("og_late").args("i", next++);
+                                      sd::flush_current_thread();
+                                  },
+                                  [&] {
+                                      for (uint64_t i = 0; i < kTail; ++i) SVKT_INSTANT("og_tail").args("i", next++);
+                                  },
+                                  [] {}});
+    s.run(0);
+    const uint64_t tr = track.load();
+    live_passes(st, f, 2);  // the first records are streamed: the source has a cursor, its writing chunk is listed
+    // Between the writing-chunk listing and its copy: the thread fills and closes that chunk and many more, and tier
+    // 0 is overrun, so the listed chunk is gone when it is copied: an open gap (suspected loss), no later record yet.
+    struct Ctx {
+        Stepper* s;
+    } ctx{&s};
+    st.test_after_listing_arg = &ctx;
+    st.test_after_listing = [](void* p) {
+        static_cast<Ctx*>(p)->s->run(1);
+        overrun_tier0("open gap filler 1");
+    };
+    st.test_recover_max_chunks = 1;           // the recovery round takes a pass per chunk of tiers >= 1
+    constexpr size_t kHighWater = 64u << 20;  // the live walk always gets through tier 0 to the writing chunks
+    st.pump(kHighWater);
+    feed(f, st.out());
+    st.test_after_listing = nullptr;
+    // Until the round has started (with the open gap; it waits while a demotion is in flight) and recovered some.
+    const uint64_t rounds0 = st.counters().recovery_scans;
+    for (int i = 0; i < 200 && (st.counters().recovery_scans == rounds0 || st.counters().records_recovered == 0); ++i) {
+        st.pump(kHighWater);
+        feed(f, st.out());
+    }
+    REQUIRE(st.counters().recovery_scans == rounds0 + 1);
+    REQUIRE(st.counters().records_recovered > 0);
+    // During the round: more records of the thread leave tier 0 unstreamed into tier 1 (after the round scanned that
+    // tier's demotion chunk), then a live record bounds the open gap.
+    const uint64_t lost0 = g->events_lost_demote.load(), drops0 = g->chunks_dropped.load();
+    s.run(2);
+    overrun_tier0("open gap filler 2");
+    const bool late_lost = g->events_lost_demote.load() != lost0 || g->chunks_dropped.load() != drops0;
+    s.run(3);
+    const uint64_t total = kPre + kBulk + kLate + kTail;
+    uint64_t received = 0, dropped = 0, msgs = 0;
+    for (int i = 0; i < 20000; ++i) {
+        st.pump(kHighWater);
+        feed(f, st.out());
+        if (i % 10 == 9) {
+            st.track_maintenance();
+            feed(f, st.out());
+        }
+        account_src(f, tr, received, dropped, msgs);
+        if (received + dropped >= total) break;
+    }
+    check_clean(f);
+    size_t late = 0;
+    for (const auto& in : f.instants) late += in.track == tr && f.name_of(in) == "og_late";
+    INFO("received " << received << " dropped " << dropped << " late received " << late
+                     << " (lost while demoting: " << late_lost << ")");
+    CHECK(received + dropped == total);
+    if (late_lost) MESSAGE("og_late check skipped: records were lost while being demoted");
+    else CHECK(late == kLate);  // retained in tier 1: recovered, not reported lost
+    std::set<uint64_t> idx;
+    bool dup = false;
+    for (const auto& in : f.instants)
+        if (in.track == tr) {
+            const Arg* a = f.arg(in.args, "i");
+            REQUIRE(a);
+            dup = dup || !idx.insert(a->u).second;
+        }
+    CHECK_FALSE(dup);
+    st.stop();
+}
+
+TEST_CASE("a thread track defined without a source whose thread is gone from the graveyard is ended after its record") {
+    REQUIRE(env().ok);
+    wait_disconnected();
+    sd::Global* g = sd::G();
+    Latch opened, go;
+    std::atomic<uint64_t> track{0};
+    std::thread t([&] {
+        svkt::set_thread_name("evicted open zone");
+        SVKT_ZONE("evicted_oz");  // its first instrumentation: no record of it in the history
+        track.store(sd::current_track());
+        opened.open();
+        go.wait();
+    });
+    opened.wait();
+    const uint64_t tr = track.load();
+    sd::Streamer st(*g);
+    st.start(0);
+    File f;
+    finish_history(st, f);
+    REQUIRE(f.tracks.count(tr) == 1);  // defined by its OpenZone set
+    go.open();
+    t.join();  // the zone's record is written after the cut, then the thread exits
+    // Its slot goes to another thread and its graveyard entry is overwritten: unknown, no final seq.
+    REQUIRE(churn_threads_until_reused(tr));
+    for (uint32_t i = 0; i < g->grave_cap + 16; ++i)
+        std::thread([] { SVKT_INSTANT("grave_churn", svkt::Level::Detail); }).join();
+    REQUIRE_FALSE(sd::lookup_track(*g, tr).known);
+    st.track_maintenance();  // before the first live pass: exit_pending finds no source for the track
+    feed(f, st.out());
+    live_passes(st, f, 30);
+    check_clean(f);
+    // The zone's record usually does not arrive: each of the ~300 threads above took a chunk, which pushes the
+    // thread's chunk out of tier 0 before the walk, and a thread with neither a cursor (no record seen) nor a final
+    // seq (evicted) cannot have that loss detected - the design limit of an evicted thread. What must hold: one
+    // TrackEnd, after anything of the track (check_clean).
+    size_t zones = 0;
+    for (const auto& z : f.zones) zones += z.track == tr && f.name_of(z) == "evicted_oz";
+    CHECK(zones <= 1);
+    REQUIRE(f.track_end_count[tr] == 1);
+    CHECK(f.track_end.at(tr) == 0);  // ended at an unknown time
+    st.stop();
+}
+
+TEST_CASE("a thread track defined without a source whose thread recorded nothing is ended once, at its exit") {
+    REQUIRE(env().ok);
+    wait_disconnected();
+    sd::Global* g = sd::G();
+    static constinit svkt::SourceLoc never_ended{"never_ended_zone", "f", "test_server.cpp", 1, 0, svkt::Level::Normal};
+    Latch opened, go;
+    std::atomic<uint64_t> track{0};
+    std::thread t([&] {
+        svkt::set_thread_name("open zone, no record");
+        sd::ZoneState z;
+        sd::zone_begin(z, never_ended);  // never ended: the thread exits without any record (final seq 0)
+        track.store(sd::current_track());
+        opened.open();
+        go.wait();
+    });
+    opened.wait();
+    const uint64_t tr = track.load();
+    sd::Streamer st(*g);
+    st.start(0);
+    File f;
+    finish_history(st, f);
+    REQUIRE(f.tracks.count(tr) == 1);  // defined by its OpenZone set
+    go.open();
+    t.join();
+    const sd::TrackInfo ti = sd::lookup_track(*g, tr);
+    REQUIRE(ti.final_known);
+    REQUIRE(ti.final_seq == 0);
+    st.track_maintenance();  // exit_pending finds no source for the track
+    feed(f, st.out());
+    live_passes(st, f, 30);
+    check_clean(f);
+    REQUIRE(f.track_end_count[tr] == 1);
+    CHECK(f.track_end.at(tr) == ti.t_end);
+    st.stop();
+}
+
+TEST_CASE("connect history: a thread known only from an open zone that ends after the cut is ended after it") {
+    REQUIRE(env().ok);
+    wait_disconnected();
+    sd::Global* g = sd::G();
+    Latch opened, go;
+    std::atomic<uint64_t> track{0};
+    std::thread t([&] {
+        svkt::set_thread_name("open zone only");
+        SVKT_ZONE("oz_only");  // its first instrumentation: no record of it in the history
+        track.store(sd::current_track());
+        opened.open();
+        go.wait();
+    });
+    opened.wait();
+    const uint64_t tr = track.load();
+    sd::Streamer st(*g);
+    st.start(0);
+    File f;
+    finish_history(st, f);
+    REQUIRE(f.tracks.count(tr) == 1);  // defined by its OpenZone set
+    go.open();
+    t.join();                // the zone's record is written after the cut, then the thread exits
+    st.track_maintenance();  // before the first live pass (as after a history that took more than a second)
+    feed(f, st.out());
+    live_passes(st, f, 30);
+    check_clean(f);
+    size_t zones = 0;
+    for (const auto& z : f.zones) zones += z.track == tr && f.name_of(z) == "oz_only";
+    CHECK(zones == 1);
+    CHECK(f.track_end_count[tr] == 1);
+    st.stop();
+}
+
+TEST_CASE("an exit observed while the history is sent keeps its final seq when the graveyard overflows") {
+    REQUIRE(env().ok);
+    wait_disconnected();
+    sd::Global* g = sd::G();
+    sd::Streamer st(*g);
+    st.start(0);  // history not sent yet
+    constexpr int kN = 3000;
+    std::atomic<uint64_t> track{0};
+    std::thread w([&] {
+        svkt::set_thread_name("exit during history");
+        for (int i = 0; i < kN; ++i) {
+            SVKT_ZONE("hist_exit_zone", svkt::Level::Detail);
+        }
+        track.store(sd::current_track());
+    });
+    w.join();
+    const uint64_t tr = track.load();
+    REQUIRE(st.in_history());
+    st.observe_exits();                    // what the server does while track maintenance waits for the history
+    overrun_tier0("history exit filler");  // every chunk of it leaves tier 0 unstreamed
+    REQUIRE(churn_threads_until_reused(tr));
+    // Its graveyard entry is overwritten: neither the graveyard scan nor a lookup knows the thread any more.
+    for (uint32_t i = 0; i < g->grave_cap + 16; ++i)
+        std::thread([] { SVKT_INSTANT("grave_churn", svkt::Level::Detail); }).join();
+    CHECK_FALSE(sd::lookup_track(*g, tr).known);
+    File f;
+    finish_history(st, f);
+    live_passes(st, f, 40);
+    check_clean(f);
+    uint64_t received = 0, dropped = 0, msgs = 0;
+    account_src(f, tr, received, dropped, msgs);
+    INFO("received " << received << " dropped " << dropped);
+    CHECK(received == 0);
+    CHECK(dropped == static_cast<uint64_t>(kN));
+    CHECK(f.track_end_count[tr] == 1);
+    st.stop();
 }
 
 TEST_CASE("an inconclusive open-zone read keeps the previous OpenZone set") {

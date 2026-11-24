@@ -313,8 +313,10 @@ Memory model (similar to Perfetto's shared-memory buffer / LTTng sub-buffers):
   (their threads do not exist there); the child records nothing.
   Slot reuse (as implemented): never-used slots are taken first; exited slots are
   reused in FIFO order afterwards, and on reuse the old slot's metadata (track id,
-  name, tid) moves to a graveyard ring of `4 × max_threads` (min 256) entries so
-  records still in the tiers keep resolving their names. Thread track id =
+  name, tid, final `seq`) moves to a graveyard ring of `4 × max_threads` (min 256)
+  entries so records still in the tiers keep resolving their names, and the streamer
+  still learns where the thread's records end (1.7 "Exited threads"; a burial counter
+  lets it read the entries added since its last scan). Thread track id =
   `(generation << 20) | slot` (never reused). Fiber track id = `bit62 | async << 61 |
   (id mod 2^39) << 22 | fiber-table slot`, where slot `2^22-1` means "no table entry"
   (untracked fiber); `max_fibers` is clamped to `2^22-2`; fiber ids wrap after 2^39
@@ -795,8 +797,10 @@ exports so they never stall streaming.
   need, only this cost bound.)
 * On connect: Hello, SystemInfo, clock log, HistoryBegin, TierCoverage, then all chunks of
   tier N-1 … 0 plus every thread's current (partial) chunk — each pinned, copied
-  (up to `committed`), unpinned — open zones, HistoryEnd. It remembers, per thread,
-  the last sent `seq`, and per chunk how far it has been streamed.
+  (up to `committed`), unpinned — open zones, TrackEnd for the tracks not alive at the
+  snapshot (a thread that exits after the cut is ended live, after its records),
+  HistoryEnd. It remembers, per thread, the last sent `seq`, and per chunk how far it
+  has been streamed.
 * Live loop every `stream_interval_ms`: reads newly committed bytes of current
   chunks and chunks closed since the last pass (FIFO completion sequence). Per
   thread, records with `seq` ≤ cursor are skipped. If a chunk was recycled before it
@@ -813,19 +817,32 @@ exports so they never stall streaming.
   changed — including an **empty set** (an `Events` message without records) when a
   track has no open zone left, so a lost or filtered Zone record cannot leave a
   stale running zone in the viewer. 1 Hz: track maintenance (TrackDef re-sent on
-  rename, TrackEnd + forget for ended threads/fibers).
+  rename, TrackEnd + forget for ended threads/fibers, thread exits observed).
 * History on connect is a full `take_snapshot()` (a copy of all retained data, up to
   the pool size, freed progressively while it is sent; on POSIX the snapshot's chunk
   buffers are mapped from the OS and unmapped when freed, because glibc would keep
   freed 32 KiB blocks in its arenas and every save / history would leave the process
   that much more resident memory — `malloc_trim` is not used, it holds the arena
   locks for milliseconds and would stall application `malloc`s); the live cursor per source
-  thread starts after the highest snapshot `seq`. Live passes walk the writing
-  chunks and the tier-0 chunks closed since the last pass; gaps are recovered from
-  D1/F1/D2/… (records demoted meanwhile) and only true losses become `Dropped`
-  (t_from/t_to = end times of the records bracketing the gap).
-* **Exited threads**: once per second (track maintenance; pool-lock batches that end
-  early when an application thread waits) the streamer notes threads that exited
+  thread starts after the highest snapshot `seq`; a thread attached after the cut starts
+  at `seq` 0, also when it has already exited when its first record is streamed. Live
+  passes walk the writing chunks and the tier-0 chunks closed since the last pass; gaps
+  are recovered from D1/F1/D2/… (records demoted meanwhile) and only true losses become
+  `Dropped` (t_from/t_to = end times of the records bracketing the gap). Recovery runs
+  in resumable rounds: each pass scans at most ~4 MiB of lower-tier chunks and adds at
+  most half the pass's output allowance, then the next pass continues where it stopped
+  (still in data-flow order, so a record that moves to the next tier during the round is
+  still seen), so a large gap never pushes the queued output past its bound. A tier's
+  scan covers the chunks closed into it before the round reached it (later ones only
+  hold records the round saw in a lower tier), so a round ends however fast the tiers
+  fill meanwhile. Before that cut the round passes the tier's mutex (acquire, release;
+  never parking, like a snapshot's barrier), so a demotion that took a chunk of the lower
+  tier before the round could scan it has appended all of that chunk's records first. A gap that was open (end unknown) when its round began and was bounded
+  by a later record during the round keeps the unrecovered rest of its range for the
+  next round: records may have left tier 0 into a tier the round had already scanned.
+* **Exited threads**: once per second (track maintenance, or the exit scan alone while
+  maintenance waits for a history to be sent or the output queue to drain; pool-lock
+  batches that end early when an application thread waits) the streamer notes threads that exited
   since the connection started and reads their final `seq` (race-free: the owner's
   last write happens before its slot is marked exited under the pool lock, by the owner
   itself or, when the lock was busy at its exit, by the next holder after the
@@ -834,9 +851,14 @@ exports so they never stall streaming.
   history cut preceded the connection (its records are in the history): `t_exit` is
   sampled in the hold that marks the slot exited, also after a hand-off. After the
   next complete tier-0 walk, the gap between the stream cursor and that final `seq`
-  is recovered from the lower tiers or reported as `Dropped`, and only then is
-  `TrackEnd` sent, so it follows the thread's last records. If the thread's slot was
-  reused before the exit was observed, only what the lower tiers still hold can be
+  is recovered from the lower tiers or reported as `Dropped`, and only then (exit
+  resolved, no gap of the thread left to recover) is `TrackEnd` sent, so it follows
+  the thread's last records (also for a thread none of whose records was streamed yet,
+  e.g. one defined only by its OpenZone set at the history end). If the thread's slot was reused before the exit was
+  observed, the final `seq` comes from the graveyard (1.2): the scan also reads the
+  entries buried since its previous run, which covers a thread never streamed in this
+  connection too. Only a thread already evicted from the graveyard (`4 × max_threads`
+  burials) has no final `seq`: then only what the lower tiers still hold can be
   recovered.
 * Handles Ping (Pong), SaveRequest (forward to save worker; producer-generated
   name, exclusive create, quota, rate limit), SetStreamLevel (connection-scoped

@@ -55,7 +55,12 @@ void Streamer::stop() noexcept {
     release(srcs_);
     release(open_sent_);
     release(exit_seen_);
+    release(exit_done_);
     release(exit_cand_);
+    release(rec_.seen);
+    release(rec_.seen_chunks);
+    rec_.active = false;
+    grave_seen_ = 0;
     pending_exits_ = 0;
     enc_.reset();
     enc_.out().clear();
@@ -87,6 +92,8 @@ void Streamer::start(uint64_t caps) {
         // (both are sampled under the pool lock: t_create in attach_slow, t_exit also when the exit was handed
         // off, drain_exits_locked).
         hist_start_ticks_ = now();
+        // Threads buried later had their slot reused after the cut (an exit before it is skipped by t_exit).
+        grave_seen_ = g_.grave_total;
         // The newest tier-0 chunk at this point is where the live passes continue (list_tier0_new); without
         // this anchor the first passes would walk the whole tier-0 FIFO under the pool lock to skip the chunks
         // the snapshot covers - on every pass while no new chunk closes.
@@ -98,6 +105,7 @@ void Streamer::start(uint64_t caps) {
     }
     t0_cursor_ = hist_ck_;
     take_snapshot(snap_);
+    if (test_after_snapshot) test_after_snapshot(test_after_snapshot_arg);
     enc_.preload_fibers(snap_);  // fiber metadata of the history (DESIGN 1.8)
 
     enc_.hello(caps);
@@ -175,9 +183,13 @@ void Streamer::finish_history() {
         open_sent_[oz[i].track].assign(oz.begin() + static_cast<ptrdiff_t>(i), oz.begin() + static_cast<ptrdiff_t>(j));
         i = j;
     }
+    // Tracks not alive at the snapshot (PROTOCOL 4). A thread's TrackDef reflects the time it was encoded: one that
+    // exited after the cut (t_exit later than hist_start_ticks_, both sampled under the pool lock) still has live
+    // records to come, so its TrackEnd waits for track maintenance (after them).
     std::vector<std::pair<uint64_t, uint64_t>> ended;
     for (const auto& kv : enc_.tracks())
-        if (kv.second.ended) ended.push_back({kv.first, kv.second.t_end});
+        if (kv.second.ended && (is_fiber_track(kv.first) || kv.second.t_end <= hist_start_ticks_))
+            ended.push_back({kv.first, kv.second.t_end});
     for (const auto& e : ended) {
         enc_.track_end(e.first, e.second);
         enc_.forget_track(e.first);
@@ -240,49 +252,88 @@ bool Streamer::list_tier0_new(std::vector<LRef>& out, size_t max) {
     return cur != kNone;  // more entries may follow
 }
 
-void Streamer::list_fifo_after(uint32_t tier, uint64_t after, std::vector<LRef>& out) {
+bool Streamer::list_fifo_range(uint32_t tier, const LRef& from, uint64_t after, uint64_t until, size_t max,
+                               std::vector<LRef>& out, LRef& skip) {
     out.clear();
-    out.reserve(g_.nchunks);
-    // FIFO order == completion order: walk back from the newest end, in batches so the pool lock is never held
-    // for long. Between batches the walk continues before the last listed chunk if it is still in this FIFO;
-    // otherwise it was recycled, which happens oldest first, so everything older is gone as well.
-    bool first = true;
+    out.reserve(max);
+    skip = from;
+    // FIFO order == completion order: walk forward after `from` if it is still in this FIFO; otherwise it was
+    // recycled, which happens oldest first, so the walk restarts at the head (the close_seq filter skips what was
+    // handled). In batches so the pool lock is never held for long; between batches the walk continues after the
+    // last entry visited in the same way.
+    LRef last = from;
     for (;;) {
-        bool done = false;
         BulkLock lk(g_.mu);
-        uint32_t cur = kNone;
-        if (first) {
-            cur = g_.tiers[tier].tail;
-            first = false;
-        } else {
-            const LRef& last = out.back();
-            const ChunkHdr& lc = g_.chunks[last.idx];
-            if (lc.generation.load(std::memory_order_relaxed) == last.gen &&
-                lc.state.load(std::memory_order_relaxed) == ChunkState::Closed && lc.tier == tier)
-                cur = lc.prev;
+        uint32_t cur = g_.tiers[tier].head;
+        if (last.idx != kNone) {
+            const ChunkHdr& a = g_.chunks[last.idx];
+            if (a.generation.load(std::memory_order_relaxed) == last.gen &&
+                a.state.load(std::memory_order_relaxed) == ChunkState::Closed && a.tier == tier)
+                cur = a.next;
         }
-        for (int n = 0; n < kListBatch && cur != kNone && out.size() < g_.nchunks; ++n) {
+        const uint64_t lo = out.empty() ? after : out.back().close_seq;
+        for (int n = 0; n < kListBatch; ++n) {
+            if (cur == kNone) return true;
             const ChunkHdr& c = g_.chunks[cur];
-            if (c.close_seq <= after) {
-                done = true;
-                break;
+            if (c.close_seq > until) return true;  // closed after the range (FIFO order: so is the rest)
+            const LRef r{cur, c.generation.load(std::memory_order_relaxed),
+                         c.owner_track.load(std::memory_order_relaxed), c.close_seq};
+            if (c.close_seq > lo) {
+                if (out.size() >= max) return false;
+                out.push_back(r);
+            } else if (out.empty()) {
+                skip = r;  // handled already: the next call may start after it
             }
-            out.push_back({cur, c.generation.load(std::memory_order_relaxed),
-                           c.owner_track.load(std::memory_order_relaxed), c.close_seq});
+            last = r;
+            cur = c.next;
+            if (g_.mu.app_waiting()) break;
+        }
+    }
+}
+
+bool Streamer::tier_start(uint32_t tier, LRef& demo, uint64_t& until) {
+    // Barrier (as in take_snapshot): a demotion into this tier holds its mutex from taking its source chunk out of
+    // the tier below until every qualifying record is appended here, so a chunk taken before the scan of that tier
+    // finished (and therefore not scanned there) has all its records in this tier's demotion chunk or FIFO after
+    // it. Acquired without ever parking (R1; application threads only try tier mutexes) and released at once:
+    // demotions that start later take chunks the scan of the lower tier has seen.
+    polite_lock(g_.tiers[tier].mu);
+    g_.tiers[tier].mu.unlock();
+    BulkLock lk(g_.mu);
+    // Every chunk of the tier's FIFO now has close_seq <= until; chunks closed into it later hold records that
+    // were in a lower tier (already scanned) or in its demotion chunk (scanned now) when this round got here.
+    until = g_.close_seq;
+    const uint32_t c = g_.tiers[tier].demo;
+    if (c == kNone) return false;
+    demo = {c, g_.chunks[c].generation.load(std::memory_order_relaxed), 0, 0};
+    return true;
+}
+
+Streamer::LRef Streamer::fifo_start(uint32_t tier, uint64_t after) {
+    // Walks back from the newest end to the newest chunk closed at or before `after` (completion order), in
+    // batches; between batches the walk continues before the last entry visited if it is still in this FIFO,
+    // otherwise that entry was recycled, which happens oldest first, so the walk may as well start at the head.
+    LRef last{kNone, 0, 0, 0};
+    for (bool first = true;; first = false) {
+        BulkLock lk(g_.mu);
+        uint32_t cur = g_.tiers[tier].tail;
+        if (!first) {
+            const ChunkHdr& a = g_.chunks[last.idx];
+            if (a.generation.load(std::memory_order_relaxed) != last.gen ||
+                a.state.load(std::memory_order_relaxed) != ChunkState::Closed || a.tier != tier)
+                return LRef{kNone, 0, 0, 0};
+            cur = a.prev;
+        }
+        for (int n = 0; n < kListBatch; ++n) {
+            if (cur == kNone) return LRef{kNone, 0, 0, 0};  // every chunk is newer: start at the head
+            const ChunkHdr& c = g_.chunks[cur];
+            last = LRef{cur, c.generation.load(std::memory_order_relaxed),
+                        c.owner_track.load(std::memory_order_relaxed), c.close_seq};
+            if (c.close_seq <= after) return last;
             cur = c.prev;
             if (g_.mu.app_waiting()) break;
         }
-        if (done || cur == kNone || out.empty() || out.size() >= g_.nchunks) break;
     }
-    std::reverse(out.begin(), out.end());
-}
-
-bool Streamer::demo_ref(uint32_t tier, LRef& out) {
-    BulkLock lk(g_.mu);
-    const uint32_t c = g_.tiers[tier].demo;
-    if (c == kNone) return false;
-    out = {c, g_.chunks[c].generation.load(std::memory_order_relaxed), 0, 0};
-    return true;
 }
 
 bool Streamer::demotion_in_flight() {
@@ -304,11 +355,14 @@ Streamer::Src& Streamer::source(uint64_t src) {
     if (ins.second) {
         // First record of a source in this connection. If the thread started after the history
         // snapshot, all of its records belong to the live stream: seq 1 is the baseline, so even
-        // its first records are reported if they were lost. Otherwise (its retained records were
-        // all discarded before we connected, or it is an ended thread seen again) the first
-        // record seen sets the cursor.
+        // its first records are reported if they were lost - also when it has exited meanwhile (its
+        // first chunks may have left tier 0 before the walk reached its last one). A source is
+        // never seen again once dropped: that happens only after its exit was resolved, i.e. after
+        // a complete tier-0 walk that followed the exit, and recovery only emits for kept sources.
+        // Otherwise (started before the snapshot; its retained records were all discarded before we
+        // connected, or none existed) the first record seen sets the cursor.
         TrackInfo ti = lookup_track(g_, src);
-        if (ti.known && !ti.ended && ti.t_create >= hist_start_ticks_) {
+        if (ti.known && ti.t_create >= hist_start_ticks_) {
             s.baseline = true;
             s.cursor = kSeqMod;  // seq 0: nothing recorded yet
             s.last_t = ti.t_create;
@@ -362,6 +416,11 @@ void Streamer::on_exit_observed(Src& s, bool final_known, uint64_t final_seq40, 
     ++pending_exits_;
 }
 
+void Streamer::observe_exits() {
+    if (!active_) return;
+    scan_exits();
+}
+
 void Streamer::scan_exits() {
     uint32_t lim = 0;
     {
@@ -369,7 +428,10 @@ void Streamer::scan_exits() {
         lim = std::min(g_.next_unused, g_.max_threads);
     }
     if (exit_seen_.size() < lim) exit_seen_.resize(lim, 0);
+    if (exit_done_.size() < lim) exit_done_.resize(lim, 0);
     exit_cand_.reserve(kListBatch);
+    // Threads whose slot was reused since the last scan first (they exited before their slot's current thread).
+    scan_graveyard();
     for (uint32_t i = 0; i < lim;) {
         exit_cand_.clear();
         {
@@ -396,25 +458,74 @@ void Streamer::scan_exits() {
                 }
             }
         }
-        for (const ExitCand& c : exit_cand_) {
-            auto it = srcs_.find(c.track);
-            if (it == srcs_.end()) {
-                // Never seen in this connection. If it started after the history snapshot, every record of it
-                // belongs to the live stream (seq 0 baseline, as source() does for running threads); otherwise its
-                // first records cannot be told from records discarded before the connection.
-                if (c.t_create < hist_start_ticks_) continue;
-                if (c.seq40 == 0) continue;  // recorded nothing
-                Src& s = srcs_[c.track];
-                s.baseline = true;
-                s.cursor = kSeqMod;
-                s.last_t = c.t_create;
-                s.ck = hist_ck_;
-                on_exit_observed(s, true, c.seq40, c.t_exit);
-            } else {
-                on_exit_observed(it->second, true, c.seq40, c.t_exit);
-            }
-        }
+        observe_exit_cands();
     }
+}
+
+void Streamer::scan_graveyard() {
+    // Burials since the last scan (Global::grave_total counts them; entry n is grave[n % grave_cap] until it is
+    // overwritten cap burials later). More than grave_cap burials between two scans lose the oldest ones.
+    for (;;) {
+        exit_cand_.clear();
+        {
+            BulkLock lk(g_.mu);
+            const uint64_t total = g_.grave_total;
+            if (total - grave_seen_ > g_.grave_cap) grave_seen_ = total - g_.grave_cap;
+            for (int n = 0; n < kListBatch && grave_seen_ < total; ++n) {
+                const GraveEntry& e = g_.grave[grave_seen_ % g_.grave_cap];
+                ++grave_seen_;
+                if (e.t_exit <= hist_start_ticks_) continue;  // exited before the connection (see below)
+                exit_cand_.push_back(ExitCand{static_cast<uint32_t>(e.track & (kMaxThreadsLimit - 1)), e.track,
+                                              e.final_seq, e.t_create, e.t_exit});
+                if (g_.mu.app_waiting()) break;
+            }
+            if (exit_cand_.empty() && grave_seen_ >= total) break;
+        }
+        observe_exit_cands();
+    }
+}
+
+void Streamer::observe_exit_cands() {
+    for (const ExitCand& c : exit_cand_) {
+        auto it = srcs_.find(c.track);
+        if (it != srcs_.end()) {
+            on_exit_observed(it->second, true, c.seq40, c.t_exit);
+            continue;
+        }
+        // Its source was dropped after its exit was resolved (a graveyard entry of an exit the slot scan had
+        // observed, or one observed through exit_pending): handled already.
+        if (c.slot < exit_done_.size() && exit_done_[c.slot] >= c.track) continue;
+        if (c.seq40 == 0) continue;  // recorded nothing
+        // Never seen in this connection: its records still in tier 0 come with the next walks, and the exit waits
+        // for them like any other.
+        on_exit_observed(exit_source(c.track, true, c.t_create), true, c.seq40, c.t_exit);
+    }
+}
+
+Streamer::Src& Streamer::exit_source(uint64_t track, bool known, uint64_t t_create) {
+    Src& s = srcs_[track];
+    cache_src_ptr_ = nullptr;  // (rehash)
+    // Started after the history snapshot: every record of it belongs to the live stream (seq 0 baseline, as
+    // source() does). Otherwise its first records cannot be told from records discarded before the connection:
+    // the first record seen sets the cursor (resolve_exits skips the exit of a source without one).
+    if (known && t_create >= hist_start_ticks_) {
+        s.baseline = true;
+        s.cursor = kSeqMod;
+        s.last_t = t_create;
+        s.ck = hist_ck_;
+    }
+    return s;
+}
+
+Streamer::SrcMap::iterator Streamer::erase_src(SrcMap::iterator it) {
+    const uint64_t track = it->first;
+    if (!is_fiber_track(track)) {
+        const uint32_t slot = static_cast<uint32_t>(track & (kMaxThreadsLimit - 1));
+        if (slot >= exit_done_.size()) exit_done_.resize(slot + 1, 0);
+        exit_done_[slot] = std::max(exit_done_[slot], track);
+    }
+    cache_src_ptr_ = nullptr;
+    return srcs_.erase(it);
 }
 
 void Streamer::resolve_exits() {
@@ -440,20 +551,35 @@ void Streamer::resolve_exits() {
     }
 }
 
-// True if the cursor of `src` (an ended source thread) must be kept: its exit is not resolved yet.
-bool Streamer::exit_pending(uint64_t src, uint64_t t_end) {
+// True if the cursor of `src` (an ended source thread) must be kept: its exit is not resolved yet, or a gap of it
+// (such as the one at its end) still waits for recovery - its TrackEnd follows the recovered records.
+bool Streamer::exit_pending(uint64_t src, const TrackInfo& now) {
     auto it = srcs_.find(src);
-    if (it == srcs_.end()) return false;
+    if (it == srcs_.end()) {
+        // A thread track defined before any record of it was streamed (by its OpenZone set at the end of the
+        // history) whose thread ended after the cut: its records may still be on their way through tier 0, so its
+        // TrackEnd waits for the next complete walk like any other exit.
+        if (is_fiber_track(src)) return false;
+        const uint64_t t_end = now.known ? now.t_end : ~0ull;
+        if (t_end <= hist_start_ticks_) return false;
+        const uint32_t slot = static_cast<uint32_t>(src & (kMaxThreadsLimit - 1));
+        if (slot < exit_done_.size() && exit_done_[slot] >= src) return false;  // its exit was handled
+        on_exit_observed(exit_source(src, now.known, now.t_create), now.known && now.final_known, now.final_seq, t_end);
+        return true;
+    }
     Src& s = it->second;
     if (s.exit == ExitState::None) {
-        // Not observed in the thread table (slot reused meanwhile, or the exit preceded the connection).
+        // Not observed by the exit scan yet (the exit happened since, or the slot was reused and the graveyard
+        // entry not scanned yet), or the exit preceded the connection. The final seq comes from the thread table
+        // or the graveyard; only an unknown track (evicted from the graveyard) has none.
+        const uint64_t t_end = now.known ? now.t_end : ~0ull;
         if (t_end <= hist_start_ticks_) {
             s.exit = ExitState::Resolved;
-            return false;
+            return !s.gaps.empty();
         }
-        on_exit_observed(s, false, 0, t_end);
+        on_exit_observed(s, now.known && now.final_known, now.final_seq, t_end);
     }
-    return s.exit == ExitState::Pending;
+    return s.exit == ExitState::Pending || !s.gaps.empty();
 }
 
 uint64_t Streamer::ext_seq(const Src& s, uint64_t seq40) {
@@ -531,6 +657,7 @@ void Streamer::live_pass(size_t high_water) {
     ++c_.live_passes;
     const uint64_t ck = t0_cursor_;
     list_writing(wl_);  // before tier 0 (see header)
+    if (test_after_listing) test_after_listing(test_after_listing_arg);
     if (process_tier0(high_water, ck)) {
         // Every record of a thread whose exit was observed before this pass has been streamed now, or was
         // recycled out of tier 0 (its exiting thread closed its last chunk before it was marked Exited).
@@ -541,8 +668,12 @@ void Streamer::live_pass(size_t high_water) {
         }
     }
     enc_.flush();
-    if (gap_count_) {
-        recover();
+    if (gap_count_ || rec_.active) {
+        // Its own allowance on top of the live output, so neither starves the other. One pass's output stays near
+        // 1.5 x high_water: each part checks its limit before every chunk, so each may exceed it by the encoded
+        // records of one chunk (plus the definitions they need), and a round that ends adds its Dropped messages
+        // (one per gap).
+        recover(enc_.out().size() + enc_.pending_bytes() + high_water / 2);
         enc_.flush();
     }
 }
@@ -551,10 +682,9 @@ void Streamer::live_pass(size_t high_water) {
 // Recovery of records demoted before they were streamed
 // ---------------------------------------------------------------------------------------
 
-void Streamer::scan_for_gaps(const LRef& r, std::unordered_set<uint64_t>& seen_chunks,
-                             std::unordered_set<SeenKey, SeenKeyHash>& seen) {
+void Streamer::scan_for_gaps(const LRef& r) {
     const uint64_t key = (static_cast<uint64_t>(r.gen) << 32) | r.idx;
-    if (!seen_chunks.insert(key).second) return;
+    if (!rec_.seen_chunks.insert(key).second) return;
     ChunkInfo info;
     const uint32_t n = copy_chunk(g_, ChunkRef{r.idx, r.gen}, 0, buf_.data(), &info);
     if (n == kNone) return;  // recycled meanwhile: its records moved on to the next tier (scanned later)
@@ -566,8 +696,8 @@ void Streamer::scan_for_gaps(const LRef& r, std::unordered_set<uint64_t>& seen_c
         if (it == srcs_.end() || it->second.gaps.empty()) continue;
         const uint64_t seq = unwrap_seq(it->second.cursor, v.seq);
         for (Gap& gp : it->second.gaps) {
-            if (gp.pass >= pass_ || seq < gp.lo || seq > gp.hi) continue;
-            if (!seen.insert({v.src, seq}).second) break;  // seen in another chunk of this scan
+            if (gp.pass >= rec_.pass || seq < gp.lo || seq > gp.hi) continue;
+            if (!rec_.seen.insert({v.src, seq}).second) break;  // seen in another chunk of this round
             ++gp.found;
             if (seq > gp.max_found) {
                 gp.max_found = seq;
@@ -580,47 +710,119 @@ void Streamer::scan_for_gaps(const LRef& r, std::unordered_set<uint64_t>& seen_c
     }
 }
 
-void Streamer::recover() {
-    bool any = false;
-    uint64_t ck_min = ~0ull;
-    for (const auto& kv : srcs_)
-        for (const Gap& gp : kv.second.gaps)
-            if (gp.pass < pass_) {
-                any = true;
-                ck_min = std::min(ck_min, gp.ck);
+void Streamer::recover(size_t budget) {
+    if (!rec_.active) {
+        bool any = false;
+        uint64_t ck_min = ~0ull;
+        for (const auto& kv : srcs_)
+            for (const Gap& gp : kv.second.gaps)
+                if (gp.pass < pass_) {
+                    any = true;
+                    ck_min = std::min(ck_min, gp.ck);
+                }
+        if (!any) return;
+        // A recycler copies a chunk's qualifying records outside the pool lock; wait (a few passes at
+        // most) until no chunk is mid-demotion so those records are visible to the scan.
+        if (demotion_in_flight() && recovery_postponed_ < 50) {
+            ++recovery_postponed_;
+            return;
+        }
+        recovery_postponed_ = 0;
+        ++c_.recovery_scans;
+        for (auto& kv : srcs_)
+            for (Gap& gp : kv.second.gaps)
+                if (gp.pass < pass_) gp.open_in_round = gp.hi == ~0ull;
+        rec_.active = true;
+        rec_.pass = pass_;
+        rec_.ck = ck_min;
+        rec_.tier = 1;
+        rec_.demo_done = false;
+        rec_.after = ck_min;
+        rec_.seen.clear();
+        rec_.seen_chunks.clear();
+    }
+
+    // Data-flow order (D1, F1, D2, F2, ...): a record moving forward while we scan is seen at least once
+    // (duplicates are removed with rec_.seen). This holds across passes too: the gaps' records left tier 0 before
+    // the round began (no demotion in flight), records only move to higher tiers, a tier's FIFO is resumed after
+    // the last chunk scanned (completion order; a chunk not scanned yet was either listed again or recycled into
+    // the next tier), and a lower tier is never scanned again.
+    const uint32_t max_chunks = test_recover_max_chunks
+                                    ? test_recover_max_chunks
+                                    : std::max<uint32_t>(16, (4u << 20) / g_.chunk_size);  // per call
+    uint32_t chunks = 0;
+    auto exhausted = [&] {
+        return chunks > 0 && (chunks >= max_chunks || enc_.out().size() + enc_.pending_bytes() >= budget);
+    };
+    while (rec_.tier < g_.ntiers) {
+        if (!rec_.demo_done) {
+            if (exhausted()) return;
+            LRef d;
+            if (tier_start(rec_.tier, d, rec_.until)) scan_for_gaps(d);
+            ++chunks;
+            rec_.demo_done = true;
+            rec_.after = rec_.ck;
+            rec_.from = fifo_start(rec_.tier, rec_.ck);  // (not from the head: skips the chunks older than ck)
+        }
+        // The tier's FIFO from the oldest chunk closed after ck up to `until`: a bounded range however fast the
+        // tier fills meanwhile, so the round always gets through it.
+        for (;;) {
+            if (exhausted()) return;
+            LRef skip;
+            const bool end =
+                list_fifo_range(rec_.tier, rec_.from, rec_.after, rec_.until, max_chunks - chunks, rl_, skip);
+            rec_.from = skip;
+            for (const LRef& r : rl_) {
+                if (exhausted()) return;
+                scan_for_gaps(r);
+                ++chunks;
+                rec_.from = r;
+                rec_.after = r.close_seq;
             }
-    if (!any) return;
-    // A recycler copies a chunk's qualifying records outside the pool lock; wait (a few passes at
-    // most) until no chunk is mid-demotion so those records are visible to the scan.
-    if (demotion_in_flight() && recovery_postponed_ < 50) {
-        ++recovery_postponed_;
-        return;
+            if (end) break;
+        }
+        ++rec_.tier;
+        rec_.demo_done = false;
     }
-    recovery_postponed_ = 0;
-    ++c_.recovery_scans;
+    finish_recovery();
+}
 
-    std::unordered_set<SeenKey, SeenKeyHash> seen;
-    std::unordered_set<uint64_t> seen_chunks;
-    // Data-flow order (D1, F1, D2, F2, ...): a record moving forward while we scan is seen at
-    // least once (duplicates are removed with `seen`).
-    for (uint32_t k = 1; k < g_.ntiers; ++k) {
-        LRef d;
-        if (demo_ref(k, d)) scan_for_gaps(d, seen_chunks, seen);
-        list_fifo_after(k, ck_min, rl_);
-        for (const LRef& r : rl_) scan_for_gaps(r, seen_chunks, seen);
-    }
-
+void Streamer::finish_recovery() {
+    rec_.active = false;
+    release(rec_.seen);
+    release(rec_.seen_chunks);
     for (auto& kv : srcs_) {
         Src& s = kv.second;
         auto& gaps = s.gaps;
+        Gap rest{};
+        bool requeue = false;
         for (size_t i = 0; i < gaps.size();) {
             Gap& gp = gaps[i];
-            if (gp.pass >= pass_) {
+            if (gp.pass >= rec_.pass) {
                 ++i;
                 continue;
             }
             uint64_t lost = 0, t_to = gp.t_to;
-            if (gp.hi == ~0ull) {
+            if (gp.open_in_round && gp.hi != ~0ull) {
+                // Open when the round began, bounded by a later record meanwhile: the range above what was found
+                // may hold records that left tier 0 after the round had scanned the tier they went to. Accounted
+                // like an open gap up to max_found; the rest becomes a gap of the next round.
+                if (gp.found) {
+                    lost = (gp.max_found - gp.lo + 1) - gp.found;
+                    t_to = gp.t_max_found;
+                }
+                const uint64_t lo = gp.found ? gp.max_found + 1 : gp.lo;
+                if (lo <= gp.hi) {
+                    rest = Gap{};
+                    rest.lo = lo;
+                    rest.hi = gp.hi;
+                    rest.t_from = gp.found ? gp.t_max_found : gp.t_from;
+                    rest.t_to = gp.t_to;
+                    rest.ck = gp.ck;
+                    rest.pass = pass_;
+                    requeue = true;  // (at most one per source: only the newest gap can be open)
+                }
+            } else if (gp.hi == ~0ull) {
                 // Open gap (a chunk was recycled, no later record yet): what was recovered bounds it.
                 if (gp.found) {
                     lost = (gp.max_found - gp.lo + 1) - gp.found;
@@ -640,6 +842,12 @@ void Streamer::recover() {
             }
             gaps.erase(gaps.begin() + static_cast<ptrdiff_t>(i));
             --gap_count_;
+        }
+        if (requeue) {
+            // Before an open gap found since (add_gap and suspect expect the open gap last).
+            const bool open_last = !gaps.empty() && gaps.back().hi == ~0ull;
+            gaps.insert(gaps.end() - (open_last ? 1 : 0), rest);
+            ++gap_count_;
         }
     }
 }
@@ -738,7 +946,7 @@ void Streamer::track_maintenance() {
         if (now_info.known && !now_info.busy) enc_.refresh_track(t, now_info);
         // An exited thread's last records may still be on their way (tier 0 not walked yet, or a gap to recover):
         // its TrackEnd follows them.
-        if (exit_pending(t, now_info.known ? now_info.t_end : ~0ull)) continue;
+        if (exit_pending(t, now_info)) continue;
         // Ended, or gone from the thread table / graveyard / fiber table - including tracks that were already
         // unknown when they were defined (a dead fiber whose table slot was reused, a thread evicted from the
         // graveyard). Forgetting them keeps the per-connection maps bounded under thread/fiber churn; a later
@@ -747,10 +955,7 @@ void Streamer::track_maintenance() {
         enc_.forget_track(t);
         open_sent_.erase(t);
         auto it = srcs_.find(t);
-        if (it != srcs_.end() && it->second.gaps.empty()) {
-            srcs_.erase(it);
-            cache_src_ptr_ = nullptr;
-        }
+        if (it != srcs_.end() && it->second.gaps.empty()) erase_src(it);
     }
     // Cursors of source threads that never became a defined track (every record filtered by SetStreamLevel, or
     // recorded on fiber tracks only): dropped once the thread has ended.
@@ -760,9 +965,8 @@ void Streamer::track_maintenance() {
             continue;
         }
         const TrackInfo ti = lookup_track(g_, it->first);
-        if ((!ti.known || ti.ended) && !exit_pending(it->first, ti.known ? ti.t_end : ~0ull)) {
-            it = srcs_.erase(it);
-            cache_src_ptr_ = nullptr;
+        if ((!ti.known || ti.ended) && !exit_pending(it->first, ti)) {
+            it = erase_src(it);
         } else {
             ++it;
         }

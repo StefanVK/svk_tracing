@@ -151,6 +151,10 @@ struct File {
     std::map<uint64_t, TrackDef> tracks;
     std::vector<Coverage> coverage;
     std::map<uint64_t, uint64_t> track_end;
+    std::map<uint64_t, size_t> track_end_count;  // TrackEnd messages per track
+    // Events messages on a thread track, or Dropped for a source thread, after that track's TrackEnd (PROTOCOL 4:
+    // TrackEnd follows the track's records; only fibers may legitimately have late records).
+    size_t thread_data_after_end = 0;
     std::vector<Zone> zones;
     std::vector<Instant> instants;
     std::vector<Counter> counters;
@@ -248,9 +252,16 @@ inline uint8_t read_severity(File& f, uint16_t flags) {
     return s;
 }
 
+// A thread track (TrackDef kind 0) that already got its TrackEnd.
+inline bool thread_track_ended(const File& f, uint64_t track) {
+    auto it = f.tracks.find(track);
+    return it != f.tracks.end() && it->second.kind == 0 && f.track_end.count(track);
+}
+
 inline void decode_events(File& f, Reader& m) {
     uint64_t track = m.u64();
     if (!f.tracks.count(track)) ++f.undefined_refs;
+    if (thread_track_ended(f, track)) ++f.thread_data_after_end;
     ++f.events_messages;
     if (m.ok() && m.empty()) f.empty_open_sets.push_back(track);
     while (m.ok() && !m.empty()) {
@@ -470,6 +481,7 @@ inline void decode_message(File& f, Reader& m, uint32_t size) {
         case svkt::proto::Msg::TrackEnd: {
             uint64_t t = m.u64();
             f.track_end[t] = m.u64();
+            ++f.track_end_count[t];
             break;
         }
         case svkt::proto::Msg::TierCoverage: {
@@ -490,6 +502,7 @@ inline void decode_message(File& f, Reader& m, uint32_t size) {
             d.t_from = m.u64();
             d.t_to = m.u64();
             if (!f.tracks.count(d.src)) ++f.undefined_refs;
+            if (detail::thread_track_ended(f, d.src)) ++f.thread_data_after_end;
             f.dropped.push_back(d);
             break;
         }

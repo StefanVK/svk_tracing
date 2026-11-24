@@ -33,6 +33,7 @@ struct ServerTestHooks {
     uint32_t replace_silence_ms = 5000;     // a silent consumer may be replaced by a new one
     uint32_t send_deadline_ms = 5000;       // pending output without progress -> close
     bool throw_in_handshake = false;        // simulate an allocation failure on the server thread
+    bool throw_in_save_job = false;         // simulate an allocation failure while a SaveRequest's job is built
     uint32_t save_delay_ms = 0;             // simulate a slow save (the save worker sleeps first)
 };
 // Applies to subsequently started servers and to the running one (read on every use).

@@ -8,8 +8,9 @@
 // complete and duplicate-free under concurrent recording/demotion) and emits Hello, the clock
 // log, HistoryBegin{0} and TierCoverage. pump() then encodes the snapshot's records
 // incrementally (bounded output per call), followed by the OpenZone sets (minus zones whose
-// Zone record was sent), TrackEnd for ended tracks and HistoryEnd. Per source thread the
-// highest seq of the snapshot becomes the live cursor.
+// Zone record was sent), TrackEnd for tracks not alive at the snapshot (a thread that exited after
+// the cut is ended by track maintenance, after its live records) and HistoryEnd. Per source thread
+// the highest seq of the snapshot becomes the live cursor.
 //
 // Live streaming
 // --------------
@@ -31,9 +32,17 @@
 // chunk into tier 0 before, in the same lock hold that marked it Exited, and its final seq is no
 // longer written). After the next live pass that completes the tier-0 walk, every record of the
 // thread was either streamed or recycled out of tier 0, so a final seq above the cursor is a gap
-// [cursor + 1, final] (recovered / reported like any other). If the slot was reused before the
-// exit was observed (final seq unknown), an open gap recovers what is still in the lower tiers.
-// The thread's TrackEnd and cursor wait until then.
+// [cursor + 1, final] (recovered / reported like any other). The observation also runs while
+// track maintenance waits (history being sent, output queue full: observe_exits). If the slot
+// was reused before the exit was observed, the final seq comes from the graveyard (bury_locked
+// stores it): the exit scan also reads the entries buried since its previous run (a thread never
+// seen in this connection gets a seq-0 cursor there, as in source()), and track maintenance's
+// lookup carries it. Only a thread evicted from the graveyard (4 x max_threads burials) has no
+// final seq: an open gap then recovers what is still in the lower tiers. The thread's TrackEnd
+// and cursor wait until the exit is resolved and its gaps are recovered. An exited thread none
+// of whose records was seen yet (one that started before the cut, or a track defined only by its
+// OpenZone set at the history end) gets a source too, without a cursor, so its TrackEnd also
+// waits for the next complete tier-0 walk.
 //
 // Recovery (DESIGN 1.7 "recovered from the tiers they were demoted into")
 // -----------------------------------------------------------------------
@@ -41,9 +50,18 @@
 // cursor before the pass that last advanced the source's cursor), so their demoted copies are in
 // a tier >= 1 demotion chunk or in a tier >= 1 FIFO chunk closed after ck. One pass after a gap
 // was found (so in-flight demotions have finished; also postponed while a chunk is mid-demotion),
-// those chunks are scanned in data-flow order (D1, F1, D2, F2, ...) and every record inside a
-// gap is emitted (out of order; consumers sort). What is not found is truly lost: Dropped{source,
-// count, t_from, t_to} with the end times of the records bracketing the gap.
+// a recovery round scans those chunks in data-flow order (D1, F1, D2, F2, ...) and emits every
+// record inside a gap (out of order; consumers sort). A round is resumable: each live pass scans
+// at most ~4 MiB of chunks and adds at most high_water / 2 of output, then continues where it
+// stopped in the next pass, so the output queued per connection stays bounded however large the
+// lower tiers are. A tier's scan is bounded by the completion seq read when the round reaches it
+// (chunks closed into it later only hold records already scanned in a lower tier or in its
+// demotion chunk; the tier's mutex is passed first, so a demotion in flight into it has finished),
+// so a round ends however fast the tiers fill. Gaps found meanwhile wait for the
+// next round; so does the rest of a gap that was open when the round began and was bounded
+// during it (records of that range may have reached a tier after the round scanned it, so only
+// the holes below what was found count as lost). What is not found is truly
+// lost: Dropped{source, count, t_from, t_to} with the end times of the records bracketing the gap.
 #pragma once
 
 #include "core.hpp"
@@ -90,6 +108,9 @@ public:
     void system_info_if_changed();  // SystemInfo again when set_system_info changed it since the last one sent
     void open_zones();              // OpenZone sets of tracks whose open-zone stack changed (~10 Hz)
     void track_maintenance();       // TrackDef re-send on rename, TrackEnd for ended tracks (~1 Hz)
+    // Only the thread-exit observation of track_maintenance (emits nothing): ~1 Hz while track maintenance
+    // cannot run (history being sent, output queue full).
+    void observe_exits();
 
     // Control replies (written immediately into out()).
     void pong(uint64_t token, uint64_t consumer_ns);
@@ -101,6 +122,15 @@ public:
     std::vector<uint8_t>& out() { return enc_.out(); }
     WireEncoder& encoder() { return enc_; }
     const StreamCounters& counters() const { return c_; }
+
+    // Tests: called by start() right after the history snapshot was taken, before anything is encoded.
+    void (*test_after_snapshot)(void*) = nullptr;
+    void* test_after_snapshot_arg = nullptr;
+    // Tests: called by each live pass right after it listed the writing chunks.
+    void (*test_after_listing)(void*) = nullptr;
+    void* test_after_listing_arg = nullptr;
+    // Tests: chunks a recovery step may scan per pass (0: the default, ~4 MiB worth).
+    uint32_t test_recover_max_chunks = 0;
 
 private:
     struct LRef {
@@ -121,6 +151,7 @@ private:
         uint64_t found = 0;
         uint64_t max_found = 0;
         uint64_t t_max_found = 0;
+        bool open_in_round = false;  // open when its recovery round began (it may be bounded during the round)
     };
     enum class ExitState : uint8_t { None, Pending, Resolved };
     struct Src {
@@ -155,9 +186,17 @@ private:
     void add_gap(Src& s, uint64_t lo, uint64_t hi, uint64_t t_from, uint64_t t_to);
     void suspect(uint64_t owner);
     void scan_exits();
+    void scan_graveyard();
+    void observe_exit_cands();
     void on_exit_observed(Src& s, bool final_known, uint64_t final_seq40, uint64_t t_exit);
     void resolve_exits();
-    bool exit_pending(uint64_t src, uint64_t t_end);
+    // `now`: a fresh lookup of the (ended or unknown) track.
+    bool exit_pending(uint64_t src, const TrackInfo& now);
+    // A source created to follow the exit of a thread none of whose records was seen yet.
+    Src& exit_source(uint64_t track, bool known, uint64_t t_create);
+    using SrcMap = std::unordered_map<uint64_t, Src>;
+    // Drops the cursor of a source whose exit was resolved (records it in exit_done_).
+    SrcMap::iterator erase_src(SrcMap::iterator it);
     // (src, seq) pairs emitted during one recovery scan
     struct SeenKey {
         uint64_t src, seq;
@@ -170,16 +209,42 @@ private:
             return static_cast<size_t>(h * 0xBF58476D1CE4E5B9ull);
         }
     };
-    void recover();
-    void scan_for_gaps(const LRef& r, std::unordered_set<uint64_t>& seen_chunks,
-                       std::unordered_set<SeenKey, SeenKeyHash>& seen);
+    // One step of the current recovery round (starting one if gaps wait): returns once out + pending reaches
+    // `budget` or a chunk-count bound (at least one chunk per call).
+    void recover(size_t budget);
+    void finish_recovery();
+    void scan_for_gaps(const LRef& r);
     bool demotion_in_flight();
+    // A recovery round: the gaps found before pass `pass` are recovered over as many passes as the output and
+    // scan bounds need, scanning D1, F1, D2, F2, ... in data-flow order from where the previous step stopped.
+    struct Recovery {
+        bool active = false;
+        uint64_t pass = 0;          // gaps with Gap::pass < pass belong to this round
+        uint64_t ck = 0;            // tier >= 1 chunks closed after this completion seq may hold their records
+        uint32_t tier = 1;          // tier being scanned
+        bool demo_done = false;     // its demotion chunk was scanned
+        uint64_t after = 0;         // its FIFO chunks closed up to this completion seq were scanned
+        uint64_t until = 0;         // ... and those closed after this one are not scanned (tier_start)
+        LRef from{kNone, 0, 0, 0};  // FIFO entry the scan of the tier continues after
+        // (src, seq) emitted in this round: one entry per recovered record (tens of bytes each, up to the records
+        // the tiers >= 1 hold), freed when the round ends.
+        std::unordered_set<SeenKey, SeenKeyHash> seen;
+        std::unordered_set<uint64_t> seen_chunks;  // (generation, index) scanned in this round
+    };
+    Recovery rec_;
 
     // listings (pool lock, no allocation under it: vectors are reserved beforehand)
     void list_writing(std::vector<LRef>& out);
     bool list_tier0_new(std::vector<LRef>& out, size_t max);  // true: more entries may follow
-    void list_fifo_after(uint32_t tier, uint64_t after, std::vector<LRef>& out);
-    bool demo_ref(uint32_t tier, LRef& out);
+    // Up to `max` chunks of the tier's FIFO with after < close_seq <= until, in FIFO order, starting after `from`
+    // (or at the head if it left the FIFO). Returns true when no chunk of that range is left after the listed ones.
+    // `skip`: an entry up to which the FIFO was handled (`from` or a later entry at or below `after`).
+    bool list_fifo_range(uint32_t tier, const LRef& from, uint64_t after, uint64_t until, size_t max,
+                         std::vector<LRef>& out, LRef& skip);
+    // A recovery round reaches `tier`: its demotion chunk (false: none) and the completion seq bounding its FIFO.
+    bool tier_start(uint32_t tier, LRef& demo, uint64_t& until);
+    // The newest chunk of the tier's FIFO closed at or before `after` (kNone: none, start at the head).
+    LRef fifo_start(uint32_t tier, uint64_t after);
 
     Global& g_;
     WireEncoder enc_;
@@ -222,8 +287,13 @@ private:
     std::vector<uint8_t> buf_;
     std::vector<LRef> wl_, fl_, rl_;
     // exited threads
-    std::vector<uint64_t> exit_seen_;  // per thread slot: track whose exit was observed (0 = none)
+    std::vector<uint64_t> exit_seen_;  // per thread slot: track whose exit the slot scan observed (0 = none)
+    // Per thread slot: newest track of the slot whose source was dropped after its exit was resolved (0 = none).
+    // Track ids of one slot grow with each reuse, and a slot's previous thread is buried (graveyard) before the
+    // next one can even exit, so a graveyard entry with a track <= this was handled.
+    std::vector<uint64_t> exit_done_;
     std::vector<ExitCand> exit_cand_;
+    uint64_t grave_seen_ = 0;     // graveyard burials (Global::grave_total) looked at
     uint32_t pending_exits_ = 0;  // sources in ExitState::Pending
 
     // open zones: last set sent per track

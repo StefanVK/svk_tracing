@@ -950,9 +950,13 @@ void bury_locked(Global& g, ThreadSlot& s) noexcept {
     e.os_tid = s.os_tid;
     e.t_create = s.t_create.load(std::memory_order_relaxed);
     e.t_exit = s.t_exit;
+    // Owner-only state, readable here: the slot is Exited (the owner's last write preceded that mark, see
+    // Streamer::scan_exits) and its new owner attaches only after this, in the same hold.
+    e.final_seq = s.seq & ((1ull << 40) - 1);
     std::memcpy(e.name, s.name, sizeof e.name);
     g.grave_head = (g.grave_head + 1) % g.grave_cap;
     if (g.grave_count < g.grave_cap) ++g.grave_count;
+    ++g.grave_total;
 }
 
 // Renames slot t to `name` (pool lock held: lookup_track and bury_locked read the name under it).
@@ -2154,6 +2158,11 @@ TrackInfo lookup_track(Global& g, uint64_t track) {
             info.t_create = s.t_create.load(std::memory_order_relaxed);
             info.ended = s.state.load(std::memory_order_relaxed) == SlotState::Exited;
             info.t_end = s.t_exit;
+            if (info.ended) {
+                // (owner-only state, final once the slot is Exited: see bury_locked)
+                info.final_known = true;
+                info.final_seq = s.seq & ((1ull << 40) - 1);
+            }
             info.name_version = s.name_version;
             std::memcpy(name, s.name, sizeof name);
         }
@@ -2174,6 +2183,8 @@ TrackInfo lookup_track(Global& g, uint64_t track) {
                     info.t_create = e.t_create;
                     info.ended = true;
                     info.t_end = e.t_exit;
+                    info.final_known = true;
+                    info.final_seq = e.final_seq;
                     std::memcpy(name, e.name, sizeof name);
                     break;
                 }

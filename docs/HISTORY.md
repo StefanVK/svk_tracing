@@ -548,6 +548,31 @@ requests); since d95554b every run is green (7 green Linux runs in a row at ac11
 
 ## 6. Change log, newest first
 
+### 2026-11-24: streamer accounting and output-bound fixes (adversarial review of `streamer.cpp`, item 1)
+
+An adversarial review of the streaming path (item 1's missing review) found no crash, use-after-free or app-thread
+stall, but silent losses and a broken bound; fixed test-first, then two adversarial re-reviews of the fixes (the first
+found three more defects, fixed; the second none in the fixes, one pre-existing race, fixed).
+- `handle_save`: the job (tag copy) is built before `save_busy_` is set; a `bad_alloc` no longer blocks saves.
+- TrackEnd ordering: `exit_pending` holds TrackEnd while the source has gaps; `finish_history` ends thread tracks
+  only if they ended before the cut; a thread without a source (known only from an open zone, or never
+  streamed) gets a Pending source so its TrackEnd waits for a complete tier-0 walk. The test decoder counts
+  TrackEnds per track and data after a thread's TrackEnd (`check_clean`).
+- Seq-0 baseline also for threads started after the connect that already ended when first seen (their head was
+  lost silently).
+- Exits: the graveyard keeps the final seq (`GraveEntry::final_seq`, `grave_total`); `observe_exits()` runs at
+  1 Hz also during history and backlog; `scan_graveyard()` reports threads never streamed whose slot was reused.
+- Recovery was unbounded (up to the size of tiers >= 1, ~24 MiB, in one pump, past the 8 MiB queue bound): now
+  resumable rounds with a per-pass budget; each tier's scan is bounded by its `close_seq` at the round's start
+  (a first version never finished while the tier kept filling), walks forward from a start found from the tail,
+  and takes tier k's mutex politely first as a barrier against a demotion in flight (as the snapshot does); a
+  gap open at the round's start and bounded during it is re-queued instead of reported as Dropped.
+- 15 new or changed `test_server` cases, each failing before its fix where it could be made deterministic (the
+  demotion barrier has no test: it would need a hook inside `reclaim_step`); `exited_thread_scenario` checks
+  `dropped <= lost_demote` (its old exact count flaked 6 of 50 on unchanged code: records lost mid-demotion).
+- Not done: finding 2b, a seq floor for threads attached before the connect (decision 34).
+- Windows: full client ctest, new tests 20x, `svkt_client_server_tests` 5x (43/43).
+
 ### 2026-11-24: snapshot over-claims at tier k >= 1 cuts (item 10 root-caused)
 
 Leads from an adversarial review of the streamer (which also read the snapshot), analysed and fixed test-first;

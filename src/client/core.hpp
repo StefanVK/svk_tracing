@@ -536,6 +536,7 @@ struct GraveEntry {
     uint64_t os_tid = 0;
     uint64_t t_create = 0;
     uint64_t t_exit = 0;
+    uint64_t final_seq = 0;  // the thread's last record seq (40 bits): the streamer bounds its exit gap with it
     char name[64] = {};
 };
 
@@ -668,6 +669,7 @@ struct Global {
     uint32_t exited_head = 0, exited_count = 0;
     GraveEntry* grave = nullptr;  // ring of metadata of threads whose slot was reused
     uint32_t grave_cap = 0, grave_head = 0, grave_count = 0;
+    uint64_t grave_total = 0;  // burials so far (entry n is grave[n % grave_cap] until overwritten)
     std::atomic<uint32_t> active_threads{0};
     // Incremented (under the pool lock) whenever a slot becomes reusable: a thread that found the
     // table full retries attaching once this changed (TlsNoSlot).
@@ -828,6 +830,9 @@ struct TrackInfo {
     uint64_t t_create = 0;
     bool ended = false;
     uint64_t t_end = 0;
+    // Exited threads (thread table or graveyard): the last record seq (40 bits) is known.
+    bool final_known = false;
+    uint64_t final_seq = 0;
     uint32_t name_version = 0;
     // Fibers: the table entry was being rewritten during the read (FiberRead::Busy): alive, name not
     // read (a caller with an older name keeps it).

@@ -22,12 +22,12 @@ was not run.
 
 ## 1. Open items
 
-1. **Concurrency verification leftovers.** Not done: an adversarial review of `streamer.cpp` and
-   the fiber-metadata code, a contention soak on Linux, and a rerun of the 30-minute Windows soak
-   judged by the FIFO validator (632604d; the 2026-11-23 run was judged by the lax rule it
-   replaced). Done: round-6 adversarial read of the chunk pool, recording path and attach / exit
-   (no defect in hand-off, memory orders, lock policy, writer accounting); TSan and the Windows
-   soak above.
+1. **Concurrency verification leftovers.** Not done: a contention soak on Linux, a rerun of the
+   30-minute Windows soak judged by the FIFO validator (632604d; the 2026-11-23 run was judged by
+   the lax rule it replaced), and TSan / ASan / the soak on the 2026-11-24 streamer and snapshot
+   changes. Done: round-6 adversarial read of the chunk pool, recording path and attach / exit;
+   2026-11-24 adversarial review of `streamer.cpp` (defects fixed, HISTORY) and of the
+   fiber-metadata code (no defect; two notes in item 7); TSan and the Windows soak above.
 3. **Burst-after-idle self-recycles (R5-HP-2 residual).** Writers never wake the polled service, so
    the first poll can come up to 16 ms after a burst starts. After > 10 s of low rate the headroom
    target is 0 and the free stack sits at the reserve (16 chunks): bursts above about 1 chunk/ms
@@ -50,7 +50,11 @@ was not run.
 7. **FiberEnd can be lost** (no slot / no chunk, counted in `fiber_meta_lost`; under pool overload
    also mid-demotion, DESIGN 1.8 residual 5); cross-thread fiber destruction has a small skew
    residual (0% idle, ~1.3% under heavy WSL contention). A DLL detach with a killed lock holder is
-   untested.
+   untested. From the 2026-11-24 review: DESIGN 1.8's "where the fiber's data is retained, so is
+   its definition" holds only for records written by the destroying thread (records of the fiber
+   in another thread's chunks can outlive its FiberEnd, or the reverse); destroying an untracked
+   fiber while it is entered on another thread (a documented usage error) writes to freed memory
+   (`fiber_leave`, `on_thread_exit` point into the Fiber's `fallback_`).
 8. **Known limitations:** one tracer per DLL / process image; a save while the app runs shows in
    the p99.9 of writer threads on the same cores (Windows).
 9. **Platforms:** macOS untested; no native-Linux hardware numbers (every Linux number is from the
@@ -172,6 +176,15 @@ full text of each as of 2026-11-23 is in HISTORY 3.
     256-byte buffer, 256 bytes per chained call, constant message severities, `SVKT_THREAD_NAME`
     removed; a zone begins after its chained arguments are evaluated. Not measured: Debug-build and
     compile-time cost.
+
+34. **Per-slot sequence floor for threads attached before a consumer connected** (streamer review
+    2026-11-24, finding 2b; not done). A thread registered before the handshake with no record in
+    the snapshot gets no seq baseline, so if its first chunks after the connect are recycled before
+    being streamed the loss is silent. Fix: an atomic `seq_base` per slot, stored by the owner
+    (release) after the closed-list push in `close_writing` and in `make_writing`, read by
+    `Streamer::start` for every Active slot in batched holds before `hist_ck_`. Cost: one release
+    store per chunk switch (not per record), and a change to a load-bearing ordering sequence
+    (DESIGN 1.2 / 1.3 / 1.7 cut): wants an adversarial review. Do it / accept the gap.
 
 Decided, nothing left open: 9 (network exposure: loopback default, multicast opt-in, ssh tunnels),
 30 (`TracedPromise` creation / await flows on by default).
