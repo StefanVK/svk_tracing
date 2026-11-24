@@ -1544,38 +1544,148 @@ void Timeline::keep_selection_row(uint32_t ti, const Track& t, ViewUse& use) con
 }
 // ---- end selection row ----
 
-Timeline::ScrollAnchor Timeline::pick_scroll_anchor(float scroll, float view_h) const {
-    // The selection's track while its header is on screen, else the first track or process header at or below the
-    // top of the view.
-    // (Not a track in the pinned band: it does not scroll.)
+Timeline::ScrollAnchor Timeline::row_anchor(const Row& r) const {
+    // A track by its header (its depth rows come and go below it), a fiber row by its group's header row (rows are
+    // re-packed), a group by its key (groups are re-numbered), the other rows by their stream and index.
+    ScrollAnchor a;
+    a.stream = r.stream;
+    switch (r.type) {
+        case RowType::TrackHeader:
+        case RowType::Lanes:
+        case RowType::Lane: {
+            TrackGeom g;
+            if (!geom_of(r.track, g)) return {};
+            a.kind = ScrollAnchor::Kind::Track;
+            a.id = r.track;
+            a.y = g.header_y;
+            return a;
+        }
+        case RowType::ProcHeader:
+            a.kind = ScrollAnchor::Kind::Process;
+            a.y = r.y;
+            return a;
+        case RowType::FiberGroup:
+        case RowType::FiberRow: {
+            if (r.stream >= groups_.size()) return {};
+            const GroupState& g = groups_[r.stream];
+            const GroupState::FiberGroup* fg = nullptr;
+            if (r.type == RowType::FiberGroup) {
+                if (r.track < g.fiber_groups.size()) fg = &g.fiber_groups[r.track];
+            } else {
+                for (const GroupState::FiberGroup& f : g.fiber_groups)
+                    if (r.track >= f.first_row && r.track < f.first_row + f.rows && !f.layout_band) fg = &f;
+            }
+            if (!fg) return {};
+            a.kind = ScrollAnchor::Kind::Row;
+            a.type = RowType::FiberGroup;
+            a.id = std::hash<std::string>{}(fg->key);
+            a.y = fg->y;
+            return a;
+        }
+        case RowType::Gap: return {};
+        default:  // (arranged section header, frame sets, fibers / counter headers, counter plots)
+            a.kind = ScrollAnchor::Kind::Row;
+            a.type = r.type;
+            a.id = r.track;
+            a.y = r.y;
+            return a;
+    }
+}
+
+Timeline::ScrollAnchors Timeline::pick_scroll_anchors(float scroll, float view_h, float focus_y) const {
+    // In order: the item under the mouse (what the user looks at, or drags: it stays under the cursor), the
+    // selection's track while its header is on screen, the items on screen by their distance from the mouse (else
+    // from the top of the view, i.e. the first header at or below it first), the item cut by the top of the view and
+    // the process holding it. Any of them may go idle in the rebuild; the first one left is held.
+    // (Not a track in the pinned band: it does not scroll; its rows are not in rows_.)
+    ScrollAnchors c;
+    auto row_at = [&](float y) -> const Row* {
+        auto it = std::upper_bound(rows_.begin(), rows_.end(), y, [](float v, const Row& r) { return v < r.y; });
+        // (A gap belongs to the track above it.)
+        for (int k = 0; k < 3 && it != rows_.begin(); ++k) {
+            --it;
+            if (it->type != RowType::Gap) return it->y + it->h > y || k > 0 ? &*it : nullptr;
+        }
+        return nullptr;
+    };
+    if (focus_y >= 0)
+        if (const Row* r = row_at(focus_y)) c.add(row_anchor(*r));
     TrackGeom g;
     if (selected_.valid() && !track_in_band(selected_.track) && geom_of(selected_.track, g) && g.header_y >= scroll &&
         g.header_y < scroll + view_h)
-        return ScrollAnchor{ScrollAnchor::Kind::Track, selected_.track, g.header_y};
+        c.add(ScrollAnchor{ScrollAnchor::Kind::Track, RowType::TrackHeader, 0, selected_.track, g.header_y});
+    const float f = focus_y >= 0 ? focus_y : scroll;
+    struct Cand {
+        float d;
+        ScrollAnchor a;
+    };
+    constexpr size_t kOnScreen = 48;
+    Cand on_screen[kOnScreen];
+    size_t nn = 0;
     auto it = std::lower_bound(rows_.begin(), rows_.end(), scroll, [](const Row& r, float y) { return r.y < y; });
-    for (int k = 0; it != rows_.end() && it->y < scroll + view_h && k < 256; ++it, ++k) {
-        if (it->type == RowType::TrackHeader && geom_of(it->track, g))
-            return ScrollAnchor{ScrollAnchor::Kind::Track, it->track, g.header_y};
-        if (it->type == RowType::ProcHeader) return ScrollAnchor{ScrollAnchor::Kind::Process, it->stream, it->y};
+    for (int k = 0; it != rows_.end() && it->y < scroll + view_h && k < 256 && nn < kOnScreen; ++it, ++k) {
+        // (A track by its header row, fiber rows by their group's header row; or as the row cut by the top below.)
+        if (it->type == RowType::Lanes || it->type == RowType::FiberRow || it->type == RowType::Gap) continue;
+        const ScrollAnchor a = row_anchor(*it);
+        if (a.kind != ScrollAnchor::Kind::None && a.y >= scroll) on_screen[nn++] = Cand{std::fabs(a.y - f), a};
     }
-    return {};
+    std::stable_sort(on_screen, on_screen + nn, [](const Cand& x, const Cand& y) { return x.d < y.d; });
+    for (size_t i = 0; i < nn && c.n < ScrollAnchors::kMax - 2; ++i) c.add(on_screen[i].a);  // (room for the last two)
+    if (const Row* r = row_at(scroll)) {
+        c.add(row_anchor(*r));
+        if (r->stream < groups_.size() && groups_[r->stream].layout_gen == layout_gen_ && !arrange_focus_)
+            c.add(ScrollAnchor{ScrollAnchor::Kind::Process, RowType::ProcHeader, r->stream, 0,
+                               groups_[r->stream].proc_y});
+    }
+    return c;
 }
 
-bool Timeline::anchor_y(const ScrollAnchor& a, float& y) const {
-    if (a.kind == ScrollAnchor::Kind::Track) {
-        TrackGeom g;
-        if (!geom_of(a.id, g)) return false;
-        y = g.header_y;
-        return true;
-    }
-    if (a.kind == ScrollAnchor::Kind::Process) {
-        for (const Row& r : rows_)
-            if (r.type == RowType::ProcHeader && r.stream == a.id) {
-                y = r.y;
-                return true;
+int Timeline::resolve_scroll_anchor(const ScrollAnchors& c, float& y) const {
+    bool scanned = false;
+    float row_y[ScrollAnchors::kMax];
+    bool found[ScrollAnchors::kMax] = {};
+    for (uint32_t i = 0; i < c.n; ++i) {
+        const ScrollAnchor& a = c.a[i];
+        if (a.kind == ScrollAnchor::Kind::Track) {
+            TrackGeom g;
+            if (track_in_band(uint32_t(a.id)) || !geom_of(uint32_t(a.id), g)) continue;
+            y = g.header_y;
+            return int(i);
+        }
+        if (a.kind == ScrollAnchor::Kind::Process) {
+            if (a.stream >= groups_.size()) continue;
+            const GroupState& g = groups_[a.stream];
+            if (!g.visible || g.layout_gen != layout_gen_) continue;  // (hidden, or only the arranged section shown)
+            y = g.proc_y;
+            return int(i);
+        }
+        // Rows of the other kinds: found in one pass over the new rows.
+        if (!scanned) {
+            scanned = true;
+            uint32_t left = 0;
+            for (uint32_t j = 0; j < c.n; ++j) left += c.a[j].kind == ScrollAnchor::Kind::Row ? 1 : 0;
+            for (const Row& r : rows_) {
+                if (left == 0) break;
+                bool wanted = false;
+                for (uint32_t j = 0; j < c.n && !wanted; ++j)
+                    wanted = !found[j] && c.a[j].kind == ScrollAnchor::Kind::Row && c.a[j].type == r.type &&
+                             c.a[j].stream == r.stream;
+                if (!wanted) continue;
+                const ScrollAnchor ra = row_anchor(r);
+                for (uint32_t j = 0; j < c.n; ++j)
+                    if (!found[j] && c.a[j].same(ra)) {
+                        found[j] = true;
+                        row_y[j] = ra.y;
+                        --left;
+                    }
             }
+        }
+        if (found[i]) {
+            y = row_y[i];
+            return int(i);
+        }
     }
-    return false;
+    return -1;
 }
 
 uint64_t Timeline::layout_signature() const {
@@ -1729,6 +1839,7 @@ void Timeline::build_layout() {
         rows_.push_back(Row{RowType::ProcHeader, y, proc_h_, si, 0, 0, 0});
         y += proc_h_;
         g.layout_gen = layout_gen_;  // (classified and packed above)
+        g.proc_y = proc_y;
         g.layout_collapsed = g.collapsed;
         g.layout_fibers_collapsed = false;
         g.row_y.clear();

@@ -1668,8 +1668,8 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   (right-click a label; counters also through the checkboxes in the menu of their
   header) to a band at the top of the tracks area that does not scroll, so that they
   stay in view while thread, fiber and depth rows come and go (`hide_idle_tracks` lays
-  out only what is in the view, and the scroll anchor holds the first track header in
-  view still: rows growing between it and the counters pushed them out of view). The
+  out only what is in the view, and the scroll anchor holds one item in view still: rows
+  growing between it and the counters pushed them out of view). The
   band is the top of the tracks child, above the scrolled rows (which are clipped
   below it, labels' hit tests included). One ordered list of pins (`Timeline::pins`)
   sets the band's order, and the user sorts it: drag a label in the band onto another
@@ -1949,11 +1949,23 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   panning follows at the data-driven rebuild rate (every frame while the rebuild costs
   < 1 ms). Flow arrows to a hidden track are not drawn (as for hidden processes).
   **Scroll anchoring**: rows appearing and disappearing above the viewport would make the
-  content jump while panning. Before each rebuild (view scrolled away from the top) the
-  selection's track, when its header is on screen, else the first track or process
-  header at or below the top of the viewport is noted with its content y; after the
-  rebuild the scroll moves by the change of that y. Applies to every rebuild (live data,
-  collapsing a track above the view, the filter), not only to idle tracks.
+  content jump while panning. Before each rebuild (view scrolled away from the top) up to
+  ten items on screen are noted with their content y, in order of preference: the one
+  under the mouse (over the rows, or the rows being dragged: what the user grabbed stays
+  under the cursor), the selection's track when its header is on screen, the other items
+  on screen by their distance from the mouse (else from the top of the viewport, so the
+  first header at or below it), the item cut by the top edge and its process header.
+  Items are tracks (by their header), process headers, fiber groups (by key: rows are
+  re-packed), frame-set, counter and section header rows. After the rebuild the first
+  candidate still laid out is held: the scroll moves by the change of its y (plus the
+  change of the pinned band's height). A single anchor failed whenever that track itself
+  went idle; then nothing was held. A drag sets the scroll from where it started, so the
+  correction also shifts the drag's start (before, it was undone on every rebuild during
+  a drag). When rows below the view go idle, the scroll is not clamped to the shorter
+  content: the empty space below the last row stays until the user scrolls up, instead of
+  the rows on screen moving down (nothing held: clamped as before). Applies to every
+  rebuild (live data, collapsing a track above the view, the filter), not only to idle
+  tracks.
   **Reveal**: selecting a zone from a panel (Find, related list) and every "zoom to zone"
   (Selection panel, context menu, double-click) scroll the zone's own row into view, not
   just its track header (a click on a zone's name in the related list reveals it without

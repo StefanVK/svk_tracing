@@ -548,6 +548,26 @@ requests); since d95554b every run is green (7 green Linux runs in a row at ac11
 
 ## 6. Change log, newest first
 
+### 2026-11-24: viewer: scroll anchoring holds with "Hide idle tracks" (jumps while dragging and without a view change)
+
+Requested: with Hide idle tracks on, the viewport sometimes jumped even when the time range did not
+change, and threads popping in and out felt very jumpy. Three causes, each reproduced in a headless test first:
+- The anchor was one item (the selection's track, else the first header at the top). When that track itself went
+  idle in the rebuild, nothing was held and every row that appeared or vanished above moved the view (test: the
+  rows on screen jumped 1320 px). This also happens without a view change: a rebuild throttled for an expensive
+  layout landing after the pan stopped, live data, a selection change.
+- A drag sets the scroll from where it started (`drag_start_scroll_ - dy`) after the anchoring, every frame: during
+  a drag the anchoring was undone on every rebuild (test: the grabbed row moved 1232 px).
+- Scrolled to the bottom, rows below the view going idle shortened the content and ImGui clamped the scroll: the
+  rows on screen moved down (test: 441 px).
+- Now: up to ten candidates, in order the item under the mouse (or being dragged), the selection's track, the
+  other items on screen by distance from the mouse (else from the top), the item cut by the top edge and its process;
+  the first one still laid out is held. Items include fiber groups (by key), counter, frame-set and header rows. The
+  correction also shifts the drag's start, and covers a change of the pinned band's height. The scroll may stay past
+  the end of the rows (empty space at the bottom until the user scrolls up). DESIGN 4 "Scroll anchoring".
+- Not done (the next idea for the pop-in/out itself): rows that go idle could linger for a moment (or until the
+  drag ends) before they are removed, so that panning back and forth does not make them flicker.
+
 ### 2026-11-24: memory budget evicts by a common time horizon, and the viewer marks it
 
 Seen in the viewer after the arena fix below: one thread still showed 350 s while a fiber lost data a few seconds
