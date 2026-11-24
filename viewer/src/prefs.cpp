@@ -147,6 +147,19 @@ const Field kFields[] = {
          s.lod_px = std::clamp(f, 1.0f, 6.0f);
          return true;
      }},
+    {"idle_tracks_linger_s",
+     [](const TimelineSettings& s) {
+         char buf[32];
+         const auto r = std::to_chars(buf, buf + sizeof buf, s.idle_linger_s);
+         return std::string(buf, r.ptr);
+     },
+     [](TimelineSettings& s, std::string_view v) {
+         float f = 0;
+         const auto r = std::from_chars(v.data(), v.data() + v.size(), f);
+         if (r.ec != std::errc() || r.ptr != v.data() + v.size() || !std::isfinite(f)) return false;
+         s.idle_linger_s = std::clamp(f, 0.0f, 10.0f);
+         return true;
+     }},
     u32_field<&TimelineSettings::fiber_group_auto_open, 0, 1000000>("expand_fiber_groups_up_to"),
     u32_field<&TimelineSettings::max_depth_shown, 0, 4096>("max_depth_shown"),
     u32_field<&TimelineSettings::max_flows_in_view, 10, 1000000>("max_flows_in_view"),

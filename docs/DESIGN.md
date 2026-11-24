@@ -1934,6 +1934,20 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   the thread ever reached) that pushes the tracks below it away. The selected fiber's
   row stays. Arranged tracks stay (their depth rows follow the view, with the same
   rule for the selection), tracks without any data follow "show empty tracks".
+  **Linger** (`idle_linger_s`, default 1 s, View > Settings "keep idle tracks"): what
+  goes idle while the view moves stays laid out that long, so that panning back and
+  forth near a burst does not make rows flicker in and out; what comes into view is
+  added at once. Per track the last laid-out use (depth rows, overflow, instants) and
+  a deadline: the shown use is the larger of the current one and the remembered one
+  until the deadline, which restarts whenever everything shown is in use again
+  (`linger_use`, applied before the selection's row, which does not linger). Per
+  packed fiber row a deadline (by row index: after a re-pack a row may stay up to the
+  linger time with other fibers; harmless). A jump of the view (`zoom_to`: fit, zoom
+  to range or zone, double-click; `set_view`) drops the state and nothing lingers
+  during its animation, so the new view is laid out at once; wheel zoom, dragging, the
+  keys and following live are continuous and linger. An expired row goes at the next
+  rebuild (the idle main loop draws at least every 0.25 s), held still by the scroll
+  anchoring.
   Process headers, frame sets and counters always stay; the process header
   counts idle thread tracks, the fibers header idle groups.
   Sticky process headers (`TimelineSettings::sticky_process_headers`, on by default): once
@@ -2206,7 +2220,7 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
 * Settings file (`prefs.cpp`): the View menu's toggles (all flows in view, flow point
   names, hide idle tracks, show empty tracks, fiber slices on threads, animate
   highlights, problems: errors only / this track only), the time axis and View > Settings' merge width, fiber-group expansion,
-  max depth and max flows (all of `TimelineSettings`) persist in
+  max depth, keep idle tracks and max flows (all of `TimelineSettings`) persist in
   `%APPDATA%\svkt\viewer.ini` on Windows, `$XDG_CONFIG_HOME/svkt/viewer.ini` or
   `~/.config/svkt/viewer.ini` elsewhere: `key=value` lines, read at startup, rewritten
   (temporary file + rename) at most once a second while settings change and at exit.

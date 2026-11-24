@@ -1891,6 +1891,7 @@ TEST_CASE("headless UI: hide idle tracks: the rows under the mouse stay under it
         return p;
     };
     const Stream& s = m.stream(0);
+    tl.settings.idle_linger_s = 0;  // (rows go idle during the drag at once)
     tl.zoom_to(s.to_timeline(0), s.to_timeline(300000), false);
     for (int i = 0; i < 3; ++i) frame(app);
     tl.scroll_tracks_to(pos(ref_on(40, 100000)).y - pos(ref_on(0, 100000)).y);
@@ -1915,6 +1916,114 @@ TEST_CASE("headless UI: hide idle tracks: the rows under the mouse stay under it
     const ImVec2 p1 = pos(w45);
     CHECK(std::fabs(p1.x - (p0.x + dx)) < 2.0f);
     CHECK(std::fabs(p1.y - p0.y) < 0.5f);
+    CHECK(draw_data_finite());
+}
+
+TEST_CASE("headless UI: hide idle tracks: rows going idle while panning linger; a jump lays out the view at once") {
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    app.show_sources_panel(false);
+    // View A [50000, 150000], view B [150000, 250000]. w0: a zone in A; w1: in A and B; w2: in B. "deep": depth 0
+    // and 1 in A, depth 0 in B. Fibers (group "conn #"): conn 1 and conn 2 overlap in A (two packed rows), conn 3 in
+    // B (in conn 1's row).
+    Builder b = r3_stream();
+    for (uint64_t i = 0; i < 3; ++i) b.track(2 + i, P::TrackKind::Thread, "w" + std::to_string(i), 2 + i);
+    b.track(10, P::TrackKind::Thread, "deep", 10);
+    b.track(0x200, P::TrackKind::Fiber, "conn 1", 0, 1, 100000);
+    b.track(0x201, P::TrackKind::Fiber, "conn 2", 0, 1, 100100);
+    b.track(0x202, P::TrackKind::Fiber, "conn 3", 0, 1, 200000);
+    auto zones = [&](uint64_t id, std::initializer_list<std::pair<int64_t, int>> zs) {
+        b.begin_events(id);
+        for (const auto& [t, depth] : zs)
+            b.zone(1, uint16_t(depth), 1, 0, uint64_t(t + 100 * depth), uint64_t(t + 500 - 100 * depth));
+        b.end_events();
+    };
+    zones(2, {{100000, 0}});
+    zones(3, {{100000, 0}, {200000, 0}});
+    zones(4, {{200000, 0}});
+    zones(10, {{100000, 0}, {100000, 1}, {200000, 0}});
+    zones(0x200, {{100000, 0}});
+    zones(0x201, {{100000, 0}});
+    zones(0x202, {{200000, 0}});
+    r3_feed(app, b);
+    TraceModel& m = app.model();
+    Timeline& tl = app.timeline();
+    tl.set_auto_fit(false);
+    tl.settings.fiber_group_auto_open = 100;
+    tl.settings.idle_linger_s = 1.0f;
+    const Stream& s = m.stream(0);
+    auto ref_on = [&](uint64_t id, int64_t t, int depth = 0) {
+        const Track* tr = m.find_track(0, id);
+        REQUIRE(tr);
+        const ZoneRef r = m.zone_at(tr->index, t + 250, static_cast<uint16_t>(depth));
+        REQUIRE(r.valid());
+        return r;
+    };
+    auto shown = [&](const ZoneRef& r) {
+        ImVec2 p;
+        return tl.screen_pos_of(r, p);
+    };
+    auto settle = [&] {
+        tl.invalidate_layout();
+        for (int i = 0; i < 2; ++i) frame(app);
+    };
+    // Panning moves the view continuously (as dragging, the wheel and the keys do): no jump.
+    auto pan_to = [&](int64_t t0) {
+        tl.pan_px(double(tl.view_begin() - s.to_timeline(t0)) / tl.ns_per_px());
+        settle();
+    };
+    const ZoneRef w0 = ref_on(2, 100000), w1 = ref_on(3, 200000), w2 = ref_on(4, 200000), deep1 = ref_on(10, 100000, 1),
+                  conn2 = ref_on(0x201, 100000), conn3 = ref_on(0x202, 200000);
+
+    tl.zoom_to(s.to_timeline(50000), s.to_timeline(150000), false);
+    settle();
+    CHECK(shown(w0));
+    CHECK(shown(deep1));
+    CHECK(shown(conn2));
+    CHECK_FALSE(shown(w2));
+    CHECK(shown(conn3) == shown(ref_on(0x200, 100000)));  // (one row for both)
+
+    // Panned to B: w2 is laid out at once; w0, the deep track's second row and conn 2's row stay for now.
+    pan_to(150000);
+    CHECK(tl.view_begin() == s.to_timeline(150000));
+    CHECK(shown(w1));
+    CHECK(shown(w2));
+    CHECK(shown(conn3));
+    CHECK(shown(w0));
+    CHECK(shown(deep1));
+    CHECK(shown(conn2));
+    // Back and forth: nothing flickers out (w0's time starts over while A is in view).
+    pan_to(50000);
+    CHECK(shown(w0));
+    CHECK(shown(w2));
+    pan_to(150000);
+    CHECK(shown(w0));
+    CHECK(shown(deep1));
+    // Once the linger time has passed (the view standing still), only what is in view is laid out.
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    settle();
+    CHECK_FALSE(shown(w0));
+    CHECK_FALSE(shown(deep1));
+    CHECK_FALSE(shown(conn2));
+    CHECK(shown(w1));
+    CHECK(shown(w2));
+    CHECK(shown(conn3));
+
+    // A jump (zoom_to: fit, zoom to range or zone) lays out the new view at once.
+    pan_to(50000);
+    CHECK(shown(w0));
+    CHECK(shown(w2));  // (lingering)
+    tl.zoom_to(s.to_timeline(50000), s.to_timeline(150000), false);
+    settle();
+    CHECK_FALSE(shown(w2));
+    // 0: idle rows go at once while panning too.
+    tl.settings.idle_linger_s = 0;
+    pan_to(150000);
+    CHECK_FALSE(shown(w0));
+    CHECK_FALSE(shown(deep1));
+    CHECK(shown(w2));
     CHECK(draw_data_finite());
 }
 

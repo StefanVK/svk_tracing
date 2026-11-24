@@ -946,10 +946,11 @@ TEST_CASE("settings file: format, parse, malformed lines, unknown keys") {
     s.hidden_counters = {"sys.mem.rss"};
     s.problems_errors_only = true;
     s.pinned_band_share = 0.3f;
+    s.idle_linger_s = 2.5f;
     s.sticky_process_headers = false;
     s.remote_hosts = {"ssh://op@line3", "ssh://cell-7"};
     TimelineSettings r;
-    CHECK(parse_prefs(format_prefs(s), r) == 18);  // every field
+    CHECK(parse_prefs(format_prefs(s), r) == 19);  // every field
     CHECK(r == s);
     CHECK(format_prefs(s).find("remote_hosts=ssh://op@line3,ssh://cell-7\n") != std::string::npos);
     CHECK(format_prefs(s).find("pinned=counter:sys.cpu,thread:a%2Cb,fibers:100%25,counter:%20queue%20depth%20,"

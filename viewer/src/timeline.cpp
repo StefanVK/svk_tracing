@@ -574,10 +574,12 @@ void Timeline::set_view(int64_t start, double ns_per_px) {
     npp_ = std::clamp(ns_per_px, kMinNsPerPx, kMaxNsPerPx);
     have_view_ = true;
     animating_ = false;
+    linger_reset_ = true;  // (a jump: the rows of the new view at once)
 }
 
 void Timeline::zoom_to(int64_t t0, int64_t t1, bool animate) {
     if (t1 < t0) std::swap(t0, t1);
+    linger_reset_ = true;  // (a jump; nothing lingers during its animation either: build_layout)
     // At least 10 ns, and no narrower than the finest zoom (the view could not reach the target otherwise).
     const double w = std::max(1.0f, area_w_);
     const int64_t min_span = std::max<int64_t>(10, static_cast<int64_t>(std::ceil(kMinNsPerPx * w)) + 1);
@@ -1525,6 +1527,26 @@ Timeline::ViewUse Timeline::view_use(const Track& t, int64_t l0, int64_t l1) con
     return u;
 }
 
+Timeline::ViewUse Timeline::linger_use(uint32_t ti, const ViewUse& use) {
+    if (!linger_on_ || ti >= linger_.size()) return use;
+    // What was laid out stays while its linger time runs; everything laid out being in use again restarts it (so it
+    // runs from the last time all of it was needed). Expired, the layout follows the view (and lingers from there).
+    Linger& l = linger_[ti];
+    ViewUse shown = use;
+    if (linger_now_ < l.until) {
+        shown.depth_rows = std::max(shown.depth_rows, l.use.depth_rows);
+        shown.overflow = shown.overflow || l.use.overflow;
+        shown.instants = shown.instants || l.use.instants;
+    }
+    if (shown.depth_rows == use.depth_rows && shown.overflow == use.overflow && shown.instants == use.instants) {
+        l.use = use;
+        l.until = use.any() ? linger_now_ + linger_ns_ : 0;
+    } else {
+        l.use = shown;
+    }
+    return shown;
+}
+
 // ---- Selection row (hide_idle_tracks) ----
 // The selection's track is compacted to what is in view like any other, but always keeps the row of the selected
 // zone (and the depth rows above it), so that the zone is drawn there when it comes into view and anchors its flow
@@ -1740,6 +1762,20 @@ void Timeline::build_layout() {
     layout_sig_ = sig;
     layout_ns_ = now;
     if (++layout_gen_ == 0) layout_gen_ = 1;
+    // Linger (hide_idle_tracks): not after a jump of the view, nor during the animation of one (zoom_to); its state
+    // starts over afterwards.
+    const float linger_s = std::isfinite(settings.idle_linger_s) ? std::clamp(settings.idle_linger_s, 0.0f, 60.0f) : 0;
+    linger_on_ =
+        settings.hide_idle_tracks && linger_s > 0 && !linger_reset_ && !(animating_ && anim_rate_ == kZoomToRate);
+    linger_reset_ = false;
+    linger_now_ = now;
+    linger_ns_ = uint64_t(double(linger_s) * 1e9);
+    if (linger_on_) {
+        linger_.resize(m_.tracks().size());
+    } else {
+        linger_.clear();
+        for (GroupState& g : groups_) g.row_linger.clear();
+    }
     update_track_filter();
     track_relevant_.assign(m_.tracks().size(), 0);  // filter_relevance
     rows_.clear();
@@ -1816,7 +1852,7 @@ void Timeline::build_layout() {
             if (idle) {
                 int64_t l0 = 0, l1 = 0;
                 local_view(si, l0, l1);
-                use = view_use(m_.track(ti), l0, l1);
+                use = linger_use(ti, view_use(m_.track(ti), l0, l1));
                 keep_selection_row(ti, m_.track(ti), use);
             }
             add_track(si, ti, true, idle ? &use : nullptr);
@@ -1873,7 +1909,7 @@ void Timeline::build_layout() {
             // are checked for use too: filter_relevance tells whether showing them would add a row.
             ViewUse use;
             if (idle) {
-                use = view_use(t, l0, l1);
+                use = linger_use(ti, view_use(t, l0, l1));  // (the selection's row does not linger)
                 keep_selection_row(ti, t, use);
                 if (!use.any() && has_data && ti != selected_.track) {
                     geom_[ti].frame = 0;
@@ -1975,7 +2011,7 @@ void Timeline::mark_band_groups(uint32_t si, GroupState& g) {
     g.band_row_y.assign(any ? g.fiber_rows.size() : 0, kNoRowY);
 }
 
-void Timeline::active_fiber_rows(uint32_t si, const GroupState& g, std::vector<uint8_t>& out) const {
+void Timeline::active_fiber_rows(uint32_t si, GroupState& g, std::vector<uint8_t>& out) {
     const int64_t off = m_.stream(si).display_offset();
     const int64_t l0 = sat_sub(start_, off), l1 = sat_sub(view_end(), off);
     out.assign(g.fiber_rows.size(), 0);
@@ -1987,6 +2023,15 @@ void Timeline::active_fiber_rows(uint32_t si, const GroupState& g, std::vector<u
         if (i >= row.size()) continue;
         auto it = g.fiber_life.find(row[i]);
         out[r] = it != g.fiber_life.end() && it->second.first <= l1 ? 1 : 0;
+    }
+    // Rows idle for less than the linger time stay (by row index: a re-pack may move fibers to other rows, which then
+    // stay at most that long). (Before the selection's row, which does not linger.)
+    if (linger_on_) {
+        g.row_linger.resize(out.size(), 0);
+        for (size_t r = 0; r < out.size(); ++r) {
+            if (out[r]) g.row_linger[r] = linger_now_ + linger_ns_;
+            else if (linger_now_ < g.row_linger[r]) out[r] = 1;
+        }
     }
     if (selected_.valid() && selected_.track < m_.tracks().size() && m_.track(selected_.track).stream == si) {
         auto it = g.fiber_life.find(selected_.track);
@@ -2036,7 +2081,7 @@ void Timeline::build_band() {
             ViewUse use;
             if (idle) {
                 const int64_t off = m_.stream(si).display_offset();
-                use = view_use(t, sat_sub(start_, off), sat_sub(view_end(), off));
+                use = linger_use(ti, view_use(t, sat_sub(start_, off), sat_sub(view_end(), off)));
                 keep_selection_row(ti, t, use);
             }
             tg.lanes = idle ? std::min(depth_rows(t), use.depth_rows) : depth_rows(t);

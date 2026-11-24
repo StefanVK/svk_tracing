@@ -548,6 +548,21 @@ requests); since d95554b every run is green (7 green Linux runs in a row at ac11
 
 ## 6. Change log, newest first
 
+### 2026-11-24: viewer: idle rows linger while panning ("Hide idle tracks")
+
+Requested after the scroll-anchoring fix below: rows that go idle while the view moves stay laid out for
+a moment, so that panning back and forth near a burst does not make threads, depth rows and fiber rows flicker in
+and out.
+- `TimelineSettings::idle_linger_s` (default 1 s; settings file `idle_tracks_linger_s`, 0 .. 10; View > Settings
+  "keep idle tracks (s)", 0 = off). What comes into view is added at once.
+- Per track the last laid-out use and a deadline (`linger_use`, applied before the selection's row so a deselected
+  track does not linger); per packed fiber row a deadline (`active_fiber_rows`); also in the arranged section and
+  the pinned band.
+- Jumps lay out the new view at once: `zoom_to` (fit, zoom to range / zone, double-click) and `set_view` drop the
+  state, and nothing lingers during a zoom_to animation. Wheel zoom, dragging, the keys and follow-live linger.
+- Headless test: rows stay after a pan, also panning back and forth, and are gone after the linger time; a jump
+  and 0 remove them at once. DESIGN 4 "Hide idle tracks", README.
+
 ### 2026-11-24: viewer: scroll anchoring holds with "Hide idle tracks" (jumps while dragging and without a view change)
 
 Requested: with Hide idle tracks on, the viewport sometimes jumped even when the time range did not
@@ -565,8 +580,7 @@ change, and threads popping in and out felt very jumpy. Three causes, each repro
   the first one still laid out is held. Items include fiber groups (by key), counter, frame-set and header rows. The
   correction also shifts the drag's start, and covers a change of the pinned band's height. The scroll may stay past
   the end of the rows (empty space at the bottom until the user scrolls up). DESIGN 4 "Scroll anchoring".
-- Not done (the next idea for the pop-in/out itself): rows that go idle could linger for a moment (or until the
-  drag ends) before they are removed, so that panning back and forth does not make them flicker.
+- The next idea for the pop-in/out itself, rows that go idle lingering for a moment: done in the entry above.
 
 ### 2026-11-24: memory budget evicts by a common time horizon, and the viewer marks it
 

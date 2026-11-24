@@ -45,6 +45,10 @@ struct TimelineSettings {
     // open zones or instants in view are hidden, fiber groups and fiber rows without a fiber alive in view too, and
     // depth rows below the deepest zone in view are dropped. The selection's track and arranged tracks stay.
     bool hide_idle_tracks = true;
+    // With hide_idle_tracks, while the view moves (dragging, wheel zoom, keys, following live): a thread, depth row or
+    // fiber row that goes idle stays laid out this long (seconds; 0 = removed at once), so that panning back and forth
+    // does not make rows flicker in and out. Jumps (fit, zoom to range or zone) lay out the new view at once.
+    float idle_linger_s = 1.0f;
     bool all_flows_in_view = false;
     // The name of each flow point (what it is: "create", "await", "wake", ...) next to the point, for every flow
     // drawn. Points without a name (in a zone's flows block, SVKT_FLOW_*) get none.
@@ -529,9 +533,10 @@ private:
         uint32_t layout_gen = 0;
         bool layout_collapsed = false, layout_fibers_collapsed = false;
         float collapsed_y = 0, fibers_collapsed_y = 0;
-        float proc_y = 0;          // content y of the process header row
-        std::vector<float> row_y;  // content y of each fiber row (< 0: not laid out)
-        uint32_t idle_tracks = 0;  // thread tracks hidden by hide_idle_tracks in the last layout
+        float proc_y = 0;                  // content y of the process header row
+        std::vector<float> row_y;          // content y of each fiber row (< 0: not laid out)
+        uint32_t idle_tracks = 0;          // thread tracks hidden by hide_idle_tracks in the last layout
+        std::vector<uint64_t> row_linger;  // per fiber row: laid out until then although idle (idle_linger_s)
         // Fiber groups in the pinned band: layout generation their layout_band flags belong to, and the content y of
         // their rows (set by draw() for the band's place on screen; kNoRowY: not in the band or not drawn).
         uint32_t band_gen = 0;
@@ -589,6 +594,13 @@ private:
         bool any() const { return depth_rows > 0 || overflow || instants; }
     };
     ViewUse view_use(const reader::Track& t, int64_t l0, int64_t l1) const;
+    // Linger (settings.idle_linger_s): what of a track is laid out, given what of it is in view now. Rows that were
+    // laid out stay until they have been idle for idle_linger_s; what comes into view is added at once.
+    struct Linger {
+        uint64_t until = 0;  // monotonic ns
+        ViewUse use;
+    };
+    ViewUse linger_use(uint32_t track, const ViewUse& use);
     // The selection's track keeps the row of the selected zone (hide_idle_tracks).
     void keep_selection_row(uint32_t track, const reader::Track& t, ViewUse& use) const;
     // Scroll anchoring across layout rebuilds: an item on screen (a track, a process header, a fiber group, a counter
@@ -778,7 +790,8 @@ private:
     void build_band();
     void mark_band_groups(uint32_t stream, GroupState& g);  // FiberGroup::layout_band from the pins
     // Per fiber row of the stream: a fiber alive in the view, or the selection (hide_idle_tracks).
-    void active_fiber_rows(uint32_t stream, const GroupState& g, std::vector<uint8_t>& out) const;
+    // (Also the rows still lingering: settings.idle_linger_s.)
+    void active_fiber_rows(uint32_t stream, GroupState& g, std::vector<uint8_t>& out);
     // Overlays (flows, related and selection marks, fiber links) are clipped to the scrolled rows, to the band or to
     // both, by where their ends are (a flow from a pinned thread to a fiber below crosses the band's edge); only
     // while band_tracks_. Bit 1: the scrolled rows, bit 2: the band.
@@ -801,6 +814,11 @@ private:
     uint32_t layout_gen_ = 0;
     uint64_t layout_sig_ = 0, layout_ns_ = 0, layout_cost_ns_ = 0;
     bool layout_dirty_ = true;
+    // Linger state of the layout being built (build_layout): per track, whether it applies, its clock; a jump of the
+    // view (zoom_to, set_view) drops it.
+    std::vector<Linger> linger_;
+    bool linger_on_ = false, linger_reset_ = false;
+    uint64_t linger_now_ = 0, linger_ns_ = 0;
 
     // view
     int64_t start_ = 0;

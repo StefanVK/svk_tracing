@@ -294,7 +294,9 @@ label to pin it to a band at the top of the timeline that does not scroll (one t
 thread of its name, or an item in this process or in all processes); drag the labels in the
 band to put them in the order you want. *Hide idle tracks* (H, on by default, as in
 Tracy) lays out only the threads, fibers and depth rows that have something in the visible
-time range. Warnings and errors (`SVKT_WARN`, `SVKT_ERROR`, ...) stand out in orange and red:
+time range; while you pan or zoom, rows that go idle stay for a second before they are hidden
+(View > Settings, "keep idle tracks"), so that panning back and forth does not make them
+flicker. Warnings and errors (`SVKT_WARN`, `SVKT_ERROR`, ...) stand out in orange and red:
 zones get a striped band, also when merged into a block of tiny zones at low zoom; instants,
 messages and frames are drawn in their colour; track labels and the toolbar count them (hover a
 count for the first of them) and the overview strip marks where they are. E / Shift+E (or the toolbar arrows) go to the next / previous

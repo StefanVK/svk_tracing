@@ -44,7 +44,8 @@ constexpr const char* kAllFlowsHelp =
     "Off: only the arrows of the hovered or selected zone.";
 constexpr const char* kHideIdleHelp =
     "Show only threads, fibers and depth rows with something in the visible time range (H).\n"
-    "The selected zone's track and arranged tracks stay.";
+    "The selected zone's track and arranged tracks stay. While you pan or zoom, rows that go\n"
+    "idle stay for a moment (View > Settings, 'keep idle tracks').";
 constexpr const char* kMsgWindowHelp =
     "A movable window with the log messages of the selected time range,\n"
     "or while there is none, of the time the timeline shows (M).";
@@ -870,6 +871,12 @@ void App::draw_dialogs() {
             ImGui::SetItemTooltip(
                 "Rows per thread: deeper nesting levels are not drawn, and the track label\n"
                 "shows how many rows are left out (\"+N rows\"). 0 shows every depth.");
+            ImGui::SliderFloat("keep idle tracks (s)", &tl.settings.idle_linger_s, 0.0f, 5.0f, "%.1f");
+            ImGui::SetItemTooltip(
+                "With 'Hide idle tracks' (H): while you pan or zoom, a thread, depth row or fiber row\n"
+                "that goes idle stays this long before it is hidden, so that panning back and forth\n"
+                "does not make rows flicker. Fit and zoom to range / zone show the new view at once.\n"
+                "0 hides idle rows at once.");
             int flows = int(tl.settings.max_flows_in_view);
             if (ImGui::SliderInt("max flows in view", &flows, 10, 5000))
                 tl.settings.max_flows_in_view = uint32_t(flows);
