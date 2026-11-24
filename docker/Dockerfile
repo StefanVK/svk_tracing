@@ -11,8 +11,8 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential g++ g++-14 clang-18 cmake ninja-build git ca-certificates pkg-config \
         libgl-dev libgl1-mesa-dev libglu1-mesa-dev libxrandr-dev libxinerama-dev \
-        libxcursor-dev libxi-dev libxkbcommon-dev libwayland-dev wayland-protocols \
-        xvfb xauth mesa-utils libgl1-mesa-dri python3 python3-pip \
+        libxcursor-dev libxi-dev \
+        xvfb xauth libgl1-mesa-dri python3 \
     && rm -rf /var/lib/apt/lists/*
 
 # Compiler cache. A separate layer so the toolchain layer above stays cached. Every `docker run` starts from a

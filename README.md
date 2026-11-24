@@ -52,9 +52,10 @@ cmake --build build --config Release -j 8
 ctest --test-dir build -C Release --output-on-failure
 
 # Linux
-sudo apt install build-essential cmake ninja-build python3 \
-     libgl1-mesa-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev \
-     xvfb xauth                       # xvfb/xauth only for headless viewer tests
+sudo apt install build-essential cmake ninja-build git python3 pkg-config \
+     libgl-dev libgl1-mesa-dev libglu1-mesa-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev \
+     xvfb xauth libgl1-mesa-dri       # the last three only for headless viewer tests
+                                      # (the list of docker/Dockerfile and the hosted CI)
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ctest --test-dir build --output-on-failure
@@ -591,5 +592,5 @@ Against the design targets: static zones meet ≤ 25 ns with both compilers (the
 * Text limits: names, arg keys/values and Python message text are cut to 4096 UTF-8 bytes,
   C++ message text (`SVKT_MESSAGE`/`SVKT_MESSAGEF`) to 1 KiB, on a code point boundary
   and flagged `TRUNCATED`.
-* Roadmap: multiple simultaneous consumers, IPv6 discovery, incremental (streamed) history
-  on connect, a native file dialog, more client languages on top of the C API.
+* Roadmap: IPv6 discovery, incremental (streamed) history on connect, a native file dialog, a
+  shared C library (only a static one is built so far) as the base for other client languages.

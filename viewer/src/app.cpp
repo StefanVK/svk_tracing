@@ -816,7 +816,7 @@ void App::draw_dialogs() {
                 {"Pinned band: drag its bottom edge", "resize it (double-click: default height)"},
                 {"Pinned band: wheel over its labels", "scroll it when its items need more room (or its scrollbar)"},
                 {"Click \"+N pinned\" in the band", "list of all pins: go to one, unpin, reorder"},
-                {"F / L / G / Z / Esc", "fit all / follow live / all flows / zoom to range / clear"},
+                {"F / L / G / Z / Esc", "fit all / follow live / all flows / zoom to range / clear range and selection"},
                 {"H", "hide idle tracks: only rows with something in the visible time range (on / off)"},
                 {"M", "messages window: the log messages of the selected range, else of the visible time (on / off)"},
                 {"R / Shift+R", "arrange the tracks of the selection's related zones at the top / clear"},

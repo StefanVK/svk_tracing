@@ -20,3 +20,5 @@
 **/*.egg-info/
 python/build/
 **/*.svkt
+# ...except test fixtures (none yet; a fixture .svkt would otherwise be missing in the image)
+!tests/**/fixtures/*.svkt

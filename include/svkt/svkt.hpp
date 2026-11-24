@@ -90,6 +90,9 @@ struct Config {
     // explicit choice: "0.0.0.0" (every interface) or one interface's address. For a remote viewer
     // prefer an SSH tunnel to the loopback port (README "Remote access").
     std::string bind_address = "127.0.0.1";
+    // If no port of the range can be bound (or bind_address is not a usable IPv4 address), init() still
+    // returns true and records without the server; the library writes one line to stderr then (its only
+    // console output): "svkt: streaming server not started: <reason>".
     uint16_t port = 47474;  // tries port..port+port_range-1; 0 = ephemeral
     uint16_t port_range = 16;
     // Local registry file (PROTOCOL 7.2): how consumers on this machine find the process.

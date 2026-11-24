@@ -548,6 +548,18 @@ requests); since d95554b every run is green (7 green Linux runs in a row at ac11
 
 ## 6. Change log, newest first
 
+### 2026-11-24: small leftovers (item 18 closed)
+
+- `docker/Dockerfile`: `python3-pip`, `mesa-utils`, `libxkbcommon-dev`, `libwayland-dev`, `wayland-protocols`
+  removed (GLFW is built X11-only; the hosted jobs dropped them on 2026-11-22); the README Linux apt list is now
+  the Dockerfile / CI list.
+- README roadmap: "multiple simultaneous consumers" removed (done 2026-11-22); "more client languages on top of
+  the C API" reworded to a shared C library as their base (decision 16).
+- `svkt.hpp` (`Config::port`): documents that `init()` still returns true when the server cannot listen, and the
+  library's only console output, "svkt: streaming server not started: <reason>" on stderr.
+- Viewer help row 'F / L / G / Z / Esc': "clear range and selection".
+- `.dockerignore`: `tests/**/fixtures/*.svkt` is kept in the build context.
+
 ### 2026-11-24: client clock mapper keeps the base in integers (item 13 closed)
 
 `clk::Mapper::to_ns` (used by the Chrome JSON export) converted raw TSC values to double before subtracting the

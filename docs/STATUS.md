@@ -18,7 +18,7 @@ was not run.
   2026-11-23); 30-minute Windows contention soak on 67f4ff6, drops 0, no stall attributed to svkt
   (its flows were judged by a validator rule replaced since, item 1); ASan: not since round 6
   (item 19).
-* Closed items (notes in HISTORY): 2, 6, 11, 13, 15, 16, 21. Done decisions: 21.
+* Closed items (notes in HISTORY): 2, 6, 11, 13, 15, 16, 18, 21. Done decisions: 21.
 
 ## 1. Open items
 
@@ -79,12 +79,6 @@ was not run.
     checked by hand with those), clang sanitizer builds, the minimum Python (3.8, run only locally),
     `viewer_selftest` on the hosted Windows runner (no OpenGL), integration tests and perf gates on
     hosted runners (local / `docker/ci.sh` only). clang 18 runs with libstdc++ 14 only.
-18. **Small leftovers:** the Dockerfile installs `python3-pip`, `mesa-utils` and the Wayland
-    packages that nothing uses; the README Linux apt list differs from the CI list and is
-    untested; the viewer help row 'F / L / G / Z / Esc' says "clear" (Esc clears range and
-    selection); README "Roadmap" still lists "more client languages on top of the C API" (decision
-    16); the library's one `fprintf` to stderr (`server.cpp`, "streaming server not started") is
-    undocumented; `.dockerignore` would drop a fixture `.svkt` under `tests/`.
 19. **Not verified:** the full ASan + UBSan suite since round 6's first fix round; by hand in the
     viewer: the name click in the related list, zoom to range with follow live in a live session,
     the ruler at the deepest zoom-out on a wall-clock axis, tooltips, a live session with a real
