@@ -347,6 +347,28 @@ TEST_CASE("clock mapper: piecewise linear interpolation and extrapolation") {
     CHECK(one.to_ns(50) == 900);
 }
 
+TEST_CASE("clock mapper: raw TSC values beyond 2^53 keep 1 ns resolution") {
+    // 9e15 ticks is about 35 days at 3 GHz: a double holds it only to a multiple of 2 ticks, and the monotonic
+    // base of 2^55 + 1 ns (417 days) only to 8 ns. Both must stay integers; only the delta goes through double.
+    const uint64_t tb = 9'000'000'000'000'000ull;
+    const uint64_t mono = (1ull << 55) + 1;
+    clk::Mapper two({{tb, mono, 0}, {tb + 3'000'000'000ull, mono + 1'000'000'000ull, 0}}, 1.0 / 3.0);
+    clk::Mapper one({{tb, mono, 0}}, 1.0 / 3.0);
+    for (uint64_t k = 0; k < 40; ++k) {
+        CHECK(two.to_ns(tb + 3000 + 3 * k) == int64_t(mono + 1000 + k));
+        CHECK(one.to_ns(tb + 3000 + 3 * k) == int64_t(mono + 1000 + k));
+    }
+    CHECK(two.to_ns(tb + 1) == int64_t(mono));  // 1/3 ns floors to the base
+    CHECK(two.to_ns(tb - 3) == int64_t(mono - 1));
+    // Monotonic across the first sample (extrapolated below it).
+    int64_t prev = two.to_ns(tb - 100);
+    for (uint64_t t = tb - 99; t < tb + 100; ++t) {
+        const int64_t cur = two.to_ns(t);
+        CHECK(cur >= prev);
+        prev = cur;
+    }
+}
+
 TEST_CASE("clock log retention") {
     clk::ClockLog log;
     log.set_init({1, 0, 0});

@@ -18,7 +18,7 @@ was not run.
   2026-11-23); 30-minute Windows contention soak on 67f4ff6, drops 0, no stall attributed to svkt
   (its flows were judged by a validator rule replaced since, item 1); ASan: not since round 6
   (item 19).
-* Closed items (notes in HISTORY): 2, 6, 11, 15, 16, 21. Done decisions: 21.
+* Closed items (notes in HISTORY): 2, 6, 11, 13, 15, 16, 21. Done decisions: 21.
 
 ## 1. Open items
 
@@ -70,10 +70,6 @@ was not run.
     explained 2026-11-24 as machine state, not the library (on Windows the round-5 commit and HEAD
     both give ~330 events > 1 ms today, worst on-CPU < 60 us). Hyper-V hides steal time: (a) and
     (b) need native Linux or a profiler.
-13. **Client clock mapper precision.** `clk::Mapper::to_ns` (`src/client/clock.cpp`) computes
-    `double(t) - double(a.ticks)`, so raw TSC values above 2^53 (about 34 days at 3 GHz uptime)
-    lose precision before the subtraction. The reader (`ClockMap`, RD-3) keeps the base in
-    integers; Python is exact.
 14. **Reader: live spans ignore the stream level (RD-4).** A live span counts as full detail even
     when the viewer set a stream level, so a later connection's `TierCoverage` for that time is
     discarded. Plan (all in `src/reader`): `ConnectionStatus::stream_level`, a level on

@@ -548,6 +548,15 @@ requests); since d95554b every run is green (7 green Linux runs in a row at ac11
 
 ## 6. Change log, newest first
 
+### 2026-11-24: client clock mapper keeps the base in integers (item 13 closed)
+
+`clk::Mapper::to_ns` (used by the Chrome JSON export) converted raw TSC values to double before subtracting the
+sample's ticks, so ticks above 2^53 (about 34 days at 3 GHz) lost precision. It now works like the reader's
+`ClockMap` (RD-3): the signed tick delta goes through double, the sample's monotonic ns stays an integer, the
+result is floored (monotonic across a sample) and clamped; a non-positive or non-finite segment slope falls back
+to `ns_per_tick`. Test: `test_unit` "clock mapper: raw TSC values beyond 2^53 keep 1 ns resolution" (9e15 ticks,
+monotonic base 2^55 + 1 ns). Verified: Windows full client ctest (in the runs of the snapshot and streamer fixes).
+
 ### 2026-11-24: benchmarks re-measured after the CONC-2 fix (item 15 closed)
 
 Idle machine (background 10-20% CPU: browser, editor), Windows MSVC 19.52, Docker Ubuntu 24.04 g++ 13.3, WSL2

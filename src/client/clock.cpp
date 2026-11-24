@@ -1,6 +1,7 @@
 #include "clock.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <initializer_list>
 #include <chrono>
 #include <thread>
@@ -190,12 +191,36 @@ Mapper::Mapper(std::vector<Sample> samples, double ns_per_tick) : s_(std::move(s
     if (!(npt_ > 0)) npt_ = 1.0;
 }
 
+namespace {
+int64_t clamp_to_i64(double v) noexcept {
+    if (!(v == v)) return 0;  // NaN
+    if (v >= 9.2e18) return INT64_MAX;
+    if (v <= -9.2e18) return INT64_MIN;
+    return static_cast<int64_t>(v);
+}
+
+// Signed difference t - base as a double. Raw TSC values pass 2^53 after about 34 days at 3 GHz, so converting
+// each to double before subtracting would round them; the difference itself is exact up to 2^53 ticks.
+double signed_delta(uint64_t t, uint64_t base) noexcept {
+    return t >= base ? static_cast<double>(t - base) : -static_cast<double>(base - t);
+}
+
+// base + delta as in the reader's ClockMap: the base (a sample's monotonic ns) stays an integer, floor keeps the
+// result monotonic across the base.
+int64_t base_plus(uint64_t base, double delta) noexcept {
+    if (base > uint64_t(INT64_MAX)) return clamp_to_i64(static_cast<double>(base) + delta);
+    const int64_t d = clamp_to_i64(std::floor(delta));
+    const int64_t b = static_cast<int64_t>(base);
+    if (d > 0 && b > INT64_MAX - d) return INT64_MAX;
+    return b + d;  // b >= 0, d >= INT64_MIN: no underflow below INT64_MIN
+}
+}  // namespace
+
 int64_t Mapper::to_ns(uint64_t t) const {
-    if (s_.empty()) return static_cast<int64_t>(static_cast<double>(t) * npt_);
+    if (s_.empty()) return clamp_to_i64(static_cast<double>(t) * npt_);
     if (s_.size() == 1) {
         const Sample& a = s_[0];
-        double d = (static_cast<double>(t) - static_cast<double>(a.ticks)) * npt_;
-        return static_cast<int64_t>(a.mono_ns) + static_cast<int64_t>(d);
+        return base_plus(a.mono_ns, signed_delta(t, a.ticks) * npt_);
     }
     // find segment [i, i+1] bracketing t (extrapolate from the nearest segment beyond the ends)
     auto it = std::upper_bound(s_.begin(), s_.end(), t, [](uint64_t v, const Sample& s) { return v < s.ticks; });
@@ -206,11 +231,11 @@ int64_t Mapper::to_ns(uint64_t t) const {
     if (i + 1 >= s_.size()) i = s_.size() - 2;
     const Sample& a = s_[i];
     const Sample& b = s_[i + 1];
-    double slope = b.ticks > a.ticks ? (static_cast<double>(b.mono_ns) - static_cast<double>(a.mono_ns)) /
-                                           (static_cast<double>(b.ticks) - static_cast<double>(a.ticks))
-                                     : npt_;
-    double d = (static_cast<double>(t) - static_cast<double>(a.ticks)) * slope;
-    return static_cast<int64_t>(a.mono_ns) + static_cast<int64_t>(d);
+    double slope = b.ticks > a.ticks
+                       ? signed_delta(b.mono_ns, a.mono_ns) / static_cast<double>(b.ticks - a.ticks)
+                       : npt_;
+    if (!(slope > 0) || !std::isfinite(slope)) slope = npt_;
+    return base_plus(a.mono_ns, signed_delta(t, a.ticks) * slope);
 }
 
 int64_t Mapper::mono_to_real(int64_t mono) const {
