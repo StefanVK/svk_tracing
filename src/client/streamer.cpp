@@ -450,8 +450,8 @@ void Streamer::scan_exits() {
                 // under the pool lock (by the owner, or by a later holder after the release/acquire exit hand-off,
                 // core.cpp drain_exits_locked), and a new owner only attaches under the pool lock (resetting state
                 // first).
-                exit_cand_.push_back(ExitCand{i, track, t.seq & ((1ull << 40) - 1),
-                                              t.t_create.load(std::memory_order_relaxed), t.t_exit});
+                exit_cand_.push_back(
+                    ExitCand{i, track, t.seq & rec::kSeqMask, t.t_create.load(std::memory_order_relaxed), t.t_exit});
                 if (g_.mu.app_waiting()) {
                     ++i;
                     break;

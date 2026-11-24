@@ -11,14 +11,16 @@ was not run.
 
 * `master` (2026-11-24) has six review rounds (HISTORY 1), the features since (severity, async
   zones, process metrics, SystemInfo, loopback-by-default with ssh tunnels, several consumers per
-  producer, the chainable macros, decision 33) and the 2026-11-24 fixes (snapshot over-claims,
-  streamer accounting, reader speed). Hosted CI last ran on ab0c5c3 (2026-11-22): green. Local
-  `master` is ahead of `origin` (pushes wait for the user).
-* Checks of the 2026-11-24 tree: Windows MSVC full build warning-clean, ctest 29/29, perf gates
-  4/4, tier tests 20x, `svkt_stress --hook` 10 runs 0 holes. **Not run on it:** the three Linux
-  compilers (the Docker runs were stopped by a memory reaper; the tree before the
-  snapshot / streamer commits passed g++ 14 and clang 18, g++ 13 failed only item 10's old ctest
-  case), TSan, ASan, the soak (item 1).
+  producer, the chainable macros, decision 33) and the 2026-11-24 changes (snapshot over-claims,
+  streamer accounting, reader speed, memory budget by a common time horizon with payload and flow
+  compaction, viewer scroll anchoring and idle-row linger). Hosted CI last ran on ab0c5c3
+  (2026-11-22): green. Local `master` is ahead of `origin` (pushes wait for the user).
+* Checks of the 2026-11-24 tree (373344c plus the review corrections, HISTORY): Windows MSVC full
+  build, changed sources warning-clean, ctest 30/30; Docker g++ 13, g++ 14 and clang 18 each
+  warning-clean, ctest 29/29, Python 148 tests. On the tree before the memory-budget and viewer
+  commits (7f143a2): perf gates 4/4, tier tests 20x, `svkt_stress --hook` 10 runs 0 holes. **Not
+  run:** the perf gates on the final tree (the later commits changed only the reader and the
+  viewer), TSan, ASan, the soak (item 1).
 * Earlier: TSan full ctest and 300 s `svkt_stress` on ab0c5c3, 0 warnings (WSL, 2026-11-23);
   30-minute Windows contention soak on 67f4ff6, drops 0, no stall attributed to svkt (its flows
   were judged by a validator rule replaced since, item 1); ASan: not since round 6 (item 19).

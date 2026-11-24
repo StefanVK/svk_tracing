@@ -548,6 +548,29 @@ requests); since d95554b every run is green (7 green Linux runs in a row at ac11
 
 ## 6. Change log, newest first
 
+### 2026-11-24: end-of-day review of the day's commits (b4a97ed..373344c)
+
+Requested: review the day's commits and rework what needs it. Read: the net source diff since 632604d
+(client 1490, reader 1430, viewer 730 lines) and the surrounding code where a change depended on it; the test diff
+only for timing-dependent checks. No correctness defect found and nothing to rework. Checked in particular: the
+recovery walk's FIFO order (`close_seq` is assigned on every FIFO push, moved-whole chunks included), sources
+created by `observe_exits` during the history (kept by `source()`), every holder of a payload reference against
+`compact_payloads` (the viewer resolves zones and messages from the model before each use), `BlockSeries::
+evict_before` on series without a severity (`block_sev_` has an entry per block for every type), linger expiry
+with a standing view (the idle loop draws every 0.25 s).
+- Corrections (diff reviewed): DESIGN 2 "Memory budget" named `evict_horizon_` /
+  `evict_low_horizon_` (removed the same day; now "the horizon H" / "the low horizon L") and listed the flow map as
+  not reclaimed (`compact_flows()` rebuilds it); the usage sketch in `reader.hpp` points at the stream's eviction
+  horizons; the `load_gen` example's comment (11 zones per tree, the flow ends in the same tree) and its missing
+  `<algorithm>`; `src/client/clock.cpp` formatted; the three seq masks written as a literal use `rec::kSeqMask`.
+- Verification of 373344c, which STATUS listed as not run: Docker g++ 13, g++ 14 and clang 18, one at a time with
+  `-e JOBS=4` (8.6 GB free), each warning-clean, ctest 29/29, Python 148 tests; Windows MSVC ctest 30/30
+  (`-LE perf`), the 17 changed sources rebuilt without a warning. With the corrections: Docker g++ 13 the same,
+  Windows client build and tests 20/20.
+- Noted, not changed: the linger test waits 1.1 s of real time and its "still shown" checks need two frames within
+  1 s (wide margin; a clock hook would make it exact); perf gates were not rerun on the final tree (the commits
+  after the last run changed only the reader and the viewer).
+
 ### 2026-11-24: viewer: idle rows linger while panning ("Hide idle tracks")
 
 Requested after the scroll-anchoring fix below: rows that go idle while the view moves stay laid out for

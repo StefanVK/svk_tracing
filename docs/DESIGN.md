@@ -1532,9 +1532,9 @@ Used by the viewer and CLI; no GUI dependency.
     live.
   * Memory budget (configurable): when exceeded during live capture, eviction
     advances common time horizons over all tracks and streams, so every track keeps
-    the same span of time. Everything that ended before `evict_horizon_` is removed
+    the same span of time. Everything that ended before the horizon H is removed
     (zones that began earlier but end later stay; lane blocks are trimmed or filtered
-    in place); before `evict_low_horizon_` also the zones and messages below the
+    in place); before the low horizon L also the zones and messages below the
     level threshold (default Important; fiber slices, instants, frame marks and
     counters only go with everything). The low horizon runs ahead by at most half of
     the span still held, so the older half may be reduced to Important+, as in the
@@ -1550,18 +1550,19 @@ Used by the viewer and CLI; no GUI dependency.
     compacted once, at the end (`compact_flows()` renumbers every kept point: O(all
     points)); when they hold an eighth of the memory, each re-measurement leaves out
     what that compaction will free (`evicted_flow_bytes()`, counted from the track
-    flow indices up to the eviction horizons: O(points before them)). The horizons are derived on every call, not kept in timeline time (user
-    offsets and alignment move streams between calls): H starts at the earliest end
-    of anything still evictable (not `Stream::first_`, which never shrinks and
-    includes open zones' begins), L at the lowest low horizon the streams recorded,
-    clamped to the limit; the end of the data is clamped to 10 s after now while live
-    (a bogus future timestamp would void the kept last second). A call that runs out
-    of steps (64) before its target is retried on the next ingest instead of backing
-    off as "cannot be evicted". The earlier policy evicted the oldest block of each lane (16K zones),
-    the lowest level first, and kept the newest block of every live lane: a slow
-    thread kept hundreds of seconds while a busy fiber kept seconds, and a Normal
-    fiber lost everything but its newest block before an Important thread lost
-    anything. Each stream and track keeps its horizons in local time
+    flow indices up to the eviction horizons: O(points before them)). The horizons
+    are derived on every call, not kept in timeline time (user offsets and alignment
+    move streams between calls): H starts at the earliest end of anything still
+    evictable (not `Stream::first_`, which never shrinks and includes open zones'
+    begins), L at the lowest low horizon the streams recorded, clamped to the limit;
+    the end of the data is clamped to 10 s after now while live (a bogus future
+    timestamp would void the kept last second). A call that runs out of steps (64)
+    before its target is retried on the next ingest instead of backing off as
+    "cannot be evicted". The earlier policy evicted the oldest block of each lane
+    (16K zones), the lowest level first, and kept the newest block of every live
+    lane: a slow thread kept hundreds of seconds while a busy fiber kept seconds,
+    and a Normal fiber lost everything but its newest block before an Important
+    thread lost anything. Each stream and track keeps its horizons in local time
     (`evicted_before`, `evicted_low_before`, `evicted_low_level`); the viewer shades
     both ranges on every row (thread blocks, fiber groups, counters, frame sets,
     labelled in the headers) and in a bar along the ruler. Counter series keep
@@ -1573,22 +1574,22 @@ Used by the viewer and CLI; no GUI dependency.
     horizons; under the block-wise policy its newest block) would leave one payload
     on almost every page a fast track filled, so evicting the fast track freed next
     to nothing (10.7 GiB held under a 1 GiB budget). Pages therefore count their
-    live bytes, and eviction first
-    compacts a stream whose mostly-dead pages (under half in use) hold at least a
-    quarter of its arena and 1 MiB: the payloads left on them move to fresh pages
-    and every holder's reference is rewritten (each reference has exactly one
-    holder: lane blocks and pending zones, instants, messages); this runs before
-    and after every step. Payload references can change on eviction: users re-read zones
-    from the model instead of keeping copies (`RelatedSearch` re-resolves its zone).
-    Budget checks are throttled; if nothing more is evictable, the check backs off until
-    the model grows. Track objects, string/location tables and the flow map are not
-    reclaimed (retiring tracks would renumber global track indices): a track costs
-    about 1.2 KB with a few zones and about 0.7 KB after full eviction (measured,
-    200k-fiber capture), so unbounded track churn (coroutines, thread-per-request)
-    still grows reader memory O(tracks). The viewer's budget defaults to unlimited
-    (`--memory-budget-mb`); `svkt info --budget-mb M` applies the budget once after loading a
-    file (a file is read once; the model enforces the budget only while live sources
-    are attached) and prints the memory after eviction and per track; the viewer's
+    live bytes, and eviction first compacts a stream whose mostly-dead pages (under
+    half in use) hold at least a quarter of its arena and 1 MiB: the payloads left
+    on them move to fresh pages and every holder's reference is rewritten (each
+    reference has exactly one holder: lane blocks and pending zones, instants,
+    messages); this runs before and after every step. Payload references can change
+    on eviction: users re-read zones from the model instead of keeping copies
+    (`RelatedSearch` re-resolves its zone). Budget checks are throttled; if nothing
+    more is evictable, the check backs off until the model grows. Track objects and
+    string/location tables are not reclaimed (retiring tracks would renumber global
+    track indices): a track costs about 1.2 KB with a few zones and about 0.7 KB
+    after full eviction (measured, 200k-fiber capture), so unbounded track churn
+    (coroutines, thread-per-request) still grows reader memory O(tracks). The
+    viewer's budget defaults to unlimited (`--memory-budget-mb`);
+    `svkt info --budget-mb M` applies the budget once after loading a file (a file
+    is read once; the model enforces the budget only while live sources are
+    attached) and prints the memory after eviction and per track; the viewer's
     `--screenshot` of a file or `--synth` does the same with `--memory-budget-mb`.
     `TrackEnd` with `t = 0` (ended at an unknown time, PROTOCOL 4) sets `Track::ended`
     without an end time, and a later `TrackDef` does not revive it (eviction treats

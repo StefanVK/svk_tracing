@@ -30,8 +30,9 @@
 //         for (const ZoneLane& ov : t.overflow_lanes()) ...         // extra rows (overlaps, CROSS_CONTEXT)
 //         for (const Zone& oz : t.open_zones()) ...                 // draw to model.timeline_now()
 //         t.instants().for_each_cluster(l0, l1, ns_per_px, ...);   // instant markers
-//         t.dropped(), t.tier_coverage(), t.evicted_before()        // shading
+//         t.dropped(), t.tier_coverage()                            // drop / tier shading per track
 //       }
+//       s.evicted_before(), s.evicted_low_before(), s.evicted_low_level()   // memory-budget shading (all rows)
 //       for (const CounterSeries& c : s.counters()) c.for_each_lod(l0, l1, ns_per_px, ...);
 //       for (const FrameSet& f : s.frame_sets()) f.marks.for_each_cluster(l0, l1, ns_per_px, ...);
 //       s.messages().for_range(l0, l1, ...);                        // message log (model.message_text)

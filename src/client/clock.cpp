@@ -231,9 +231,8 @@ int64_t Mapper::to_ns(uint64_t t) const {
     if (i + 1 >= s_.size()) i = s_.size() - 2;
     const Sample& a = s_[i];
     const Sample& b = s_[i + 1];
-    double slope = b.ticks > a.ticks
-                       ? signed_delta(b.mono_ns, a.mono_ns) / static_cast<double>(b.ticks - a.ticks)
-                       : npt_;
+    double slope =
+        b.ticks > a.ticks ? signed_delta(b.mono_ns, a.mono_ns) / static_cast<double>(b.ticks - a.ticks) : npt_;
     if (!(slope > 0) || !std::isfinite(slope)) slope = npt_;
     return base_plus(a.mono_ns, signed_delta(t, a.ticks) * slope);
 }

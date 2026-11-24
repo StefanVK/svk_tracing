@@ -952,7 +952,7 @@ void bury_locked(Global& g, ThreadSlot& s) noexcept {
     e.t_exit = s.t_exit;
     // Owner-only state, readable here: the slot is Exited (the owner's last write preceded that mark, see
     // Streamer::scan_exits) and its new owner attaches only after this, in the same hold.
-    e.final_seq = s.seq & ((1ull << 40) - 1);
+    e.final_seq = s.seq & rec::kSeqMask;
     std::memcpy(e.name, s.name, sizeof e.name);
     g.grave_head = (g.grave_head + 1) % g.grave_cap;
     if (g.grave_count < g.grave_cap) ++g.grave_count;
@@ -2161,7 +2161,7 @@ TrackInfo lookup_track(Global& g, uint64_t track) {
             if (info.ended) {
                 // (owner-only state, final once the slot is Exited: see bury_locked)
                 info.final_known = true;
-                info.final_seq = s.seq & ((1ull << 40) - 1);
+                info.final_seq = s.seq & rec::kSeqMask;
             }
             info.name_version = s.name_version;
             std::memcpy(name, s.name, sizeof name);

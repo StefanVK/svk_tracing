@@ -6,13 +6,15 @@
 //   svkt_example_load_gen --port 47611 --seconds 0 --no-discovery
 //   svkt_viewer --connect 127.0.0.1:47611 --no-discovery --memory-budget-mb 200
 //
-// Each worker thread emits trees of nested static zones (depth 3, 1 + 3 + 6 = 10 zones per tree) with args on the
-// root, a flow from every tree's root to the next worker's next tree, a plot sample per tree and a message every
-// 1000 trees, paced so that all workers together write about --rate events per second (default 200000).
+// Each worker thread emits trees of nested static zones (depth 3: 1 tree + 3 stage + 6 step + 1 tail = 11 zones per
+// tree) with args on the root, a flow from each tree's root to the same tree's "tail" zone (same thread), a plot
+// sample per tree and a message every 1000 trees, paced so that all workers together write about --rate events per
+// second (default 200000).
 #include <svkt/svkt.hpp>
 
 #include "example_common.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -25,7 +27,7 @@
 
 namespace {
 
-constexpr int kEventsPerTree = 12;  // 10 zones + 1 plot sample + flow record share (approximate)
+constexpr int kEventsPerTree = 12;  // 11 zones + 1 plot sample (approximate: the flow and the messages are not counted)
 
 void worker(int index, double trees_per_s) {
     svkt::set_thread_name("load " + std::to_string(index));
