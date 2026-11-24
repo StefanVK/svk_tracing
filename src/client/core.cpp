@@ -831,6 +831,7 @@ uint32_t obtain_chunk(Global& g, uint32_t min_tier, Wait w) noexcept {
 uint32_t reclaim_drop(Global& g, uint32_t min_tier) noexcept {
     uint32_t idx = kNone;
     uint32_t nrec = 0;
+    uint64_t ho = 0;
     bool scan_lost = false;
     uint32_t pend = kNone;
     {
@@ -844,7 +845,7 @@ uint32_t reclaim_drop(Global& g, uint32_t min_tier) noexcept {
             // coverage must not claim this time any more (see reclaim_step phase 1).
             {
                 const ChunkHdr& h = g.chunks[idx];
-                const uint64_t ho = h.owner_track.load(std::memory_order_relaxed);
+                ho = h.owner_track.load(std::memory_order_relaxed);
                 if (ho) {
                     lost_add(g, ho, h.t_last);
                 } else {
@@ -867,6 +868,19 @@ uint32_t reclaim_drop(Global& g, uint32_t min_tier) noexcept {
         recycle_test_hook(idx);
         discard_unqualified(g, kNone, idx, 0, 0, Wait::Try);
         pending_done(g, pend);
+    }
+    // Test accounting (kind 2): every dropped record by identity. This thread owns the chunk until
+    // finish_recycle (taken under the pool lock, generation bumped: no new pins), so its bytes and
+    // committed count are stable.
+    if (void (*hook)(uint64_t, uint64_t, int) = g_loss_test_hook.load(std::memory_order_acquire)) {
+        const uint8_t* p = chunk_data(g, idx);
+        const uint32_t n = g.chunks[idx].committed.load(std::memory_order_acquire);
+        rec::View v;
+        for (uint32_t off = 0; off < n;) {
+            if (!rec::decode(p + off, n - off, ho, v)) break;
+            off += v.size;
+            hook(v.src, v.seq, 2);
+        }
     }
     g.events_discarded.fetch_add(nrec, std::memory_order_relaxed);
     g.chunks_dropped.fetch_add(1, std::memory_order_relaxed);

@@ -8,6 +8,7 @@
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace svkt::detail {
 
@@ -322,35 +323,68 @@ bool take_snapshot(Snapshot& out) {
     //    a hole). Such chunks would leave a silent hole inside tier k, so they are aged in the
     //    snapshot exactly as recycling would have done: records qualifying for tier k+1 are kept
     //    as tier k+1 data, the others dropped (age_out()).
-    //    Early copies: tier k data copied before F(k) is listed, the copies of the writing chunks
-    //    (W) for tier 0 and the copies aged into tier k (aged[k], from tier k-1) for k >= 1. Their
-    //    place in tier k's order is where their source chunk is at the listing:
-    //    * listed in F(k) (a W chunk closed meanwhile, a chunk moved whole into tier k): that place;
-    //      they are aged with the chunks there;
-    //    * still in tier k-1 (a W chunk still writing, or closed after the listing passed the
-    //      FIFO tail): newer than everything listed; kept;
-    //    * left tier k-1 before the listing without being listed (recycled: new generation, or
-    //      moved whole past tier k with the same one): tier 0 ages such a W copy at once (filled,
-    //      closed and demoted or moved while the snapshot copied the other W chunks: overload;
-    //      the thread's next chunks may have been demoted, losing records below tier 1's
-    //      min_level, while still newer ones are listed). For k >= 1 such a copy's records are
-    //      somewhere in tier k (F(k) or D(k); had they left tier k, the copy would be stale, see
-    //      below), so it is aged with the first listed chunk that fails.
-    //    Copies taken from tier k-1 (W, F, D, or aged into tier k) predate tier k's cut. If their
-    //    source chunk has been recycled since (demoted) and tier k removed chunks since before the
-    //    copy, tier k may already have discarded records that are newer than the copy but older
-    //    than its cut (a tier that turns over entirely while the snapshot runs): such a copy is
-    //    dropped and its records are taken from tier k as it is at the cut, if still retained.
-    //    This is decided in the same hold of tier k's mutex as the barrier and the cut
-    //    (mark_stale()): every recycled source has finished its demotion, so its records are in the
-    //    cut, and no demotion into tier k runs between the decision and the cut. A source moved
-    //    whole past tier k (same generation) is stale too (decided right after the hold under the
-    //    pool lock: its records are in a newer tier, whose own listing comes later).
+    //    Early copies of tier 0: the copies of the writing chunks (W), taken before F(0) is listed.
+    //    Their place in tier 0's order is where their source chunk is at the listing:
+    //    * listed in F(0) (closed meanwhile): that place; they are aged with the chunks there;
+    //    * still writing, or closed after the listing passed the FIFO tail: newer than everything
+    //      listed; kept;
+    //    * left tier 0 before the listing without being listed (recycled: new generation, or moved
+    //      whole into tier 1 with the same one): aged at once (filled, closed and demoted or moved
+    //      while the snapshot copied the other W chunks: overload; the thread's next chunks may have
+    //      been demoted, losing records below tier 1's min_level, while still newer ones are listed).
+    //    Copies aged into tier k >= 1 (aged[k], from tier k-1) are resolved by tier k's staleness
+    //    decision instead (below); those it keeps had their source chunk in tier k-1 at the cut,
+    //    so they are newer than everything listed in tier k and stay as they are.
+    //    Staleness at tier k's cut (k >= 1). Copies taken from tier k-1 (F(k-1), D(k-1), W for
+    //    k = 1) and the copies aged into tier k (aged[k]) predate tier k's cut. A copy's source
+    //    chunk "left tier k-1 by the cut" if, at the cut, it was recycled (new generation), listed
+    //    in F(k) with the copied generation (moved whole into tier k), or closed in a tier past k
+    //    (moved whole on). Such a copy is stale: dropped and un-deduplicated, so that its records
+    //    are taken from where they are at the cut, if still retained:
+    //    * a copy taken from tier k-1, only if tier k removed chunks since before the copy: tier k
+    //      may then already have discarded records newer than the copy but older than the cut (a
+    //      tier that turns over entirely while the snapshot runs). If tier k removed nothing, every
+    //      such copy is kept, whichever way its source left: recycling and moving whole both take
+    //      tier k-1's head, so the sources that left by the cut are the oldest, and dropping only
+    //      some of them (say a chunk moved whole into tier k, but not the older chunk demoted
+    //      before it) would leave an older copy in tier k-1 while the newer chunk's records sit in
+    //      tier k only, where they can still vanish from the snapshot (its copy fails, or it is aged
+    //      or stale later): tier k-1's range would span them. A copy whose source is listed in F(k)
+    //      must not stay in tier k-1 while a successor is re-taken from tier k either: with tier k
+    //      having removed a chunk, both are stale.
+    //    * a copy aged into tier k, always: it holds only records that qualify for tier k, which
+    //      the source's recycling demoted into tier k, or lost. Kept, it would stand in for records
+    //      that the copies of tier k (D(k), F(k)) skip as duplicates: it could neither be aged at
+    //      their real place when a tier-k chunk fails (they would vanish from the snapshot while the
+    //      pool still holds them) nor be re-checked at tier k+1's cut, where only copies taken from
+    //      tier k are (a tier-k chunk holding the thread's records after it could leave for tier k+1
+    //      and be re-taken there, leaving this older copy in tier k, so tier k would claim the span
+    //      whose records tier k+1 discarded). Dropping it gives up records the pool no longer has
+    //      only if the source was dropped without demotion or lost records mid-demotion: accounted
+    //      (t_lost, Global::pending), an under-claim. (Not for a multi-source chunk larger than
+    //      kAppDemoteMaxBytes that an application thread drops: like that drop itself, see
+    //      reclaim_step, it is not accounted per thread; never with the default chunk size.)
+    //    Out-of-order recycling (behind a pinned head: reclaim_step phase 1, reclaim_drop) breaks
+    //    the head-first order: a stale copy can have kept copies of tier k-1 older than it, which
+    //    would span its records from tier k-1. Those are aged instead (into tier k, like the
+    //    predecessors of a failed copy; their sources are still in tier k-1).
+    //    Where each source is, is read in the same hold of tier k's mutex as the barrier and the cut:
+    //    every recycled source has finished its demotion, so its records are in the cut, and no
+    //    demotion into tier k, nor a move into it, runs between the decision and the cut.
+    //    Residual: a copy kept because tier k removed nothing also stands in for records that tier
+    //    k's copies skip, and is not re-checked at tier k+1's cut. That is harmless while the
+    //    thread's records newer than it are held by later kept copies (then none of them is re-taken
+    //    from tier k+1 as newer data); a W copy whose chunk's successors were demoted before tier
+    //    1's cut (tier 0 turned over completely during the snapshot) can break that. A source that
+    //    left only after the cut does not make its copy stale either (its records entered tier k
+    //    after the cut, newer than everything listed).
     struct Piece {
         SnapChunk sc;
         ChunkRef src;           // pool chunk it was copied from
         uint32_t src_tier = 0;  // the tier that chunk belonged to when copied
+        uint32_t order = 0;     // place in that tier's order: listing index (D, unlisted W: after all)
     };
+    auto ref_key = [](const ChunkRef& r) { return (static_cast<uint64_t>(r.idx) << 32) | r.gen; };
     Collector col(g, out);
     std::vector<Piece> writing, fifo[kMaxTiers], demo[kMaxTiers], aged[kMaxTiers];
     uint64_t removed_base[kMaxTiers] = {};  // [k]: tiers[k].removed before the first copy from tier k-1
@@ -369,16 +403,9 @@ bool take_snapshot(Snapshot& out) {
         uint64_t& l = aged_lost[src];
         if (t > l) l = t;
     };
-    auto count_dropped = [&](const SnapChunk& c) {
-        rec::View v;
-        for (size_t off = 0; off < c.bytes.size();) {
-            if (!rec::decode(c.bytes.data() + off, c.bytes.size() - off, c.owner_track, v)) break;
-            off += v.size;
-            ++out.records_aged;
-        }
-    };
-    // Copies chunk r (of tier src_tier) into dst. False if it was recycled meanwhile.
-    auto copy_piece = [&](const ChunkRef& r, uint8_t source, uint32_t src_tier, std::vector<Piece>& dst,
+    // Copies chunk r (of tier src_tier, at `order` in that tier's order) into dst. False if it was
+    // recycled meanwhile.
+    auto copy_piece = [&](const ChunkRef& r, uint8_t source, uint32_t src_tier, uint32_t order, std::vector<Piece>& dst,
                           ChunkInfo* info_out) {
         ChunkInfo info;
         const uint32_t n = col.fetch(r, info);
@@ -389,7 +416,7 @@ bool take_snapshot(Snapshot& out) {
         }
         std::vector<SnapChunk> one;
         col.take(n, info, source, one);
-        if (!one.empty()) dst.push_back(Piece{std::move(one[0]), r, src_tier});
+        if (!one.empty()) dst.push_back(Piece{std::move(one[0]), r, src_tier, order});
         return true;
     };
     // Ages one copied piece of tier k as recycling would have done (see age_out).
@@ -406,7 +433,7 @@ bool take_snapshot(Snapshot& out) {
             return;
         }
         const uint8_t min_level = g.tiers[k + 1].min_level;
-        Piece a{SnapChunk{}, pc.src, pc.src_tier};
+        Piece a{SnapChunk{}, pc.src, pc.src_tier, pc.order};
         a.sc.tier = static_cast<uint8_t>(k + 1);
         a.sc.source = c.source;
         a.sc.owner_track = c.owner_track;
@@ -424,29 +451,32 @@ bool take_snapshot(Snapshot& out) {
         }
         if (!a.sc.bytes.empty()) aged[k + 1].push_back(std::move(a));
     };
-    // Early copies of tier k (see above): W for tier 0, aged[k] for k >= 1. e_state, per early piece
-    // of the tier being processed: 0 kept by age_out, 1 aged with the next age_out (its records
-    // precede, or may precede, the chunk that failed), 2 aged.
-    std::vector<uint8_t> e_state;
-    auto early = [&](uint32_t k) -> std::vector<Piece>& { return k == 0 ? writing : aged[k]; };
+    // Placement of the W copies in tier 0's order (see above), per W piece: 0 kept by age_out(0), 1
+    // aged with the next age_out(0) (its records precede, or may precede, the chunk that failed), 2
+    // aged. (The copies aged into tier k >= 1 that survive tier k's cut are newer than everything
+    // listed there: never aged by age_out(k).)
+    std::vector<uint8_t> w_state;
     auto age_out = [&](uint32_t k) {
         for (Piece& pc : fifo[k]) age_piece(k, pc);
         fifo[k].clear();
-        std::vector<Piece>& e = early(k);  // (age_piece(k) appends to aged[k + 1] only)
-        for (size_t i = 0; i < e.size(); ++i)
-            if (e_state[i] == 1) {
-                age_piece(k, e[i]);
-                e_state[i] = 2;
+        if (k != 0) return;
+        for (size_t i = 0; i < writing.size(); ++i)  // (age_piece(0) appends to aged[1] only)
+            if (w_state[i] == 1) {
+                age_piece(0, writing[i]);
+                w_state[i] = 2;
             }
     };
     // Where the source chunk of each piece is now, read under the pool lock (batches of 256 pieces
-    // per hold): kSrcGone (recycled: generation changed), kSrcOpen (not closed: still writing), or
-    // the tier of the closed chunk.
+    // per hold; urgent inside a tier-mutex hold, like list_fifo): kSrcGone (recycled: generation
+    // changed), kSrcOpen (not closed: still writing), or the tier of the closed chunk. `where` keeps
+    // its capacity (no allocation when reserved before).
     constexpr uint8_t kSrcGone = 0xFF, kSrcOpen = 0xFE;
-    auto src_where = [&](const std::vector<Piece>& pcs, std::vector<uint8_t>& where) {
+    auto src_where = [&](const std::vector<Piece>& pcs, std::vector<uint8_t>& where, bool urgent) {
         where.assign(pcs.size(), kSrcOpen);
         for (size_t base = 0; base < pcs.size(); base += 256) {
-            BulkLock lk(g.mu);
+            if (urgent) g.mu.lock_urgent();
+            else g.mu.lock_bulk();
+            std::lock_guard<PoolMutex> lk(g.mu, std::adopt_lock);
             for (size_t i = base; i < pcs.size() && i < base + 256; ++i) {
                 const ChunkHdr& c = g.chunks[pcs[i].src.idx];
                 if (c.generation.load(std::memory_order_relaxed) != pcs[i].src.gen) where[i] = kSrcGone;
@@ -455,47 +485,67 @@ bool take_snapshot(Snapshot& out) {
         }
     };
     auto moved_past = [&](uint8_t where, uint32_t k) { return where != kSrcGone && where != kSrcOpen && where > k; };
-    // The copies taken from tier k-1 that tier k's cut may have outrun (see above): marks them in
-    // `stale` (one flag per piece, lists in the order of stale_lists()). Caller holds tiers[k].mu.
-    // Atomics only (no pool lock, no allocation: `stale` is sized before).
+    // The copies that tier k's cut may have outrun (see above), lists in this order; one staleness
+    // value per piece: 0 kept, 1 stale (dropped), 2 aged (precedes a stale copy).
+    constexpr size_t kAgedList = 2;  // index of aged[k] in stale_lists(k)
     auto stale_lists = [&](uint32_t k, std::vector<Piece>*(&lists)[4]) {
         lists[0] = &fifo[k - 1];
         lists[1] = &demo[k - 1];
-        lists[2] = &aged[k];
+        lists[kAgedList] = &aged[k];
         lists[3] = k == 1 ? &writing : nullptr;
     };
-    auto mark_stale = [&](uint32_t k, std::vector<uint8_t>& stale) {
-        if (g.tiers[k].removed.load(std::memory_order_relaxed) == removed_base[k]) return;
+    // where[li]: src_where of lists[li] read in the hold of the cut; removed: tier k removed chunks
+    // between removed_base[k] and the cut; listed: the cut's listing of F(k).
+    auto decide_stale = [&](uint32_t k, const std::vector<uint8_t>(&where)[4], bool removed,
+                            const std::vector<ChunkRef>& listed, std::vector<uint8_t>& stale) {
+        std::unordered_set<uint64_t> listed_keys;
+        listed_keys.reserve(listed.size());
+        for (const ChunkRef& r : listed) listed_keys.insert(ref_key(r));
         std::vector<Piece>* lists[4];
         stale_lists(k, lists);
+        // 1 + the newest order of a stale copy taken from tier k-1 (0: none). Copies of the same order
+        // are of the same chunk, or W copies not listed (not ordered among themselves): not aged.
+        uint64_t newest_stale = 0;
         size_t j = 0;
-        for (std::vector<Piece>* l : lists)
-            for (size_t i = 0; l && i < l->size(); ++i, ++j)
-                stale[j] = g.chunks[(*l)[i].src.idx].generation.load(std::memory_order_relaxed) != (*l)[i].src.gen;
+        for (size_t li = 0; li < 4; ++li) {
+            for (size_t i = 0; lists[li] && i < lists[li]->size(); ++i, ++j) {
+                const Piece& pc = (*lists[li])[i];
+                const uint8_t w = where[li][i];
+                // Left tier k-1 by the cut: recycled, listed in F(k), or moved whole past k. (A chunk in
+                // tier k but not listed, the listing having ended early, is kept: it cannot be re-taken.)
+                const bool left = w == kSrcGone || moved_past(w, k) || (w == k && listed_keys.count(ref_key(pc.src)));
+                if (!left || !(removed || li == kAgedList)) continue;
+                stale[j] = 1;
+                if (li != kAgedList) newest_stale = std::max<uint64_t>(newest_stale, uint64_t{pc.order} + 1);
+            }
+        }
+        // Out-of-order recycling: kept copies of tier k-1 older than a stale one are aged.
+        j = 0;
+        for (size_t li = 0; li < 4; ++li)
+            for (size_t i = 0; lists[li] && i < lists[li]->size(); ++i, ++j)
+                if (li != kAgedList && !stale[j] && uint64_t{(*lists[li])[i].order} + 1 < newest_stale) stale[j] = 2;
     };
     auto drop_stale = [&](uint32_t k, const std::vector<uint8_t>& stale) {
         std::vector<Piece>* lists[4];
         stale_lists(k, lists);
+        std::vector<Piece> to_age;  // aged after the walk (age_piece appends to aged[k], a list walked here)
         size_t j = 0;
         for (std::vector<Piece>* l : lists) {
             if (!l) continue;
             std::vector<Piece> kept;
             for (size_t i = 0; i < l->size(); ++i, ++j) {
-                if (!stale[j]) {
-                    kept.push_back(std::move((*l)[i]));
-                    continue;
-                }
-                col.forget((*l)[i].sc);
-                count_dropped((*l)[i].sc);
+                if (stale[j] == 0) kept.push_back(std::move((*l)[i]));
+                else if (stale[j] == 2) to_age.push_back(std::move((*l)[i]));
+                else col.forget((*l)[i].sc);
             }
             l->swap(kept);
         }
+        for (const Piece& pc : to_age) age_piece(k - 1, pc);
     };
 
     if (last >= 1) removed_base[1] = removed_count(1);
-    for (const ChunkRef& r : list_writing(g)) copy_piece(r, 0, 0, writing, nullptr);
+    for (const ChunkRef& r : list_writing(g)) copy_piece(r, 0, 0, 0, writing, nullptr);  // (order: tier 0's pass)
     if (void (*hook)() = g_snapshot_writing_test_hook.load(std::memory_order_acquire)) hook();
-    auto ref_key = [](const ChunkRef& r) { return (static_cast<uint64_t>(r.idx) << 32) | r.gen; };
     for (uint32_t k = 0; k < g.ntiers; ++k) {
         std::vector<ChunkRef> listed;
         uint64_t gap = 0;
@@ -505,65 +555,70 @@ bool take_snapshot(Snapshot& out) {
             listed = list_fifo(g, 0);
             gap = gap_seq(0);
         } else {
-            std::vector<uint8_t> stale(
-                fifo[k - 1].size() + demo[k - 1].size() + aged[k].size() + (k == 1 ? writing.size() : 0), 0);
+            if (void (*hook)(uint32_t) = g_snapshot_cut_test_hook.load(std::memory_order_acquire)) hook(k);
+            std::vector<Piece>* lists[4];
+            stale_lists(k, lists);
+            std::vector<uint8_t> where[4];
+            size_t npieces = 0;
+            for (size_t li = 0; li < 4; ++li)
+                if (lists[li]) {
+                    where[li].reserve(lists[li]->size());
+                    npieces += lists[li]->size();
+                }
+            bool removed = false;
             {
-                // Barrier, cut and staleness decision in one hold. The service thread may wait for
-                // this mutex meanwhile (application threads never do); the hold is the listing.
-                // Never parks (R1): an application thread may hold it for its copy step.
+                // Barrier, cut and where the copies' sources are, in one hold. The service thread may
+                // wait for this mutex meanwhile (application threads never do); the hold is the
+                // listing. Never parks (R1): an application thread may hold it for its copy step.
                 polite_lock(g.tiers[k].mu);
                 std::lock_guard<std::mutex> hold(g.tiers[k].mu, std::adopt_lock);
                 listed = list_fifo(g, k, &d, true);
-                mark_stale(k, stale);
+                removed = removed_count(k) != removed_base[k];
+                for (size_t li = 0; li < 4; ++li)
+                    if (lists[li]) src_where(*lists[li], where[li], true);
             }
-            {  // sources moved whole past tier k (same generation): stale too (see above)
-                std::vector<Piece>* lists[4];
-                stale_lists(k, lists);
-                std::vector<uint8_t> where;
-                size_t j = 0;
-                for (std::vector<Piece>* l : lists) {
-                    if (!l) continue;
-                    src_where(*l, where);
-                    for (size_t i = 0; i < l->size(); ++i, ++j)
-                        if (moved_past(where[i], k)) stale[j] = 1;
-                }
-            }
+            std::vector<uint8_t> stale(npieces, 0);
+            decide_stale(k, where, removed, listed, stale);
             drop_stale(k, stale);
             gap = gap_seq(k);
             if (k < last) removed_base[k + 1] = removed_count(k + 1);
-            if (d.idx != kNone && !copy_piece(d, 2, k, demo[k], nullptr)) demo_lost = true;
+            if (d.idx != kNone && !copy_piece(d, 2, k, static_cast<uint32_t>(listed.size()), demo[k], nullptr))
+                demo_lost = true;
         }
-        // Early copies (see above): place them in tier k's order.
-        std::vector<Piece>& e = early(k);
-        e_state.assign(e.size(), 0);
-        std::unordered_multimap<uint64_t, size_t> e_of_chunk;  // ref_key(source chunk) -> early piece
-        for (size_t i = 0; i < e.size(); ++i) e_of_chunk.emplace(ref_key(e[i].src), i);
-        {
-            std::vector<uint8_t> in_listing(e.size(), 0), where;
-            for (const ChunkRef& r : listed) {
-                const auto range = e_of_chunk.equal_range(ref_key(r));
-                for (auto it = range.first; it != range.second; ++it) in_listing[it->second] = 1;
+        // W copies (tier 0, see above): place them in tier 0's order. (For k >= 1 the copies aged into
+        // tier k were resolved by the staleness decision: those left are kept as they are.)
+        std::unordered_multimap<uint64_t, size_t> w_of_chunk;  // ref_key(source chunk) -> W piece
+        if (k == 0) {
+            w_state.assign(writing.size(), 0);
+            for (size_t i = 0; i < writing.size(); ++i) {
+                w_of_chunk.emplace(ref_key(writing[i].src), i);
+                writing[i].order = static_cast<uint32_t>(listed.size());  // unlisted: newer than all listed
             }
-            src_where(e, where);
-            for (size_t i = 0; i < e.size(); ++i) {
-                if (in_listing[i] || !(where[i] == kSrcGone || moved_past(where[i], k))) continue;
-                if (k == 0) {  // left tier 0 before the listing: aged now
-                    age_piece(0, e[i]);
-                    e_state[i] = 2;
-                } else {
-                    e_state[i] = 1;  // somewhere in tier k: aged if any listed chunk fails
+            std::vector<uint8_t> in_listing(writing.size(), 0), where;
+            for (size_t p = 0; p < listed.size(); ++p) {
+                const auto range = w_of_chunk.equal_range(ref_key(listed[p]));
+                for (auto it = range.first; it != range.second; ++it) {
+                    in_listing[it->second] = 1;
+                    writing[it->second].order = static_cast<uint32_t>(p);
                 }
+            }
+            src_where(writing, where, false);
+            for (size_t i = 0; i < writing.size(); ++i) {
+                if (in_listing[i] || !(where[i] == kSrcGone || moved_past(where[i], 0))) continue;
+                age_piece(0, writing[i]);  // left tier 0 before the listing: aged now
+                w_state[i] = 2;
             }
         }
         if (void (*hook)(uint32_t) = g_snapshot_listed_test_hook.load(std::memory_order_acquire)) hook(k);
-        for (const ChunkRef& r : listed) {
-            {  // a listed early copy joins tier k's order here
-                const auto range = e_of_chunk.equal_range(ref_key(r));
+        for (size_t p = 0; p < listed.size(); ++p) {
+            const ChunkRef& r = listed[p];
+            {  // a listed W copy joins tier 0's order here (w_of_chunk is empty for k >= 1)
+                const auto range = w_of_chunk.equal_range(ref_key(r));
                 for (auto it = range.first; it != range.second; ++it)
-                    if (e_state[it->second] == 0) e_state[it->second] = 1;
+                    if (w_state[it->second] == 0) w_state[it->second] = 1;
             }
             ChunkInfo info;
-            if (!copy_piece(r, 1, k, fifo[k], &info)) {
+            if (!copy_piece(r, 1, k, static_cast<uint32_t>(p), fifo[k], &info)) {
                 age_out(k);
                 continue;
             }
@@ -571,10 +626,12 @@ bool take_snapshot(Snapshot& out) {
                 age_out(k);  // this chunk and the ones before it precede a hole
         }
         if (demo_lost) age_out(k);
-        std::vector<Piece> kept;
-        for (size_t i = 0; i < e.size(); ++i)
-            if (e_state[i] != 2) kept.push_back(std::move(e[i]));
-        e.swap(kept);
+        if (k == 0) {
+            std::vector<Piece> kept;
+            for (size_t i = 0; i < writing.size(); ++i)
+                if (w_state[i] != 2) kept.push_back(std::move(writing[i]));
+            writing.swap(kept);
+        }
     }
     // Emission order: oldest tier first (consumers tolerate the small disorder of aged chunks).
     for (int k = static_cast<int>(g.ntiers) - 1; k >= 0; --k) {

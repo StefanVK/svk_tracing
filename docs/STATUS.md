@@ -55,13 +55,20 @@ was not run.
    the p99.9 of writer threads on the same cores (Windows).
 9. **Platforms:** macOS untested; no native-Linux hardware numbers (every Linux number is from the
    WSL2 VM or Docker on it).
-10. **Stress "silent holes" residual.** The snapshot over-claimed `TierCoverage`; fixed in round 6
-    (CONC-1, CIO-R1, re-ageing at tier k >= 1; DESIGN 1.5, three regression tests in
-    `test_tiers.cpp`). Residual, not root-caused: Windows `svkt_stress --seconds=10 --hook` 1 of 10
-    runs with 4 holes; the ctest case "snapshots under concurrent demotion have no silent holes"
-    failed 3 times on 2026-11-22 under parallel Docker load (1 of 4806 and 7 of 3695 checked
-    snapshots, `chunks_missed` 0), 0 of 56 reruns. Repro: `svkt_stress --seconds=10 --hook`.
-    Decision 26.
+10. **Stress "silent holes": root-caused and fixed 2026-11-24** (HISTORY): snapshot over-claims at
+    tier k >= 1 cuts (staleness now decided from where each copy's source is at the cut, DESIGN
+    1.5) and a test accounting gap (`reclaim_drop` losses not reported to the loss hook). Windows
+    `svkt_stress --seconds=10 --hook`: unchanged code 3 of 10 runs with holes, fixed 0 of 10.
+    Open: (a) the documented remaining risk (DESIGN 1.5: a copy kept because tier k removed
+    nothing is not re-checked at tier k+1; a tier turning over completely during the snapshot;
+    a thread with no newer-tier data whose tier-k range ends at a discard read after the copies);
+    (b) the cut now holds tier k's mutex while it reads every copy's source position (pool lock in
+    batches of 256): estimated 40-200 us at the default 64 MiB tier 0, 0.6-3 ms at 1 GiB; while
+    held, app threads that must recycle fall back to `reclaim_drop` (accounted drops): measure with
+    a large pool (a perf-gated test) and, if it matters, read generations as atomics in the hold
+    and the tier only when tier k removed chunks; (c) `SeqDedup::commit` / `remove` are quadratic
+    with sparse seqs (outside all locks); (d) the F1 test reads its "tier 1 removed nothing" base
+    after the writing hook's fills (robustness); (e) WSL / Linux stress not rerun.
 12. **g++ 13 latency outliers in Docker, unexplained.** (a) The R2 test "chunk switch never waits
     for a descheduled pool-lock holder" emitted 6-11 ms against its 5 ms gate about five times
     (mostly while the host compiled; never on hosted runners; isolated reruns pass);
@@ -146,8 +153,9 @@ full text of each as of 2026-11-23 is in HISTORY 3.
     an inline runtime gate in the public header or one more out-of-line call per event.
 25. **Save semantics (LC-2):** `noexcept`, removes only a file it created; a throwing save over an
     existing file leaves it truncated / temp file + rename.
-26. **Is the stress-hole residual (item 10) acceptable?** Also: conservative re-ageing at tier
-    k >= 1 drops a few more records than necessary under overload (counted, never claimed).
+26. **Snapshot conservatism (item 10):** at tier k >= 1 cuts copies whose source left are dropped
+    and re-taken, older kept copies are aged; under overload a few more records are aged than
+    strictly necessary (counted, never claimed). Confirm, together with item 10's open risks.
 27. **Reader / CLI choices** (clock-log thinning at 100 us, floor vs. truncate, `svkt capture`
     file creation, `--help` anywhere, 16 epoch bits): confirm (details in HISTORY 3).
 28. **Viewer choices** (name click reveals without selecting, ruler limits, "1 hidden" wording,

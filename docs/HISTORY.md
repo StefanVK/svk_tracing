@@ -548,6 +548,32 @@ requests); since d95554b every run is green (7 green Linux runs in a row at ac11
 
 ## 6. Change log, newest first
 
+### 2026-11-24: snapshot over-claims at tier k >= 1 cuts (item 10 root-caused)
+
+Leads from an adversarial review of the streamer (which also read the snapshot), analysed and fixed test-first;
+the fix went through two adversarial re-reviews (the first found F1 / F2 below, the second nothing new in correctness).
+- Test accounting gap: `reclaim_drop` (an app thread that cannot demote because a tier mutex is held drops the
+  oldest chunk) never reported to the test loss hook; a dropped tier-0 head is exactly 64 Normal records with
+  `chunks_missed` 0, the signature of the 2026-11-22 ctest failures. The library accounts it (`chunks_dropped`,
+  `t_lost`); the hook now gets every record of such a chunk as kind 2 (production cost: one acquire load).
+- Library over-claims (each with a `test_tiers` case that failed before: 25 / 46 / 5 / 102 / 102 over-claims):
+  an F0 copy whose chunk later moved whole into tier 1 kept its tier-0 label; a copy aged into tier k was never
+  re-checked at tier k+1 (the 4-hole stress signature: level-1 holes inside tier-1 coverage, tier-2 neighbours,
+  order inversions); `age_out` dropped early pieces whose records D(k) had already skipped as duplicates; F1 (a
+  first version of the fix re-homed a moved-whole chunk into tier 1 while an older copy stayed tier 0); F2
+  (pre-existing: a chunk recycled out of order behind a pinned head).
+- Fix (`take_snapshot`): inside tier k's mutex hold `src_where` reads where every copy's source is (pool lock via
+  `lock_urgent`, batches of 256); a source "left tier k-1 by the cut" if recycled, listed in F(k) with the copied
+  generation, or moved whole past k; a copy from tier k-1 is dropped for that only if tier k removed chunks since
+  before the copy (chunks leave head first); an aged copy is dropped whenever its source left; kept copies older
+  than a dropped one are aged into tier k (`Piece::order`). Hook `g_snapshot_cut_test_hook(k)`. DESIGN 1.5
+  rewritten with the rules and the remaining risk (STATUS item 10).
+- Stress harness: the hole dump no longer hides holes with aged records; its loss hook ignores kind 2 (coverage
+  already excludes dropped chunks via `t_lost`; inserting them stalled the harness).
+- Evidence (Windows, MSVC 19.52): `svkt_stress --seconds=10 --hook`, 10 runs pinned to CPUs 0-3: unchanged code
+  holes in 3 runs (20 / 82 / 117), fixed 0 in 10 (inversions 0-9 as in clean runs); "snapshots under concurrent
+  demotion have no silent holes" 20/20; new tests 20/20; perf gates 4/4. Not run: WSL / Linux stress, sanitizers.
+
 ### 2026-11-24: reader load and range statistics back to round-5 speed or better (item 22 closed)
 
 Found by the benchmark re-measurement (entry below): on one 10 M-zone file from 487615b's `svkt gen`, HEAD loaded

@@ -921,8 +921,9 @@ void reset_slow_path_stats() noexcept;
 // ---- test / internal hooks ----
 // Cold-path hooks for tests (nullptr / 0 in production; read with one relaxed/acquire load on slow
 // paths only, never on the hot path).
-// Every event dropped at a chunk switch (kind 0, seq = the sequence number it consumed) and every
-// qualifying record lost mid-demotion (kind 1, the record's seq): src = source thread track.
+// Every event dropped at a chunk switch (kind 0, seq = the sequence number it consumed), every
+// qualifying record lost mid-demotion (kind 1, the record's seq) and every record of a chunk dropped
+// without demotion (kind 2, reclaim_drop): src = source thread track.
 inline std::atomic<void (*)(uint64_t src, uint64_t seq, int kind)> g_loss_test_hook{nullptr};
 // close_writing(): between the closed-list push and the unpublish of ThreadSlot::chunk.
 inline std::atomic<void (*)(uint32_t idx)> g_close_test_hook{nullptr};

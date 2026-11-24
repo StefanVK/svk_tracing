@@ -1138,33 +1138,50 @@ struct Scripted {
     uint32_t a = kNone, a_gen = 0, b = kNone, b_gen = 0, y = kNone, y_gen = 0;
     ReclaimResult r_a = ReclaimResult::Failed, r_b = ReclaimResult::Failed;
     bool a_head = false, a_moved = false, a_recycled = false, b_recycled = false, y_recycled = false;
-    int writing_runs = 0, listed_runs = 0;
-    static constexpr unsigned kAll = 0xF, kNormal = 1u << 1;
+    int writing_runs = 0, listed_runs = 0, cut_runs = 0;
+    // removed[k] of a tier, as read by a hook (rem1: at the writing hook; rem2: at tier 2's cut hook)
+    uint64_t rem1 = 0, rem2 = 0;
+    bool rem1_same = false, rem1_changed = false, rem2_changed = false, h_recycled = false;
+    static constexpr unsigned kAll = 0xF, kNormal = 1u << 1, kDetail = 1u << 0;
+    size_t chunk_first = 0;  // index of the first event written into the thread's current chunk
+    size_t a_first = 0;      // chunk_first of A
+    size_t b_first = 0;      // chunk_first of B
+    bool b_moved = false;
     void emit(unsigned mask) {
         while (next < w.when.size() && !(mask & (1u << (next % 4)))) w.dropped[next++] = 1;
         if (next >= w.when.size()) return;
         const size_t i = next++;
         const uint64_t d0 = t->n_dropped_no_chunk.load();
+        const uint32_t c0 = t->chunk.load();
         const uint64_t ta = svkt::now_ticks();
         svkt_test::instant_args(g_locs[i % 4], "i", base + static_cast<int64_t>(i));
         w.when[i] = {ta, svkt::now_ticks()};
         w.dropped[i] = t->n_dropped_no_chunk.load() != d0;
+        if (t->chunk.load() != c0) chunk_first = i;  // (a switch puts the event into the new chunk)
     }
     // Writes with masks[s] until the thread switched chunks masks.size() times; A = the chunk
     // writing now, B = the next one.
     void fill(std::initializer_list<unsigned> masks) {
+        a_first = chunk_first;
         a = t->chunk.load();
         a_gen = G()->chunks[a].generation.load();
         uint32_t cur = a;
         size_t switches = 0;
         const std::vector<unsigned> m(masks);
         while (switches < m.size() && next < w.when.size()) {
-            emit(m[switches]);
+            // Near the end of a chunk, only levels both this chunk's and the next one's masks allow: the
+            // event that switches chunks lands in the next chunk, and each chunk holds its mask's
+            // levels only.
+            unsigned mask = m[switches];
+            const bool near_full = G()->chunks[cur].committed.load() + 128 > G()->chunk_size;
+            if (near_full && switches + 1 < m.size() && (mask & m[switches + 1])) mask &= m[switches + 1];
+            emit(mask);
             if (t->chunk.load() != cur) {
                 cur = t->chunk.load();
                 if (++switches == 1) {
                     b = cur;
                     b_gen = G()->chunks[cur].generation.load();
+                    b_first = chunk_first;
                 }
             }
         }
@@ -1201,7 +1218,7 @@ Scripted* g_sc = nullptr;
 // Runs the scripted writer: events with pre_mask until pre_switches chunk switches, a service pass,
 // 20 more, then the snapshot with the given hooks.
 Snapshot run_scripted(Scripted& sc, int64_t base, size_t pre_switches, unsigned pre_mask, void (*writing_hook)(),
-                      void (*listed_hook)(uint32_t)) {
+                      void (*listed_hook)(uint32_t), void (*cut_hook)(uint32_t) = nullptr) {
     constexpr size_t kN = 40000;
     sc.base = base;
     sc.w.when.resize(kN);
@@ -1209,6 +1226,7 @@ Snapshot run_scripted(Scripted& sc, int64_t base, size_t pre_switches, unsigned 
     g_sc = &sc;
     g_snapshot_writing_test_hook.store(writing_hook);
     g_snapshot_listed_test_hook.store(listed_hook);
+    g_snapshot_cut_test_hook.store(cut_hook);
     Snapshot s;
     bool ok = false;
     std::thread([&] {
@@ -1230,9 +1248,59 @@ Snapshot run_scripted(Scripted& sc, int64_t base, size_t pre_switches, unsigned 
     }).join();
     g_snapshot_writing_test_hook.store(nullptr);
     g_snapshot_listed_test_hook.store(nullptr);
+    g_snapshot_cut_test_hook.store(nullptr);
     g_sc = nullptr;
     REQUIRE(ok);
     return s;
+}
+
+uint64_t removed_of(uint32_t k) { return G()->tiers[k].removed.load(); }
+
+// Recycles tier k's oldest chunk (service step); true if it left the FIFO.
+bool recycle_head(Global& gg, uint32_t k) {
+    uint32_t freed = kNone;
+    const ReclaimResult r = reclaim_step(gg, k, Wait::Block, &freed);
+    if (r == ReclaimResult::Freed) {
+        std::lock_guard<PoolMutex> lk(gg.mu);
+        push_free_locked(gg, freed);
+    }
+    return r != ReclaimResult::Failed;
+}
+
+// The tier-0 part of the scripts below (as in the test "a copy aged into tier 1 is aged again ..."):
+// A (the copied writing chunk), B and C are listed in tier 0 with A at the head; after the listing,
+// A and B are demoted, so their copies fail and the W copy of A is aged into tier 1 by the snapshot
+// (aged[1]). Their records sit in tier 1 (y: the tier-1 chunk closed meanwhile, if any, and D(1)).
+void script_writing_abc() {
+    Scripted& h = *g_sc;
+    ++h.writing_runs;
+    h.rem1 = removed_of(1);  // = the snapshot's base for tier 1 (nothing recycled since it was read)
+    h.fill({Scripted::kAll, Scripted::kAll, Scripted::kAll});
+    h.a_to_head();
+}
+void script_demote_ab_after_listing() {
+    Scripted& h = *g_sc;
+    Global& gg = *G();
+    uint32_t tail0 = kNone;
+    {
+        std::lock_guard<PoolMutex> lk(gg.mu);
+        tail0 = gg.tiers[1].tail;
+    }
+    h.r_a = recycle_tier0_head(gg);
+    h.r_b = recycle_tier0_head(gg);
+    std::lock_guard<PoolMutex> lk(gg.mu);
+    h.a_recycled = gg.chunks[h.a].generation.load() != h.a_gen;
+    h.b_recycled = gg.chunks[h.b].generation.load() != h.b_gen;
+    if (gg.tiers[1].tail != tail0) {
+        h.y = gg.tiers[1].tail;
+        h.y_gen = gg.chunks[h.y].generation.load();
+    }
+}
+// Tier 1's cut hook of these scripts: tier 1 removed nothing since the snapshot started, so before the
+// fix the aged copy of A survived tier 1's staleness decision (the scenario's precondition).
+void script_check_rem1() {
+    Scripted& h = *g_sc;
+    h.rem1_same = removed_of(1) == h.rem1;
 }
 }  // namespace
 
@@ -1282,6 +1350,9 @@ TEST_CASE("a copy aged into tier 1 is aged again when a tier-1 copy fails (tier 
     // discarded), so its copy fails. Kept in tier 1, the aged copy of A (older than Y's records)
     // would let tier 1 claim Normal completeness over Y's span, while tier 2's range ends before
     // it (stress harness: "silent hole ... lv 1 ... inside tier-1 coverage", tier-2 neighbours).
+    // (The aged copy is now dropped at tier 1's cut instead, its source having been recycled, and
+    // A's records are taken from Y and D(1), aged with Y in place: see the two tests below that start
+    // the same way.)
     ensure_init();
     service_pause(true);
     service_run_once();
@@ -1335,6 +1406,494 @@ TEST_CASE("a copy aged into tier 1 is aged again when a tier-1 copy fails (tier 
     REQUIRE(sc.y_recycled);
     std::string desc;
     const size_t bad = coverage_overclaims(s, sc.w, sc.base, &desc);
+    INFO(desc);
+    CHECK(bad == 0);
+    service_pause(false);
+}
+
+TEST_CASE("a chunk moved whole into tier 1 after its tier-0 copy does not let tier 0 claim its successors") {
+    // A (Normal records only) and B (all levels) are listed and copied from tier 0. Before
+    // tier 1's cut, A is moved whole into tier 1 (same generation) and B is demoted (its Detail
+    // records discarded), and tier 1 removes a chunk, so B's copy is stale and B's records are
+    // taken from D(1). Kept as tier-0 data, the copy of A (older than B) would let tier 0 claim
+    // Detail completeness across B.
+    ensure_init();
+    service_pause(true);
+    service_run_once();
+    Scripted sc;
+    const Snapshot s = run_scripted(
+        sc, 74000000, 60, Scripted::kNormal,
+        +[] {
+            Scripted& h = *g_sc;
+            ++h.writing_runs;
+            h.fill({Scripted::kNormal, Scripted::kAll, Scripted::kAll});
+            h.a_to_head();
+        },
+        nullptr,
+        +[](uint32_t tier) {
+            if (tier != 1) return;
+            Scripted& h = *g_sc;
+            Global& gg = *G();
+            ++h.cut_runs;
+            h.r_a = recycle_tier0_head(gg);  // A: every record qualifies, moved whole
+            h.r_b = recycle_tier0_head(gg);  // B: demoted, its Detail records discarded
+            uint32_t head = kNone;
+            {
+                std::lock_guard<PoolMutex> lk(gg.mu);
+                head = gg.tiers[1].head;
+            }
+            const uint64_t r0 = removed_of(1);
+            if (head != h.a) recycle_head(gg, 1);  // tier 1's oldest chunk leaves: B's copy is stale
+            h.rem1_changed = removed_of(1) != r0;
+            std::lock_guard<PoolMutex> lk(gg.mu);
+            h.a_moved = gg.chunks[h.a].generation.load() == h.a_gen && gg.chunks[h.a].tier == 1 &&
+                        gg.chunks[h.a].state.load() == ChunkState::Closed;
+            h.b_recycled = gg.chunks[h.b].generation.load() != h.b_gen;
+        });
+    REQUIRE(sc.writing_runs == 1);
+    REQUIRE(sc.cut_runs == 1);
+    REQUIRE(sc.a_head);
+    REQUIRE(sc.r_a == ReclaimResult::Moved);
+    REQUIRE(sc.a_moved);
+    REQUIRE(sc.r_b == ReclaimResult::Freed);
+    REQUIRE(sc.b_recycled);
+    REQUIRE(sc.rem1_changed);
+    CHECK(sc.tier_records(s, 0) > 0);  // C (and the writing chunk) copied as tier-0 data
+    std::string desc;
+    const size_t bad = coverage_overclaims(s, sc.w, sc.base, &desc);
+    INFO(desc);
+    CHECK(bad == 0);
+    service_pause(false);
+}
+
+TEST_CASE("a copy aged into tier 1 does not stay tier-1 data when its successors leave tier 1 after their copy") {
+    // The W copy of A is aged into tier 1 by the snapshot (A and B are demoted after tier 0's
+    // listing, so their copies fail); tier 1 removed nothing, so (formerly) that aged copy
+    // survived tier 1's staleness decision while the copies of tier 1 skipped A's records as
+    // duplicates. After tier 1's copies (B's records among them) and before tier 2's cut, tier 1
+    // turns over into tier 2 (B's Normal records discarded) and tier 2 removes a chunk: tier 1's
+    // copies are stale at tier 2's cut and B's records are taken from tier 2. The aged copy of A
+    // (older) must not stay in tier 1: tier 1 would claim Normal completeness over B's span (stress
+    // harness: "silent hole ... lv 1 ... inside tier-1 coverage", tier-2 demotion-chunk neighbours,
+    // tier_order_inversions).
+    ensure_init();
+    service_pause(true);
+    service_run_once();
+    Scripted sc;
+    const Snapshot s = run_scripted(
+        sc, 76000000, 2, Scripted::kAll, +[] { script_writing_abc(); },
+        +[](uint32_t tier) {
+            ++g_sc->listed_runs;
+            if (tier == 0) script_demote_ab_after_listing();
+        },
+        +[](uint32_t tier) {
+            Scripted& h = *g_sc;
+            Global& gg = *G();
+            ++h.cut_runs;
+            if (tier == 1) {
+                script_check_rem1();
+                return;
+            }
+            h.rem2 = removed_of(2);
+            // Close D(1) (it holds B's newest records) by demoting tier 0's next chunks into it ...
+            uint32_t d1 = kNone, d1_gen = 0;
+            {
+                std::lock_guard<PoolMutex> lk(gg.mu);
+                d1 = gg.tiers[1].demo;
+                if (d1 != kNone) d1_gen = gg.chunks[d1].generation.load();
+            }
+            for (int guard = 0; guard < 64 && d1 != kNone; ++guard) {
+                {
+                    std::lock_guard<PoolMutex> lk(gg.mu);
+                    if (gg.tiers[1].demo != d1) break;
+                }
+                if (!recycle_head(gg, 0)) break;
+            }
+            // ... and demote tier 1 into tier 2 up to and including it.
+            for (int guard = 0; guard < 64 && d1 != kNone && gg.chunks[d1].generation.load() == d1_gen; ++guard)
+                if (!recycle_head(gg, 1)) break;
+            h.y_recycled = d1 != kNone && gg.chunks[d1].generation.load() != d1_gen;
+            if (removed_of(2) == h.rem2) recycle_head(gg, 2);
+            h.rem2_changed = removed_of(2) != h.rem2;
+        });
+    REQUIRE(sc.writing_runs == 1);
+    REQUIRE(sc.cut_runs == 2);
+    REQUIRE(sc.a_head);
+    REQUIRE(sc.a_recycled);
+    REQUIRE(sc.b_recycled);
+    REQUIRE(sc.rem1_same);
+    REQUIRE(sc.y_recycled);
+    REQUIRE(sc.rem2_changed);
+    // Per tier, no record of the thread retained in tier 2 is newer than one retained in tier 1.
+    uint64_t max2 = 0, min1 = ~0ull;
+    for (const SnapChunk& c : s.chunks) {
+        rec::View v;
+        for (size_t off = 0; off < c.bytes.size();) {
+            REQUIRE(rec::decode(c.bytes.data() + off, c.bytes.size() - off, c.owner_track, v));
+            off += v.size;
+            if (v.src != sc.w.track) continue;
+            if (c.tier == 2) max2 = std::max(max2, v.seq);
+            if (c.tier == 1) min1 = std::min(min1, v.seq);
+        }
+    }
+    CHECK_MESSAGE(!(min1 != ~0ull && max2 > min1), "tier-2 seq " << max2 << " newer than tier-1 seq " << min1);
+    std::string desc;
+    const size_t bad = coverage_overclaims(s, sc.w, sc.base, &desc);
+    INFO(desc);
+    CHECK(bad == 0);
+    service_pause(false);
+}
+
+TEST_CASE("a copy aged into tier 1 is not aged again over records that tier 1 still holds") {
+    // As above, the W copy of A is aged into tier 1 and (formerly) survived tier 1's staleness
+    // decision (tier 1 removed nothing) while the copies of tier 1 (D(1), the chunk holding A's
+    // records) skip A's records as duplicates. Then tier 1's oldest listed chunk fails to copy.
+    // Formerly, the aged copy was aged again there (its Normal records dropped), so A's Normal
+    // records were missing from the snapshot although tier 1 holds them, and tier 1's range (from
+    // the thread's older tier-1 records listed after the failed chunk) spanned them.
+    ensure_init();
+    service_pause(true);
+    service_run_once();
+    Scripted sc;
+    const Snapshot s = run_scripted(
+        sc, 77000000, 12, Scripted::kAll, +[] { script_writing_abc(); },
+        +[](uint32_t tier) {
+            Scripted& h = *g_sc;
+            Global& gg = *G();
+            ++h.listed_runs;
+            if (tier == 0) {
+                script_demote_ab_after_listing();
+            } else if (tier == 1) {
+                uint32_t head = kNone, head_gen = 0;
+                {
+                    std::lock_guard<PoolMutex> lk(gg.mu);
+                    head = gg.tiers[1].head;
+                    if (head != kNone) head_gen = gg.chunks[head].generation.load();
+                }
+                if (head != kNone) recycle_head(gg, 1);  // its copy fails: age_out(1) right at the start
+                h.h_recycled = head != kNone && gg.chunks[head].generation.load() != head_gen;
+            }
+        },
+        +[](uint32_t tier) {
+            ++g_sc->cut_runs;
+            if (tier == 1) script_check_rem1();
+        });
+    REQUIRE(sc.writing_runs == 1);
+    REQUIRE(sc.a_head);
+    REQUIRE(sc.a_recycled);
+    REQUIRE(sc.b_recycled);
+    REQUIRE(sc.rem1_same);
+    REQUIRE(sc.h_recycled);
+    REQUIRE(s.chunks_missed >= 3);  // A's and B's tier-0 copies and the recycled tier-1 head's
+    // The scenario: tier 1 retains Normal records of the thread older than A's (listed after the
+    // failed head), so a tier-1 range from them would span A's.
+    bool older_normal = false;
+    for (const SnapChunk& c : s.chunks) {
+        if (c.tier != 1) continue;
+        rec::View v;
+        for (size_t off = 0; off < c.bytes.size();) {
+            REQUIRE(rec::decode(c.bytes.data() + off, c.bytes.size() - off, c.owner_track, v));
+            off += v.size;
+            if (v.src == sc.w.track && v.level == 1 && arg_i(v) - sc.base < static_cast<int64_t>(sc.a_first))
+                older_normal = true;
+        }
+    }
+    REQUIRE(older_normal);
+    // The thread's Normal records retained anywhere form one contiguous range (A's included).
+    std::vector<int64_t> normal;
+    for_each_record(s, [&](const rec::View& v) {
+        if (v.src == sc.w.track && v.level == 1) normal.push_back(arg_i(v) - sc.base);
+    });
+    std::sort(normal.begin(), normal.end());
+    normal.erase(std::unique(normal.begin(), normal.end()), normal.end());
+    size_t missing = 0;
+    for (size_t i = 1; i < normal.size(); ++i)
+        for (int64_t q = normal[i - 1] + 4; q < normal[i]; q += 4)
+            if (!sc.w.dropped[static_cast<size_t>(q)]) ++missing;
+    CHECK_MESSAGE(missing == 0, missing << " Normal records missing between retained ones");
+    std::string desc;
+    const size_t bad = coverage_overclaims(s, sc.w, sc.base, &desc);
+    INFO(desc);
+    CHECK(bad == 0);
+    service_pause(false);
+}
+
+TEST_CASE("a chunk moved whole into tier 1 while tier 1 removed nothing stays tier-0 data with its older neighbours") {
+    // A (all levels), B (Normal records only, full) and C are listed and copied from tier 0. Before
+    // tier 1's cut, A is demoted record by record into D(1) and B is moved whole into tier 1 (same
+    // generation); tier 1 removes nothing, so A's copy stays tier-0 data (its records in tier 1 are
+    // skipped there as duplicates). B's copy must stay tier-0 data too: re-taken from tier 1 alone,
+    // B's records can vanish from the snapshot (here tier 1 is recycled through B before B is
+    // copied) while tier 0's range, from A to C, spans them.
+    ensure_init();
+    service_pause(true);
+    service_run_once();
+    Scripted sc;
+    // Normal-only chunks before A move whole (D(1) is then empty when A is demoted); A holds Detail and
+    // Normal records, so its demotion fills D(1) between half and full and B moves whole after it.
+    const Snapshot s = run_scripted(
+        sc, 79000000, 30, Scripted::kNormal,
+        +[] {
+            Scripted& h = *g_sc;
+            ++h.writing_runs;
+            h.fill({Scripted::kDetail | Scripted::kNormal, Scripted::kNormal, Scripted::kAll});
+            h.a_to_head();
+        },
+        +[](uint32_t tier) {
+            Scripted& h = *g_sc;
+            Global& gg = *G();
+            ++h.listed_runs;
+            if (tier != 1) return;
+            for (int guard = 0; guard < 64 && gg.chunks[h.b].generation.load() == h.b_gen; ++guard)
+                if (!recycle_head(gg, 1)) break;
+            h.y_recycled = gg.chunks[h.b].generation.load() != h.b_gen;  // B left tier 1 before its copy
+        },
+        +[](uint32_t tier) {
+            if (tier != 1) return;
+            Scripted& h = *g_sc;
+            Global& gg = *G();
+            ++h.cut_runs;
+            const uint64_t r0 = removed_of(1);
+            h.r_a = recycle_tier0_head(gg);  // A: demoted (it has Detail records)
+            h.r_b = recycle_tier0_head(gg);  // B: every record qualifies, moved whole
+            h.rem1_same = removed_of(1) == r0;
+            std::lock_guard<PoolMutex> lk(gg.mu);
+            h.a_recycled = gg.chunks[h.a].generation.load() != h.a_gen;
+            h.b_moved = gg.chunks[h.b].generation.load() == h.b_gen && gg.chunks[h.b].tier == 1 &&
+                        gg.chunks[h.b].state.load() == ChunkState::Closed;
+        });
+    REQUIRE(sc.writing_runs == 1);
+    REQUIRE(sc.cut_runs == 1);
+    REQUIRE(sc.a_head);
+    REQUIRE(sc.r_a == ReclaimResult::Freed);
+    REQUIRE(sc.a_recycled);
+    REQUIRE(sc.r_b == ReclaimResult::Moved);
+    REQUIRE(sc.b_moved);
+    REQUIRE(sc.rem1_same);
+    REQUIRE(sc.y_recycled);
+    std::string desc;
+    const size_t bad = coverage_overclaims(s, sc.w, sc.base, &desc);
+    INFO(desc);
+    CHECK(bad == 0);
+    service_pause(false);
+}
+
+TEST_CASE("a chunk recycled out of order before tier 1's cut does not let tier 0 claim it between kept copies") {
+    // A (all levels), B (Detail records only) and C are listed and copied from tier 0. Before tier
+    // 1's cut, a reader has A (the head) pinned while B is discarded (nothing in it qualifies for
+    // tier 1, so recycling skips the pinned head), and tier 1 removes a chunk: B's copy is stale and
+    // dropped. A's copy, older than B, must not stay tier-0 data next to C's: tier 0 would claim
+    // B's discarded Detail records. (It is aged into tier 1, like the predecessors of any chunk
+    // recycled out of order.)
+    ensure_init();
+    service_pause(true);
+    service_run_once();
+    Scripted sc;
+    const Snapshot s = run_scripted(
+        sc, 80000000, 2, Scripted::kAll,
+        +[] {
+            Scripted& h = *g_sc;
+            ++h.writing_runs;
+            h.fill({Scripted::kAll, Scripted::kDetail, Scripted::kAll});
+            h.a_to_head();
+        },
+        nullptr,
+        +[](uint32_t tier) {
+            if (tier != 1) return;
+            Scripted& h = *g_sc;
+            Global& gg = *G();
+            ++h.cut_runs;
+            ChunkInfo info;
+            if (pin_chunk(gg, h.a, h.a_gen, &info)) {
+                recycle_head(gg, 0);  // skips the pinned head: B is discarded
+                unpin_chunk(gg, h.a);
+            }
+            const uint64_t r0 = removed_of(1);
+            recycle_head(gg, 1);
+            h.rem1_changed = removed_of(1) != r0;
+            h.a_recycled = gg.chunks[h.a].generation.load() != h.a_gen;
+            h.b_recycled = gg.chunks[h.b].generation.load() != h.b_gen;
+        });
+    REQUIRE(sc.writing_runs == 1);
+    REQUIRE(sc.cut_runs == 1);
+    REQUIRE(sc.a_head);
+    REQUIRE_FALSE(sc.a_recycled);
+    REQUIRE(sc.b_recycled);
+    REQUIRE(sc.rem1_changed);
+    CHECK(sc.tier_records(s, 0) > 0);  // C (and the writing chunk) copied as tier-0 data
+    std::string desc;
+    const size_t bad = coverage_overclaims(s, sc.w, sc.base, &desc);
+    INFO(desc);
+    CHECK(bad == 0);
+    service_pause(false);
+}
+
+TEST_CASE("a copy aged into tier 1 whose chunk is still in tier 0 at tier 1's cut is kept as tier-1 data") {
+    // A (all levels) is tier 0's head, pinned by a reader while B (Detail records only) is discarded
+    // out of order after tier 0's listing: B's copy fails, so the copies of A are aged into tier 1 by
+    // the snapshot. A itself is still in tier 0 at tier 1's cut, so the aged copy is newer than
+    // everything listed in tier 1 and is kept: A's records at tier 1's levels are in the snapshot.
+    ensure_init();
+    service_pause(true);
+    service_run_once();
+    Scripted sc;
+    const Snapshot s = run_scripted(
+        sc, 81000000, 2, Scripted::kAll,
+        +[] {
+            Scripted& h = *g_sc;
+            ++h.writing_runs;
+            h.fill({Scripted::kAll, Scripted::kDetail, Scripted::kAll});
+            h.a_to_head();
+        },
+        +[](uint32_t tier) {
+            Scripted& h = *g_sc;
+            Global& gg = *G();
+            ++h.listed_runs;
+            if (tier != 0) return;
+            ChunkInfo info;
+            if (pin_chunk(gg, h.a, h.a_gen, &info)) {
+                recycle_head(gg, 0);  // skips the pinned head: B is discarded, its copy fails
+                unpin_chunk(gg, h.a);
+            }
+            h.a_recycled = gg.chunks[h.a].generation.load() != h.a_gen;
+            h.b_recycled = gg.chunks[h.b].generation.load() != h.b_gen;
+        });
+    REQUIRE(sc.writing_runs == 1);
+    REQUIRE(sc.a_head);
+    REQUIRE_FALSE(sc.a_recycled);
+    REQUIRE(sc.b_recycled);
+    REQUIRE(sc.b_first > sc.a_first);
+    std::set<int64_t> in_tier1;
+    for (const SnapChunk& c : s.chunks) {
+        if (c.tier != 1) continue;
+        rec::View v;
+        for (size_t off = 0; off < c.bytes.size();) {
+            REQUIRE(rec::decode(c.bytes.data() + off, c.bytes.size() - off, c.owner_track, v));
+            off += v.size;
+            if (v.src == sc.w.track) in_tier1.insert(arg_i(v) - sc.base);
+        }
+    }
+    size_t a_qualifying = 0, a_missing = 0;
+    for (size_t i = sc.a_first; i < sc.b_first; ++i) {
+        if (i % 4 == 0 || sc.w.dropped[i]) continue;
+        ++a_qualifying;
+        a_missing += !in_tier1.count(static_cast<int64_t>(i));
+    }
+    REQUIRE(a_qualifying > 0);
+    CHECK(a_missing == 0);
+    std::string desc;
+    const size_t bad = coverage_overclaims(s, sc.w, sc.base, &desc);
+    INFO(desc);
+    CHECK(bad == 0);
+    service_pause(false);
+}
+
+TEST_CASE("a tier-0 chunk dropped while tier 1's mutex is held is reported to the loss hook and not claimed") {
+    // Item 10 (a): application threads never wait for a tier mutex. While tiers[1].mu is held (here
+    // by a helper thread: a service thread descheduled mid-demotion, or a snapshot at its cut), a
+    // writer's chunk switch cannot demote and falls back to reclaim_drop, which drops the oldest
+    // chunk of the highest non-empty tier FIFO: tier 2's and tier 1's first (D(1) is not in the FIFO
+    // and keeps its records), then tier 0's head. That leaves a hole between D(1)'s records of the
+    // thread and its newer tier-0 records. It is accounted (chunks_dropped, t_lost: coverage does not
+    // claim it) and must be reported by identity to g_loss_test_hook (kind 2): the test "snapshots
+    // under concurrent demotion have no silent holes" relies on it (it failed under parallel load
+    // with one tier-0 chunk's 64 Normal records missing, chunks_missed 0).
+    ensure_init();
+    service_pause(true);
+    service_run_once();
+    struct Lost {
+        std::mutex mu;
+        std::set<std::pair<uint64_t, uint64_t>> seqs;  // (src, 40-bit seq)
+        std::set<std::pair<uint64_t, uint64_t>> kind2;
+    };
+    static Lost lost;
+    {
+        std::lock_guard<std::mutex> lk(lost.mu);
+        lost.seqs.clear();
+        lost.kind2.clear();
+    }
+    g_loss_test_hook.store(+[](uint64_t s_, uint64_t q, int kind) {
+        std::lock_guard<std::mutex> lk(lost.mu);
+        lost.seqs.insert({s_, q & ((1ull << 40) - 1)});
+        if (kind == 2) lost.kind2.insert({s_, q & ((1ull << 40) - 1)});
+    });
+    Global& g = *G();
+    constexpr int64_t kBase = 78000000;
+    constexpr size_t kN = 60000;
+    Written w;
+    w.when.resize(kN);
+    w.dropped.resize(kN);
+    size_t written = 0;
+    uint64_t drops0 = 0, drops1 = 0, rem0_0 = 0, rem0_1 = 0;
+    std::thread([&] {
+        ThreadSlot* t = current_slot();
+        w.track = t->ctx.track.load();
+        auto emit = [&] {
+            const size_t i = written++;
+            const uint64_t d0 = t->n_dropped_no_chunk.load();
+            const uint64_t ta = svkt::now_ticks();
+            svkt_test::instant_args(g_locs[i % 4], "i", kBase + static_cast<int64_t>(i));
+            w.when[i] = {ta, svkt::now_ticks()};
+            w.dropped[i] = t->n_dropped_no_chunk.load() != d0;
+        };
+        // Tier 0 overflows into tier 1: D(1) holds this thread's records.
+        while (written < 4000) emit();
+        service_run_once();
+        std::atomic<int> phase{0};
+        std::thread holder([&] {
+            std::lock_guard<std::mutex> lk(g.tiers[1].mu);
+            phase = 1;
+            while (phase.load() != 2) std::this_thread::yield();
+        });
+        while (phase.load() != 1) std::this_thread::yield();
+        drops0 = slow_path_stats().chunks_dropped;
+        rem0_0 = removed_of(0);
+        // Only reclaim_drop takes tier 0's chunks now (the service is paused, demotion needs the mutex).
+        while (written < kN && removed_of(0) == rem0_0) emit();
+        for (int i = 0; i < 20 && written < kN; ++i) emit();
+        rem0_1 = removed_of(0);
+        drops1 = slow_path_stats().chunks_dropped;
+        phase = 2;
+        holder.join();
+    }).join();
+    w.when.resize(written);
+    w.dropped.resize(written);
+    Snapshot s;
+    REQUIRE(take_snapshot(s));
+    g_loss_test_hook.store(nullptr);
+    REQUIRE(rem0_1 != rem0_0);  // a tier-0 chunk was dropped
+    REQUIRE(drops1 > drops0);
+    // Normal records of the thread missing between retained ones: the dropped chunk's (the scenario)
+    // and, by identity, reported to the loss hook.
+    std::vector<int64_t> normal;
+    int64_t seq_off = 0;
+    for_each_record(s, [&](const rec::View& v) {
+        if (v.src != w.track || v.level != 1) return;
+        normal.push_back(arg_i(v) - kBase);
+        seq_off = static_cast<int64_t>(v.seq) - (arg_i(v) - kBase);
+    });
+    std::sort(normal.begin(), normal.end());
+    normal.erase(std::unique(normal.begin(), normal.end()), normal.end());
+    size_t missing = 0, unaccounted = 0, as_kind2 = 0;
+    {
+        std::lock_guard<std::mutex> lk(lost.mu);
+        for (size_t i = 1; i < normal.size(); ++i)
+            for (int64_t q = normal[i - 1] + 4; q < normal[i]; q += 4) {
+                if (w.dropped[static_cast<size_t>(q)]) continue;
+                ++missing;
+                const std::pair<uint64_t, uint64_t> key{w.track, static_cast<uint64_t>(q + seq_off)};
+                if (!lost.seqs.count(key)) ++unaccounted;
+                if (lost.kind2.count(key)) ++as_kind2;
+            }
+    }
+    MESSAGE("Normal records missing " << missing << ", not reported to the loss hook " << unaccounted
+                                      << ", reported as kind 2 " << as_kind2 << ", chunks dropped "
+                                      << (drops1 - drops0));
+    REQUIRE(missing > 0);
+    CHECK(unaccounted == 0);
+    CHECK(as_kind2 == missing);  // the dropped chunk's records, reported by reclaim_drop
+    std::string desc;
+    const size_t bad = coverage_overclaims(s, w, kBase, &desc);
     INFO(desc);
     CHECK(bad == 0);
     service_pause(false);

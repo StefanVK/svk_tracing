@@ -15,10 +15,10 @@
 //
 // A chunk recycled between listing and copying loses its records below the next tier's
 // min_level; the chunks of its tier copied before it (older) are then aged in the snapshot the
-// same way (so are the copies taken from the tier before whose records may sit in front of it: a
-// thread's writing chunk that left tier 0 before tier 0's FIFO was listed, and copies aged into the
-// tier whose source chunk had already moved into it), so no tier has a silent hole in the middle of
-// its retained range.
+// same way (so is a thread's writing-chunk copy whose chunk left tier 0 before tier 0's FIFO was
+// listed), so no tier has a silent hole in the middle of its retained range. At tier k >= 1's cut,
+// copies whose source left tier k-1 by the cut are dropped and taken again where the records are
+// now (see take_snapshot and DESIGN 1.5 for the exact rules).
 //
 // The result is ordered for emission: oldest tier first (FIFO oldest -> newest, then the
 // tier's demotion chunk), then tier 0, then the threads' current chunks.
@@ -135,7 +135,8 @@ struct Snapshot {
     uint64_t records = 0;
     uint64_t duplicates = 0;
     uint64_t chunks_missed = 0;  // chunks recycled between listing and pinning (data moved on)
-    uint64_t records_aged = 0;   // copied records dropped to keep each tier contiguous (see take_snapshot)
+    uint64_t records_aged = 0;   // copied records aged out to keep each tier contiguous (see take_snapshot;
+                                 // not the copies dropped as stale, whose records are taken again)
 };
 
 // Returns false if the library was never initialized.
@@ -149,9 +150,13 @@ inline std::atomic<void (*)()> g_snapshot_test_hook{nullptr};
 // listed (tests use it to close and recycle a copied writing chunk at exactly that point).
 inline std::atomic<void (*)()> g_snapshot_writing_test_hook{nullptr};
 // Test hook: called once per tier k after its FIFO was listed (for k >= 1: the cut, see
-// take_snapshot) and its gap_seq read, before the listed chunks (and D(k)) are copied (tests use it
-// to recycle a listed chunk so that its copy fails).
+// take_snapshot), its gap_seq read and (k >= 1) D(k) copied, before the listed chunks are copied
+// (tests use it to recycle a listed chunk so that its copy fails).
 inline std::atomic<void (*)(uint32_t tier)> g_snapshot_listed_test_hook{nullptr};
+// Test hook: called once per tier k >= 1 right before the hold of tiers[k].mu that makes tier k's
+// cut, after every copy from tier k-1 (tests use it to move or recycle copied chunks at exactly
+// that point).
+inline std::atomic<void (*)(uint32_t tier)> g_snapshot_cut_test_hook{nullptr};
 
 // ---------------------------------------------------------------------------------------
 // Building blocks for live streaming (used by take_snapshot as well)

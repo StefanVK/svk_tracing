@@ -647,27 +647,52 @@ are kept for `TierCoverage`). The last tier simply drops its oldest chunk.
 * **Snapshots** (`take_snapshot()`, used by saves and by the streamer's history)
   read each tier *k ≥ 1* as one cut, in one hold of tier *k*'s mutex: a barrier for
   in-flight demotions, the FIFO listing plus the demotion chunk's identity, and a
-  staleness decision. Copies from tier *k−1* whose source was recycled while tier *k*
-  removed chunks since before the copy, or moved whole past tier *k* (same generation),
-  are dropped (and un-deduplicated), so their records are taken from where they are at
-  the cut. Copied chunks that precede a
+  staleness decision. A copy taken before the cut (from tier *k−1*, or aged into tier *k*,
+  below) whose source chunk had left tier *k−1* at the cut (recycled, listed in tier *k*'s
+  FIFO with the copied generation, or moved whole past tier *k*; read in the same hold) is
+  dropped (and un-deduplicated), so its records are taken from where they are at the cut.
+  A copy taken from tier *k−1* is dropped so only if tier *k* removed chunks since before
+  the copy (tier *k* may then have discarded records newer than the copy but older than
+  the cut); otherwise all such copies are kept. Sources leave tier *k−1* head first, so
+  the ones that left by the cut are its oldest; dropping only some of them (a chunk moved
+  whole into tier *k* but not the older one demoted before it) would leave an older copy
+  in tier *k−1* while a newer chunk's records sit in tier *k* only, where they can still
+  vanish from the snapshot (failed copy, ageing, a later staleness decision): tier *k−1*'s
+  range would span them. A copy aged into tier *k* is dropped whatever tier *k* removed: it
+  stands in for records the copies of tier *k* skip as duplicates, so kept it could neither
+  be aged at their real place when a tier-*k* chunk fails (they would vanish from the
+  snapshot while the pool holds them) nor be re-checked at tier *k+1*'s cut (only copies
+  taken from tier *k* are), and an older tier's range would span records a newer tier
+  discarded. It holds only records that qualify for tier *k*; dropping it gives up records
+  the pool no longer has only if its source was dropped without demotion or lost records
+  mid-demotion, which is accounted (`t_lost`, pending recycles): an under-claim. (Not
+  accounted per thread: a multi-source chunk larger than 64 KiB that an application thread
+  drops, as for that drop itself; never with the default chunk size.) Recycling out of
+  order (behind a pinned head) breaks the head-first order: kept copies of tier *k−1* older
+  than a dropped one are aged instead (their sources are still in tier *k−1*), so tier
+  *k−1* does not span the dropped one's records.
+  Copied chunks that precede a
   recycled one (out-of-order recycle, failed copy) are **aged**: records that
   qualify for tier *k+1* are kept as tier *k+1* data, the rest are dropped (in the
-  last tier all of them; `Snapshot::records_aged`). Copies that become tier *k* data
-  before tier *k* is listed (the threads' writing chunks for tier 0; copies aged into
-  tier *k* for *k ≥ 1*) are placed by where their source chunk is at the listing: at its
-  place when listed (aged with the chunks there); kept when it is still in tier *k−1*
-  (newer than everything listed); otherwise its records may sit anywhere in tier *k*.
-  For tier 0 such a writing-chunk copy (its chunk left tier 0 before the listing: recycled,
-  or moved whole into tier 1, while the thread's next chunks may have been demoted, losing
-  their records below tier 1's level, and still newer ones are listed) is aged at once; for
-  *k ≥ 1* such a copy is aged as soon as any listed chunk of tier *k* fails (a copy aged
-  into tier 1 kept there while a tier-1 chunk holding its successors was demoted would let
-  tier 1 claim the records tier 2 discarded). Coverage ranges
-  are computed from the chunks finally retained. So no tier has a silent hole. Residual: a tier
+  last tier all of them; `Snapshot::records_aged`). The threads' writing-chunk copies,
+  taken before tier 0 is listed, are placed by where their chunk is at the listing: at its
+  place when listed (aged with the chunks there); kept when it is still writing or closed
+  after the listing (newer than everything listed); aged at once when it left tier 0
+  before the listing (recycled, or moved whole into tier 1, while the thread's next chunks
+  may have been demoted, losing their records below tier 1's level, and still newer ones
+  are listed). Copies aged into tier *k ≥ 1* that survive tier *k*'s staleness decision had
+  their source in tier *k−1* at the cut, so they are newer than everything listed and kept.
+  Coverage ranges
+  are computed from the chunks finally retained. So no tier has a silent hole. Residuals: a tier
   that turns over completely while the snapshot is still walking it (extreme rates
   only, e.g. ~20 M events/s from one thread through a 768 KiB last tier) can still
-  leave a hole.
+  leave a hole. A copy from tier *k−1* kept because tier *k* removed nothing also stands
+  in for records that tier *k*'s copies skip, and is not re-checked at tier *k+1*'s cut;
+  that is harmless while the thread's records newer than it are held by later kept copies
+  (none of them is then re-taken from tier *k+1*), which a writing-chunk copy whose
+  chunk's successors were demoted before tier 1's cut (tier 0 turned over completely
+  during the snapshot) can break. A source that left only after the cut (its records
+  entered tier *k* after it) leaves its copy kept as newer data, with the same caveat.
 * O(1) shortcuts (implemented): chunk headers record the levels present, the record
   count and the end-time range. A chunk whose records **all** qualify for the next
   tier **moves whole** into that tier's FIFO (same generation, bytes and owner; the

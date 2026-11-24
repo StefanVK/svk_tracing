@@ -102,6 +102,12 @@ struct LossSet {
     std::unordered_map<uint64_t, std::unordered_set<uint64_t>> self0;   // drops seen by the writer itself
 } g_loss;
 void loss_hook(uint64_t src, uint64_t seq, int kind) {
+    // Kind 2 (every record of a chunk dropped without demotion, reclaim_drop) is not needed here: holes
+    // are judged inside TierCoverage only. Such a drop clips the ranges of tiers >= 1 (t_lost); tier
+    // 0's range starts at the thread's retained tier-0 data, newer than a dropped head (a pinned head
+    // left behind a dropped chunk is aged by the snapshot, TierState::gap_seq). Recording millions of
+    // them would slow the writers and the checker down.
+    if (kind == 2) return;
     std::lock_guard<std::mutex> lk(g_loss.mu);
     (kind == 0 ? g_loss.k0 : g_loss.k1)[src].insert(seq & ((1ull << 40) - 1));
 }
@@ -541,8 +547,9 @@ void check_snapshot(const Snapshot& s) {
                         std::lock_guard<std::mutex> hl(g_hmu);
                         g_holes.push_back({kv.first, q});
                     }
-                    if (s.chunks_missed == 0 && s.records_aged == 0 && g_ss.holes <= 2) {
-                        // dump this writer's snapshot pieces around the hole
+                    if (g_ss.holes <= 2) {
+                        // dump this writer's snapshot pieces (also when the snapshot missed or aged
+                        // chunks: a piece's tier, source and owner tell where it came from)
                         int pi = 0;
                         for (const SnapChunk& c : s.chunks) {
                             ++pi;
