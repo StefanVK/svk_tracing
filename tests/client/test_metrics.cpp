@@ -106,9 +106,13 @@ TEST_CASE("process metrics: sys.* counters on the metrics thread, Detail with an
         auto it = m.find(n);
         REQUIRE(it != m.end());
         const Series& s = it->second;
-        // ~650 ms at 20 ms: about 32 samples, an Important one every 100 ms (rates: an extra record).
-        CHECK(s.all.size() >= 15);
-        CHECK(s.important.size() >= 4);
+        // ~650 ms at 20 ms: about 32 samples, an Important one every 100 ms (rates: an extra record). The
+        // counts depend on the metrics thread getting the CPU: under parallel ctest load it was seen with 10-14
+        // (2026-11-24, 1 of 3 full runs), so the expected counts are a perf gate and only a floor is a plain check.
+        SVKT_PERF_CHECK(s.all.size() >= 15);
+        SVKT_PERF_CHECK(s.important.size() >= 4);
+        CHECK(s.all.size() >= 5);
+        CHECK(s.important.size() >= 1);
         CHECK(s.important.size() * 2 <= s.all.size());
         for (const Counter* c : s.all) {
             CHECK(c->value >= 0);

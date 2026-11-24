@@ -82,7 +82,9 @@ was not run.
 19. **Not verified:** the full ASan + UBSan suite since round 6's first fix round; by hand in the
     viewer: the name click in the related list, zoom to range with follow live in a live session,
     the ruler at the deepest zoom-out on a wall-clock axis, tooltips, a live session with a real
-    trace. Seen once under parallel load, not repeated: test_unit 'ServiceTimer:
+    trace. `svkt_client_metrics_tests` sample counts fell short under parallel load (10-14 of
+    >= 15, 3 times on 2026-11-24, also with the old code in an A/B): now a perf gate with a plain
+    floor. Seen once under parallel load, not repeated: test_unit 'ServiceTimer:
     sub-millisecond waits' (430 ms against 120 ms), one `svkt_client_pool_tests` run in 38, one
     `svkt_viewer_tests` run in 16.
 20. **g++ 13.3 rejects the `svkt_set_site()` pattern at `-O0`:** `get_return_object(
