@@ -145,8 +145,9 @@ const Zone* TraceModel::find_zone_for_flow(const FlowPointData& fp, ZoneRef* ref
 
 ResolvedFlowPoint TraceModel::resolve_flow_point(uint32_t point) const {
     ResolvedFlowPoint out;
-    if (point >= flows_.size()) return out;
-    const FlowPointData& fp = flows_[point];
+    const FlowPointData* fpp = flows_.get(point);
+    if (!fpp) return out;
+    const FlowPointData& fp = *fpp;
     const Track& t = *tracks_[fp.track];
     const Stream& s = *streams_[t.stream];
     out.point = point;
@@ -446,8 +447,8 @@ SeverityItem TraceModel::find_severity(int64_t t, bool forward, proto::Severity 
         }
         const uint64_t fi =
             series_nearest(tr.flow_index_, tl, forward, want, stop_for(s), [&](const FlowIndexEntry& e) {
-                return e.point < flows_.size() && flows_[e.point].bound == 0 &&
-                       at_least(flows_[e.point].severity(), min);
+                const FlowPointData* fp = flows_.get(e.point);
+                return fp && fp->bound == 0 && at_least(fp->severity(), min);
             });
         if (fi != ~0ull) {
             const FlowIndexEntry& e = tr.flow_index_[fi];
@@ -566,8 +567,8 @@ std::vector<SeverityItem> TraceModel::severity_items(int64_t t0, int64_t t1, pro
             prune();
         });
         series_range(tr.flow_index_, l0, l1, want, [&](const FlowIndexEntry& e, uint64_t idx) {
-            if (e.point >= flows_.size() || flows_[e.point].bound != 0 || !at_least(flows_[e.point].severity(), min))
-                return;
+            const FlowPointData* fp = flows_.get(e.point);
+            if (!fp || fp->bound != 0 || !at_least(fp->severity(), min)) return;
             SeverityItem& it = add(ItemKind::Flow, flows_[e.point].severity(), tr.index, e.t);
             it.flow_point = e.point;
             it.index = idx;

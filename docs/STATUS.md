@@ -109,13 +109,19 @@ was not run.
     address of an immediate function" (no line given). g++ 11.4, 12.3, 14.2 and clang 18.1 compile
     it at `-O0`; 13.3 compiles at `-Og` and above. Workaround: `-Og`, or no `svkt_set_site()` in
     that build. Not checked: other 13.x, g++ 15, an existing GCC bug report.
-23. **Memory-budget eviction still costs O(retained flow points) in one frame.** After the
-    2026-11-24 fix (HISTORY) one eviction pass takes ~45 ms at a 200 MiB budget and 175-210 ms at
-    1 GiB with ~3M flow points (renumbering: copy ~30, id table ~80, track indices ~30 ms; plus
-    `evict_horizon` 35-55 ms), once per pass (~10 s apart at 200k events/s). Next step: stable flow
-    point indices (block storage + tombstones) so a pass costs only the evicted points, or spread the
-    pass over frames. Without a budget, single ingest frames reach ~190 ms at ~9M flow points, growing
-    with the count (unconfirmed: `flows_` reallocation copying every point).
+23. **Viewer at a 10 GB budget: what is left after sliced eviction (branch `evict-incremental`,
+    2026-11-25, HISTORY).** Eviction now costs only what it evicts and runs in ~4 ms slices; at
+    1.5M events/s the worst frame was 32-66 ms from 200 MiB to 10 GB (was up to 8.4 s). Left: (a)
+    at 7-10 GB under that rate,
+    `flush_all` merges 25-280K late zones of one lane per frame (10-25 ms over the 8 ms ingest
+    budget; also in the old code; cause not confirmed: probably the overloaded producer's re-sent
+    history); (b) eviction itself costs ~1.5 ms per MB at 10 GB (cache misses), i.e. ~15 % of the
+    main thread at 100 MB/s of data; (c) per-step O(tracks) work (`memory_usage`, the horizon scan)
+    is not measured with ~200k fiber tracks; (d) a stream's payload arena still ends at 4 GiB (now
+    logged and counted); (e) flow points inside zones that never close are never evicted
+    (unchanged rule; long-lived coroutines); (f) no test raises the level threshold with several
+    streams at different low horizons (the guarded case). Next: decide whether to merge; then
+    measure (a) at realistic rates and (c) with the coroutine example.
 
 ## 2. Open decisions for the user
 

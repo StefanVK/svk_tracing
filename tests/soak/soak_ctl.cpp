@@ -182,8 +182,8 @@ int validate(const std::string& path, int64_t W) {
         bool pub_step = false;   // a step on the publisher: sent by HTTP, the Python app ends it
     };
     std::unordered_map<uint64_t, FlowAgg> flows;
-    flows.reserve(m.flow_points().size() / 3 + 16);
-    for (const FlowPointData& fp : m.flow_points()) {
+    flows.reserve(m.flow_point_count() / 3 + 16);
+    m.for_each_flow_point([&](uint32_t, const FlowPointData& fp) {
         const Track& t = m.track(fp.track);
         const int64_t tl = m.stream(t.stream).to_timeline(fp.t);
         FlowAgg& a = flows[fp.flow_id];
@@ -198,7 +198,7 @@ int validate(const std::string& path, int64_t W) {
             (t.name.rfind("camera", 0) == 0 || t.name.rfind("decode", 0) == 0 || t.name.rfind("worker", 0) == 0))
             a.dropped = true;
         if (fp.phase == 2 && !t.is_fiber() && t.name.rfind("publisher", 0) == 0) a.pub_step = true;
-    }
+    });
     int64_t head_cut = kTimeMin, tail_cut = kTimeMax;
     for (uint32_t ti = 0; ti < m.tracks().size(); ++ti) {
         const Track& t = m.track(ti);
@@ -340,7 +340,7 @@ int validate(const std::string& path, int64_t W) {
         "flows: %zu ids, %zu points, complete %llu (cross-stream %llu), incomplete: before-first-complete %llu, "
         "after-last-complete %llu, near-edge %llu, in-reduced-level %llu, in-flight-at-cut %llu, other-process-end "
         "%llu, UNEXPLAINED pipeline %llu, unexplained fiber-only (wake) %llu\n",
-        flows.size(), m.flow_points().size(), (unsigned long long)complete, (unsigned long long)cross_stream,
+        flows.size(), m.flow_point_count(), (unsigned long long)complete, (unsigned long long)cross_stream,
         (unsigned long long)inc_head, (unsigned long long)inc_tail, (unsigned long long)inc_edge,
         (unsigned long long)inc_lvl, (unsigned long long)inc_flight, (unsigned long long)inc_xproc,
         (unsigned long long)inc_unexpl, (unsigned long long)inc_unexpl_wake);

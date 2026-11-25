@@ -901,8 +901,9 @@ std::string Timeline::problem_item_text(const SeverityItem& it) const {
                 text = std::string(m_.str(s.frame_sets()[it.series].name)) + " #" + std::to_string(it.index);
             break;
         case ItemKind::Flow:
-            if (it.flow_point < m_.flow_points().size()) {
-                const FlowPointData& fp = m_.flow_points()[it.flow_point];
+            if (const FlowPointData* fpp = m_.flow_point(it.flow_point);
+                fpp && fpp->track == it.track && fpp->t == it.t_local) {  // (handles are reused after eviction)
+                const FlowPointData& fp = *fpp;
                 char id[40];
                 std::snprintf(id, sizeof(id), "0x%016" PRIx64, fp.flow_id);
                 text = fp.name ? std::string(m_.str(fp.name)) + " (" + id + ")" : std::string(id);
@@ -1108,10 +1109,12 @@ void Timeline::apply_arrangement() {
 }
 
 const std::vector<uint64_t>& Timeline::flows_of(const ZoneRef& ref) {
-    // Flow points are only appended between flow_generation() changes (eviction / clear renumber them). A cached
-    // entry is therefore brought up to date by checking just the points added since it was built: live data must
-    // not re-run the full zone_flows() scan (every point inside a long zone) every frame.
-    const auto& pts = m_.flow_points();
+    // Live data must not re-run the full zone_flows() scan (every point inside a long zone) every frame: a cached entry
+    // is brought up to date by checking just the points added since it was built (TraceModel::
+    // for_each_flow_point_since), and refreshed in full now and then while the data changes (a late zone can take
+    // over standalone points bound earlier), at most ~1 % of the time even when the scan is expensive. Eviction
+    // removes points one by one; only clear() drops them all at once (flow_generation()).
+    const uint64_t added = m_.flow_points_added();
     if (m_.flow_generation() != flow_gen_) {
         flow_gen_ = m_.flow_generation();
         for (FlowCacheEntry& c : flow_cache_) c = FlowCacheEntry{};
@@ -1119,39 +1122,44 @@ const std::vector<uint64_t>& Timeline::flows_of(const ZoneRef& ref) {
     const uint64_t now = monotonic_ns();
     FlowCacheEntry* e = nullptr;
     for (FlowCacheEntry& c : flow_cache_)
-        if (c.ref == ref && c.points_seen <= pts.size()) e = &c;
-    // A late zone can take over standalone points bound earlier (also after the last flow point arrived): refresh
-    // fully now and then while the data changes, at most ~1 % of the time even when the scan is expensive.
-    const bool refresh = e && (e->points_seen < pts.size() || e->data_gen != m_.data_generation()) &&
+        if (c.ref == ref && c.built_ns != 0 && c.points_seen <= added) e = &c;
+    const bool refresh = e && (e->points_seen < added || e->data_gen != m_.data_generation()) &&
                          now - e->built_ns >= std::max<uint64_t>(5000000000ull, e->cost_ns * 100);
-    if (!e || refresh) {
+    auto rebuild = [&] {
         if (!e) e = &flow_cache_[flow_cache_next_++ % 4];
         e->ref = ref;
         e->data_gen = m_.data_generation();
         e->ids = ref.valid() ? m_.zone_flows(ref) : std::vector<uint64_t>{};
-        e->points_seen = pts.size();
-        e->built_ns = monotonic_ns();
+        e->points_seen = added;
+        e->built_ns = std::max<uint64_t>(1, monotonic_ns());
         e->cost_ns = e->built_ns - now;
+    };
+    if (!e || refresh) {
+        rebuild();
         return e->ids;
     }
-    if (e->points_seen < pts.size() && ref.valid()) {
+    if (e->points_seen < added && ref.valid()) {
         const Zone* z = m_.resolve(ref);
-        bool added = false;
-        if (z) {
-            for (size_t i = e->points_seen; i < pts.size(); ++i) {
-                const FlowPointData& fp = pts[i];
-                if (fp.track != ref.track || fp.t < z->begin || fp.t > z->end) continue;
-                const ResolvedFlowPoint rp = m_.resolve_flow_point(static_cast<uint32_t>(i));
-                if (!rp.bound || !(rp.zone == ref)) continue;
-                if (std::find(e->ids.begin(), e->ids.end(), fp.flow_id) == e->ids.end()) {
-                    e->ids.push_back(fp.flow_id);
-                    added = true;
-                }
+        bool grew = false;
+        const bool known = !z || m_.for_each_flow_point_since(e->points_seen, [&](uint32_t h, const FlowPointData& fp) {
+            if (fp.track != ref.track || fp.t < z->begin || fp.t > z->end) return;
+            const ResolvedFlowPoint rp = m_.resolve_flow_point(h);
+            if (!rp.bound || !(rp.zone == ref)) return;
+            if (std::find(e->ids.begin(), e->ids.end(), fp.flow_id) == e->ids.end()) {
+                e->ids.push_back(fp.flow_id);
+                grew = true;
             }
+        });
+        if (!known) {
+            // More points arrived than the model remembers: scan the zone again, at a bounded rate (otherwise the
+            // ids stay as they are until the next refresh).
+            if (now - e->built_ns >= std::max<uint64_t>(250000000ull, e->cost_ns * 20)) rebuild();
+            else e->points_seen = added;
+            return e->ids;
         }
-        if (added) std::sort(e->ids.begin(), e->ids.end());
+        if (grew) std::sort(e->ids.begin(), e->ids.end());
     }
-    e->points_seen = pts.size();
+    e->points_seen = added;
     return e->ids;
 }
 

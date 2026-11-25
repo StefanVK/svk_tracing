@@ -197,8 +197,9 @@ TEST_CASE("severity: the model keeps it on every item kind and counts it per tra
     CHECK(s.counters()[0].samples()[1].severity() == P::Severity::Info);
     REQUIRE(s.frame_sets().size() == 1);
     CHECK(s.frame_sets()[0].marks[0].severity() == P::Severity::Warning);
-    REQUIRE(m.flow_points().size() == 1);
-    CHECK(m.flow_points()[0].severity() == P::Severity::Error);
+    REQUIRE(m.flow_point_count() == 1);
+    REQUIRE(m.flow_point(0));
+    CHECK(m.flow_point(0)->severity() == P::Severity::Error);
     CHECK(m.resolve_flow_point(0).severity == P::Severity::Error);
     const auto z2 = all_zones(t2);
     REQUIRE(z2.size() == 2);
@@ -252,7 +253,7 @@ TEST_CASE("severity: items differing only in severity are kept; re-sent copies a
     CHECK(m.stream(0).messages().size() == 3);
     CHECK(m.stream(0).counters()[0].samples().size() == 3);
     CHECK(m.stream(0).frame_sets()[0].marks.size() == 3);
-    CHECK(m.flow_points().size() == 2);
+    CHECK(m.flow_point_count() == 2);
     CHECK(t.warning_count() == 4);  // zone, instant, counter, flow
     CHECK(t.error_count() == 3);    // zone, message, frame
     const uint64_t dups = m.stream(0).duplicates_dropped();
@@ -263,7 +264,7 @@ TEST_CASE("severity: items differing only in severity are kept; re-sent copies a
     CHECK(m.stream(0).messages().size() == 3);
     CHECK(m.stream(0).counters()[0].samples().size() == 3);
     CHECK(m.stream(0).frame_sets()[0].marks.size() == 3);
-    CHECK(m.flow_points().size() == 2);
+    CHECK(m.flow_point_count() == 2);
     CHECK(t.warning_count() == 4);
     CHECK(t.error_count() == 3);
     CHECK(m.stream(0).duplicates_dropped() > dups);

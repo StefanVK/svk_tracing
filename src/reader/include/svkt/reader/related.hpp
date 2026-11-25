@@ -120,6 +120,7 @@ private:
         bool fp_started = false;
         int64_t fp_t = 0;
         uint64_t fp_skip = 0;
+        uint64_t fp_gen = 0;  // the index's evict_generation() the position belongs to
         std::vector<uint64_t> ids;
         size_t id_i = 0;  // Arrows: next flow id
         // Descendants: [0, A) depth lanes depth + 1 + li; [A, A + overflow rows): overflow rows; then open zones.

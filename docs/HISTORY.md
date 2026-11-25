@@ -548,6 +548,52 @@ requests); since d95554b every run is green (7 green Linux runs in a row at ac11
 
 ## 6. Change log, newest first
 
+### 2026-11-25: memory budget of 10-20 GB without frame stalls (branch `evict-incremental`)
+
+Requested: a 20+ GB retention on a big PC, 10 GB on this one, with the viewer still fluent. Measured first
+(new `svkt_viewer --screenshot --wait S --frame-stats`, `svkt_example_load_gen --rate 1500000`, ~100 MB/s):
+every eviction pass froze one frame for 170-240 ms at 1 GiB, 0.95-1.6 s at 4 GiB, 8.2-8.4 s at 10 GB; while the
+model grew, ingest frames had 60-840 ms spikes. Phase timers at 4 GiB (13M flow points): `compact_flows`
+0.9-1.2 s of a ~1.3 s pass, `evict_horizon` 20-350 ms (one 400 MB step), `compact_payloads` 115-140 ms when it
+fired, and the first push into the exactly sized `flows_` after each pass reallocated it (120-300 ms); the
+flow id table's doubling 120 ms. Design reviewed before implementation (relocation of points and
+wrapping sequence numbers dropped in favour of a slab with slot reuse; a range-cursor rule that leaked
+straddling zones' points replaced by the sweep below, re-checked).
+- `FlowPointStore` (1 MiB blocks, stable handles, slot reuse, emptied blocks released), chains linked both ways,
+  `FlowChainMap` in 1024 shards with backward-shift erase: a step unlinks only the points it drops;
+  `compact_flows`, `evicted_flow_bytes` and the remap are gone. `flow_generation()` changes only on `clear()`.
+  API: `flow_point(handle)`, `flow_point_count()`, `for_each_flow_point`, `flow_points_added()` and
+  `for_each_flow_point_since` (a ring of the last 64K handles: the viewer's zone-flow cache stays incremental).
+- `sweep_flows` per track after each step (cursor, earliest begin of the zones evicted, front sweep at the
+  everything horizon); zone-bound points carry their zone's level and are decided without a lane lookup, also
+  on tracks with unmerged data. `RelatedSearch` re-reads a zone's flow range when entries were removed.
+- Zone blocks keep the lowest non-slice level (low steps skip survivor-only blocks); evicted zones are handled in
+  place (copying ~1M zones per step out first was half its time); a trimmed block is reallocated only when under
+  half full (halved the total eviction time with small steps).
+- Payloads on two current pages per stream by whether low steps keep the item; a full arena is logged once and
+  counted (`Stream::payloads_dropped()`).
+- `ingest()` evicts in slices: band min(10 %, max(16 MiB, budget / 64)), steps sized to ~3 ms by the measured cost
+  per byte (256 KiB - 16 MiB), ~4 ms per slice (12 ms while more than a band over the budget), one log line per
+  pass. `ModelOptions::budget_without_live` (tests). `TraceModel::check_flows()` validates the flow tables.
+- Tests: `test_flow_eviction.cpp` (id table against `std::unordered_map`, the point store, 24 eviction rounds
+  with zone / standalone / instant / long-zone flows and a threshold change, the sliced live budget), the
+  compaction test rewritten for handles plus `check_flows`.
+- Adversarial review of the implementation (no use-after-free / lost-point path found). Fixed: a step of
+  everything swept the reduced range again (every survivor between the horizons, every step); slices with large
+  fixed costs shrank their steps to the floor (larger steps while over budget, and after an unfinished slice the
+  next waits 20x the cost of `memory_usage()` if that is larger); id table shards never shrank (halve under 1/8);
+  after a change of the level threshold, ranges with zones of either level are looked up; the viewer's flow cache
+  rebuilt every frame after the recent-points ring overran; the per-pass log line flooded at small bands (now at
+  most every 5 s) and the arena-full counter also counted compaction moves; `BlockSeries` trims shrink lazily too.
+  Also found while checking a small trace: one 1 MiB point block that cannot be released until all its points are
+  gone made a 1.5 MiB budget evict almost everything; the block being filled now grows from 64 points.
+- Measured after (this PC, 1.5M events/s, one run each): worst frame 200 MiB 35 ms, 1 GiB 32 ms, 4 GiB 41 ms
+  (eviction 12.3 s of 150 s, was 27 s), 4 GiB with Important trees 53 ms, 10 GB 61 ms (worst budget call 17 ms),
+  10 GB with `--important-every 100` 66 ms; before: 259 ms, 1962 ms, 1746 ms, 8411 ms. Linux CI g++ 13 / 14 and
+  clang 18 warning-clean; two failures only in the concurrent runs (client metrics `sys.cpu %`, a headless UI
+  fiber test) passed solo. Not fixed here: STATUS item 23 (late-zone merge at 7-10 GB under that rate, the per-MB
+  cost, O(tracks) per step, a test for a threshold raise with several streams).
+
 ### 2026-11-24: end-of-day review of the day's commits (b4a97ed..373344c)
 
 Requested: review the day's commits and rework what needs it. Read: the net source diff since 632604d

@@ -40,6 +40,7 @@ static void summarize(ZoneLane::Block& b, size_t idx, const Zone& z) {
     b.min_begin = std::min(b.min_begin, z.begin);
     b.max_end = std::max(b.max_end, z.end);
     b.max_level = std::max(b.max_level, z.level);
+    if ((z.flags & zflags::FiberSlice) == 0) b.min_level = std::min(b.min_level, z.level);
     b.max_severity = std::max(b.max_severity, static_cast<uint8_t>(z.severity()));
     b.max_dur = std::max(b.max_dur, dur);
     if (idx % ZoneLane::kGroupZones == 0) b.groups.emplace_back();
@@ -92,6 +93,7 @@ void ZoneLane::recompute_block(Block& b) {
     b.max_gap = kTimeMin;
     b.max_dur = 0;
     b.max_level = 0;
+    b.min_level = 0xFF;
     b.max_severity = 0;
     b.groups.clear();
     for (size_t i = 0; i < b.z.size(); ++i) summarize(b, i, b.z[i]);
@@ -396,36 +398,12 @@ void ZoneLane::force_insert(const Zone& z) {
 }
 
 size_t ZoneLane::evict_before(int64_t t, uint8_t keep_level, std::vector<Zone>* out) {
-    const bool all = keep_level == kEvictAll;
-    auto gone = [&](const Zone& z) {
-        return z.end < t && (all || (z.level < keep_level && (z.flags & zflags::FiberSlice) == 0));
-    };
-    size_t removed = 0;
-    bool emptied = false;
-    // Zones are sorted by begin across blocks: a block beginning at or after t holds nothing that ended before t.
-    for (size_t bi = 0; bi < blocks_.size() && blocks_[bi].min_begin < t; ++bi) {
-        Block& b = blocks_[bi];
-        if (all && b.max_end < t) {  // the whole block
-            if (out) out->insert(out->end(), b.z.begin(), b.z.end());
-            removed += b.z.size();
-            b.z.clear();
-        } else {
-            const auto first = std::find_if(b.z.begin(), b.z.end(), gone);
-            if (first == b.z.end()) continue;
-            if (out) std::copy_if(first, b.z.end(), std::back_inserter(*out), gone);
-            const auto keep_end = std::remove_if(first, b.z.end(), gone);
-            removed += size_t(b.z.end() - keep_end);
-            b.z.erase(keep_end, b.z.end());
-        }
-        if (b.z.empty()) {
-            emptied = true;
-            continue;
-        }
-        b.z.shrink_to_fit();
-        recompute_block(b);
-        b.groups.shrink_to_fit();  // (clear() in recompute_block keeps the capacity of the full block's groups)
-    }
-    if (removed == 0) return 0;
+    return evict_before_each(t, keep_level, [&](const Zone& z) {
+        if (out) out->push_back(z);
+    });
+}
+
+void ZoneLane::finish_evict(bool emptied) {
     if (emptied) {
         blocks_.erase(std::remove_if(blocks_.begin(), blocks_.end(), [](const Block& b) { return b.z.empty(); }),
                       blocks_.end());
@@ -436,7 +414,14 @@ size_t ZoneLane::evict_before(int64_t t, uint8_t keep_level, std::vector<Zone>* 
         }
     }
     rebuild_index();
-    return removed;
+}
+
+void ZoneLane::finish_block(Block& b) {
+    // Small sliced steps trim the front block of a lane again and again: reallocate only once it is under half full.
+    if (b.z.size() * 2 < b.z.capacity()) b.z.shrink_to_fit();
+    recompute_block(b);
+    // (clear() in recompute_block keeps the capacity of the full block's groups)
+    if (b.groups.size() * 2 < b.groups.capacity()) b.groups.shrink_to_fit();
 }
 
 void ZoneLane::clear() {

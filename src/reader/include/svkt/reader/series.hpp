@@ -107,6 +107,7 @@ public:
         int64_t max_gap = kTimeMin;  // largest gap between consecutive zones inside the block
         int64_t max_dur = 0;
         uint8_t max_level = 0;
+        uint8_t min_level = 0xFF;  // lowest level of the block's zones other than fiber slices (0xFF: none)
         uint8_t max_severity = 0;  // highest proto::Severity of the block's zones (find_severity skips the rest)
     };
     struct Pos {
@@ -195,6 +196,49 @@ public:
     // filtered in place (those left empty are dropped). Appends the removed zones to `out`; returns their number.
     static constexpr uint8_t kEvictAll = 0xFF;
     size_t evict_before(int64_t t, uint8_t keep_level, std::vector<Zone>* out = nullptr);
+    // The same, calling f(const Zone&) for each removed zone instead of copying it (just before it is removed).
+    template <class F>
+    size_t evict_before_each(int64_t t, uint8_t keep_level, F&& f) {
+        const bool all = keep_level == kEvictAll;
+        auto gone = [&](const Zone& z) {
+            return z.end < t && (all || (z.level < keep_level && (z.flags & zflags::FiberSlice) == 0));
+        };
+        size_t removed = 0;
+        bool emptied = false;
+        // Zones are sorted by begin across blocks: a block beginning at or after t holds nothing that ended before t.
+        for (size_t bi = 0; bi < blocks_.size() && blocks_[bi].min_begin < t; ++bi) {
+            Block& b = blocks_[bi];
+            // Between the horizons the blocks hold only what a low step keeps: skipped without a scan.
+            if (!all && b.min_level >= keep_level) continue;
+            if (all && b.max_end < t) {  // the whole block
+                for (const Zone& z : b.z) f(z);
+                removed += b.z.size();
+                b.z.clear();
+            } else {
+                size_t w = 0, n = 0;
+                for (size_t i = 0; i < b.z.size(); ++i) {
+                    if (gone(b.z[i])) {
+                        f(b.z[i]);
+                        ++n;
+                        continue;
+                    }
+                    if (w != i) b.z[w] = b.z[i];
+                    ++w;
+                }
+                if (n == 0) continue;
+                removed += n;
+                b.z.resize(w);
+            }
+            if (b.z.empty()) {
+                emptied = true;
+                continue;
+            }
+            finish_block(b);
+        }
+        if (removed == 0) return 0;
+        finish_evict(emptied);
+        return removed;
+    }
     void clear();
     // Calls f(uint32_t& payload) for every zone held, pending ones included (payload arena compaction).
     template <class F>
@@ -210,6 +254,8 @@ public:
 private:
     void recompute_block(Block& b);
     void rebuild_index();
+    void finish_block(Block& b);      // evict_before_each: a block that lost zones and keeps some
+    void finish_evict(bool emptied);  // evict_before_each: drop emptied blocks, renumber
     void append_unchecked(const Zone& z);
     // Highest severity of the zones in [a, b) (b after a, or end_pos()), from the group summaries where possible.
     uint8_t range_max_severity(Pos a, Pos b) const;
@@ -466,7 +512,7 @@ public:
                 emptied = true;
                 continue;
             }
-            v.shrink_to_fit();
+            if (v.size() * 2 < v.capacity()) v.shrink_to_fit();  // (small sliced steps trim a block repeatedly)
             if constexpr (kHasSeverity) {
                 uint8_t m = 0;
                 for (const T& x : v) m = std::max(m, static_cast<uint8_t>(x.severity()));
@@ -500,6 +546,75 @@ public:
         }
         size_ = acc;
         dirty_from_ = 0;  // block indices changed (only series with derived summaries use the mark)
+        ++evict_generation_;
+        return removed;
+    }
+    // Removes the stored items with t in [t0, t1) for which remove(item) returns true (called once per item of the
+    // range, in order; pending items are not visited). Starts at the block holding t0, so the cost is the items in
+    // the range plus O(blocks) for the block table. Returns the number removed. Not for series with per-block
+    // summaries (CounterSeries).
+    template <class Remove>
+    size_t remove_in(int64_t t0, int64_t t1, Remove&& remove) {
+        if (blocks_.empty() || t0 >= t1) return 0;
+        size_t b =
+            static_cast<size_t>(std::lower_bound(blocks_.begin(), blocks_.end(), t0,
+                                                 [](const std::vector<T>& v, int64_t tt) { return v.back().t < tt; }) -
+                                blocks_.begin());
+        size_t removed = 0;
+        bool emptied = false;
+        for (; b < blocks_.size() && blocks_[b].front().t < t1; ++b) {
+            auto& v = blocks_[b];
+            size_t w = 0, n = 0;
+            for (size_t i = 0; i < v.size(); ++i) {
+                const T& x = v[i];
+                if (x.t >= t0 && x.t < t1 && remove(x)) {
+                    ++n;
+                    continue;
+                }
+                if (w != i) v[w] = v[i];
+                ++w;
+            }
+            if (n == 0) continue;
+            removed += n;
+            v.resize(w);
+            if (v.empty()) {
+                emptied = true;
+                continue;
+            }
+            if (v.size() * 2 < v.capacity()) v.shrink_to_fit();
+            if constexpr (kHasSeverity) {
+                uint8_t m = 0;
+                for (const T& x : v) m = std::max(m, static_cast<uint8_t>(x.severity()));
+                block_sev_[b] = m;
+            }
+        }
+        if (removed == 0) return 0;
+        if (emptied) {
+            size_t w = 0;
+            for (size_t k = 0; k < blocks_.size(); ++k) {
+                if (blocks_[k].empty()) continue;
+                if (w != k) {
+                    blocks_[w] = std::move(blocks_[k]);
+                    block_sev_[w] = block_sev_[k];
+                }
+                ++w;
+            }
+            blocks_.resize(w);
+            block_sev_.resize(w);
+            block_start_.resize(w);
+            if (blocks_.empty()) {
+                blocks_.shrink_to_fit();
+                block_start_.shrink_to_fit();
+                block_sev_.shrink_to_fit();
+            }
+        }
+        uint64_t acc = 0;
+        for (size_t k = 0; k < blocks_.size(); ++k) {
+            block_start_[k] = acc;
+            acc += blocks_[k].size();
+        }
+        size_ = acc;
+        dirty_from_ = 0;
         ++evict_generation_;
         return removed;
     }

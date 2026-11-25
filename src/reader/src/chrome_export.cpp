@@ -440,9 +440,9 @@ bool ChromeJsonExporter::write(std::FILE* f, const ChromeExportOptions& opt, std
         for (uint32_t si : streams)
             if (si < in_export.size()) in_export[si] = 1;
         std::unordered_map<uint64_t, bool> seen;
-        for (const FlowPointData& fp : m.flow_points()) {
-            if (!in_export[m.track(fp.track).stream]) continue;
-            if (seen.count(fp.flow_id)) continue;
+        m.for_each_flow_point([&](uint32_t, const FlowPointData& fp) {
+            if (!in_export[m.track(fp.track).stream]) return;
+            if (seen.count(fp.flow_id)) return;
             seen.emplace(fp.flow_id, true);
             for (const ResolvedFlowPoint& rp : m.flow_chain(fp.flow_id)) {
                 if (!in_export[rp.stream]) continue;
@@ -471,16 +471,16 @@ bool ChromeJsonExporter::write(std::FILE* f, const ChromeExportOptions& opt, std
                 o.raw(",\"ts\":");
                 o.us(sat_sub(t, origin));
                 if (*ph != 's') o.raw(",\"bp\":\"e\"");
-                const FlowPointData& d = m.flow_points()[rp.point];
-                if (d.name) {
+                const FlowPointData* d = m.flow_point(rp.point);
+                if (d && d->name) {
                     o.raw(",\"args\":{\"name\":");
-                    o.str(m.str(d.name));
+                    o.str(m.str(d->name));
                     o.raw("}");
                 }
                 o.raw("}");
                 o.maybe_flush();
             }
-        }
+        });
     }
     o.raw("\n],\"displayTimeUnit\":\"ns\",\"otherData\":{\"generator\":\"svkt_reader\",\"version\":\"1\"}}\n");
     o.flush();

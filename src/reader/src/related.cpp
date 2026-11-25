@@ -289,9 +289,17 @@ size_t RelatedSearch::flow_points(const TraceModel& m, size_t budget) {
         }
         c.fp_t = c.z.begin;
         c.fp_skip = 0;
+        c.fp_gen = t.flow_points().evict_generation();
         ++work;
     }
     const auto& idx = t.flow_points();
+    // Eviction removed index entries since the last call: the count of entries read at fp_t no longer applies, so
+    // read the zone's range again (ids found twice are merged below).
+    if (idx.evict_generation() != c.fp_gen) {
+        c.fp_gen = idx.evict_generation();
+        c.fp_t = c.z.begin;
+        c.fp_skip = 0;
+    }
     // Skipping what an earlier call read is not charged to the budget: every call must make progress.
     auto p = idx.lower_bound(c.fp_t);
     size_t skipped = 0;
@@ -316,8 +324,9 @@ size_t RelatedSearch::flow_points(const TraceModel& m, size_t budget) {
             c.fp_t = e.t;
             c.fp_skip = 1;
         }
-        if (e.point >= m.flow_points().size()) continue;
-        const FlowPointData& fp = m.flow_points()[e.point];
+        const FlowPointData* fpp = m.flow_point(e.point);
+        if (!fpp) continue;
+        const FlowPointData& fp = *fpp;
         if (fp.bound != 0) continue;  // zone-bound points are in the flows block
         const ResolvedFlowPoint rp = m.resolve_flow_point(e.point);
         if (rp.bound && rp.zone == c.n.ref) c.ids.push_back(fp.flow_id);

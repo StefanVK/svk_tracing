@@ -447,7 +447,7 @@ TEST_CASE("decoder + model: random mutation fuzzing never crashes or hangs") {
             for (const auto& l : t->lanes()) l.for_each_lod(kTimeMin, kTimeMax, 1000, [](const LodItem&) {});
         }
         m.range_statistics(kTimeMin, kTimeMax);
-        for (const auto& fp : m.flow_points()) m.flow_chain(fp.flow_id);
+        m.for_each_flow_point([&](uint32_t, const FlowPointData& fp) { m.flow_chain(fp.flow_id); });
     }
     MESSAGE("fuzz iterations: " << iterations);
     CHECK(iterations > 100);

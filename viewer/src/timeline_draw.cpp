@@ -3357,7 +3357,7 @@ void Timeline::draw_flows(ImDrawList* dl, float content_top) {
         std::unordered_set<uint64_t> ids;
         // Tracks that have flow points, refreshed at a bounded rate (not a scan of every track per frame).
         const uint64_t now = monotonic_ns();
-        if (m_.tracks().size() != flow_tracks_n_ || m_.flow_points().size() != flow_tracks_pts_ ||
+        if (m_.tracks().size() != flow_tracks_n_ || m_.flow_point_count() != flow_tracks_pts_ ||
             m_.flow_generation() != flow_tracks_gen_) {
             if (flow_tracks_n_ == ~size_t(0) ||
                 now - flow_tracks_ns_ >= std::max<uint64_t>(250000000ull, flow_tracks_cost_ns_ * 50)) {
@@ -3365,7 +3365,7 @@ void Timeline::draw_flows(ImDrawList* dl, float content_top) {
                 for (uint32_t ti = 0; ti < m_.tracks().size(); ++ti)
                     if (!m_.track(ti).flow_points().empty()) flow_tracks_.push_back(ti);
                 flow_tracks_n_ = m_.tracks().size();
-                flow_tracks_pts_ = m_.flow_points().size();
+                flow_tracks_pts_ = m_.flow_point_count();
                 flow_tracks_gen_ = m_.flow_generation();
                 flow_tracks_ns_ = monotonic_ns();
                 flow_tracks_cost_ns_ = flow_tracks_ns_ - now;
@@ -3388,7 +3388,7 @@ void Timeline::draw_flows(ImDrawList* dl, float content_top) {
                 ++scanned;
                 const FlowIndexEntry& e = t.flow_points().at(p);
                 if (e.t > l1) break;
-                if (e.point < m_.flow_points().size()) ids.insert(m_.flow_points()[e.point].flow_id);
+                if (const FlowPointData* fp = m_.flow_point(e.point)) ids.insert(fp->flow_id);
             }
         }
         for (uint64_t id : ids)

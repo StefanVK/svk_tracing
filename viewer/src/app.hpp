@@ -247,7 +247,7 @@ private:
     struct SelChains {
         reader::ZoneRef ref;
         uint64_t gen = ~0ull;
-        size_t points = 0;
+        uint64_t points = 0;  // TraceModel::flow_points_added() + flow_point_count() when built (adds and evictions)
         uint64_t built_ns = 0;
         std::vector<std::vector<reader::ResolvedFlowPoint>> chains;
     } sel_chains_;

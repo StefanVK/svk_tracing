@@ -1133,8 +1133,8 @@ TEST_CASE("model: eviction keeps flow points whose zones are still present") {
     CHECK(m.evicted_flow_points() == 1);
 }
 
-// compact_flows() renumbers the kept points: chains that lose their older points, the id table and the per-track
-// indices must all follow, and points arriving afterwards must append to the renumbered chains.
+// Eviction removes flow points one by one: chains that lose their older points, the id table and the per-track
+// indices must all follow, and points arriving afterwards (reusing freed slots) must append to the chains.
 TEST_CASE("model: flow compaction keeps partly evicted chains and indices consistent") {
     Builder b = preamble();
     constexpr uint64_t kBase = 10000;
@@ -1168,12 +1168,11 @@ TEST_CASE("model: flow compaction keeps partly evicted chains and indices consis
     const SourceId s = m.add_manual_source("test");
     m.feed(s, 0, b.out.data(), b.out.size());
     m.ingest_all();
-    REQUIRE(m.flow_points().size() == 2 * kN + g_points);
+    REQUIRE(m.flow_point_count() == 2 * kN + g_points);
     REQUIRE(m.flow_chain_size(G) == g_points);
 
     auto check_consistent = [&](const char* when) {
         INFO(when);
-        const auto& pts = m.flow_points();
         size_t indexed = 0;
         for (uint64_t id : {100ull, 200ull}) {
             const Track& t = T(m, id);
@@ -1181,17 +1180,18 @@ TEST_CASE("model: flow compaction keeps partly evicted chains and indices consis
             REQUIRE(ix.pending.empty());
             for (const auto& blk : ix.blocks())
                 for (const FlowIndexEntry& e : blk) {
-                    REQUIRE(e.point < pts.size());
-                    CHECK(pts[e.point].track == t.index);
-                    CHECK(pts[e.point].t == e.t);
+                    const FlowPointData* p = m.flow_point(e.point);
+                    REQUIRE(p);
+                    CHECK(p->track == t.index);
+                    CHECK(p->t == e.t);
                     ++indexed;
                 }
         }
-        CHECK(indexed == pts.size());
+        CHECK(indexed == m.flow_point_count());
         // Every point is on its id's chain, once: the chain sizes add up and each chain holds only its own id.
         size_t chained = 0;
         std::vector<uint64_t> ids;
-        for (const FlowPointData& p : pts) ids.push_back(p.flow_id);
+        m.for_each_flow_point([&](uint32_t, const FlowPointData& p) { ids.push_back(p.flow_id); });
         std::sort(ids.begin(), ids.end());
         ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
         for (uint64_t id : ids) {
@@ -1200,7 +1200,9 @@ TEST_CASE("model: flow compaction keeps partly evicted chains and indices consis
             for (const ResolvedFlowPoint& r : c) CHECK(r.flow_id == id);
             chained += c.size();
         }
-        CHECK(chained == pts.size());
+        CHECK(chained == m.flow_point_count());
+        std::string why;
+        CHECK_MESSAGE(m.check_flows(&why), why);
     };
 
     m.evict_to(m.memory_usage() / 2);

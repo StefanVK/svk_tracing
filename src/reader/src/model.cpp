@@ -14,17 +14,122 @@
 
 namespace svkt::reader {
 
-namespace {
-void prefetch(const void* p) {
-#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
-    if (p) _mm_prefetch(static_cast<const char*>(p), _MM_HINT_T0);
-#elif defined(__GNUC__)
-    if (p) __builtin_prefetch(p);
-#else
-    (void)p;
-#endif
+// ---------------------------------------------------------------------------------------------------------------
+// FlowChainMap / FlowPointStore
+// ---------------------------------------------------------------------------------------------------------------
+// Rehashes the shard into the smallest power of two >= min_slots (also to shrink it).
+void FlowChainMap::grow(Shard& s, size_t min_slots) {
+    size_t n = 4;  // (1024 shards: a small trace spreads its few ids over all of them)
+    while (n < min_slots) n *= 2;
+    std::vector<Slot> old = std::move(s.slots);
+    s.slots.assign(n, Slot{});
+    for (const Slot& sl : old)
+        if (sl.used) s.slots[probe(s, sl.key, hash(sl.key))] = sl;
+    bytes_ = bytes_ - std::min(bytes_, old.capacity() * sizeof(Slot)) + s.slots.capacity() * sizeof(Slot);
 }
-}  // namespace
+
+bool FlowChainMap::erase(uint64_t id) {
+    if (shards_.empty()) return false;
+    const uint64_t h = hash(id);
+    Shard& s = shards_[h >> (64 - kShardBits)];
+    if (s.slots.empty()) return false;
+    const size_t mask = s.slots.size() - 1;
+    size_t i = probe(s, id, h);
+    if (!s.slots[i].used) return false;
+    // Backward-shift deletion: move later members of the probe run into the hole unless their home lies in the
+    // cyclic range (hole, their position], so that every remaining key stays reachable from its home slot.
+    for (size_t j = (i + 1) & mask; s.slots[j].used; j = (j + 1) & mask) {
+        const size_t k = size_t(hash(s.slots[j].key)) & mask;
+        const bool stays = i <= j ? (i < k && k <= j) : (i < k || k <= j);
+        if (stays) continue;
+        s.slots[i] = s.slots[j];
+        i = j;
+    }
+    s.slots[i] = Slot{};
+    --s.size;
+    --size_;
+    // A shard under an eighth full halves (a lowered budget must not keep the table of the peak).
+    if (s.slots.size() > 4 && s.size * 8 < s.slots.size()) grow(s, s.slots.size() / 2);
+    return true;
+}
+
+uint32_t FlowPointStore::add(const FlowPointData& fp) {
+    // Freed slots first (memory stays at the most points held at once), then the block being filled.
+    while (!open_.empty()) {
+        const uint32_t b = open_.back();
+        Block& blk = blocks_[b];
+        if (!blk.p || blk.free_head == kNone) {
+            blk.listed = false;
+            open_.pop_back();
+            continue;
+        }
+        const uint32_t slot = blk.free_head;
+        blk.free_head = blk.p[slot].next;
+        blk.p[slot] = fp;
+        blk.p[slot].dead = 0;
+        ++blk.live;
+        ++live_;
+        return b << kSlotBits | slot;
+    }
+    if (tail_ == kNone || blocks_[tail_].used == kBlockPoints) {
+        uint32_t b;
+        if (!empty_.empty()) {
+            b = empty_.back();
+            empty_.pop_back();
+        } else {
+            if (blocks_.size() >= kMaxBlocks) return kNone;
+            b = static_cast<uint32_t>(blocks_.size());
+            blocks_.emplace_back();
+        }
+        Block& blk = blocks_[b];
+        blk.p.reset();
+        blk.cap = 0;
+        blk.used = 0;
+        blk.live = 0;
+        blk.free_head = kNone;
+        tail_ = b;
+    }
+    Block& blk = blocks_[tail_];
+    if (blk.used == blk.cap) {
+        // The block being filled grows geometrically (a small trace must not hold 1 MiB of points it cannot free:
+        // a block is released only when all its points are gone). Handles are indices: nothing refers to the array.
+        const uint32_t cap = std::min(kBlockPoints, std::max<uint32_t>(64, blk.cap * 2));
+        std::unique_ptr<FlowPointData[]> p(new FlowPointData[cap]);
+        for (uint32_t i = 0; i < blk.used; ++i) p[i] = blk.p[i];
+        blk.p = std::move(p);
+        allocated_ += cap - blk.cap;
+        blk.cap = cap;
+    }
+    const uint32_t slot = blk.used++;
+    blk.p[slot] = fp;
+    blk.p[slot].dead = 0;
+    ++blk.live;
+    ++live_;
+    return tail_ << kSlotBits | slot;
+}
+
+void FlowPointStore::free(uint32_t h) {
+    const uint32_t b = h >> kSlotBits, slot = h & kSlotMask;
+    Block& blk = blocks_[b];
+    FlowPointData& p = blk.p[slot];
+    p.dead = 1;
+    p.next = blk.free_head;
+    blk.free_head = slot;
+    --blk.live;
+    --live_;
+    if (blk.live == 0) {  // release the block (its stale open_ entry is skipped by add)
+        blk.p.reset();
+        allocated_ -= blk.cap;
+        blk.cap = 0;
+        blk.used = 0;
+        blk.free_head = kNone;
+        if (tail_ == b) tail_ = kNone;
+        empty_.push_back(b);
+    } else if (!blk.listed) {
+        blk.listed = true;
+        open_.push_back(b);
+    }
+}
 
 uint64_t fnv1a(const void* p, size_t n, uint64_t h) {
     const auto* b = static_cast<const uint8_t*>(p);
@@ -213,8 +318,13 @@ uint32_t TraceModel::intern_loc(const LocInfo& li) {
 // ---------------------------------------------------------------------------------------------------------------
 // Payload arena (per stream, refcounted pages so evicted data frees its payload memory)
 // ---------------------------------------------------------------------------------------------------------------
-uint32_t TraceModel::alloc_payload(Stream& s, const uint8_t* data, size_t n) {
+uint32_t TraceModel::alloc_payload(Stream& s, const uint8_t* data, size_t n, bool survives) {
     if (n + 4 > kPageSize) return 0;
+    // Two pages are filled at a time: one for payloads that low eviction steps keep (instants, zones and messages at
+    // or above the level threshold) and one for the rest. Each class then dies roughly in time order, at its own
+    // horizon; mixed on one page, a few survivors kept almost every page alive (compact_payloads had to move them,
+    // a pass over every payload of the stream).
+    uint32_t& cur = survives ? s.cur_page_keep_ : s.cur_page_;
     // Pages grow geometrically from kFirstPageSize to kPageSize: a stream with a handful of payloads (a short
     // capture, or one of very many streams a hostile source opens with Hellos) must not commit 256 KiB each.
     constexpr uint32_t kFirstPageSize = 1024;
@@ -239,21 +349,31 @@ uint32_t TraceModel::alloc_payload(Stream& s, const uint8_t* data, size_t n) {
         p.live = 0;
         s.arena_bytes_ += cap;
         // The previous current page may already be unreferenced (everything on it was evicted/dropped).
-        if (s.cur_page_ != 0) {
-            Stream::Page& old = s.pages_[s.cur_page_];
+        if (cur != 0) {
+            Stream::Page& old = s.pages_[cur];
             if (old.refs == 0 && old.data) {
                 old.data.reset();
                 s.arena_bytes_ -= old.cap;
-                s.free_pages_.push_back(s.cur_page_);
+                s.free_pages_.push_back(cur);
             }
         }
-        s.cur_page_ = idx;
+        cur = idx;
         return true;
     };
-    if (s.cur_page_ == 0 || s.pages_[s.cur_page_].used + n + 4 > s.pages_[s.cur_page_].cap) {
-        if (!open_new_page()) return 0;
+    if (cur == 0 || s.pages_[cur].used + n + 4 > s.pages_[cur].cap) {
+        if (!open_new_page()) {
+            if (!compacting_) {  // (a move of compact_payloads that finds no page drops nothing)
+                if (!s.arena_full_logged_) {
+                    s.arena_full_logged_ = true;
+                    log("memory: the payload arena of a stream is full (" + std::to_string(kMaxPages) +
+                        " pages); args, flows and message text of new data are dropped");
+                }
+                ++s.payloads_dropped_;
+            }
+            return 0;
+        }
     }
-    Stream::Page& p = s.pages_[s.cur_page_];
+    Stream::Page& p = s.pages_[cur];
     uint32_t off = p.used;
     uint32_t len = static_cast<uint32_t>(n);
     std::memcpy(p.data.get() + off, &len, 4);
@@ -262,7 +382,7 @@ uint32_t TraceModel::alloc_payload(Stream& s, const uint8_t* data, size_t n) {
     p.live += static_cast<uint32_t>(n + 4);
     s.arena_live_ += n + 4;
     ++p.refs;
-    return (s.cur_page_ << kPageBits) | off;
+    return (cur << kPageBits) | off;
 }
 
 void TraceModel::release_payload(Stream& s, uint32_t ref) {
@@ -279,7 +399,7 @@ void TraceModel::release_payload(Stream& s, uint32_t ref) {
     if (--p.refs == 0) {
         s.arena_live_ -= std::min<size_t>(s.arena_live_, p.live);  // 0 unless a ref was released twice
         p.live = 0;
-        if (page != s.cur_page_) {
+        if (page != s.cur_page_ && page != s.cur_page_keep_) {
             p.data.reset();
             s.arena_bytes_ -= p.cap;
             s.free_pages_.push_back(page);
@@ -831,7 +951,7 @@ void TraceModel::update_alignments() {
 // ---------------------------------------------------------------------------------------------------------------
 size_t TraceModel::memory_usage() const {
     size_t b = strings_.memory_bytes() + locs_.capacity() * sizeof(LocInfo) + loc_by_key_.size() * 64;
-    b += flows_.capacity() * sizeof(FlowPointData) + flow_map_.memory_bytes();
+    b += flows_.memory_bytes() + flow_map_.memory_bytes() + recent_flows_.capacity() * sizeof(uint32_t);
     for (const auto& tp : tracks_) {
         const Track& t = *tp;
         b += sizeof(Track) + t.name.capacity();
@@ -862,7 +982,7 @@ void TraceModel::set_memory_budget(uint64_t bytes, uint8_t level_threshold) {
 }
 
 void TraceModel::enforce_budget() {
-    if (opt_.memory_budget_bytes == 0 || !any_live()) return;
+    if (opt_.memory_budget_bytes == 0 || (!any_live() && !opt_.budget_without_live)) return;
     // memory_usage() walks every track, lane and series: not every frame. The interval adapts to its cost so that
     // models with very many tracks spend at most about 5 percent of the time on it.
     const uint64_t t0 = monotonic_ns();
@@ -871,16 +991,31 @@ void TraceModel::enforce_budget() {
     const uint64_t t1 = monotonic_ns();
     next_budget_check_ns_ = t1 + std::max<uint64_t>(200'000'000ull, (t1 - t0) * 20);
     cached_memory_ = usage;
-    if (usage <= opt_.memory_budget_bytes) {
+    // Hysteresis: evict down to a band below the budget so we do not evict on every check. The band is small at a
+    // large budget (10 % of 10 GiB in one pass took seconds): min(10 %, max(16 MiB, budget / 64)).
+    const size_t budget = static_cast<size_t>(std::min<uint64_t>(opt_.memory_budget_bytes, SIZE_MAX));
+    const size_t band = std::min(budget / 10, std::max(size_t(16) << 20, budget / 64));
+    const size_t target = budget - band;
+    // A pass in progress continues down to the target; a new one starts above the budget.
+    if (usage <= budget && !(evict_unfinished_ && usage > target)) {
         budget_stuck_usage_ = 0;
+        evict_unfinished_ = false;
         return;
     }
     // Nothing (enough) was evictable last time: retry only after the model grew noticeably.
     if (budget_stuck_usage_ != 0 && usage < budget_stuck_usage_ + budget_stuck_usage_ / 16) return;
-    // Hysteresis: evict down to 90% so we do not evict on every check. The last second stays (a live view never
-    // goes blank because the budget is too small for the data rate).
+    // The pass runs in slices: steps of at most a few MiB each until ~4 ms are used, then the next ingest() goes on
+    // (evict_unfinished_). The last second stays (a live view never goes blank because the budget is too small for
+    // the data rate).
     constexpr int64_t kKeepRecentNs = 1'000'000'000;
-    evict_to(static_cast<size_t>(opt_.memory_budget_bytes / 10 * 9), kKeepRecentNs);
+    constexpr uint64_t kSliceNs = 4'000'000;
+    evict_slice_ = true;
+    // Falling behind the data rate (more than a band over the budget): longer slices and larger steps until it
+    // catches up (fixed costs per step, e.g. very many tracks, would otherwise keep the steps too small).
+    evict_catch_up_ = usage > budget + band;
+    evict_deadline_ns_ = t1 + (evict_catch_up_ ? 3 * kSliceNs : kSliceNs);
+    evict_to(target, kKeepRecentNs);
+    evict_slice_ = false;
     {
         const double ms = double(monotonic_ns() - t1) / 1e6;
         ++budget_stats_.calls;
@@ -889,8 +1024,10 @@ void TraceModel::enforce_budget() {
         budget_stats_.total_ms += ms;
     }
     const size_t after = cached_memory_;
-    if (after > opt_.memory_budget_bytes && evict_unfinished_) {
-        next_budget_check_ns_ = 0;  // ran out of steps (wide time span): continue on the next ingest()
+    if (evict_unfinished_) {
+        // Out of time or steps: continue on the next ingest(), unless the fixed cost of a slice (memory_usage(), about
+        // as much again for the horizons' time base) is large (very many tracks): then at most ~5 % of the time.
+        next_budget_check_ns_ = t1 + (t1 - t0) * 20;
         budget_stuck_usage_ = 0;
     } else if (after > opt_.memory_budget_bytes) {
         if (budget_stuck_usage_ == 0) {
@@ -932,7 +1069,8 @@ size_t TraceModel::compact_payloads(Stream& s) {
     size_t gain = 0;
     for (uint32_t i = 1; i < s.pages_.size(); ++i) {
         const Stream::Page& p = s.pages_[i];
-        if (i == s.cur_page_ || !p.data || p.refs == 0 || size_t(p.live) * 2 >= p.cap) continue;
+        if (i == s.cur_page_ || i == s.cur_page_keep_ || !p.data || p.refs == 0 || size_t(p.live) * 2 >= p.cap)
+            continue;
         sparse[i] = 1;
         gain += p.cap - p.live;
     }
@@ -947,7 +1085,9 @@ size_t TraceModel::compact_payloads(Stream& s) {
         if (!data) return;
         // The source page is neither the current page nor freed by opening a new one (it still has refs), and page
         // data does not move when pages_ grows.
-        const uint32_t moved = alloc_payload(s, data, n);
+        compacting_ = true;
+        const uint32_t moved = alloc_payload(s, data, n, true);  // (what is left on sparse pages mostly survives)
+        compacting_ = false;
         if (moved == 0) {  // no page index left: the rest stays where it is
             full = true;
             return;
@@ -982,7 +1122,10 @@ size_t TraceModel::compact_payloads(Stream& s) {
 size_t TraceModel::evict_to(size_t target, int64_t keep_recent_ns) {
     size_t usage = memory_usage();
     cached_memory_ = usage;
-    if (usage <= target) return 0;
+    if (usage <= target) {
+        evict_unfinished_ = false;
+        return 0;
+    }
     const size_t start = usage;
     // Dead arena space goes first: compacting it loses no data.
     size_t compacted = 0;
@@ -1022,7 +1165,20 @@ size_t TraceModel::evict_to(size_t target, int64_t keep_recent_ns) {
     // then lie beyond all real data. Data up to 10 s ahead of now is taken as it is (alignment still settling).
     if (any_live()) hi = std::min(hi, sat_add(timeline_now(), 10'000'000'000));
     bool evicted_any = false;
+    // A slice of a pass in progress (enforce_budget) goes on with the pace its earlier slices measured.
+    if (!(evict_slice_ && evict_unfinished_)) pace_[0] = pace_[1] = EvictPace{};
+    EvictPace* pace = pace_;
     evict_unfinished_ = false;
+    // In slices, a step frees about this much (it bounds the frame time of one step), and the slice ends at its
+    // deadline after at least one step.
+    // The bytes are chosen by time: about kStepNs at the cost per byte the earlier steps measured (cold memory makes a
+    // byte cost more at a large budget: ~1.5 ms per MB at 10 GiB, mostly cache misses), 4 MiB before any step.
+    constexpr double kStepNs = 3e6;
+    const double quantum = !evict_slice_ ? 0.0
+                           : evict_ns_per_byte_ > 0
+                               ? std::clamp(kStepNs / evict_ns_per_byte_ * (evict_catch_up_ ? 4 : 1),
+                                            double(size_t(256) << 10), double(size_t(16) << 20))
+                               : double(size_t(4) << 20);
     int64_t H = lo, L = lo;  // the horizons (timeline): everything / below the threshold evicted before them
     if (lo <= hi) {
         // Evict what ended before `limit`: without a recent span to keep, everything that ended by hi.
@@ -1030,22 +1186,21 @@ size_t TraceModel::evict_to(size_t target, int64_t keep_recent_ns) {
         const uint8_t thr = opt_.evict_level_threshold;
         L = std::min(std::max(low_done, H), std::max(limit, H));
 
-        struct Pace {
-            double rate = 0;   // bytes freed per ns by the last step of this kind (0: it freed nothing)
-            int64_t step = 0;  // that step's length (0: none yet)
-        } pace[2];
         for (int iter = 0; iter < 64 && usage > target && H < limit; ++iter) {
+            if (evict_slice_ && iter > 0 && monotonic_ns() >= evict_deadline_ns_) break;
             const int64_t span = sat_sub(limit, H);
             const int64_t mid = sat_add(H, span / 2);
-            const double min_step = std::max(1.0, double(span) / 256);
+            // (At most 64 steps per call: an explicit evict_to() keeps steps of at least 1/256 of the span; slices
+            // are bounded by time instead, and their steps by the quantum: 1/256 of 100 s of data is ~40 MB.)
+            const double min_step = std::max(1.0, double(span) / (quantum > 0 ? 65536 : 256));
             const bool low = thr > 0 && double(sat_sub(mid, L)) >= min_step;
-            Pace& p = pace[low ? 0 : 1];
+            EvictPace& p = pace[low ? 0 : 1];
             const int64_t from = low ? L : H;
             // Between the horizons only the data at or above the threshold is left: the steps of everything stop at
             // the low horizon (only low steps, paced by their own rate, enter the full data beyond it).
             const int64_t stop = low ? mid : (thr > 0 && L > H ? L : limit);
             const double room = double(sat_sub(stop, from));  // >= 1
-            const double deficit = double(usage - target);
+            const double deficit = quantum > 0 ? std::min(double(usage - target), quantum) : double(usage - target);
             const double even = double(span) * std::min(1.0, deficit / double(usage));  // data spread evenly
             // Once the low horizon is at the middle, moving everything's horizon by d lets it follow by d / 2: what
             // frees the memory then is mostly the low step after this one.
@@ -1058,6 +1213,7 @@ size_t TraceModel::evict_to(size_t target, int64_t keep_recent_ns) {
             d = std::min(std::min(std::max(d, min_step), room), 9.0e18);  // (room may round up to 2^63)
             const int64_t step = std::max<int64_t>(1, int64_t(d));
             const int64_t to = sat_add(from, step);
+            const uint64_t step_t0 = monotonic_ns();
             evict_horizon(to, low ? thr : ZoneLane::kEvictAll);
             if (low) {
                 L = to;
@@ -1066,23 +1222,20 @@ size_t TraceModel::evict_to(size_t target, int64_t keep_recent_ns) {
                 L = std::max(L, H);
             }
             evicted_any = true;
-            // Pages that only retained payloads hold now are compacted before more data is evicted. The flow points
-            // of evicted data go only at the end: compact_flows() rebuilds the flow tables, O(all points) (a call per
-            // step made one eviction take over a second with 600K points). When they are a large part of the memory
-            // the pacing still has to see what a step frees: `usage` leaves out what their compaction will free.
+            // Pages that only retained payloads hold now are compacted before more data is evicted. (The step dropped
+            // the flow points of what it evicted itself: evict_horizon / sweep_flows.)
             for (auto& sp : streams_) compacted += compact_payloads(*sp);
-            size_t flow_free = 0;
-            if (flows_.capacity() * sizeof(FlowPointData) + flow_map_.memory_bytes() >= usage / 8) {
-                flow_free = evicted_flow_bytes();
-                prune_slice_index();
-            }
             const size_t before = usage;
             usage = memory_usage();
-            usage -= std::min(usage, flow_free);
             p.rate = before > usage ? double(before - usage) / double(step) : 0;
             p.step = step;
+            // Cost per byte freed (steps that freed at least 64 KiB; smoothed): sizes the next steps in slices.
+            if (before > usage + (size_t(64) << 10)) {
+                const double c = double(monotonic_ns() - step_t0) / double(before - usage);
+                evict_ns_per_byte_ = evict_ns_per_byte_ > 0 ? 0.7 * evict_ns_per_byte_ + 0.3 * c : c;
+            }
         }
-        // Out of steps, not out of data: enforce_budget retries soon instead of backing off.
+        // Out of time or steps, not out of data: enforce_budget goes on with the next ingest() instead of backing off.
         evict_unfinished_ = usage > target && H < limit;
         cached_memory_ = usage;
     }
@@ -1096,21 +1249,34 @@ size_t TraceModel::evict_to(size_t target, int64_t keep_recent_ns) {
         return start > usage ? start - usage : 0;
     }
     ++data_generation_;
-    compact_flows();
     prune_slice_index();
     const size_t now = memory_usage();
-    char buf[200];
-    std::snprintf(buf, sizeof(buf), "memory budget: evicted %zu KiB (now %zu MiB, holding the last %.1f s%s)",
-                  (start > now ? start - now : 0) / 1024, now >> 20, double(sat_sub(hi, H)) / 1e9,
-                  L > H ? ", the older part reduced to higher levels" : "");
-    log(buf);
     cached_memory_ = now;
+    // One line per pass; sliced passes (several per second at a small band) at most every 5 s, with what all the
+    // slices since the last line evicted.
+    bool line = true;
+    size_t freed = start > now ? start - now : 0;
+    if (evict_slice_) {
+        evict_log_bytes_ += freed;
+        const uint64_t t = monotonic_ns();
+        line = !evict_unfinished_ && t >= evict_log_ns_ + 5'000'000'000ull;
+        if (line) {
+            freed = std::exchange(evict_log_bytes_, 0);
+            evict_log_ns_ = t;
+        }
+    }
+    if (line) {
+        char buf[200];
+        std::snprintf(buf, sizeof(buf), "memory budget: evicted %zu KiB (now %zu MiB, holding the last %.1f s%s)",
+                      freed / 1024, now >> 20, double(sat_sub(hi, H)) / 1e9,
+                      L > H ? ", the older part reduced to higher levels" : "");
+        log(buf);
+    }
     return start > now ? start - now : 0;
 }
 
 void TraceModel::evict_horizon(int64_t h, uint8_t keep_level) {
     const bool all = keep_level == ZoneLane::kEvictAll;
-    std::vector<Zone> zones;
     std::vector<Instant> insts;
     std::vector<LogMessage> msgs;
     std::vector<FrameMark> marks;
@@ -1119,15 +1285,19 @@ void TraceModel::evict_horizon(int64_t h, uint8_t keep_level) {
         const int64_t lh = s.to_local(h);
         for (uint32_t ti : s.tracks_) {
             Track& t = *tracks_[ti];
-            zones.clear();
-            for (auto& l : t.lanes_) l.evict_before(lh, keep_level, &zones);
-            for (auto& l : t.overflow_) l.evict_before(lh, keep_level, &zones);
-            for (const Zone& z : zones) {
+            // Each removed zone is handled in place (copying ~1M zones of a step out first was most of its time).
+            size_t n_zones = 0;
+            int64_t first_begin = kTimeMax;  // earliest begin of a zone evicted now (the flow sweep below)
+            auto gone = [&](const Zone& z) {
                 release_payload(s, z.payload);
                 count_severity(t.index, z.severity(), false);
-            }
-            t.zone_count_ -= std::min<uint64_t>(t.zone_count_, zones.size());
-            s.zones_ -= std::min<uint64_t>(s.zones_, zones.size());
+                first_begin = std::min(first_begin, z.begin);
+                ++n_zones;
+            };
+            for (auto& l : t.lanes_) l.evict_before_each(lh, keep_level, gone);
+            for (auto& l : t.overflow_) l.evict_before_each(lh, keep_level, gone);
+            t.zone_count_ -= std::min<uint64_t>(t.zone_count_, n_zones);
+            s.zones_ -= std::min<uint64_t>(s.zones_, n_zones);
             if (all) {
                 // Instants only go with everything else (flow points may be bound to them).
                 insts.clear();
@@ -1139,9 +1309,35 @@ void TraceModel::evict_horizon(int64_t h, uint8_t keep_level) {
                 t.evicted_before_ = std::max(t.evicted_before_, lh);
                 t.instants_evicted_before_ = std::max(t.instants_evicted_before_, lh);
             } else {
+                // A new level threshold evicts the reduced range anew: its points are checked again, and up to where
+                // the old threshold reached the zones are looked up (some went by the old level, some stay).
+                if (t.evicted_low_level_ != keep_level) {
+                    t.flows_swept_before_ = std::min(t.flows_swept_before_, t.evicted_before_);
+                    t.flows_level_mixed_before_ = std::max(t.flows_level_mixed_before_, t.evicted_low_before_);
+                }
                 t.evicted_low_level_ = keep_level;
             }
             t.evicted_low_before_ = std::max(t.evicted_low_before_, lh);
+            // The flow points of what is gone now, after this track's zones and instants were evicted. Each entry is
+            // checked when the low horizon passes it (the cursor flows_swept_before_). The ones kept then (their zone
+            // straddled the horizon or is at / above the threshold, or bound to an instant) are checked again when
+            // their zone goes: a zone evicted now that began before the cursor moves the sweep's start back to its
+            // begin, and the everything horizon sweeps from the front (what is still there before it: points in zones
+            // still open or ending later, entries merged late behind the cursor, instant-bound points). On a track
+            // with unmerged data, standalone points are kept (its pending zones may hold them) until the everything
+            // horizon's sweep finds the track merged; points of a zone or an instant are decided from the point.
+            // (A step of everything evicts zones that ended before lh, so nothing between lh and the cursor can go:
+            // the survivors of the reduced range are not swept again.)
+            if (!t.flow_index_.empty()) {
+                const int64_t c = t.flows_swept_before_, low = t.evicted_low_before_;
+                if (all) {
+                    sweep_flows(t, kTimeMin, lh);
+                    sweep_flows(t, std::max(c, lh), low);
+                } else {
+                    sweep_flows(t, std::min(c, first_begin), low);
+                }
+                t.flows_swept_before_ = std::max(c, low);
+            }
         }
         msgs.clear();
         s.messages_.evict_before(lh, [&](const LogMessage& m) { return all || m.level < keep_level; }, &msgs);
@@ -1186,108 +1382,114 @@ bool TraceModel::flow_point_retained(const FlowPointData& f) const {
     if (f.bound == 2) return f.t >= t.instants_evicted_before_;  // bound to an instant
     // Zones that began at or after the horizons all ended after them (a zone-bound point's t is its zone's begin).
     if (f.t >= t.evicted_low_before_) return true;
-    if (t.dirty_) return true;                         // unmerged data may still hold its zone
-    return find_zone_for_flow(f, nullptr) != nullptr;  // its zone (bound) / a zone to bind to
+    // A point of a zone's flows block knows its zone's end and level: the eviction rule decides without looking the
+    // zone up, also while the track has unmerged data (its zone, merged or not, goes by the same rule). Zones that
+    // ended before the everything horizon are gone, and before the low horizon those below its level.
+    // (Where a change of the level threshold left zones of either rule, the zone is looked up.)
+    if (f.bound == 1 && (f.zone_end >= t.flows_level_mixed_before_ || f.zone_end < t.evicted_before_))
+        return f.zone_end >= t.evicted_before_ &&
+               !(f.zone_end < t.evicted_low_before_ && f.zone_level < t.evicted_low_level_);
+    if (t.dirty_) return true;                         // unmerged zones may still take the point
+    return find_zone_for_flow(f, nullptr) != nullptr;  // a zone to bind to
 }
 
-// The points compact_flows() drops: all of them lie before their track's low eviction horizon (a point at or after it
-// is retained, and the instant horizon is never ahead of it), and every point is in its track's time index exactly
-// once (index entries carry the point number, so the index never merges two). Cost: the entries before the horizons.
-template <class F>
-void TraceModel::for_each_evicted_flow_point(F&& f) const {
+// Every point is in its track's time index exactly once (entries carry the handle, so the index never merges two),
+// and index entries are removed together with their point: no entry names a freed slot. Pending (unmerged) entries
+// are not visited, so their points stay until a later sweep after the merge.
+size_t TraceModel::sweep_flows(Track& t, int64_t from, int64_t to) {
+    if (from >= to) return 0;
+    sweep_dropped_.clear();
+    t.flow_index_.remove_in(from, to, [&](const FlowIndexEntry& e) {
+        const FlowPointData* fp = flows_.get(e.point);
+        if (!fp) return true;  // (no live point: never expected)
+        if (flow_point_retained(*fp)) return false;
+        sweep_dropped_.push_back(e.point);
+        return true;
+    });
+    // The index entries are gone: now unlink and free (a freed slot reuses `next` for the free list).
+    for (uint32_t h : sweep_dropped_) drop_flow_point(h);
+    return sweep_dropped_.size();
+}
+
+bool TraceModel::check_flows(std::string* why) const {
+    auto fail = [&](std::string s) {
+        if (why) *why = std::move(s);
+        return false;
+    };
+    // Index: every entry names a live point of its track and time, and every live point has exactly one entry.
+    std::unordered_map<uint32_t, uint32_t> indexed;
     for (const auto& tp : tracks_) {
         const Track& t = *tp;
-        const int64_t lim = t.evicted_low_before_;
-        if (lim == kTimeMin) continue;
         auto visit = [&](const FlowIndexEntry& e) {
-            if (e.point < flows_.size() && !flow_point_retained(flows_[e.point])) f(e.point);
+            const FlowPointData* p = flows_.get(e.point);
+            if (!p) return fail("index entry of track " + std::to_string(t.index) + " names no live point");
+            if (p->track != t.index || p->t != e.t) return fail("index entry does not match its point");
+            if (++indexed[e.point] != 1) return fail("point indexed twice");
+            return true;
         };
-        for (const auto& blk : t.flow_index_.blocks()) {
-            if (blk.empty() || blk.front().t >= lim) break;
-            for (const FlowIndexEntry& e : blk) {
-                if (e.t >= lim) break;
-                visit(e);
-            }
-        }
+        for (const auto& blk : t.flow_index_.blocks())
+            for (const FlowIndexEntry& e : blk)
+                if (!visit(e)) return false;
         for (const FlowIndexEntry& e : t.flow_index_.pending)
-            if (e.t < lim) visit(e);
+            if (!visit(e)) return false;
     }
-}
-
-size_t TraceModel::evicted_flow_bytes() const {
-    size_t n = 0;
-    for_each_evicted_flow_point([&](uint32_t) { ++n; });
-    if (n == 0 || flows_.empty()) return 0;
-    n = std::min(n, flows_.size());
-    // As memory_usage() counts them: the points' vector shrinks to the kept ones (its spare capacity goes too), the id
-    // table is rebuilt for the ids estimated to remain, the index entries go one by one.
-    const size_t kept = flows_.size() - n;
-    const size_t map_after = FlowChainMap::bytes_for(kept_flow_ids_estimate(kept));
-    const size_t map_now = flow_map_.memory_bytes();
-    return (flows_.capacity() - kept) * sizeof(FlowPointData) + (map_now > map_after ? map_now - map_after : 0) +
-           n * sizeof(FlowIndexEntry);
-}
-
-// Ids left when `kept` of the points remain: in proportion (the table is sized by ids, not points: a flow with many
-// points has one entry). An underestimate only lets the rebuilt table grow once.
-size_t TraceModel::kept_flow_ids_estimate(size_t kept) const {
-    if (flows_.empty()) return 0;
-    return std::min(kept, size_t(double(flow_map_.size()) * double(kept) / double(flows_.size())) + 1);
-}
-
-// Drops flow points whose data was evicted and rebuilds the id map / track indices with the kept points renumbered.
-void TraceModel::compact_flows() {
-    // remap: old point index -> new index; kNone = dropped.
-    std::vector<uint32_t> remap;
-    size_t dropped = 0;
-    for_each_evicted_flow_point([&](uint32_t p) {
-        if (remap.empty()) remap.assign(flows_.size(), 0);
-        if (remap[p] == kNone) return;
-        remap[p] = kNone;
-        ++dropped;
-        if (flows_[p].bound == 0) count_severity(flows_[p].track, flows_[p].severity(), false);
+    if (indexed.size() != flows_.size()) return fail("live points without an index entry");
+    // Chains: walk each id's chain both ways.
+    std::unordered_map<uint64_t, size_t> ids;
+    flows_.for_each([&](uint32_t, const FlowPointData& p) { ++ids[p.flow_id]; });
+    size_t chained = 0;
+    for (const auto& [id, n] : ids) {
+        const FlowChain* c = flow_map_.find(id);
+        if (!c) return fail("flow id without a chain");
+        if (c->count != n) return fail("chain count differs from its points");
+        uint32_t prev = kNone;
+        size_t k = 0;
+        for (uint32_t i = c->head; i != kNone; i = flows_[i].next) {
+            const FlowPointData* p = flows_.get(i);
+            if (!p) return fail("chain links a freed slot");
+            if (p->flow_id != id) return fail("chain holds another id");
+            if (p->prev != prev) return fail("prev link broken");
+            prev = i;
+            if (++k > n) return fail("chain longer than its count (cycle?)");
+        }
+        if (k != n || c->tail != prev) return fail("chain length / tail wrong");
+        chained += k;
+    }
+    if (chained != flows_.size() || flow_map_.size() != ids.size()) return fail("ids or chains left over");
+    // Nothing that should be gone before the everything horizon (where every check has run).
+    // (With the zone looked up, not from the point's own fields as the sweeps decide: that shortcut must agree.)
+    std::string left;
+    flows_.for_each([&](uint32_t, const FlowPointData& p) {
+        const Track& t = *tracks_[p.track];
+        if (!left.empty() || t.dirty_ || p.t >= t.evicted_low_before_) return;
+        const bool exact = p.bound == 2 ? p.t >= t.instants_evicted_before_ : find_zone_for_flow(p, nullptr) != nullptr;
+        if (exact != flow_point_retained(p))
+            left = "the eviction rule and the zone lookup disagree on a point (track " + std::to_string(p.track) +
+                   ", t " + std::to_string(p.t) + ", bound " + std::to_string(p.bound) + ")";
+        else if (p.t < t.evicted_before_ && !exact)
+            left = "a point that is not retained is left before the eviction horizon (track " +
+                   std::to_string(p.track) + ", t " + std::to_string(p.t) + ", bound " + std::to_string(p.bound) +
+                   ", horizon " + std::to_string(t.evicted_before_) + ", swept to " +
+                   std::to_string(t.flows_swept_before_) + ")";
     });
-    if (dropped == 0) return;
-    const size_t ids_estimate = kept_flow_ids_estimate(flows_.size() - dropped);
-    std::vector<FlowPointData> kept;
-    kept.reserve(flows_.size() - dropped);
-    for (size_t i = 0; i < flows_.size(); ++i) {
-        if (remap[i] == kNone) continue;
-        remap[i] = static_cast<uint32_t>(kept.size());
-        kept.push_back(flows_[i]);
-        kept.back().next = kNone;
+    if (!left.empty()) return fail(left);
+    return true;
+}
+
+void TraceModel::drop_flow_point(uint32_t h) {
+    FlowPointData& p = flows_[h];
+    if (p.bound == 0) count_severity(p.track, p.severity(), false);  // bound points are Info
+    // The chain is looked up per point: an erase moves other entries of the table.
+    if (FlowChain* c = flow_map_.find(p.flow_id)) {
+        if (p.prev != kNone) flows_[p.prev].next = p.next;
+        else c->head = p.next;
+        if (p.next != kNone) flows_[p.next].prev = p.prev;
+        else c->tail = p.prev;
+        if (c->count > 0) --c->count;
+        if (c->count == 0) flow_map_.erase(p.flow_id);
     }
-    evicted_flow_points_ += dropped;
-    ++flow_generation_;
-    // Fresh tables: the memory of the evicted points goes back (clear() keeps the capacity).
-    flows_ = std::move(kept);
-    flow_map_.reset();
-    flow_map_.reserve(ids_estimate);
-    constexpr size_t kAhead = 16;  // (a slot load is a cache miss: ~1.6x faster with the next ones in flight)
-    for (size_t i = 0; i < flows_.size(); ++i) {
-        if (i + kAhead < flows_.size()) prefetch(flow_map_.home_slot(flows_[i + kAhead].flow_id));
-        const uint32_t idx = static_cast<uint32_t>(i);
-        FlowChain& c = flow_map_[flows_[i].flow_id];
-        if (c.head == kNone) c.head = idx;
-        else flows_[c.tail].next = idx;
-        c.tail = idx;
-        ++c.count;
-    }
-    // The track indices keep their order and each entry its ingest epoch (dedupe of re-sent copies).
-    for (auto& tp : tracks_) {
-        BlockSeries<FlowIndexEntry>& ix = tp->flow_index_;
-        if (ix.empty() && ix.pending.empty()) continue;
-        BlockSeries<FlowIndexEntry> fresh;
-        auto carry = [&](const FlowIndexEntry& e) {
-            if (e.point < remap.size() && remap[e.point] != kNone)
-                fresh.push(FlowIndexEntry{e.t, remap[e.point], e.epoch});
-        };
-        for (const auto& blk : ix.blocks())
-            for (const FlowIndexEntry& e : blk) carry(e);
-        for (const FlowIndexEntry& e : ix.pending) carry(e);
-        fresh.flush(0);
-        ix = std::move(fresh);
-    }
+    flows_.free(h);
+    ++evicted_flow_points_;
 }
 
 // Index entries are not removed with their slice zone: front blocks whose slices are all gone are dropped here. A
@@ -1303,7 +1505,9 @@ void TraceModel::prune_slice_index() {
             const Track& th = *tracks_[e.thread];
             return e.t >= th.evicted_before_ || th.dirty_ || fiber_slice_ref(t.index, e).valid();
         };
-        while (!ix.blocks().empty() && std::none_of(ix.blocks().front().begin(), ix.blocks().front().end(), retained))
+        // (The newest entry of a front block is the likeliest to be retained: test it first.)
+        while (!ix.blocks().empty() && !retained(ix.blocks().front().back()) &&
+               std::none_of(ix.blocks().front().begin(), ix.blocks().front().end(), retained))
             ix.pop_front_block();
     }
 }

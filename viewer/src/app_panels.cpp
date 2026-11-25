@@ -483,7 +483,7 @@ void App::draw_selection_panel() {
     {
         SelChains& sc = sel_chains_;
         const uint64_t now = monotonic_ns();
-        const size_t npts = model_.flow_points().size();
+        const uint64_t npts = model_.flow_points_added() * 2 + model_.flow_point_count();  // changes on add and evict
         const bool stale = !(sc.ref == ref) || sc.gen != model_.flow_generation() ||
                            sc.chains.size() != std::min<size_t>(flows.size(), 32) ||
                            (sc.points != npts && now - sc.built_ns >= 250000000ull);
@@ -697,8 +697,9 @@ void App::draw_problem_item(const SeverityItem& it) {
                 }
                 break;
             case ItemKind::Flow:
-                if (it.flow_point < model_.flow_points().size()) {
-                    const FlowPointData& fp = model_.flow_points()[it.flow_point];
+                if (const FlowPointData* fpp = model_.flow_point(it.flow_point);
+                    fpp && fpp->track == it.track && fpp->t == it.t_local) {  // (handles are reused after eviction)
+                    const FlowPointData& fp = *fpp;
                     char id[32];
                     std::snprintf(id, sizeof(id), "0x%016" PRIx64, fp.flow_id);
                     row("flow", id);

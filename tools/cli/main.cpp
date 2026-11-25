@@ -480,7 +480,9 @@ void list_severity_items(const TraceModel& m, P::Severity min, uint64_t limit) {
                 break;
             }
             case ItemKind::Flow: {
-                const FlowPointData& f = m.flow_points()[it.flow_point];
+                const FlowPointData* fp = m.flow_point(it.flow_point);
+                if (!fp) break;
+                const FlowPointData& f = *fp;
                 char id[24];
                 std::snprintf(id, sizeof(id), "0x%016llx", static_cast<unsigned long long>(f.flow_id));
                 what = std::string(id) + (f.name ? " " + std::string(m.str(f.name)) : std::string());
@@ -627,7 +629,7 @@ int cmd_info(int argc, char** argv) {
             }
         }
     }
-    std::printf("\nflow points: %zu\n", m.flow_points().size());
+    std::printf("\nflow points: %zu\n", m.flow_point_count());
     if (list_severity) list_severity_items(m, min_severity, limit);
     if (bench) lod_bench(m);
     return 0;

@@ -240,6 +240,12 @@ private:
     int64_t evicted_low_before_ = kTimeMin;
     uint8_t evicted_low_level_ = 0;
     int64_t instants_evicted_before_ = kTimeMin;  // instants up to this time were evicted
+    // Flow index entries before this time were checked once after the low horizon passed them (TraceModel::
+    // sweep_flows); the ones kept then are checked again when the everything horizon passes them.
+    int64_t flows_swept_before_ = kTimeMin;
+    // Before this time (a zone's end) a change of the level threshold left zones evicted by either level: points of
+    // zones there are decided by looking the zone up (TraceModel::flow_point_retained).
+    int64_t flows_level_mixed_before_ = kTimeMin;
     uint64_t zone_count_ = 0;
     uint64_t warnings_ = 0, errors_ = 0;  // TraceModel::count_severity
     int64_t first_ = kTimeMax, last_ = kTimeMin;
@@ -417,6 +423,8 @@ public:
     uint64_t event_count() const { return events_; }
     uint64_t dropped_count() const { return dropped_total_; }
     uint64_t duplicates_dropped() const { return dups_; }
+    // Payloads (args, flows, message text) not stored because the stream's payload arena was full (4 GiB).
+    uint64_t payloads_dropped() const { return payloads_dropped_; }
     uint64_t overflow_count() const { return overflow_zones_; }
     uint64_t malformed_count() const { return malformed_; }
     bool synchronized() const { return clock.synchronized(); }
@@ -442,8 +450,11 @@ private:
     };
     std::vector<Page> pages_;  // payload arena (args, flows, message text); page 0 is unused (ref 0 = none)
     std::vector<uint32_t> free_pages_;
-    uint32_t cur_page_ = 0;
+    uint32_t cur_page_ = 0;       // page being filled with payloads that low eviction steps remove
+    uint32_t cur_page_keep_ = 0;  // ... with payloads they keep (see TraceModel::alloc_payload)
     uint32_t next_page_cap_ = 0;  // capacity of the next page (0 = first page)
+    bool arena_full_logged_ = false;
+    uint64_t payloads_dropped_ = 0;  // payloads not stored: the arena had no page left
     size_t arena_bytes_ = 0;
     size_t arena_live_ = 0;  // sum of Page::live
     int64_t first_ = kTimeMax, last_ = kTimeMin;
@@ -497,7 +508,7 @@ struct FlowPointData {
     uint64_t flow_id = 0;
     int64_t t = 0;          // local ns: the zone's begin for zone-bound points, else the point's time
     uint32_t track = 0;     // global track index
-    uint32_t next = kNone;  // next point with the same flow id (append order)
+    uint32_t next = kNone;  // next point with the same flow id (append order); TraceModel internal
     uint32_t name = 0;      // flow name (global string), 0 = none
     uint16_t depth = proto::kFlowDepthInnermost;
     uint8_t phase = 0;       // proto::FlowPhase
@@ -508,10 +519,14 @@ struct FlowPointData {
     // zflags: severity bits only. The severity of a standalone Flow record; points of a zone's / instant's flows
     // block are Info (the severity belongs to that zone / instant).
     uint8_t flags = 0;
+    uint8_t dead = 0;        // TraceModel internal: a free slot of the point store
+    uint8_t zone_level = 0;  // bound == 1: the zone's level (eviction decides from the point alone)
+    uint32_t prev = kNone;   // previous point with the same flow id; TraceModel internal
     proto::Severity severity() const { return zflags::severity(flags); }
 };
+static_assert(sizeof(FlowPointData) == 64, "FlowPointData must stay one cache line");
 struct ResolvedFlowPoint {
-    uint32_t point = kNone;  // index into flow points
+    uint32_t point = kNone;  // flow point handle (TraceModel::flow_point)
     uint64_t flow_id = 0;
     uint8_t phase = 0;
     // How the point was recorded (FlowPointData::bound): 0 a standalone Flow record, 1 in a zone's flows block,
@@ -529,43 +544,49 @@ struct ResolvedFlowPoint {
     proto::Severity severity = proto::Severity::Info;  // FlowPointData::severity() of the point
 };
 
-// Flow id -> the chain of its points (TraceModel internal). Open addressing with linear probing in one array: no
-// allocation per id, so the table that compact_flows() builds anew after an eviction costs a fraction of a node-based
-// map to fill and nothing to free (with ~600K ids, std::unordered_map took ~130 ms per rebuild).
+// Flow id -> the chain of its points (TraceModel internal). Open addressing with linear probing, no allocation per
+// id. Split into 1024 shards by the top hash bits, each growing on its own: a table of tens of millions of ids never
+// rehashes as a whole in one ingest() (a whole-table doubling of 15M ids took over 100 ms and held both tables).
+// Ids whose chain becomes empty are erased (backward-shift deletion), so eviction never rebuilds the table.
 class FlowChainMap {
 public:
     struct Chain {
         uint32_t head = kNone, tail = kNone, count = 0;
     };
-    // The chain of `id`; inserts an empty one (head kNone, count 0) if there is none.
+    static constexpr uint32_t kShardBits = 10;
+    // The chain of `id`; inserts an empty one (head kNone, count 0) if there is none. The reference is valid until
+    // the next insertion or erase.
     Chain& operator[](uint64_t id) {
-        if ((size_ + 1) * 2 > slots_.size()) grow((size_ + 1) * 2);
-        Slot& s = slots_[probe(id)];
-        if (!s.used) {
-            s = Slot{id, Chain{}, 1};
+        if (shards_.empty()) shards_.resize(size_t(1) << kShardBits);
+        const uint64_t h = hash(id);
+        Shard& s = shards_[h >> (64 - kShardBits)];
+        if ((s.size + 1) * 2 > s.slots.size()) grow(s, (s.size + 1) * 2);
+        Slot& sl = s.slots[probe(s, id, h)];
+        if (!sl.used) {
+            sl = Slot{id, Chain{}, 1};
+            ++s.size;
             ++size_;
         }
-        return s.chain;
+        return sl.chain;
     }
-    const Chain* find(uint64_t id) const {
-        if (slots_.empty()) return nullptr;
-        const Slot& s = slots_[probe(id)];
-        return s.used ? &s.chain : nullptr;
+    const Chain* find(uint64_t id) const { return const_cast<FlowChainMap*>(this)->find(id); }
+    Chain* find(uint64_t id) {
+        if (shards_.empty()) return nullptr;
+        const uint64_t h = hash(id);
+        Shard& s = shards_[h >> (64 - kShardBits)];
+        if (s.slots.empty()) return nullptr;
+        Slot& sl = s.slots[probe(s, id, h)];
+        return sl.used ? &sl.chain : nullptr;
     }
-    // Where the lookup of `id` starts (to prefetch: a table of millions of ids is far larger than the caches).
-    const void* home_slot(uint64_t id) const { return slots_.empty() ? nullptr : &slots_[home(id)]; }
+    // Removes `id` (returns false if absent). Invalidates Chain references.
+    bool erase(uint64_t id);
     size_t size() const { return size_; }
-    size_t memory_bytes() const { return slots_.capacity() * sizeof(Slot); }
-    // What a table reserved for n ids takes.
-    static size_t bytes_for(size_t n) { return n == 0 ? 0 : slots_for(n * 2) * sizeof(Slot); }
-    // Room for n ids without growing.
-    void reserve(size_t n) {
-        if (n * 2 > slots_.size()) grow(n * 2);
-    }
+    size_t memory_bytes() const { return bytes_ + shards_.capacity() * sizeof(Shard); }
     // Empty, with the memory released.
     void reset() {
-        slots_ = std::vector<Slot>();
+        shards_ = std::vector<Shard>();
         size_ = 0;
+        bytes_ = 0;
     }
 
 private:
@@ -574,34 +595,92 @@ private:
         Chain chain;
         uint32_t used = 0;
     };
+    struct Shard {
+        std::vector<Slot> slots;  // power-of-two size (or empty), at most half full
+        size_t size = 0;
+    };
     // Every bit of the id reaches the slot (ids come from producers: sequential, salted per process, or anything).
-    size_t home(uint64_t id) const {
+    // The top bits pick the shard, the low bits the slot within it.
+    static uint64_t hash(uint64_t id) {
         uint64_t h = id ^ (id >> 33);
         h *= 0xFF51AFD7ED558CCDull;
         h ^= h >> 33;
         h *= 0xC4CEB9FE1A85EC53ull;
         h ^= h >> 33;
-        return size_t(h) & (slots_.size() - 1);
+        return h;
     }
-    static size_t slots_for(size_t min_slots) {
-        size_t n = 16;
-        while (n < min_slots) n *= 2;
-        return n;
-    }
-    size_t probe(uint64_t id) const {
-        const size_t mask = slots_.size() - 1;
-        size_t i = home(id);
-        while (slots_[i].used && slots_[i].key != id) i = (i + 1) & mask;
+    static size_t probe(const Shard& s, uint64_t id, uint64_t h) {
+        const size_t mask = s.slots.size() - 1;
+        size_t i = size_t(h) & mask;
+        while (s.slots[i].used && s.slots[i].key != id) i = (i + 1) & mask;
         return i;
     }
-    void grow(size_t min_slots) {
-        std::vector<Slot> old = std::move(slots_);
-        slots_.assign(slots_for(min_slots), Slot{});
-        for (const Slot& s : old)
-            if (s.used) slots_[probe(s.key)] = s;
-    }
-    std::vector<Slot> slots_;  // power-of-two size, at most half full
+    void grow(Shard& s, size_t min_slots);
+    std::vector<Shard> shards_;  // empty, or 1 << kShardBits
     size_t size_ = 0;
+    size_t bytes_ = 0;  // slot memory of all shards
+};
+
+// Flow points (TraceModel internal) in blocks of up to 16384 (1 MiB; the block being filled grows from 64): appending
+// copies at most one block (a single vector copied every point when it grew, GBs at a high memory budget), and a point
+// keeps its handle (block << 14 | slot) for its lifetime, so eviction removes points one by one instead of renumbering
+// all of them. Freed slots are reused by new points; a block whose points are all gone is released. Handle order is
+// append order until slots are reused.
+class FlowPointStore {
+public:
+    static constexpr uint32_t kSlotBits = 14;
+    static constexpr uint32_t kBlockPoints = 1u << kSlotBits;
+    static constexpr uint32_t kSlotMask = kBlockPoints - 1;
+    // The last block would hold the handle kNone.
+    static constexpr uint32_t kMaxBlocks = kNone >> kSlotBits;
+
+    // The live point with this handle, or nullptr (never allocated, freed, or out of range).
+    const FlowPointData* get(uint32_t h) const {
+        const uint32_t b = h >> kSlotBits;
+        if (b >= blocks_.size()) return nullptr;
+        const Block& blk = blocks_[b];
+        if (!blk.p || (h & kSlotMask) >= blk.used) return nullptr;
+        const FlowPointData& p = blk.p[h & kSlotMask];
+        return p.dead ? nullptr : &p;
+    }
+    // A live handle only.
+    FlowPointData& operator[](uint32_t h) { return blocks_[h >> kSlotBits].p[h & kSlotMask]; }
+    const FlowPointData& operator[](uint32_t h) const { return blocks_[h >> kSlotBits].p[h & kSlotMask]; }
+    // Stores a point; returns its handle, or kNone when the store is full (about 4G points).
+    uint32_t add(const FlowPointData& fp);
+    // Frees a live point's slot.
+    void free(uint32_t h);
+    size_t size() const { return live_; }  // live points
+    size_t memory_bytes() const {
+        return allocated_ * sizeof(FlowPointData) + blocks_.capacity() * sizeof(Block) +
+               (open_.capacity() + empty_.capacity()) * sizeof(uint32_t);
+    }
+    // f(uint32_t handle, const FlowPointData&) for every live point, in handle order.
+    template <class F>
+    void for_each(F&& f) const {
+        for (uint32_t b = 0; b < blocks_.size(); ++b) {
+            const Block& blk = blocks_[b];
+            if (!blk.p) continue;
+            for (uint32_t i = 0; i < blk.used; ++i)
+                if (!blk.p[i].dead) f(static_cast<uint32_t>(b << kSlotBits | i), blk.p[i]);
+        }
+    }
+    void clear() { *this = FlowPointStore(); }
+
+private:
+    struct Block {
+        std::unique_ptr<FlowPointData[]> p;  // nullptr: released
+        uint32_t cap = 0;                    // slots allocated (the block being filled grows up to kBlockPoints)
+        uint32_t used = 0;                   // slots handed out so far (sequential fill)
+        uint32_t live = 0;
+        uint32_t free_head = kNone;  // freed slots, linked through FlowPointData::next
+        bool listed = false;         // in open_
+    };
+    std::vector<Block> blocks_;
+    std::vector<uint32_t> open_;       // blocks with freed slots (stack; entries of released blocks are skipped)
+    std::vector<uint32_t> empty_;      // released block numbers, reused before new ones
+    uint32_t tail_ = kNone;            // block being filled sequentially
+    size_t live_ = 0, allocated_ = 0;  // live points, slots allocated
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -638,7 +717,7 @@ struct SeverityItem {
     // Stream::messages(); Counter: that CounterSeries::samples(); Frame: that FrameSet::marks; Flow: in the track's
     // flow index.
     uint64_t index = 0;
-    uint32_t flow_point = kNone;  // Flow: index into TraceModel::flow_points()
+    uint32_t flow_point = kNone;  // Flow: the point's handle (TraceModel::flow_point)
     bool valid() const { return track != kNone; }
 };
 
@@ -691,6 +770,7 @@ struct ModelOptions {
     uint32_t max_depth = 1024;           // deeper zones go to the overflow rows
     uint32_t max_overflow_lanes = 32;
     uint64_t memory_budget_bytes = 0;  // 0 = unlimited. Enforced while live sources are attached.
+    bool budget_without_live = false;  // tests / tools: ingest() enforces the budget also without a live source
     // Zones and messages below this level are evicted further back in time than the rest: at most the older half
     // of the time span still held is reduced to this level and above (0 = no level preference).
     uint8_t evict_level_threshold = proto::kLevelImportant;
@@ -787,24 +867,56 @@ public:
     ZoneRef fiber_slice_at(uint32_t fiber, int64_t t_local) const;
 
     // ---- flows ----
-    const std::vector<FlowPointData>& flow_points() const { return flows_; }
+    // Flow points are named by handles (FlowIndexEntry::point, ResolvedFlowPoint::point, SeverityItem::flow_point). A
+    // handle stays valid while its point is retained; memory-budget eviction frees points one by one and their slots
+    // are reused by later points, so a handle kept across ingest() may name another point (or none) afterwards:
+    // re-read handles from the model (track indices, flow_chain) rather than keeping them.
+    // The live point with this handle, or nullptr.
+    const FlowPointData* flow_point(uint32_t handle) const { return flows_.get(handle); }
+    size_t flow_point_count() const { return flows_.size(); }  // live points
+    // Points added so far (monotonic; changes whenever a point is added, also after eviction).
+    uint64_t flow_points_added() const { return flow_points_added_; }
+    // f(uint32_t handle, const FlowPointData&) for the live points added after flow_points_added() was `since`
+    // (oldest first; a point evicted meanwhile is skipped, a handle reused meanwhile may be visited twice). Returns
+    // false without calling f if those points are no longer all known (more than kRecentFlowPoints were added since).
+    static constexpr size_t kRecentFlowPoints = size_t(1) << 16;
+    template <class F>
+    bool for_each_flow_point_since(uint64_t since, F&& f) const {
+        if (since > flow_points_added_) return false;
+        if (flow_points_added_ - since > recent_flows_.size()) return false;
+        for (uint64_t i = since; i < flow_points_added_; ++i) {
+            const uint32_t h = recent_flows_[i % kRecentFlowPoints];
+            if (const FlowPointData* p = flows_.get(h)) f(h, *p);
+        }
+        return true;
+    }
+    // f(uint32_t handle, const FlowPointData&) for every live point, in handle order (append order unless eviction
+    // freed slots that later points reused).
+    template <class F>
+    void for_each_flow_point(F&& f) const {
+        flows_.for_each(f);
+    }
     // All points of a flow (at most the first 100000 stored), bound lazily, sorted by phase then timeline time
     // (PROTOCOL 5.4).
     std::vector<ResolvedFlowPoint> flow_chain(uint64_t flow_id) const;
     // The first max_points of that order only: the order needs no binding, so only the returned points are bound
     // (a chain of 100000 points costs milliseconds to bind in full).
     std::vector<ResolvedFlowPoint> flow_chain(uint64_t flow_id, size_t max_points) const;
-    // Number of points stored for a flow id (changes when points are added; eviction changes flow_generation()).
+    // Number of points stored for a flow id (changes when points are added or evicted).
     uint32_t flow_chain_size(uint64_t flow_id) const;
     // Flow ids attached to a zone (its own flows block + standalone points that bind to it).
     std::vector<uint64_t> zone_flows(const ZoneRef& r) const;
     // Flow ids with at least one point on the given tracks within [t0, t1] (timeline). Empty tracks = all.
     std::vector<uint64_t> flows_in_range(int64_t t0, int64_t t1, const std::vector<uint32_t>& tracks = {}) const;
     ResolvedFlowPoint resolve_flow_point(uint32_t point) const;
+    // Tests: checks the flow tables (every live point on its chain once with consistent links and counts, in its
+    // track's index once, index entries naming live points of that track and time; no point that is not retained
+    // left before its track's everything horizon on a merged track). O(all points). Returns false with a reason.
+    bool check_flows(std::string* why = nullptr) const;
     // Number of flow points removed by memory-budget eviction so far.
     uint64_t evicted_flow_points() const { return evicted_flow_points_; }
-    // Changes whenever existing flow point indices become invalid (eviction compaction, clear()). Between changes
-    // flow_points() only grows by appending.
+    // Changes when all flow points go at once (clear()). Eviction does not change it: it removes points one by one
+    // (flow_chain_size(), data_generation() change), and caches keyed by flow id stay usable.
     uint64_t flow_generation() const { return flow_generation_; }
     // Changes whenever ingested data may have changed: ingest() that read or merged anything, flush_pending(),
     // eviction, clear(). Lazy flow binding (PROTOCOL 5.4) depends on zones that can arrive after their flow points,
@@ -878,7 +990,8 @@ private:
     uint32_t new_stream();
     uint32_t get_track(uint32_t stream, uint64_t track_id);
     uint32_t intern_loc(const LocInfo& li);
-    uint32_t alloc_payload(Stream& s, const uint8_t* data, size_t n);
+    // survives: the item is kept by low eviction steps (instants; zones and messages at or above the threshold).
+    uint32_t alloc_payload(Stream& s, const uint8_t* data, size_t n, bool survives = false);
     void release_payload(Stream& s, uint32_t ref);
     const uint8_t* payload_ptr(const Stream& s, uint32_t ref, size_t* len) const;
     void add_zone(Track& t, Zone z, bool history);
@@ -916,14 +1029,11 @@ private:
     // One eviction step: on every track and stream, removes what ended before the timeline time h - everything
     // (keep_level ZoneLane::kEvictAll) or only the zones and messages below keep_level.
     void evict_horizon(int64_t h, uint8_t keep_level);
-    // Drops the flow points whose data was evicted and rebuilds the flow tables (O(all points): once per eviction).
-    void compact_flows();
-    // The flow points compact_flows() would drop: f(point index) for each. O(points before the eviction horizons).
-    template <class F>
-    void for_each_evicted_flow_point(F&& f) const;
-    // Memory compact_flows() would free now (estimate).
-    size_t evicted_flow_bytes() const;
-    size_t kept_flow_ids_estimate(size_t kept_points) const;
+    // After an eviction step: drops the flow points of track t whose data is gone, checking the merged index entries
+    // in [from, to) (local ns). Returns the number dropped. Cost: the entries in that range.
+    size_t sweep_flows(Track& t, int64_t from, int64_t to);
+    // Unlinks a point from its chain (erasing an emptied id) and frees its slot; its index entry must be gone.
+    void drop_flow_point(uint32_t h);
     // Drops the front blocks of fiber slice indices whose slices are all evicted (after an eviction).
     void prune_slice_index();
     bool flow_point_retained(const FlowPointData& f) const;
@@ -938,19 +1048,37 @@ private:
     std::vector<std::unique_ptr<Track>> tracks_;
     std::vector<std::unique_ptr<Source>> sources_;
     std::vector<SourceInfo> sources_info_;
-    std::vector<FlowPointData> flows_;
+    FlowPointStore flows_;
     using FlowChain = FlowChainMap::Chain;
     FlowChainMap flow_map_;
     std::vector<uint32_t> dirty_tracks_;
     std::vector<std::string> log_;
     uint64_t evicted_flow_points_ = 0;
+    uint64_t flow_points_added_ = 0;
+    // Handles of the last kRecentFlowPoints points added (ring by flow_points_added_; grows to that size).
+    std::vector<uint32_t> recent_flows_;
+    std::vector<uint32_t> sweep_dropped_;  // sweep_flows scratch
     uint64_t flow_generation_ = 0;
     uint64_t data_generation_ = 0;
     uint32_t next_epoch_ = 0;  // ingest epochs of sessions (FlowIndexEntry::epoch)
     size_t cached_memory_ = 0;
     uint64_t next_budget_check_ns_ = 0;  // enforce_budget: consumer monotonic time of the next check
     size_t budget_stuck_usage_ = 0;      // usage after an eviction that could not reach the budget (0 = none)
-    bool evict_unfinished_ = false;      // the last evict_to ran out of steps before reaching its target
+    bool evict_unfinished_ = false;      // the last evict_to ran out of steps / time before reaching its target
+    // enforce_budget runs a pass in slices (evict_to with a deadline and steps of a few MiB); the pace measured by
+    // the earlier slices of the pass carries over.
+    struct EvictPace {
+        double rate = 0;   // bytes freed per ns by the last step of this kind (0: it freed nothing)
+        int64_t step = 0;  // that step's length (0: none yet)
+    };
+    EvictPace pace_[2];  // low steps, steps of everything
+    bool evict_slice_ = false;
+    bool evict_catch_up_ = false;  // more than a band over the budget: longer slices, larger steps
+    bool compacting_ = false;      // compact_payloads is moving a payload (alloc_payload: a failure drops nothing)
+    uint64_t evict_deadline_ns_ = 0;
+    uint64_t evict_log_ns_ = 0;  // a sliced pass logs at most every 5 s (with what was evicted since)
+    size_t evict_log_bytes_ = 0;
+    double evict_ns_per_byte_ = 0;  // measured cost of eviction steps (0: none yet); sizes the steps of slices
     BudgetStats budget_stats_;
     size_t rr_next_ = 0;  // round-robin start so one busy source cannot starve the others
     // Depth lanes allocated over all tracks, and zones routed to depth lanes (see add_zone: lane allowance).

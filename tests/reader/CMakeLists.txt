@@ -8,6 +8,7 @@ add_executable(svkt_reader_tests
   test_model_r3.cpp
   test_model_r4.cpp
   test_model_r5.cpp
+  test_flow_eviction.cpp
   test_related.cpp
   test_export.cpp
   test_connection.cpp

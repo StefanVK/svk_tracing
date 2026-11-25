@@ -92,7 +92,8 @@ struct TraceModel::Session final : DecodeHandler {
     uint32_t gloc(uint32_t pid);
     Track& track(uint64_t track_id);
     int64_t ns(uint64_t ticks) { return m.stream_mut(ensure_stream()).clock.to_ns(ticks); }
-    uint32_t encode_payload(const FlowsView& flows, const ArgsView& args, bool& truncated);
+    // survives: see TraceModel::alloc_payload.
+    uint32_t encode_payload(const FlowsView& flows, const ArgsView& args, bool& truncated, bool survives);
     void begin_history();
     void end_history();
     // Live sessions: closes this session's live span (end of the connection).

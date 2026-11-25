@@ -902,10 +902,10 @@ private:
     reader::ZoneRef reveal_also_;  // reveal(ref, toward) / reveal_flow: the row to show with reveal_ or to lean towards
     struct FlowCacheEntry {
         reader::ZoneRef ref;
-        size_t points_seen = 0;  // flow_points().size() covered by ids (newer points are checked incrementally)
-        uint64_t built_ns = 0;   // last full zone_flows() (refreshed rarely: late zones can rebind old points)
-        uint64_t cost_ns = 0;    // its duration
-        uint64_t data_gen = 0;   // TraceModel::data_generation() of the last full scan
+        uint64_t points_seen = 0;  // TraceModel::flow_points_added() covered by ids (newer: checked incrementally)
+        uint64_t built_ns = 0;     // last full zone_flows() (0 = empty entry; refreshed rarely)
+        uint64_t cost_ns = 0;      // its duration
+        uint64_t data_gen = 0;     // TraceModel::data_generation() of the last full scan
         std::vector<uint64_t> ids;
     };
     FlowCacheEntry flow_cache_[4];

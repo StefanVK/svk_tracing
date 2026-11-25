@@ -165,8 +165,9 @@ bool save_svkt(const TraceModel& m, const std::string& path, std::string* error,
                 if (lm.loc < used_loc.size()) used_loc[lm.loc] = 1;
         for (const FrameSet& f : s.frame_sets()) mark_str(f.name);
         for (const CounterSeries& c : s.counters()) mark_str(c.name);
-        for (const FlowPointData& f : m.flow_points())
+        m.for_each_flow_point([&](uint32_t, const FlowPointData& f) {
             if (m.track(f.track).stream == si) mark_str(f.name);
+        });
         for (size_t li = 1; li < used_loc.size(); ++li) {
             if (!used_loc[li]) continue;
             const LocInfo& L = m.locs()[li];
@@ -341,7 +342,9 @@ bool save_svkt(const TraceModel& m, const std::string& path, std::string* error,
             }
             for (const auto& blk : t.flow_points().blocks()) {
                 for (const FlowIndexEntry& e : blk) {
-                    const FlowPointData& f = m.flow_points()[e.point];
+                    const FlowPointData* fp = m.flow_point(e.point);
+                    if (!fp) continue;
+                    const FlowPointData& f = *fp;
                     if (f.bound != 0) continue;  // zone/instant-bound points are inside their record's flows block
                     proto::Writer& rw = ev.begin(t.id);
                     size_t tok = rw.begin_record(proto::Rec::Flow);

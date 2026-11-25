@@ -1455,7 +1455,7 @@ Used by the viewer and CLI; no GUI dependency.
     HistoryBegin, because a producer sends each record once per connection; points of
     one epoch are never tolerance-matched against each other, whichever `ingest()`
     call they arrive in (so distinct points of a burst within 1 µs are all kept). The
-    epoch lives in `FlowIndexEntry` padding (16 B) and survives `compact_flows()`.
+    epoch lives in `FlowIndexEntry` padding (16 B).
     Candidates come from the track's time index (bounded scan), so the cost does not
     depend on the chain length.
   * `BlockSeries` items (instants, messages, frames, counter samples) follow the same
@@ -1546,11 +1546,65 @@ Used by the viewer and CLI; no GUI dependency.
     only data at or above the threshold is left, so a rate measured there would
     carry it far into dense data), and once the low horizon is at the middle,
     moving everything's horizon by d lets the low one follow by d/2 (its rate counts
-    half). Memory is re-measured after every step. Flow points of evicted data are
-    compacted once, at the end (`compact_flows()` renumbers every kept point: O(all
-    points)); when they hold an eighth of the memory, each re-measurement leaves out
-    what that compaction will free (`evicted_flow_bytes()`, counted from the track
-    flow indices up to the eviction horizons: O(points before them)). The horizons
+    half). Memory is re-measured after every step. Every cost of a step is
+    proportional to what it evicts, not to what is retained, so a budget of 10-20 GiB
+    evicts as smoothly as 200 MiB:
+    - Flow points live in a `FlowPointStore`: blocks of 16384 points (1 MiB), a point
+      keeps its handle (block << 14 | slot) for its lifetime, freed slots are reused
+      and an emptied block is released. Chains are linked both ways (`prev` sits in
+      what was padding: still 64 B per point) and the id table (`FlowChainMap`, 1024
+      shards that grow on their own) erases emptied ids, so a step unlinks exactly
+      the points it drops. (Before: one vector renumbered in full after every pass,
+      `compact_flows()`, 0.9-1.2 s of a 1.3 s pass at 4 GiB / 13M points, 8 s at
+      10 GiB; and the vector's growth copied every point, 120-300 ms on the first
+      ingest after each pass.) `flow_generation()` changes only on `clear()`; a
+      handle kept across `ingest()` may name another point after eviction, so
+      readers re-read handles (track index, `flow_chain`) and the viewer compares
+      track and time before using one it kept.
+    - Which points go: after a step, each track's flow index is swept by
+      `sweep_flows` over the entries between its cursor (`flows_swept_before_`) and
+      its low horizon, dropping the points that are no longer retained (the rule
+      above: their zone or instant is gone). A zone evicted by the step that began
+      before the cursor moves the sweep's start back to its begin (its points were
+      kept while it straddled the horizon), and a step of everything sweeps from the
+      front of the index up to its horizon (points of zones that were open or ended
+      later, entries merged late behind the cursor). A point of a zone's flows block
+      carries its zone's end and level (`zone_level`, in padding), so it is decided
+      without looking the zone up, also on a track with unmerged data; only standalone
+      points (bound lazily to whatever zone contains them) need the lookup and are
+      kept while their track has unmerged data, until a later sweep of everything.
+      (A zone-bound point whose zone is still unmerged behind a horizon goes before
+      its zone, which the next step evicts after the merge. Where a change of the
+      level threshold left zones of either level, zones are looked up.) A step of
+      everything does not sweep the reduced range again (nothing there can go).
+      Pending index entries are never swept, so no entry names a freed slot.
+      `check_flows()` (tests) verifies links, counts, the index-to-point
+      bijection and that nothing unretained is left before a horizon.
+    - Zone blocks keep the lowest non-slice level: low steps skip blocks that hold
+      only what they keep (the survivors between the horizons were scanned again
+      by every step).
+    - Payloads are allocated on two current pages per stream, by whether low steps
+      keep the item (instants; zones and messages at or above the threshold):
+      each class dies about in time order at its own horizon, so the compaction
+      below (a pass over every payload holder of the stream, 115-140 ms at 4 GiB)
+      is a rare fallback. A full arena (4 GiB per stream) is logged once and
+      counted (`Stream::payloads_dropped()`).
+    - While live, `ingest()` runs a pass in slices: it starts above the budget and
+      goes down to a band below it of min(10 %, max(16 MiB, budget / 64)) (10 % of
+      10 GiB in one go was seconds of work even at O(evicted)). Steps are sized by
+      time: the bytes that take ~3 ms at the cost per byte earlier steps measured
+      (256 KiB - 16 MiB; cold memory makes a byte dearer at a large budget, ~1.5 ms
+      per MB at 10 GiB, mostly cache misses on zones, points and the id table), and
+      a slice runs steps until ~4 ms are used (12 ms and four times larger steps
+      while more than a band over the budget, to catch up with the data rate); the
+      rest follows on the next `ingest()` (or after 20 times the cost of
+      `memory_usage()`, if that is larger: very many tracks), with the pace measured
+      by the earlier slices. A sliced pass logs at most every 5 s. The id table's
+      shards halve when under an eighth full (a lowered budget). Zones evicted by a
+      step are handled in place (copying a step's ~1M zones out first was half its
+      time). An explicit `evict_to()` (CLI, screenshot, tests) still runs to its
+      target in one call (at most 64 steps of at least 1/256 of the span).
+    The horizons
     are derived on every call, not kept in timeline time (user offsets and alignment
     move streams between calls): H starts at the earliest end of anything still
     evictable (not `Stream::first_`, which never shrinks and includes open zones'
@@ -1872,8 +1926,10 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   directions, up to 1000 zones for one that is not highlighted (">1k": more; Connected often
   reaches most of the trace through a long-lived outer zone, so a full count for every
   selection would cost up to 100000 zones of search each time); highlighting one restarts it
-  with the full limit. Searches run for at most 2 ms per frame, restart on eviction
-  (`flow_generation`), and on live data a finished search is re-run in the background
+  with the full limit. Searches run for at most 2 ms per frame, restart on `clear()`
+  (`flow_generation`; eviction removes flow points one by one: a search that was reading a
+  zone's flow index entries when eviction removed some reads that zone's range again), and
+  on live data a finished search is re-run in the background
   at most every max(1 s, 50 x its cost) and swapped in when done.
   Semantics to know: a flow into a `TracedPromise` coroutine (waker, creation, await)
   ends in the innermost zone open at that entry, usually the coroutine's lifetime zone,

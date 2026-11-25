@@ -92,7 +92,8 @@ Track& TraceModel::Session::track(uint64_t track_id) {
     return m.track_mut(last_track);
 }
 
-uint32_t TraceModel::Session::encode_payload(const FlowsView& flows, const ArgsView& args, bool& truncated) {
+uint32_t TraceModel::Session::encode_payload(const FlowsView& flows, const ArgsView& args, bool& truncated,
+                                             bool survives) {
     scratch.clear();
     proto::Writer w(scratch);
     size_t nf = std::min<size_t>(flows.count(), 255);
@@ -122,7 +123,7 @@ uint32_t TraceModel::Session::encode_payload(const FlowsView& flows, const ArgsV
     if (!ok) truncated = true;
     scratch[count_pos] = static_cast<uint8_t>(na);
     if (nf == 0 && na == 0) return 0;
-    uint32_t ref = m.alloc_payload(S(), scratch.data(), scratch.size());
+    uint32_t ref = m.alloc_payload(S(), scratch.data(), scratch.size(), survives);
     if (!ref) truncated = true;
     return ref;
 }
@@ -298,7 +299,7 @@ void TraceModel::Session::on_zone(uint64_t track_id, const ZoneRec& r) {
     z.depth = r.depth;
     if (!r.flows.empty() || !r.args.empty()) {
         bool trunc = false;
-        z.payload = encode_payload(r.flows, r.args, trunc);
+        z.payload = encode_payload(r.flows, r.args, trunc, z.level >= m.opt_.evict_level_threshold);
         if (!r.flows.empty()) z.flags |= zflags::HasFlows;
         if (!r.args.empty()) z.flags |= zflags::HasArgs;
         if (trunc) z.flags |= zflags::Truncated;
@@ -328,6 +329,7 @@ void TraceModel::Session::on_zone(uint64_t track_id, const ZoneRec& r) {
         fp.zone_end = z.end;
         fp.zone_name = z.name;
         fp.zone_loc = z.loc;
+        fp.zone_level = z.level;
         m.add_flow_point(fp, epoch);
     }
     ++s.events_;
@@ -411,7 +413,7 @@ void TraceModel::Session::on_instant(uint64_t track_id, const InstantRec& r) {
     e.epoch = epoch;
     if (!r.flows.empty() || !r.args.empty()) {
         bool trunc = false;
-        e.payload = encode_payload(r.flows, r.args, trunc);
+        e.payload = encode_payload(r.flows, r.args, trunc, true);  // instants go only with everything
         e.hash = static_cast<uint32_t>(fnv1a(scratch.data(), scratch.size()));
         if (!r.flows.empty()) e.flags |= zflags::HasFlows;
         if (!r.args.empty()) e.flags |= zflags::HasArgs;
@@ -492,7 +494,8 @@ void TraceModel::Session::on_message(uint64_t track_id, const MessageRec& r) {
     msg.epoch = static_cast<uint16_t>(epoch);
     msg.loc = gloc(r.loc_id);
     msg.hash = static_cast<uint32_t>(fnv1a(r.text.data(), r.text.size()));
-    msg.payload = m.alloc_payload(s, reinterpret_cast<const uint8_t*>(r.text.data()), r.text.size());
+    msg.payload = m.alloc_payload(s, reinterpret_cast<const uint8_t*>(r.text.data()), r.text.size(),
+                                  msg.level >= m.opt_.evict_level_threshold);
     if (!s.messages_.push(msg)) {
         m.release_payload(s, msg.payload);
         ++s.dups_;
@@ -1154,8 +1157,9 @@ void TraceModel::add_flow_point(FlowPointData fp, uint32_t epoch) {
         // Returns true for an exact (or zone-overlap) duplicate; notes a tolerance copy of another epoch's point in
         // near_copy.
         auto check = [&](const FlowIndexEntry& e) {
-            if (e.point >= flows_.size()) return false;
-            const FlowPointData& o = flows_[e.point];
+            const FlowPointData* op = flows_.get(e.point);
+            if (!op) return false;
+            const FlowPointData& o = *op;
             if (o.flow_id != fp.flow_id || o.track != fp.track || o.phase != fp.phase || o.bound != fp.bound ||
                 o.depth != fp.depth || o.name != fp.name || o.zone_name != fp.zone_name || o.zone_loc != fp.zone_loc ||
                 o.flags != fp.flags)
@@ -1194,14 +1198,20 @@ void TraceModel::add_flow_point(FlowPointData fp, uint32_t epoch) {
         if (near_stored && late) return;
     }
     FlowChain& c = flow_map_[fp.flow_id];
-    if (flows_.size() >= 0xFFFFFFF0u) return;
-    uint32_t idx = static_cast<uint32_t>(flows_.size());
     fp.next = kNone;
-    flows_.push_back(fp);
+    fp.prev = c.tail;
+    const uint32_t idx = flows_.add(fp);
+    if (idx == kNone) {  // the store is full (about 4G points)
+        if (c.count == 0) flow_map_.erase(fp.flow_id);
+        return;
+    }
     if (c.head == kNone) c.head = idx;
     else flows_[c.tail].next = idx;
     c.tail = idx;
     ++c.count;
+    if (recent_flows_.size() < kRecentFlowPoints) recent_flows_.push_back(idx);
+    else recent_flows_[flow_points_added_ % kRecentFlowPoints] = idx;
+    ++flow_points_added_;
     Track& t = *tracks_[fp.track];
     if (fp.bound == 0) count_severity(fp.track, fp.severity(), true);  // bound points are Info
     t.flow_index_.push(FlowIndexEntry{fp.t, idx, epoch});

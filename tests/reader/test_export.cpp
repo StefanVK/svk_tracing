@@ -219,7 +219,7 @@ Summary summarize(const TraceModel& m) {
         for (const auto& c : st->counters()) s.counters += c.samples().size();
         for (const auto& f : st->frame_sets()) s.frames += f.marks.size();
     }
-    s.flows = m.flow_points().size();
+    s.flows = m.flow_point_count();
     for (const auto& st : m.range_statistics(kTimeMin, kTimeMax))
         s.names.push_back(st.name + ":" + std::to_string(st.count));
     return s;

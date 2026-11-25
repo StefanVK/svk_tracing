@@ -330,11 +330,13 @@ TEST_CASE("synthetic generator feeds a consistent multi-process trace") {
         CHECK(have_tiers);
         CHECK(have_fiber);
         // Flows: chains exist, and at least one crosses processes.
-        CHECK(!L.m.flow_points().empty());
+        CHECK(L.m.flow_point_count() != 0);
         bool cross = false;
         std::set<uint64_t> ids;
-        for (size_t i = 0; i < L.m.flow_points().size() && ids.size() < 3000; i += 7)
-            ids.insert(L.m.flow_points()[i].flow_id);
+        size_t n = 0;
+        L.m.for_each_flow_point([&](uint32_t, const FlowPointData& fp) {
+            if (n++ % 7 == 0 && ids.size() < 3000) ids.insert(fp.flow_id);
+        });
         for (uint64_t id : ids) {
             const auto chain = L.m.flow_chain(id);
             std::set<uint32_t> streams;
@@ -805,7 +807,7 @@ TEST_CASE("timeline flow cache follows live flow points incrementally") {
     feed(c);
     CHECK(tl.flows_of(ref) == std::vector<uint64_t>{0x101, 0x102});
     CHECK(tl.flows_of(ref) == m.zone_flows(ref));
-    // Eviction / clear renumber flow points: the cache starts over.
+    // clear() drops all flow points: the cache starts over.
     m.clear();
     CHECK(tl.flows_of(ref).empty());
 }
