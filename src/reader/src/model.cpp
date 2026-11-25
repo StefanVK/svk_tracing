@@ -1478,7 +1478,11 @@ bool TraceModel::check_flows(std::string* why) const {
 
 void TraceModel::drop_flow_point(uint32_t h) {
     FlowPointData& p = flows_[h];
-    if (p.bound == 0) count_severity(p.track, p.severity(), false);  // bound points are Info
+    if (p.bound == 0) {  // bound points are Info
+        count_severity(p.track, p.severity(), false);
+        if (p.severity() != proto::Severity::Info && p.track < tracks_.size() && tracks_[p.track]->flow_problems_ > 0)
+            --tracks_[p.track]->flow_problems_;
+    }
     // The chain is looked up per point: an erase moves other entries of the table.
     if (FlowChain* c = flow_map_.find(p.flow_id)) {
         if (p.prev != kNone) flows_[p.prev].next = p.next;

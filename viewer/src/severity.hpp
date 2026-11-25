@@ -67,8 +67,9 @@ proto::Severity series_max_severity(const Series& s, int64_t t0, int64_t t1, uin
 }
 
 // Where the warnings and errors of the whole trace are, for the overview strip: per column of `columns` equal parts of
-// [t0, t1] (timeline), the highest severity found there (Info: none). Found with find_next_severity, jumping from an
-// item to the next column: about two searches per marked column, not a scan of every item.
+// [t0, t1] (timeline), the highest severity found there (Info: none). TraceModel::severity_columns: one pass over the
+// items. (A find_next_severity per marked column searched every problem track each time: seconds with thousands of
+// failed fibers.)
 std::vector<proto::Severity> severity_columns(const reader::TraceModel& m, int64_t t0, int64_t t1, uint32_t columns);
 
 }  // namespace svkt::viewer

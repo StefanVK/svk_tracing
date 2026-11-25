@@ -122,6 +122,17 @@ was not run.
     (unchanged rule; long-lived coroutines); (f) no test raises the level threshold with several
     streams at different low horizons (the guarded case). Next: decide whether to merge; then
     measure (a) at realistic rates and (c) with the coroutine example.
+24. **Severity leftovers (branch `overview-severity-sweep`, 2026-11-25, HISTORY).** (a) The overview
+    strip is one pass now, but `find_next_severity` / `find_prev_severity` still check every track's
+    counts per call: E / Shift+E ~0.12 ms per step with 23k tracks (3000 with errors), and the
+    chip / toolbar tooltips (`Timeline::problem_list`) search once per problem track. Next, if it
+    shows: a list of problem tracks kept in `count_severity`. (b) The headless UI test "zoom to zone
+    reveals a track that the layout did not show yet" failed 5 of 10 runs before this change and 2 of
+    10 after on a loaded Linux PC (g++ 15, Release); not investigated. (c) A live run on that
+    application (~4M zones, 1 GiB budget) had frames of 250-420 ms outside ingest and budget calls of
+    240-356 ms, but swap was nearly full then (the user's other viewers); a rerun without that
+    pressure (2M zones, 150 s, under the budget) had p95 4.8 ms and nothing above 119 ms. Not
+    rerun: over the budget without memory pressure.
 
 ## 2. Open decisions for the user
 

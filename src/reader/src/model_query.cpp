@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <limits>
 #include <unordered_set>
 
@@ -445,11 +446,14 @@ SeverityItem TraceModel::find_severity(int64_t t, bool forward, proto::Severity 
             it.index = ii;
             consider(it);
         }
+        // The flow index keeps no severity per block (every entry would be looked up): only tracks with such points.
         const uint64_t fi =
-            series_nearest(tr.flow_index_, tl, forward, want, stop_for(s), [&](const FlowIndexEntry& e) {
-                const FlowPointData* fp = flows_.get(e.point);
-                return fp && fp->bound == 0 && at_least(fp->severity(), min);
-            });
+            min != proto::Severity::Info && tr.flow_problems_ == 0
+                ? ~0ull
+                : series_nearest(tr.flow_index_, tl, forward, want, stop_for(s), [&](const FlowIndexEntry& e) {
+                      const FlowPointData* fp = flows_.get(e.point);
+                      return fp && fp->bound == 0 && at_least(fp->severity(), min);
+                  });
         if (fi != ~0ull) {
             const FlowIndexEntry& e = tr.flow_index_[fi];
             SeverityItem it = make(ItemKind::Flow, flows_[e.point].severity(), tr.index, e.t);
@@ -513,14 +517,13 @@ SeverityItem TraceModel::find_severity(int64_t t, bool forward, proto::Severity 
     return best;
 }
 
-std::vector<SeverityItem> TraceModel::severity_items(int64_t t0, int64_t t1, proto::Severity min, uint32_t only,
-                                                     size_t max_items) const {
-    std::vector<SeverityItem> out;
-    if (max_items == 0 || t0 > t1 || (only != kNone && only >= tracks_.size())) return out;
+template <class F>
+void TraceModel::for_each_severity_item(int64_t t0, int64_t t1, proto::Severity min, uint32_t only, F&& f) const {
+    if (t0 > t1 || (only != kNone && only >= tracks_.size())) return;
     const uint8_t want = static_cast<uint8_t>(min);
     auto counted = [&](const Track& tr) { return min == proto::Severity::Info || tr.severity_count(min) > 0; };
-    auto add = [&](ItemKind kind, proto::Severity sev, uint32_t ti, int64_t local) -> SeverityItem& {
-        SeverityItem& it = out.emplace_back();
+    auto make = [&](ItemKind kind, proto::Severity sev, uint32_t ti, int64_t local) {
+        SeverityItem it;
         it.kind = kind;
         it.severity = sev;
         it.track = ti;
@@ -528,12 +531,6 @@ std::vector<SeverityItem> TraceModel::severity_items(int64_t t0, int64_t t1, pro
         it.t_local = local;
         it.t_timeline = streams_[it.stream]->to_timeline(local);
         return it;
-    };
-    // Keeps memory bounded for a small max_items over many hits (e.g. min Info): only the first max_items survive.
-    auto prune = [&] {
-        if (out.size() < 4096 || out.size() / 2 < max_items) return;
-        std::nth_element(out.begin(), out.begin() + std::ptrdiff_t(max_items), out.end(), item_before);
-        out.resize(max_items);
     };
     auto visit_track = [&](const Track& tr) {
         if (!counted(tr)) return;
@@ -550,10 +547,10 @@ std::vector<SeverityItem> TraceModel::severity_items(int64_t t0, int64_t t1, pro
                         continue;
                     }
                     if (at_least(z.severity(), min)) {
-                        SeverityItem& it = add(ItemKind::Zone, z.severity(), tr.index, z.begin);
+                        SeverityItem it = make(ItemKind::Zone, z.severity(), tr.index, z.begin);
                         it.zone = ZoneRef{tr.index, overflow ? -1 - int32_t(i) : int32_t(i), z.begin};
                         it.index = l.index_of(p);
-                        prune();
+                        f(it);
                     }
                     l.next(p);
                 }
@@ -563,17 +560,20 @@ std::vector<SeverityItem> TraceModel::severity_items(int64_t t0, int64_t t1, pro
         rows(tr.overflow_, true);
         series_range(tr.instants_, l0, l1, want, [&](const Instant& x, uint64_t idx) {
             if (!at_least(x.severity(), min)) return;
-            add(ItemKind::Instant, x.severity(), tr.index, x.t).index = idx;
-            prune();
-        });
-        series_range(tr.flow_index_, l0, l1, want, [&](const FlowIndexEntry& e, uint64_t idx) {
-            const FlowPointData* fp = flows_.get(e.point);
-            if (!fp || fp->bound != 0 || !at_least(fp->severity(), min)) return;
-            SeverityItem& it = add(ItemKind::Flow, flows_[e.point].severity(), tr.index, e.t);
-            it.flow_point = e.point;
+            SeverityItem it = make(ItemKind::Instant, x.severity(), tr.index, x.t);
             it.index = idx;
-            prune();
+            f(it);
         });
+        // The flow index keeps no severity per block: walked only when the track has such points.
+        if (min == proto::Severity::Info || tr.flow_problems_ > 0)
+            series_range(tr.flow_index_, l0, l1, want, [&](const FlowIndexEntry& e, uint64_t idx) {
+                const FlowPointData* fp = flows_.get(e.point);
+                if (!fp || fp->bound != 0 || !at_least(fp->severity(), min)) return;
+                SeverityItem it = make(ItemKind::Flow, fp->severity(), tr.index, e.t);
+                it.flow_point = e.point;
+                it.index = idx;
+                f(it);
+            });
     };
     auto visit_stream = [&](const Stream& s) {
         auto ok = [&](proto::Severity sev, uint32_t ti) {
@@ -583,39 +583,68 @@ std::vector<SeverityItem> TraceModel::severity_items(int64_t t0, int64_t t1, pro
         const int64_t l0 = s.to_local(t0), l1 = s.to_local(t1);
         series_range(s.messages_, l0, l1, want, [&](const LogMessage& x, uint64_t idx) {
             if (!ok(x.severity(), x.track)) return;
-            add(ItemKind::Message, x.severity(), x.track, x.t).index = idx;
-            prune();
+            SeverityItem it = make(ItemKind::Message, x.severity(), x.track, x.t);
+            it.index = idx;
+            f(it);
         });
         for (uint32_t ci = 0; ci < s.counters_.size(); ++ci)
             series_range(s.counters_[ci].samples_, l0, l1, want, [&](const CounterSample& x, uint64_t idx) {
                 if (!ok(x.severity(), x.track)) return;
-                SeverityItem& it = add(ItemKind::Counter, x.severity(), x.track, x.t);
+                SeverityItem it = make(ItemKind::Counter, x.severity(), x.track, x.t);
                 it.series = ci;
                 it.index = idx;
-                prune();
+                f(it);
             });
         for (uint32_t fi = 0; fi < s.frames_.size(); ++fi)
             series_range(s.frames_[fi].marks, l0, l1, want, [&](const FrameMark& x, uint64_t idx) {
                 if (!ok(x.severity(), x.track)) return;
-                SeverityItem& it = add(ItemKind::Frame, x.severity(), x.track, x.t);
+                SeverityItem it = make(ItemKind::Frame, x.severity(), x.track, x.t);
                 it.series = fi;
                 it.index = idx;
-                prune();
+                f(it);
             });
     };
     if (only != kNone) {
         visit_track(*tracks_[only]);
         if (counted(*tracks_[only])) visit_stream(*streams_[tracks_[only]->stream]);
-    } else {
-        for (const auto& tp : tracks_) visit_track(*tp);
-        for (const auto& sp : streams_) {
-            const bool any = std::any_of(sp->tracks_.begin(), sp->tracks_.end(),
-                                         [&](uint32_t ti) { return ti < tracks_.size() && counted(*tracks_[ti]); });
-            if (any) visit_stream(*sp);
-        }
+        return;
     }
+    for (const auto& tp : tracks_) visit_track(*tp);
+    for (const auto& sp : streams_) {
+        const bool any = std::any_of(sp->tracks_.begin(), sp->tracks_.end(),
+                                     [&](uint32_t ti) { return ti < tracks_.size() && counted(*tracks_[ti]); });
+        if (any) visit_stream(*sp);
+    }
+}
+
+std::vector<SeverityItem> TraceModel::severity_items(int64_t t0, int64_t t1, proto::Severity min, uint32_t only,
+                                                     size_t max_items) const {
+    std::vector<SeverityItem> out;
+    if (max_items == 0) return out;
+    for_each_severity_item(t0, t1, min, only, [&](const SeverityItem& it) {
+        out.push_back(it);
+        // Keeps memory bounded for a small max_items over many hits (e.g. min Info): only the first max_items survive.
+        if (out.size() < 4096 || out.size() / 2 < max_items) return;
+        std::nth_element(out.begin(), out.begin() + std::ptrdiff_t(max_items), out.end(), item_before);
+        out.resize(max_items);
+    });
     std::sort(out.begin(), out.end(), item_before);
     if (out.size() > max_items) out.resize(max_items);
+    return out;
+}
+
+std::vector<proto::Severity> TraceModel::severity_columns(int64_t t0, int64_t t1, uint32_t columns,
+                                                          uint32_t only) const {
+    std::vector<proto::Severity> out(columns, proto::Severity::Info);
+    if (columns == 0 || t1 < t0) return out;
+    // Column width (ns), > 0. (The difference in int64 first: absolute times near 1e18 have a double ulp of 128 ns.)
+    const int64_t d = sat_sub(t1, t0);
+    const double w = ((d == INT64_MAX ? double(t1) - double(t0) : double(d)) + 1.0) / double(columns);
+    for_each_severity_item(t0, t1, proto::Severity::Warning, only, [&](const SeverityItem& it) {
+        const auto c =
+            uint32_t(std::clamp(std::floor(double(sat_sub(it.t_timeline, t0)) / w), 0.0, double(columns - 1)));
+        if (uint8_t(it.severity) > uint8_t(out[c])) out[c] = it.severity;
+    });
     return out;
 }
 

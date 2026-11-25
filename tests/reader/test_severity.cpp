@@ -1,5 +1,5 @@
-// Record severity (PROTOCOL 5.1 flags bits 4-5): decoding, model storage, duplicates, counts, search, eviction,
-// save / reload and the Chrome JSON cat suffix.
+// Record severity (PROTOCOL 5.1 flags bits 4-5): decoding, model storage, duplicates, counts, search, overview
+// columns, eviction, save / reload and the Chrome JSON cat suffix.
 #include "builder.hpp"
 #include "temp_path.hpp"
 
@@ -9,6 +9,8 @@
 #include <svkt/reader/model.hpp>
 
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <string>
 #include <vector>
 
@@ -256,6 +258,7 @@ TEST_CASE("severity: items differing only in severity are kept; re-sent copies a
     CHECK(m.flow_point_count() == 2);
     CHECK(t.warning_count() == 4);  // zone, instant, counter, flow
     CHECK(t.error_count() == 3);    // zone, message, frame
+    CHECK(t.flow_problem_count() == 1);
     const uint64_t dups = m.stream(0).duplicates_dropped();
     CHECK(dups == 1);
     ingest(m, h);
@@ -267,6 +270,7 @@ TEST_CASE("severity: items differing only in severity are kept; re-sent copies a
     CHECK(m.flow_point_count() == 2);
     CHECK(t.warning_count() == 4);
     CHECK(t.error_count() == 3);
+    CHECK(t.flow_problem_count() == 1);
     CHECK(m.stream(0).duplicates_dropped() > dups);
 }
 
@@ -594,4 +598,142 @@ TEST_CASE("severity: Chrome JSON appends ,warning / ,error to the cat of zones, 
     CHECK_FALSE(has("svkt.flow,"));
     CHECK_FALSE(has("severity"));  // never an arg
     CHECK_FALSE(has(",info"));
+}
+
+namespace {
+
+// The overview columns by definition: every item severity_items reports, bucketed by its timeline time.
+std::vector<P::Severity> bucketed_items(const TraceModel& m, int64_t t0, int64_t t1, uint32_t columns,
+                                        uint32_t track = kNone) {
+    std::vector<P::Severity> out(columns, P::Severity::Info);
+    const double w = (double(t1 - t0) + 1.0) / double(columns);
+    for (const SeverityItem& it : m.severity_items(t0, t1, P::Severity::Warning, track)) {
+        const auto c = uint32_t(std::clamp(std::floor(double(it.t_timeline - t0) / w), 0.0, double(columns - 1)));
+        if (uint8_t(it.severity) > uint8_t(out[c])) out[c] = it.severity;
+    }
+    return out;
+}
+
+double seconds_since(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+
+}  // namespace
+
+TEST_CASE("severity: overview columns are the bucketed severity_items") {
+    TraceModel m;
+    ingest(m, mixed_sample());
+    // A second process shifted on the timeline: an overflow row with an error, a flow point bound to a warning zone
+    // (Info: not counted), a standalone error flow point and an ended track (evictable below).
+    Builder c = preamble(2);
+    c.begin_events(100);
+    c.zone(1, 0, 1, 0, 1000, 5000, {}, {}, P::flags::CrossContext | kErr);  // overflow row
+    c.zone(1, 0, 1, 0, 6000, 7000, {{1, 900}}, {}, kWarn);
+    c.flow(1, 901, 8000, P::kFlowDepthInnermost, 0, kErr);
+    c.end_events();
+    c.begin_events(200);
+    for (uint64_t i = 0; i < 50; ++i) c.zone(1, 0, 1, 0, 9000 + i * 100, 9050 + i * 100, {}, {}, i % 5 ? 0 : kWarn);
+    c.end_events();
+    c.track_end(200, 20000);
+    ingest(m, c);
+    REQUIRE(m.streams().size() == 2);
+    m.set_user_offset(1, 3333);
+    const Track& t2 = *m.find_track(1, 100);
+    REQUIRE(t2.overflow_lanes().size() == 1);
+    CHECK(t2.flow_problem_count() == 1);  // the bound point is not one
+    CHECK(T(m, 100).flow_problem_count() == 1);
+    const int64_t t0 = m.timeline_first(), t1 = m.timeline_last();
+    auto check_all = [&] {
+        for (const uint32_t cols : {1u, 2u, 7u, 800u, 3000u}) {
+            CAPTURE(cols);
+            CHECK(m.severity_columns(t0, t1, cols) == bucketed_items(m, t0, t1, cols));
+            CHECK(m.severity_columns(t0 + 777, t1 - 555, cols) == bucketed_items(m, t0 + 777, t1 - 555, cols));
+            CHECK(m.severity_columns(t0, t1, cols, t2.index) == bucketed_items(m, t0, t1, cols, t2.index));
+        }
+        const int64_t a = m.stream(0).to_timeline(10000), b = m.stream(0).to_timeline(19000);
+        CHECK(m.severity_columns(a, b, 9) == bucketed_items(m, a, b, 9));
+    };
+    check_all();
+    // Range ends exactly on items: both ends are inside.
+    const int64_t a = m.stream(0).to_timeline(10000), b = m.stream(0).to_timeline(19000);
+    CHECK(m.severity_columns(a, a, 1) == std::vector<P::Severity>{P::Severity::Error});
+    CHECK(m.severity_columns(b, b, 3) ==
+          std::vector<P::Severity>{P::Severity::Error, P::Severity::Info, P::Severity::Info});
+    // Degenerate input.
+    CHECK(m.severity_columns(t0, t1, 0).empty());
+    CHECK(m.severity_columns(t1, t0, 4) == std::vector<P::Severity>(4, P::Severity::Info));
+    CHECK(m.severity_columns(t0, t1, 4, 999999) == std::vector<P::Severity>(4, P::Severity::Info));
+    // After eviction (the ended track goes).
+    const Track& ended = *m.find_track(1, 200);
+    REQUIRE(ended.warning_count() == 10);
+    m.evict_to(0);
+    CHECK(ended.warning_count() == 0);
+    check_all();
+}
+
+TEST_CASE("severity: evicted standalone flow points are taken off the flow problem count") {
+    Builder b = preamble();
+    b.begin_events(200);
+    for (uint64_t i = 0; i < 100; ++i) {
+        b.zone(1, 0, 1, 0, 1000 + i * 100, 1050 + i * 100);
+        b.flow(1, 10 + i, 1070 + i * 100, P::kFlowDepthInnermost, 0, i % 10 == 0 ? kErr : i % 10 == 1 ? kWarn : 0);
+    }
+    b.end_events();
+    b.track_end(200, 20000);
+    TraceModel m;
+    ingest(m, b);
+    const Track& t = T(m, 200);
+    CHECK(t.flow_problem_count() == 20);
+    CHECK(t.error_count() == 10);
+    m.evict_to(0);
+    CHECK(t.flow_points().empty());
+    CHECK(t.flow_problem_count() == 0);
+    CHECK(t.error_count() == 0);
+}
+
+// The overview rebuild that froze the viewer for seconds on a large trace: a long-lived thread counted only
+// through an early error message, with a long tail of plain flow points (posts, continuations), many fibers
+// without problems and thousands with one error each. Each column's search used to walk every track and that
+// thread's whole flow tail.
+TEST_CASE("severity: overview columns and stepping stay fast with many problem fibers and long flow tails") {
+    constexpr uint64_t kFlows = 300000, kQuiet = 20000, kFailed = 3000;
+    constexpr uint64_t kSpan = 30000000;  // 30 ms of local time
+    Builder b = preamble();
+    b.begin_events(100);
+    b.message(1500, "connection refused", 0, 2, kErr);
+    for (uint64_t i = 0; i < kFlows; ++i) b.flow(1, 1000 + i, 2000 + i * (kSpan / kFlows), P::kFlowDepthInnermost);
+    b.end_events();
+    for (uint64_t i = 0; i < kQuiet + kFailed; ++i) b.track(10000 + i, P::TrackKind::Fiber, "request", 0, 1);
+    for (uint64_t i = 0; i < kQuiet; ++i) {
+        b.begin_events(10000 + i);
+        b.zone(1, 0, 1, 0, 2000 + i * 10, 2005 + i * 10);
+        b.end_events();
+    }
+    for (uint64_t i = 0; i < kFailed; ++i) {
+        const uint64_t t = 2000 + (i + 1) * (kSpan / kFailed) - 100;
+        b.begin_events(10000 + kQuiet + i);
+        b.zone(1, 0, 1, 0, t, t + 50, {}, {}, kErr);
+        b.end_events();
+    }
+    TraceModel m;
+    ingest(m, b);
+    REQUIRE(m.total_errors() == kFailed + 1);
+    REQUIRE(T(m, 100).flow_problem_count() == 0);
+    const int64_t t0 = m.timeline_first(), t1 = m.timeline_last();
+    const auto start = std::chrono::steady_clock::now();
+    const std::vector<P::Severity> cols = m.severity_columns(t0, t1, 800);
+    const double columns_s = seconds_since(start);
+    MESSAGE("severity_columns, 800 columns: " << columns_s * 1000 << " ms");
+    CHECK(cols == bucketed_items(m, t0, t1, 800));
+    CHECK(std::count(cols.begin(), cols.end(), P::Severity::Error) == 800);
+    CHECK(columns_s < 0.1);  // ~0.2 ms; was ~0.54 s here (a search per column over all tracks and the flow tail)
+    // Stepping through the problems (E in the viewer): the thread's flow tail is skipped too.
+    const auto step0 = std::chrono::steady_clock::now();
+    SeverityItem it = m.find_next_severity(kTimeMin, P::Severity::Error);
+    int steps = 0;
+    for (; it.valid() && steps < 100; ++steps) it = m.find_next_severity(it, P::Severity::Error);
+    const double steps_s = seconds_since(step0);
+    MESSAGE("100 find_next_severity steps: " << steps_s * 1000 << " ms");
+    CHECK(steps == 100);
+    CHECK(steps_s < 1.0);  // hang guard: ~12 ms; was ~70 ms (the flow tail walked at every step)
 }

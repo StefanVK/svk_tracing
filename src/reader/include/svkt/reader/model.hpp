@@ -213,6 +213,9 @@ public:
     uint64_t severity_count(proto::Severity s) const {
         return s == proto::Severity::Error ? errors_ : warnings_ + errors_;
     }
+    // Of those, the standalone flow points (the severity searches walk the flow index only when it is nonzero: the
+    // index keeps no severity per block).
+    uint32_t flow_problem_count() const { return flow_problems_; }
     // Extent of the data recorded on this track (local ns); first > last when empty.
     int64_t first_ns() const { return first_; }
     int64_t last_ns() const { return last_; }
@@ -250,6 +253,9 @@ private:
     uint64_t warnings_ = 0, errors_ = 0;  // TraceModel::count_severity
     int64_t first_ = kTimeMax, last_ = kTimeMin;
     bool dirty_ = false;  // has pending data to merge
+    // Standalone flow points with a warning or error (also in warnings_ / errors_). 32 bits: the flow store holds
+    // fewer points than that, and the field fits the padding after dirty_ (no growth per track).
+    uint32_t flow_problems_ = 0;
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -947,6 +953,11 @@ public:
     std::vector<SeverityItem> severity_items(int64_t t0, int64_t t1,
                                              proto::Severity min_severity = proto::Severity::Warning,
                                              uint32_t track = kNone, size_t max_items = SIZE_MAX) const;
+    // [t0, t1] (timeline) split into `columns` equal columns: per column the highest severity of the items that
+    // severity_items(t0, t1, Warning, track) reports there (Info: none). For an overview strip: one pass over the
+    // items, no search per column; cost ~ tracks + blocks holding warnings or errors + the items themselves.
+    std::vector<proto::Severity> severity_columns(int64_t t0, int64_t t1, uint32_t columns,
+                                                  uint32_t track = kNone) const;
     // The zone of a Zone item (by its row position, so also when another zone of that row has the same begin);
     // nullptr if it is not a zone or no longer exists.
     const Zone* zone_of(const SeverityItem& item) const;
@@ -1009,6 +1020,9 @@ private:
     SeverityItem find_severity(int64_t t, bool forward, proto::Severity min_severity, uint32_t track) const;
     SeverityItem step_severity(const SeverityItem& cur, bool forward, proto::Severity min_severity,
                                uint32_t track) const;
+    // f(const SeverityItem&) for every item severity_items reports in [t0, t1], unordered (model_query.cpp only).
+    template <class F>
+    void for_each_severity_item(int64_t t0, int64_t t1, proto::Severity min_severity, uint32_t track, F&& f) const;
     void add_dropped(Track& t, DroppedRange r);
     void merge_dropped_pending(Track& t);  // merges Track::dropped_pending_ into dropped_ (flush_track)
     // Index of the counter / frame series named `name` (taken from location `loc` when the record had no name id),

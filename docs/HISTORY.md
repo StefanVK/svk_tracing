@@ -548,6 +548,49 @@ requests); since d95554b every run is green (7 green Linux runs in a row at ac11
 
 ## 6. Change log, newest first
 
+### 2026-11-25: overview strip froze the live viewer for seconds (branch `overview-severity-sweep`)
+
+Reported: the live viewer on a coroutine-heavy application (2.1M zones, ~83 threads and thousands of fiber tracks,
+4.7k errors and 781 warnings, many in failed `HttpRequest::send` fibers) was smooth but froze now and then. Measured
+on the running viewer (3 min of `perf` on the main thread plus a 20 ms `/proc` poller): two freezes of 6.1 s and
+7.9 s with the main thread on CPU throughout and no frame drawn, ~113 s apart; both entirely in
+`Timeline::draw_overview` -> `severity_columns` -> `find_next_severity`. The rebuild throttle (max(250 ms, 20 x
+cost)) made a 6 s rebuild recur every ~2 minutes. The samples, classified by address: ~37% a linear walk of
+`flow_index_` with a point lookup per entry (the index has no per-block severity, and with no hit yet in a call
+nothing bounds the walk: long-lived threads counted only through an error message had their whole flow tail
+walked every call), ~30% the per-track count check over every track per call, ~30% the per-problem-track lane
+searches; about 1,600 calls per rebuild (a search per marked column, errors then warnings).
+- `TraceModel::severity_columns(t0, t1, columns, track)`: per column the highest severity of the items
+  `severity_items(t0, t1, Warning, track)` reports, in one pass; both run on one private visitor
+  (`for_each_severity_item`), so the strip is the bucketed items by construction. The viewer's `severity_columns`
+  forwards to it.
+- `Track::flow_problem_count()` (32 bits in the padding after `dirty_`, so a track does not grow: the r4 memory
+  floor test caught the 8-byte version): standalone flow points with a severity, kept at `add_flow_point` and
+  `drop_flow_point`; `find_severity` and the visitor walk a flow index only when it is nonzero.
+- The overview rebuild is throttled on width changes too (a window or splitter drag rebuilt it every frame); only
+  the first build is immediate.
+- Rejected: a per-track sweep with track-restricted `find_next_severity` (it still walks the flow tail and the
+  stream's messages per track); severity bits in `FlowIndexEntry` (cleaner block skipping, but needs the epoch
+  field narrowed, decision 27); per-track problem-time indexes (new invariants at ~20 count sites).
+- Tests (`test_severity.cpp`): columns equal the bucketed items (every item kind, a second stream with a user
+  offset, an overflow row, a zone-bound and a standalone error flow point, sub-ranges, one track, range ends on
+  items, after eviction); the flow problem count through duplicates and eviction; the freeze's shape (a thread
+  with one early error message and 300k plain flow points, 20k quiet fibers, 3000 failed fibers): 800 columns
+  0.2 ms (was 0.54 s with the old code on the same model, measured on the base tree), 100 E-steps 12 ms (was
+  70 ms).
+- Live check on the same application (one run each, the old and the new viewer one after the other as a second
+  consumer, `--screenshot --wait 90 --frame-stats --memory-budget-mb 1024`, ~11M events, 3.9-4.1M zones, software
+  GL): seconds whose slowest frame was > 100 ms beyond ingest 26 (worst 1054 ms) before, 19 (worst 419 ms) after;
+  a profile of the new viewer shows no severity search. Swap was nearly full during both runs (the user's other
+  viewers); a rerun of the new viewer without that pressure (150 s, 5M events, 2M zones, under the budget): p95
+  4.8 ms, worst 119 ms.
+- Checks: Linux build (g++ 15, Release) ctest 16/16 non-perf; Docker g++ 13, g++ 14 and clang 18 (concurrent, 8
+  CPUs each) warning-clean, ctest 29/29 each; one Python client test (`test_random_garbage_does_not_kill_server`,
+  10 s wait) failed in the concurrent g++ 13 run only and passed 3 of 3 solo. Not run: the Windows MSVC build, the
+  perf gates.
+- Left: STATUS 24 (searches still O(tracks) per call; the live run over the budget not repeated without memory
+  pressure; a flaky headless UI test seen on the way).
+
 ### 2026-11-25: memory budget of 10-20 GB without frame stalls (branch `evict-incremental`)
 
 Requested: a 20+ GB retention on a big PC, 10 GB on this one, with the viewer still fluent. Measured first

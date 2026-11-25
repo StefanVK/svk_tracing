@@ -1010,15 +1010,17 @@ void Timeline::draw_overview(ImDrawList* dl, const ImVec2& p0, float w, float h)
                           col32(stream_color(static_cast<uint32_t>(i)), 150));
     }
     // Warnings and errors over the whole data extent (severity_columns, one column per 2 px), rebuilt when the data,
-    // the alignment or the width changed, at a bounded rate.
+    // the alignment or the width changed, at a bounded rate (also while the window is resized: the columns drawn
+    // stretch over the width meanwhile).
     {
         const int64_t d0 = m_.timeline_first(), d1 = m_.timeline_last();
         const uint32_t cols = uint32_t(std::max(1.0f, std::floor(w / 2)));
         uint64_t offsets = 1469598103934665603ull;
         for (const auto& sp : m_.streams()) offsets = (offsets ^ uint64_t(sp->display_offset())) * 1099511628211ull;
         const uint64_t now = monotonic_ns();
-        const bool changed = m_.data_generation() != ov_gen_ || d0 != ov_t0_ || d1 != ov_t1_ || offsets != ov_offsets_;
-        if (cols != ov_sev_.size() || (changed && now - ov_ns_ >= std::max<uint64_t>(250000000ull, ov_cost_ns_ * 20))) {
+        const bool changed = m_.data_generation() != ov_gen_ || d0 != ov_t0_ || d1 != ov_t1_ ||
+                             offsets != ov_offsets_ || cols != ov_sev_.size();
+        if (ov_sev_.empty() || (changed && now - ov_ns_ >= std::max<uint64_t>(250000000ull, ov_cost_ns_ * 20))) {
             const bool any = problem_counts().total() > 0;
             ov_sev_ = any ? severity_columns(m_, d0, d1, cols) : std::vector<proto::Severity>(cols);
             ov_gen_ = m_.data_generation();

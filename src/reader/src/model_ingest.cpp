@@ -1213,7 +1213,10 @@ void TraceModel::add_flow_point(FlowPointData fp, uint32_t epoch) {
     else recent_flows_[flow_points_added_ % kRecentFlowPoints] = idx;
     ++flow_points_added_;
     Track& t = *tracks_[fp.track];
-    if (fp.bound == 0) count_severity(fp.track, fp.severity(), true);  // bound points are Info
+    if (fp.bound == 0) {  // bound points are Info
+        count_severity(fp.track, fp.severity(), true);
+        if (fp.severity() != proto::Severity::Info) ++t.flow_problems_;
+    }
     t.flow_index_.push(FlowIndexEntry{fp.t, idx, epoch});
     if (!t.flow_index_.pending.empty() && !t.dirty_) {
         t.dirty_ = true;

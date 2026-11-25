@@ -1485,7 +1485,13 @@ Used by the viewer and CLI; no GUI dependency.
     and evicted), so the searches skip tracks by those counts and blocks without a
     hit: `find_next_severity` / `find_prev_severity` (nearest warning / error strictly
     after / before a timeline time, one track or all) and `severity_items(t0, t1)`,
-    which lists them in item order (time, track, kind, zone row, series, index). The
+    which lists them in item order (time, track, kind, zone row, series, index), and
+    `severity_columns(t0, t1, n)`, the highest severity per column of n (the same items,
+    bucketed in one pass, for an overview strip). The flow index has no per-block
+    severity (an entry is a handle; its severity lives in the point), so a track's
+    standalone flow points with a severity are counted (`Track::flow_problem_count()`,
+    kept with the counts) and the searches walk a flow index only when that is nonzero.
+    The
     `SeverityItem` overloads of next / previous step in that order, so items sharing a
     timestamp (a coarse producer clock) are all visited; `zone_of(item)` finds a zone
     by its row position, since a `ZoneRef` (begin) can name a zero-length zone with
@@ -2133,9 +2139,12 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   more there are; it walks the series from the cluster's start, so its cost does not grow with the
   cluster. Counter samples are not marked in the plot. The
   overview strip marks where the whole trace has errors (full height) and warnings (lower half, so
-  many warnings do not hide an error): `severity_columns` jumps with `find_next_severity` from an
-  item to the next column, errors first, so it costs about two searches per marked column; rebuilt
-  when the data, alignment or width change, at most every max(250 ms, 20 x its cost). Track labels
+  many warnings do not hide an error): `TraceModel::severity_columns`, one pass over the problem
+  items (tracks without any are skipped by their counts, blocks without any by their maximum). A
+  `find_next_severity` per marked column searched every problem track (and long flow indexes) each
+  time: 5-8 s on a large trace with thousands of failed fibers. Rebuilt when the data, alignment
+  or width change, at most every max(250 ms, 20 x its cost); while the width changes, the old columns
+  stretch over it. Track labels
   carry chips with the error and warning counts (`Track::error_count` / `warning_count`, O(1)),
   process labels the sums (`Timeline::problem_counts`, one pass over the tracks when the data
   changed, rate-limited once it costs more than 0.2 ms), the toolbar the totals. Tooltips and the
