@@ -1,6 +1,7 @@
 // load_gen: a paced high-rate producer for viewer / reader load testing.
 //
-//   svkt_example_load_gen [--seconds N] [--port P] [--rate EVENTS_PER_S] [--workers THREADS] [--no-discovery]
+//   svkt_example_load_gen [--seconds N] [--port P] [--rate EVENTS_PER_S] [--workers THREADS] [--important-every N]
+//                         [--no-discovery]
 //
 // E.g. the viewer under 200k events/s with a memory budget (the status bar shows the frame time):
 //   svkt_example_load_gen --port 47611 --seconds 0 --no-discovery
@@ -9,7 +10,8 @@
 // Each worker thread emits trees of nested static zones (depth 3: 1 tree + 3 stage + 6 step + 1 tail = 11 zones per
 // tree) with args on the root, a flow from each tree's root to the same tree's "tail" zone (same thread), a plot
 // sample per tree and a message every 1000 trees, paced so that all workers together write about --rate events per
-// second (default 200000).
+// second (default 200000). With --important-every N, every Nth tree runs inside an Important zone with args and a
+// flow point of its own.
 #include <svkt/svkt.hpp>
 
 #include "example_common.hpp"
@@ -29,6 +31,24 @@ namespace {
 
 constexpr int kEventsPerTree = 12;  // 11 zones + 1 plot sample (approximate: the flow and the messages are not counted)
 
+// --important-every N: every Nth tree runs inside an Important zone with args and a flow of its own (0 = none). Such
+// zones outlive the Normal ones between the viewer's eviction horizons, with their payloads and flow points.
+uint64_t g_important_every = 0;
+
+void tree(int index, uint64_t done) {
+    const uint64_t fid = svkt::new_flow_id();
+    SVKT_ZONE("tree").args("n", done, "worker", index).flow_begin(fid);
+    for (int a = 0; a < 3; ++a) {
+        SVKT_ZONE("stage");
+        for (int b = 0; b < 2; ++b) {
+            SVKT_ZONE("step");
+        }
+    }
+    {
+        SVKT_ZONE("tail").flow_end(fid);
+    }
+}
+
 void worker(int index, double trees_per_s) {
     svkt::set_thread_name("load " + std::to_string(index));
     using clk = std::chrono::steady_clock;
@@ -41,16 +61,14 @@ void worker(int index, double trees_per_s) {
             continue;
         }
         for (; double(done) < due; ++done) {
-            const uint64_t fid = svkt::new_flow_id();
-            SVKT_ZONE("tree").args("n", done, "worker", index).flow_begin(fid);
-            for (int a = 0; a < 3; ++a) {
-                SVKT_ZONE("stage");
-                for (int b = 0; b < 2; ++b) {
-                    SVKT_ZONE("step");
-                }
-            }
-            {
-                SVKT_ZONE("tail").flow_end(fid);
+            if (g_important_every != 0 && done % g_important_every == 0) {
+                const uint64_t ifid = svkt::new_flow_id();
+                SVKT_ZONE("important tree", svkt::Level::Important)
+                    .args("n", done, "note", "kept longer")
+                    .flow_begin(ifid);
+                tree(index, done);
+            } else {
+                tree(index, done);
             }
             SVKT_PLOT("load backlog", due - double(done));
             if (done % 1000 == 0)
@@ -67,11 +85,14 @@ int main(int argc, char** argv) {
     std::vector<char*> rest{argv[0]};
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--rate") && i + 1 < argc) rate = std::atof(argv[++i]);
+        else if (!std::strcmp(argv[i], "--important-every") && i + 1 < argc)
+            g_important_every = std::strtoull(argv[++i], nullptr, 10);
         else rest.push_back(argv[i]);
     }
     example::Options o;
     o.workers = 4;
-    if (!example::parse(int(rest.size()), rest.data(), o, " [--rate EVENTS_PER_S] [--workers N]")) return 0;
+    if (!example::parse(int(rest.size()), rest.data(), o, " [--rate EVENTS_PER_S] [--workers N] [--important-every N]"))
+        return 0;
     example::install_ctrl_c();
     svkt::init(example::make_config(o, "load_gen"));
     example::print_startup("load_gen");

@@ -881,6 +881,13 @@ void TraceModel::enforce_budget() {
     // goes blank because the budget is too small for the data rate).
     constexpr int64_t kKeepRecentNs = 1'000'000'000;
     evict_to(static_cast<size_t>(opt_.memory_budget_bytes / 10 * 9), kKeepRecentNs);
+    {
+        const double ms = double(monotonic_ns() - t1) / 1e6;
+        ++budget_stats_.calls;
+        budget_stats_.last_ms = ms;
+        budget_stats_.max_ms = std::max(budget_stats_.max_ms, ms);
+        budget_stats_.total_ms += ms;
+    }
     const size_t after = cached_memory_;
     if (after > opt_.memory_budget_bytes && evict_unfinished_) {
         next_budget_check_ns_ = 0;  // ran out of steps (wide time span): continue on the next ingest()

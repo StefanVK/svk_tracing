@@ -80,6 +80,7 @@ struct Options {
     TimeAxis time_axis = TimeAxis::Relative;
     bool settings_file = true;  // --no-settings: neither read nor write the settings file
     double wait_s = -1;         // screenshot: extra seconds to render before capturing (default 3 with live sources)
+    bool frame_stats = false;   // screenshot: print frame / ingest / eviction times during the --wait loop
 };
 
 void usage() {
@@ -126,6 +127,8 @@ void usage() {
         "                            directions, else preceding + following) at the top\n"
         "     --arrange-only         as --arrange, and show only the arranged tracks\n"
         "     --wait S               keep rendering S seconds before capturing (default 3 s with live sources)\n"
+        "     --frame-stats          during --wait: print the slowest frame, ingest and memory-budget times and\n"
+        "                            the model memory every second, and the frame time distribution at the end\n"
         "     --hide TEXT            hide thread names and fiber groups containing TEXT (repeatable)\n"
         "     --pin-counter NAME     pin the counter plots named NAME to the band at the top (repeatable)\n"
         "     --hide-counter NAME    hide the counter plots named NAME (repeatable)\n"
@@ -331,6 +334,8 @@ bool parse_args(int argc, char** argv, Options& o) {
             const char* v = next("--wait");
             if (!v) return false;
             o.wait_s = std::clamp(std::atof(v), 0.0, 3600.0);
+        } else if (a == "--frame-stats") {
+            o.frame_stats = true;
         } else if (a == "--time-axis") {
             const char* v = next("--time-axis");
             if (!v) return false;
@@ -636,8 +641,60 @@ int run_screenshot(GLFWwindow* window, App& app, const Options& o) {
     for (const auto& si : m.sources())
         if (app.is_endless_source(si.id)) live = true;
     const double wait = o.wait_s >= 0 ? o.wait_s : (live ? 3.0 : 0.0);
-    for (uint64_t tw = monotonic_ns(); double(monotonic_ns() - tw) / 1e9 < wait;)
-        render_frame(window, app, nullptr, nullptr, o.width, o.height);
+    if (!o.frame_stats) {
+        for (uint64_t tw = monotonic_ns(); double(monotonic_ns() - tw) / 1e9 < wait;)
+            render_frame(window, app, nullptr, nullptr, o.width, o.height);
+    } else {
+        // One line per second: the slowest frame and what it spent in ingest() and in budget enforcement (part of
+        // ingest), the model memory and events; at the end the distribution over the whole loop.
+        std::vector<double> all;
+        const uint64_t tw = monotonic_ns();
+        uint64_t next_line = tw + 1'000'000'000ull;
+        double sec_max = 0, sec_ingest = 0, sec_budget = 0;
+        uint64_t sec_frames = 0, budget_calls = m.budget_stats().calls;
+        while (double(monotonic_ns() - tw) / 1e9 < wait) {
+            const FrameTiming ft = render_frame(window, app, nullptr, nullptr, o.width, o.height);
+            all.push_back(ft.total_ms);
+            ++sec_frames;
+            const auto& bs = m.budget_stats();
+            const double budget_ms = bs.calls != budget_calls ? bs.last_ms : 0.0;
+            budget_calls = bs.calls;
+            if (ft.total_ms > sec_max) {
+                sec_max = ft.total_ms;
+                sec_ingest = ft.ingest_ms;
+                sec_budget = budget_ms;
+            }
+            const uint64_t now = monotonic_ns();
+            if (now >= next_line) {
+                std::printf(
+                    "frames: t %6.1f s  %4llu frames  max %7.1f ms (ingest %7.1f, budget %7.1f)  mem %8.1f "
+                    "MiB  events %llu\n",
+                    double(now - tw) / 1e9, static_cast<unsigned long long>(sec_frames), sec_max, sec_ingest,
+                    sec_budget, double(m.memory_usage()) / 1048576.0,
+                    static_cast<unsigned long long>(m.total_events()));
+                std::fflush(stdout);
+                next_line = now + 1'000'000'000ull;
+                sec_max = sec_ingest = sec_budget = 0;
+                sec_frames = 0;
+            }
+        }
+        const Pct p = percentiles(all);
+        size_t over50 = 0, over100 = 0, over250 = 0;
+        for (double x : all) {
+            over50 += x > 50;
+            over100 += x > 100;
+            over250 += x > 250;
+        }
+        const auto& bs = m.budget_stats();
+        std::printf(
+            "frames: %zu frames, p50 %.1f ms, p95 %.1f ms, max %.1f ms; > 50 ms: %zu, > 100 ms: %zu, > 250 ms: "
+            "%zu; budget enforcement: %llu calls, max %.1f ms, total %.1f ms\n",
+            all.size(), p.p50, p.p95, p.max, over50, over100, over250, static_cast<unsigned long long>(bs.calls),
+            bs.max_ms, bs.total_ms);
+        for (auto& l : m.take_log())
+            if (l.find("memory budget") != std::string::npos) std::printf("log: %s\n", l.c_str());
+        std::fflush(stdout);
+    }
     if (!live && o.memory_budget_bytes != 0) {
         // The model enforces its budget only while live: show what a live viewer with this budget would hold (down
         // to 90 %, as while live; nothing is kept back from the end, the data may be shorter than a second).

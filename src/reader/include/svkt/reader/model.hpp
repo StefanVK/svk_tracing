@@ -855,6 +855,12 @@ public:
     // keeps the last second). Payload refs of retained zones / instants / messages may change (arena compaction):
     // re-read them from the model, not from copies taken before the call.
     size_t evict_to(size_t target_bytes, int64_t keep_recent_ns = 0);
+    // Time spent enforcing the memory budget inside ingest() (eviction and compaction; not the throttled checks).
+    struct BudgetStats {
+        uint64_t calls = 0;  // ingest() calls that evicted or compacted
+        double last_ms = 0, max_ms = 0, total_ms = 0;
+    };
+    const BudgetStats& budget_stats() const { return budget_stats_; }
 
     // ---- misc ----
     uint64_t total_zones() const;
@@ -945,7 +951,8 @@ private:
     uint64_t next_budget_check_ns_ = 0;  // enforce_budget: consumer monotonic time of the next check
     size_t budget_stuck_usage_ = 0;      // usage after an eviction that could not reach the budget (0 = none)
     bool evict_unfinished_ = false;      // the last evict_to ran out of steps before reaching its target
-    size_t rr_next_ = 0;                 // round-robin start so one busy source cannot starve the others
+    BudgetStats budget_stats_;
+    size_t rr_next_ = 0;  // round-robin start so one busy source cannot starve the others
     // Depth lanes allocated over all tracks, and zones routed to depth lanes (see add_zone: lane allowance).
     uint64_t lanes_total_ = 0;
     uint64_t lane_zones_ = 0;
