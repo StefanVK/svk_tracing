@@ -883,9 +883,18 @@ void TraceModel::merge_dropped_pending(Track& t) {
 
 void TraceModel::count_severity(uint32_t track, proto::Severity s, bool add) {
     if (s == proto::Severity::Info || track >= tracks_.size()) return;
-    uint64_t& n = s == proto::Severity::Error ? tracks_[track]->errors_ : tracks_[track]->warnings_;
-    if (add) ++n;
-    else if (n > 0) --n;
+    Track& t = *tracks_[track];
+    const bool err = s == proto::Severity::Error;
+    uint64_t& n = err ? t.errors_ : t.warnings_;
+    // The stream's sums change with the track's, so they stay exact without a pass over the tracks.
+    Stream* st = t.stream < streams_.size() ? streams_[t.stream].get() : nullptr;
+    if (add) {
+        ++n;
+        if (st) ++(err ? st->errors_ : st->warnings_);
+    } else if (n > 0) {
+        --n;
+        if (st) --(err ? st->errors_ : st->warnings_);
+    }
 }
 
 // Zones count towards the track's severity counts from here on (staged ones too); duplicates found now or at the

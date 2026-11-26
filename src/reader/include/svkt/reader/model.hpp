@@ -429,6 +429,9 @@ public:
     uint64_t event_count() const { return events_; }
     uint64_t dropped_count() const { return dropped_total_; }
     uint64_t duplicates_dropped() const { return dups_; }
+    // Sums of Track::warning_count() / error_count() over this stream's tracks (kept by TraceModel::count_severity).
+    uint64_t warning_count() const { return warnings_; }
+    uint64_t error_count() const { return errors_; }
     // Payloads (args, flows, message text) not stored because the stream's payload arena was full (4 GiB).
     uint64_t payloads_dropped() const { return payloads_dropped_; }
     uint64_t overflow_count() const { return overflow_zones_; }
@@ -467,6 +470,7 @@ private:
     int64_t evicted_before_ = kTimeMin, evicted_low_before_ = kTimeMin;
     uint8_t evicted_low_level_ = 0;
     uint64_t zones_ = 0, events_ = 0, dropped_total_ = 0, dups_ = 0, overflow_zones_ = 0, malformed_ = 0;
+    uint64_t warnings_ = 0, errors_ = 0;  // TraceModel::count_severity
     int in_history_ = 0;  // sessions currently inside HistoryBegin..HistoryEnd (merging is deferred meanwhile)
     // Local time spans for which a live connection delivered complete (streamed) data: from its HistoryEnd to its
     // end. TierCoverage of a later connection is clipped against them (that detail was received live).
@@ -961,7 +965,7 @@ public:
     // The zone of a Zone item (by its row position, so also when another zone of that row has the same begin);
     // nullptr if it is not a zone or no longer exists.
     const Zone* zone_of(const SeverityItem& item) const;
-    // Sums of Track::warning_count() / error_count() over all tracks (O(tracks)).
+    // Sums of Track::warning_count() / error_count() over all tracks (O(streams): Stream::warning_count()).
     uint64_t total_warnings() const;
     uint64_t total_errors() const;
 

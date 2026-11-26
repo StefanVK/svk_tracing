@@ -965,12 +965,9 @@ private:
     uint64_t filter_rel_entries_ns_ = 0, filter_rel_version_ = 0;
     // Warnings and errors. problem_: the item goto_problem went to last (see current_problem).
     reader::SeverityItem problem_;
-    // Per stream and total counts (problem_counts), rebuilt when data_generation() or the track count changed, at most
-    // every max(100 ms, 20 x its cost) once it costs more than 0.2 ms.
+    // Per stream and total counts (problem_counts), read from the model's per-stream sums (O(streams)).
     std::vector<ProblemCounts> stream_problems_;
     ProblemCounts all_problems_;
-    uint64_t problems_gen_ = ~0ull, problems_ns_ = 0, problems_cost_ns_ = 0;
-    size_t problems_tracks_ = ~size_t(0);
     void update_problem_counts();
     // Items looked at per frame to find warnings and errors in clusters of instants and messages
     // (series_max_severity); reset by draw(). (Merged zone runs carry theirs: LodItem::max_severity.)

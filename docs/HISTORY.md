@@ -548,6 +548,19 @@ requests); since d95554b every run is green (7 green Linux runs in a row at ac11
 
 ## 6. Change log, newest first
 
+### 2026-11-26: problem counts walked every track on every live frame (branch `worktree-problem-counts`)
+
+Reported: the live viewer on a coroutine-heavy application at 100k-200k events/s was still choppy. `perf` on the main
+thread of a second (headless) viewer on the same producer: 44% of the main thread in
+`Timeline::update_problem_counts`. It summed `Track::warning_count` / `error_count` over all tracks and was throttled
+only while the track count stayed the same; the application creates ~5,300 fiber tracks per second (474k after 88 s),
+so it ran every frame and grew with the trace. Now `TraceModel::count_severity` keeps `Stream::warning_count` /
+`error_count` next to the track counts (a track never changes its stream), `problem_counts` and
+`total_warnings` / `total_errors` read those (O(streams)), and the throttle is gone. Live A/B with a 1 GiB budget
+(`--frame-stats`, 90 s): p50 8.6 -> 4.0 ms, p95 15.3 -> 7.2 ms. `--frame-stats` lines now print the track count.
+Still open (same run): with that many tracks the memory budget no longer keeps up; each slice walks every track
+several times (`memory_usage`, time base, `evict_horizon`) and took 200-300 ms at ~400k tracks.
+
 ### 2026-11-25: overview strip froze the live viewer for seconds (branch `overview-severity-sweep`)
 
 Reported: the live viewer on a coroutine-heavy application (2.1M zones, ~83 threads and thousands of fiber tracks,

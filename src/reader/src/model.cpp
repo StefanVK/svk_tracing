@@ -1531,13 +1531,13 @@ uint64_t TraceModel::total_events() const {
 
 uint64_t TraceModel::total_warnings() const {
     uint64_t n = 0;
-    for (const auto& t : tracks_) n += t->warnings_;
+    for (const auto& s : streams_) n += s->warnings_;
     return n;
 }
 
 uint64_t TraceModel::total_errors() const {
     uint64_t n = 0;
-    for (const auto& t : tracks_) n += t->errors_;
+    for (const auto& s : streams_) n += s->errors_;
     return n;
 }
 

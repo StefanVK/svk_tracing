@@ -803,26 +803,15 @@ bool Timeline::goto_problem(bool forward) {
 }
 
 void Timeline::update_problem_counts() {
-    const uint64_t now = monotonic_ns();
-    if (problems_gen_ == m_.data_generation() && problems_tracks_ == m_.tracks().size()) return;
-    // Cheap (one addition per track) unless there are very many tracks: then at a bounded rate.
-    if (problems_cost_ns_ > 200000 && problems_tracks_ == m_.tracks().size() &&
-        now - problems_ns_ < std::max<uint64_t>(100000000ull, problems_cost_ns_ * 20))
-        return;
+    // O(streams): the model keeps the sums per stream (Stream::warning_count / error_count).
     stream_problems_.assign(m_.streams().size(), ProblemCounts{});
     all_problems_ = {};
-    for (const auto& tp : m_.tracks()) {
-        if (tp->stream >= stream_problems_.size()) continue;
-        ProblemCounts& c = stream_problems_[tp->stream];
-        c.warnings += tp->warning_count();
-        c.errors += tp->error_count();
-        all_problems_.warnings += tp->warning_count();
-        all_problems_.errors += tp->error_count();
+    for (size_t i = 0; i < m_.streams().size(); ++i) {
+        const reader::Stream& st = *m_.streams()[i];
+        stream_problems_[i] = {st.warning_count(), st.error_count()};
+        all_problems_.warnings += st.warning_count();
+        all_problems_.errors += st.error_count();
     }
-    problems_gen_ = m_.data_generation();
-    problems_tracks_ = m_.tracks().size();
-    problems_ns_ = monotonic_ns();
-    problems_cost_ns_ = problems_ns_ - now;
 }
 
 Timeline::ProblemCounts Timeline::problem_counts() {

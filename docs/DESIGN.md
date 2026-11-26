@@ -2146,8 +2146,8 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   or width change, at most every max(250 ms, 20 x its cost); while the width changes, the old columns
   stretch over it. Track labels
   carry chips with the error and warning counts (`Track::error_count` / `warning_count`, O(1)),
-  process labels the sums (`Timeline::problem_counts`, one pass over the tracks when the data
-  changed, rate-limited once it costs more than 0.2 ms), the toolbar the totals. Tooltips and the
+  process labels the sums (`Timeline::problem_counts`: `Stream::warning_count` / `error_count`,
+  kept next to the track counts in `count_severity`, O(streams)), the toolbar the totals. Tooltips and the
   Selection panel name the severity. Hovering a chip (or a toolbar count) lists the first eight
   items of that severity, in time order with time, thread (process / all), kind and a one-line text
   (`Timeline::problem_list`, `problem_item_text`): per track `find_next_severity` stepping with

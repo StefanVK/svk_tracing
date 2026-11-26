@@ -668,10 +668,10 @@ int run_screenshot(GLFWwindow* window, App& app, const Options& o) {
             if (now >= next_line) {
                 std::printf(
                     "frames: t %6.1f s  %4llu frames  max %7.1f ms (ingest %7.1f, budget %7.1f)  mem %8.1f "
-                    "MiB  events %llu\n",
+                    "MiB  events %llu  tracks %zu\n",
                     double(now - tw) / 1e9, static_cast<unsigned long long>(sec_frames), sec_max, sec_ingest,
                     sec_budget, double(m.memory_usage()) / 1048576.0,
-                    static_cast<unsigned long long>(m.total_events()));
+                    static_cast<unsigned long long>(m.total_events()), m.tracks().size());
                 std::fflush(stdout);
                 next_line = now + 1'000'000'000ull;
                 sec_max = sec_ingest = sec_budget = 0;
