@@ -290,7 +290,8 @@ the zones preceding / following the selected one (through nesting and flow arrow
 highlights them; *arrange tracks* (R) moves their threads and fibers to the top of the
 timeline in flow order (also a thread that a flow only passes outside any zone), and *only these* (O) hides everything else while they are arranged. *Threads and fibers* in the Sources panel lists every thread name
 and fiber group with a text filter, to show or hide them one by one or all listed at once
-(right-click a track label to hide it directly). Threads of one name in a process, such as the
+(right-click a track label to hide it directly); double-click a name there (or right-click it,
+*Go to in timeline*) to scroll the timeline to it, again for its next track below. Threads of one name in a process, such as the
 workers of a thread pool, are grouped under a header whose strip shows how many of them are busy;
 click it to collapse them all into that one row (each thread keeps its own track when expanded;
 *Collapse all thread groups* in a process's menu). Right-click a thread, fiber group or counter

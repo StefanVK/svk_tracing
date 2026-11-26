@@ -307,6 +307,87 @@ void Timeline::draw(const ImVec2& size) {
         }
     }
     const ImVec2 wpos = ImGui::GetWindowPos();
+    // Go to a thread name / fiber group (go_to_name): scroll its next place into view, the time range stays.
+    if (goto_pending_) {
+        goto_pending_ = false;
+        const bool fiber = goto_fiber_;
+        const std::string name = std::move(goto_name_);
+        goto_name_.clear();
+        set_name_hidden(fiber, name, false);  // (the user asked to go there)
+        if (layout_dirty_) build_layout();
+        std::vector<NameTarget> targets = name_targets(fiber, name);
+        if (targets.empty()) {
+            // Not laid out: leave the focus on an arrangement; show the first hidden process holding it when no
+            // shown one does.
+            bool changed = false;
+            if (focus_active()) {
+                set_arrange_focus(false);
+                changed = true;
+            }
+            const PinKind kind = fiber ? PinKind::Fibers : PinKind::Thread;
+            bool in_shown = false;
+            for (uint32_t si : order_)
+                in_shown = in_shown || (si < groups_.size() && groups_[si].visible && item_in(kind, si, name));
+            // (A hidden process may not be classified and packed: its tracks are checked one by one.)
+            for (uint32_t si : order_) {
+                if (in_shown || si >= groups_.size() || si >= m_.streams().size() || groups_[si].visible) continue;
+                bool has = false;
+                for (uint32_t ti : m_.stream(si).tracks())
+                    if (m_.track(ti).is_fiber() == fiber && filter_key(ti) == name) {
+                        has = true;
+                        break;
+                    }
+                if (!has) continue;
+                groups_[si].visible = true;
+                changed = true;
+                break;
+            }
+            if (changed) {
+                layout_dirty_ = true;
+                build_layout();
+                targets = name_targets(fiber, name);
+            }
+        }
+        if (layout_gen_ != band_gen) {
+            size_band();
+            view_h = child_h - pin_h_;
+        }
+        if (!targets.empty()) {
+            // The next one below the last one gone to for this name, else the first one.
+            size_t k = 0;
+            if (goto_last_fiber_ == fiber && goto_last_name_ == name)
+                for (size_t i = 0; i < targets.size(); ++i)
+                    if (targets[i].same(goto_last_)) {
+                        k = (i + 1) % targets.size();
+                        break;
+                    }
+            const NameTarget& t = targets[k];
+            goto_last_ = t;
+            goto_last_fiber_ = fiber;
+            goto_last_name_ = name;
+            goto_flash_ = t;
+            goto_flash_until_ns_ = monotonic_ns() + kRevealFlashNs;
+            if (t.band >= 0 && size_t(t.band) < band_items_.size()) {
+                // Pinned: the band scrolls (on its own) to show it, as far as it fits.
+                const BandItem& it = band_items_[size_t(t.band)];
+                const float h = std::min(it.h, band_view_h_);
+                if (it.y < band_scroll_) band_scroll_ = it.y;
+                else if (it.y + h > band_scroll_ + band_view_h_) band_scroll_ = it.y + h - band_view_h_;
+                size_band();
+                view_h = child_h - pin_h_;
+            } else {
+                // Unless it is well inside the view (below a sticky process header): to the upper third.
+                const float top = settings.sticky_process_headers && scroll > 0 ? proc_h_ : 0.0f;
+                if (t.y < scroll + top + lane_h_ || t.y > scroll + view_h - lane_h_ * 2) {
+                    const float s = std::clamp(t.y - view_h * 0.3f, 0.0f, std::max(0.0f, content_h_ - view_h));
+                    if (std::fabs(s - scroll) >= 1.0f) {
+                        scroll = s;
+                        ImGui::SetScrollY(scroll);
+                    }
+                }
+            }
+        }
+    }
     // Reveal a zone (selection from a panel, zoom to zone) by scrolling its row into view.
     if (reveal_.valid()) {
         const uint32_t rt = reveal_.track;
@@ -1170,6 +1251,17 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
         dl->AddRectFilled(ImVec2(x0, y), ImVec2(x0 + 3, y + r.h), col32(pulse_rgb(link_rgb_, glow_)));
         animated_ = true;
     };
+    // The label go_to_name went to: a tint and a bar fading out, under the text.
+    auto goto_mark = [&] {
+        const uint64_t now = monotonic_ns();
+        if (goto_flash_until_ns_ <= now || r.type != goto_flash_.type || r.stream != goto_flash_.stream) return;
+        if ((r.type == RowType::TrackHeader || r.type == RowType::FiberGroup) && r.track != goto_flash_.id) return;
+        const float f = float(double(goto_flash_until_ns_ - now) / double(kRevealFlashNs));  // 1 -> 0
+        const int a = int(255.0f * std::min(1.0f, f * 2.0f));
+        dl->AddRectFilled(ImVec2(x0, y), ImVec2(x0 + w, y + r.h), IM_COL32(255, 255, 255, a * 70 / 255));
+        dl->AddRectFilled(ImVec2(x0, y), ImVec2(x0 + 4, y + r.h), IM_COL32(255, 255, 255, a));
+    };
+    if (r.type != RowType::ProcHeader) goto_mark();  // (the process header: over its background)
     const float ty = r.type == RowType::ProcHeader ? y + 3 : y + (r.h - fs) * 0.5f;
     switch (r.type) {
         case RowType::ArrangeHeader: {
@@ -1224,6 +1316,7 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
             const uint32_t pc = stream_color(r.stream);
             dl->AddRectFilled(ImVec2(x0, y), ImVec2(x0 + w, y + r.h), col32(scale_rgb(pc, 0.35f), 255));
             dl->AddRectFilled(ImVec2(x0, y), ImVec2(x0 + 4, y + r.h), col32(pc));
+            goto_mark();
             draw_arrow_icon(dl, x0 + 8, ty + fs * 0.5f, fs * 0.6f, !g.collapsed, kTextCol);
             {
                 // Second line: host and size.

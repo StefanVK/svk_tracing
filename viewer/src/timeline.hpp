@@ -194,6 +194,18 @@ public:
     // Shows a flow: the time range of all its points (zoomed out only if needed) and, when they fit on screen, the
     // rows of its first and last zone (as reveal(first, last)); the flow is drawn emphasized for a moment.
     void reveal_flow(uint64_t id);
+    // Scrolls the rows (vertically only, the time range stays) to a thread name's track or a fiber group (Threads and
+    // fibers list: double-click, context menu); its label is then marked briefly. A name with several of them (a
+    // thread name in several processes, threads sharing a name, a fiber group per process): the first one from the
+    // top, and on each further call for the same name the next one below the last one gone to (then from the top
+    // again). The name is shown again if hidden; when none of its tracks is laid out, the focus on an arrangement is
+    // left and a hidden process holding it is shown. Tracks idle in the view (hide_idle_tracks) are not laid out:
+    // then nothing scrolls. draw() does it, in the next frame.
+    void go_to_name(bool fiber, std::string_view name) {
+        goto_fiber_ = fiber;
+        goto_name_ = name;
+        goto_pending_ = true;
+    }
     // Panel hover, for this frame: a panel item under the mouse that stands for a flow, a zone or a time (a flow point
     // not bound to a zone). The next draw() shows that flow emphasized over the others and marks the zone (a white
     // outline) or the time (a line).
@@ -974,6 +986,25 @@ private:
     // keeps doing so while a zoom animation runs (rows come and go with hide_idle_tracks).
     reader::ZoneRef reveal_;
     reader::ZoneRef reveal_also_;  // reveal(ref, toward) / reveal_flow: the row to show with reveal_ or to lean towards
+    // go_to_name: the request (until draw() handles it), the place it went to last (the next call for the same name
+    // goes on from there) and the label marked after it, until goto_flash_until_ns_.
+    struct NameTarget {
+        RowType type = RowType::Gap;  // TrackHeader, FiberGroup, or the collapsed ProcHeader / FiberHeader holding it
+        uint32_t stream = reader::kNone;
+        uint32_t id = reader::kNone;  // TrackHeader: track; FiberGroup: group index (others: unused)
+        int band = -1;                // index in band_items_ (pinned), else -1
+        float y = 0;                  // not pinned: content y of the row's center
+        bool same(const NameTarget& o) const { return type == o.type && stream == o.stream && id == o.id; }
+    };
+    // The laid-out places of a name, pinned ones first (in band order), then from the top.
+    std::vector<NameTarget> name_targets(bool fiber, std::string_view name) const;
+    bool goto_pending_ = false, goto_fiber_ = false;
+    std::string goto_name_;
+    bool goto_last_fiber_ = false;
+    std::string goto_last_name_;
+    NameTarget goto_last_;
+    NameTarget goto_flash_;
+    uint64_t goto_flash_until_ns_ = 0;
     struct FlowCacheEntry {
         reader::ZoneRef ref;
         uint64_t points_seen = 0;  // TraceModel::flow_points_added() covered by ids (newer: checked incrementally)

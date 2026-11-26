@@ -577,8 +577,26 @@ void App::draw_sources_panel() {
     }
 
     // ---- threads and fibers: show / hide by name ----
+    apply_track_filter_click(false);  // (also while the list is closed)
     if (!model_.streams().empty() && ImGui::CollapsingHeader("Threads and fibers", ImGuiTreeNodeFlags_DefaultOpen))
         draw_track_filter();
+}
+
+void App::apply_track_filter_click(bool now) {
+    // (The second click of a double-click ends: its release no longer needs skipping.)
+    if (track_filter_skip_release_ && !ImGui::IsMouseDown(ImGuiMouseButton_Left) &&
+        !ImGui::IsMouseReleased(ImGuiMouseButton_Left))
+        track_filter_skip_release_ = false;
+    if (!track_filter_click_) return;
+    // Another click that does not make a double-click (anywhere): the pending one was a single click.
+    if ((ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) ||
+        ImGui::IsMouseClicked(ImGuiMouseButton_Right))
+        now = true;
+    if (!now && ImGui::GetTime() - track_filter_click_t_ <= double(ImGui::GetIO().MouseDoubleClickTime)) return;
+    track_filter_click_ = false;
+    Timeline& tl = timeline_;
+    tl.set_name_hidden(track_filter_click_fiber_, track_filter_click_name_,
+                       !tl.name_hidden(track_filter_click_fiber_, track_filter_click_name_));
 }
 
 void App::draw_track_filter() {
@@ -731,8 +749,15 @@ void App::draw_track_filter() {
                 // The names below the divider dimmed as a whole (checkbox, name, count); hidden ones stay darker.
                 const bool dim = divided && !in_timeline;
                 if (dim) ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * 0.55f);
-                bool vis = !e.hidden;
-                if (ImGui::Checkbox("##vis", &vis)) tl.set_name_hidden(e.fiber, e.name, !vis);
+                // A click on the name waiting for the double-click time: shown as done already.
+                const bool click_pending =
+                    track_filter_click_ && track_filter_click_fiber_ == e.fiber && track_filter_click_name_ == e.name;
+                const bool hidden = e.hidden != click_pending;
+                bool vis = !hidden;
+                if (ImGui::Checkbox("##vis", &vis)) {
+                    if (click_pending) track_filter_click_ = false;
+                    tl.set_name_hidden(e.fiber, e.name, !vis);
+                }
                 ImGui::SameLine();
                 // Name (fiber groups drop leading scopes first) and the count, the rest of the row toggles too.
                 const ImVec2 p = ImGui::GetCursorScreenPos();
@@ -744,7 +769,7 @@ void App::draw_track_filter() {
                 // (The icon tells thread names from fiber groups, as in the timeline's labels.)
                 const float icon_w = track_icon_advance();
                 const float name_w = std::max(fs, w - icon_w - cw - fs * 0.8f);
-                const ImU32 col = e.hidden  ? ImGui::GetColorU32(ImGuiCol_TextDisabled)
+                const ImU32 col = hidden    ? ImGui::GetColorU32(ImGuiCol_TextDisabled)
                                   : e.async ? kAsyncNameCol
                                   : e.fiber ? kFiberNameCol
                                             : ImGui::GetColorU32(ImGuiCol_Text);
@@ -759,17 +784,47 @@ void App::draw_track_filter() {
                                 e.async   ? TrackIcon::Async
                                 : e.fiber ? TrackIcon::Fiber
                                           : TrackIcon::Thread,
-                                e.fiber && !e.hidden ? col : ImGui::GetColorU32(ImGuiCol_TextDisabled));
+                                e.fiber && !hidden ? col : ImGui::GetColorU32(ImGuiCol_TextDisabled));
                 const float nx = p.x + icon_w;
                 ImGui::PushStyleColor(ImGuiCol_Text, col);
                 ImGui::RenderTextEllipsis(dl, ImVec2(nx, ty), ImVec2(nx + name_w, ty + fs), nx + name_w, nx + name_w,
                                           shown.data(), shown.data() + shown.size(), nullptr);
                 ImGui::PopStyleColor();
                 dl->AddText(ImVec2(p.x + w - cw, ty), ImGui::GetColorU32(ImGuiCol_TextDisabled), cnt);
-                if (ImGui::InvisibleButton("##row", ImVec2(w, ImGui::GetFrameHeight())))
-                    tl.set_name_hidden(e.fiber, e.name, !e.hidden);
-                if (dim) ImGui::PopStyleVar();  // (not for the tooltip)
-                if (ImGui::IsItemHovered()) {
+                // Click: show / hide (once it is no double-click); double-click: go to it in the timeline.
+                const bool pressed = ImGui::InvisibleButton("##row", ImVec2(w, ImGui::GetFrameHeight()));
+                const bool row_hovered = ImGui::IsItemHovered();
+                if (row_hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+                    if (click_pending) track_filter_click_ = false;  // (its first click)
+                    else apply_track_filter_click(true);             // (another row's: a single click)
+                    track_filter_skip_release_ = true;
+                    tl.go_to_name(e.fiber, e.name);
+                } else if (pressed && track_filter_skip_release_) {
+                    track_filter_skip_release_ = false;
+                } else if (pressed) {
+                    apply_track_filter_click(true);
+                    track_filter_click_ = true;
+                    track_filter_click_fiber_ = e.fiber;
+                    track_filter_click_name_ = e.name;
+                    track_filter_click_t_ = ImGui::GetTime();
+                }
+                if (dim) ImGui::PopStyleVar();  // (not for the tooltip and the menu)
+                if (ImGui::BeginPopupContextItem("##row_ctx")) {
+                    const std::string_view title = std::string_view(e.name).substr(0, utf8_prefix_bytes(e.name, 80));
+                    ImGui::TextUnformatted(title.data(), title.data() + title.size());
+                    if (title.size() < e.name.size()) {
+                        ImGui::SameLine(0, 0);
+                        ImGui::TextUnformatted("...");
+                    }
+                    ImGui::Separator();
+                    if (ImGui::MenuItem("Go to in timeline", "double-click")) tl.go_to_name(e.fiber, e.name);
+                    ImGui::SetItemTooltip(
+                        "Scroll the timeline to %s (the time range stays).\n"
+                        "Again: the next one below it.",
+                        e.fiber ? "this group" : "a thread of this name");
+                    if (ImGui::MenuItem(hidden ? "Show" : "Hide")) tl.set_name_hidden(e.fiber, e.name, !hidden);
+                    ImGui::EndPopup();
+                } else if (row_hovered) {
                     ImGui::BeginTooltip();
                     ImGui::PushTextWrapPos(fs * 40);
                     ImGui::TextUnformatted(e.name.c_str());
@@ -783,7 +838,8 @@ void App::draw_track_filter() {
                     else
                         ImGui::TextDisabled("thread name: %u track%s in %u process%s", e.tracks,
                                             e.tracks == 1 ? "" : "s", e.processes, e.processes == 1 ? "" : "es");
-                    ImGui::TextDisabled("%s; click to %s", e.hidden ? "hidden" : "shown", e.hidden ? "show" : "hide");
+                    ImGui::TextDisabled("%s; click to %s, double-click to go to it in the timeline",
+                                        hidden ? "hidden" : "shown", hidden ? "show" : "hide");
                     if (divided && !in_timeline)
                         ImGui::TextDisabled("Not in the timeline now (%s):\ntoggling it changes nothing there yet.",
                                             why.empty() ? "no track laid out" : why.c_str());
