@@ -225,6 +225,19 @@ public:
         selected_ = {};
         problem_ = {};
     }
+    // Selection history (Back / Forward, as in a browser: the mouse's back / forward buttons, Alt+Left / Alt+Right,
+    // toolbar, View menu). Every new selection is recorded: a zone (select()), or a problem item that is not a zone
+    // (goto_problem); clearing the selection is not. Back / forward select the entry again and reveal it (the view
+    // moves to it at the same zoom, zoomed out to a zone wider than the view). Back from a cleared selection returns
+    // to the last selection; a new selection after going back drops the entries ahead. Entries whose zone is no
+    // longer held (evicted) are skipped. Bounded (kHistoryMax); cleared with the model.
+    bool can_go_back() const { return history_target(false) != kNoEntry; }
+    bool can_go_forward() const { return history_target(true) != kNoEntry; }
+    // False if there is nothing to go to.
+    bool go_back() { return history_step(false); }
+    bool go_forward() { return history_step(true); }
+    static constexpr size_t kHistoryMax = 200;
+    size_t history_size() const { return history_.size(); }
     // Related zones of the selection (reader::RelatedSearch: preceding / following / connected through nesting and
     // flow arrows). A search starts on request (the Selection panel requests the counts it shows) and runs
     // time-budgeted inside draw(); a new selection stops them. Live data: a finished search is refreshed in the
@@ -847,6 +860,23 @@ private:
 
     reader::ZoneRef selected_;
     bool selection_changed_ = false;
+    // Selection history: a zone, or (zone invalid) a problem item that is not a zone.
+    struct HistoryEntry {
+        reader::ZoneRef zone;
+        reader::SeverityItem item;
+    };
+    static constexpr size_t kNoEntry = SIZE_MAX;
+    std::vector<HistoryEntry> history_;
+    size_t history_pos_ = 0;       // the entry selected last (history_ not empty)
+    bool history_replay_ = false;  // going back / forward: select() and goto_problem do not record
+    static bool same_entry(const HistoryEntry& a, const HistoryEntry& b);
+    void record_history(const HistoryEntry& e);
+    bool history_usable(const HistoryEntry& e) const;
+    size_t history_target(bool forward) const;  // entry back / forward goes to, else kNoEntry
+    bool history_step(bool forward);
+    // Makes a problem item that is not a zone current: clears the zone selection, centres the view on the item,
+    // marks its time and scrolls its track's header into view (goto_problem, history).
+    void show_problem_item(const reader::SeverityItem& it);
     reader::ZoneRef ctx_ref_;  // zone of the open context menu
     bool open_ctx_ = false;
     bool ctx_from_panel_ = false;  // opened by open_zone_menu

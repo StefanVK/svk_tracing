@@ -548,6 +548,19 @@ requests); since d95554b every run is green (7 green Linux runs in a row at ac11
 
 ## 6. Change log, newest first
 
+### 2026-11-26: viewer: back / forward through the selections
+
+Requested: the mouse's back / forward buttons go to the previous / next selection as in a browser, plus a
+shortcut and buttons.
+- `Timeline` selection history (`go_back` / `go_forward`, `can_go_back` / `can_go_forward`): zones from `select()`,
+  problem items that are not zones from `goto_problem` (now through `show_problem_item`); clearing the selection is
+  not a step (user). Going to an entry reveals it; the view is not stored per entry yet (user: try this first).
+  200 entries, evicted zones skipped, cleared with the model (which now also clears the current problem item).
+- Mouse buttons 4 / 5 (ImGui 3 / 4), Alt+Left / Alt+Right, two arrows at the left of the toolbar, View > Back /
+  Forward, Help > Controls; each shows the Selection tab.
+- Headless test "back / forward through the selection history"; the problem test steps back and forward over 8
+  problems of mixed kinds. DESIGN 4 "Back / forward", README.
+
 ### 2026-11-24: end-of-day review of the day's commits (b4a97ed..373344c)
 
 Requested: review the day's commits and rework what needs it. Read: the net source diff since 632604d

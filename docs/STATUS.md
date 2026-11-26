@@ -99,7 +99,7 @@ was not run.
 19. **Not verified:** the full ASan + UBSan suite since round 6's first fix round; by hand in the
     viewer: the name click in the related list, zoom to range with follow live in a live session,
     the ruler at the deepest zoom-out on a wall-clock axis, tooltips, a live session with a real
-    trace. `svkt_client_metrics_tests` sample counts fell short under parallel load (10-14 of
+    trace, the mouse's back / forward buttons (the headless test injects ImGui buttons 3 / 4). `svkt_client_metrics_tests` sample counts fell short under parallel load (10-14 of
     >= 15, 3 times on 2026-11-24, also with the old code in an A/B): now a perf gate with a plain
     floor. Seen once under parallel load, not repeated: test_unit 'ServiceTimer:
     sub-millisecond waits' (430 ms against 120 ms), one `svkt_client_pool_tests` run in 38, one
@@ -176,7 +176,9 @@ full text of each as of 2026-11-23 is in HISTORY 3.
 27. **Reader / CLI choices** (clock-log thinning at 100 us, floor vs. truncate, `svkt capture`
     file creation, `--help` anywhere, 16 epoch bits): confirm (details in HISTORY 3).
 28. **Viewer choices** (name click reveals without selecting, ruler limits, "1 hidden" wording,
-    flow "go" buttons centre only): confirm.
+    flow "go" buttons centre only): confirm. Back / forward through the selections reveals the
+    zone and does not restore the view it was left at: user is trying it (DESIGN 4 "Back /
+    forward"; storing the view per entry is a small change).
 29. **CI:** master pushes are never cancelled; a failed attempt gets a `::warning::`; `--repeat
     until-pass:2` for every test / only for the wall-time-gate tests.
 31. **Flow interface before publishing:** names (`SVKT_FLOW_*` with an optional point name,

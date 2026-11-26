@@ -2105,6 +2105,17 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   Escape. The view is centred on the item at the same zoom (zoomed out to a zone wider than the
   view) and its row, for other kinds its track's header, is scrolled into view (as a reveal). When
   there is none, a note says so in the toolbar for a moment.
+  **Back / forward** (the mouse's back / forward buttons, which GLFW reports as buttons 4 / 5 and
+  ImGui as 3 / 4, also while a text field has focus; Alt+Left / Alt+Right; the toolbar's first
+  arrows; View menu) step through the selection history, as in a browser. `Timeline::select`
+  records every new zone selection and `goto_problem` every problem item that is not a zone
+  (`show_problem_item`); a click on empty space and Escape clear the selection without a step, so
+  back then returns to the zone that was selected. Going back or forward selects the entry again
+  with a reveal (the view moves to it at its zoom, zoomed out to a wider zone) and records
+  nothing; a new selection after going back drops the entries ahead. Entries whose zone was
+  evicted are skipped; the history holds 200 entries and is cleared with the model. The view
+  itself is not stored per entry (a choice to try first: an entry could also keep the time range
+  and scroll it was left at).
   **Find** has a severity filter (any / warnings and errors / errors only); alone, with an empty
   query, it lists every such zone (tracks whose counts rule it out are not scanned), and the table
   has a Severity column with problem rows tinted. **Messages** has the same filter; warning and
