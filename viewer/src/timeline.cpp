@@ -487,7 +487,7 @@ const std::vector<Timeline::FilterEntry>& Timeline::filter_entries() {
         for (uint32_t si = 0; si < m_.streams().size(); ++si) {
             for (uint32_t ti : m_.stream(si).tracks()) {
                 const Track& t = m_.track(ti);
-                if (ti >= ntracks || (!settings.show_empty_tracks && !track_has_data(t))) continue;
+                if (ti >= ntracks || t.retired() || (!settings.show_empty_tracks && !track_has_data(t))) continue;
                 const bool fiber = t.is_fiber();
                 auto [it, added] = index[fiber].try_emplace(filter_key(ti), uint32_t(found.size()));
                 if (added) {
@@ -1357,7 +1357,9 @@ bool Timeline::geom_of(uint32_t ti, TrackGeom& out) const {
 
 void Timeline::pack_fibers(uint32_t si, GroupState& g) {
     const Stream& s = m_.stream(si);
-    const uint64_t nfib = g.fiber_tracks.size();
+    // A retired fiber slot reused for a new fiber (TraceModel::track_reuse_generation) counts as a new fiber: the
+    // count alone stays the same, and fiber_life's row, group and label of that index are the old fiber's.
+    const uint64_t nfib = g.fiber_tracks.size() + m_.track_reuse_generation();
     const uint64_t sig = (nfib << 40) ^ s.zone_count() ^ (settings.show_empty_tracks ? 1ull << 39 : 0);
     if (sig == g.pack_sig) return;
     const uint64_t now = monotonic_ns();
@@ -1382,7 +1384,7 @@ void Timeline::pack_fibers(uint32_t si, GroupState& g) {
     std::vector<std::string> keys;
     for (uint32_t ti : g.fiber_tracks) {
         const Track& t = m_.track(ti);
-        if (!t.is_fiber()) continue;
+        if (!t.is_fiber() || t.retired()) continue;  // (a dead fiber's slot waiting for reuse)
         const bool has = track_has_data(t);
         if (!has && !settings.show_empty_tracks) continue;
         int64_t b = t.first_ns(), e = t.last_ns();

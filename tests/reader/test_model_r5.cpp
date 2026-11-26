@@ -298,10 +298,24 @@ TEST_CASE("r5: TrackEnd t = 0 ends a track at an unknown time") {
     }
     CHECK_FALSE(r.find_track(0, kAlive)->ended);
 
-    // Memory budget: ended tracks are evicted completely (also those whose end time is unknown), live ones too once
-    // the horizon passes their data.
+    // Memory budget: ended tracks are evicted completely (also those whose end time is unknown) and their slots are
+    // retired; live ones lose their data once the horizon passes it, but stay.
+    // (A fiber whose TrackEnd lies after all data waits for a later pass: records deferred for clock samples could
+    // still arrive for it.)
+    const int64_t hi = m.stream(0).last_ns();
     m.evict_to(0);
-    for (uint64_t f = 0; f < kFibers; ++f) CHECK(m.find_track(0, 2000 + f)->zone_count() == 0);
+    uint64_t waiting = 0;
+    for (uint64_t f = 0; f < kFibers; ++f) {
+        const Track* t = m.find_track(0, 2000 + f);
+        if (!t) continue;
+        CHECK(t->t_end > hi);
+        CHECK(t->zone_count() == 0);
+        ++waiting;
+    }
+    CHECK(waiting < kFibers / 4);
+    CHECK(m.tracks_retired() == kFibers - waiting);
+    CHECK(m.retired_slots() == kFibers - waiting);
+    CHECK(m.find_track(0, kAlive) == alive);
     CHECK(alive->zone_count() == 0);
     CHECK(m.total_zones() == 0);
 }

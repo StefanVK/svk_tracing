@@ -116,8 +116,8 @@ was not run.
     `flush_all` merges 25-280K late zones of one lane per frame (10-25 ms over the 8 ms ingest
     budget; also in the old code; cause not confirmed: probably the overloaded producer's re-sent
     history); (b) eviction itself costs ~1.5 ms per MB at 10 GB (cache misses), i.e. ~15 % of the
-    main thread at 100 MB/s of data; (c) per-step O(tracks) work (`memory_usage`, the horizon scan)
-    is not measured with ~200k fiber tracks; (d) a stream's payload arena still ends at 4 GiB (now
+    main thread at 100 MB/s of data; (c) per-step O(tracks) work: measured 2026-11-26 on an
+    coroutine-heavy application (5.3k fiber tracks/s) and fixed by held lists and fiber retirement (item 25); (d) a stream's payload arena still ends at 4 GiB (now
     logged and counted); (e) flow points inside zones that never close are never evicted
     (unchanged rule; long-lived coroutines); (f) no test raises the level threshold with several
     streams at different low horizons (the guarded case). Next: decide whether to merge; then
@@ -131,8 +131,20 @@ was not run.
     10 after on a loaded Linux PC (g++ 15, Release); not investigated. (c) A live run on that
     application (~4M zones, 1 GiB budget) had frames of 250-420 ms outside ingest and budget calls of
     240-356 ms, but swap was nearly full then (the user's other viewers); a rerun without that
-    pressure (2M zones, 150 s, under the budget) had p95 4.8 ms and nothing above 119 ms. Not
-    rerun: over the budget without memory pressure.
+    pressure (2M zones, 150 s, under the budget) had p95 4.8 ms and nothing above 119 ms. Over the
+    budget without memory pressure (2026-11-26): the per-track walks of item 25.
+
+25. **Short-lived fibers under a budget (branch `worktree-problem-counts`, 2026-11-26, HISTORY).**
+    Held lists, incremental `memory_usage()` and retirement of dead fibers (slot reuse) keep a
+    1 GiB budget at ~6k fibers/s (load_gen `--fiber-every 2`: flat at ~455k slots, budget calls
+    4-9 ms). Left: (a) not yet rerun against the application that showed it (it was down); (b) with
+    tens of thousands of fiber rows in view the frame is draw-bound (~10 fps in that load_gen run,
+    as on master): `draw_lane` / `zone_color` / ImGui; (c) only ended fibers retire: fibers without
+    TrackEnd (lost FiberEnd, item 7) and short-lived threads stay; a TrackEnd or TrackDef re-sent for
+    a retired id (snapshot after a reconnect) creates a new, empty track (bounded per reconnect); (d)
+    viewer state that keeps a track index (selection, find hits, related / arranged sets, flow
+    caches) may name the new fiber of a reused slot until it is refreshed (its zones no longer
+    resolve); only the fiber packing is invalidated (`track_reuse_generation`).
 
 ## 2. Open decisions for the user
 

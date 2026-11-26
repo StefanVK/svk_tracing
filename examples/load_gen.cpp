@@ -1,7 +1,7 @@
 // load_gen: a paced high-rate producer for viewer / reader load testing.
 //
 //   svkt_example_load_gen [--seconds N] [--port P] [--rate EVENTS_PER_S] [--workers THREADS] [--important-every N]
-//                         [--no-discovery]
+//                         [--fiber-every N] [--no-discovery]
 //
 // E.g. the viewer under 200k events/s with a memory budget (the status bar shows the frame time):
 //   svkt_example_load_gen --port 47611 --seconds 0 --no-discovery
@@ -11,7 +11,9 @@
 // tree) with args on the root, a flow from each tree's root to the same tree's "tail" zone (same thread), a plot
 // sample per tree and a message every 1000 trees, paced so that all workers together write about --rate events per
 // second (default 200000). With --important-every N, every Nth tree runs inside an Important zone with args and a
-// flow point of its own.
+// flow point of its own. With --fiber-every N, every Nth tree runs in a fiber of its own that ends with it (a
+// coroutine / request layer: thousands of short-lived fiber tracks per second, as a coroutine-heavy application under load).
+#include <svkt/coro.hpp>  // FiberScope (--fiber-every)
 #include <svkt/svkt.hpp>
 
 #include "example_common.hpp"
@@ -34,6 +36,7 @@ constexpr int kEventsPerTree = 12;  // 11 zones + 1 plot sample (approximate: th
 // --important-every N: every Nth tree runs inside an Important zone with args and a flow of its own (0 = none). Such
 // zones outlive the Normal ones between the viewer's eviction horizons, with their payloads and flow points.
 uint64_t g_important_every = 0;
+uint64_t g_fiber_every = 0;  // --fiber-every N: every Nth tree in a short-lived fiber of its own (0 = none)
 
 void tree(int index, uint64_t done) {
     const uint64_t fid = svkt::new_flow_id();
@@ -67,6 +70,10 @@ void worker(int index, double trees_per_s) {
                     .args("n", done, "note", "kept longer")
                     .flow_begin(ifid);
                 tree(index, done);
+            } else if (g_fiber_every != 0 && done % g_fiber_every == 0) {
+                svkt::Fiber fiber("request");
+                svkt::FiberScope scope(fiber);
+                tree(index, done);
             } else {
                 tree(index, done);
             }
@@ -87,11 +94,14 @@ int main(int argc, char** argv) {
         if (!std::strcmp(argv[i], "--rate") && i + 1 < argc) rate = std::atof(argv[++i]);
         else if (!std::strcmp(argv[i], "--important-every") && i + 1 < argc)
             g_important_every = std::strtoull(argv[++i], nullptr, 10);
+        else if (!std::strcmp(argv[i], "--fiber-every") && i + 1 < argc)
+            g_fiber_every = std::strtoull(argv[++i], nullptr, 10);
         else rest.push_back(argv[i]);
     }
     example::Options o;
     o.workers = 4;
-    if (!example::parse(int(rest.size()), rest.data(), o, " [--rate EVENTS_PER_S] [--workers N] [--important-every N]"))
+    if (!example::parse(int(rest.size()), rest.data(), o,
+                        " [--rate EVENTS_PER_S] [--workers N] [--important-every N] [--fiber-every N]"))
         return 0;
     example::install_ctrl_c();
     svkt::init(example::make_config(o, "load_gen"));

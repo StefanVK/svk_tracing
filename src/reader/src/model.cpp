@@ -255,6 +255,13 @@ void TraceModel::clear() {
     budget_stuck_usage_ = 0;
     evict_unfinished_ = false;
     cached_memory_ = 0;
+    track_mem_.clear();
+    track_mem_sum_ = 0;
+    mem_stale_list_.clear();
+    mem_check_next_ = 0;
+    tracks_retired_ = 0;
+    ++track_reuse_gen_;
+    retired_any_ = false;
     lanes_total_ = 0;
     lane_zones_ = 0;
     ++flow_generation_;  // flow point indices are invalid now
@@ -276,21 +283,78 @@ uint32_t TraceModel::new_stream() {
     return streams_.back()->index;
 }
 
-uint32_t TraceModel::get_track(uint32_t stream, uint64_t track_id) {
+uint32_t TraceModel::get_track(uint32_t stream, uint64_t track_id, int kind_hint) {
     Stream& s = stream_mut(stream);
     auto it = s.track_by_id_.find(track_id);
-    if (it != s.track_by_id_.end()) return it->second;
-    auto t = std::make_unique<Track>();
-    t->index = static_cast<uint32_t>(tracks_.size());
-    t->stream = stream;
-    t->id = track_id;
+    if (it != s.track_by_id_.end()) {
+        touch(*tracks_[it->second]);
+        return it->second;
+    }
+    std::vector<uint32_t>* free = kind_hint == static_cast<int>(proto::TrackKind::Fiber)   ? &s.free_fibers_
+                                  : kind_hint == static_cast<int>(proto::TrackKind::Async) ? &s.free_async_
+                                                                                           : nullptr;
+    uint32_t index;
+    if (free && !free->empty()) {
+        // A retired fiber's slot (same stream, same kind): its index keeps its place in the stream's list.
+        index = free->back();
+        free->pop_back();
+        *tracks_[index] = Track();
+        ++track_reuse_gen_;
+    } else {
+        index = static_cast<uint32_t>(tracks_.size());
+        tracks_.push_back(std::make_unique<Track>());
+        track_mem_.push_back(0);
+        s.tracks_.push_back(index);
+    }
+    Track& t = *tracks_[index];
+    t.index = index;
+    t.stream = stream;
+    t.id = track_id;
     char buf[40];
     std::snprintf(buf, sizeof(buf), "track 0x%" PRIx64, track_id);
-    t->name = buf;
-    s.track_by_id_.emplace(track_id, t->index);
-    s.tracks_.push_back(t->index);
-    tracks_.push_back(std::move(t));
-    return tracks_.back()->index;
+    t.name = buf;
+    s.track_by_id_.emplace(track_id, index);
+    touch(t);
+    return index;
+}
+
+bool TraceModel::retirable(const Track& t) {
+    return t.is_fiber() && t.ended && !t.retired_ && t.series_refs_ == 0 && holds_nothing(t);
+}
+
+int64_t TraceModel::retire_time(const Track& t) {
+    if (t.t_end != kTimeMax) return t.t_end;
+    if (t.last_ != kTimeMin) return t.last_;
+    if (t.t_create != kTimeMin) return t.t_create;
+    return kTimeMax;
+}
+
+void TraceModel::retire(Track& t) {
+    Stream& s = *streams_[t.stream];
+    if (auto it = s.track_by_id_.find(t.id); it != s.track_by_id_.end() && it->second == t.index)
+        s.track_by_id_.erase(it);
+    t.lanes_ = {};
+    t.overflow_ = {};
+    t.open_ = {};
+    t.open_raw_ = {};
+    t.instants_ = {};
+    t.flow_index_ = {};
+    t.slice_index_ = {};
+    t.tiers_ = {};
+    t.dropped_ = {};
+    t.dropped_pending_ = {};
+    t.overflow_pending_ = {};
+    t.retired_ = true;
+    (t.is_async() ? s.free_async_ : s.free_fibers_).push_back(t.index);
+    mark_mem_stale(t);
+    ++tracks_retired_;
+    retired_any_ = true;
+}
+
+size_t TraceModel::retired_slots() const {
+    size_t n = 0;
+    for (const auto& sp : streams_) n += sp->free_fibers_.size() + sp->free_async_.size();
+    return n;
 }
 
 const Track* TraceModel::find_track(uint32_t stream, uint64_t track_id) const {
@@ -949,19 +1013,21 @@ void TraceModel::update_alignments() {
 // ---------------------------------------------------------------------------------------------------------------
 // Memory accounting and eviction
 // ---------------------------------------------------------------------------------------------------------------
-size_t TraceModel::memory_usage() const {
+size_t TraceModel::track_bytes(const Track& t) const {
+    size_t b = sizeof(Track) + t.name.capacity();
+    for (const auto& l : t.lanes_) b += sizeof(ZoneLane) + l.memory_bytes();
+    for (const auto& l : t.overflow_) b += sizeof(ZoneLane) + l.memory_bytes();
+    b += t.instants_.memory_bytes() + t.flow_index_.memory_bytes() + t.slice_index_.memory_bytes();
+    b += (t.open_.capacity() + t.overflow_pending_.capacity()) * sizeof(Zone);
+    b += t.tiers_.capacity() * sizeof(TierRange) +
+         (t.dropped_.capacity() + t.dropped_pending_.capacity()) * sizeof(DroppedRange);
+    return b;
+}
+
+size_t TraceModel::memory_fixed_bytes() const {
     size_t b = strings_.memory_bytes() + locs_.capacity() * sizeof(LocInfo) + loc_by_key_.size() * 64;
     b += flows_.memory_bytes() + flow_map_.memory_bytes() + recent_flows_.capacity() * sizeof(uint32_t);
-    for (const auto& tp : tracks_) {
-        const Track& t = *tp;
-        b += sizeof(Track) + t.name.capacity();
-        for (const auto& l : t.lanes_) b += sizeof(ZoneLane) + l.memory_bytes();
-        for (const auto& l : t.overflow_) b += sizeof(ZoneLane) + l.memory_bytes();
-        b += t.instants_.memory_bytes() + t.flow_index_.memory_bytes() + t.slice_index_.memory_bytes();
-        b += (t.open_.capacity() + t.overflow_pending_.capacity()) * sizeof(Zone);
-        b += t.tiers_.capacity() * sizeof(TierRange) +
-             (t.dropped_.capacity() + t.dropped_pending_.capacity()) * sizeof(DroppedRange);
-    }
+    b += tracks_.capacity() * sizeof(std::unique_ptr<Track>) + track_mem_.capacity() * sizeof(size_t);
     for (const auto& sp : streams_) {
         const Stream& s = *sp;
         b += sizeof(Stream) + s.arena_bytes_ + s.pages_.capacity() * sizeof(Stream::Page);
@@ -971,20 +1037,123 @@ size_t TraceModel::memory_usage() const {
             b += c.samples_.memory_bytes() + c.block_mm_.capacity() * sizeof(CounterSeries::MinMax);
             for (const auto& g : c.group_mm_) b += g.capacity() * sizeof(CounterSeries::MinMax);
         }
-        b += s.track_by_id_.size() * 32 + s.clock.memory_bytes();
+        b += s.track_by_id_.size() * 32 + s.clock.memory_bytes() + s.tracks_.capacity() * sizeof(uint32_t) +
+             s.held_.capacity() * sizeof(Stream::HeldTrack) +
+             (s.free_fibers_.capacity() + s.free_async_.capacity()) * sizeof(uint32_t);
     }
     return b;
 }
 
+size_t TraceModel::memory_usage() const {
+    // Re-measure the tracks whose data changed, then a few others in turn: a mutation that missed touch() is
+    // corrected within a cycle instead of never.
+    auto measure = [&](uint32_t i) {
+        if (i >= tracks_.size() || !tracks_[i]) return;
+        Track& t = *tracks_[i];
+        t.mem_stale_ = false;
+        const size_t now = track_bytes(t);
+        track_mem_sum_ += now - track_mem_[i];  // (modular: also when it shrank)
+        track_mem_[i] = now;
+    };
+    for (uint32_t i : mem_stale_list_) measure(i);
+    mem_stale_list_.clear();
+    constexpr size_t kCheckPerCall = 1024;
+    for (size_t n = 0; n < kCheckPerCall && n < tracks_.size(); ++n) {
+        if (mem_check_next_ >= tracks_.size()) mem_check_next_ = 0;
+        measure(static_cast<uint32_t>(mem_check_next_++));
+    }
+    return memory_fixed_bytes() + track_mem_sum_;
+}
+
+size_t TraceModel::memory_usage_walk() const {
+    size_t b = memory_fixed_bytes();
+    for (const auto& tp : tracks_)
+        if (tp) b += track_bytes(*tp);
+    return b;
+}
+
+void TraceModel::touch(Track& t) {
+    mark_mem_stale(t);
+    Stream& s = *streams_[t.stream];
+    if (t.held_pos_ == Track::kNoHeld) {
+        t.held_pos_ = static_cast<uint32_t>(s.held_.size());
+        s.held_.push_back(Stream::HeldTrack{kTimeMin, kTimeMin, kTimeMin, t.index});
+    } else {
+        Stream::HeldTrack& e = s.held_[t.held_pos_];
+        e.key_all = e.key_low = e.key_base = kTimeMin;
+        e.retire_wait = false;
+    }
+}
+
+void TraceModel::drop_held(Stream& s, uint32_t pos) {
+    tracks_[s.held_[pos].track]->held_pos_ = Track::kNoHeld;
+    if (pos + 1 != s.held_.size()) {
+        s.held_[pos] = s.held_.back();
+        tracks_[s.held_[pos].track]->held_pos_ = pos;
+    }
+    s.held_.pop_back();
+}
+
+int64_t TraceModel::first_data_end(const Track& t) {
+    int64_t k = kTimeMax;
+    // A lane's first zone ends first (overflow rows: about first; a later step catches the rest).
+    for (const auto& l : t.lanes_)
+        if (!l.empty()) k = std::min(k, l.blocks().front().z.front().end);
+    for (const auto& l : t.overflow_)
+        if (!l.empty()) k = std::min(k, l.blocks().front().z.front().end);
+    if (!t.instants_.empty()) k = std::min(k, t.instants_.front().t);
+    return k;
+}
+
+int64_t TraceModel::evict_key(const Track& t) const {
+    if (t.dirty_) return kTimeMin;
+    int64_t k = first_data_end(t);
+    if (!t.flow_index_.empty()) k = std::min(k, t.flow_index_.front().t);
+    if (!t.slice_index_.empty()) k = std::min(k, t.slice_index_.front().end);
+    return k;
+}
+
+int64_t TraceModel::evict_key_low(const Track& t) const {
+    if (t.dirty_) return kTimeMin;
+    const int64_t x = evicted_low_before(t);
+    int64_t k = kTimeMax;
+    for (const auto& l : t.lanes_) {
+        const ZoneLane::Pos p = l.first_visible(x);  // non-overlapping: the first zone with end >= x
+        if (l.valid(p)) k = std::min(k, l.at(p).end);
+    }
+    for (const auto& l : t.overflow_) {
+        const ZoneLane::Pos p = l.first_visible(x);  // (the overlapping row: may end before x - visited next step)
+        if (l.valid(p)) k = std::min(k, std::max(l.at(p).end, x));
+    }
+    return k;
+}
+
+bool TraceModel::holds_nothing(const Track& t) {
+    if (t.dirty_ || !t.open_.empty() || !t.overflow_pending_.empty() || !t.instants_.empty() ||
+        !t.flow_index_.empty() || !t.slice_index_.empty() || !t.instants_.pending.empty() ||
+        !t.flow_index_.pending.empty() || !t.slice_index_.pending.empty())
+        return false;
+    for (const auto& l : t.lanes_)
+        if (!l.empty() || !l.pending.empty()) return false;
+    for (const auto& l : t.overflow_)
+        if (!l.empty() || !l.pending.empty()) return false;
+    return true;
+}
+
 void TraceModel::set_memory_budget(uint64_t bytes, uint8_t level_threshold) {
     opt_.memory_budget_bytes = bytes;
+    if (level_threshold != opt_.evict_level_threshold) {
+        // The reduced range is evicted anew by the new level: the low keys (taken by the old one) are unknown now.
+        for (auto& sp : streams_)
+            for (Stream::HeldTrack& e : sp->held_) e.key_low = kTimeMin;
+    }
     opt_.evict_level_threshold = level_threshold;
 }
 
 void TraceModel::enforce_budget() {
     if (opt_.memory_budget_bytes == 0 || (!any_live() && !opt_.budget_without_live)) return;
-    // memory_usage() walks every track, lane and series: not every frame. The interval adapts to its cost so that
-    // models with very many tracks spend at most about 5 percent of the time on it.
+    // memory_usage() re-measures the tracks changed since its last call (and walks every stream's series): not every
+    // frame. The interval adapts to its cost so that it stays at about 5 percent of the time at most.
     const uint64_t t0 = monotonic_ns();
     if (t0 < next_budget_check_ns_) return;
     const size_t usage = memory_usage();
@@ -1146,14 +1315,12 @@ size_t TraceModel::evict_to(size_t target, int64_t keep_recent_ns) {
         low_done =
             std::min(low_done, s.evicted_low_before_ == kTimeMin ? kTimeMin : s.to_timeline(s.evicted_low_before_));
         auto first = [&](int64_t local_end) { lo = std::min(lo, s.to_timeline(local_end)); };
-        for (uint32_t ti : s.tracks_) {
-            const Track& t = *tracks_[ti];
-            // A lane's first zone ends first (overflow rows: about first; a later step catches the rest).
-            for (const auto& l : t.lanes_)
-                if (!l.empty()) first(l.blocks().front().z.front().end);
-            for (const auto& l : t.overflow_)
-                if (!l.empty()) first(l.blocks().front().z.front().end);
-            if (!t.instants_.empty()) first(t.instants_.front().t);
+        // Only held tracks can hold anything; their keys are exact unless the track changed since (kTimeMin). A
+        // track with unmerged data counts with what it has merged (as before the held lists).
+        for (const Stream::HeldTrack& e : s.held_) {
+            if (e.retire_wait) continue;
+            const int64_t k = e.key_base != kTimeMin ? e.key_base : first_data_end(*tracks_[e.track]);
+            if (k != kTimeMax) first(k);
         }
         if (!s.messages_.empty()) first(s.messages_.front().t);
         for (const FrameSet& fs : s.frames_)
@@ -1249,7 +1416,6 @@ size_t TraceModel::evict_to(size_t target, int64_t keep_recent_ns) {
         return start > usage ? start - usage : 0;
     }
     ++data_generation_;
-    prune_slice_index();
     const size_t now = memory_usage();
     cached_memory_ = now;
     // One line per pass; sliced passes (several per second at a small band) at most every 5 s, with what all the
@@ -1283,8 +1449,17 @@ void TraceModel::evict_horizon(int64_t h, uint8_t keep_level) {
     for (auto& sp : streams_) {
         Stream& s = *sp;
         const int64_t lh = s.to_local(h);
-        for (uint32_t ti : s.tracks_) {
-            Track& t = *tracks_[ti];
+        // Only the held tracks with something that ended before the horizon (or changed since their key was taken).
+        // The others keep their older horizons: nothing of theirs ended before this one.
+        // A dead fiber that ended before this step's horizon (either kind: both stay at least the kept second behind
+        // the newest data) is retired once nothing of it is left.
+        for (uint32_t pos = 0; pos < s.held_.size();) {
+            if ((all ? s.held_[pos].key_all : s.held_[pos].key_low) >= lh) {
+                ++pos;
+                continue;
+            }
+            Track& t = *tracks_[s.held_[pos].track];
+            mark_mem_stale(t);
             // Each removed zone is handled in place (copying ~1M zones of a step out first was most of its time).
             size_t n_zones = 0;
             int64_t first_begin = kTimeMax;  // earliest begin of a zone evicted now (the flow sweep below)
@@ -1338,18 +1513,45 @@ void TraceModel::evict_horizon(int64_t h, uint8_t keep_level) {
                 }
                 t.flows_swept_before_ = std::max(c, low);
             }
+            if (!t.slice_index_.empty()) prune_slices(t);
+            const int64_t key = evict_key(t);
+            Stream::HeldTrack& e = s.held_[pos];
+            e.retire_wait = false;
+            if (key == kTimeMax && holds_nothing(t)) {
+                // An ended fiber is retired once nothing of it can still arrive (records deferred for their clock
+                // samples come within a fraction of the second the budget always keeps).
+                const int64_t rt = retirable(t) ? retire_time(t) : kTimeMax;
+                if (rt != kTimeMax && rt >= lh) {
+                    e.key_all = e.key_low = rt;
+                    e.key_base = kTimeMax;
+                    e.retire_wait = true;
+                    ++pos;
+                    continue;
+                }
+                drop_held(s, pos);  // (the last entry moved to pos: looked at next)
+                if (rt != kTimeMax) retire(t);
+                continue;
+            }
+            e.key_all = key;
+            e.key_low = evict_key_low(t);
+            e.key_base = first_data_end(t);
+            ++pos;
         }
         msgs.clear();
         s.messages_.evict_before(lh, [&](const LogMessage& m) { return all || m.level < keep_level; }, &msgs);
         for (const LogMessage& m : msgs) {
             release_payload(s, m.payload);
             count_severity(m.track, m.severity(), false);
+            series_ref(m.track, false);
         }
         if (all) {
             for (FrameSet& fs : s.frames_) {
                 marks.clear();
                 fs.marks.evict_before(lh, [](const FrameMark&) { return true; }, &marks);
-                for (const FrameMark& fm : marks) count_severity(fm.track, fm.severity(), false);
+                for (const FrameMark& fm : marks) {
+                    count_severity(fm.track, fm.severity(), false);
+                    series_ref(fm.track, false);
+                }
             }
             // Counter series keep their per-block summaries: whole blocks only, and always the newest one (a plot
             // draws from the last sample before its left edge).
@@ -1361,6 +1563,7 @@ void TraceModel::evict_horizon(int64_t h, uint8_t keep_level) {
                     for (const CounterSample& smp : cs.samples_.blocks().front()) {
                         cs.fold_minmax(smp.v, smp.v);
                         count_severity(smp.track, smp.severity(), false);
+                        series_ref(smp.track, false);
                     }
                     cs.samples_.pop_front_block();
                     if (!cs.block_mm_.empty()) cs.block_mm_.erase(cs.block_mm_.begin());
@@ -1372,6 +1575,12 @@ void TraceModel::evict_horizon(int64_t h, uint8_t keep_level) {
             s.evicted_low_level_ = keep_level;
         }
         s.evicted_low_before_ = std::max(s.evicted_low_before_, lh);
+    }
+    if (retired_any_) {
+        // A session's last looked-up track may be retired now: its producer id must find a new track.
+        for (auto& src : sources_)
+            for (auto& [id, sess] : src->sessions) sess->last_track = kNone;
+        retired_any_ = false;
     }
 }
 
@@ -1499,21 +1708,21 @@ void TraceModel::drop_flow_point(uint32_t h) {
 // Index entries are not removed with their slice zone: front blocks whose slices are all gone are dropped here. A
 // block with one retained slice stays whole (slices of several threads interleave, and threads are evicted at their
 // own pace), so an index can hold up to a block of stale entries more than needed; lookups skip them.
-void TraceModel::prune_slice_index() {
-    for (auto& tp : tracks_) {
-        Track& t = *tp;
-        auto& ix = t.slice_index_;
-        // Retained for sure from the thread's eviction horizon on, and while the thread has unmerged data.
-        auto retained = [&](const FiberSliceEntry& e) {
-            if (e.thread >= tracks_.size()) return false;
-            const Track& th = *tracks_[e.thread];
-            return e.t >= th.evicted_before_ || th.dirty_ || fiber_slice_ref(t.index, e).valid();
-        };
-        // (The newest entry of a front block is the likeliest to be retained: test it first.)
-        while (!ix.blocks().empty() && !retained(ix.blocks().front().back()) &&
-               std::none_of(ix.blocks().front().begin(), ix.blocks().front().end(), retained))
-            ix.pop_front_block();
-    }
+void TraceModel::prune_slices(Track& t) {
+    auto& ix = t.slice_index_;
+    // Retained for sure when the slice ends at or after the thread's low horizon (nothing that ends there was
+    // evicted; the horizon in effect: a thread a step did not visit had nothing that ended before it), and while the
+    // thread has unmerged data; otherwise its zone is looked up (low steps evict slices below the level threshold,
+    // so a slice after the horizon of everything may be gone too: its fiber must not wait for that horizon).
+    auto retained = [&](const FiberSliceEntry& e) {
+        if (e.thread >= tracks_.size()) return false;
+        const Track& th = *tracks_[e.thread];
+        return e.end >= evicted_low_before(th) || th.dirty_ || fiber_slice_ref(t.index, e).valid();
+    };
+    // (The newest entry of a front block is the likeliest to be retained: test it first.)
+    while (!ix.blocks().empty() && !retained(ix.blocks().front().back()) &&
+           std::none_of(ix.blocks().front().begin(), ix.blocks().front().end(), retained))
+        ix.pop_front_block();
 }
 
 uint64_t TraceModel::total_zones() const {

@@ -589,14 +589,14 @@ TEST_CASE("model: memory budget eviction keeps the same time span on every track
         CHECK(fb < int64_t(kEvenBase + kEvenSpan * 3 / 4));
         CHECK(std::abs(fs - fb) <= 1000000);
         // The horizons are common: the same on both tracks and the stream; the older part holds Important+ only.
-        CHECK(slow.evicted_low_before() == busy.evicted_low_before());
-        CHECK(slow.evicted_before() == busy.evicted_before());
-        CHECK(m.stream(0).evicted_before() == busy.evicted_before());
-        CHECK(m.stream(0).evicted_low_before() == busy.evicted_low_before());
-        CHECK(busy.evicted_low_before() >= busy.evicted_before());
-        CHECK(busy.evicted_low_level() == P::kLevelImportant);
+        CHECK(m.evicted_low_before(slow) == m.evicted_low_before(busy));
+        CHECK(m.evicted_before(slow) == m.evicted_before(busy));
+        CHECK(m.stream(0).evicted_before() == m.evicted_before(busy));
+        CHECK(m.stream(0).evicted_low_before() == m.evicted_low_before(busy));
+        CHECK(m.evicted_low_before(busy) >= m.evicted_before(busy));
+        CHECK(m.evicted_low_level(busy) == P::kLevelImportant);
         // Nothing that ended at or after the low horizon was evicted.
-        CHECK(busy.lanes()[0].size() >= size_t((kEvenBase + kEvenSpan - busy.evicted_low_before()) / 1000));
+        CHECK(busy.lanes()[0].size() >= size_t((kEvenBase + kEvenSpan - m.evicted_low_before(busy)) / 1000));
     }
     SUBCASE("below the threshold first, but only in the older half") {
         TraceModel m;
@@ -608,16 +608,16 @@ TEST_CASE("model: memory budget eviction keeps the same time span on every track
         m.evict_to(m.memory_usage() - (1u << 20));
         CHECK(slow.zone_count() == kEvenSpan / 1000000);
         CHECK(busy.zone_count() < kEvenSpan / 1000);
-        CHECK(busy.evicted_before() == kTimeMin);
-        CHECK(busy.evicted_low_before() > int64_t(kEvenBase));
+        CHECK(m.evicted_before(busy) == kTimeMin);
+        CHECK(m.evicted_low_before(busy) > int64_t(kEvenBase));
         // Much more: the thread loses its oldest part too, and the fiber keeps at least the newer half of the span
         // the thread keeps (it used to lose everything but its newest block first).
         m.evict_to(m.memory_usage() / 8);
         const int64_t fs = first_begin(slow), fb = first_begin(busy);
         CHECK(fs > int64_t(kEvenBase));
         CHECK(fb - fs <= (end - fs) / 2 + 1000000);
-        CHECK(busy.evicted_before() > int64_t(kEvenBase));
-        CHECK(busy.evicted_low_before() - busy.evicted_before() <= (end - busy.evicted_before()) / 2 + 1000000);
+        CHECK(m.evicted_before(busy) > int64_t(kEvenBase));
+        CHECK(m.evicted_low_before(busy) - m.evicted_before(busy) <= (end - m.evicted_before(busy)) / 2 + 1000000);
     }
     SUBCASE("the last keep_recent_ns stay") {
         TraceModel m;
@@ -627,8 +627,8 @@ TEST_CASE("model: memory budget eviction keeps the same time span on every track
         const int64_t hi = m.stream(0).last_ns(), keep = 20000000;
         m.evict_to(0, keep);
         // Everything that ended before the limit went, everything after it stayed, on both tracks.
-        CHECK(busy.evicted_before() == hi - keep);
-        CHECK(slow.evicted_before() == hi - keep);
+        CHECK(m.evicted_before(busy) == hi - keep);
+        CHECK(m.evicted_before(slow) == hi - keep);
         for (const Track* t : {&slow, &busy}) {
             REQUIRE_FALSE(t->lanes()[0].empty());
             CHECK(t->lanes()[0].blocks().front().z.front().end >= hi - keep);
@@ -766,8 +766,8 @@ TEST_CASE("model: eviction never removes a zone that ended at or after its horiz
             for (size_t i : watch) {
                 const Z& z = all[i];
                 const Track& t = *m.find_track(0, z.track);  // (fed in the preamble)
-                const bool must = z.end >= t.evicted_before() &&
-                                  (z.level >= t.evicted_low_level() || z.end >= t.evicted_low_before());
+                const bool must = z.end >= m.evicted_before(t) &&
+                                  (z.level >= m.evicted_low_level(t) || z.end >= m.evicted_low_before(t));
                 if (!must) continue;
                 if (held(z)) {
                     watch[w++] = i;
@@ -781,9 +781,9 @@ TEST_CASE("model: eviction never removes a zone that ended at or after its horiz
                     CAPTURE(z.flags);
                     CAPTURE(z.begin);
                     CAPTURE(z.end);
-                    CAPTURE(t.evicted_before());
-                    CAPTURE(t.evicted_low_before());
-                    CAPTURE(int(t.evicted_low_level()));
+                    CAPTURE(m.evicted_before(t));
+                    CAPTURE(m.evicted_low_before(t));
+                    CAPTURE(int(m.evicted_low_level(t)));
                     FAIL_CHECK("a zone that ended after the horizon was evicted");
                 }
             }
@@ -842,8 +842,8 @@ TEST_CASE("model: eviction frees payload memory pinned by a slow track's retaine
         m.evict_to(before - (20u << 20));
         CHECK(m.memory_usage() <= before - (20u << 20));
         CHECK(T(m, 100).zone_count() >= 2 * ZoneLane::kBlockZones);
-        CHECK(T(m, 100).evicted_low_before() > kTimeMin);
-        CHECK(T(m, 100).evicted_before() == kTimeMin);
+        CHECK(m.evicted_low_before(T(m, 100)) > kTimeMin);
+        CHECK(m.evicted_before(T(m, 100)) == kTimeMin);
         check_args(m, true);
     }
     TraceModel m;
@@ -1113,8 +1113,8 @@ TEST_CASE("model: eviction keeps flow points whose zones are still present") {
     CHECK(t.lanes()[1].size() < size_t(N));
     CHECK(t.lanes()[0].size() == 100);
     // The low-level horizon is far into the track, but depth 0 is complete...
-    CHECK(t.evicted_before() == kTimeMin);
-    REQUIRE(t.evicted_low_before() > int64_t(kBase + 3000000));
+    CHECK(m.evicted_before(t) == kTimeMin);
+    REQUIRE(m.evicted_low_before(t) > int64_t(kBase + 3000000));
     // ...so the flows of all retained depth-0 zones remain, and a standalone point rebinds to depth 0.
     for (uint64_t k = 0; k < 100; ++k) {
         auto c = m.flow_chain(F(k));
@@ -1207,7 +1207,7 @@ TEST_CASE("model: flow compaction keeps partly evicted chains and indices consis
 
     m.evict_to(m.memory_usage() / 2);
     const Track& worker = T(m, 200);
-    const int64_t h = worker.evicted_low_before();  // (level 1 is below the threshold: the low horizon moves)
+    const int64_t h = m.evicted_low_before(worker);  // (level 1 is below the threshold: the low horizon moves)
     REQUIRE(h > int64_t(kBase));
     REQUIRE(h < int64_t(kBase + kN * 1000));
     REQUIRE(m.evicted_flow_points() > 0);
@@ -1276,7 +1276,7 @@ TEST_CASE("model: eviction takes instants with everything else and frees ended t
     CHECK(ti.instants().size() == size_t(NI));
     CHECK(tz.zone_count() < uint64_t(NZ));
     CHECK(tf.zone_count() == 100);
-    CHECK(tz.evicted_before() == kTimeMin);
+    CHECK(m.evicted_before(tz) == kTimeMin);
     // Everything that ended goes, the ended task's lane tables included.
     m.evict_to(0);
     CHECK(tf.zone_count() == 0);

@@ -1553,8 +1553,45 @@ Used by the viewer and CLI; no GUI dependency.
     carry it far into dense data), and once the low horizon is at the middle,
     moving everything's horizon by d lets the low one follow by d/2 (its rate counts
     half). Memory is re-measured after every step. Every cost of a step is
-    proportional to what it evicts, not to what is retained, so a budget of 10-20 GiB
-    evicts as smoothly as 200 MiB:
+    proportional to what it evicts, not to what is retained (nor to the tracks that
+    hold nothing), so a budget of 10-20 GiB evicts as smoothly as 200 MiB:
+    - Tracks that hold nothing cost nothing, and dead fibers go (2026-11-26: an
+      coroutine-heavy application creates ~5,300 fiber tracks per second; each stayed for good at
+      ~0.9 KB after eviction, so empty tracks alone exceeded a 1 GiB budget after
+      ~3.5 min, and every step, `memory_usage()` and the time base walked all of
+      them: budget calls of 0.2-2 s and a model at 7+ GiB). Each stream keeps a
+      contiguous **held list** of the tracks that may hold data, with two keys: the
+      earliest end of anything a step of everything could take (`evict_key`: lane
+      fronts, instants, flow index, fiber slices) and of what a low step could take
+      (`evict_key_low`: the first zone ending after the track's low horizon, by
+      binary search per lane; low steps keep instants, slices and what is at or above
+      the threshold, so the fibers between the horizons are not visited by every low
+      step). A step scans the list (~1 ms per 250k entries) and visits only entries
+      before its horizon; the time base reads the keys. `touch()` (wherever ingest
+      reaches a track: `Session::track`, `get_track`, `add_flow_point`,
+      `flush_track`) resets a track's keys to "unknown" (visit next step) and marks
+      its cached size stale; `memory_usage()` re-measures those tracks plus 1024
+      others in turn (a mutation that missed `touch()` is corrected within a cycle;
+      `memory_usage_walk()` is the full walk, tests compare both). A visited fiber's
+      slice index drops its front blocks whose slice zones are gone (`prune_slices`;
+      an entry ending at or after the thread's low horizon is kept without a lookup).
+      A track that holds nothing leaves the list; an **ended fiber** that holds
+      nothing and that no stream series item names (`series_refs_`: messages, frame
+      marks, counter samples, a counter series it started) is **retired** once a
+      step's horizon passes its end (its last data / creation if the end time is
+      unknown; records deferred for clock samples arrive well within the kept
+      second): it leaves the stream's id map, its storage is freed and its slot is
+      reused by the next new fiber of the same kind in the stream (`get_track` with
+      the TrackDef's kind). Slots are never null, so viewer loops over `tracks()`
+      stay valid; a retired slot is an ended, empty fiber (`Track::retired()`; the
+      track filter and fiber packing skip it), and `track_reuse_generation()` makes
+      the fiber packing re-pack (its per-index rows and labels). Late data for a
+      retired id (a re-sent snapshot) makes a new track. The track count is bounded
+      by the tracks holding data (live, load_gen with ~6k fibers/s at 1 GiB: flat at
+      ~455k slots, budget calls 4-9 ms; before: 1.4M tracks after 227 s and 3.8 GiB).
+      Since a step visits only tracks with something before its horizon, a track's
+      own horizons (`Track::evicted_before` etc.) may lag the stream's;
+      `TraceModel::evicted_before(track)` etc. give the ones in effect.
     - Flow points live in a `FlowPointStore`: blocks of 16384 points (1 MiB), a point
       keeps its handle (block << 14 | slot) for its lifetime, freed slots are reused
       and an emptied block is released. Chains are linked both ways (`prev` sits in
@@ -1911,8 +1948,8 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   O(log n)): a `BlockSeries` of {begin, end, thread track, depth} per fiber track (24 B per
   slice), filled at ingest next to the slice zone and merged with the track's other data;
   entries are resolved against the thread's lanes when read, so an evicted slice or a
-  re-sent copy merged with another is skipped, and after an eviction front blocks whose
-  slices are all gone are dropped (`prune_slice_index`).
+  re-sent copy merged with another is skipped, and when an eviction step visits the fiber,
+  front blocks whose slices are all gone are dropped (`prune_slices`).
   Cost: the search is resumable and work-bounded (about one unit per zone examined,
   ancestor looked up, flow point read or chain point visited). Each phase of
   expanding one zone resumes: the scan of its flow points (instead of

@@ -558,8 +558,22 @@ so it ran every frame and grew with the trace. Now `TraceModel::count_severity` 
 `error_count` next to the track counts (a track never changes its stream), `problem_counts` and
 `total_warnings` / `total_errors` read those (O(streams)), and the throttle is gone. Live A/B with a 1 GiB budget
 (`--frame-stats`, 90 s): p50 8.6 -> 4.0 ms, p95 15.3 -> 7.2 ms. `--frame-stats` lines now print the track count.
-Still open (same run): with that many tracks the memory budget no longer keeps up; each slice walks every track
-several times (`memory_usage`, time base, `evict_horizon`) and took 200-300 ms at ~400k tracks.
+
+Second part, same day: under the budget the model grew to 3.8 then 7+ GiB and frames took > 2 s. Each dead fiber track
+stayed at ~0.9 KB after eviction (~4.7 MB/s of memory no eviction could free: the budget was exceeded by empty
+tracks alone after ~3.5 min), and every eviction slice walked all tracks several times (`memory_usage` x3+, the time
+base, `evict_horizon`, `prune_slice_index`): 200-300 ms per budget call at ~400k tracks, so eviction fell behind for
+good. The maintainer chose to remove dead tracks; implemented as retirement in place (no null slots, which ~85 viewer and
+CLI sites would have dereferenced): per-stream held lists with eviction keys, a per-track memory cache, ended fibers
+retired once a horizon passes their end and their slots reused by new fibers of the same kind (DESIGN: memory budget).
+A first live run retired nothing: low steps keep fiber slices, and the slice rule ("retained for sure" after the
+horizon of everything) plus a single key made every low step visit all fibers between the horizons; the horizon of
+everything never moved. Fixed with a separate low-step key and a slice rule by the low horizon (with a lookup below
+it). `svkt_example_load_gen --fiber-every N` (new) reproduces the load. Live, load_gen at 150k events/s and ~6k
+fibers/s, 1 GiB, 120 s: master 1.4M tracks and 3.8 GiB after 227 s, budget calls up to 1.7 s; now flat at ~1035 MiB
+and ~455k slots (295k fibers retired), budget calls 4-9 ms (max 180 ms). Frames stay draw-bound in that load (tens of
+thousands of fiber rows in view, ~10 fps, as on master). Regression test: r4 "a steady stream of short-lived fibers"
+(fails without retirement: over the budget in 27 of 28 rounds).
 
 ### 2026-11-25: overview strip froze the live viewer for seconds (branch `overview-severity-sweep`)
 

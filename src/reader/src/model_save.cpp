@@ -210,6 +210,7 @@ bool save_svkt(const TraceModel& m, const std::string& path, std::string* error,
         }
         for (uint32_t ti : s.tracks()) {
             const Track& t = m.track(ti);
+            if (t.retired()) continue;  // a dead fiber's slot: no data, nothing names it
             w.u64(t.id);
             w.u8(static_cast<uint8_t>(t.kind));
             w.u64(t.os_thread_id);
@@ -425,7 +426,7 @@ bool save_svkt(const TraceModel& m, const std::string& path, std::string* error,
                 w.u64(d.t_to == kTimeMax ? 0 : to_ticks(d.t_to));
                 emit(sid, proto::Msg::Dropped);
             }
-            if (t.ended || t.t_end != kTimeMax) {
+            if ((t.ended || t.t_end != kTimeMax) && !t.retired()) {
                 w.u64(t.id);
                 w.u64(t.t_end != kTimeMax ? to_ticks(t.t_end) : 0);  // 0 = ended at an unknown time
                 emit(sid, proto::Msg::TrackEnd);

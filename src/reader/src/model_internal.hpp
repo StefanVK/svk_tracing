@@ -90,7 +90,8 @@ struct TraceModel::Session final : DecodeHandler {
     uint32_t ensure_stream();
     uint32_t gstr(uint32_t pid);
     uint32_t gloc(uint32_t pid);
-    Track& track(uint64_t track_id);
+    // kind_hint: see TraceModel::get_track.
+    Track& track(uint64_t track_id, int kind_hint = -1);
     int64_t ns(uint64_t ticks) { return m.stream_mut(ensure_stream()).clock.to_ns(ticks); }
     // survives: see TraceModel::alloc_payload.
     uint32_t encode_payload(const FlowsView& flows, const ArgsView& args, bool& truncated, bool survives);

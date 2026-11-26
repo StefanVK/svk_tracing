@@ -196,8 +196,10 @@ public:
     uint64_t dropped_count() const { return dropped_count_; }  // sum of dropped()[i].count
     // Memory budget (TraceModel::evict_to): everything that ended before evicted_before() was evicted, and before
     // evicted_low_before() (>= evicted_before()) also the zones below level evicted_low_level() (local ns; kTimeMin =
-    // nothing evicted). Zones that began earlier but ended later are kept. The horizons are common to the whole
-    // model (the same timeline time on every track); Stream has them too.
+    // nothing evicted). Zones that began earlier but ended later are kept. These are the horizons of the last
+    // eviction step that visited this track: a step visits only tracks with something that ended before it, so they
+    // may lag the stream's (nothing of the track ended in between). TraceModel::evicted_before(track) etc. give the
+    // horizons in effect, common to the whole model (the same timeline time on every track).
     int64_t evicted_before() const { return evicted_before_; }
     int64_t evicted_low_before() const { return evicted_low_before_; }
     uint8_t evicted_low_level() const { return evicted_low_level_; }
@@ -224,6 +226,11 @@ public:
     // operation of a group, PROTOCOL 4), which is_async() tells apart.
     bool is_fiber() const { return kind == proto::TrackKind::Fiber || kind == proto::TrackKind::Async; }
     bool is_async() const { return kind == proto::TrackKind::Async; }
+    // A dead fiber's slot (TraceModel::retire): ended, nothing left, no longer found by its producer id. It keeps
+    // its name and kind until a new fiber of the same kind in the same stream is created in it (the index is
+    // reused, so the model's track count stays bounded by the tracks that hold data). Viewers treat it like any
+    // ended, empty fiber.
+    bool retired() const { return retired_; }
 
 private:
     friend class TraceModel;
@@ -253,9 +260,18 @@ private:
     uint64_t warnings_ = 0, errors_ = 0;  // TraceModel::count_severity
     int64_t first_ = kTimeMax, last_ = kTimeMin;
     bool dirty_ = false;  // has pending data to merge
+    // Memory budget bookkeeping (TraceModel::touch): the cached size (TraceModel::track_mem_) is out of date.
+    bool mem_stale_ = false;
+    bool retired_ = false;  // see retired()
     // Standalone flow points with a warning or error (also in warnings_ / errors_). 32 bits: the flow store holds
     // fewer points than that, and the field fits the padding after dirty_ (no growth per track).
     uint32_t flow_problems_ = 0;
+    // Position of this track's entry in its stream's held_ list (kNoHeld: none, the track holds nothing).
+    static constexpr uint32_t kNoHeld = UINT32_MAX;
+    uint32_t held_pos_ = kNoHeld;
+    // Items of the stream's series that name this track (log messages, frame marks, counter samples), plus one per
+    // counter series it started (CounterSeries::track): while nonzero the track is never retired.
+    uint32_t series_refs_ = 0;
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -471,6 +487,27 @@ private:
     uint8_t evicted_low_level_ = 0;
     uint64_t zones_ = 0, events_ = 0, dropped_total_ = 0, dups_ = 0, overflow_zones_ = 0, malformed_ = 0;
     uint64_t warnings_ = 0, errors_ = 0;  // TraceModel::count_severity
+    // Tracks that may hold data, with the earliest end of what an eviction step could take from them (local ns;
+    // kTimeMin: unknown since the track was touched, kTimeMax: nothing). key_all: anything (TraceModel::evict_key),
+    // for steps of everything and the time base; key_low: the first zone ending after the track's low horizon
+    // (TraceModel::evict_key_low), for low steps, which keep instants, fiber slices and what is at or above the
+    // level threshold (so the fibers between the horizons, which hold only those, are not visited by every low
+    // step). A step visits only the entries before its horizon, so tracks emptied long ago cost nothing
+    // (contiguous: scanning 250k entries is ~1 ms, visiting 250k tracks is tens of ms).
+    // key_base: the earliest end of its zones and instants (TraceModel::first_data_end), for the time base (flow
+    // index and slice entries can stay far behind the horizon: a point in a long zone, a slice block kept whole).
+    struct HeldTrack {
+        int64_t key_all = kTimeMin;
+        int64_t key_low = kTimeMin;
+        int64_t key_base = kTimeMin;
+        uint32_t track = 0;
+        // An ended fiber with nothing left, waiting until a step's horizon passes key (its end) to be retired: no
+        // data for the time base.
+        bool retire_wait = false;
+    };
+    std::vector<HeldTrack> held_;
+    // Retired fiber slots of this stream waiting for reuse (TraceModel::get_track), by kind.
+    std::vector<uint32_t> free_fibers_, free_async_;
     int in_history_ = 0;  // sessions currently inside HistoryBegin..HistoryEnd (merging is deferred meanwhile)
     // Local time spans for which a live connection delivered complete (streamed) data: from its HistoryEnd to its
     // end. TierCoverage of a later connection is clipped against them (that detail was received live).
@@ -974,7 +1011,28 @@ public:
     std::vector<NameStats> range_statistics(int64_t t0, int64_t t1, const StatsOptions& opt = {}) const;
 
     // ---- memory ----
-    size_t memory_usage() const;  // approximate bytes held by the model
+    // Approximate bytes held by the model. O(streams + tracks changed since the last call): the per-track part is
+    // cached (TraceModel::touch marks a track whose data changed) and a few cached tracks are re-measured per call.
+    size_t memory_usage() const;
+    // The same by a walk over every track (O(tracks)); equal to memory_usage() when the cache is exact (tests).
+    size_t memory_usage_walk() const;
+    // The eviction horizons in effect on a track: the later of its own (Track::evicted_before etc.) and its stream's.
+    int64_t evicted_before(const Track& t) const {
+        return std::max(t.evicted_before_, streams_[t.stream]->evicted_before_);
+    }
+    int64_t evicted_low_before(const Track& t) const {
+        return std::max(t.evicted_low_before_, streams_[t.stream]->evicted_low_before_);
+    }
+    uint8_t evicted_low_level(const Track& t) const {
+        const Stream& s = *streams_[t.stream];
+        return s.evicted_low_before_ > t.evicted_low_before_ ? s.evicted_low_level_ : t.evicted_low_level_;
+    }
+    // Dead fibers retired by eviction so far, and the retired slots now waiting for reuse (tracks().size() minus
+    // these is the number of tracks in use). track_reuse_generation() changes whenever a retired slot is reused
+    // for a new fiber (caches keyed by track index, e.g. a fiber's label, are then out of date).
+    uint64_t tracks_retired() const { return tracks_retired_; }
+    size_t retired_slots() const;
+    uint64_t track_reuse_generation() const { return track_reuse_gen_; }
     void set_memory_budget(uint64_t bytes, uint8_t level_threshold = proto::kLevelImportant);
     // Evicts until memory_usage() <= target (normally done by ingest()). Returns bytes freed (approx). Eviction
     // advances a common time horizon over all tracks and streams (oldest data first, everywhere alike; see
@@ -1003,7 +1061,9 @@ private:
     Stream& stream_mut(uint32_t i) { return *streams_[i]; }
     Track& track_mut(uint32_t i) { return *tracks_[i]; }
     uint32_t new_stream();
-    uint32_t get_track(uint32_t stream, uint64_t track_id);
+    // kind_hint (a TrackDef's kind, or Fiber for a fiber slice): a new Fiber / Async track reuses a retired slot
+    // of that kind in the stream (see Track::retired); -1: unknown, a new slot.
+    uint32_t get_track(uint32_t stream, uint64_t track_id, int kind_hint = -1);
     uint32_t intern_loc(const LocInfo& li);
     // survives: the item is kept by low eviction steps (instants; zones and messages at or above the threshold).
     uint32_t alloc_payload(Stream& s, const uint8_t* data, size_t n, bool survives = false);
@@ -1021,6 +1081,51 @@ private:
     void add_flow_point(FlowPointData fp, uint32_t epoch);
     // Track::warning_count() / error_count() of `track`: +1 (add) or -1 for an item of severity s (Info: no-op).
     void count_severity(uint32_t track, proto::Severity s, bool add);
+    // Data of `t` may change: its cached size is re-measured by the next memory_usage(), and its held_ entry is
+    // visited by the next eviction step (key kTimeMin). Called wherever ingest reaches a track (Session::track,
+    // get_track, add_flow_point, flush_track); eviction marks what it changes itself (mark_mem_stale).
+    void touch(Track& t);
+    void mark_mem_stale(const Track& t) const {
+        if (!t.mem_stale_) {
+            const_cast<Track&>(t).mem_stale_ = true;
+            mem_stale_list_.push_back(t.index);
+        }
+    }
+    size_t track_bytes(const Track& t) const;  // the track's part of memory_usage()
+    size_t memory_fixed_bytes() const;         // memory_usage() without the tracks
+    // Earliest end (local ns) of what an eviction step could remove from t: zones (a lane's first zone; overflow rows:
+    // about first), instants, flow index entries and fiber slice entries. kTimeMin while it has unmerged data,
+    // kTimeMax when there is none of these.
+    int64_t evict_key(const Track& t) const;
+    // Earliest end of t's merged zones (a lane's first zone; overflow rows: about) and instants; kTimeMax: none.
+    static int64_t first_data_end(const Track& t);
+    // End of the first zone that ends at or after t's low horizon in effect (overflow rows: about; kTimeMin while
+    // it has unmerged data, kTimeMax when there is none): what a low step can take next.
+    int64_t evict_key_low(const Track& t) const;
+    // Nothing at all is left on t (no data, open zones, pending data or index entries).
+    static bool holds_nothing(const Track& t);
+    void drop_held(Stream& s, uint32_t pos);  // removes held_[pos] (the last entry moves there)
+    // An ended fiber with nothing left that nothing names any more (series_refs_, flow points, fiber slices).
+    static bool retirable(const Track& t);
+    // The time (local ns) after which nothing of t can still arrive deferred: its end, else its last data, else its
+    // creation; kTimeMax when none is known (never retired).
+    static int64_t retire_time(const Track& t);
+    // Frees its storage, forgets its producer id and queues its slot for reuse (see Track::retired).
+    void retire(Track& t);
+    void series_ref(uint32_t track, bool add) {
+        if (track >= tracks_.size()) return;
+        Track& t = *tracks_[track];
+        if (add) {
+            ++t.series_refs_;
+        } else if (t.series_refs_ > 0 && --t.series_refs_ == 0 && t.ended && t.is_fiber() && !t.retired_ &&
+                   t.held_pos_ == Track::kNoHeld) {
+            // The step that emptied this fiber visited it before evicting the stream's series (messages, frame
+            // marks, counter samples): it left the held list unretired. Back to it, so a later step retires it.
+            touch(t);
+        }
+    }
+    // Drops a fiber's slice index entries whose thread zone is gone (front blocks only).
+    void prune_slices(Track& t);
     SeverityItem find_severity(int64_t t, bool forward, proto::Severity min_severity, uint32_t track) const;
     SeverityItem step_severity(const SeverityItem& cur, bool forward, proto::Severity min_severity,
                                uint32_t track) const;
@@ -1052,8 +1157,6 @@ private:
     size_t sweep_flows(Track& t, int64_t from, int64_t to);
     // Unlinks a point from its chain (erasing an emptied id) and frees its slot; its index entry must be gone.
     void drop_flow_point(uint32_t h);
-    // Drops the front blocks of fiber slice indices whose slices are all evicted (after an eviction).
-    void prune_slice_index();
     bool flow_point_retained(const FlowPointData& f) const;
     const Zone* find_zone_for_flow(const FlowPointData& fp, ZoneRef* ref) const;
 
@@ -1080,6 +1183,15 @@ private:
     uint64_t data_generation_ = 0;
     uint32_t next_epoch_ = 0;  // ingest epochs of sessions (FlowIndexEntry::epoch)
     size_t cached_memory_ = 0;
+    // Per-track part of memory_usage(): cached size per track index, their sum, the tracks to re-measure, and the
+    // round-robin cursor of the re-check (a missed touch only delays a correction).
+    mutable std::vector<size_t> track_mem_;
+    mutable size_t track_mem_sum_ = 0;
+    mutable std::vector<uint32_t> mem_stale_list_;
+    mutable size_t mem_check_next_ = 0;
+    uint64_t tracks_retired_ = 0;
+    uint64_t track_reuse_gen_ = 0;
+    bool retired_any_ = false;           // evict_horizon: sessions' cached track lookups must be dropped
     uint64_t next_budget_check_ns_ = 0;  // enforce_budget: consumer monotonic time of the next check
     size_t budget_stuck_usage_ = 0;      // usage after an eviction that could not reach the budget (0 = none)
     bool evict_unfinished_ = false;      // the last evict_to ran out of steps / time before reaching its target

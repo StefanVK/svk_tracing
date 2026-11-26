@@ -85,9 +85,13 @@ uint32_t TraceModel::Session::gloc(uint32_t pid) {
     return g;
 }
 
-Track& TraceModel::Session::track(uint64_t track_id) {
-    if (last_track != kNone && last_track_id == track_id) return m.track_mut(last_track);
-    last_track = m.get_track(ensure_stream(), track_id);
+Track& TraceModel::Session::track(uint64_t track_id, int kind_hint) {
+    if (last_track != kNone && last_track_id == track_id) {
+        Track& t = m.track_mut(last_track);
+        m.touch(t);
+        return t;
+    }
+    last_track = m.get_track(ensure_stream(), track_id, kind_hint);
     last_track_id = track_id;
     return m.track_mut(last_track);
 }
@@ -269,7 +273,7 @@ void TraceModel::Session::on_source_loc_def(const SourceLocDefMsg& d) {
 }
 
 void TraceModel::Session::on_track_def(const TrackDefMsg& d) {
-    Track& t = track(d.track_id);
+    Track& t = track(d.track_id, d.track_kind);
     t.kind = d.track_kind <= static_cast<uint8_t>(proto::TrackKind::Async) ? static_cast<proto::TrackKind>(d.track_kind)
                                                                            : proto::TrackKind::Custom;
     t.os_thread_id = d.os_thread_id;
@@ -340,7 +344,7 @@ void TraceModel::Session::on_zone(uint64_t track_id, const ZoneRec& r) {
 void TraceModel::Session::on_fiber_slice(uint64_t track_id, const FiberSliceRec& r) {
     Track& t = track(track_id);
     uint32_t thread_index = t.index;
-    uint32_t fiber = m.get_track(ensure_stream(), r.fiber_track);
+    uint32_t fiber = m.get_track(ensure_stream(), r.fiber_track, static_cast<int>(proto::TrackKind::Fiber));
     Track& ft = m.track_mut(fiber);
     if (!ft.defined) ft.kind = proto::TrackKind::Fiber;
     last_track = kNone;  // get_track may have reallocated nothing, but keep the cache simple and safe
@@ -465,6 +469,7 @@ void TraceModel::Session::on_counter(uint64_t track_id, const CounterRec& r) {
             s.counters_.emplace_back();
             s.counters_.back().name = name;
             s.counters_.back().track = t.index;
+            m.series_ref(t.index, true);  // the series names its track for good
         },
         static_cast<uint32_t>(s.counters_.size()));
     if (renamed) s.counters_[ci].name = renamed;  // resolved name of a series created under a placeholder
@@ -475,6 +480,7 @@ void TraceModel::Session::on_counter(uint64_t track_id, const CounterRec& r) {
         return;
     }
     m.count_severity(t.index, r.severity, true);
+    m.series_ref(t.index, true);
     s.dirty_ = true;
     s.first_ = std::min(s.first_, tn);
     s.last_ = std::max(s.last_, tn);
@@ -502,6 +508,7 @@ void TraceModel::Session::on_message(uint64_t track_id, const MessageRec& r) {
         return;
     }
     m.count_severity(t.index, r.severity, true);
+    m.series_ref(t.index, true);
     s.dirty_ = true;
     t.first_ = std::min(t.first_, msg.t);
     t.last_ = std::max(t.last_, msg.t);
@@ -534,6 +541,7 @@ void TraceModel::Session::on_frame(uint64_t track_id, const FrameRec& r) {
         return;
     }
     m.count_severity(t.index, r.severity, true);
+    m.series_ref(t.index, true);
     s.dirty_ = true;
     s.first_ = std::min(s.first_, tn);
     s.last_ = std::max(s.last_, tn);
@@ -996,6 +1004,7 @@ void TraceModel::insert_overflow(Track& t, const Zone& z) {
 }
 
 bool TraceModel::flush_track(Track& t, uint64_t deadline_ns) {
+    touch(t);  // merged data may end before the track's eviction key
     Stream& s = *streams_[t.stream];
     const int64_t tol = opt_.dedupe_tolerance_ns;
     std::vector<Zone> conflicts, dups;
@@ -1107,18 +1116,25 @@ bool TraceModel::flush_all(uint64_t deadline_ns) {
         for (const LogMessage& m : mdups) {
             release_payload(s, m.payload);
             count_severity(m.track, m.severity(), false);
+            series_ref(m.track, false);
         }
         s.dups_ += mdups.size();
         for (FrameSet& f : s.frames_) {
             std::vector<FrameMark> fd;
             f.marks.flush(opt_.dedupe_tolerance_ns, &fd);
-            for (const FrameMark& d : fd) count_severity(d.track, d.severity(), false);
+            for (const FrameMark& d : fd) {
+                count_severity(d.track, d.severity(), false);
+                series_ref(d.track, false);
+            }
             s.dups_ += fd.size();
         }
         for (CounterSeries& c : s.counters_) {
             std::vector<CounterSample> cd;
             c.samples_.flush(opt_.dedupe_tolerance_ns, &cd);
-            for (const CounterSample& d : cd) count_severity(d.track, d.severity(), false);
+            for (const CounterSample& d : cd) {
+                count_severity(d.track, d.severity(), false);
+                series_ref(d.track, false);
+            }
             s.dups_ += cd.size();
             c.update_summary();
         }
@@ -1222,6 +1238,7 @@ void TraceModel::add_flow_point(FlowPointData fp, uint32_t epoch) {
     else recent_flows_[flow_points_added_ % kRecentFlowPoints] = idx;
     ++flow_points_added_;
     Track& t = *tracks_[fp.track];
+    touch(t);
     if (fp.bound == 0) {  // bound points are Info
         count_severity(fp.track, fp.severity(), true);
         if (fp.severity() != proto::Severity::Info) ++t.flow_problems_;

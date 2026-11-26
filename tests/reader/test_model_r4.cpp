@@ -4,6 +4,7 @@
 
 #include <doctest/doctest.h>
 #include <svkt/reader/model.hpp>
+#include <svkt/reader/platform.hpp>
 
 #include <string>
 
@@ -139,23 +140,108 @@ TEST_CASE("r4: many short-lived tracks cost little model memory, and eviction re
         for (uint64_t z = 0; z < kZones; ++z) b.zone(1, 0, 1, 0, t0 + z * 100, t0 + z * 100 + 50);
         b.instant(1, 1, 0, t0 + 60);
         b.end_events();
-        b.track_end(id, t0 + 900);
+        b.track_end(id, t0 + (kZones - 1) * 100 + 50);  // with its last zone (an end after all data waits)
     }
     TraceModel m;
-    r4_ingest(m, b);
+    const SourceId src = r4_ingest(m, b);
     REQUIRE(m.tracks().size() == kTracks + 1);
     REQUIRE(m.total_zones() == kTracks * kZones);
     const size_t mem = m.memory_usage();
     const double per_track = double(mem) / double(kTracks);
     MESSAGE("model memory per short-lived track: " << per_track << " bytes (" << kZones << " zones, 1 instant)");
     // 5 zones and an instant are ~200 bytes of data; the first-block reservations used to add ~2.3 KiB per track.
-    CHECK(per_track < 1500.0);
+    // (~1500 since the per-track tables - track pointers, cached sizes - are counted too.)
+    CHECK(per_track < 1600.0);
+    CHECK(m.memory_usage() == m.memory_usage_walk());
 
-    // Ended tracks can be evicted completely; what is left per track is the Track object and its tables.
+    // Ended fibers are evicted completely and retired; what is left per track is the Track object until its slot
+    // is reused.
     m.evict_to(0);
     CHECK(m.total_zones() == 0);
+    CHECK(m.tracks_retired() == kTracks);
+    CHECK(m.retired_slots() == kTracks);
     const double floor_per_track = double(m.memory_usage()) / double(kTracks);
     MESSAGE("model memory per track after evicting everything: " << floor_per_track << " bytes");
     CHECK(floor_per_track < 900.0);
     CHECK(floor_per_track < per_track * 0.75);
+    CHECK(m.memory_usage() == m.memory_usage_walk());
+
+    // The next fibers reuse the retired slots: the track count stays bounded by the tracks that hold data (a
+    // application creates thousands of fibers per second).
+    Builder b2;
+    for (uint64_t f = 0; f < kTracks; ++f) {
+        const uint64_t id = 100000 + f;
+        const uint64_t t0 = 10000 + kTracks * 1000 + f * 1000;
+        b2.track(id, P::TrackKind::Fiber, "task2", 0, 100);
+        b2.begin_events(id);
+        for (uint64_t z = 0; z < kZones; ++z) b2.zone(1, 0, 1, 0, t0 + z * 100, t0 + z * 100 + 50);
+        b2.end_events();
+        b2.track_end(id, t0 + (kZones - 1) * 100 + 50);
+    }
+    r4_ingest(m, b2, src);
+    CHECK(m.tracks().size() == kTracks + 1);
+    CHECK(m.retired_slots() == 0);
+    CHECK(m.total_zones() == kTracks * kZones);
+    REQUIRE(m.find_track(0, 100000) != nullptr);
+    CHECK(m.find_track(0, 100000)->name == "task2");
+    CHECK_FALSE(m.find_track(0, 100000)->retired());
+    CHECK(m.find_track(0, 1000) == nullptr);
+    CHECK(m.memory_usage() == m.memory_usage_walk());
+}
+
+TEST_CASE("r4: under a budget, a steady stream of short-lived fibers keeps memory and the track count bounded") {
+    // A coroutine-heavy application under load: thousands of fibers per second, each a track of its own with a few Normal zones,
+    // run by a thread (FiberSlice zones there, which low eviction steps keep) and ended. Their tracks used to stay
+    // forever (~0.9 KB each after eviction): the budget was exceeded by empty tracks alone after a few minutes, and
+    // every eviction step visited all of them.
+    ModelOptions o;
+    o.budget_without_live = true;  // (the budget is enforced while live; a manual source stands in here)
+    TraceModel m(o);
+    const SourceId src = m.add_manual_source("fibers");
+    Builder pre = r4_preamble();
+    m.feed(src, 0, pre.out.data(), pre.out.size());
+    constexpr uint64_t kPerRound = 2000, kRounds = 30, kRoundNs = 1000000000, kDt = kRoundNs / kPerRound;
+    uint64_t next_id = 1u << 20;
+    size_t budget = 0;
+    for (uint64_t round = 0; round < kRounds; ++round) {
+        Builder b;
+        for (uint64_t f = 0; f < kPerRound; ++f) {
+            const uint64_t id = next_id++;
+            const uint64_t t0 = 10000 + round * kRoundNs + f * kDt;
+            b.track(id, P::TrackKind::Fiber, "request", 0, 100);
+            b.begin_events(id);
+            for (uint64_t z = 0; z < 3; ++z) b.zone(P::kLevelNormal, 0, 1, 0, t0 + z * 100, t0 + z * 100 + 50);
+            // Every third fiber logs an Important message: the stream's series names the fiber until the step
+            // that empties the fiber evicts it too (after the fiber was visited: review finding, it was never
+            // retired then).
+            if (f % 3 == 0) b.message(t0 + 10, "request failed", 0, P::kLevelImportant);
+            b.end_events();
+            b.begin_events(100);
+            b.fiber_slice(id, 0, t0, t0 + 300);
+            b.end_events();
+            b.track_end(id, t0 + 300);
+        }
+        const size_t before = m.memory_usage();
+        m.feed(src, 0, b.out.data(), b.out.size());
+        m.ingest_all();
+        if (round == 2) {
+            budget = (m.memory_usage() - before) * 5 / 2;  // about two and a half rounds
+            m.set_memory_budget(budget);
+        }
+        if (round < 2) continue;
+        INFO("round " << round);
+        // ingest() checks the budget at most every 200 ms unless a pass is in progress: keep calling it.
+        const uint64_t deadline = monotonic_ns() + 5'000'000'000ull;
+        while (m.memory_usage() > budget && monotonic_ns() < deadline) m.ingest(IngestBudget{8.0, ~0ull});
+        CHECK(m.memory_usage() <= budget);
+    }
+    MESSAGE("tracks " << m.tracks().size() << ", retired " << m.tracks_retired() << ", free slots " << m.retired_slots()
+                      << ", budget " << (budget >> 10) << " KiB");
+    // What is held spans a few rounds: the slots of the others were reused.
+    CHECK(m.tracks().size() < kPerRound * 8);
+    CHECK(m.tracks_retired() > kPerRound * (kRounds - 8));
+    CHECK(m.memory_usage() == m.memory_usage_walk());
+    std::string why;
+    CHECK_MESSAGE(m.check_flows(&why), why);
+    m.end_manual_source(src);
 }
