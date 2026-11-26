@@ -548,6 +548,21 @@ requests); since d95554b every run is green (7 green Linux runs in a row at ac11
 
 ## 6. Change log, newest first
 
+### 2026-11-26: viewer: go to a thread name or fiber group from the "Threads and fibers" list
+
+Requested: with hundreds of tracks, a quick way to find one without hiding all the others.
+- Double-click a name in the list, or right-click it, *Go to in timeline* (`Timeline::go_to_name`): the rows
+  scroll (the time range stays) to the name's first laid-out place from the top and its label is marked for a
+  moment; again for the same name goes to the next one below (a thread name in several processes or shared by
+  several threads, a fiber group per process), then from the top. A pinned one scrolls the band; in a collapsed
+  process or fibers section its header is the place. The name is shown again if hidden; when nothing of it is laid
+  out the focus on an arrangement is left and a hidden process holding it is shown. Idle tracks (*Hide idle
+  tracks*) have no row: nothing moves.
+- A single click on a name now toggles it after the double-click time (shown at once in the list, the checkbox
+  still toggles at once), so that a double-click leaves the filter unchanged. The row's context menu also has
+  *Show* / *Hide*.
+- Headless test "going to a thread name or fiber group ...". DESIGN 4 "Track filter", README.
+
 ### 2026-11-25: overview strip froze the live viewer for seconds (branch `overview-severity-sweep`)
 
 Reported: the live viewer on a coroutine-heavy application (2.1M zones, ~83 threads and thousands of fiber tracks,

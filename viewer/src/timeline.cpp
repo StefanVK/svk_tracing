@@ -454,6 +454,82 @@ bool Timeline::unhide_track(uint32_t ti) {
     return true;
 }
 
+std::vector<Timeline::NameTarget> Timeline::name_targets(bool fiber, std::string_view name) const {
+    std::vector<NameTarget> out;
+    auto group_of = [&](uint32_t si, uint32_t gi) -> const GroupState::FiberGroup* {
+        if (si >= groups_.size() || gi >= groups_[si].fiber_groups.size()) return nullptr;
+        return &groups_[si].fiber_groups[gi];
+    };
+    // Pinned: the band's items, in band order (at the top of the view).
+    for (size_t k = 0; k < band_items_.size(); ++k) {
+        const BandItem& it = band_items_[k];
+        if (it.counter) continue;
+        NameTarget t;
+        t.stream = it.stream;
+        t.band = int(k);
+        if (!fiber && it.track < m_.tracks().size() && track_label(it.track) == name) {
+            t.type = RowType::TrackHeader;
+            t.id = it.track;
+        } else if (const GroupState::FiberGroup* fg = group_of(it.stream, it.group); fiber && fg && fg->key == name) {
+            t.type = RowType::FiberGroup;
+            t.id = it.group;
+        } else {
+            continue;
+        }
+        out.push_back(t);
+    }
+    // Collapsed: a process or its fibers section holding the name (not in the band; a thread not in the arranged
+    // section).
+    auto collapsed_has = [&](uint32_t si, bool fibers_section) {
+        const GroupState& g = groups_[si];
+        if (fiber) {
+            for (const GroupState::FiberGroup& fg : g.fiber_groups)
+                if (fg.key == name && !(g.band_gen == layout_gen_ && fg.layout_band) &&
+                    (!fibers_section || (!fg.layout_hidden && !fg.layout_idle)))
+                    return true;
+            return false;
+        }
+        for (uint32_t ti : g.thread_tracks)
+            if (!m_.track(ti).is_fiber() && !is_arranged(ti) && !(ti < track_band_.size() && track_band_[ti]) &&
+                track_label(ti) == name)
+                return true;
+        return false;
+    };
+    // The scrolled rows, from the top (the arranged section first).
+    for (const Row& r : rows_) {
+        NameTarget t;
+        t.type = r.type;
+        t.stream = r.stream;
+        t.y = r.y + r.h * 0.5f;
+        const bool own_layout = r.stream < groups_.size() && groups_[r.stream].layout_gen == layout_gen_;
+        switch (r.type) {
+            case RowType::TrackHeader:
+                if (r.track >= m_.tracks().size() || m_.track(r.track).is_fiber() != fiber ||
+                    filter_key(r.track) != name)
+                    continue;
+                t.id = r.track;
+                break;
+            case RowType::FiberGroup: {
+                const GroupState::FiberGroup* fg = group_of(r.stream, r.track);
+                if (!fiber || !fg || fg->key != name) continue;
+                t.id = r.track;
+                break;
+            }
+            case RowType::ProcHeader:
+                if (!own_layout || !groups_[r.stream].layout_collapsed || !collapsed_has(r.stream, false)) continue;
+                break;
+            case RowType::FiberHeader:
+                if (!fiber || !own_layout || !groups_[r.stream].layout_fibers_collapsed ||
+                    !collapsed_has(r.stream, true))
+                    continue;
+                break;
+            default: continue;
+        }
+        out.push_back(t);
+    }
+    return out;
+}
+
 void Timeline::update_track_filter() {
     if (hidden_threads_.empty() && hidden_fibers_.empty()) {
         track_hidden_.clear();
@@ -1214,7 +1290,7 @@ std::string Timeline::wall_clock_tip(uint32_t stream, int64_t t_timeline, int fr
 bool Timeline::flashing() const {
     const uint64_t now = monotonic_ns();
     return flash_until_ns_ > now || flash_ref_until_ns_ > now || sel_pulse_until_ns_ > now ||
-           flash_flow_until_ns_ > now;
+           flash_flow_until_ns_ > now || goto_flash_until_ns_ > now;
 }
 
 void Timeline::flash_time(int64_t t) {

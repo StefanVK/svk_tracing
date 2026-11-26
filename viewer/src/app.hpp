@@ -242,6 +242,13 @@ private:
     std::vector<uint32_t> track_filter_rows_;
     size_t track_filter_split_ = 0;
     uint64_t track_filter_key_ = ~0ull;  // inputs track_filter_rows_ was built for
+    // A click on a name (not its checkbox) toggles it once the double-click time has passed without a second click:
+    // a double-click goes to the name in the timeline instead (Timeline::go_to_name) and leaves it as it was. The
+    // release of the double-click's second click is not a click (track_filter_skip_release_).
+    bool track_filter_click_ = false, track_filter_click_fiber_ = false, track_filter_skip_release_ = false;
+    std::string track_filter_click_name_;
+    double track_filter_click_t_ = 0;  // ImGui::GetTime() of the click
+    void apply_track_filter_click(bool now);
     // Selection panel: resolved flow chains of the selected zone (re-resolved when the zone, the flow data
     // generation or - at most 4x per second - the number of flow points changes; not every frame).
     struct SelChains {

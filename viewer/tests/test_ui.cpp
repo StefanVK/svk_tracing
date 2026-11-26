@@ -2654,6 +2654,130 @@ TEST_CASE("headless UI: revealing a zone shows its hidden process; reveal withou
     CHECK(draw_data_finite());
 }
 
+TEST_CASE("headless UI: going to a thread name or fiber group scrolls to each of its places in turn") {
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    app.show_sources_panel(false);
+    // Process A: 40 threads "a0".."a39", then a thread "target". Process B: a thread "target" and ten "job" fibers.
+    // Every zone at [1000, 2000].
+    auto one_zone = [](Builder& b, uint64_t track) {
+        b.begin_events(track);
+        b.zone(1, 0, 1, 0, 1000, 2000);
+        b.end_events();
+    };
+    {
+        Builder b = r3_stream(5);
+        for (uint64_t i = 0; i < 40; ++i) b.track(2 + i, P::TrackKind::Thread, "a" + std::to_string(i), 2 + i);
+        b.track(50, P::TrackKind::Thread, "target", 50);
+        for (uint64_t i = 0; i < 40; ++i) one_zone(b, 2 + i);
+        one_zone(b, 50);
+        r3_feed(app, b);
+    }
+    {
+        Builder b = r3_stream(6);
+        b.track(2, P::TrackKind::Thread, "target", 2);
+        one_zone(b, 2);
+        for (uint64_t i = 0; i < 10; ++i) b.track(0x100 + i, P::TrackKind::Fiber, "job", 0, 1, 1000);
+        for (uint64_t i = 0; i < 10; ++i) one_zone(b, 0x100 + i);
+        r3_feed(app, b);
+    }
+    TraceModel& m = app.model();
+    REQUIRE(m.streams().size() == 2);
+    Timeline& tl = app.timeline();
+    tl.set_auto_fit(false);
+    tl.settings.hide_idle_tracks = false;
+    tl.settings.fiber_group_auto_open = 100;  // (fiber rows laid out)
+    auto ref_on = [&](uint32_t stream, uint64_t id) {
+        const Track* tr = m.find_track(stream, id);
+        REQUIRE(tr);
+        const ZoneRef r = m.zone_at(tr->index, 1500, 0);
+        REQUIRE(r.valid());
+        return r;
+    };
+    auto on_screen = [&](const ZoneRef& r) {
+        ImVec2 p;
+        return tl.screen_pos_of(r, p) && p.y >= tl.tracks_view_top() + tl.sticky_header_height() &&
+               p.y <= tl.tracks_view_bottom();
+    };
+    auto settle = [&] {
+        for (int i = 0; i < 3 || (tl.animating() && i < 400); ++i) frame(app);
+    };
+    const ZoneRef ta = ref_on(0, 50), tb = ref_on(1, 2), a0 = ref_on(0, 2), job = ref_on(1, 0x109);
+    const Stream& sa = m.stream(0);
+    tl.zoom_to(sa.to_timeline(900), sa.to_timeline(2100), false);
+    settle();
+    REQUIRE(on_screen(a0));
+    REQUIRE_FALSE(on_screen(ta));
+    REQUIRE_FALSE(on_screen(tb));
+    const int64_t v0 = tl.view_begin(), v1 = tl.view_end();
+
+    // The first "target" from the top (process A), then the next one (process B), then the first again.
+    tl.go_to_name(false, "target");
+    settle();
+    CHECK(on_screen(ta));
+    CHECK_FALSE(on_screen(a0));
+    CHECK(tl.view_begin() == v0);  // (the time range stays)
+    CHECK(tl.view_end() == v1);
+    CHECK(tl.flashing());  // (its label is marked)
+    tl.go_to_name(false, "target");
+    settle();
+    CHECK(on_screen(tb));
+    tl.go_to_name(false, "target");
+    settle();
+    CHECK(on_screen(ta));
+    // Back at the top: a place already well in view does not scroll.
+    tl.scroll_tracks_to(0);
+    settle();
+    REQUIRE(on_screen(a0));
+    ImVec2 before, after;
+    REQUIRE(tl.screen_pos_of(a0, before));
+    tl.go_to_name(false, "a1");
+    settle();
+    REQUIRE(tl.screen_pos_of(a0, after));
+    CHECK(after.y == before.y);
+
+    // A fiber group: its header goes to the upper third, its rows below it.
+    tl.go_to_name(true, "job");
+    settle();
+    CHECK(on_screen(job));
+    CHECK_FALSE(on_screen(a0));
+
+    // A hidden name is shown again.
+    tl.scroll_tracks_to(0);
+    tl.set_name_hidden(false, "target", true);
+    settle();
+    CHECK_FALSE(tl.screen_pos_of(ta, before));
+    tl.go_to_name(false, "target");
+    settle();
+    CHECK_FALSE(tl.name_hidden(false, "target"));
+    CHECK(on_screen(ta));
+
+    // A hidden process holding the only one: shown again.
+    tl.scroll_tracks_to(0);
+    tl.set_stream_visible(1, false);
+    settle();
+    tl.go_to_name(true, "job");
+    settle();
+    CHECK(tl.stream_visible(1));
+    CHECK(on_screen(job));
+
+    // Idle in the view (hide_idle_tracks): no row to go to; nothing moves.
+    tl.settings.hide_idle_tracks = true;
+    tl.zoom_to(sa.to_timeline(5000), sa.to_timeline(6000), false);
+    settle();
+    const int64_t idle_v0 = tl.view_begin();
+    tl.go_to_name(false, "target");
+    settle();
+    CHECK_FALSE(tl.screen_pos_of(ta, before));
+    CHECK(tl.view_begin() == idle_v0);
+    // Unknown names do nothing either.
+    tl.go_to_name(false, "no such thread");
+    settle();
+    CHECK(draw_data_finite());
+}
+
 TEST_CASE("headless UI: showing a flow brings both its ends into view without selecting") {
     Headless h;
     AppOptions ao;

@@ -2116,7 +2116,16 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   `geom_of` reports them as not laid out, so flow arrows and related highlights skip
   them as for hidden processes; arranged tracks with a hidden name stay hidden.
   Revealing a zone on a hidden track (Find, related list, Go to fiber) shows its name
-  again: the user asked to go there. Cost: the per-track flags are recomputed in each
+  again: the user asked to go there. *Go to* (double-click a name in the list, or its
+  context menu; `Timeline::go_to_name`) finds one track among hundreds without hiding
+  the others: it only scrolls the rows (the time range stays) to the name's first
+  laid-out place from the top (a pinned item: the band scrolls instead; a collapsed
+  process or fibers section: its header) and marks that label for a moment; again for
+  the same name goes to the next one below, then from the top. It shows the name if
+  hidden; when nothing of it is laid out it leaves *only these* and shows a hidden
+  process holding it. Tracks idle in the view (*Hide idle tracks*) have no row to go
+  to. A single click on a name toggles it only once the double-click time has passed
+  (the checkbox toggles at once), so a double-click leaves the filter as it was. Cost: the per-track flags are recomputed in each
   layout rebuild while any name is hidden (one label per thread, a hash lookup per
   packed fiber, the group key computed only for fibers of unpacked processes); the
   name list is rebuilt on data changes, at once while that takes < 1 ms, else at most
