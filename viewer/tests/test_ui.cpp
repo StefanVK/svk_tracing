@@ -1941,12 +1941,19 @@ TEST_CASE("headless UI: hide idle tracks: the rows under the mouse stay under it
     REQUIRE(tl.hover().kind == Hover::Kind::Zone);  // (on screen)
     frame(app, &p, 0);
     const float dx = pos(ref_on(45, 100000)).x - p0.x - 200;  // (the zone at 100000 ends 200 px left of the view)
+    // (Each frame lays out the rows anew, as it does on a fast machine: a layout build over 1 ms, e.g. on a loaded
+    // machine, throttles the rebuild while the view pans, and w43 would still be laid out at the end.)
     for (int i = 1; i <= 10; ++i) {
         p = ImVec2(p0.x + dx * float(i) / 10, p0.y);
+        tl.invalidate_layout();
         frame(app, &p);
     }
+    tl.invalidate_layout();
     frame(app, &p, 0, true);
-    for (int i = 0; i < 2; ++i) frame(app, &p);
+    for (int i = 0; i < 2; ++i) {
+        tl.invalidate_layout();
+        frame(app, &p);
+    }
     CHECK_FALSE(tl.screen_pos_of(ref_on(43, 100000), p));  // (gone)
     const ImVec2 p1 = pos(w45);
     CHECK(std::fabs(p1.x - (p0.x + dx)) < 2.0f);
@@ -2001,8 +2008,12 @@ TEST_CASE("headless UI: hide idle tracks: rows going idle while panning linger; 
         return tl.screen_pos_of(r, p);
     };
     auto settle = [&] {
-        tl.invalidate_layout();
-        for (int i = 0; i < 2; ++i) frame(app);
+        // (Both frames lay out the rows: a layout build over 1 ms, e.g. on a loaded machine, throttles the rebuild,
+        // and the linger state, started over by the first after a jump, would miss what the second saw in view.)
+        for (int i = 0; i < 2; ++i) {
+            tl.invalidate_layout();
+            frame(app);
+        }
     };
     // Panning moves the view continuously (as dragging, the wheel and the keys do): no jump.
     auto pan_to = [&](int64_t t0) {
