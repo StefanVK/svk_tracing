@@ -951,6 +951,41 @@ TEST_CASE("headless UI: threads and fiber groups pinned to the band, in the orde
             settle();
             CHECK(tl.pinned_scroll() == 0);
         }
+        // Or with its scrollbar, beside the band in the scrollbar column right of the tracks (the rows' scrollbar
+        // starts below the band): the wheel over it, and dragging it.
+        {
+            const float bar_x = tl.area_left() + tl.area_width() + ImGui::GetStyle().ScrollbarSize * 0.5f;
+            const float band_top = tl.tracks_view_top() - tl.pinned_height();
+            const ImVec2 over(bar_x, band_top + 10);
+            frame(app, &over);
+            io.AddMouseWheelEvent(0, -1);
+            frame(app, &over);
+            settle();
+            CHECK(tl.pinned_scroll() > 0);
+            io.AddMouseWheelEvent(0, 5);
+            frame(app, &over);
+            settle();
+            CHECK(tl.pinned_scroll() == 0);
+            // Pressed near its top (on the thumb) and dragged to the band's bottom: the band is scrolled to its end.
+            const ImVec2 grab(bar_x, band_top + 5);
+            frame(app, &grab);
+            frame(app, &grab, 0, false);
+            const ImVec2 end(bar_x, tl.tracks_view_top() + 20);
+            for (int k = 1; k <= 4; ++k) {
+                const ImVec2 p(bar_x, grab.y + (end.y - grab.y) * float(k) / 4);
+                frame(app, &p);
+            }
+            frame(app, &end, 0, true);
+            settle();
+            const float range = tl.pinned_content_height() - (tl.pinned_height() - Timeline::kBandEdge);
+            CHECK(tl.pinned_scroll() > range - 1);  // (the scrollbar keeps whole pixels)
+            CHECK(tl.pinned_scroll() <= range);
+            frame(app, &over);
+            io.AddMouseWheelEvent(0, 100);
+            frame(app, &over);
+            settle();
+            CHECK(tl.pinned_scroll() == 0);
+        }
         // Its bottom edge is a splitter: dragged down, the band gets higher (kept as a share of the height);
         // double-clicked, back to the default.
         {
@@ -2075,6 +2110,29 @@ TEST_CASE("headless UI: zoom to zone scrolls the zone's row into view") {
     CHECK(on_screen(top));
     CHECK_FALSE(on_screen(bottom));  // the track header is on screen, its deepest row is not
     CHECK_FALSE(on_screen(last));
+
+    // The rows' scrollbar, in the column right of the tracks: dragged to its bottom it shows the last track, the
+    // wheel over it scrolls the rows.
+    {
+        const float bar_x = tl.area_left() + tl.area_width() + ImGui::GetStyle().ScrollbarSize * 0.5f;
+        const ImVec2 grab(bar_x, tl.tracks_view_top() + 5), end(bar_x, tl.tracks_view_bottom() + 40);
+        frame(app, &grab);
+        frame(app, &grab, 0, false);
+        for (int k = 1; k <= 4; ++k) {
+            const ImVec2 p(bar_x, grab.y + (end.y - grab.y) * float(k) / 4);
+            frame(app, &p);
+        }
+        frame(app, &end, 0, true);
+        settle();
+        CHECK(on_screen(last));
+        CHECK_FALSE(on_screen(top));
+        frame(app, &grab);
+        ImGui::GetIO().AddMouseWheelEvent(0, 1000);
+        frame(app, &grab);
+        settle();
+        CHECK(on_screen(top));
+        CHECK_FALSE(on_screen(last));
+    }
 
     // Deepest row of a track whose header is on screen.
     tl.zoom_to_zone(bottom, true);
