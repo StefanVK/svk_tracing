@@ -49,6 +49,11 @@ constexpr const char* kHideIdleHelp =
 constexpr const char* kMsgWindowHelp =
     "A movable window with the log messages of the selected time range,\n"
     "or while there is none, of the time the timeline shows (M).";
+constexpr const char* kBackHelp =
+    "Back to the previous selection (Alt+Left, the mouse's back button), as in a browser:\n"
+    "selects it again and brings it into view. Clearing the selection is not a step.";
+constexpr const char* kForwardHelp =
+    "Forward to the next selection again after going back (Alt+Right, the mouse's forward button).";
 constexpr const char* kNoRangeHelp = "No time range selected: right-drag or Shift+drag in the timeline to select one.";
 constexpr const char* kNextProblemHelp =
     "Go to the next warning or error (E): after the selected zone or problem, else from the start of the view.\n"
@@ -316,12 +321,21 @@ void App::frame() {
 
 void App::handle_shortcuts() {
     ImGuiIO& io = ImGui::GetIO();
-    if (io.WantTextInput || dialog_.is_open()) return;
+    if (dialog_.is_open()) return;
+    const bool popup = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
+    // The mouse's back / forward buttons (X1 / X2; ImGui buttons 3 / 4), also while typing in a text field.
+    if (!popup && ImGui::IsMouseClicked(3)) go_back_forward(false);
+    if (!popup && ImGui::IsMouseClicked(4)) go_back_forward(true);
+    if (io.WantTextInput) return;
     // Escape closes context menus (ImGui only does this itself with keyboard navigation enabled, which would
     // conflict with the arrow-key panning).
-    if (ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) {
+    if (popup) {
         if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) ImGui::ClosePopupsExceptModals();
         return;
+    }
+    if (io.KeyAlt && !io.KeyCtrl && !io.KeyShift) {
+        if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow, false)) go_back_forward(false);
+        if (ImGui::IsKeyPressed(ImGuiKey_RightArrow, false)) go_back_forward(true);
     }
     if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_O, false)) {
         dialog_.open(FileDialog::Mode::Open, "Open trace", ".svkt");
@@ -402,6 +416,11 @@ void App::draw_menu_bar() {
     }
     if (ImGui::BeginMenu("View")) {
         Timeline& tl = timeline_;
+        if (ImGui::MenuItem("Back", "Alt+Left", false, tl.can_go_back())) go_back_forward(false);
+        ImGui::SetItemTooltip("%s", kBackHelp);
+        if (ImGui::MenuItem("Forward", "Alt+Right", false, tl.can_go_forward())) go_back_forward(true);
+        ImGui::SetItemTooltip("%s", kForwardHelp);
+        ImGui::Separator();
         if (ImGui::MenuItem("Fit all", "F")) {
             tl.follow_live = false;
             tl.fit_all(true);
@@ -489,6 +508,16 @@ void App::draw_menu_bar() {
 
 void App::draw_toolbar() {
     Timeline& tl = timeline_;
+    ImGui::BeginDisabled(!tl.can_go_back());
+    if (ImGui::ArrowButton("##back", ImGuiDir_Left)) go_back_forward(false);
+    ImGui::SetItemTooltip("%s", kBackHelp);
+    ImGui::EndDisabled();
+    ImGui::SameLine(0, 2);
+    ImGui::BeginDisabled(!tl.can_go_forward());
+    if (ImGui::ArrowButton("##forward", ImGuiDir_Right)) go_back_forward(true);
+    ImGui::SetItemTooltip("%s", kForwardHelp);
+    ImGui::EndDisabled();
+    ImGui::SameLine(0, ImGui::GetFontSize() * 1.5f);
     if (ImGui::Button("Open")) {
         dialog_.open(FileDialog::Mode::Open, "Open trace", ".svkt");
         dialog_purpose_ = DialogPurpose::Open;
@@ -560,6 +589,14 @@ void App::draw_toolbar() {
         ImGui::SetItemTooltip(
             "Files still being read: the timeline fills in while they load (Files in the Sources panel).");
     }
+}
+
+bool App::go_back_forward(bool forward) {
+    if (!(forward ? timeline_.go_forward() : timeline_.go_back())) return false;
+    pending_tab_ = Tab::Selection;
+    tab_pending_ = true;
+    show_bottom_ = true;
+    return true;
 }
 
 bool App::goto_problem(bool forward) {
@@ -802,6 +839,8 @@ void App::draw_dialogs() {
                 {"Left drag", "pan (horizontal and vertical)"},
                 {"Right drag / Shift + left drag", "select a time range (measurement + statistics)"},
                 {"Click zone", "select (details panel)"},
+                {"Mouse back / forward, Alt+Left / Alt+Right",
+                 "previous / next selection, as in a browser: select it again and bring it into view"},
                 {"Double-click zone / frame", "zoom to it"},
                 {"Right-click zone", "context menu"},
                 {"Ctrl + drag process header", "adjust that process's time offset"},

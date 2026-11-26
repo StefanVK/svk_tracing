@@ -707,7 +707,61 @@ void Timeline::select(const ZoneRef& ref, bool reveal) {
     if (!(ref == selected_)) sel_pulse_until_ns_ = monotonic_ns() + kSelPulseNs;
     selected_ = ref;
     selection_changed_ = true;
+    if (ref.valid()) record_history({ref, {}});
     if (reveal) this->reveal(ref);
+}
+
+bool Timeline::same_entry(const HistoryEntry& a, const HistoryEntry& b) {
+    if (a.zone.valid() || b.zone.valid()) return a.zone == b.zone;
+    // (Items at the same time differ in their index; it shifts when older data is evicted, which at worst makes the
+    // same item two entries.)
+    return a.item.kind == b.item.kind && a.item.track == b.item.track && a.item.t_local == b.item.t_local &&
+           a.item.series == b.item.series && a.item.index == b.item.index && a.item.flow_point == b.item.flow_point;
+}
+
+void Timeline::record_history(const HistoryEntry& e) {
+    if (history_replay_) return;
+    if (!history_.empty()) {
+        if (same_entry(history_[history_pos_], e)) return;
+        history_.resize(history_pos_ + 1);  // a new selection after going back drops the entries ahead
+    }
+    history_.push_back(e);
+    if (history_.size() > kHistoryMax) history_.erase(history_.begin());
+    history_pos_ = history_.size() - 1;
+}
+
+bool Timeline::history_usable(const HistoryEntry& e) const {
+    if (e.zone.valid()) return e.zone.track < m_.tracks().size() && m_.resolve(e.zone) != nullptr;
+    return e.item.valid() && e.item.track < m_.tracks().size() && e.item.stream < m_.streams().size();
+}
+
+size_t Timeline::history_target(bool forward) const {
+    if (history_.empty()) return kNoEntry;
+    if (forward) {
+        for (size_t i = history_pos_ + 1; i < history_.size(); ++i)
+            if (history_usable(history_[i])) return i;
+        return kNoEntry;
+    }
+    // From the entry itself while it is no longer the selection (cleared since): back returns to it.
+    const HistoryEntry& cur = history_[history_pos_];
+    const SeverityItem cp = current_problem();
+    const bool at_entry =
+        cur.zone.valid() ? selected_ == cur.zone : cp.valid() && cp.kind != ItemKind::Zone && same_entry(cur, {{}, cp});
+    for (size_t i = at_entry ? history_pos_ : history_pos_ + 1; i-- > 0;)
+        if (history_usable(history_[i])) return i;
+    return kNoEntry;
+}
+
+bool Timeline::history_step(bool forward) {
+    const size_t i = history_target(forward);
+    if (i == kNoEntry) return false;
+    history_pos_ = i;
+    const HistoryEntry e = history_[i];
+    history_replay_ = true;
+    if (e.zone.valid()) select(e.zone, true);
+    else show_problem_item(e.item);
+    history_replay_ = false;
+    return true;
 }
 
 void Timeline::reveal(const ZoneRef& ref, const ZoneRef& toward) {
@@ -791,15 +845,23 @@ bool Timeline::goto_problem(bool forward) {
         flash_ref_until_ns_ = monotonic_ns() + kRevealFlashNs;
         return true;
     }
-    // Another kind of item: no zone selection; its time is centred and marked, its track scrolled into view (a
-    // reference that names no zone: draw() then scrolls to the track's header).
+    show_problem_item(it);
+    return true;
+}
+
+void Timeline::show_problem_item(const SeverityItem& item) {
+    // No zone selection; its time is centred and marked, its track scrolled into view (a reference that names no
+    // zone: draw() then scrolls to the track's header).
+    SeverityItem it = item;
+    it.t_timeline = m_.stream(it.stream).to_timeline(it.t_local);  // (the process's offset may have changed since)
+    problem_ = it;
+    record_history({{}, it});
     selected_ = {};
     sel_pulse_until_ns_ = monotonic_ns() + kSelPulseNs;
     center_on(it.t_timeline, true);
     flash_time(it.t_timeline);
     reveal_ = ZoneRef{it.track, INT32_MIN, it.t_local};
     reveal_also_ = {};
-    return true;
 }
 
 void Timeline::update_problem_counts() {
@@ -1246,6 +1308,9 @@ void Timeline::ensure_groups() {
         origin_ = kTimeMax;
         have_view_ = false;
         selected_ = {};
+        problem_ = {};
+        history_.clear();
+        history_pos_ = 0;
         range_valid_ = false;
         user_navigated_ = false;
         auto_fit_ = true;

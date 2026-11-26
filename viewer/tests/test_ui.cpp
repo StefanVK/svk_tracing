@@ -2654,6 +2654,115 @@ TEST_CASE("headless UI: revealing a zone shows its hidden process; reveal withou
     CHECK(draw_data_finite());
 }
 
+TEST_CASE("headless UI: back / forward through the selection history") {
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    app.show_sources_panel(false);
+    // Four threads, one zone each, far apart in time.
+    {
+        Builder b = r3_stream(5);
+        for (uint64_t i = 0; i < 4; ++i) b.track(2 + i, P::TrackKind::Thread, "t" + std::to_string(i), 2 + i);
+        for (uint64_t i = 0; i < 4; ++i) {
+            b.begin_events(2 + i);
+            b.zone(1, 0, 1, 0, int64_t(1000000 * (i + 1)), int64_t(1000000 * (i + 1) + 1000));
+            b.end_events();
+        }
+        r3_feed(app, b);
+    }
+    TraceModel& m = app.model();
+    Timeline& tl = app.timeline();
+    tl.set_auto_fit(false);
+    const Stream& s = m.stream(0);
+    ZoneRef z[4];
+    for (uint32_t i = 0; i < 4; ++i) {
+        const Track* tr = m.find_track(0, 2 + i);
+        REQUIRE(tr);
+        z[i] = m.zone_at(tr->index, int64_t(1000000 * (i + 1) + 500), 0);
+        REQUIRE(z[i].valid());
+    }
+    auto settle = [&] {
+        for (int i = 0; i < 3 || (tl.animating() && i < 400); ++i) frame(app);
+    };
+    auto in_view = [&](uint32_t i) {
+        const int64_t t = s.to_timeline(int64_t(1000000 * (i + 1) + 500));
+        return t >= tl.view_begin() && t <= tl.view_end();
+    };
+    ImGuiIO& io = ImGui::GetIO();
+    auto alt_arrow = [&](bool forward) {
+        io.AddKeyEvent(ImGuiMod_Alt, true);
+        key(app, forward ? ImGuiKey_RightArrow : ImGuiKey_LeftArrow);
+        io.AddKeyEvent(ImGuiMod_Alt, false);
+        settle();
+    };
+    auto mouse_button = [&](int button) {
+        frame(app, nullptr, button);
+        frame(app, nullptr, button, true);
+        settle();
+    };
+    tl.zoom_to(s.to_timeline(900000), s.to_timeline(4100000), false);
+    settle();
+    CHECK_FALSE(tl.can_go_back());
+    CHECK_FALSE(tl.can_go_forward());
+    tl.select(z[0], false);
+    tl.select(z[0], false);  // the same zone again: no new entry
+    tl.select(z[1], false);
+    tl.select(z[2], false);
+    CHECK(tl.history_size() == 3);
+    CHECK(tl.can_go_back());
+    CHECK_FALSE(tl.can_go_forward());
+
+    // Back (the mouse's back button, then Alt+Left) selects the previous zones again and brings them into view.
+    tl.zoom_to(s.to_timeline(3900000), s.to_timeline(4100000), false);
+    settle();
+    CHECK_FALSE(in_view(1));
+    mouse_button(3);
+    CHECK(tl.selected() == z[1]);
+    CHECK(in_view(1));
+    alt_arrow(false);
+    CHECK(tl.selected() == z[0]);
+    CHECK(in_view(0));
+    CHECK_FALSE(tl.can_go_back());
+    CHECK(tl.can_go_forward());
+    // Forward (Alt+Right, the mouse's forward button) again.
+    alt_arrow(true);
+    CHECK(tl.selected() == z[1]);
+    mouse_button(4);
+    CHECK(tl.selected() == z[2]);
+    CHECK(in_view(2));
+    CHECK_FALSE(tl.can_go_forward());
+    CHECK(tl.history_size() == 3);  // going back and forward records nothing
+
+    // Clearing the selection is not a step: back returns to the zone that was selected.
+    key(app, ImGuiKey_Escape);
+    CHECK_FALSE(tl.selected().valid());
+    alt_arrow(false);
+    CHECK(tl.selected() == z[2]);
+    alt_arrow(false);
+    CHECK(tl.selected() == z[1]);
+
+    // A new selection after going back drops the entries ahead.
+    tl.select(z[3], false);
+    CHECK_FALSE(tl.can_go_forward());
+    CHECK(tl.history_size() == 3);
+    alt_arrow(false);
+    CHECK(tl.selected() == z[1]);
+
+    // The arrow keys alone pan and do not navigate; without anything to go back to, back does nothing.
+    key(app, ImGuiKey_LeftArrow);
+    CHECK(tl.selected() == z[1]);
+    alt_arrow(false);
+    CHECK(tl.selected() == z[0]);
+    CHECK_FALSE(app.go_back_forward(false));
+    CHECK(tl.selected() == z[0]);
+
+    // A bounded history.
+    for (size_t k = 0; k < Timeline::kHistoryMax + 10; ++k) tl.select(z[k % 2 ? 3 : 2], false);
+    CHECK(tl.history_size() == Timeline::kHistoryMax);
+    CHECK(draw_data_finite());
+}
+
 TEST_CASE("headless UI: showing a flow brings both its ends into view without selecting") {
     Headless h;
     AppOptions ao;
@@ -3073,6 +3182,22 @@ TEST_CASE("headless UI: next / previous problem (E / Shift+E) selects and centre
     std::set<int> kinds;
     for (const SeverityItem& it : seen) kinds.insert(int(it.kind));
     CHECK(kinds.size() >= 2);
+    // Each one is a step in the selection history (Back / Forward), the items that are not zones too.
+    auto is_at = [&](const SeverityItem& it) {
+        if (it.kind == ItemKind::Zone) return tl.selected() == it.zone;
+        const SeverityItem cp = tl.current_problem();
+        return !tl.selected().valid() && cp.valid() && cp.kind == it.kind && cp.t_timeline == it.t_timeline;
+    };
+    for (size_t k = 1; k <= 8; ++k) {
+        REQUIRE(app.go_back_forward(false));
+        CHECK(is_at(seen[seen.size() - 1 - k]));
+    }
+    for (size_t k = 8; k-- > 0;) {
+        REQUIRE(app.go_back_forward(true));
+        CHECK(is_at(seen[seen.size() - 1 - k]));
+    }
+    CHECK_FALSE(tl.can_go_forward());
+    for (int i = 0; i < 300 && tl.animating(); ++i) frame(app);
     // Shift+E goes back to the previous one.
     press_e(true);
     CHECK(tl.current_problem().t_timeline == seen[seen.size() - 2].t_timeline);

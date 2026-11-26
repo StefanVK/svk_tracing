@@ -110,6 +110,9 @@ public:
     // Next / previous warning or error (E / Shift+E; Timeline::goto_problem): shows the Selection tab, or a note in
     // the toolbar when there is none. Returns whether one was found.
     bool goto_problem(bool forward);
+    // Back / forward through the selection history (Timeline::go_back / go_forward): shows the Selection tab.
+    // Returns whether there was an entry to go to.
+    bool go_back_forward(bool forward);
 
 private:
     struct SessionUi {
