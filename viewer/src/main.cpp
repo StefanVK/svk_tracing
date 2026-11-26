@@ -75,7 +75,7 @@ struct Options {
     bool message_window = false;  // --message-window: show the floating "Messages in view" window
     float scroll_px = -1;         // --scroll PX: scroll the track rows down by PX pixels
     // Given on the command line: override the saved settings for this run.
-    bool have_max_depth = false, have_time_axis = false;
+    bool have_max_depth = false, have_time_axis = false, have_ingest_budget = false, have_memory_budget = false;
     uint32_t max_depth = 0;
     TimeAxis time_axis = TimeAxis::Relative;
     bool settings_file = true;  // --no-settings: neither read nor write the settings file
@@ -316,6 +316,7 @@ bool parse_args(int argc, char** argv, Options& o) {
             const char* v = next(a.c_str());
             if (!v) return false;
             o.ingest_budget_ms = std::clamp(std::atof(v), 0.5, 100.0);
+            o.have_ingest_budget = true;
         } else if (a == "--memory-budget-mb") {
             const char* v = next(a.c_str());
             if (!v || !parse_budget_mib(v, o.memory_budget_bytes)) {
@@ -323,6 +324,7 @@ bool parse_args(int argc, char** argv, Options& o) {
                              static_cast<unsigned long long>(SIZE_MAX >> 20));
                 return false;
             }
+            o.have_memory_budget = true;
         } else if (a == "--mouse") {
             const char* v = next("--mouse");
             if (!v || std::sscanf(v, "%f,%f", &o.mouse_x, &o.mouse_y) != 2) {
@@ -964,6 +966,9 @@ int main(int argc, char** argv) {
         }
         if (o.have_max_depth) ts.max_depth_shown = o.max_depth;
         if (o.have_time_axis) ts.time_axis = o.time_axis;
+        // (The App applied these already, the memory budget to the byte; the settings get the same values back.)
+        if (o.have_ingest_budget) ts.ingest_budget_ms = float(o.ingest_budget_ms);
+        if (o.have_memory_budget) ts.memory_budget_mib = float(double(o.memory_budget_bytes) / 1048576.0);
         if (prefs) prefs->start(ts);
         glfwSetDropCallback(window, drop_callback);
         glfwSetWindowContentScaleCallback(window, scale_callback);

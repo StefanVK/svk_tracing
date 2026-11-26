@@ -78,6 +78,10 @@ struct TimelineSettings {
     // Not a timeline setting, but remembered with them: the machines whose producers the Sources panel lists over
     // ssh, as "ssh://[user@]host" (App::add_remote_host).
     std::vector<std::string> remote_hosts;
+    // Not timeline settings either (View > Settings, used by App): the time per frame spent ingesting, and the
+    // model's memory budget in MiB (0 = none), as applied (App::draw_dialogs), not the field while it is typed in.
+    float ingest_budget_ms = 6.0f;
+    float memory_budget_mib = 0;
 
     // (Persisted between runs by prefs.cpp: a new field needs its entry there.)
     bool operator==(const TimelineSettings&) const = default;

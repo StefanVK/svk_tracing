@@ -101,7 +101,7 @@ public:
     double max_ingest_ms() const { return max_ingest_ms_; }
     // Ingestion is paused (e.g. while the selftest measures a pure render sweep).
     void set_ingest_paused(bool p) { ingest_paused_ = p; }
-    void set_ingest_budget_ms(double ms) { opt_.ingest_budget_ms = ms; }
+    void set_ingest_budget_ms(double ms) { timeline_.settings.ingest_budget_ms = float(ms); }
     bool dialog_open() const { return dialog_.is_open(); }
     // True for sources that never finish (live connections, realtime synthetic data).
     bool is_endless_source(reader::SourceId id) const;
@@ -283,7 +283,8 @@ private:
     int pending_save_frames_ = 0;
     std::deque<std::string> log_;
     uint64_t start_ns_ = 0;
-    float memory_budget_mb_ = 0;
+    float memory_budget_mb_ = 0;          // the settings field (may be mid-edit)
+    float memory_budget_applied_mb_ = 0;  // the budget last given to the model (TimelineSettings::memory_budget_mib)
 };
 
 }  // namespace svkt::viewer

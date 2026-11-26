@@ -171,7 +171,10 @@ bool setup_fonts_and_style(float scale) {
 App::App(const AppOptions& opt) : opt_(opt), model_(ModelOptions{}), timeline_(model_) {
     start_ns_ = monotonic_ns();
     if (opt_.memory_budget_bytes) model_.set_memory_budget(opt_.memory_budget_bytes);
-    memory_budget_mb_ = float(double(opt_.memory_budget_bytes) / 1048576.0);
+    // The starting values of the settings (the settings file, read later, may change them: App::draw_dialogs).
+    timeline_.settings.ingest_budget_ms = float(opt_.ingest_budget_ms);
+    timeline_.settings.memory_budget_mib = memory_budget_mb_ = memory_budget_applied_mb_ =
+        float(double(opt_.memory_budget_bytes) / 1048576.0);
     if (opt_.discovery) {
         DiscoveryOptions d;
         d.multicast = opt_.multicast;
@@ -221,7 +224,7 @@ bool App::needs_redraw() const {
 void App::background_tick() {
     // Window minimised: keep pulling live data (so producers are not throttled) without building any UI.
     pump_sources();
-    if (!ingest_paused_) last_ingest_ = model_.ingest(IngestBudget{opt_.ingest_budget_ms, ~0ull});
+    if (!ingest_paused_) last_ingest_ = model_.ingest(IngestBudget{timeline_.settings.ingest_budget_ms, ~0ull});
     for (auto& l : model_.take_log()) log(std::move(l));
 }
 
@@ -230,7 +233,7 @@ void App::frame() {
     do_pending_save();
     pump_sources();
     if (!ingest_paused_) {
-        last_ingest_ = model_.ingest(IngestBudget{opt_.ingest_budget_ms, ~0ull});
+        last_ingest_ = model_.ingest(IngestBudget{timeline_.settings.ingest_budget_ms, ~0ull});
         max_ingest_ms_ = std::max(max_ingest_ms_, last_ingest_.ms);
         rate_bytes_ += last_ingest_.bytes;
     } else {
@@ -681,7 +684,8 @@ void App::draw_status_bar() {
         "%.0f fps (%.1f ms)  |  %u rows, %u items",
         model_.streams().size(), static_cast<unsigned long long>(live), format_count(model_.total_zones()).c_str(),
         format_count(model_.total_events()).c_str(), format_bytes(memory_usage_).c_str(),
-        memory_budget_mb_ > 0 ? (" / " + format_bytes(budget_mib_to_bytes(memory_budget_mb_))).c_str() : "",
+        model_.options().memory_budget_bytes > 0 ? (" / " + format_bytes(model_.options().memory_budget_bytes)).c_str()
+                                                 : "",
         format_bytes(uint64_t(ingest_rate_bps_)).c_str(), last_ingest_.ms, last_ingest_.pending ? " (behind)" : "",
         double(io.Framerate), io.Framerate > 0 ? 1000.0 / double(io.Framerate) : 0.0, timeline_.stats().rows_drawn,
         timeline_.stats().items);
@@ -803,6 +807,7 @@ void App::do_pending_save() {
 }
 
 void App::draw_dialogs() {
+    bool budget_editing = false;  // the memory budget field (Settings) is being edited
     if (dialog_.draw()) {
         const auto& paths = dialog_.paths();
         switch (dialog_purpose_) {
@@ -888,9 +893,9 @@ void App::draw_dialogs() {
         if (ImGui::Begin("Settings", &show_settings_,
                          ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
             Timeline& tl = timeline_;
-            float budget = float(opt_.ingest_budget_ms);
-            if (ImGui::SliderFloat("ingest budget (ms/frame)", &budget, 1.0f, 30.0f, "%.1f"))
-                opt_.ingest_budget_ms = budget;
+            float& ingest = tl.settings.ingest_budget_ms;
+            if (ImGui::SliderFloat("ingest budget (ms/frame)", &ingest, 1.0f, 30.0f, "%.1f"))
+                ingest = std::isfinite(ingest) ? std::clamp(ingest, 0.5f, 100.0f) : 6.0f;  // (Ctrl+click typing)
             ImGui::SetItemTooltip(
                 "Time per frame spent decoding incoming data. Higher catches up faster with heavy\n"
                 "live streams or large files; lower keeps the UI smoother. Ctrl+click to type a value.");
@@ -920,15 +925,13 @@ void App::draw_dialogs() {
             if (ImGui::SliderInt("max flows in view", &flows, 10, 5000))
                 tl.settings.max_flows_in_view = uint32_t(flows);
             ImGui::SetItemTooltip("With 'All flows in view' (G): draw the arrows of at most this many flows.");
-            if (ImGui::InputFloat("memory budget (MiB, 0 = none)", &memory_budget_mb_, 64, 1024, "%.0f")) {
-                // NaN and negative values become 0 (std::max returns its first argument for NaN); huge ones are
-                // clamped where the byte count still fits.
-                memory_budget_mb_ = std::min(std::max(0.0f, memory_budget_mb_), float(SIZE_MAX >> 20));
-                model_.set_memory_budget(budget_mib_to_bytes(memory_budget_mb_));
-            }
+            // Applied below once the field is left, not per keystroke: typing 2048 over 0 must not evict down to
+            // 2 MiB on the way.
+            ImGui::InputFloat("memory budget (MiB, 0 = none)", &memory_budget_mb_, 64, 1024, "%.0f");
+            budget_editing = ImGui::IsItemActive();  // the text field or a held step button (the group's active id)
             ImGui::SetItemTooltip(
                 "Upper limit for the trace data the viewer keeps in memory (current use: status bar, 'model').\n"
-                "0: no limit.");
+                "0: no limit. A typed value applies on Enter or when the field loses focus.");
             ImGui::TextDisabled(
                 "The memory budget is enforced while live sources are attached: the oldest data\n"
                 "is evicted first, at the same time on every track (the last second always stays).\n"
@@ -936,6 +939,25 @@ void App::draw_dialogs() {
                 "Important+ only. The timeline shades both ranges.");
         }
         ImGui::End();
+    }
+    // The memory budget. Values are compared with the last applied one, not with the model's bytes: a
+    // --memory-budget-mb that is no whole float of MiB must not be rounded and re-applied on the first frame.
+    float& setting = timeline_.settings.memory_budget_mib;
+    if (!(setting == memory_budget_applied_mb_)) {
+        // Changed outside the field (the settings file, read after the App was made): applied, and shown unless the
+        // user is typing.
+        setting = std::isfinite(setting) ? std::clamp(setting, 0.0f, float(SIZE_MAX >> 20)) : 0.0f;
+        memory_budget_applied_mb_ = setting;
+        if (!budget_editing) memory_budget_mb_ = setting;
+        model_.set_memory_budget(budget_mib_to_bytes(setting));
+    } else if (!budget_editing && !(memory_budget_mb_ == memory_budget_applied_mb_)) {
+        // The field is committed once it is not being edited: after Enter, Tab or a click elsewhere, a released step
+        // button, or the settings window closed or collapsed mid-edit. Escape restores the old value: no change.
+        // NaN and negative values become 0 (std::max returns its first argument for NaN); huge ones are clamped where
+        // the byte count still fits.
+        memory_budget_mb_ = std::min(std::max(0.0f, memory_budget_mb_), float(SIZE_MAX >> 20));
+        setting = memory_budget_applied_mb_ = memory_budget_mb_;
+        model_.set_memory_budget(budget_mib_to_bytes(memory_budget_mb_));
     }
 }
 

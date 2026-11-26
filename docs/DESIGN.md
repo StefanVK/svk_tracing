@@ -2336,16 +2336,23 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
 * Settings file (`prefs.cpp`): the View menu's toggles (all flows in view, flow point
   names, hide idle tracks, show empty tracks, fiber slices on threads, animate
   highlights, problems: errors only / this track only), the time axis and View > Settings' merge width, fiber-group expansion,
-  max depth, keep idle tracks and max flows (all of `TimelineSettings`) persist in
+  max depth, keep idle tracks, max flows, ingest budget and memory budget (all of `TimelineSettings`; the two
+  budgets are kept there for the App) persist in
   `%APPDATA%\svkt\viewer.ini` on Windows, `$XDG_CONFIG_HOME/svkt/viewer.ini` or
   `~/.config/svkt/viewer.ini` elsewhere: `key=value` lines, read at startup, rewritten
   (temporary file + rename) at most once a second while settings change and at exit.
   Only the fields changed in the UI are written back, so a command-line value for one
-  run (`--max-depth`, `--time-axis`) is not saved unless changed afterwards; keys this
-  version does not know are kept; malformed values are skipped, numbers clamped.
+  run (`--max-depth`, `--time-axis`, `--ingest-budget-ms`, `--memory-budget-mb`) is not saved
+  unless changed afterwards; keys this version does not know are kept; malformed values are
+  skipped, numbers clamped.
   `--screenshot` and `--selftest` neither read nor write it (reproducible output);
   `--no-settings` turns it off for an interactive run. Not persisted: window size, panel
-  layout, label column width, track filter, ingest and memory budgets.
+  layout, label column width, track filter.
+  The memory budget field is committed only when it is not being edited (Enter, Tab, a click
+  elsewhere, a released step button, the window closed): applying each keystroke would evict
+  down to 2 MiB on the way from 0 to 2048. No idle timeout: a pause mid-typing would apply a
+  half-typed value. A budget changed in the settings (the file is read after the App is made)
+  is applied the next frame and shown in the field.
 * Layout of the code: `svkt_viewer_lib` (all UI logic, no GL/GLFW, unit-tested
   headless with injected input), `svkt_viewer` (GLFW/GL3 shell). Interactive mode
   joins the discovery multicast group on 0.0.0.0:47473 (Windows Firewall may ask
