@@ -1700,8 +1700,10 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   accent colour with a shadow on the rows below, so that the band's end is easy to
   see. Beyond that share counter plots shrink to two text lines, then the band
   scrolls on its own (`band_scroll_`): the wheel over its labels (Shift/Ctrl + wheel
-  over its timeline area), a thin scrollbar at the right of the band area, a reveal of
-  a zone in it. Items out of its view are counted on a "+N pinned" badge; the badge
+  over its timeline area), its scrollbar (or the wheel over it), a reveal of a zone in
+  it. The scrollbar column right of the tracks holds two scrollbars, each beside what
+  it scrolls: the band's beside the band and the rows' below it (ImGui's own scrollbar
+  of the tracks child would span the band too, which it does not scroll). Items out of its view are counted on a "+N pinned" badge; the badge
   (and "All pinned items..." in a band label's menu) opens a list of every pin, top to
   bottom: click a name to scroll the band to it, drag it up or down to move it, a
   checkbox to unpin it. Its rows are laid

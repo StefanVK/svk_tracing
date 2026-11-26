@@ -776,16 +776,19 @@ private:
     size_t pin_left_out_ = 0;
     // The band scrolls when its items are higher than it may be (settings.pinned_band_share): its offset, the height
     // of all items, of its view, and its view's bottom on screen in the last frame (handle_input: the wheel over the
-    // band's labels scrolls it). Its bottom edge is a splitter (band_edge_state_: 1 hovered, 2 dragged), a thin
-    // scrollbar at the right of the band area appears when it scrolls.
+    // band's labels scrolls it). Its bottom edge is a splitter (band_edge_state_: 1 hovered, 2 dragged). When it
+    // scrolls, its scrollbar is in the scrollbar column right of the tracks, above the rows' (which starts below the
+    // band).
     float band_scroll_ = 0, band_content_h_ = 0, band_view_h_ = 0;
+    // The rows' scroll and its maximum in the last frame (their scrollbar, drawn before the tracks child).
+    float rows_scroll_ = 0, rows_scroll_max_ = 0;
     float pending_scroll_ = -1;  // scroll_tracks_to (-1: none)
     float sticky_h_ = 0;         // sticky_header_height
     float band_y0_screen_ = 0, band_y1_screen_ = -1e9f;
     int band_edge_state_ = 0;
     bool band_bar_active_ = false;
-    bool band_ui_hot_ = false;  // the mouse is on the band's edge or scrollbar (no zone hover, no pan / range drag)
-    float band_bar_grab_ = 0;
+    // The band's edge is hovered or dragged, or its scrollbar dragged: no zone hover, no pan / range drag.
+    bool band_ui_hot_ = false;
     void scroll_band_to_pin(size_t pin);  // its first item at the top of the band's view
     void build_band();
     void mark_band_groups(uint32_t stream, GroupState& g);  // FiberGroup::layout_band from the pins

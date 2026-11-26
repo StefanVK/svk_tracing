@@ -208,13 +208,50 @@ void Timeline::draw(const ImVec2& size) {
     draw_divider(wdl, p0.y, p0.y + ruler_h + ov_h, std::max(corner_split, label_split_state_));
 
     // ---- tracks (scrolling child) ----
-    ImGui::SetCursorScreenPos(ImVec2(p0.x, p0.y + ruler_h + ov_h));
+    const float child_y0 = p0.y + ruler_h + ov_h;
     const float child_h = std::max(10.0f, size.y - ruler_h - ov_h);
+    // The scrollbars, in a column right of the child (not ImGui's own, which would span the band too): the pinned
+    // band's beside the band (while it scrolls), the rows' below it, each beside what it scrolls. Like ImGui's own
+    // they use the last frame's sizes, and they take effect in this frame (the band before it is laid out, the rows
+    // through the child's scroll). The wheel over the column scrolls what is beside it.
+    const float bars_x0 = p0.x + size.x - scrollbar, bars_x1 = p0.x + size.x;
+    {
+        const ImGuiIO& io = ImGui::GetIO();
+        const ImVec2 mp = io.MousePos;
+        const float rows_y0 = child_y0 + pin_h_, rows_y1 = child_y0 + child_h;
+        const bool band_scrolls = pin_h_ > 0 && band_content_h_ > band_view_h_ + 0.5f;
+        const float band_range = band_content_h_ - band_view_h_;
+        band_bar_active_ = false;
+        if (band_scrolls) {
+            ImS64 v = ImS64(band_scroll_);
+            const ImS64 v0 = v;
+            band_bar_active_ = ImGui::ScrollbarEx(ImRect(bars_x0, child_y0, bars_x1, child_y0 + band_view_h_),
+                                                  ImGui::GetID("##band_bar"), ImGuiAxis_Y, &v, ImS64(band_view_h_),
+                                                  ImS64(band_content_h_), ImDrawFlags_RoundCornersNone);
+            if (v != v0) band_scroll_ = std::clamp(float(v), 0.0f, band_range);
+        }
+        float rows_to = -1;  // new scroll of the rows (-1: unchanged)
+        if (rows_y1 - rows_y0 >= 1) {
+            const float view = rows_y1 - rows_y0;
+            ImS64 v = ImS64(rows_scroll_);
+            const ImS64 v0 = v;
+            ImGui::ScrollbarEx(ImRect(bars_x0, rows_y0, bars_x1, rows_y1), ImGui::GetID("##rows_bar"), ImGuiAxis_Y, &v,
+                               ImS64(view), ImS64(view + rows_scroll_max_), ImDrawFlags_RoundCornersNone);
+            if (v != v0) rows_to = float(v);
+        }
+        if (io.MouseWheel != 0.0f && ImGui::IsWindowHovered() && mp.x >= bars_x0 && mp.x < bars_x1 &&
+            mp.y >= child_y0 && mp.y < rows_y1) {
+            const float step = io.MouseWheel * lane_h_ * 3.0f;
+            if (mp.y >= rows_y0) rows_to = std::clamp(rows_scroll_ - step, 0.0f, rows_scroll_max_);
+            else if (band_scrolls) band_scroll_ = std::clamp(band_scroll_ - step, 0.0f, band_range);
+        }
+        if (rows_to >= 0) ImGui::SetNextWindowScroll(ImVec2(-1.0f, rows_to));
+    }
+    ImGui::SetCursorScreenPos(ImVec2(p0.x, child_y0));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 0));
-    ImGui::BeginChild(
-        "##tracks", ImVec2(size.x, child_h), ImGuiChildFlags_None,
-        ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_AlwaysVerticalScrollbar | ImGuiWindowFlags_NoNavInputs);
+    ImGui::BeginChild("##tracks", ImVec2(bars_x0 - p0.x, child_h), ImGuiChildFlags_None,
+                      ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoNavInputs);
     // No padding or spacing for the child itself (taken by BeginChild / EndChild); the default style inside, so that
     // menus and tooltips opened from the rows get their usual padding (items here are placed explicitly).
     ImGui::PopStyleVar(2);
@@ -440,15 +477,11 @@ void Timeline::draw(const ImVec2& size) {
     // label buttons it overlaps do not react. While it is dragged nothing else in the timeline is hovered.
     const int tracks_split = label_splitter("##label_split", wpos.x, band_y0, child_h);
     label_split_state_ = std::max(corner_split, tracks_split);
-    // The pinned band's bottom edge (a splitter: drag to resize the band, double-click for the default height) and,
-    // when the band scrolls, its scrollbar at the right of the band area. Also before the row labels.
+    // The pinned band's bottom edge (a splitter: drag to resize the band, double-click for the default height). Also
+    // before the row labels.
     band_edge_state_ = 0;
     band_y0_screen_ = band_y0;
     band_y1_screen_ = pin_h_ > 0 ? clip_y0 - kBandEdge : -1e9f;
-    bool band_bar_hovered = false;
-    float bar_thumb_y = 0, bar_thumb_h = 0, bar_scroll = band_scroll_;
-    const float bar_w = std::round(fs * 0.55f), bar_x0 = area_x1 - bar_w - 1;
-    const bool band_scrolls = pin_h_ > 0 && band_content_h_ > band_view_h_ + 0.5f;
     if (pin_h_ > 0) {
         const float ey0 = clip_y0 - kBandEdge - 2, ey1 = clip_y0 + 3;
         ImGui::SetCursorScreenPos(ImVec2(wpos.x, ey0));
@@ -470,25 +503,8 @@ void Timeline::draw(const ImVec2& size) {
                 "Pinned band: drag its edge to make it higher or lower, double-click for the default height.\n"
                 "It scrolls when its items need more room (wheel over its labels, or its scrollbar).");
     }
-    if (band_scrolls) {
-        const float range = band_content_h_ - band_view_h_;
-        bar_thumb_h = std::max(fs, band_view_h_ * band_view_h_ / band_content_h_);
-        bar_thumb_y = band_y0 + (band_view_h_ - bar_thumb_h) * band_scroll_ / range;
-        ImGui::SetCursorScreenPos(ImVec2(bar_x0, band_y0));
-        ImGui::InvisibleButton("##band_bar", ImVec2(bar_w, band_view_h_));
-        const float my = ImGui::GetIO().MousePos.y;
-        if (ImGui::IsItemActivated())  // grabbed at the thumb: keep that point under the mouse; else centre it there
-            band_bar_grab_ =
-                my >= bar_thumb_y && my < bar_thumb_y + bar_thumb_h ? my - bar_thumb_y : bar_thumb_h * 0.5f;
-        band_bar_active_ = ImGui::IsItemActive();
-        band_bar_hovered = ImGui::IsItemHovered() || band_bar_active_;
-        if (band_bar_active_)  // (applied after this frame: its band is laid out for the offset it began with)
-            bar_scroll = std::clamp(
-                (my - band_bar_grab_ - band_y0) / std::max(1.0f, band_view_h_ - bar_thumb_h) * range, 0.0f, range);
-    } else {
-        band_bar_active_ = false;
-    }
-    band_ui_hot_ = band_edge_state_ != 0 || band_bar_hovered;
+    // (Also while the band's scrollbar is dragged and the mouse wanders into the timeline.)
+    band_ui_hot_ = band_edge_state_ != 0 || band_bar_active_;
     const bool child_hovered = ImGui::IsWindowHovered() && corner_split < 2 && tracks_split < 2;
     mouse_x_ = ImGui::GetIO().MousePos.x;
     mouse_y_ = ImGui::GetIO().MousePos.y;
@@ -723,17 +739,6 @@ void Timeline::draw(const ImVec2& size) {
         dl->AddRectFilledMultiColor(ImVec2(wpos.x, clip_y0), ImVec2(wpos.x + size.x, clip_y0 + 7), dark, dark, clear,
                                     clear);
     }
-    if (band_scrolls) {
-        // The band's scrollbar (over everything drawn in the band).
-        const float by_end = band_y0 + band_view_h_;
-        dl->AddRectFilled(ImVec2(bar_x0, band_y0), ImVec2(bar_x0 + bar_w, by_end), IM_COL32(20, 22, 28, 200),
-                          bar_w * 0.5f);
-        const ImU32 thumb = band_bar_active_   ? IM_COL32(200, 205, 215, 255)
-                            : band_bar_hovered ? IM_COL32(160, 165, 178, 255)
-                                               : IM_COL32(110, 114, 126, 230);
-        dl->AddRectFilled(ImVec2(bar_x0 + 1, bar_thumb_y), ImVec2(bar_x0 + bar_w - 1, bar_thumb_y + bar_thumb_h), thumb,
-                          bar_w * 0.5f);
-    }
 
     if (rows_.empty()) {
         const char* msg = m_.streams().empty()
@@ -745,17 +750,25 @@ void Timeline::draw(const ImVec2& size) {
     draw_divider(dl, band_y0, clip_y1, label_split_state_);
 
     // (The band too: wheel zoom, dragging and range selection work over the pinned plots as over the rows.)
-    if (band_bar_active_) band_scroll_ = bar_scroll;
     handle_input(ImVec2(area_x0_, band_y0), ImVec2(area_x1, clip_y1), child_hovered);
 
     // (Scrolled content: the band, then the rows; at least down to the view, which the scroll anchoring may have left
     // past the end of the rows.)
     ImGui::SetCursorPos(ImVec2(0, std::max(content_h_, scroll + view_h) + pin_h_));
     ImGui::Dummy(ImVec2(1, 1));
+    rows_scroll_ = ImGui::GetScrollY();  // (for the rows' scrollbar in the next frame)
+    rows_scroll_max_ = ImGui::GetScrollMaxY();
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 0));
     ImGui::EndChild();
     ImGui::PopStyleVar(2);
+    // The band's bottom edge goes on across the scrollbar column, between the band's scrollbar and the rows'.
+    if (pin_h_ > 0) {
+        const float ey1 = child_y0 + pin_h_, ey0 = ey1 - kBandEdge;
+        const uint32_t edge_rgb = band_edge_state_ ? mix_rgb(kBandEdgeRgb, 0xffffff, 0.45f) : kBandEdgeRgb;
+        wdl->AddRectFilled(ImVec2(bars_x0, ey0), ImVec2(bars_x1, ey1), IM_COL32(12, 13, 17, 255));
+        wdl->AddRectFilled(ImVec2(bars_x0, ey0 + 1), ImVec2(bars_x1, ey1 - 1), col32(edge_rgb));
+    }
 
     draw_pinned_list();
 

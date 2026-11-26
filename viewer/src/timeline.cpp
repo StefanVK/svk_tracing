@@ -2170,7 +2170,8 @@ void Timeline::handle_input(const ImVec2& amin, const ImVec2& amax, bool hovered
     const bool in_labels = hovered && mp.x < amin.x && mp.y >= amin.y && mp.y < amax.y;
 
     // Wheel: zoom around the cursor; Shift/Ctrl+wheel or wheel over the labels scrolls vertically: the pinned band
-    // on its own while the mouse is over it and it scrolls (also the wheel over its scrollbar), else the rows.
+    // on its own while the mouse is over it and it scrolls, else the rows. (The wheel over the scrollbars, right of
+    // the child: draw.)
     const bool over_band = mp.y >= band_y0_screen_ && mp.y < band_y1_screen_;
     if ((in_area || in_labels) && io.MouseWheel != 0.0f) {
         if (over_band && band_content_h_ > band_view_h_ &&
