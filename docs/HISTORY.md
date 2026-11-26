@@ -693,6 +693,25 @@ the settings; the ingest and memory budgets were the two View > Settings values 
   file test covers the two keys and their clamping. Windows `svkt_viewer_tests` 67/67, warning-clean; Docker g++ 13
   `-R viewer` 4/4, warning-clean.
 
+### 2026-11-26: viewer: thread groups (threads of one name under a collapsible header)
+
+Requested: the 32 threads of a thread pool, all with the same name, should be grouped so that one click
+collapses them all, each keeping its own track. DESIGN 4 "Thread groups".
+- `build_layout`: thread tracks of one name (two or more in a process, outside the arranged section and the pinned
+  band) sit under a `RowType::ThreadGroup` header at the place of the first of them; expanded, the threads follow
+  it (labels indented, with the OS thread id); collapsed, only the header row, on which the threads' geometry sits
+  (flows and marks end there, as for a collapsed process). Per process and name
+  (`GroupState::thread_group_closed`); expanded at first. With "Hide idle tracks" idle threads are left out of the
+  group and the header goes only with the last of them; hidden names hide the whole group; pinning the name takes
+  them to the band (no group left).
+- The header's strip: how many of the threads are busy (a zone, or a merged run, at depth 0, or an open zone at
+  depth 0) per pixel column, scaled to the group's size, in the colour of a warning / error where one is at depth
+  0; its tooltip "n of N busy". Label: name, `xN`, the threads' warning / error chips; click or a click on the strip
+  toggles; menu: collapse / expand the group, all groups of the process (also in the process menu), each thread's
+  own collapse, pin the name, hide the name. Revealing a zone of a collapsed group expands it.
+- `SynthOptions::pool_names` (on for `--synth`): the worker threads share the name "worker"; screenshot option
+  `--collapse-group NAME`. Test: "threads of one name are grouped under a header that collapses them all".
+
 ### 2026-11-24: end-of-day review of the day's commits (b4a97ed..373344c)
 
 Requested: review the day's commits and rework what needs it. Read: the net source diff since 632604d
