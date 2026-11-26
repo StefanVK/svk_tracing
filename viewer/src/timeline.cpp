@@ -121,6 +121,51 @@ bool Timeline::fiber_group_open(const GroupState& g, const GroupState::FiberGrou
     return fg.peak <= settings.fiber_group_auto_open;
 }
 
+// ---- Thread groups ----
+std::vector<Timeline::ThreadGroupInfo> Timeline::thread_groups(uint32_t si) const {
+    std::vector<ThreadGroupInfo> out;
+    if (si >= groups_.size()) return out;
+    const GroupState& g = groups_[si];
+    const bool current = g.layout_gen == layout_gen_;
+    for (const GroupState::ThreadGroup& tg : g.thread_groups)
+        out.push_back(ThreadGroupInfo{tg.name, static_cast<uint32_t>(tg.members.size()), current ? tg.shown : 0,
+                                      thread_group_open(si, tg.name), current && tg.laid_out, tg.y});
+    return out;
+}
+
+bool Timeline::thread_group_open(uint32_t si, std::string_view name) const {
+    return si >= groups_.size() || !groups_[si].thread_group_closed.contains(name);
+}
+
+void Timeline::set_thread_group_open(uint32_t si, std::string_view name, bool open) {
+    if (si >= groups_.size()) return;
+    auto& closed = groups_[si].thread_group_closed;
+    if (open) {
+        if (auto it = closed.find(name); it != closed.end()) closed.erase(it);
+    } else {
+        closed.emplace(name);
+    }
+    layout_dirty_ = true;
+}
+
+void Timeline::set_thread_groups_open(uint32_t si, bool open) {
+    if (si >= groups_.size()) return;
+    for (const GroupState::ThreadGroup& tg : groups_[si].thread_groups) set_thread_group_open(si, tg.name, open);
+}
+
+bool Timeline::expand_thread_group_of(uint32_t ti) {
+    if (ti >= m_.tracks().size() || is_arranged(ti) || (ti < track_band_.size() && track_band_[ti])) return false;
+    const Track& t = m_.track(ti);
+    if (t.is_fiber() || t.stream >= groups_.size()) return false;
+    auto& closed = groups_[t.stream].thread_group_closed;
+    auto it = closed.find(std::string_view(t.name));
+    if (it == closed.end()) return false;
+    closed.erase(it);
+    layout_dirty_ = true;
+    return true;
+}
+// ---- end thread groups ----
+
 // ---------------------------------------------------------------------------------------------------------------
 // Track filter
 // ---------------------------------------------------------------------------------------------------------------
@@ -1604,6 +1649,14 @@ Timeline::ScrollAnchor Timeline::row_anchor(const Row& r) const {
             a.y = fg->y;
             return a;
         }
+        case RowType::ThreadGroup: {  // (by its name: groups are re-numbered)
+            if (r.stream >= groups_.size() || r.track >= groups_[r.stream].thread_groups.size()) return {};
+            a.kind = ScrollAnchor::Kind::Row;
+            a.type = r.type;
+            a.id = std::hash<std::string>{}(groups_[r.stream].thread_groups[r.track].name);
+            a.y = r.y;
+            return a;
+        }
         case RowType::Gap: return {};
         default:  // (arranged section header, frame sets, fibers / counter headers, counter plots)
             a.kind = ScrollAnchor::Kind::Row;
@@ -1802,12 +1855,13 @@ void Timeline::build_layout() {
         l0 = sat_sub(start_, off);
         l1 = sat_sub(view_end(), off);
     };
-    // use: what of the track is in view (hide_idle_tracks), else null (everything is laid out).
-    auto add_track = [&](uint32_t si, uint32_t ti, bool arranged, const ViewUse* use) {
+    // use: what of the track is in view (hide_idle_tracks), else null (everything is laid out). tag: the header's
+    // Row::lane (0, 1 in the arranged section, kGroupLane in a thread group).
+    auto add_track = [&](uint32_t si, uint32_t ti, int32_t tag, const ViewUse* use) {
         const Track& t = m_.track(ti);
         TrackGeom& tg = geom_[ti];
         tg.frame = layout_gen_;
-        rows_.push_back(Row{RowType::TrackHeader, y, header_h_, si, ti, arranged ? 1 : 0, 0});
+        rows_.push_back(Row{RowType::TrackHeader, y, header_h_, si, ti, tag, 0});
         tg.header_y = y + header_h_ * 0.5f;
         y += header_h_;
         tg.lanes_y = y;
@@ -1855,7 +1909,7 @@ void Timeline::build_layout() {
                 use = linger_use(ti, view_use(m_.track(ti), l0, l1));
                 keep_selection_row(ti, m_.track(ti), use);
             }
-            add_track(si, ti, true, idle ? &use : nullptr);
+            add_track(si, ti, 1, idle ? &use : nullptr);
         }
         if (rows_.size() > hdr) y += gap * 2;
         // Focus: the arranged section alone (unless none of its tracks is shown). The processes keep their previous
@@ -1880,6 +1934,7 @@ void Timeline::build_layout() {
         g.layout_fibers_collapsed = false;
         g.row_y.clear();
         g.idle_tracks = 0;
+        for (GroupState::ThreadGroup& tg : g.thread_groups) tg.laid_out = false;
         if (g.collapsed) {
             for (uint32_t ti : g.thread_tracks) track_relevant_[ti] = 1;  // (its fibers: by group)
             // Every track of the group sits on the process header (geom_of derives it).
@@ -1896,34 +1951,110 @@ void Timeline::build_layout() {
         // Thread (and custom) tracks, except those in the arranged section or the pinned band. Idle ones
         // (hide_idle_tracks) are left out, except the selection's track; tracks without any data follow
         // show_empty_tracks.
-        for (uint32_t ti : g.thread_tracks) {
-            const Track& t = m_.track(ti);
-            if (t.is_fiber() || is_arranged(ti) || track_band_[ti]) continue;
-            const bool has_data = track_has_data(t);
-            const bool filtered = track_filtered(ti);
-            if (!settings.show_empty_tracks && !has_data) {
-                geom_[ti].frame = 0;
-                continue;
+        // Thread groups: threads of one name, two or more of them here, sit together under a header row at the place
+        // of the first of them (the group stays while some of them go idle: its header goes only with the last).
+        std::vector<uint32_t> cand;      // threads to lay out, in the process's order
+        std::vector<uint32_t> group_of;  // per candidate: its thread group, or kNone
+        std::vector<GroupState::ThreadGroup> tgroups;
+        {
+            std::unordered_map<std::string_view, uint32_t> by_name;  // (into the tracks' names, during this loop)
+            for (uint32_t ti : g.thread_tracks) {
+                const Track& t = m_.track(ti);
+                if (t.is_fiber() || is_arranged(ti) || track_band_[ti]) continue;
+                if (!settings.show_empty_tracks && !track_has_data(t)) {
+                    geom_[ti].frame = 0;
+                    continue;
+                }
+                cand.push_back(ti);
+                uint32_t gi = kNone;
+                if (!t.name.empty()) {
+                    auto [it, added] = by_name.try_emplace(std::string_view(t.name), uint32_t(tgroups.size()));
+                    if (added) tgroups.emplace_back().name = t.name;
+                    gi = it->second;
+                    tgroups[gi].members.push_back(ti);
+                }
+                group_of.push_back(gi);
             }
+            // A name of one thread is no group.
+            std::vector<uint32_t> renum(tgroups.size(), kNone);
+            uint32_t n = 0;
+            for (uint32_t i = 0; i < tgroups.size(); ++i)
+                if (tgroups[i].members.size() >= 2) {
+                    renum[i] = n;
+                    if (n != i) tgroups[n] = std::move(tgroups[i]);
+                    ++n;
+                }
+            tgroups.resize(n);
+            for (uint32_t& gi : group_of)
+                if (gi != kNone) gi = renum[gi];
+        }
+        // Whether a thread is laid out (else it is idle or hidden by the filter); its use of the view in `use`.
+        auto shown = [&](uint32_t ti, ViewUse& use) {
+            const Track& t = m_.track(ti);
+            const bool filtered = track_filtered(ti);
             // (The selection's track stays, with the row of the selected zone: keep_selection_row.) Hidden tracks
             // are checked for use too: filter_relevance tells whether showing them would add a row.
-            ViewUse use;
             if (idle) {
                 use = linger_use(ti, view_use(t, l0, l1));  // (the selection's row does not linger)
                 keep_selection_row(ti, t, use);
-                if (!use.any() && has_data && ti != selected_.track) {
+                if (!use.any() && track_has_data(t) && ti != selected_.track) {
                     geom_[ti].frame = 0;
                     if (!filtered) ++g.idle_tracks;
-                    continue;
+                    return false;
                 }
             }
             track_relevant_[ti] = 1;
             if (filtered) {
                 geom_[ti].frame = 0;
+                return false;
+            }
+            return true;
+        };
+        std::vector<uint8_t> group_done(tgroups.size(), 0);
+        std::vector<uint32_t> members;
+        std::vector<ViewUse> uses;
+        for (size_t c = 0; c < cand.size(); ++c) {
+            const uint32_t ti = cand[c], gi = group_of[c];
+            if (gi == kNone) {
+                ViewUse use;
+                if (shown(ti, use)) add_track(si, ti, 0, idle ? &use : nullptr);
                 continue;
             }
-            add_track(si, ti, false, idle ? &use : nullptr);
+            if (group_done[gi]) continue;
+            group_done[gi] = 1;
+            GroupState::ThreadGroup& tg = tgroups[gi];
+            members.clear();
+            uses.clear();
+            for (uint32_t mi : tg.members) {
+                ViewUse use;
+                if (!shown(mi, use)) continue;
+                members.push_back(mi);
+                uses.push_back(use);
+            }
+            tg.shown = static_cast<uint32_t>(members.size());
+            tg.open = thread_group_open(si, tg.name);
+            if (members.empty()) continue;  // (all idle or hidden)
+            tg.laid_out = true;
+            tg.y = y;
+            rows_.push_back(Row{RowType::ThreadGroup, y, lane_h_, si, gi, 0, 0});
+            y += lane_h_;
+            if (tg.open) {
+                for (size_t k = 0; k < members.size(); ++k)
+                    add_track(si, members[k], kGroupLane, idle ? &uses[k] : nullptr);
+                continue;
+            }
+            // Collapsed: its threads sit on the header row (flows, marks), as in a collapsed process.
+            for (uint32_t mi : members) {
+                TrackGeom& mg = geom_[mi];
+                mg.frame = layout_gen_;
+                mg.header_y = mg.lanes_y = tg.y + lane_h_ * 0.5f;
+                mg.lanes = mg.overflow = 0;
+                mg.collapsed = true;
+            }
+            rows_.push_back(Row{RowType::Gap, y, 3, si, 0, 0, 0});
+            y += 3;
         }
+        g.thread_groups = std::move(tgroups);
         // Fibers: a header row per group (alive-count strip), then the packed rows of the expanded groups (arranged
         // fibers leave a gap in their row). Groups hidden by the filter are left out, and the whole section when
         // all are.
@@ -2254,6 +2385,13 @@ void Timeline::handle_input(const ImVec2& amin, const ImVec2& amax, bool hovered
                     const GroupState::FiberGroup& fg = g.fiber_groups[hover_.index];
                     g.fiber_group_open[fg.key] = !fg.layout_open;
                     layout_dirty_ = true;
+                    break;
+                }
+                case Hover::Kind::ThreadGroup: {  // (its strip, as its label)
+                    if (hover_.stream >= groups_.size() || hover_.index >= groups_[hover_.stream].thread_groups.size())
+                        break;
+                    const std::string name = groups_[hover_.stream].thread_groups[hover_.index].name;
+                    set_thread_group_open(hover_.stream, name, !thread_group_open(hover_.stream, name));
                     break;
                 }
                 case Hover::Kind::None: selected_ = {}; break;

@@ -2,7 +2,7 @@
 //
 // One shared time axis (the model's timeline = consumer monotonic ns). Process groups (streams) are stacked
 // vertically and contain, in order: frame-set rows, thread tracks (one row per nesting depth, overflow rows, open
-// zones), fibers (grouped by coroutine function / name; each group is a header row with an "alive fibers" strip and,
+// zones; threads of one name grouped under a collapsible header), fibers (grouped by coroutine function / name; each group is a header row with an "alive fibers" strip and,
 // expanded, its fibers packed into rows by interval colouring of their lifetimes, as many rows as needed) and counter
 // plots.
 //
@@ -98,15 +98,16 @@ struct Hover {
         Shading,
         ProcessHeader,
         TrackLabel,
-        FiberGroup
+        FiberGroup,
+        ThreadGroup
     };
     Kind kind = Kind::None;
     reader::ZoneRef ref;  // Zone
     reader::Zone zone;    // copy of the hovered zone (Zone) or the first zone of a run (Merged)
     uint32_t stream = reader::kNone;
     uint32_t track = reader::kNone;
-    uint32_t index = 0;                       // frame set / counter / fiber group index
-    uint64_t count = 0;                       // Merged / clusters; FiberGroup: fibers alive at t0
+    uint32_t index = 0;                       // frame set / counter / fiber group / thread group index
+    uint64_t count = 0;                       // Merged / clusters; FiberGroup: fibers alive at t0; ThreadGroup: busy
     int64_t t0 = 0, t1 = 0;                   // timeline extent of the hovered item
     double v_min = 0, v_max = 0, v_last = 0;  // Counter
     reader::Instant instant;                  // Instant
@@ -445,6 +446,27 @@ public:
     std::string track_label(uint32_t track) const;
     static constexpr size_t kMaxLabelBytes = 256;
 
+    // ---- thread groups (DESIGN 4 "Thread groups") ----
+    // Thread (and custom) tracks of one name, two or more in a process (a thread pool's workers), are grouped under a
+    // header row at the place of the first of them: its strip shows how many of them are busy (a zone at depth 0)
+    // over time; expanded, the threads follow it, each with its own rows; collapsed, only the header (flows and marks
+    // of its threads end there). Expanded at first; the state is per process and name. Threads in the arranged
+    // section or the pinned band are not in their group; hidden names hide the whole group. Revealing a zone of a
+    // grouped thread expands its group.
+    struct ThreadGroupInfo {
+        std::string name;
+        uint32_t threads = 0;  // in the group (as of the last layout)
+        uint32_t shown = 0;    // laid out (not idle) in the last layout
+        bool open = true;
+        bool laid_out = false;  // the header row was laid out in the last layout
+        float y = 0;            // its content y (scroll_tracks_to / tracks_view_top: screen y = top + y - scroll)
+    };
+    std::vector<ThreadGroupInfo> thread_groups(uint32_t stream) const;
+    bool thread_group_open(uint32_t stream, std::string_view name) const;
+    void set_thread_group_open(uint32_t stream, std::string_view name, bool open);
+    // Every group of the process (as of the last layout).
+    void set_thread_groups_open(uint32_t stream, bool open);
+
     // ---- track filter (DESIGN 4 "Track filter") ----
     // Thread (and custom) tracks are hidden by name (their track_label; one name covers every track of that name in
     // every process), fibers by fiber group key (the group they are shown in). Names stay hidden for tracks that
@@ -529,6 +551,18 @@ private:
         std::vector<FiberGroup> fiber_groups;
         // Expanded / collapsed by the user, per group key (groups without an entry follow fiber_group_auto_open).
         std::unordered_map<std::string, bool> fiber_group_open;
+        // Thread groups (threads of one name) of the last build_layout(), in layout order; the names of those the
+        // user collapsed (the others are expanded).
+        struct ThreadGroup {
+            std::string name;
+            std::vector<uint32_t> members;  // thread tracks, in the process's order (idle ones too)
+            uint32_t shown = 0;             // members laid out
+            bool open = true;
+            bool laid_out = false;  // its header row is laid out (some member is not idle)
+            float y = 0;            // content y of its header row
+        };
+        std::vector<ThreadGroup> thread_groups;
+        std::set<std::string, std::less<>> thread_group_closed;
         // Layout of the last build_layout() (fiber geometry is derived on demand, see geom_of).
         uint32_t layout_gen = 0;
         bool layout_collapsed = false, layout_fibers_collapsed = false;
@@ -561,6 +595,7 @@ private:
         FiberHeader,
         FiberGroup,
         FiberRow,
+        ThreadGroup,
         CounterHeader,
         Counter,
         Gap
@@ -569,13 +604,15 @@ private:
         RowType type;
         float y, h;
         uint32_t stream;
-        uint32_t track;  // track index (TrackHeader / Lanes / Lane), fiber group / row index, set/counter index
+        uint32_t track;  // track index (TrackHeader / Lanes / Lane), fiber group / row index, thread group index,
+                         // set/counter index
         int32_t lane;    // Lane: depth lane (>=0) or overflow (-1 - i); Lanes: number of depth lanes;
-                         // TrackHeader: 1 in the arranged section; kBandLane: in the pinned band (TrackHeader,
-                         // FiberGroup, FiberRow, Counter)
+                         // TrackHeader: 1 in the arranged section, kGroupLane in a thread group; kBandLane: in the
+                         // pinned band (TrackHeader, FiberGroup, FiberRow, Counter)
         uint32_t count;  // Lanes: depth lanes + overflow rows; in the band: index of its pin in pins_
     };
     static constexpr int32_t kBandLane = 2;
+    static constexpr int32_t kGroupLane = 3;
 
     void ensure_groups();
     void update_origin();
@@ -640,6 +677,8 @@ private:
     // Expands the fiber group (and the fibers section) holding fiber track ti, or requests a re-pack if the fiber is
     // not packed yet; true if the layout must be rebuilt (then call it again).
     bool expand_fiber_group_of(uint32_t ti);
+    // Expands the collapsed thread group holding thread track ti; true if the layout must be rebuilt.
+    bool expand_thread_group_of(uint32_t ti);
     // Full name of a fiber: its track name, or the name of its first depth-0 zone when the track name is a cut-off
     // prefix of it (producers store at most 47 bytes of a fiber name; coroutine wrappers name the lifetime zone the
     // same, in full). Only an empty name or one of at least 44 bytes counts as cut off (47 less a UTF-8 character cut
@@ -672,6 +711,7 @@ private:
     void draw_open_zones(ImDrawList* dl, uint32_t track, int depth, float y);
     void draw_fiber_row(ImDrawList* dl, const Row& r, float y);
     void draw_fiber_group(ImDrawList* dl, const Row& r, float y);
+    void draw_thread_group(ImDrawList* dl, const Row& r, float y);
     void draw_counter(ImDrawList* dl, const Row& r, float y);
     void draw_track_shading(ImDrawList* dl, uint32_t track, float y0, float y1);
     // The memory budget's horizons of stream `s` over the rows [y0, y1) (labels in the top header_h_ if `labels`).

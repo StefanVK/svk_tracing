@@ -325,6 +325,7 @@ void Timeline::draw(const ImVec2& size) {
                 build_layout();
             }
             for (int k = 0; k < 2 && expand_fiber_group_of(track); ++k) build_layout();
+            if (expand_thread_group_of(track)) build_layout();
         };
         show_track(rt);
         if (reveal_also_.valid()) show_track(reveal_also_.track);
@@ -563,12 +564,13 @@ void Timeline::draw(const ImVec2& size) {
         if ((r.type == RowType::TrackHeader || r.type == RowType::Lanes) &&
             (shade_tracks.empty() || shade_tracks.back() != r.track))
             shade_tracks.push_back(r.track);
-        // Rows of a stream outside its track blocks (fiber groups, counters, frame sets): the memory budget's
-        // horizons are the stream's.
+        // Rows of a stream outside its track blocks (fiber groups, thread groups, counters, frame sets): the memory
+        // budget's horizons are the stream's.
         switch (r.type) {
             case RowType::FiberHeader:
             case RowType::FiberGroup:
             case RowType::FiberRow:
+            case RowType::ThreadGroup:
             case RowType::CounterHeader:
             case RowType::Counter:
             case RowType::FrameSet:
@@ -1277,6 +1279,11 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
                     for (uint32_t ti : s.tracks()) track_collapsed_[ti] = 0;
                     layout_dirty_ = true;
                 }
+                if (!g.thread_groups.empty()) {
+                    if (ImGui::MenuItem("Collapse all thread groups")) set_thread_groups_open(r.stream, false);
+                    ImGui::SetItemTooltip("Threads of one name (a thread pool) are grouped under a header.");
+                    if (ImGui::MenuItem("Expand all thread groups")) set_thread_groups_open(r.stream, true);
+                }
                 if (ImGui::MenuItem("Move up")) move_stream(r.stream, -1);
                 if (ImGui::MenuItem("Move down")) move_stream(r.stream, +1);
                 if (ImGui::MenuItem("Hide")) g.visible = false;
@@ -1313,7 +1320,104 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
             }
             break;
         }
+        case RowType::ThreadGroup: {
+            if (r.track >= g.thread_groups.size()) break;
+            const GroupState::ThreadGroup& tg = g.thread_groups[r.track];
+            const std::string name = tg.name;  // (the menu's actions must not invalidate what is shown)
+            const bool was_open = tg.open;
+            const size_t n = tg.members.size();
+            ProblemCounts pc;
+            for (uint32_t mi : tg.members) {
+                pc.warnings += m_.track(mi).warning_count();
+                pc.errors += m_.track(mi).error_count();
+            }
+            draw_arrow_icon(dl, x0 + fs * 0.7f, y + r.h * 0.5f, fs * 0.55f, was_open, kDimText);
+            const float name_x = fs * 1.5f + track_icon_advance();
+            draw_track_icon(dl, x0 + fs * 1.5f, ty, TrackIcon::Thread, kDimText);
+            char cnt[32];
+            std::snprintf(cnt, sizeof(cnt), "x%zu", n);
+            const float cw = ImGui::CalcTextSize(cnt).x;
+            const float chips_w = draw_problem_chips(nullptr, 0, 0, pc);
+            const float used = chips_w > 0 ? chips_w + 6 : 0;
+            const std::string_view shown_name = fit_text(name, w);
+            text_at(dl, x0 + name_x, ty, kTextCol, shown_name);
+            const float nw = ImGui::CalcTextSize(shown_name.data(), shown_name.data() + shown_name.size()).x;
+            const float room = w - 6 - name_x - nw - 6;  // right of the name
+            if (chips_w > 0) {
+                if (chips_w > room)
+                    dl->AddRectFilled(ImVec2(x0 + w - 10 - chips_w, y + 1), ImVec2(x0 + w - 2, y + r.h - 1),
+                                      IM_COL32(32, 33, 40, 235), 3.0f);
+                draw_problem_chips(dl, x0 + w - 6, ty, pc);
+            }
+            if (used + cw + 6 < room) text_at(dl, x0 + w - 6 - used - cw, ty, kDimText, cnt);
+            ImGui::PushID(static_cast<int>(r.stream));
+            const bool clicked = button("tgr", r.track, r.h);
+            ImGui::PopID();
+            if (clicked) set_thread_group_open(r.stream, name, !was_open);
+            const bool hovered = ImGui::IsItemHovered();
+            ImGui::PushID("tgr_ctx");
+            ImGui::PushID(static_cast<int>(r.stream));
+            ImGui::PushID(static_cast<int>(r.track));
+            if (hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Right)) ImGui::OpenPopup("##tgr_ctx");
+            const bool ctx_open = ImGui::BeginPopup("##tgr_ctx");
+            if (ctx_open) {
+                const std::string key = track_label(tg.members.front());  // (the name as pins and the filter take it)
+                const std::vector<uint32_t> members = tg.members;
+                const std::string_view title = fit_text(name, fs * 40);
+                ImGui::TextUnformatted(title.data(), title.data() + title.size());
+                ImGui::TextDisabled("%zu threads of this name", n);
+                ImGui::Separator();
+                if (ImGui::MenuItem(was_open ? "Collapse group" : "Expand group"))
+                    set_thread_group_open(r.stream, name, !was_open);
+                if (g.thread_groups.size() > 1) {
+                    if (ImGui::MenuItem("Collapse all thread groups")) set_thread_groups_open(r.stream, false);
+                    if (ImGui::MenuItem("Expand all thread groups")) set_thread_groups_open(r.stream, true);
+                    ImGui::SetItemTooltip("In this process.");
+                }
+                if (ImGui::MenuItem("Collapse each thread")) {
+                    for (uint32_t mi : members) track_collapsed_[mi] = 1;
+                    layout_dirty_ = true;
+                }
+                ImGui::SetItemTooltip("Each thread on one row: its outermost zones only.");
+                if (ImGui::MenuItem("Expand each thread")) {
+                    for (uint32_t mi : members) track_collapsed_[mi] = 0;
+                    layout_dirty_ = true;
+                }
+                ImGui::Separator();
+                if (ImGui::MenuItem("Pin to top: all threads of this name")) set_thread_name_pinned(key, true);
+                ImGui::SetItemTooltip(kPinAllTip);
+                ImGui::Separator();
+                if (ImGui::MenuItem("Hide threads with this name")) set_name_hidden(false, key, true);
+                ImGui::SetItemTooltip("Applies to every process. Undo: the Threads and fibers list or 'Show all'.");
+                ImGui::TextDisabled("Threads and fibers panel (left) lists and filters all names");
+                ImGui::EndPopup();
+            }
+            ImGui::PopID();
+            ImGui::PopID();
+            ImGui::PopID();
+            if (hovered && !ctx_open) {
+                ImGui::BeginTooltip();
+                ImGui::Text("%.*s", int(utf8_prefix_bytes(name, 400)), name.c_str());
+                ImGui::Text("thread group: %zu threads of this name in this process", n);
+                const size_t idle_n = n - std::min<size_t>(n, tg.shown);
+                if (idle_n)
+                    ImGui::TextDisabled("%zu of them %s (nothing in view, or hidden)", idle_n,
+                                        idle_n == 1 ? "is not shown" : "are not shown");
+                if (pc.total() > 0)
+                    ImGui::TextColored(severity_col4(pc.errors ? proto::Severity::Error : proto::Severity::Warning),
+                                       "%s", problem_counts_text(pc.warnings, pc.errors).c_str());
+                ImGui::TextDisabled("The strip shows how many of them are busy (a zone at depth 0).");
+                ImGui::TextDisabled("click to %s, right-click for more", was_open ? "collapse" : "expand");
+                ImGui::EndTooltip();
+            }
+            break;
+        }
         case RowType::TrackHeader: {
+            if (r.lane == kGroupLane) {  // a thread of a thread group: indented under its header
+                const float ind = std::round(fs * 0.9f);
+                x0 += ind;
+                w -= ind;
+            }
             const Track& t = m_.track(r.track);
             const bool open = !track_collapsed_[r.track];
             std::string name = track_label(r.track);
@@ -1335,12 +1439,19 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
                             : t.is_fiber() ? kFiberCol
                                            : kDimText);
             text_at(dl, x0 + name_x, ty, kTextCol, name);
+            float nw = ImGui::CalcTextSize(name.c_str()).x;
+            // In a thread group (all of one name): the OS thread id tells them apart.
+            if (r.lane == kGroupLane && t.os_thread_id != 0) {
+                char tid[32];
+                std::snprintf(tid, sizeof(tid), "  %" PRIu64, t.os_thread_id);
+                text_at(dl, x0 + name_x + nw, ty, kDimText, tid);
+                nw += ImGui::CalcTextSize(tid).x;
+            }
             std::string cnt = format_count(t.zone_count());
             if (open && settings.max_depth_shown > 0 && t.lanes().size() > settings.max_depth_shown)
                 cnt = "+" + std::to_string(t.lanes().size() - settings.max_depth_shown + t.overflow_lanes().size()) +
                       " rows  " + cnt;
             const float cw = ImGui::CalcTextSize(cnt.c_str()).x;
-            const float nw = ImGui::CalcTextSize(name.c_str()).x;
             // Warnings and errors of the track: chips at the right end (over the end of a long name, on a plate),
             // the zone count left of them when there is room.
             const ProblemCounts pc{t.warning_count(), t.error_count()};
@@ -1903,6 +2014,7 @@ void Timeline::draw_row_content(ImDrawList* dl, const Row& r, float y) {
             break;
         case RowType::FiberGroup: draw_fiber_group(dl, r, y); break;
         case RowType::FiberRow: draw_fiber_row(dl, r, y); break;
+        case RowType::ThreadGroup: draw_thread_group(dl, r, y); break;
         case RowType::CounterHeader:
             dl->AddRectFilled(ImVec2(area_x0_, y), ImVec2(area_x0_ + area_w_, y + r.h), IM_COL32(60, 140, 60, 18));
             break;
@@ -2391,6 +2503,77 @@ void Timeline::draw_fiber_group(ImDrawList* dl, const Row& r, float y) {
         hover_.index = r.track;
         hover_.t0 = hover_.t1 = t;
         hover_.count = k > 0 ? fg.step_n[k - 1] : 0;
+    }
+}
+
+void Timeline::draw_thread_group(ImDrawList* dl, const Row& r, float y) {
+    GroupState& g = groups_[r.stream];
+    if (r.track >= g.thread_groups.size()) return;
+    const GroupState::ThreadGroup& tg = g.thread_groups[r.track];
+    const Stream& s = m_.stream(r.stream);
+    const float x1 = area_x0_ + area_w_;
+    dl->AddRectFilled(ImVec2(area_x0_, y), ImVec2(x1, y + r.h), IM_COL32(255, 255, 255, 10));
+    dl->AddLine(ImVec2(area_x0_, y + r.h - 1), ImVec2(x1, y + r.h - 1), IM_COL32(255, 255, 255, 14));
+    const int64_t off = s.display_offset();
+    const int64_t l0 = sat_sub(start_, off), l1 = sat_sub(view_end(), off);
+    // Per pixel column, how many of the group's threads are busy in it (a zone at depth 0, a run of merged ones, or
+    // an open zone at depth 0), and the highest severity among those zones (merged runs: theirs).
+    const int ncol = std::max(1, static_cast<int>(std::ceil(area_w_)));
+    std::vector<uint32_t> col(static_cast<size_t>(ncol), 0);
+    std::vector<proto::Severity> sev(static_cast<size_t>(ncol), proto::Severity::Info);
+    auto col_of = [&](int64_t t) {
+        return std::clamp(static_cast<int>(std::floor(x_of(sat_add(t, off)) - area_x0_)), 0, ncol - 1);
+    };
+    const int64_t lod = std::max<int64_t>(1, sat_llround(npp_ * 2));
+    uint32_t threads = 0;
+    for (uint32_t ti : tg.members) {
+        if (ti >= m_.tracks().size() || track_filtered(ti)) continue;
+        ++threads;
+        // Only threads laid out (on their rows or on this header) can be busy in the view: idle ones
+        // (hide_idle_tracks) have nothing in it. (Thread churn can make a group of many thousand threads.)
+        if (geom_[ti].frame != layout_gen_) continue;
+        const Track& t = m_.track(ti);
+        // Items come in time order and do not overlap: a column up to `last` was counted for this thread already.
+        int last = -1;
+        auto mark = [&](int64_t b, int64_t e, proto::Severity sv) {
+            if (e < l0 || b > l1) return;
+            const int ca = col_of(b), cb = col_of(e);
+            for (int c = std::max(ca, last + 1); c <= cb; ++c) ++col[size_t(c)];
+            if (is_problem(sv))
+                for (int c = ca; c <= cb; ++c) sev[size_t(c)] = max_severity(sev[size_t(c)], sv);
+            last = std::max(last, cb);
+        };
+        if (!t.lanes().empty())
+            t.lanes()[0].for_each_lod(
+                l0, l1, lod, [&](const LodItem& it) { mark(it.begin, it.end, severity_of_byte(it.max_severity)); });
+        const auto& oz = t.open_zones();
+        if (!oz.empty() && oz.front().depth == 0)
+            mark(oz.front().begin, sat_sub(stream_now(s), off), oz.front().severity());
+    }
+    if (threads == 0) return;
+    const uint32_t rgb = 0x8CA6C8;  // (neutral: not to be taken for a warning or error colour)
+    const float h = r.h - 3, yb = y + r.h - 1;
+    for (int a = 0; a < ncol;) {
+        int b = a + 1;
+        while (b < ncol && col[size_t(b)] == col[size_t(a)] && sev[size_t(b)] == sev[size_t(a)]) ++b;
+        if (col[size_t(a)] > 0) {
+            const float bh = std::max(1.5f, h * float(std::min(col[size_t(a)], threads)) / float(threads));
+            const proto::Severity sv = sev[size_t(a)];
+            dl->AddRectFilled(ImVec2(area_x0_ + float(a), yb - bh), ImVec2(area_x0_ + float(b), yb),
+                              is_problem(sv) ? col32(severity_rgb(sv)) : col32(rgb, 170));
+        }
+        a = b;
+    }
+    const ImVec2 mp(mouse_x_, mouse_y_);
+    if (hover_.kind == Hover::Kind::None && in_rect(mp, area_x0_, y, x1, y + r.h)) {
+        const int c = std::clamp(static_cast<int>(std::floor(mp.x - area_x0_)), 0, ncol - 1);
+        hover_.kind = Hover::Kind::ThreadGroup;
+        hover_.stream = r.stream;
+        hover_.index = r.track;
+        hover_.t0 = hover_.t1 = t_of(mp.x);
+        hover_.count = col[size_t(c)];
+        hover_.v_max = threads;  // (threads counted)
+        hover_.severity = sev[size_t(c)];
     }
 }
 
@@ -3426,6 +3609,21 @@ void Timeline::draw_tooltip() {
         ImGui::TextDisabled(fg.async ? "%u operations, at most %u running at once; click to %s"
                                      : "%u fibers, at most %u alive at once; click to %s",
                             fg.fibers, fg.peak, fg.layout_open ? "collapse" : "expand");
+        ImGui::EndTooltip();
+        return;
+    }
+    if (h.kind == Hover::Kind::ThreadGroup) {
+        if (h.stream >= groups_.size() || h.index >= groups_[h.stream].thread_groups.size()) return;
+        const GroupState::ThreadGroup& tg = groups_[h.stream].thread_groups[h.index];
+        ImGui::BeginTooltip();
+        ImGui::Text("%.*s", int(utf8_prefix_bytes(tg.name, 400)), tg.name.c_str());
+        ImGui::Text("%llu of %.0f busy at %s", static_cast<unsigned long long>(h.count), h.v_max,
+                    format_axis_time(sat_sub(h.t0, origin_), std::max<int64_t>(1, sat_llround(npp_))).c_str());
+        if (is_problem(h.severity))
+            ImGui::TextColored(severity_col4(h.severity), "%s here",
+                               h.severity == proto::Severity::Error ? "an error" : "a warning");
+        ImGui::TextDisabled("busy: a zone at depth 0 (zoomed out: within this pixel); click to %s",
+                            tg.open ? "collapse" : "expand");
         ImGui::EndTooltip();
         return;
     }

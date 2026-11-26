@@ -1720,6 +1720,25 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   all processes (`hidden_counters`); hiding unpins a counter name everywhere. The
   counters header counts the pinned and hidden plots, the fibers header the pinned
   groups. The settings lists are comma-separated and `%XX`-escaped.
+  **Thread groups**: thread (and custom) tracks of one name, two or more in a process
+  (a thread pool's workers, all "worker"), sit under a header row at the place of the
+  first of them (`RowType::ThreadGroup`; unnamed tracks are never grouped). Expanded,
+  the threads follow it, each with its own rows (labels indented, with the OS thread id,
+  the one thing that tells them apart); collapsed, only the header, and the threads'
+  geometry sits on it (flows, related outlines and the selection's mark end there, as
+  for a collapsed process). The state is per process and name, expanded at first (no
+  threshold as for fibers: a pool is what the user wants to see, and what they collapse
+  stays collapsed); a click on the label or the strip toggles a group, the menus of its
+  label and of the process header collapse or expand all groups of the process, and
+  revealing a zone of a grouped thread expands its group. Membership does not follow
+  the view: with `hide_idle_tracks` idle threads are left out of their group (counted
+  as idle tracks), and the header goes only with the last of them. Threads in the
+  arranged section or the pinned band are not in their group (pinning the name takes
+  them all); a hidden name hides the whole group. The header's strip shows per pixel
+  column how many of the threads are busy (a zone or merged run at depth 0, or an open
+  zone at depth 0; each thread counts once per column), scaled to the group's size, in
+  a neutral colour, or in the warning / error colour where such a zone is at depth 0:
+  members x visible LOD items per frame, only while the row is on screen.
   **Fibers** are grouped by coroutine function: the key
   is the fiber's full name (the track name, or the name of its first depth-0 zone when
   the track name is a cut-off prefix of it: producers keep 47 bytes, coroutine
@@ -1973,7 +1992,7 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   on screen by their distance from the mouse (else from the top of the viewport, so the
   first header at or below it), the item cut by the top edge and its process header.
   Items are tracks (by their header), process headers, fiber groups (by key: rows are
-  re-packed), frame-set, counter and section header rows. After the rebuild the first
+  re-packed), thread groups (by name), frame-set, counter and section header rows. After the rebuild the first
   candidate still laid out is held: the scroll moves by the change of its y (plus the
   change of the pinned band's height). A single anchor failed whenever that track itself
   went idle; then nothing was held. A drag sets the scroll from where it started, so the

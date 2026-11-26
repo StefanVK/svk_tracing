@@ -290,7 +290,10 @@ struct SynthGenerator::Impl {
             tr.now = int64_t(rng.below(100000));
             reset_buf(tr);
             s.threads.push_back(std::move(tr));
-            std::string nm = t < 2 ? tnames[t] : std::string(tnames[2 + (t % 2)]) + "_" + std::to_string(t);
+            std::string nm = t < 2 ? tnames[t]
+                             : opt.pool_names && t % 2 == 0
+                                 ? std::string(tnames[2])
+                                 : std::string(tnames[2 + (t % 2)]) + "_" + std::to_string(t);
             track_def(s, s.threads.back().id, P::TrackKind::Thread, 10000 + t, 0, 0, nm);
         }
         s.bg.id = (uint64_t(i + 1) << 32) | 0x8000u;

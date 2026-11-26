@@ -3094,3 +3094,148 @@ TEST_CASE("headless UI: next / previous problem (E / Shift+E) selects and centre
     app.show_tab(App::Tab::Messages);
     for (int i = 0; i < 50; ++i) frame(app);
 }
+
+TEST_CASE("headless UI: threads of one name are grouped under a header that collapses them all") {
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    // main, three threads named "worker" (the third with an error zone), one "io" with a flow to the first worker.
+    const uint64_t F = P::make_flow_id(1, 62);
+    Builder b = r3_stream();
+    for (uint64_t t = 2; t <= 4; ++t) b.track(t, P::TrackKind::Thread, "worker", t);
+    b.track(5, P::TrackKind::Thread, "io", 5);
+    auto events = [&](uint64_t track, uint64_t tb, uint64_t te, const svkt::test::Flows& fl = {}, uint16_t xf = 0) {
+        b.begin_events(track);
+        b.zone(1, 0, 1, 0, tb, te, fl, {}, xf);
+        b.end_events();
+    };
+    events(1, 50, 20000);
+    events(5, 100, 500, {{1, F}});
+    events(2, 1000, 2000, {{3, F}});
+    events(3, 1100, 2100);
+    events(4, 1200, 2200, {}, P::severity_to_flags(P::Severity::Error));
+    r3_feed(app, b);
+    TraceModel& m = app.model();
+    Timeline& tl = app.timeline();
+    auto settle = [&] {
+        for (int i = 0; i < 3; ++i) frame(app);
+    };
+    settle();
+    auto ref_on = [&](uint64_t id, int64_t t) {
+        const Track* tr = m.find_track(0, id);
+        REQUIRE(tr);
+        const ZoneRef r = m.zone_at(tr->index, t, 0);
+        REQUIRE(r.valid());
+        return r;
+    };
+    const ZoneRef zmain = ref_on(1, 1500), zio = ref_on(5, 200), zw2 = ref_on(2, 1500), zw3 = ref_on(3, 1500),
+                  zw4 = ref_on(4, 1500);
+    auto group = [&] {
+        const auto gs = tl.thread_groups(0);
+        REQUIRE(gs.size() == 1);  // ("main" and "io" are one thread each: no group)
+        return gs[0];
+    };
+    auto shown = [&](const ZoneRef& r) {
+        ImVec2 p;
+        return tl.screen_pos_of(r, p);
+    };
+    // Expanded at first: the header at the place of the first worker (below main, above io), its threads below it.
+    Timeline::ThreadGroupInfo gi = group();
+    CHECK(gi.name == "worker");
+    CHECK(gi.threads == 3);
+    CHECK(gi.shown == 3);
+    CHECK(gi.open);
+    CHECK(gi.laid_out);
+    ImVec2 pm, p2, pio;
+    REQUIRE(tl.screen_pos_of(zmain, pm));
+    REQUIRE(tl.screen_pos_of(zw2, p2));
+    REQUIRE(tl.screen_pos_of(zio, pio));
+    const float gy = tl.tracks_view_top() + gi.y;  // (not scrolled)
+    CHECK(pm.y < gy);
+    CHECK(gy < p2.y);
+    CHECK(p2.y < pio.y);
+    for (const ZoneRef& r : {zw2, zw3, zw4}) CHECK(shown(r));
+    const float h_open = tl.content_height();
+
+    // Its strip: how many workers are busy under the mouse (all three at 1500), the error zone's colour there.
+    const ImVec2 strip(p2.x, gy + 4);
+    frame(app, &strip);
+    frame(app, &strip);
+    CHECK(tl.hover().kind == Hover::Kind::ThreadGroup);
+    CHECK(tl.hover().count == 3);
+    CHECK(tl.hover().severity == P::Severity::Error);
+
+    // A click on its label collapses it: one row for all three; flows to them end on it.
+    const ImVec2 label(tl.area_left() - tl.label_width() * 0.5f, gy + 4);
+    frame(app, &label);
+    frame(app, &label, 0, false);
+    frame(app, &label, 0, true);
+    settle();
+    gi = group();
+    CHECK_FALSE(gi.open);
+    CHECK(gi.laid_out);
+    for (const ZoneRef& r : {zw2, zw3, zw4}) CHECK_FALSE(shown(r));
+    CHECK(tl.content_height() < h_open);
+    tl.select(zio, false);
+    settle();
+    {
+        const auto anchors = tl.flow_anchors(F);
+        REQUIRE(anchors.size() == 2);
+        CHECK(anchors[1].pos.y > gy);  // (the header row's middle)
+        CHECK(anchors[1].pos.y < gy + ImGui::GetFontSize() * 1.5f);
+    }
+    // A click on the strip expands it again, as does revealing one of its zones.
+    frame(app, &strip);
+    frame(app, &strip, 0, false);
+    frame(app, &strip, 0, true);
+    settle();
+    CHECK(group().open);
+    tl.set_thread_group_open(0, "worker", false);
+    settle();
+    CHECK_FALSE(shown(zw3));
+    tl.reveal(zw3);
+    for (int i = 0; i < 60; ++i) frame(app);
+    CHECK(group().open);
+    CHECK(shown(zw3));
+    // All groups of the process at once (the process menu).
+    tl.set_thread_groups_open(0, false);
+    settle();
+    CHECK_FALSE(group().open);
+    tl.set_thread_groups_open(0, true);
+    settle();
+    CHECK(group().open);
+
+    // Hide idle tracks: the group stays while one of its threads has something in view; idle ones are left out.
+    tl.clear_selection();
+    tl.set_auto_fit(false);
+    const int64_t off = m.stream(0).display_offset();
+    tl.set_view(off + 1010, 40.0 / tl.area_width());  // [1010, 1050]: only the first worker (and main) busy
+    tl.invalidate_layout();
+    settle();
+    gi = group();
+    CHECK(gi.laid_out);
+    CHECK(gi.shown == 1);
+    CHECK(shown(zw2));
+    tl.set_view(off + 150, 100.0 / tl.area_width());  // [150, 250]: no worker busy
+    tl.invalidate_layout();
+    settle();
+    CHECK_FALSE(group().laid_out);
+    tl.fit_all(false);
+    tl.invalidate_layout();
+    settle();
+    CHECK(group().laid_out);
+
+    // Hiding the name hides the group; pinning the name takes its threads to the band (no group left).
+    tl.set_name_hidden(false, "worker", true);
+    settle();
+    CHECK_FALSE(group().laid_out);
+    tl.set_name_hidden(false, "worker", false);
+    tl.set_thread_name_pinned("worker", true);
+    settle();
+    CHECK(tl.thread_groups(0).empty());
+    CHECK(tl.track_in_band(zw2.track));
+    tl.set_thread_name_pinned("worker", false);
+    settle();
+    CHECK(group().laid_out);
+}

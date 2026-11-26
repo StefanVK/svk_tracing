@@ -68,6 +68,7 @@ struct Options {
     std::vector<std::string> hide;  // --hide: hide thread names / fiber groups containing this text
     std::vector<std::string> pin_counters, hide_counters;  // --pin-counter / --hide-counter NAME
     std::vector<std::string> pin_threads, pin_fibers;      // --pin-thread NAME / --pin-fibers KEY
+    std::vector<std::string> collapse_groups;              // --collapse-group NAME
     bool all_tracks = false;                               // --all-tracks: also lay out tracks idle in the view
     bool arrange_only = false;    // --arrange-only: --arrange, then show only the arranged tracks
     int problem = 0;              // --problem N: go to the next warning / error N times (N < 0: previous)
@@ -132,6 +133,8 @@ void usage() {
         "     --pin-thread NAME      pin the threads named NAME to the band at the top (repeatable)\n"
         "     --pin-fibers KEY       pin the fiber group KEY (as its header shows it) to the band (repeatable)\n"
         "                            (pins in the order given: counters, then threads, then fiber groups)\n"
+        "     --collapse-group NAME  collapse the thread group of the threads named NAME, in every process\n"
+        "                            (repeatable)\n"
         "     --all-tracks           also show tracks with nothing in the view (turns off 'Hide idle tracks')\n"
         "     --problem N            go to the next warning or error N times (E; negative: previous, Shift+E),\n"
         "                            from the start (end) of the view or the --focus zone\n"
@@ -283,6 +286,10 @@ bool parse_args(int argc, char** argv, Options& o) {
             const char* v = next(a == "--pin-thread" ? "--pin-thread" : "--pin-fibers");
             if (!v) return false;
             (a == "--pin-thread" ? o.pin_threads : o.pin_fibers).push_back(v);
+        } else if (a == "--collapse-group") {
+            const char* v = next("--collapse-group");
+            if (!v) return false;
+            o.collapse_groups.push_back(v);
         } else if (a == "--message-window") {
             o.message_window = true;
         } else if (a == "--scroll") {
@@ -665,6 +672,8 @@ int run_screenshot(GLFWwindow* window, App& app, const Options& o) {
     for (const std::string& c : o.hide_counters) tl.set_counter_hidden(c, true);
     for (const std::string& t : o.pin_threads) tl.set_thread_name_pinned(t, true);
     for (const std::string& f : o.pin_fibers) tl.set_fibers_pinned(f, true);
+    for (const std::string& n : o.collapse_groups)
+        for (uint32_t si = 0; si < m.streams().size(); ++si) tl.set_thread_group_open(si, n, false);
     // Settle the layout.
     for (int i = 0; i < 2; ++i) render_frame(window, app, nullptr, nullptr, o.width, o.height);
     const int64_t first = m.timeline_first(), last = m.timeline_last();
@@ -919,6 +928,7 @@ int main(int argc, char** argv) {
             so.streams = o.streams;
             so.threads = o.threads;
             so.fibers = o.fibers;
+            so.pool_names = true;  // (a thread group in the demo trace)
             app.add_synthetic(so);
         }
         if (o.demo) {

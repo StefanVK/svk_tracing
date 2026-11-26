@@ -34,6 +34,9 @@ struct SynthOptions {
     bool realtime = false;   // follow the consumer clock (see above); `zones` is ignored (endless)
     double gap_scale = 1.0;  // multiplies idle gaps between trees (realtime demo uses ~8 to limit the event rate)
     size_t batch_bytes = 1u << 20;  // hand batches of about this size to the sink
+    // The worker threads (every other thread from the third on) share the name "worker", as a thread pool's do
+    // (the viewer groups them); else each is named "worker_N".
+    bool pool_names = false;
 };
 
 class SynthGenerator {
