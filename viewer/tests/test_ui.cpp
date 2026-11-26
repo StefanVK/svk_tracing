@@ -3094,3 +3094,74 @@ TEST_CASE("headless UI: next / previous problem (E / Shift+E) selects and centre
     app.show_tab(App::Tab::Messages);
     for (int i = 0; i < 50; ++i) frame(app);
 }
+
+TEST_CASE("headless UI: a typed memory budget applies when the field is left, not per keystroke") {
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    app.show_settings(true);
+    for (int i = 0; i < 3; ++i) frame(app);
+    const ImGuiWindow* w = ImGui::FindWindowByName("Settings");
+    REQUIRE(w);
+    // InputFloat with step buttons: the text field is InputText("") under PushID(label).
+    const ImGuiID field = ImHashStr("", 0, ImHashStr("memory budget (MiB, 0 = none)", 0, w->ID));
+    ImGuiIO& io = ImGui::GetIO();
+    const auto budget = [&] { return app.model().options().memory_budget_bytes; };
+    // Focuses the field and types `text` over its value; the budget stays as it was after every keystroke.
+    const auto edit = [&](const char* text) {
+        const uint64_t before = budget();
+        ImGui::ActivateItemByID(field);
+        frame(app);
+        frame(app);
+        REQUIRE(ImGui::GetActiveID() == field);
+        key(app, ImGuiKey_A, true);  // select all: the typed text replaces the value
+        for (const char* c = text; *c; ++c) {
+            io.AddInputCharacter(static_cast<unsigned>(*c));
+            frame(app);
+            CHECK(budget() == before);
+        }
+    };
+    const uint64_t MiB = 1048576;
+
+    // Typing 2048 over 0 passes 2, 20 and 204: none of them is applied before Enter.
+    CHECK(budget() == 0);
+    edit("2048");
+    key(app, ImGuiKey_Enter);
+    CHECK(ImGui::GetActiveID() == 0);
+    CHECK(budget() == 2048 * MiB);
+
+    // Escape restores the old value: nothing is applied.
+    edit("5");
+    CHECK(budget() == 2048 * MiB);
+    key(app, ImGuiKey_Escape);
+    for (int i = 0; i < 3; ++i) frame(app);
+    CHECK(budget() == 2048 * MiB);
+
+    // A click elsewhere (focus lost) applies.
+    edit("1024");
+    CHECK(budget() == 2048 * MiB);
+    const ImVec2 away(io.DisplaySize.x - 5, io.DisplaySize.y - 5);
+    frame(app, &away, 0);
+    frame(app, &away, 0, true);
+    CHECK(ImGui::GetActiveID() != field);
+    CHECK(budget() == 1024 * MiB);
+
+    // Closing the settings window mid-edit applies what was typed.
+    edit("512");
+    CHECK(budget() == 1024 * MiB);
+    app.show_settings(false);
+    for (int i = 0; i < 3; ++i) frame(app);
+    CHECK(budget() == 512 * MiB);
+    CHECK(app.timeline().settings.memory_budget_mib == 512.0f);  // (what the settings file saves)
+
+    // A budget from the settings (the file is read after the App is made) is applied and shown in the field.
+    app.timeline().settings.memory_budget_mib = 256.0f;
+    frame(app);
+    CHECK(budget() == 256 * MiB);
+    app.show_settings(true);
+    for (int i = 0; i < 3; ++i) frame(app);
+    edit("");  // (focus the field without typing: Enter keeps the value it shows)
+    key(app, ImGuiKey_Enter);
+    CHECK(budget() == 256 * MiB);
+}

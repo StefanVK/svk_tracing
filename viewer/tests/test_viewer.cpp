@@ -949,8 +949,10 @@ TEST_CASE("settings file: format, parse, malformed lines, unknown keys") {
     s.idle_linger_s = 2.5f;
     s.sticky_process_headers = false;
     s.remote_hosts = {"ssh://op@line3", "ssh://cell-7"};
+    s.ingest_budget_ms = 12.5f;
+    s.memory_budget_mib = 2048.5f;
     TimelineSettings r;
-    CHECK(parse_prefs(format_prefs(s), r) == 19);  // every field
+    CHECK(parse_prefs(format_prefs(s), r) == 21);  // every field
     CHECK(r == s);
     CHECK(format_prefs(s).find("remote_hosts=ssh://op@line3,ssh://cell-7\n") != std::string::npos);
     CHECK(format_prefs(s).find("pinned=counter:sys.cpu,thread:a%2Cb,fibers:100%25,counter:%20queue%20depth%20,"
@@ -1002,6 +1004,16 @@ TEST_CASE("settings file: format, parse, malformed lines, unknown keys") {
     TimelineSettings big;
     CHECK(parse_prefs("merge_zones_below_px=100", big) == 1);
     CHECK(big.lod_px == 6.0f);
+    // The budgets: clamped as the command line's; a non-finite value keeps the default.
+    TimelineSettings b;
+    CHECK(parse_prefs("ingest_budget_ms=0\nmemory_budget_mib=-5", b) == 2);
+    CHECK(b.ingest_budget_ms == 0.5f);
+    CHECK(b.memory_budget_mib == 0.0f);
+    CHECK(parse_prefs("ingest_budget_ms=1e9\nmemory_budget_mib=1e30", b) == 2);
+    CHECK(b.ingest_budget_ms == 100.0f);
+    CHECK(b.memory_budget_mib == float(SIZE_MAX >> 20));
+    CHECK(parse_prefs("ingest_budget_ms=inf\nmemory_budget_mib=nan", b) == 0);
+    CHECK(b.memory_budget_mib == float(SIZE_MAX >> 20));
 }
 
 TEST_CASE("settings file: saves what the user changes, not the command line's values; keeps unknown keys") {

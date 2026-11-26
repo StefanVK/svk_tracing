@@ -548,6 +548,22 @@ requests); since d95554b every run is green (7 green Linux runs in a row at ac11
 
 ## 6. Change log, newest first
 
+### 2026-11-26: viewer: memory budget applied when the field is left; budgets persisted
+
+Requested: typing 2048 over 0 in View > Settings applied 2 MiB at the first keystroke and evicted almost
+everything. The field is now committed only when it is not being edited (Enter, Tab, click elsewhere, a released
+step button, the window closed); Escape keeps the old budget. The user suggested focus loss or a ~2 s idle timeout;
+only focus loss was done, since a timeout applies a half-typed value whenever the user pauses. Asked next: persist
+the settings; the ingest and memory budgets were the two View > Settings values not yet in `viewer.ini`.
+- `TimelineSettings::ingest_budget_ms` / `memory_budget_mib` (keys `ingest_budget_ms` 0.5 .. 100,
+  `memory_budget_mib` 0 .. SIZE_MAX >> 20); `--ingest-budget-ms` / `--memory-budget-mb` are per-run overrides
+  like `--max-depth`. The App applies a budget that changes in the settings (the file is read after the App is
+  made); a command-line budget keeps its exact byte count. The status bar shows the applied budget.
+- Tests: `headless UI: a typed memory budget applies when the field is left, not per keystroke` (keystrokes,
+  Enter, Escape, click elsewhere, window closed, a budget from the settings; fails on the old code); the settings
+  file test covers the two keys and their clamping. Windows `svkt_viewer_tests` 67/67, warning-clean; Docker g++ 13
+  `-R viewer` 4/4, warning-clean.
+
 ### 2026-11-24: end-of-day review of the day's commits (b4a97ed..373344c)
 
 Requested: review the day's commits and rework what needs it. Read: the net source diff since 632604d

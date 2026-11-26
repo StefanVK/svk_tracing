@@ -314,8 +314,9 @@ from the producers' clock samples: approximate (as good as that machine's clock)
 times between events stay exact. The Sources panel shows each
 connection's rate, queue, drops and clock alignment and can ask a producer to save a
 snapshot on its side ("save on producer"). The View menu's settings and those in *View > Settings*
-(except the budgets) are remembered between runs, in `%APPDATA%\svkt\viewer.ini` (Windows) or
-`~/.config/svkt/viewer.ini`; `--no-settings` starts from the defaults without touching it.
+are remembered between runs, in `%APPDATA%\svkt\viewer.ini` (Windows) or
+`~/.config/svkt/viewer.ini`; `--no-settings` starts from the defaults without touching it. A memory
+budget typed there applies on Enter or when the field loses focus, not while it is being typed.
 
 ### Remote access
 

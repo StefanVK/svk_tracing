@@ -179,6 +179,33 @@ const Field kFields[] = {
      }},
     list_field<&TimelineSettings::hidden_counters>("hidden_counters"),
     list_field<&TimelineSettings::remote_hosts>("remote_hosts"),
+    // (Ranges as the command line's --ingest-budget-ms and --memory-budget-mb.)
+    {"ingest_budget_ms",
+     [](const TimelineSettings& s) {
+         char buf[32];
+         const auto r = std::to_chars(buf, buf + sizeof buf, s.ingest_budget_ms);
+         return std::string(buf, r.ptr);
+     },
+     [](TimelineSettings& s, std::string_view v) {
+         float f = 0;
+         const auto r = std::from_chars(v.data(), v.data() + v.size(), f);
+         if (r.ec != std::errc() || r.ptr != v.data() + v.size() || !std::isfinite(f)) return false;
+         s.ingest_budget_ms = std::clamp(f, 0.5f, 100.0f);
+         return true;
+     }},
+    {"memory_budget_mib",
+     [](const TimelineSettings& s) {
+         char buf[32];
+         const auto r = std::to_chars(buf, buf + sizeof buf, s.memory_budget_mib);
+         return std::string(buf, r.ptr);
+     },
+     [](TimelineSettings& s, std::string_view v) {
+         float f = 0;
+         const auto r = std::from_chars(v.data(), v.data() + v.size(), f);
+         if (r.ec != std::errc() || r.ptr != v.data() + v.size() || !std::isfinite(f)) return false;
+         s.memory_budget_mib = std::clamp(f, 0.0f, float(SIZE_MAX >> 20));
+         return true;
+     }},
     // Read only: counter plots pinned in all processes, from before threads and fiber groups could be pinned too.
     // Taken over into "pinned" (after its entries, unless there already); the next write has only "pinned".
     {"pinned_counters", nullptr,
