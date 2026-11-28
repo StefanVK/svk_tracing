@@ -1,5 +1,6 @@
 #pragma once
 
+#include "perf_gate.hpp"  // env_long, perf_gates, SVKT_PERF_CHECK
 #include "svkt_test_decoder.hpp"
 
 #include <svkt/svkt.hpp>
@@ -14,47 +15,10 @@
 
 namespace svkt_test {
 
-// Integer value of an environment variable, 0 when unset or not a number.
-inline long env_long(const char* name) {
-    long v = 0;
-#if defined(_MSC_VER)
-    char* e = nullptr;
-    size_t len = 0;
-    if (_dupenv_s(&e, &len, name) == 0 && e) {
-        v = std::strtol(e, nullptr, 10);
-        std::free(e);
-    }
-#else
-    if (const char* e = std::getenv(name)) v = std::strtol(e, nullptr, 10);
-#endif
-    return v;
-}
-
 // SVKT_STRESS_SECONDS overrides the duration of the time-bounded stress loops (long or sanitizer runs).
 inline uint64_t stress_seconds(uint64_t dflt) {
     const long v = env_long("SVKT_STRESS_SECONDS");
     return v > 0 ? static_cast<uint64_t>(v) : dflt;
-}
-
-// Wall-clock performance gates (latency / duty-cycle / promptness thresholds) are enforced only with
-// SVKT_PERF_GATES=1, which the serial `<test>_perf` ctest entries (label perf) set, and never under
-// sanitizers. Elsewhere (parallel ctest, loaded machines) a missed gate is reported, not failed.
-// Test cases holding gates carry `* doctest::test_suite("perf")` so those entries can select them.
-#if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__)
-inline constexpr bool kSanitized = true;
-#elif defined(__has_feature)
-#if __has_feature(thread_sanitizer) || __has_feature(address_sanitizer)
-inline constexpr bool kSanitized = true;
-#else
-inline constexpr bool kSanitized = false;
-#endif
-#else
-inline constexpr bool kSanitized = false;
-#endif
-
-inline bool perf_gates() {
-    static const bool on = !kSanitized && env_long("SVKT_PERF_GATES") != 0;
-    return on;
 }
 
 // An instant at a SourceLoc chosen at run time (a table of test locations), with key / value args: the
@@ -66,15 +30,6 @@ inline void instant_args(const svkt::SourceLoc& loc, KV&&... kv) noexcept {
 }
 
 }  // namespace svkt_test
-
-#define SVKT_PERF_CHECK(...)                                                          \
-    do {                                                                              \
-        if (::svkt_test::perf_gates()) {                                              \
-            CHECK(__VA_ARGS__);                                                       \
-        } else if (!(__VA_ARGS__)) {                                                  \
-            MESSAGE("perf gate not enforced (SVKT_PERF_GATES unset): " #__VA_ARGS__); \
-        }                                                                             \
-    } while (0)
 
 namespace svkt_test {
 

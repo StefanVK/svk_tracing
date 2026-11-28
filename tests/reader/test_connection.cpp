@@ -4,6 +4,7 @@
 #include "scoped_env.hpp"
 #include "temp_path.hpp"
 #include "net.hpp"
+#include "../client/perf_gate.hpp"  // SVKT_PERF_CHECK
 
 #include <doctest/doctest.h>
 #include <svkt/reader/connection.hpp>
@@ -225,7 +226,8 @@ private:
 
 }  // namespace
 
-TEST_CASE("connection: handshake, ping/pong offset, requests, model ingestion, bye") {
+TEST_CASE("connection: handshake, ping/pong offset, requests, model ingestion, bye" * doctest::test_suite("perf")) {
+    const int64_t t_start = int64_t(monotonic_ns());
     MockProducer mock(MockProducer::Mode::Normal);
     ConnectionOptions o;
     o.host = "127.0.0.1";
@@ -240,8 +242,15 @@ TEST_CASE("connection: handshake, ping/pong offset, requests, model ingestion, b
     REQUIRE(wait_for([&] { return conn->status().offset_frozen; }, 5000));
     st = conn->status();
     CHECK(st.pongs >= 4);
-    CHECK(std::llabs(st.offset_ns - MockProducer::kOffset) < 20'000'000);  // within the RTT bound (generous)
-    CHECK(st.rtt_ns < 20'000'000);
+    // The mock answers between the Ping's send and the Pong's receipt (one clock: its monotonic + kOffset), so the
+    // estimate (Pong time - midpoint) is off by at most half the round trip, however long that took (+1 us of
+    // rounding).
+    CAPTURE(st.rtt_ns);
+    CHECK(std::llabs(st.offset_ns - MockProducer::kOffset) <= int64_t(st.rtt_ns / 2) + 1000);
+    // The best round trip on loopback: a wall-time gate (a loaded machine was seen at 20.04 ms), with a plain check
+    // only against a hang.
+    SVKT_PERF_CHECK(st.rtt_ns < 20'000'000);
+    CHECK(st.rtt_ns < 2'000'000'000);
     Alignment a = compute_live_alignment(st);
     CHECK(a.method == P::AlignMethod::Ping);
     CHECK(a.final);
@@ -277,12 +286,14 @@ TEST_CASE("connection: handshake, ping/pong offset, requests, model ingestion, b
     CHECK(m.any_live());
     CHECK(s.history_complete);
     CHECK(s.alignment.method == P::AlignMethod::Ping);
-    CHECK(std::llabs(s.alignment.offset_ns - MockProducer::kOffset) < 20'000'000);
-    // Zones recorded "1 ms ago" in producer time land about 1 ms before now on the consumer timeline.
+    CHECK(std::llabs(s.alignment.offset_ns - MockProducer::kOffset) <= int64_t(s.alignment.rtt_ns / 2) + 1000);
+    // Zones recorded "1 ms ago" in producer time land about 1 ms before now on the consumer timeline: before now, and
+    // no earlier than 1 ms (plus the alignment's error) before the test started the mock.
     int64_t last = m.timeline_last();
     int64_t now = int64_t(monotonic_ns());
     CHECK(last < now);
-    CHECK(now - last < 2'000'000'000);
+    CHECK(last >= t_start - 1'000'000 - int64_t(s.alignment.rtt_ns / 2) - 1000);
+    SVKT_PERF_CHECK(now - last < 2'000'000'000);
     CHECK(mock.pings.load() >= 4);
 
     conn->stop(true);

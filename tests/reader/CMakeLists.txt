@@ -41,6 +41,10 @@ endif()
 svkt_set_warnings(svkt_reader_tests)
 add_test(NAME reader_tests COMMAND svkt_reader_tests WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
 set_tests_properties(reader_tests PROPERTIES TIMEOUT 300)
+# Wall-clock gates (SVKT_PERF_CHECK, ../client/perf_gate.hpp): the doctest suite "perf" again with the gates on,
+# serial and labelled perf, as svkt_client_perf_test does for the client tests.
+add_test(NAME reader_tests_perf COMMAND svkt_reader_tests --test-suite=perf WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+set_tests_properties(reader_tests_perf PROPERTIES TIMEOUT 300 LABELS perf RUN_SERIAL TRUE ENVIRONMENT "SVKT_PERF_GATES=1")
 
 if(TARGET svkt_cli)
   # End-to-end CLI tests (capture against the in-test mock producer) need the svkt binary.
