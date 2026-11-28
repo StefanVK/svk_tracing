@@ -152,9 +152,14 @@ public:
     void zoom_to_zone(const reader::ZoneRef& ref, bool animate = true);
     void center_on(int64_t t, bool animate = true);
     void set_view(int64_t start, double ns_per_px);  // immediate, no animation (selftest)
-    // Rebuilds the layout at the next frame. Without it a view change reaches the rows (hide_idle_tracks) at the
-    // throttled rate of build_layout: a headless test that jumps the view and draws a few frames may see old rows.
-    void invalidate_layout() { layout_dirty_ = true; }
+    // Rebuilds the layout at the next frame, with the fibers packed anew (for tests; the viewer itself never calls
+    // it). Without it the rows follow a view change (hide_idle_tracks) at the throttled rate of build_layout, and new
+    // data of known fibers the re-pack rate of pack_fibers: a headless test that jumps the view or loads data and
+    // draws a few frames may see old rows on a loaded machine.
+    void invalidate_layout() {
+        layout_dirty_ = true;
+        for (GroupState& g : groups_) g.pack_sig = ~0ull;
+    }
     void zoom_at(double factor, float x_px);  // factor < 1 zooms in, around x (pixels from area left)
     // Mouse wheel zoom around x: a short animation; notches during it compound onto its target.
     void wheel_zoom(float wheel, float x_px);

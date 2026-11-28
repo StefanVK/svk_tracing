@@ -44,7 +44,8 @@ struct Headless {
     Headless& operator=(const Headless&) = delete;
 };
 
-void frame(App& app, const ImVec2* mouse = nullptr, int click = -1, bool release = false) {
+// One frame of the main loop, with the layout left to its own rebuild rate (see frame()).
+void frame_throttled(App& app, const ImVec2* mouse = nullptr, int click = -1, bool release = false) {
     ImGuiIO& io = ImGui::GetIO();
     io.DeltaTime = 1.0f / 60.0f;
     if (mouse) io.AddMousePosEvent(mouse->x, mouse->y);
@@ -52,6 +53,17 @@ void frame(App& app, const ImVec2* mouse = nullptr, int click = -1, bool release
     ImGui::NewFrame();
     app.frame();
     ImGui::Render();
+}
+
+// One frame of the main loop that lays out the rows from the current view, settings and data, as every frame on a
+// fast machine does. The viewer rebuilds a layout that cost over 1 ms at most every 100 ms (Timeline::build_layout;
+// a view change alone does not force it) and takes new data of known fibers into the packed rows at most twice per
+// second (pack_fibers), so on a loaded machine, or when an ingest slice ends between a fiber's track record and its
+// zones, a test's next few frames could still show older rows than it checks. frame_throttled() keeps those rates,
+// for tests of what the Timeline lays out at once by itself.
+void frame(App& app, const ImVec2* mouse = nullptr, int click = -1, bool release = false) {
+    app.timeline().invalidate_layout();
+    frame_throttled(app, mouse, click, release);
 }
 
 void load(App& app) {
@@ -445,10 +457,18 @@ Builder r3_stream(uint64_t instance = 5) {
     return b;
 }
 
-void r3_feed(App& app, const Builder& b) {
+// first_slice > 0: the first that many bytes are ingested and drawn on their own first, as when an ingest slice
+// (IngestBudget, time-limited) ends there.
+void r3_feed(App& app, const Builder& b, size_t first_slice = 0) {
     TraceModel& m = app.model();
     const SourceId s = m.add_manual_source("r3");
-    m.feed(s, 0, b.out.data(), b.out.size());
+    if (first_slice > 0 && first_slice < b.out.size()) {
+        m.feed(s, 0, b.out.data(), first_slice);
+        for (int i = 0; i < 3; ++i) frame_throttled(app);
+    } else {
+        first_slice = 0;
+    }
+    m.feed(s, 0, b.out.data() + first_slice, b.out.size() - first_slice);
     m.end_manual_source(s);
     load(app);
 }
@@ -1398,12 +1418,16 @@ TEST_CASE("headless UI: concurrent fibers are grouped by function and never shar
         const bool a = i < kPerGroup;
         b.track(0x1000 + i, P::TrackKind::Fiber, (a ? fa : fb).substr(0, 47), 0, 1, 10000 + i * 10);
     }
+    size_t split = 0;
     for (uint64_t i = 0; i < 2 * kPerGroup; ++i) {
+        if (i == kPerGroup) split = b.out.size();
         b.begin_events(0x1000 + i);
         b.zone(1, 0, i < kPerGroup ? 2 : 3, 0, 10000 + i * 10, 900000 + i * 10);
         b.end_events();
     }
-    r3_feed(app, b);
+    // The second group's zones in a later ingest slice (as on a loaded machine): its fibers were empty when they
+    // were first packed, and the viewer takes their data in at its re-pack rate (frame() lays out at once).
+    r3_feed(app, b, split);
     for (int i = 0; i < 3; ++i) frame(app);
     TraceModel& m = app.model();
     Timeline& tl = app.timeline();
@@ -1730,7 +1754,6 @@ TEST_CASE("headless UI: hide idle tracks lays out only what is in view, keeping 
     auto view = [&](int64_t a, int64_t e) {
         const Stream& s = m.stream(0);
         tl.zoom_to(s.to_timeline(a), s.to_timeline(e), false);
-        tl.invalidate_layout();  // (a layout build over 1 ms, e.g. on a loaded machine, throttles the rebuild)
         for (int i = 0; i < 3; ++i) frame(app);
     };
     const ZoneRef w1 = ref_on(3, 1200), w5 = ref_on(7, 5200), deep0 = ref_on(100, 1200, 0),
@@ -1858,7 +1881,6 @@ TEST_CASE("headless UI: hide idle tracks keeps the rows on screen still when the
     auto view = [&](int64_t a, int64_t e) {
         const Stream& s = m.stream(0);
         tl.zoom_to(s.to_timeline(a), s.to_timeline(e), false);
-        tl.invalidate_layout();
         for (int i = 0; i < 3; ++i) frame(app);
     };
     auto screen_y = [&](const ZoneRef& r) {
@@ -1941,19 +1963,14 @@ TEST_CASE("headless UI: hide idle tracks: the rows under the mouse stay under it
     REQUIRE(tl.hover().kind == Hover::Kind::Zone);  // (on screen)
     frame(app, &p, 0);
     const float dx = pos(ref_on(45, 100000)).x - p0.x - 200;  // (the zone at 100000 ends 200 px left of the view)
-    // (Each frame lays out the rows anew, as it does on a fast machine: a layout build over 1 ms, e.g. on a loaded
-    // machine, throttles the rebuild while the view pans, and w43 would still be laid out at the end.)
+    // (Each frame lays out the rows anew, as it does on a fast machine: with the rebuild throttled while the view
+    // pans, w43 could still be laid out at the end.)
     for (int i = 1; i <= 10; ++i) {
         p = ImVec2(p0.x + dx * float(i) / 10, p0.y);
-        tl.invalidate_layout();
         frame(app, &p);
     }
-    tl.invalidate_layout();
     frame(app, &p, 0, true);
-    for (int i = 0; i < 2; ++i) {
-        tl.invalidate_layout();
-        frame(app, &p);
-    }
+    for (int i = 0; i < 2; ++i) frame(app, &p);
     CHECK_FALSE(tl.screen_pos_of(ref_on(43, 100000), p));  // (gone)
     const ImVec2 p1 = pos(w45);
     CHECK(std::fabs(p1.x - (p0.x + dx)) < 2.0f);
@@ -2008,12 +2025,9 @@ TEST_CASE("headless UI: hide idle tracks: rows going idle while panning linger; 
         return tl.screen_pos_of(r, p);
     };
     auto settle = [&] {
-        // (Both frames lay out the rows: a layout build over 1 ms, e.g. on a loaded machine, throttles the rebuild,
-        // and the linger state, started over by the first after a jump, would miss what the second saw in view.)
-        for (int i = 0; i < 2; ++i) {
-            tl.invalidate_layout();
-            frame(app);
-        }
+        // (Both frames lay out the rows: the linger state, started over by the first after a jump, would otherwise
+        // miss what the second saw in view.)
+        for (int i = 0; i < 2; ++i) frame(app);
     };
     // Panning moves the view continuously (as dragging, the wheel and the keys do): no jump.
     auto pan_to = [&](int64_t t0) {
@@ -2217,7 +2231,8 @@ TEST_CASE("headless UI: zoom to zone scrolls the zone's row into view") {
 TEST_CASE("headless UI: zoom to zone reveals a track that the layout did not show yet") {
     // With hide_idle_tracks the rows depend on the view, and a layout costing more than 1 ms is rebuilt at a limited
     // rate (Timeline::build_layout): the reveal must not be spent on the rows of the view before the zoom. (On a
-    // machine where this layout takes less than 1 ms the test passes without exercising that.)
+    // machine where this layout takes less than 1 ms the test passes without exercising that.) The frames after the
+    // zoom keep the viewer's rebuild rate (frame_throttled): what is tested is that the reveal lays out by itself.
     Headless h;
     AppOptions ao;
     ao.discovery = false;
@@ -2251,7 +2266,7 @@ TEST_CASE("headless UI: zoom to zone reveals a track that the layout did not sho
     ImVec2 p;
     CHECK_FALSE(tl.screen_pos_of(last, p));  // idle in this view: not laid out
     tl.zoom_to_zone(last, false);
-    for (int i = 0; i < 2; ++i) frame(app);
+    for (int i = 0; i < 2; ++i) frame_throttled(app);
     REQUIRE(tl.screen_pos_of(last, p));
     CHECK(p.y >= tl.tracks_view_top());
     CHECK(p.y <= tl.tracks_view_bottom());
@@ -2526,7 +2541,6 @@ TEST_CASE("headless UI: the names that change the timeline when toggled (filter_
     auto view = [&](int64_t a, int64_t e) {
         const Stream& s = m.stream(0);
         tl.zoom_to(s.to_timeline(a), s.to_timeline(e), false);
-        tl.invalidate_layout();  // (a layout build over 1 ms, e.g. on a loaded machine, throttles the rebuild)
         settle();
     };
     // The relevant names, as "fiber:name" / "name", sorted like the entries.
@@ -3207,7 +3221,6 @@ TEST_CASE("headless UI: sticky process headers; the messages window (M)") {
     }
     REQUIRE(ref.valid());
     tl.zoom_to_zone(ref, false);
-    tl.invalidate_layout();
     for (int i = 0; i < 200 && tl.animating(); ++i) frame(app);
     for (int i = 0; i < 5; ++i) frame(app);
     ImVec2 p;
@@ -3600,18 +3613,15 @@ TEST_CASE("headless UI: threads of one name are grouped under a header that coll
     tl.set_auto_fit(false);
     const int64_t off = m.stream(0).display_offset();
     tl.set_view(off + 1010, 40.0 / tl.area_width());  // [1010, 1050]: only the first worker (and main) busy
-    tl.invalidate_layout();
     settle();
     gi = group();
     CHECK(gi.laid_out);
     CHECK(gi.shown == 1);
     CHECK(shown(zw2));
     tl.set_view(off + 150, 100.0 / tl.area_width());  // [150, 250]: no worker busy
-    tl.invalidate_layout();
     settle();
     CHECK_FALSE(group().laid_out);
     tl.fit_all(false);
-    tl.invalidate_layout();
     settle();
     CHECK(group().laid_out);
 
