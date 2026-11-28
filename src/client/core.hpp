@@ -26,13 +26,19 @@
 //   Invariant G: a chunk's generation is bumped only under the pool lock (or by its exclusive
 //   owner) before it is pushed onto the free stack, so pin_chunk()'s generation check under the
 //   lock never pins a chunk re-opened since the listing.
+//   Seq floor: before each closed-list push the writer stores its current seq into
+//   ThreadSlot::seq_floor (release; reset to 0 at attach, under the lock). A holder that loads it
+//   (acquire) knows every record up to it is committed, and every later record is in the writing
+//   chunk or in a chunk its drain has not taken yet (the push's release CAS continues the release
+//   sequence the drain's acquire exchange reads), i.e. one that gets a later close_seq
+//   (Streamer::start, DESIGN 1.3 "Chunk switch").
 // * Thread exit hand-off (DESIGN 1.2): a thread that exits while the pool lock stays busy for
 //   kAppLockSpinNs pushes its slot onto Global::fl.exit_pending_head (release CAS, push only); the
 //   acquire hook takes the whole list (acquire exchange, drain_exits_locked) BEFORE draining the
 //   closed list, and retires each slot like the owner would have (t_exit sampled then, under the
 //   lock, as the owner does after taking it). So every holder sees a slot Exited only after the
-//   owner's last write (records, seq, its chunk on the closed list and, through the drain that
-//   follows, in the tier-0 FIFO), and with a t_exit later than any earlier hold's now().
+//   owner's last write (records, seq, seq floor, its chunk on the closed list and, through the
+//   drain that follows, in the tier-0 FIFO), and with a t_exit later than any earlier hold's now().
 // * Hot path (owner thread, no lock): appends a record at ThreadSlot::write_off inside its
 //   current chunk and publishes it with `committed.store(release)`. Bytes below `committed`
 //   are never modified again until the chunk is recycled.
@@ -509,6 +515,13 @@ struct alignas(64) ThreadSlot {
     // Current chunk index. Owner writes (release, after initialising the chunk); listers load it
     // (acquire) and validate it against the chunk header (see top).
     std::atomic<uint32_t> chunk{kNone};
+    // Seq floor (DESIGN 1.3 "Chunk switch", 1.7 "History on connect"): the owner's seq when it last
+    // closed a chunk, stored (release) by close_writing() BEFORE the closed-list push; 0 at attach
+    // (pool lock). Every record with a higher seq is in the writing chunk or in a chunk the loading
+    // holder's drain has not taken yet, so a consumer that loads it (acquire, under the pool lock)
+    // at or after the hold in which it read Global::close_seq knows all of them get a close_seq
+    // above the value read (see top).
+    std::atomic<uint64_t> seq_floor{0};
     uint64_t os_tid = 0;
     // Attach time (pool lock; read atomically by snapshots to clamp coverage of a reused slot).
     std::atomic<uint64_t> t_create{0};

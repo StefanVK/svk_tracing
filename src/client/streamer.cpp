@@ -57,6 +57,7 @@ void Streamer::stop() noexcept {
     release(exit_seen_);
     release(exit_done_);
     release(exit_cand_);
+    release(floor_);
     release(rec_.seen);
     release(rec_.seen_chunks);
     rec_.active = false;
@@ -85,8 +86,10 @@ void Streamer::start(uint64_t caps) {
 
     // The completion counter is read *before* the snapshot: every chunk closed later is handled
     // by the live passes (records already in the snapshot are skipped by the seq cursors).
+    uint32_t floor_lim = 0;
     {
         BulkLock lk(g_.mu);
+        floor_lim = std::min(g_.next_unused, g_.max_threads);
         hist_ck_ = g_.close_seq;
         // Taken in the same lock hold: a thread that exits (t_exit) or attaches later has a later time stamp
         // (both are sampled under the pool lock: t_create in attach_slow, t_exit also when the exit was handed
@@ -104,6 +107,8 @@ void Streamer::start(uint64_t caps) {
         t0_visit_ = t0_anchor_;
     }
     t0_cursor_ = hist_ck_;
+    // After the hold above, before the snapshot: the seq floors of the threads attached before the cut.
+    read_floors(floor_lim);
     take_snapshot(snap_);
     if (test_after_snapshot) test_after_snapshot(test_after_snapshot_arg);
     enc_.preload_fibers(snap_);  // fiber metadata of the history (DESIGN 1.8)
@@ -152,7 +157,8 @@ void Streamer::history_step(size_t high_water) {
                 hist_open_.erase({v.track, v.t0, v.depth});
             Src& s = source(v.src);
             const uint64_t seq = ext_seq(s, v.seq);
-            if (!s.baseline || seq > s.cursor) {
+            // (>=: the record at a seq floor gives the cursor its end time; the snapshot has no duplicates)
+            if (!s.baseline || seq >= s.cursor) {
                 s.cursor = seq;
                 s.last_t = rec::end_time(v);
             }
@@ -359,8 +365,12 @@ Streamer::Src& Streamer::source(uint64_t src) {
         // first chunks may have left tier 0 before the walk reached its last one). A source is
         // never seen again once dropped: that happens only after its exit was resolved, i.e. after
         // a complete tier-0 walk that followed the exit, and recovery only emits for kept sources.
-        // Otherwise (started before the snapshot; its retained records were all discarded before we
-        // connected, or none existed) the first record seen sets the cursor.
+        // A thread that was attached before the cut has a seq floor (start()): every record above it
+        // gets a close_seq above hist_ck_, so it is streamed or its loss is a gap, like those of a
+        // thread started later. Otherwise (started before the cut and already Exited at the floor
+        // scan: all its records were committed before the snapshot, so they are in it or were
+        // discarded before it) the first record seen sets the cursor.
+        if (apply_floor(src, s)) return s;
         TrackInfo ti = lookup_track(g_, src);
         if (ti.known && ti.t_create >= hist_start_ticks_) {
             s.baseline = true;
@@ -370,6 +380,45 @@ Streamer::Src& Streamer::source(uint64_t src) {
         }
     }
     return s;
+}
+
+// Seq floors (DESIGN 1.7 "History on connect"). Runs after the hold that read hist_ck_ and hist_start_ticks_ and
+// before the snapshot: a slot Active here and attached before that hold has every record above its floor in its
+// writing chunk or in a chunk closed after hist_ck_ (the floor is stored before the closed-list push, DESIGN 1.3),
+// and every record up to it committed before the snapshot. A thread attached at or after that hold has
+// t_create >= hist_start_ticks_ (seq-0 rule in source()); one Exited here needs no floor. No allocation under the
+// pool lock (floor_ is sized first); bounded holds like the other slot scans.
+void Streamer::read_floors(uint32_t lim) {
+    floor_.assign(lim, Floor{});
+    for (uint32_t i = 0; i < lim;) {
+        BulkLock lk(g_.mu);
+        for (int n = 0; n < kListBatch && i < lim; ++n) {
+            const ThreadSlot& t = g_.slots[i];
+            if (t.state.load(std::memory_order_relaxed) == SlotState::Active &&
+                t.t_create.load(std::memory_order_relaxed) < hist_start_ticks_)
+                floor_[i] = Floor{t.ctx.track.load(std::memory_order_relaxed),
+                                  t.seq_floor.load(std::memory_order_acquire) & rec::kSeqMask};
+            ++i;
+            if (g_.mu.app_waiting()) break;
+        }
+    }
+}
+
+bool Streamer::has_floor(uint64_t src) const {
+    if (is_fiber_track(src)) return false;
+    const uint32_t slot = static_cast<uint32_t>(src & (kMaxThreadsLimit - 1));
+    return slot < floor_.size() && floor_[slot].track == src;
+}
+
+bool Streamer::apply_floor(uint64_t src, Src& s) {
+    if (!has_floor(src)) return false;
+    s.baseline = true;
+    s.cursor = kSeqMod + floor_[src & (kMaxThreadsLimit - 1)].seq40;
+    // Stands in for the end time of the record at the floor (history_step replaces it when that record is in the
+    // snapshot); a Dropped range starting here is clamped to its end (recover).
+    s.last_t = hist_start_ticks_;
+    s.ck = hist_ck_;
+    return true;
 }
 
 void Streamer::add_gap(Src& s, uint64_t lo, uint64_t hi, uint64_t t_from, uint64_t t_to) {
@@ -397,6 +446,13 @@ void Streamer::add_gap(Src& s, uint64_t lo, uint64_t hi, uint64_t t_from, uint64
 void Streamer::suspect(uint64_t owner) {
     if (owner == 0) return;
     auto it = srcs_.find(owner);
+    if (it == srcs_.end() && has_floor(owner)) {
+        // A thread with a seq floor none of whose records was seen yet: without the source, nothing would report
+        // the loss if it neither records nor exits again.
+        it = srcs_.try_emplace(owner).first;
+        cache_src_ptr_ = nullptr;  // (rehash)
+        apply_floor(owner, it->second);
+    }
     if (it == srcs_.end() || !it->second.baseline) return;
     Src& s = it->second;
     if (!s.gaps.empty() && s.gaps.back().hi == ~0ull) return;  // already suspected
@@ -505,6 +561,8 @@ void Streamer::observe_exit_cands() {
 Streamer::Src& Streamer::exit_source(uint64_t track, bool known, uint64_t t_create) {
     Src& s = srcs_[track];
     cache_src_ptr_ = nullptr;  // (rehash)
+    // Attached before the cut and Active at the floor scan: the seq floor is its baseline (as in source()).
+    if (apply_floor(track, s)) return s;
     // Started after the history snapshot: every record of it belongs to the live stream (seq 0 baseline, as
     // source() does). Otherwise its first records cannot be told from records discarded before the connection:
     // the first record seen sets the cursor (resolve_exits skips the exit of a source without one).
@@ -523,6 +581,7 @@ Streamer::SrcMap::iterator Streamer::erase_src(SrcMap::iterator it) {
         const uint32_t slot = static_cast<uint32_t>(track & (kMaxThreadsLimit - 1));
         if (slot >= exit_done_.size()) exit_done_.resize(slot + 1, 0);
         exit_done_[slot] = std::max(exit_done_[slot], track);
+        if (slot < floor_.size() && floor_[slot].track == track) floor_[slot] = Floor{};
     }
     cache_src_ptr_ = nullptr;
     return srcs_.erase(it);
@@ -836,7 +895,8 @@ void Streamer::finish_recovery() {
                 lost = (gp.hi - gp.lo + 1) - std::min(gp.found, gp.hi - gp.lo + 1);
             }
             if (lost) {
-                enc_.dropped(kv.first, lost, gp.t_from, t_to);
+                // (t_from may be the stand-in of a seq floor, apply_floor: never after the record that bounds the gap)
+                enc_.dropped(kv.first, lost, std::min(gp.t_from, t_to), t_to);
                 c_.records_lost += lost;
                 ++c_.dropped_messages;
             }

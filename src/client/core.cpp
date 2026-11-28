@@ -316,6 +316,10 @@ void close_writing(Global& g, ThreadSlot* t) noexcept {
                        : c.t_first;
         if (c.t_last < c.t_first) c.t_last = c.t_first;
     }
+    // Seq floor (DESIGN 1.3 "Chunk switch"): every record up to t->seq is committed; stored BEFORE
+    // the push, so a pool-lock holder whose drain took this chunk loads at least this value (the
+    // release CAS below continues the release sequence the drain's acquire exchange reads).
+    t->seq_floor.store(t->seq, std::memory_order_release);
     uint32_t h = g.fl.closed_head.load(std::memory_order_relaxed);
     do {
         c.link.store(h, std::memory_order_relaxed);
@@ -1150,6 +1154,7 @@ ThreadSlot* attach_slow(bool count_drop, AttachWait wait) noexcept {
         ++t->generation;
         const uint64_t track = make_thread_track(idx, t->generation);
         t->seq = 0;
+        t->seq_floor.store(0, std::memory_order_relaxed);  // pool lock (Streamer::start reads it under it)
         t->in_write = 0;
         t->name_pending = 0;
         t->ctx_sp = 0;

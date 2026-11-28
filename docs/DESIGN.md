@@ -233,7 +233,9 @@ Memory model (similar to Perfetto's shared-memory buffer / LTTng sub-buffers):
   application threads; tier k+1 is fed by demotion out of tier k.
 * Per-thread state is tiny: a slot in a fixed-size **thread table** (`max_threads`
   entries: track id, OS tid, `char name[64]`, per-thread counters, record `seq`
-  counter, thread track context = depth counter + open-zone stack) plus a pointer to
+  counter and its **seq floor** (the `seq` at the thread's last chunk close, 1.3 "Chunk
+  switch"; 1.7 "History on connect" reads it), thread track context = depth counter +
+  open-zone stack) plus a pointer to
   the thread's **current tier-0 chunk**. Idle threads therefore cost at most one
   partially filled chunk; busy threads simply consume more chunks — memory follows
   activity.
@@ -298,7 +300,7 @@ Memory model (similar to Perfetto's shared-memory buffer / LTTng sub-buffers):
   `hist_start` to carry a later time (likewise the attach samples `t_create` under the
   lock, after any wait, for the rule "`t_create >= hist_start` means started after the
   history snapshot"). Sequence and why it is enough: owner's last record / `seq` →
-  closed-list push of its chunk → hand-off fields → release push ⟶ (acquire exchange in
+  seq floor → closed-list push of its chunk → hand-off fields → release push ⟶ (acquire exchange in
   the next holder's hook) → closed-list drain (sees that chunk: it was pushed before) →
   `Exited` mark under the lock. So every pool-lock holder sees exactly what it saw with
   the owner-side mark: a slot is `Exited` only after the owner's last write and with
@@ -411,6 +413,28 @@ Memory model (similar to Perfetto's shared-memory buffer / LTTng sub-buffers):
   before reading other fields of a chunk that may have left its FIFO, and `pin_chunk`
   checks the generation under the lock (invariant G: a generation is bumped only under
   the pool lock, or by the chunk's exclusive owner, before it is pushed free).
+  **Seq floor.** Right before the closed-list push the owner stores its `seq` (the seq of
+  its last record; every record up to it was committed before) into
+  `ThreadSlot::seq_floor` (release); attach resets it to 0 under the pool lock. Full
+  order of a switch: last record committed → seq floor (release) → closed-list push
+  (release CAS) → un-publish `slot.chunk` → pop → `owner_track` → `state = Writing` →
+  `slot.chunk`. It costs one store per chunk switch (a `mov` on x86, one `stlr` on
+  AArch64), nothing per record; no store on the no-chunk drop path (a floor that is low
+  by trailing drops only makes those drops reported). Invariant for a reader that holds
+  the pool lock and loads `F = seq_floor` (acquire): **(a)** every record of the thread
+  with seq ≤ F was committed before the load, so a snapshot taken later finds it wherever
+  it then is, or it was discarded before that snapshot (tier coverage); **(b)** every
+  record with seq > F is in the thread's writing chunk or in a chunk this hold's drain has
+  not taken, so it gets a `close_seq` above `Global::close_seq` as read in this or any
+  earlier hold. Proof of (b): if a chunk C' holding a record > F had been drained by this
+  hold (or an earlier one), the store of its floor F' > F is sequenced before the push of
+  C' (release CAS); pushes continue each other's release sequence and the drain's acquire
+  exchange observed the push (as `drain_closed_locked` already relies on), so the load
+  returns ≥ F'. Storing after the push instead breaks (b): an owner descheduled between
+  push and store leaves a stale floor while its chunk is already drained, and the chunk's
+  records would be reported lost if it is recycled before the snapshot. The streamer uses
+  the floor as the cursor of a thread attached before the connection (1.7 "History on
+  connect").
   **Self-recycle** happens only when the free stack is empty (a burst faster than the
   service thread refills): the thread takes the pool lock with `try_lock_until`, spinning
   at most 50 µs in total for this switch (`kAppLockSpinNs`), never parking, sleeping
@@ -808,7 +832,9 @@ exports so they never stall streaming.
   (up to `committed`), unpinned — open zones, TrackEnd for the tracks not alive at the
   snapshot (a thread that exits after the cut is ended live, after its records),
   HistoryEnd. It remembers, per thread, the last sent `seq`, and per chunk how far it
-  has been streamed.
+  has been streamed. Between the hold that reads the completion counter and the
+  snapshot it reads the seq floor (1.3) of every thread then attached (see "History on
+  connect").
 * Live loop every `stream_interval_ms`: reads newly committed bytes of current
   chunks and chunks closed since the last pass (FIFO completion sequence). Per
   thread, records with `seq` ≤ cursor are skipped. If a chunk was recycled before it
@@ -833,7 +859,35 @@ exports so they never stall streaming.
   that much more resident memory — `malloc_trim` is not used, it holds the arena
   locks for milliseconds and would stall application `malloc`s); the live cursor per source
   thread starts after the highest snapshot `seq`; a thread attached after the cut starts
-  at `seq` 0, also when it has already exited when its first record is streamed. Live
+  at `seq` 0, also when it has already exited when its first record is streamed. A
+  thread attached before the cut starts at max(highest snapshot `seq`, its **seq
+  floor**), so it has a cursor even with no record in the history (attached but nothing
+  recorded yet: pool workers registered at start-up; or its records aged out): its
+  records lost from tier 0 before the live walk reached them are a gap like anyone
+  else's, also when it exits before recording again. `start()` reads the floors after
+  the hold that reads `hist_ck` / `hist_start` (and the number of slots in use) and
+  before the snapshot, in bulk-lock batches of 256 slots (ending early when an
+  application thread waits; the per-slot array is allocated before, 16 bytes per slot
+  per connection): for each slot that is `Active` with `t_create < hist_start`, its
+  track and floor. This partitions the threads exactly: attached before that hold and
+  Active at its floor read → floor; attached at or after it → `t_create >= hist_start`,
+  `seq` 0; exited by its floor read → all its records precede the snapshot (in it, or
+  tier coverage). Reading after the counter hold gives invariant (b) of 1.3 with
+  `ck = hist_ck` (every record above the floor gets a later `close_seq`, so the live walk
+  sees it or the gap reveals its loss); reading before the snapshot gives (a) (records
+  up to the floor are in the history or were discarded before it, so they are neither
+  skipped wrongly nor reported). Reading the floors before the counter hold would leave
+  the hole for a thread attaching in between (no floor, `t_create < hist_start`). The
+  floor is applied lazily when the thread's source is created (first record seen, its
+  exit observed, or one of its tier-0 chunks found recycled unstreamed, which opens the
+  gap at once: a thread that neither records nor exits again would otherwise never get
+  its retained records recovered); a source per idle thread up front would cost track maintenance a lookup
+  per thread per second. A floor can raise a cursor only up to the seq of the last close
+  before its read, all of which precedes the snapshot, so no record that is streamed
+  without the floor is skipped with it. The first `Dropped` range after a floor starts at
+  `hist_start` unless the record at the floor is in the history (clamped to the range's
+  end). Slot reuse: attach resets the floor, and the new thread has another track id, so
+  the floor read for the old one never applies to it. Live
   passes walk the writing chunks and the tier-0 chunks closed since the last pass; gaps
   are recovered from D1/F1/D2/… (records demoted meanwhile) and only true losses become
   `Dropped` (t_from/t_to = end times of the records bracketing the gap). Recovery runs
@@ -862,7 +916,12 @@ exports so they never stall streaming.
   is recovered from the lower tiers or reported as `Dropped`, and only then (exit
   resolved, no gap of the thread left to recover) is `TrackEnd` sent, so it follows
   the thread's last records (also for a thread none of whose records was streamed yet,
-  e.g. one defined only by its OpenZone set at the history end). If the thread's slot was reused before the exit was
+  e.g. one defined only by its OpenZone set at the history end). For such a thread the
+  gap starts above its cursor: `seq` 0 if it attached after the cut, its seq floor if it
+  was attached before (so a thread that had recorded nothing at the connect and whose
+  records after it all left tier 0 unstreamed is reported, not ended silently); a
+  thread that had already exited at the floor read has no cursor and needs none (its
+  records all precede the snapshot). If the thread's slot was reused before the exit was
   observed, the final `seq` comes from the graveyard (1.2): the scan also reads the
   entries buried since its previous run, which covers a thread never streamed in this
   connection too. Only a thread already evicted from the graveyard (`4 × max_threads`

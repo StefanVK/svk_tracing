@@ -1532,13 +1532,17 @@ TEST_CASE("an allocation failure while a save job is built does not block later 
 }
 
 namespace {
-// Moves the calling thread's record sequence counter (owner-thread state) close to the 40-bit wrap.
+// Moves the calling thread's record sequence counter (owner-thread state) close to the 40-bit wrap, and its seq
+// floor with it, as if it had recorded that many records and closed a chunk after the last (a consumer connecting
+// now takes the floor as the thread's cursor; it must not lie 2^40 - 60 below the next seq).
 // (Runs on worker threads: no doctest assertions here.)
 bool set_my_seq(uint64_t seq) {
     sd::Global* g = sd::G();
     const uint64_t track = svkt::detail::current_track();
     if (!g || track == 0) return false;
-    g->slots[track & (sd::kMaxThreadsLimit - 1)].seq = seq;
+    sd::ThreadSlot& t = g->slots[track & (sd::kMaxThreadsLimit - 1)];
+    t.seq = seq;
+    t.seq_floor.store(seq, std::memory_order_release);
     return true;
 }
 }  // namespace
@@ -2208,6 +2212,202 @@ TEST_CASE("a thread started after connecting and first streamed after its exit i
     CHECK(received + dropped == static_cast<uint64_t>(kFirst + kRest));
     CHECK(dropped > 0);
     st.stop();
+}
+
+// ---------------------------------------------------------------------------------------
+// Seq floors (DESIGN 1.7 "History on connect"): a thread attached before the connect with no record in the
+// history still has a cursor, so its records lost from tier 0 before the live walk reached them are reported.
+// ---------------------------------------------------------------------------------------
+namespace {
+template <int kLevel>
+void floor_zones(int n) {
+    for (int i = 0; i < n; ++i) {
+        SVKT_ZONE("floor_zone", static_cast<svkt::Level>(kLevel));
+    }
+}
+
+// A thread attaches (register_thread, nothing recorded) before Streamer::start; after the cut it records kFirst
+// zones, another thread overruns tier 0 (its chunks leave tier 0 unstreamed), then it records kRest more.
+// during_history: the records and the overrun happen before the history is pumped out.
+void attached_before_scenario(bool important, bool exits, bool during_history) {
+    sd::Global* g = sd::G();
+    REQUIRE(g);
+    constexpr int kFirst = 5000, kRest = 10;  // kFirst: several 32 KiB chunks
+    Latch attached, go_first, first_done, go_rest, rest_done, go_exit;
+    std::atomic<uint64_t> track{0};
+    auto zones = [important](int n) {
+        if (important) floor_zones<static_cast<int>(svkt::Level::Important)>(n);
+        else floor_zones<static_cast<int>(svkt::Level::Detail)>(n);
+    };
+    std::thread w([&] {
+        svkt::register_thread("attached before the cut");
+        track.store(sd::current_track());
+        attached.open();
+        go_first.wait();
+        zones(kFirst);
+        first_done.open();
+        go_rest.wait();
+        zones(kRest);
+        rest_done.open();
+        if (!exits) go_exit.wait();
+    });
+    attached.wait();
+    const uint64_t tr = track.load();
+    sd::Streamer st(*g);
+    st.start(0);
+    File f;
+    if (!during_history) {
+        finish_history(st, f);
+        live_passes(st, f, 2);
+    }
+    go_first.open();
+    first_done.wait();
+    const uint64_t drops0 = g->chunks_dropped.load(), lost0 = g->events_lost_demote.load();
+    overrun_tier0("attached before filler");
+    const uint64_t drops = g->chunks_dropped.load() - drops0;
+    const uint64_t lost_demote = g->events_lost_demote.load() - lost0;
+    go_rest.open();
+    rest_done.wait();
+    if (exits) w.join();
+    if (during_history) finish_history(st, f);
+    CHECK_FALSE(st.in_history());
+    live_passes(st, f, 40);
+    check_clean(f);
+    uint64_t received = 0, dropped = 0, msgs = 0;
+    account_src(f, tr, received, dropped, msgs);
+    INFO("important " << important << " exits " << exits << " during_history " << during_history << ": received "
+                      << received << " dropped " << dropped << " (" << msgs << " msgs), chunks dropped undemoted "
+                      << drops << ", records lost mid-demotion " << lost_demote << ", recovered "
+                      << st.counters().records_recovered);
+    CHECK(tr != 0);
+    CHECK(received + dropped == static_cast<uint64_t>(kFirst + kRest));
+    if (important) {
+        // Retained in tier 1: recovered, except records the producer lost while demoting them (see
+        // exited_thread_scenario for the bound).
+        if (drops == 0) CHECK(dropped <= lost_demote);
+    } else {
+        CHECK(dropped > 0);  // Detail records do not leave tier 0
+    }
+    if (exits) CHECK(f.track_end_count[tr] == 1);
+    go_exit.open();
+    if (w.joinable()) w.join();
+    st.stop();
+}
+
+// close_writing() test hook: parks the armed thread right after its closed-list push (before it un-publishes
+// the chunk), until released.
+std::atomic<std::thread::id> g_floor_hook_armed{};
+std::atomic<bool> g_floor_hook_parked{false}, g_floor_hook_release{false};
+void floor_hook(uint32_t) {
+    if (g_floor_hook_armed.load() != std::this_thread::get_id()) return;
+    g_floor_hook_parked = true;
+    while (!g_floor_hook_release.load()) std::this_thread::yield();
+}
+
+// A thread records kPre zones, then its chunk close parks between the closed-list push and the un-publish
+// (seq floor kPre stored before the push). lost_before_cut: tier 0 is overrun meanwhile (the kPre records are
+// discarded before the connect: tier coverage, not stream loss); the cut is taken with the owner still parked.
+// After the release it records kFirst zones; with lost_before_cut these are overrun too, then kRest follow.
+void floor_window_scenario(bool lost_before_cut, int kFirst, int kRest, uint64_t& received, uint64_t& dropped,
+                           size_t& distinct) {
+    sd::Global* g = sd::G();
+    constexpr int kPre = 300;
+    Latch first_done, go_rest, rest_done, go_exit;
+    std::atomic<uint64_t> track{0};
+    g_floor_hook_armed = std::thread::id{};
+    g_floor_hook_parked = false;
+    g_floor_hook_release = false;
+    sd::g_close_test_hook.store(&floor_hook);
+    std::thread w([&] {
+        svkt::register_thread("floor window writer");
+        track.store(sd::current_track());
+        floor_zones<static_cast<int>(svkt::Level::Detail)>(kPre);
+        g_floor_hook_armed = std::this_thread::get_id();
+        sd::flush_current_thread();  // close_writing: parks in the hook after the push
+        g_floor_hook_armed = std::thread::id{};
+        floor_zones<static_cast<int>(svkt::Level::Detail)>(kFirst);
+        first_done.open();
+        go_rest.wait();
+        floor_zones<static_cast<int>(svkt::Level::Detail)>(kRest);
+        rest_done.open();
+        go_exit.wait();
+    });
+    while (!g_floor_hook_parked.load()) std::this_thread::yield();
+    if (lost_before_cut) overrun_tier0("floor window filler 1");  // the pushed chunk is drained and recycled
+    sd::Streamer st(*g);
+    st.start(0);
+    File f;
+    finish_history(st, f);
+    live_passes(st, f, 2);
+    g_floor_hook_release = true;
+    first_done.wait();
+    sd::g_close_test_hook.store(nullptr);
+    if (lost_before_cut) overrun_tier0("floor window filler 2");
+    go_rest.open();
+    rest_done.wait();
+    live_passes(st, f, 40);
+    check_clean(f);
+    const uint64_t tr = track.load();
+    uint64_t msgs = 0;
+    account_src(f, tr, received, dropped, msgs);
+    std::set<std::pair<uint64_t, uint64_t>> seen;
+    for (const auto& z : f.zones)
+        if (z.track == tr) seen.insert({z.t0, z.t1});
+    distinct = seen.size();
+    go_exit.open();
+    w.join();
+    st.stop();
+}
+}  // namespace
+
+TEST_CASE("a thread attached before the connect that had recorded nothing: records lost from tier 0 are reported") {
+    REQUIRE(env().ok);
+    wait_disconnected();
+    attached_before_scenario(false, false, false);
+}
+
+TEST_CASE("a thread attached before the connect that had recorded nothing and exits: its lost records are reported") {
+    REQUIRE(env().ok);
+    wait_disconnected();
+    attached_before_scenario(false, true, false);
+}
+
+TEST_CASE("a thread attached before the connect that had recorded nothing: retained records are recovered") {
+    REQUIRE(env().ok);
+    wait_disconnected();
+    attached_before_scenario(true, false, false);
+}
+
+TEST_CASE("a thread attached before the connect: records lost while the history is sent are reported") {
+    REQUIRE(env().ok);
+    wait_disconnected();
+    attached_before_scenario(false, false, true);
+}
+
+TEST_CASE("seq floor of an owner parked between push and un-publish: records lost before the cut are not reported") {
+    REQUIRE(env().ok);
+    wait_disconnected();
+    uint64_t received = 0, dropped = 0;
+    size_t distinct = 0;
+    floor_window_scenario(true, 5000, 10, received, dropped, distinct);
+    INFO("received " << received << " dropped " << dropped);
+    // Exactly the records after the cut: the 300 discarded before it are not over-reported (a floor stored after
+    // the push would be 0 here: 5310), and none is silent (no floor: 914 received, nothing dropped).
+    CHECK(received + dropped == 5010);
+    CHECK(dropped > 0);
+    CHECK(distinct == received);
+}
+
+TEST_CASE("seq floor of an owner parked between push and un-publish at the cut: every record streamed once") {
+    REQUIRE(env().ok);
+    wait_disconnected();
+    uint64_t received = 0, dropped = 0;
+    size_t distinct = 0;
+    floor_window_scenario(false, 100, 0, received, dropped, distinct);
+    INFO("received " << received << " dropped " << dropped);
+    CHECK(received == 400);  // 300 in the history, 100 live
+    CHECK(distinct == 400);
+    CHECK(dropped == 0);
 }
 
 TEST_CASE("an exited thread whose slot was reused before its exit was observed: the lost tail is reported") {

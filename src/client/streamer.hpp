@@ -10,7 +10,12 @@
 // incrementally (bounded output per call), followed by the OpenZone sets (minus zones whose
 // Zone record was sent), TrackEnd for tracks not alive at the snapshot (a thread that exited after
 // the cut is ended by track maintenance, after its live records) and HistoryEnd. Per source thread
-// the highest seq of the snapshot becomes the live cursor.
+// the highest seq of the snapshot becomes the live cursor. Between the counter read and the snapshot,
+// start() also reads the seq floor (ThreadSlot::seq_floor) of every thread that is Active and was
+// attached before the cut: its cursor starts at max(floor, highest snapshot seq), so a thread that
+// had no record in the history (attached, nothing recorded yet, or its records aged out) still has
+// a baseline and its records lost from tier 0 before the walk reached them are a gap. A thread
+// attached after the cut starts at seq 0.
 //
 // Live streaming
 // --------------
@@ -41,8 +46,10 @@
 // final seq: an open gap then recovers what is still in the lower tiers. The thread's TrackEnd
 // and cursor wait until the exit is resolved and its gaps are recovered. An exited thread none
 // of whose records was seen yet (one that started before the cut, or a track defined only by its
-// OpenZone set at the history end) gets a source too, without a cursor, so its TrackEnd also
-// waits for the next complete tier-0 walk.
+// OpenZone set at the history end) gets a source too, so its TrackEnd also waits for the next
+// complete tier-0 walk; its cursor is the seq floor (attached before the cut), seq 0 (after it),
+// or none (an unknown track, or a thread that had exited by the floor scan: all its records
+// preceded the snapshot); without a cursor its exit is not resolved against a final seq.
 //
 // Recovery (DESIGN 1.7 "recovered from the tiers they were demoted into")
 // -----------------------------------------------------------------------
@@ -194,6 +201,16 @@ private:
     bool exit_pending(uint64_t src, const TrackInfo& now);
     // A source created to follow the exit of a thread none of whose records was seen yet.
     Src& exit_source(uint64_t track, bool known, uint64_t t_create);
+    // Seq floors read by start() (see "History (on connect)" in the header comment): per thread slot, the track
+    // that was Active and attached before the cut (0: none) and its ThreadSlot::seq_floor (40 bits).
+    struct Floor {
+        uint64_t track = 0;
+        uint64_t seq40 = 0;
+    };
+    void read_floors(uint32_t lim);
+    bool has_floor(uint64_t src) const;
+    // Gives a new source of a thread with a floor its baseline (cursor = floor, checkpoint = hist_ck_).
+    bool apply_floor(uint64_t src, Src& s);
     using SrcMap = std::unordered_map<uint64_t, Src>;
     // Drops the cursor of a source whose exit was resolved (records it in exit_done_).
     SrcMap::iterator erase_src(SrcMap::iterator it);
@@ -271,6 +288,8 @@ private:
     std::unordered_set<OpenKey, OpenKeyHash> hist_open_;
     uint64_t hist_start_ticks_ = 0;
     uint64_t hist_ck_ = 0;
+    // Per thread slot (16 bytes each, per connection; an entry is cleared when its source is dropped).
+    std::vector<Floor> floor_;
 
     // live
     uint64_t pass_ = 0;
