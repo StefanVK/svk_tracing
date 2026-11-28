@@ -83,6 +83,10 @@ static_assert(std::is_same_v<decltype(Head{}->*Chain0{}.args("verdict", "ok")), 
 static_assert(std::is_same_v<decltype(Head{}->*Chain0{}.flow_end(1).name("abc")), ZoneN<16>>);
 static_assert(std::is_same_v<decltype(Head{}->*Chain0{}.severity(svkt::Severity::Error)), ZoneN<0, true>>);
 static_assert(sizeof(ZoneN<0, true>) == 40);
+// A chain may use the whole kMaxPayloadBytes (one byte more is a compile error: static_assert in Builder)
+static_assert(std::is_same_v<
+              decltype(Head{}->*Chain0{}.name<svkt::detail::kMaxPayloadBytes - 3>(std::declval<const std::string&>())),
+              ZoneN<svkt::detail::kMaxPayloadBytes>>);
 
 TEST_CASE("chain: plain zones, options, function zones, depth") {
     ensure_init();

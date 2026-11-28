@@ -1273,11 +1273,17 @@ bool switch_chunk_impl(Global& g, ThreadSlot* t) noexcept {
     return true;
 }
 
-// Chunk switch for emit() (cold, out of line). Returns false if the record is lost (the reentrancy
-// guard is then already released).
-SVKT_NOINLINE bool emit_new_chunk(ThreadSlot* t, uint32_t size) noexcept {
+// Every accepted record fits the u16 size of rec::Header, also after demotion adds src + track (16 bytes),
+// and its wire body fits proto::kMaxRecordBody (the encoder adds at most 4 bytes per arg, 255 args, and
+// 33 bytes of fixed fields and counts).
+static_assert(kMaxPayloadBytes + rec::kHeaderSize + 16 + 24 <= rec::kMaxRecordSize);
+static_assert(kMaxPayloadBytes + 4 * 255 + 33 <= proto::kMaxRecordBody);
+
+// Chunk switch for emit() (cold, out of line), and the oversized payloads emit_w() sends here. Returns
+// false if the record is lost (the reentrancy guard is then already released).
+SVKT_NOINLINE bool emit_new_chunk(ThreadSlot* t, uint32_t size, uint32_t pl_len) noexcept {
     Global* g = G();
-    if (!g || size > g->chunk_size || !switch_chunk(*g, t)) {
+    if (!g || size > g->chunk_size || pl_len > kMaxPayloadBytes || !switch_chunk(*g, t)) {
         ++t->seq;  // the lost record consumes a sequence number (visible as a gap)
         bump(t->n_dropped_no_chunk);
         if (void (*hook)(uint64_t, uint64_t, int) = g_loss_test_hook.load(std::memory_order_acquire))
@@ -1310,8 +1316,11 @@ SVKT_HOT_INLINE bool emit_w(ThreadSlot* t, proto::Rec kind, uint8_t level, uint1
     const uint32_t raw = rec::kHeaderSize + (track ? 8u : 0u) + body_len + pl_len;
     const uint32_t size = rec::align8(raw);
     uint32_t off = t->write_off;
-    if (off + size > t->cap) [[unlikely]] {
-        if (!emit_new_chunk(t, size)) return false;
+    // pl_len is checked here, not only in emit_new_chunk(): with a chunk larger than 64 KiB an oversized
+    // record can fit the room left and would never get there. Testing pl_len (folded away where it is a
+    // constant) rather than size also covers a wrap of raw. emit_new_chunk() drops it before switching.
+    if (off + size > t->cap || pl_len > kMaxPayloadBytes) [[unlikely]] {
+        if (!emit_new_chunk(t, size, pl_len)) return false;
         off = 0;
     }
     uint8_t* d = t->data + off;

@@ -29,6 +29,8 @@ svkt_client_test(svkt_client_chain_tests test_chain.cpp test_chain_levels.cpp te
 set_source_files_properties(test_chain_levels.cpp PROPERTIES COMPILE_DEFINITIONS "SVKT_MIN_COMPILE_LEVEL=2")
 set_source_files_properties(test_chain_disabled.cpp PROPERTIES COMPILE_DEFINITIONS "SVKT_ENABLED=0")
 svkt_client_test(svkt_client_tier_tests test_tiers.cpp)
+# Record and payload size limits with 1 MiB chunks
+svkt_client_test(svkt_client_record_size_tests test_record_size.cpp)
 svkt_client_test(svkt_client_pool_tests test_pool.cpp)
 svkt_client_perf_test(svkt_client_pool_tests)
 svkt_client_test(svkt_client_fibermeta_tests test_fibermeta.cpp)
