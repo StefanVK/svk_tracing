@@ -33,7 +33,6 @@
 #include <mutex>
 #include <optional>
 #include <random>
-#include <source_location>
 #include <thread>
 #include <vector>
 
@@ -188,8 +187,8 @@ public:
         std::exception_ptr ex;
         // One promise type serves every coroutine function, so each coroutine is named after its function: the
         // defaulted argument is evaluated in the coroutine ("db_lookup", "handle_request").
-        Task get_return_object(std::source_location loc = std::source_location::current()) {
-            this->svkt_set_site(loc);
+        Task get_return_object(svkt::coro::Site site = {}) {
+            this->svkt_set_site(site);
             return Task(std::coroutine_handle<promise_type>::from_promise(*this));
         }
         void unhandled_exception() noexcept { ex = std::current_exception(); }

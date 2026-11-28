@@ -1078,7 +1078,8 @@ exports so they never stall streaming.
   (2) only then call the inner `await_suspend(h)` and return its result unchanged;
   (3) never touch `*this`, the promise or the frame afterwards (another thread may
   have resumed and destroyed it); (4) re-enter only in `await_resume`; (5) if the
-  inner `await_suspend` throws, re-enter and rethrow.
+  inner `await_suspend` throws, re-enter and rethrow (a build without exceptions,
+  `-fno-exceptions` or MSVC without `/EHsc`, calls it without a `try` block).
 * `svkt::FiberScope` (manual enter/leave RAII) keeps the previous-context stack in
   TLS, asserts it is destroyed on the same thread, and must not span `co_await`.
   Its Fiber may be destroyed inside it (`~Fiber` leaves the fiber, or makes its frame
@@ -1185,10 +1186,20 @@ exports so they never stall streaming.
   static location; the wire gets one string per name and connection). The macro
   names are provisional (STATUS, open decisions); the C API has no named `note_wake`
   (`svkt_flow` with a location of its own is named already), Python has `name=`.
-* **Coroutine sites** (`svkt_set_site(std::source_location)`): one promise type usually
+* **Coroutine sites** (`svkt_set_site(svkt::coro::Site)`): one promise type usually
   serves every coroutine function of an application (`Task<T>`), so a static
-  `svkt_name` names them all alike. A defaulted `std::source_location` argument of
-  `get_return_object()` is evaluated in the coroutine function; passing it to
+  `svkt_name` names them all alike. A defaulted argument of `get_return_object()` is
+  evaluated in the coroutine function:
+  `Task get_return_object(svkt::coro::Site site = {}) { svkt_set_site(site); ... }`.
+  `Site` holds the function name, file name and line of a `std::source_location` (one
+  converts to it implicitly). Its constructor's default argument is
+  `std::source_location::current()`, on g++ 13 and later `__builtin_source_location()`,
+  the builtin that `current()` wraps: g++ 13 rejects `current()` in this default
+  argument at `-O0` ("taking address of an immediate function", GCC PR 110855), the
+  builtin is not `consteval` and gives the same strings and line (g++ 11 / 12 return
+  `const void*` from it, so they keep `current()`). A `std::source_location` argument
+  defaulted to `current()` in the user's own promise would meet the same g++ 13 error,
+  which is why the parameter type is the library's. Passing the site to
   `svkt_set_site()` names the fiber and the lifetime zone with the short function name
   (`svkt::short_function_name`, `src/common/svkt/func_name.hpp`, the function the
   viewer groups fibers with) and gives the lifetime zone a location of its own: the

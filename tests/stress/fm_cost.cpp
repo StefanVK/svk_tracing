@@ -24,15 +24,15 @@
 using Clock = std::chrono::steady_clock;
 
 namespace {
-// Flow: the creation flow (TracedPromise default). Site: named after the coroutine function (svkt_set_site).
-template <bool Flow, bool Site>
+// Flow: the creation flow (TracedPromise default). Named: named after the coroutine function (svkt_set_site).
+template <bool Flow, bool Named>
 struct SyncT {
     struct promise_type : svkt::coro::TracedPromise<promise_type> {
         static constexpr const char* svkt_name = "sync task";
         static constexpr bool svkt_flow_create = Flow;
-        SyncT get_return_object(std::source_location loc = std::source_location::current()) {
-            if constexpr (Site) this->svkt_set_site(loc);
-            else (void)loc;
+        SyncT get_return_object(svkt::coro::Site site = {}) {
+            if constexpr (Named) this->svkt_set_site(site);
+            else (void)site;
             return SyncT{std::coroutine_handle<promise_type>::from_promise(*this)};
         }
         void return_void() noexcept {}

@@ -1,14 +1,14 @@
-// SVKT — C++20 coroutine support (DESIGN 1.8).
+// SVKT - C++20 coroutine support (DESIGN 1.8).
 //
 // Baseline (any coroutine library): declare an svkt::Fiber in the coroutine body and record with
-// SVKT_FIBER_ZONE(fiber, "name") — see svkt.hpp. This header adds:
+// SVKT_FIBER_ZONE(fiber, "name"), see svkt.hpp. This header adds:
 //
-//  * svkt::FiberScope — manual RAII enter/leave of a fiber on the current thread. While entered,
+//  * svkt::FiberScope: manual RAII enter/leave of a fiber on the current thread. While entered,
 //    ordinary SVKT_ZONE / SVKT_INSTANT / ... (also in synchronous callees) record on the fiber's
 //    track, and the thread's track receives a FiberSlice for the interval. Must be destroyed on
 //    the thread that created it and must NOT span a co_await.
 //
-//  * svkt::coro::TracedPromise<Derived> — optional automatic mode for coroutine types you own.
+//  * svkt::coro::TracedPromise<Derived>: optional automatic mode for coroutine types you own.
 //    Derive your promise_type from it (CRTP). It owns a Fiber, wraps every co_await (via
 //    await_transform), the initial/final suspend points and co_yield, so the fiber is entered on
 //    every resumption and left at every suspension, whichever thread resumes it. It also records
@@ -32,13 +32,16 @@
 //
 //    One promise type for many coroutine functions (a generic Task<T>): name each coroutine after
 //    its function instead of the promise type by handing the mixin the coroutine's source location.
-//    A defaulted std::source_location argument of get_return_object() is evaluated in the coroutine:
+//    A defaulted svkt::coro::Site argument of get_return_object() is evaluated in the coroutine:
 //
-//          Task get_return_object(std::source_location loc = std::source_location::current()) {
-//              svkt_set_site(loc);  // before the coroutine first runs
+//          Task get_return_object(svkt::coro::Site site = {}) {
+//              svkt_set_site(site);  // before the coroutine first runs
 //              return Task(std::coroutine_handle<promise_type>::from_promise(*this));
 //          }
 //
+//    svkt::coro::Site is the coroutine's std::source_location (one converts to it implicitly); use
+//    it instead of a defaulted std::source_location::current() argument, which g++ 13 rejects at
+//    -O0 ("taking address of an immediate function", GCC PR 110855).
 //    The fiber track and the lifetime zone are then named with the short function name
 //    ("Net::Gateway::fetch": svkt::short_function_name in <svkt/func_name.hpp>, the function the
 //    viewer shortens fiber names with), and the lifetime zone carries the full
@@ -50,9 +53,7 @@
 //    "fn::<lambda_1>::operator ()" by MSVC, which numbers them. What compilers report (measured):
 //    g++ 11 and clang 18 function, file and line; MSVC 19.5x the same in get_return_object() but
 //    only the function in a promise constructor's default argument; MSVC 19.3x only the function;
-//    clang 15 nothing (the call is ignored and svkt_name stays). g++ 13.3 rejects the defaulted
-//    argument at -O0 ("taking address of an immediate function"; -Og and higher, g++ 11 / 12 / 14
-//    and clang 18 compile it: docs/STATUS.md open item 20). The line is the one the compiler
+//    clang 15 nothing (the call is ignored and svkt_name stays). The line is the one the compiler
 //    assigns to the implicit call: the function's closing brace (g++, MSVC) or its name (clang).
 //    The location must not be captured in a base class or an implicit constructor: it then names
 //    the promise type. Sites are kept in a fixed table (4096 coroutine functions per process;
@@ -93,7 +94,7 @@
 //    set them project-wide. Mixing them violates the ODR and corrupts memory (an awaiter compiled
 //    in a stripped TU writes the continuation where the instrumented frame keeps its Fiber).
 //
-//  * svkt::coro::note_wake(fiber_or_handle) — executors call it when posting a coroutine for
+//  * svkt::coro::note_wake(fiber_or_handle): executors call it when posting a coroutine for
 //    resumption (before handing the handle to another thread): it records a flow begin in the
 //    poster's current zone and stores the id in the fiber; the next *entry* of the fiber (a
 //    FiberScope, or a TracedPromise resumption) consumes it and records the matching flow end on
@@ -118,6 +119,9 @@
 // is touched afterwards (another thread may already have resumed or destroyed it). The fiber is
 // re-entered only in await_resume; if the inner await_suspend throws, it is re-entered and the
 // exception rethrown.
+//
+// The header compiles without exception support (-fno-exceptions; MSVC without /EHsc): the
+// wrappers then call the inner await_suspend without a try block.
 #pragma once
 
 #include <svkt/svkt.hpp>
@@ -224,6 +228,32 @@ decltype(auto) get_awaiter(T&& t) {
 
 }  // namespace detail
 
+// Source location of a coroutine function, for svkt_set_site(): a defaulted `svkt::coro::Site site = {}`
+// argument of get_return_object() captures the coroutine's location (header comment). A std::source_location
+// converts to it implicitly. Holds the addresses of the location's strings (static storage), not copies.
+class Site {
+public:
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 13
+    // g++ 13 rejects std::source_location::current() in this default argument at -O0 (GCC PR 110855): the
+    // builtin that current() wraps is not consteval and gives the same strings and line.
+    Site(decltype(__builtin_source_location()) loc = __builtin_source_location()) noexcept
+        : function_(loc->_M_function_name), file_(loc->_M_file_name), line_(loc->_M_line) {}
+    Site(const std::source_location& loc) noexcept
+        : function_(loc.function_name()), file_(loc.file_name()), line_(loc.line()) {}
+#else
+    Site(const std::source_location& loc = std::source_location::current()) noexcept
+        : function_(loc.function_name()), file_(loc.file_name()), line_(loc.line()) {}
+#endif
+    const char* function_name() const noexcept { return function_; }
+    const char* file_name() const noexcept { return file_; }
+    uint32_t line() const noexcept { return line_; }
+
+private:
+    const char* function_;
+    const char* file_;
+    uint32_t line_;
+};
+
 // Non-template part of the mixin: the fiber, the "entered on this thread" flag and the lifetime
 // zone. All members are only touched by the thread currently running the coroutine, except
 // done_flow_ (stored by the thread on which another coroutine starts to wait for this one).
@@ -265,7 +295,7 @@ public:
     // Names the fiber and its lifetime zone after the coroutine function at `loc` (header comment).
     // Call it before the coroutine first runs: in get_return_object() or the promise constructor.
     // Calls after it first ran, and locations without a function name, change nothing.
-    void svkt_set_site(const std::source_location& loc) noexcept {
+    void svkt_set_site(const Site& loc) noexcept {
         if (life_begun_) return;
         const svkt::detail::CoroSite* const site =
             svkt::detail::coro_site(loc.function_name(), loc.file_name(), loc.line());
@@ -344,7 +374,7 @@ public:
     void svkt_leave() noexcept {}
     void svkt_finish() noexcept {}
     void svkt_rename(std::string_view) noexcept {}
-    void svkt_set_site(const std::source_location&) noexcept {}
+    void svkt_set_site(const Site&) noexcept {}
 };
 
 // note_wake for coroutines whose promise derives from TracedPromise.
@@ -371,7 +401,8 @@ namespace detail {
 inline constexpr unsigned kFlowAwait = 1, kFlowSuspend = 2;
 
 // The traced coroutine an awaiter waits for: the promise of its svkt_awaited() handle, or nullptr
-// (no such member, a null handle, or a promise that is not traced).
+// (no such member, a null handle, or a promise that is not traced). Every branch returns on its own:
+// a return after the if-constexpr chain is unreachable code to MSVC /Od /W4 (C4702).
 template <class A>
 TracedPromiseBase* awaited_promise(A& aw) noexcept {
     if constexpr (requires { aw.svkt_awaited(); }) {
@@ -382,9 +413,12 @@ TracedPromiseBase* awaited_promise(A& aw) noexcept {
         if constexpr (std::is_base_of_v<TracedPromiseBase, P>) {
             const auto h = aw.svkt_awaited();
             return h ? static_cast<TracedPromiseBase*>(std::addressof(h.promise())) : nullptr;
+        } else {
+            return nullptr;
         }
+    } else {
+        return nullptr;
     }
-    return nullptr;
 }
 
 // Wraps the awaiter of one co_await / co_yield / initial suspend. Src is the awaitable as passed
@@ -419,16 +453,9 @@ public:
         }
         // (1) leave first: slice end, previous context restored, ownership released.
         p->svkt_leave();
-        using R = decltype(aw_.await_suspend(h));
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
         try {
-            // (2) inner await_suspend; (3) its result is returned unchanged and nothing of the
-            // frame (this awaiter, the promise) is touched afterwards.
-            if constexpr (std::is_void_v<R>) {
-                aw_.await_suspend(h);
-                return;
-            } else {
-                return aw_.await_suspend(h);
-            }
+            return inner_suspend(h);
         } catch (...) {
             // (5) the coroutine was not suspended (so this awaiter is intact): it continues on this
             // thread with the exception
@@ -436,6 +463,9 @@ public:
             await_over();
             throw;
         }
+#else
+        return inner_suspend(h);  // no exceptions: (5) cannot happen
+#endif
     }
 
     decltype(auto) await_resume() {
@@ -445,6 +475,19 @@ public:
     }
 
 private:
+    // (2) inner await_suspend; (3) its result is returned unchanged and nothing of the frame (this
+    // awaiter, the promise) is touched afterwards.
+    template <class P>
+    decltype(auto) inner_suspend(std::coroutine_handle<P> h) {
+        using R = decltype(aw_.await_suspend(h));
+        if constexpr (std::is_void_v<R>) {
+            aw_.await_suspend(h);
+            return;
+        } else {
+            return aw_.await_suspend(h);
+        }
+    }
+
     // The wait of an await flow is over: the awaited coroutine forgets the flow (it may complete
     // later, when this coroutine was resumed by something else or did not suspend).
     void await_over() noexcept {

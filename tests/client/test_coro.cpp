@@ -900,9 +900,9 @@ public:
         static constexpr bool svkt_flow_await = O::await;
         static constexpr bool svkt_flow_suspend = O::suspend;
         std::coroutine_handle<> continuation;
-        FTask get_return_object(std::source_location loc = std::source_location::current()) {
-            if constexpr (O::site) this->svkt_set_site(loc);
-            else (void)loc;
+        FTask get_return_object(svkt::coro::Site site = {}) {
+            if constexpr (O::site) this->svkt_set_site(site);
+            else (void)site;
             return FTask(std::coroutine_handle<promise_type>::from_promise(*this));
         }
         void return_void() noexcept {}
@@ -946,14 +946,12 @@ private:
 
 using T = FTask<Defaults>;
 
-// Whether this compiler evaluates a defaulted std::source_location argument of get_return_object() in the
+// Whether this compiler evaluates a defaulted svkt::coro::Site argument of get_return_object() in the
 // coroutine (coro.hpp lists what was measured). Where it does not, svkt_set_site() changes nothing.
 struct Probe {
     struct promise_type {
         const char* fn = "";
-        Probe get_return_object(std::source_location loc = std::source_location::current()) {
-            return Probe{loc.function_name()};
-        }
+        Probe get_return_object(svkt::coro::Site site = {}) { return Probe{site.function_name()}; }
         std::suspend_never initial_suspend() noexcept { return {}; }
         std::suspend_never final_suspend() noexcept { return {}; }
         void return_void() noexcept {}
@@ -1073,12 +1071,30 @@ const Zone* lifetime_zone(const File& f, uint64_t track) {
 bool ends_with(const std::string& s, const std::string& tail) {
     return s.size() >= tail.size() && s.compare(s.size() - tail.size(), tail.size(), tail) == 0;
 }
+svkt::coro::Site site_of_caller(svkt::coro::Site site = {}) { return site; }
 }  // namespace
+
+TEST_CASE("svkt::coro::Site: the caller's location, like std::source_location::current()") {
+    static_assert(std::is_nothrow_convertible_v<std::source_location, svkt::coro::Site>);
+    // explicit std::source_location: the same strings (addresses) and line
+    const std::source_location loc = std::source_location::current();
+    const svkt::coro::Site from_loc = loc;
+    CHECK(from_loc.function_name() == loc.function_name());
+    CHECK(from_loc.file_name() == loc.file_name());
+    CHECK(from_loc.line() == loc.line());
+    // defaulted argument (g++ 13+: __builtin_source_location): the same text as current() at the call
+    // clang-format off
+    const svkt::coro::Site s = site_of_caller(); const std::source_location here = std::source_location::current();
+    // clang-format on
+    CHECK(std::string(s.function_name()) == here.function_name());
+    CHECK(std::string(s.file_name()) == here.file_name());
+    CHECK(s.line() == here.line());
+}
 
 TEST_CASE("coroutine sites: fiber and lifetime zone named after the coroutine function") {
     ensure_init();
     const bool sites = sitetest::sites_supported();
-    MESSAGE("std::source_location in get_return_object() names the coroutine: " << sites);
+    MESSAGE("svkt::coro::Site in get_return_object() names the coroutine: " << sites);
 #if defined(_MSC_VER) || (defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && __clang_major__ >= 18)
     CHECK(sites);  // MSVC 19.3x / 19.5x, g++ 11+ and clang 18 do (clang 15 does not; 16 and 17 not measured)
 #endif
