@@ -368,8 +368,8 @@ Streamer::Src& Streamer::source(uint64_t src) {
         // A thread that was attached before the cut has a seq floor (start()): every record above it
         // gets a close_seq above hist_ck_, so it is streamed or its loss is a gap, like those of a
         // thread started later. Otherwise (started before the cut and already Exited at the floor
-        // scan: all its records were committed before the snapshot, so they are in it or were
-        // discarded before it) the first record seen sets the cursor.
+        // scan: all its records were committed before the snapshot, so they are in it or its
+        // TierCoverage accounts for them) the first record seen sets the cursor.
         if (apply_floor(src, s)) return s;
         TrackInfo ti = lookup_track(g_, src);
         if (ti.known && ti.t_create >= hist_start_ticks_) {

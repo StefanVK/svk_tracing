@@ -423,7 +423,8 @@ Memory model (similar to Perfetto's shared-memory buffer / LTTng sub-buffers):
   by trailing drops only makes those drops reported). Invariant for a reader that holds
   the pool lock and loads `F = seq_floor` (acquire): **(a)** every record of the thread
   with seq ≤ F was committed before the load, so a snapshot taken later finds it wherever
-  it then is, or it was discarded before that snapshot (tier coverage); **(b)** every
+  it then is, or it left the retained history before or while that snapshot was taken
+  (the snapshot's TierCoverage, read after its copies, accounts for it); **(b)** every
   record with seq > F is in the thread's writing chunk or in a chunk this hold's drain has
   not taken, so it gets a `close_seq` above `Global::close_seq` as read in this or any
   earlier hold. Proof of (b): if a chunk C' holding a record > F had been drained by this
@@ -875,16 +876,27 @@ exports so they never stall streaming.
   tier coverage). Reading after the counter hold gives invariant (b) of 1.3 with
   `ck = hist_ck` (every record above the floor gets a later `close_seq`, so the live walk
   sees it or the gap reveals its loss); reading before the snapshot gives (a) (records
-  up to the floor are in the history or were discarded before it, so they are neither
-  skipped wrongly nor reported). Reading the floors before the counter hold would leave
+  up to the floor are in the history or accounted by its TierCoverage, so they are not
+  also reported as `Dropped`). Reading the floors before the counter hold would leave
   the hole for a thread attaching in between (no floor, `t_create < hist_start`). The
   floor is applied lazily when the thread's source is created (first record seen, its
   exit observed, or one of its tier-0 chunks found recycled unstreamed, which opens the
   gap at once: a thread that neither records nor exits again would otherwise never get
   its retained records recovered); a source per idle thread up front would cost track maintenance a lookup
   per thread per second. A floor can raise a cursor only up to the seq of the last close
-  before its read, all of which precedes the snapshot, so no record that is streamed
-  without the floor is skipped with it. The first `Dropped` range after a floor starts at
+  before its read: every record up to it is in the history or accounted by the history's
+  TierCoverage. That differs from a cursor set by the snapshot alone in two ways. Records
+  at or below the floor that leave the retained history between the cut and the
+  snapshot's copies (ordinary recycling) are accounted by TierCoverage only, no longer
+  also as `Dropped`. And one interleaving skips records the walk would otherwise stream:
+  the thread's chunk closed after the counter hold (so its `close_seq` is above
+  `hist_ck`, its records at or below the floor), it is the tier-0 head and pinned (by
+  this snapshot or another consumer's) when a discard-only recycle skips it and takes the
+  next chunk, the snapshot's copy of that next chunk fails so the snapshot ages out its
+  older copies (this chunk's records leave the history, counted as tier-1 discard
+  coverage), and recycling stops before it takes this chunk: its records are still in
+  tier 0 but below the cursor. They are accounted (coverage), not silent; it needs a
+  pinned head at exactly that point and is not handled further. The first `Dropped` range after a floor starts at
   `hist_start` unless the record at the floor is in the history (clamped to the range's
   end). Slot reuse: attach resets the floor, and the new thread has another track id, so
   the floor read for the old one never applies to it. Live
