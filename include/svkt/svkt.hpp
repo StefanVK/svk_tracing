@@ -318,12 +318,14 @@ void zone_begin(ZoneState& z, const SourceLoc& loc) noexcept;
 void zone_begin_fiber(ZoneState& z, const SourceLoc& loc, Fiber& fiber) noexcept;
 void zone_end(ZoneState& z) noexcept;
 void zone_end_payload(ZoneState& z, const Payload& p) noexcept;
-// Ends a zone with a payload of any size (up to a record); pl_flags carries TRUNCATED and the severity bits.
+// Ends a zone with a payload of up to kMaxPayloadBytes (larger: the record is dropped); pl_flags carries
+// TRUNCATED and the severity bits.
 void zone_end_x(ZoneState& z, const uint8_t* pl, uint32_t pl_len, uint16_t pl_flags) noexcept;
 void instant(const SourceLoc& loc, const Payload* p) noexcept;
 // The same with a severity (separate entry points: the Info ones above do no extra work).
 void instant_sev(const SourceLoc& loc, Severity sev, const Payload* p) noexcept;
-// An instant with a payload of any size; flags carries TRUNCATED and the severity bits.
+// An instant with a payload of up to kMaxPayloadBytes (larger: dropped); flags carries TRUNCATED and the
+// severity bits.
 void instant_x(const SourceLoc& loc, const uint8_t* pl, uint32_t pl_len, uint16_t flags) noexcept;
 void counter(const SourceLoc& loc, double value, std::string_view runtime_name) noexcept;
 void message(const SourceLoc& loc, std::string_view text) noexcept;
@@ -409,6 +411,12 @@ namespace detail {
 inline constexpr uint32_t kStringBudget = 256;  // default room for the runtime strings of one chained call
 inline constexpr uint32_t kNamedBytes = 256;    // payload of SVKT_ZONE_NAMED / SVKT_FIBER_ZONE_NAMED
 inline constexpr uint32_t kAsyncBytes = 256;    // payload of svkt::AsyncZone
+// Largest payload of one record. A chain's whole payload (all its calls together, and each call's budget)
+// must fit: enforced by static_assert in Builder. It keeps every record below the 16-bit size of the internal
+// record header (also after demotion adds src + track) and of the wire record body, so the u16 lengths
+// written by enc:: below cannot wrap either. The recorder drops larger payloads at run time. A record must
+// also fit one chunk (Config::chunk_size, 32 KiB by default): one that does not is dropped as well.
+inline constexpr uint32_t kMaxPayloadBytes = 32 * 1024;
 
 // ---- site options ----------------------------------------------------------------------------------------
 // The options of a macro: a level, a color, a severity, each optional; combined with `|` or given as
@@ -671,6 +679,8 @@ SVKT_INL_FN_ void put_pairs(Sink& s, uint32_t cap, K&& k, V&& v, Rest&&... rest)
     put_pairs<Exact>(s, cap, std::forward<Rest>(rest)...);
 }
 
+// The u16 lengths written here (and in arg_str / arg_exact) cannot wrap: lim and every literal are below
+// kMaxPayloadBytes (static_assert in Builder and Store).
 inline void name(Sink& s, uint32_t lim, std::string_view n) noexcept {
     const uint32_t r = s.room(lim);
     if (r < 3) {
@@ -710,6 +720,7 @@ constexpr uint32_t name_bytes() noexcept {
 
 template <size_t N, bool HasPayload>
 struct Store {
+    static_assert(N <= kMaxPayloadBytes, "svkt: payload larger than svkt::detail::kMaxPayloadBytes");
     uint16_t len = 0;
     uint16_t flags = 0;
     uint8_t buf[N > 0 ? N : 1];  // intentionally not initialized
@@ -790,6 +801,10 @@ struct Sev {
 
 template <class C>
 struct Builder {
+    // The payload so far (checked at every chained call, also for sites compiled out by their level). Each
+    // call's budget B is checked too, so the uint32 sum C::kEnd + ... + B cannot wrap.
+    static_assert(C::kEnd <= kMaxPayloadBytes,
+                  "svkt: the chained calls need more payload than svkt::detail::kMaxPayloadBytes");
     C c;
 
     // Key / value pairs. Keys: string-like (a literal is sized exactly). Values: integers, enums, floats, bool,
@@ -797,6 +812,7 @@ struct Builder {
     template <uint32_t B = kStringBudget, class... KV>
     SVKT_INL_ auto args(KV&&... kv) && noexcept {
         static_assert(sizeof...(KV) % 2 == 0, "svkt: args() takes key/value pairs");
+        static_assert(B <= kMaxPayloadBytes, "svkt: string budget larger than svkt::detail::kMaxPayloadBytes");
         using P = enc::Pairs<KV...>;
         using I = chain::Args<C::kEnd + P::fixed + (P::runtime ? B : 0), KV...>;
         return link(I{std::forward_as_tuple(std::forward<KV>(kv)...)});
@@ -810,6 +826,7 @@ struct Builder {
     // active zone.
     template <uint32_t B = kStringBudget, class S>
     SVKT_INL_ auto name(S&& n) && noexcept {
+        static_assert(B <= kMaxPayloadBytes, "svkt: string budget larger than svkt::detail::kMaxPayloadBytes");
         constexpr uint32_t add = std::is_invocable_v<S&> ? 3 + B : enc::name_bytes<S, B>();
         return link(chain::Name<C::kEnd + add, S>{std::forward<S>(n)});
     }
@@ -1232,8 +1249,10 @@ struct Once {
 // literal keys / values exactly; the run-time strings of one call (std::string, string_view, char*, a char
 // buffer, a runtime name) share a budget of 256 bytes, filled in order and cut (TRUNCATED) when it runs out
 // (.args<1024>(...) / .name<B>(...) set the budget of one call). The exact-size items of a call are reserved
-// first, so a long string never pushes them out. SVKT_ZONE_NAMED, SVKT_FIBER_ZONE_NAMED and AsyncZone have a
-// fixed 256-byte buffer instead (filled in call order).
+// first, so a long string never pushes them out. The whole payload is limited to 32 KiB
+// (svkt::detail::kMaxPayloadBytes, a compile error beyond), and a record larger than a chunk is dropped.
+// SVKT_ZONE_NAMED, SVKT_FIBER_ZONE_NAMED and AsyncZone have a fixed 256-byte buffer instead (filled in call
+// order).
 //
 // One zone macro per source line. SVKT_ZONE, SVKT_FUNCTION, SVKT_FIBER_ZONE and the _NAMED macros declare
 // locals named after __LINE__ (svkt_zone_<line>, svkt_fzone_<line>, and <var>_loc), so two of them on one

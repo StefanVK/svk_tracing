@@ -538,7 +538,15 @@ Memory model (similar to Perfetto's shared-memory buffer / LTTng sub-buffers):
   payload limit is the size of the zone's payload, fixed at compile time from its chained
   calls or, for `SVKT_ZONE_NAMED` and `AsyncZone`, 256 bytes (see 1.4); message text up to
   1 KiB (1024 bytes, C++ client; the Python client keeps up to the protocol's 4096
-  bytes). Excess is truncated and flagged `TRUNCATED`.
+  bytes). Excess is truncated and flagged `TRUNCATED`. No payload exceeds
+  `kMaxPayloadBytes` (32 KiB, `include/svkt/svkt.hpp`): a chain that needs more is a
+  compile error, and `emit_w()` drops a larger one at run time (`events_dropped_no_chunk`,
+  like a record larger than a chunk). The cap keeps every record within the u16 `size`
+  of the record header (`rec::kMaxRecordSize`, also after demotion adds src + track) and
+  its wire body within `proto::kMaxRecordBody`; checked by static_asserts in `core.cpp`.
+  The check is on the fast path (one compare, folded away for constant payloads), not
+  only at the chunk switch: a chunk larger than 64 KiB can have room for a record whose
+  size does not fit 16 bits.
 
 ### 1.4 Zones
 
@@ -553,7 +561,7 @@ Memory model (similar to Perfetto's shared-memory buffer / LTTng sub-buffers):
   256 bytes (`.args<1024>(...)` / `.name<B>(...)` set it for one call), filled in order
   and cut and flagged `TRUNCATED` when it runs out. The exact-size items of a call are
   reserved first, so a long string never pushes them out. That `N` is the per-zone
-  payload limit. A zone that needs args known only later is declared with
+  payload limit (at most `kMaxPayloadBytes`, 32 KiB: static_assert in `Builder`). A zone that needs args known only later is declared with
   `SVKT_ZONE_NAMED` (and `SVKT_FIBER_ZONE_NAMED`): a `ZoneN<256>` whose calls write into
   the fixed buffer in call order. `svkt::AsyncZone` also holds a 256-byte one.
 * **The chain** (`include/svkt/svkt.hpp`, `detail::Builder`, `detail::chain`). The chained

@@ -548,6 +548,26 @@ requests); since d95554b every run is green (7 green Linux runs in a row at ac11
 
 ## 6. Change log, newest first
 
+### 2026-11-28: records larger than the u16 record size (branch `record-size-cap`)
+
+Found while reading the minimal model of the pool: `emit_w()` wrote `size` unmasked into the first header word
+(`size | kind << 16 | ...`) and checked it only against the chunk (`emit_new_chunk`, `size > chunk_size`). With
+`chunk_size` >= 64 KiB and a chained payload past ~65.5 KB (`.args<B>` / `.name<B>` with a large B, or a C
+`svkt_args` used without `svkt_args_init`) the stored size wrapped and bits 16+ landed in `kind`: every scanner then
+stopped in that chunk (records after it lost uncounted) or parsed payload bytes as records (forged kinds and locs).
+A check only at the chunk switch would not have closed it: in a chunk over 64 KiB such a record fits the room
+left. Demotion already checked `rec::kMaxRecordSize`. Also: TLV u16 lengths in `enc::name` / `arg_str` /
+`arg_exact` wrapped for strings over 64 KiB, and `.args<B>` with B near 2^32 wrapped the uint32 `kEnd` sum (a
+too-small stack buffer). Fix: `detail::kMaxPayloadBytes` = 32 KiB in `svkt.hpp`, static_asserts on `C::kEnd`,
+on each call's B and on `Store`'s N; `emit_w()` sends `pl_len > kMaxPayloadBytes` to `emit_new_chunk()`, which drops
+it (`events_dropped_no_chunk`) without switching chunks; static_asserts in `core.cpp` tie the cap to
+`rec::kMaxRecordSize` (after demotion's +16) and to `proto::kMaxRecordBody` (+4 per arg x 255, +33). New
+`svkt_client_record_size_tests` (1 MiB chunks): oversized instants / zones dropped and counted, the records around
+them intact, a payload of exactly the cap survives demotion by copy and encoding; it fails without the fast-path
+check (records after the big one lost, a forged Counter). Perf gates pass. Not done (separate items if wanted):
+`WireEncoder::ensure_loc` resizes by an unvalidated loc id, the encoder cuts strings at 4096 bytes without
+TRUNCATED, and records removed by `Writer::end_record` are not counted.
+
 ### 2026-11-26: problem counts walked every track on every live frame (branch `worktree-problem-counts`)
 
 Reported: the live viewer on a coroutine-heavy application at 100k-200k events/s was still choppy. `perf` on the main
