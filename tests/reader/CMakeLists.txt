@@ -16,6 +16,7 @@ add_executable(svkt_reader_tests
   test_hardening.cpp
   test_severity.cpp
   test_ssh.cpp
+  test_cli_output.cpp
 )
 
 # A stand-in for the ssh client (relays a port / runs the "remote" command with the local shell), so the ssh

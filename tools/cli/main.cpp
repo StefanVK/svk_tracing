@@ -28,6 +28,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -120,6 +121,28 @@ std::string fmt_ns(int64_t ns) {
 
 double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
+// Producer-supplied text for the terminal: process, host, thread and zone names, Hello / SystemInfo strings and error
+// messages come from the network (multicast announcements, a producer's stream), the world-writable registry
+// directory, an ssh listing or a file, and a control sequence in them would reach the user's terminal (move the
+// cursor, retitle the window, rewrite earlier lines). Tab, CR and LF become a space (every field is printed on one
+// line), the other C0 bytes, DEL and UTF-8 encoded C1 controls (U+0080..U+009F) a '?'; everything else, invalid UTF-8
+// included, passes unchanged. Not for JSON / Chrome export output, which escapes on its own.
+std::string tty(std::string_view s) {
+    std::string r;
+    r.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        const auto c = static_cast<unsigned char>(s[i]);
+        if (c == '\t' || c == '\n' || c == '\r') r += ' ';
+        else if (c < 0x20 || c == 0x7f) r += '?';
+        else if (c == 0xc2 && i + 1 < s.size() && static_cast<unsigned char>(s[i + 1]) >= 0x80 &&
+                 static_cast<unsigned char>(s[i + 1]) <= 0x9f) {
+            r += '?';
+            ++i;
+        } else r += s[i];
+    }
+    return r;
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // `svkt discover --ssh ...`: the producers registered on other machines, read over ssh (one login each).
 int discover_ssh(const std::vector<SshTarget>& targets, const std::string& registry_dir) {
@@ -131,7 +154,7 @@ int discover_ssh(const std::vector<SshTarget>& targets, const std::string& regis
         RemoteListing l;
         std::string err;
         if (!SshDiscovery::list_once(t, so, l, &err)) {
-            std::fprintf(stderr, "%s: %s\n", t.url().c_str(), err.c_str());
+            std::fprintf(stderr, "%s: %s\n", t.url().c_str(), tty(err).c_str());
             rc = 1;
             continue;
         }
@@ -146,8 +169,8 @@ int discover_ssh(const std::vector<SshTarget>& targets, const std::string& regis
             char iid[24];
             std::snprintf(iid, sizeof(iid), "%016llx", static_cast<unsigned long long>(a.instance_id));
             const std::string ep = t.url() + ":" + std::to_string(a.tcp_port);
-            std::printf("%-24s %-8u %-34s %-5s %-16s %s\n", a.process_name.c_str(), a.pid, ep.c_str(),
-                        a.busy ? "yes" : "no", iid, a.host_name.c_str());
+            std::printf("%-24s %-8u %-34s %-5s %-16s %s\n", tty(a.process_name).c_str(), a.pid, ep.c_str(),
+                        a.busy ? "yes" : "no", iid, tty(a.host_name).c_str());
         }
     }
     return rc;
@@ -195,8 +218,8 @@ int cmd_discover(int argc, char** argv) {
         std::snprintf(iid, sizeof(iid), "%016llx", static_cast<unsigned long long>(p.ann.instance_id));
         std::string via = std::string(p.via_multicast ? "mcast" : "") + (p.via_multicast && p.via_registry ? "+" : "") +
                           (p.via_registry ? "registry" : "");
-        std::printf("%-24s %-8u %-22s %-5s %-16s %-10s %s\n", p.ann.process_name.c_str(), p.ann.pid,
-                    p.endpoint().c_str(), p.ann.busy ? "yes" : "no", iid, via.c_str(), p.ann.host_name.c_str());
+        std::printf("%-24s %-8u %-22s %-5s %-16s %-10s %s\n", tty(p.ann.process_name).c_str(), p.ann.pid,
+                    p.endpoint().c_str(), p.ann.busy ? "yes" : "no", iid, via.c_str(), tty(p.ann.host_name).c_str());
     }
     return 0;
 }
@@ -319,14 +342,16 @@ int cmd_capture(int argc, char** argv) {
             w.u64(a.rtt_ns);
             fw.write_message(static_cast<uint32_t>(i), P::Msg::StreamAlignment, m);
             std::fprintf(stderr, "stream %zu: %s (pid %u) %.1f MiB, alignment %s offset %s%s\n", i,
-                         st.hello.process_name.c_str(), st.hello.pid, double(bytes[i]) / 1048576.0,
+                         tty(st.hello.process_name).c_str(), st.hello.pid, double(bytes[i]) / 1048576.0,
                          align_method_name(a.method), fmt_ns(a.offset_ns).c_str(), a.approximate ? " (approx)" : "");
         } else {
-            const char* why = !st.error.empty()                   ? st.error.c_str()
-                              : st.state == ConnState::Connecting ? "still connecting when the capture ended"
-                              : st.state == ConnState::Handshake  ? "connected, but no Hello before the capture ended"
-                                                                  : conn_state_name(st.state);
-            std::fprintf(stderr, "stream %zu: %s: no data (%s)\n", i, conns[i]->endpoint().c_str(), why);
+            // (st.error may quote the producer's Error message or ssh's output)
+            const std::string why = !st.error.empty()                   ? tty(st.error)
+                                    : st.state == ConnState::Connecting ? "still connecting when the capture ended"
+                                    : st.state == ConnState::Handshake
+                                        ? "connected, but no Hello before the capture ended"
+                                        : conn_state_name(st.state);
+            std::fprintf(stderr, "stream %zu: %s: no data (%s)\n", i, conns[i]->endpoint().c_str(), why.c_str());
             rc = 1;
         }
     }
@@ -504,8 +529,8 @@ void list_severity_items(const TraceModel& m, P::Severity min, uint64_t limit) {
             case ItemKind::Frame: what = std::string(m.str(m.stream(it.stream).frame_sets()[it.series].name)); break;
         }
         std::printf("  %s %14s  stream %u  %-20s %-8s %s\n", severity_marker(it.severity),
-                    ("+" + fmt_ns(it.t_timeline - first)).c_str(), it.stream, t.name.c_str(), item_kind_name(it.kind),
-                    what.c_str());
+                    ("+" + fmt_ns(it.t_timeline - first)).c_str(), it.stream, tty(t.name).c_str(),
+                    item_kind_name(it.kind), tty(what).c_str());
     }
 }
 
@@ -560,15 +585,15 @@ int cmd_info(int argc, char** argv) {
     }
     for (const auto& sp : m.streams()) {
         const Stream& s = *sp;
-        std::printf("\nstream %u: %s\n", s.index, s.display_name().c_str());
+        std::printf("\nstream %u: %s\n", s.index, tty(s.display_name()).c_str());
         std::printf("  instance 0x%016llx, host '%s', library '%s', protocol %u.%u\n",
-                    static_cast<unsigned long long>(s.info.instance_id), s.info.host_name.c_str(),
-                    s.info.client_library.c_str(), s.info.protocol_version, s.info.minor_revision);
+                    static_cast<unsigned long long>(s.info.instance_id), tty(s.info.host_name).c_str(),
+                    tty(s.info.client_library).c_str(), s.info.protocol_version, s.info.minor_revision);
         if (!s.info.system.empty()) {  // SystemInfo (PROTOCOL 4), one line per key
             std::printf("  system:\n");
-            for (const auto& [k, v] : s.info.system) std::printf("    %s: %s\n", k.c_str(), v.c_str());
+            for (const auto& [k, v] : s.info.system) std::printf("    %s: %s\n", tty(k).c_str(), tty(v).c_str());
         }
-        std::printf("  clock domain '%s', ns/tick %.6g, %zu clock samples%s\n", s.info.clock_domain_id.c_str(),
+        std::printf("  clock domain '%s', ns/tick %.6g, %zu clock samples%s\n", tty(s.info.clock_domain_id).c_str(),
                     s.info.ns_per_tick, s.clock.size(), s.synchronized() ? "" : " (unsynchronised)");
         std::printf("  alignment: %s, offset %s%s%s, user offset %s\n", align_method_name(s.alignment.method),
                     fmt_ns(s.alignment.offset_ns).c_str(), s.alignment.approximate ? " (approximate)" : "",
@@ -623,7 +648,7 @@ int cmd_info(int argc, char** argv) {
                                   static_cast<unsigned long long>(t.warning_count()),
                                   static_cast<unsigned long long>(t.error_count()));
                 std::printf("    %-6s 0x%-12llx %-20s zones %-9llu depth %-3zu overflow rows %-2zu open %zu%s%s\n",
-                            kind, static_cast<unsigned long long>(t.id), t.name.c_str(),
+                            kind, static_cast<unsigned long long>(t.id), tty(t.name).c_str(),
                             static_cast<unsigned long long>(t.zone_count()), t.depth_count(), t.overflow_lanes().size(),
                             t.open_zones().size(), t.t_end != kTimeMax ? " (ended)" : "", sev);
             }

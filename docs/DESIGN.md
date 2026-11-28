@@ -1851,8 +1851,14 @@ first data arrives: a capture that receives nothing leaves an existing file alon
 and exits 1. `convert` writes the native format for a `.svkt` suffix in any case,
 otherwise JSON. Count options take whole numbers only (`1e7` is fine, `1.5` and
 `nan` are usage errors, exit 2); `--help` after any command prints the usage and
-exits 0. The executable is the CMake target `svkt_cli`
-(output name `svkt`, because `svkt` is the instrumentation library's target).
+exits 0. Text that comes from producers (process, host, thread, zone and counter
+names, Hello / SystemInfo strings, message text, a producer's or ssh's error text)
+reaches the terminal only through a filter: tab, CR and LF become a space, other
+control bytes (C0, DEL, UTF-8 encoded C1) a `?`, so an announcement from the LAN or
+the registry directory, or a crafted file, cannot send escape sequences to the
+user's terminal (JSON output escapes on its own). The executable is the CMake
+target `svkt_cli` (output name `svkt`, because `svkt` is the instrumentation
+library's target).
 
 ## 4. Viewer (`svkt_viewer`)
 
