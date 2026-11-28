@@ -4,7 +4,10 @@
 #                                                   # (the volume keeps the compiler cache between runs)
 #   docker run --rm -e CC=gcc-14 -e CXX=g++-14 svkt-linux            # the same with g++ 14
 #   docker run --rm -e CC=clang-18 -e CXX=clang++-18 svkt-linux      # the same with clang 18
+#   docker run --rm -e BUILD_TYPE=Debug svkt-linux                   # Debug build (same warning check)
+#   docker run --rm -e SANITIZE=asan-ubsan svkt-linux                # ASan + UBSan (RelWithDebInfo, serial ctest)
 #   docker run --rm -it svkt-linux bash             # interactive
+# Add -v svkt-ccache:/ccache to every run; the other options of docker/ci.sh are listed at its top.
 FROM ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive

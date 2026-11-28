@@ -1,41 +1,91 @@
 #!/usr/bin/env bash
-# Linux CI script: configure + build everything (library, reader, CLI, viewer, examples, bench, tests), then run
+# Linux CI script: check that the public headers are ASCII, configure + build everything (library, reader, CLI,
+# viewer, examples, bench, tests), then run
 #   1. ctest in parallel: client, reader, viewer and example smoke tests plus the cross-component integration tests
 #      (tests/integration: C++ and Python producers -> svkt capture -> info/convert/JSON, SaveRequest,
 #      multi-process flows, viewer --open --screenshot under xvfb-run), performance gates not enforced,
 #   2. the pure-Python client test suite,
-#   3. the viewer self-test (synthetic data, zoom/pan sweep) under Xvfb with software GL,
+#   3. Release build without sanitizers only: the viewer self-test at scale (2M synthetic zones, zoom/pan sweep)
+#      under Xvfb with software GL (ctest's viewer_selftest runs a smaller one in every mode),
 #   4. with PERF=1 only: the performance gates (ctest label perf, serially) and a short svkt_bench run
 #      (informational; prints overhead numbers, never fails the build on timing).
 #
 # Usage (from the repo root):   docker/ci.sh            or inside the container: docker run --rm svkt-linux
-# Environment: BUILD (build dir, default build/linux-ci), JOBS (parallel build jobs, default nproc),
+# Environment: BUILD (build dir, default build/linux-ci; build/linux-ci-<build type>[-asan] for the other modes),
+#              BUILD_TYPE (CMAKE_BUILD_TYPE, default Release; e.g. Debug, RelWithDebInfo),
+#              SANITIZE=asan-ubsan for an AddressSanitizer + UndefinedBehaviorSanitizer build (default build type
+#              RelWithDebInfo, tests serially unless CTEST_JOBS is set; recipe: .claude/skills/sanitize/SKILL.md),
+#              JOBS (parallel build jobs, default nproc),
 #              CTEST_JOBS (parallel tests, default nproc), CTEST_ARGS (extra ctest arguments),
 #              PERF=1 to enforce the wall-clock performance gates (C++ and Python) and run the benchmark: after a
-#              change to hot-path, lock or timing code, on an otherwise idle machine; SKIP_BENCH=1 skips the benchmark,
+#              change to hot-path, lock or timing code, on an otherwise idle machine; Release without SANITIZE only;
+#              SKIP_BENCH=1 skips the benchmark,
 #              SVKT_STRESS_SECONDS=N runs the time-bounded stress loops for N seconds (default 2-3),
 #              CC / CXX (compiler, read by CMake when BUILD is first configured; default: the system g++),
 #              CCACHE=0 to build without ccache (used when installed; persist it with -v svkt-ccache:/ccache).
 # g++ 14:      docker run --rm -e CC=gcc-14 -e CXX=g++-14 svkt-linux
 # clang 18:    docker run --rm -e CC=clang-18 -e CXX=clang++-18 svkt-linux   (builds against the newest libstdc++
 #              installed, 14 in the image, not the default g++'s: the "Selected GCC installation" line below)
+# Debug:       docker run --rm -e BUILD_TYPE=Debug svkt-linux
+# ASan+UBSan:  docker run --rm -e SANITIZE=asan-ubsan svkt-linux   (LeakSanitizer needs ptrace: on a Docker without
+#              ptrace in its default seccomp profile add --cap-add SYS_PTRACE)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-BUILD=${BUILD:-build/linux-ci}
+SANITIZE=${SANITIZE:-}
+case "$SANITIZE" in
+  "" | 0) SANITIZE="" ;;
+  asan-ubsan) ;;
+  *) echo "error: SANITIZE=$SANITIZE is not supported (use asan-ubsan)"; exit 2 ;;
+esac
+if [ -n "$SANITIZE" ]; then
+  BUILD_TYPE=${BUILD_TYPE:-RelWithDebInfo}
+else
+  BUILD_TYPE=${BUILD_TYPE:-Release}
+fi
+if [ "$BUILD_TYPE" = "Release" ] && [ -z "$SANITIZE" ]; then
+  DEFAULT_MODE=1
+  BUILD=${BUILD:-build/linux-ci}
+else
+  DEFAULT_MODE=0
+  BUILD=${BUILD:-build/linux-ci-${BUILD_TYPE,,}${SANITIZE:+-asan}}
+fi
 JOBS=${JOBS:-$(nproc)}
-CTEST_JOBS=${CTEST_JOBS:-$(nproc)}
+if [ -n "$SANITIZE" ]; then
+  CTEST_JOBS=${CTEST_JOBS:-1}
+else
+  CTEST_JOBS=${CTEST_JOBS:-$(nproc)}
+fi
 PERF=${PERF:-0}
+if [ "$PERF" = "1" ] && [ "$DEFAULT_MODE" != "1" ]; then
+  echo "error: PERF=1 measures wall time and needs the Release build without SANITIZE (BUILD_TYPE=$BUILD_TYPE)"
+  exit 2
+fi
 section() { printf '\n==== %s ====\n' "$*"; }
 
-section "configure"
+section "public headers are ASCII"
+# MSVC reads a source file without a BOM in the system code page: on a CJK code page a non-ASCII byte in a header
+# that users include gives warning C4819 (or misreads the line). The headers users compile against stay ASCII.
+if LC_ALL=C grep -rnP '[^\x00-\x7F]' include src/common; then
+  echo "error: non-ASCII bytes in include/ or src/common/ (see above)"; exit 1
+fi
+
+section "configure ($BUILD_TYPE${SANITIZE:+, $SANITIZE})"
 "${CXX:-c++}" --version | sed -n 1p   # sed reads to the end: no SIGPIPE under pipefail
 "${CXX:-c++}" -v -x c++ -E /dev/null -o /dev/null 2>&1 | grep "Selected GCC installation" || true   # clang only
 LAUNCHER=()
 if [ "${CCACHE:-1}" != "0" ] && command -v ccache >/dev/null; then
   LAUNCHER=(-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
 fi
-cmake -S . -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release "${LAUNCHER[@]}"
+SAN_FLAGS=()
+if [ "$SANITIZE" = "asan-ubsan" ]; then
+  san="-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
+  SAN_FLAGS=("-DCMAKE_C_FLAGS=$san" "-DCMAKE_CXX_FLAGS=$san")
+  # Never fast_unwind_on_malloc=0 (very slow). The caller's options win: the last occurrence of a flag counts.
+  export ASAN_OPTIONS="detect_leaks=1${ASAN_OPTIONS:+:$ASAN_OPTIONS}"
+  export UBSAN_OPTIONS="print_stacktrace=1${UBSAN_OPTIONS:+:$UBSAN_OPTIONS}"
+fi
+cmake -S . -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE="$BUILD_TYPE" "${LAUNCHER[@]}" "${SAN_FLAGS[@]}"
 
 section "build"
 [ ${#LAUNCHER[@]} -gt 0 ] && ccache --zero-stats >/dev/null
@@ -54,8 +104,10 @@ env -u DISPLAY ctest --test-dir "$BUILD" --output-on-failure --timeout 600 -j"$C
 section "python client tests"
 (cd python && PYTHONDONTWRITEBYTECODE=1 SVKT_PERF_GATES="$PERF" python3 -m unittest discover -s tests -v)
 
-section "viewer selftest (Xvfb, software GL)"
-xvfb-run -a -s "-screen 0 1600x900x24" "$BUILD/bin/svkt_viewer" --selftest --zones 2000000
+if [ "$DEFAULT_MODE" = "1" ]; then
+  section "viewer selftest (Xvfb, software GL)"
+  xvfb-run -a -s "-screen 0 1600x900x24" "$BUILD/bin/svkt_viewer" --selftest --zones 2000000
+fi
 
 if [ "$PERF" = "1" ]; then
   section "ctest performance gates (serial)"

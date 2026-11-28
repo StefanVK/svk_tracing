@@ -1,12 +1,17 @@
 # Build check + quick tests on every push to master and every pull request.
 #   - Linux with g++ (the runner's default, 13), g++ 14 and clang 18 (one job each), Windows with MSVC (Ninja).
 #   - Full tree (libraries, CLI, viewer, examples, bench, tests), Release, warning-clean (outside _deps).
+#   - The same full tree as a Debug build (-O0, asserts on) with the runner's default g++ in one more Linux job.
+#   - The public headers (include/, src/common/) must be ASCII: MSVC on a CJK code page warns C4819 otherwise.
 #   - ctest without the "integration" and "perf" labels (client, reader, viewer unit tests, example smoke tests),
 #     in parallel: tests bind 127.0.0.1 port 0 and use private temp dirs. The perf entries enforce wall-time
 #     gates; a shared hosted runner is the wrong place for them (run them locally: ctest -L perf, or Docker
 #     -e PERF=1).
-#   - The pure-Python client tests in a separate job per OS (they need no build).
+#   - The pure-Python client tests in a separate job per OS and Python version (they need no build): the declared
+#     minimum 3.8 (python/pyproject.toml) and 3.12.
 # The full Linux run including the integration tests, the viewer selftest and the benchmark stays in docker/ci.sh.
+#
+# Actions are pinned to full commit SHAs (the release tag in the comment beside each); update both together.
 #
 # Compiler cache: ccache (hendrikmuhs/ccache-action), one cache per job, saved only by master pushes (pull requests
 # read master's cache). A cold cache costs a full build (Linux ~3-4 min, Windows ~9 min on the 2-core runners).
@@ -35,6 +40,21 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  checks:
+    # Source checks that need no build, in a job of their own so that they never hide a build verdict.
+    name: Source checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - name: Public headers are ASCII
+        # MSVC reads a header without a BOM in the system code page: on a CJK code page a non-ASCII byte gives C4819.
+        run: |
+          if LC_ALL=C grep -rnP '[^\x00-\x7F]' include src/common; then
+            echo "::error::non-ASCII bytes in include/ or src/common/ (see above)"; exit 1
+          fi
+
   linux:
     name: Linux (${{ matrix.name }}, Ninja)
     runs-on: ubuntu-24.04
@@ -47,13 +67,16 @@ jobs:
           - { name: "g++ 14", cc: gcc-14, cxx: g++-14, packages: g++-14 }
           # clang with libstdc++, not libc++: the newest one installed (the Configure step prints which)
           - { name: "clang 18", cc: clang-18, cxx: clang++-18, packages: clang-18 }
+          # Debug (-O0): what a new user builds first; its own compiler cache (-g objects are larger).
+          - { name: "g++ Debug", cc: gcc, cxx: g++, packages: "", build_type: Debug, cache_suffix: "-debug", cache_size: 1G }
     env:
       BUILD: build/ci
+      BUILD_TYPE: ${{ matrix.build_type || 'Release' }}
       CC: ${{ matrix.cc }}
       CXX: ${{ matrix.cxx }}
       LIBGL_ALWAYS_SOFTWARE: 1   # software GL (llvmpipe) for the headless viewer tests under Xvfb
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       - name: Install dependencies
         # GLFW is built X11-only (viewer/CMakeLists.txt): no Wayland / xkbcommon packages.
@@ -65,10 +88,10 @@ jobs:
             libxcursor-dev libxi-dev \
             xvfb xauth libgl1-mesa-dri
 
-      - uses: hendrikmuhs/ccache-action@v1.2
+      - uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168 # v1.2.26
         with:
-          key: linux-${{ matrix.cc }}
-          max-size: 500M
+          key: linux-${{ matrix.cc }}${{ matrix.cache_suffix }}
+          max-size: ${{ matrix.cache_size || '500M' }}
           save: ${{ github.event_name != 'pull_request' }}
 
       - name: Configure
@@ -77,7 +100,7 @@ jobs:
           "$CXX" --version
           "$CXX" -v -x c++ -E /dev/null -o /dev/null 2>&1 | grep "Selected GCC installation" || true   # clang only
           echo "cores: $(nproc)"
-          cmake -S . -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+          cmake -S . -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
 
       - name: Build (fails on warnings outside _deps)
@@ -112,15 +135,15 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       # Ninja instead of the Visual Studio generator: MSBuild compiles the files of one project one at a time
       # (no /MP), and ccache works with cl.exe only under Ninja. Local builds still use the VS generator.
-      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
         with:
           arch: x64
 
-      - uses: hendrikmuhs/ccache-action@v1.2
+      - uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168 # v1.2.26
         with:
           key: windows-msvc
           max-size: 500M
@@ -157,19 +180,23 @@ jobs:
 
   python:
     # Pure Python, no build: runs beside the C++ jobs instead of after their build.
-    name: Python (${{ matrix.os }})
+    name: Python ${{ matrix.python }} (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, windows-latest]
+        # 3.8: the declared minimum (python/pyproject.toml); setup-python still serves it for these images
+        # (actions/python-versions manifest: 3.8.18 for ubuntu 24.04 x64, 3.8.10 for win32 x64). On Windows it also
+        # covers the clock offset svkt/_clock.py applies before 3.10 (process-relative perf_counter_ns()).
+        python: ["3.8", "3.12"]
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python }}
 
       - name: Python client tests
         working-directory: python
