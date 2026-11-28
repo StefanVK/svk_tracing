@@ -31,6 +31,7 @@ src/common/svkt/func_name.hpp short function name of a signature (client corouti
 include/svkt/svkt.hpp       public C++ instrumentation API (macros + classes)
 include/svkt/coro.hpp       C++20 coroutine helpers (fiber tracks)
 include/svkt/svkt_c.h       C API for bindings
+include/svkt/version.h      library version macros (C and C++; included by svkt.hpp and svkt_c.h)
 src/client/                 instrumentation library (static library target: svkt, alias svkt::svkt)
 src/reader/                 decoding, connections, discovery, trace model, Chrome export (svkt_reader)
 tools/cli/                  `svkt` CLI: discover / capture / convert / info / gen
@@ -173,6 +174,13 @@ function in a header, so the rule is documented next to the macros instead. The 
 are single statements (safe as the body of an unbraced `if` / `else`; an instant keeps its
 source location in the init-statement of an `if constexpr`, which is also why its
 `__FUNCTION__` is the enclosing function's) and have no such limit.
+
+A zone macro is a declaration that lasts to the end of the scope, so it cannot be the body of
+an unbraced `if` / `else` / loop. The zone macros declare their source location first and the
+zone variable after it: unbraced, the location alone becomes the sub-statement and the zone
+variable names an undeclared location, so `if (x) SVKT_ZONE("a");` is a compile error instead
+of a zone recorded whatever `x` is (with the `static_assert` first, as before, the `if`
+guarded only the assertion). With `SVKT_ENABLED=0` such a line still compiles and does nothing.
 
 | Macro | Purpose |
 |-------|---------|
@@ -1324,7 +1332,16 @@ a `.def` file (the `EXPORTS` entries also pull `c_api.obj` out of `svkt.lib`;
 `.so` linking `svkt` built with `POSITION_INDEPENDENT_CODE` under `-Wl,--whole-archive`.
 `struct_size` lets `svkt_init` accept a smaller (older) `svkt_config`, but
 `svkt_config_init` writes `sizeof(svkt_config)` of the library's header, so a binding must
-use the struct layouts of the same header version.
+use the struct layouts of the same header version. `svkt_stats` starts with a `struct_size`
+too, which the caller sets: `svkt_get_stats` writes at most that many bytes (nothing if it is
+0) and returns the number written in it, so a counter added later never overruns an older
+caller. `svkt_c_api_version()` returns the `SVKT_C_API_VERSION` the library was built with
+(3 since these two), for a binding that loads a library it was not compiled against. The
+library version is in `include/svkt/version.h` (`SVKT_VERSION_MAJOR` / `_MINOR` / `_PATCH`,
+`SVKT_VERSION_STRING`, `SVKT_VERSION` = major * 1000000 + minor * 1000 + patch), included by
+`svkt.hpp` and `svkt_c.h`; the `client_library` string of Hello and the Chrome export's
+`producer` are built from it, and `svkt_client_version_tests` / `python/tests/test_version.py`
+fail when it disagrees with the CMake project version or the Python package.
 
 ### 1.11 Process metrics (src/client/metrics.cpp)
 

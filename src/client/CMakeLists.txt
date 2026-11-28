@@ -31,7 +31,9 @@ endif()
 target_include_directories(svkt
   PUBLIC  ${PROJECT_SOURCE_DIR}/include
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(svkt PUBLIC svkt::protocol Threads::Threads)
+# svkt::protocol (src/common) is PRIVATE: no public header includes it, so it is not part of what users of
+# svkt::svkt can include (include/svkt is).
+target_link_libraries(svkt PRIVATE svkt::protocol PUBLIC Threads::Threads)
 if(WIN32)
   target_link_libraries(svkt PUBLIC ws2_32 advapi32)
   target_compile_definitions(svkt PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -43,5 +45,5 @@ svkt_set_warnings(svkt)
 # tools and benchmarks.
 add_library(svkt_internal INTERFACE)
 target_include_directories(svkt_internal INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(svkt_internal INTERFACE svkt)
+target_link_libraries(svkt_internal INTERFACE svkt svkt::protocol)  # encoder.hpp, record.hpp include protocol.hpp
 add_library(svkt::internal ALIAS svkt_internal)

@@ -41,6 +41,9 @@ set_tests_properties(svkt_client_server_tests PROPERTIES TIMEOUT 600)
 svkt_client_test(svkt_client_coro_tests test_coro.cpp)
 svkt_client_test(svkt_client_metrics_tests test_metrics.cpp)
 svkt_client_perf_test(svkt_client_metrics_tests)
+# include/svkt/version.h against project(VERSION) and the version strings in saves / exports
+svkt_client_test(svkt_client_version_tests test_version.cpp)
+target_compile_definitions(svkt_client_version_tests PRIVATE SVKT_TEST_PROJECT_VERSION="${PROJECT_VERSION}")
 # C API: the scenario is compiled as C (test_c_api.c); the C++ driver decodes its output.
 svkt_client_test(svkt_client_c_api_tests test_c_api_main.cpp test_c_api.c)
 if(MSVC)

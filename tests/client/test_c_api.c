@@ -25,6 +25,45 @@ int svkt_c_scenario_init(void) {
     return svkt_init(&cfg);
 }
 
+/* svkt_get_stats() writes only the struct_size bytes the caller declares (forward compatibility, as svkt_config). */
+static int svkt_c_scenario_stats_sizes(void) {
+    svkt_stats st;
+    struct newer {
+        svkt_stats s;
+        uint64_t added_later;
+    } big;
+    const uint32_t older = (uint32_t)offsetof(svkt_stats, chunks_total); /* an older struct: up to the event counts */
+
+    memset(&st, 0xAB, sizeof st);
+    st.struct_size = 0; /* not set: nothing is written */
+    svkt_get_stats(&st);
+    if (st.struct_size != 0 || st.events_written != 0xABABABABABABABABull) return 0;
+    svkt_get_stats(NULL);
+
+    memset(&st, 0xAB, sizeof st);
+    st.struct_size = older;
+    svkt_get_stats(&st);
+    if (st.struct_size != older || st.events_written == 0xABABABABABABABABull) return 0;
+    if (st.chunks_total != 0xABABABABABABABABull || (uint32_t)st.memory_locked != 0xABABABABu) return 0;
+
+    memset(&big, 0xAB, sizeof big);
+    big.s.struct_size = (uint32_t)sizeof big;
+    svkt_get_stats(&big.s);
+    if (big.s.struct_size != sizeof(svkt_stats) || big.s.chunks_total == 0) return 0;
+    if (big.added_later != 0xABABABABABABABABull) return 0;
+    return 1;
+}
+
+/* Library and header versions agree; the version macros are usable in C preprocessor conditions. */
+#if !defined(SVKT_VERSION) || \
+    SVKT_VERSION != SVKT_VERSION_NUMBER(SVKT_VERSION_MAJOR, SVKT_VERSION_MINOR, SVKT_VERSION_PATCH)
+#error "svkt_c.h must provide the version macros of svkt/version.h"
+#endif
+static int svkt_c_scenario_versions(void) {
+    static const char version[] = SVKT_VERSION_STRING;
+    return svkt_c_api_version() == SVKT_C_API_VERSION && SVKT_C_API_VERSION >= 3 && sizeof version >= 6;
+}
+
 /* Records a known set of events; returns 1 on success. *out_fiber_track and *out_flow receive the
  * fiber track and the flow id used. */
 int svkt_c_scenario(const char* save_path, const char* json_path, uint64_t* out_fiber_track, uint64_t* out_flow) {
@@ -37,6 +76,7 @@ int svkt_c_scenario(const char* save_path, const char* json_path, uint64_t* out_
     uint64_t flow;
 
     if (!svkt_is_active()) return 0;
+    if (!svkt_c_scenario_versions()) return 0;
     svkt_set_thread_name("c main");
     if (!svkt_set_system_info("c_version", "1.0")) return 0;
     if (svkt_set_system_info("os", "refused")) return 0;
@@ -126,8 +166,11 @@ int svkt_c_scenario(const char* save_path, const char* json_path, uint64_t* out_
 
     if (svkt_now_ticks() == 0 || svkt_ns_per_tick() <= 0 || svkt_instance_id() == 0) return 0;
     memset(&st, 0, sizeof st);
+    st.struct_size = sizeof st;
     svkt_get_stats(&st);
+    if (st.struct_size != sizeof st) return 0;
     if (st.events_written < 10 || st.chunks_total == 0 || st.port != 0) return 0;
+    if (!svkt_c_scenario_stats_sizes()) return 0;
 
     if (!svkt_save(save_path)) return 0;
     if (!svkt_export_chrome_json(json_path)) return 0;

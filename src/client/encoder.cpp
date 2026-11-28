@@ -2,6 +2,8 @@
 
 #include "platform.hpp"
 
+#include <svkt/version.h>
+
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -15,8 +17,7 @@ using proto::Writer;
 namespace {
 // Record flags copied from the stored record to the wire (HAS_ARGS / HAS_FLOWS are derived from the
 // payload): TRUNCATED, CROSS_CONTEXT and the severity (PROTOCOL 5.1).
-constexpr uint16_t kKeptRecordFlags =
-    proto::flags::Truncated | proto::flags::CrossContext | proto::flags::SeverityMask;
+constexpr uint16_t kKeptRecordFlags = proto::flags::Truncated | proto::flags::CrossContext | proto::flags::SeverityMask;
 }  // namespace
 
 WireEncoder::WireEncoder(Global& g, const EncoderOptions& opts) : g_(g), opts_(opts) { out_.reserve(1u << 20); }
@@ -369,7 +370,7 @@ void WireEncoder::hello(uint64_t capabilities) {
     w.str(g_.process_name, proto::kMaxTextBytes);
     w.str(g_.host_name, proto::kMaxTextBytes);
     w.str(g_.clock_domain, proto::kMaxTextBytes);
-    w.str("svkt-cpp 0.1.0");
+    w.str("svkt-cpp " SVKT_VERSION_STRING);
     end_msg(tok);
     // SystemInfo right after Hello (PROTOCOL 3.1, 4), on every connection and in saves.
     system_info(false);

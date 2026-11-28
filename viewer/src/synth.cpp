@@ -2,6 +2,8 @@
 
 #include <svkt/protocol.hpp>
 #include <svkt/reader/platform.hpp>
+// The library's version header (include/svkt), not on this target's include path (it links svkt::reader only).
+#include "../../include/svkt/version.h"
 
 #include <algorithm>
 #include <cmath>
@@ -252,7 +254,7 @@ struct SynthGenerator::Impl {
         w.str(std::string(pnames[i % 3]) + (i >= 3 ? "_" + std::to_string(i) : ""));
         w.str(opt.realtime ? reader::local_host_name() : (i % 3 == 2 ? "edge-box" : "synth-host"));
         w.str(s.domain);
-        w.str("svkt-viewer-synth 0.1.0");
+        w.str("svkt-viewer-synth " SVKT_VERSION_STRING);
         msg(s, P::Msg::Hello, m);
         emit_clock(s, 0);
         // Batch data is written like a snapshot file (PROTOCOL 2.2: samples before event data). The synthetic tick

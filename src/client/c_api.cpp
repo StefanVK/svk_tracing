@@ -61,6 +61,8 @@ Level to_level(uint8_t l) noexcept { return static_cast<Level>(l > 3 ? 3 : l); }
 
 extern "C" {
 
+uint32_t svkt_c_api_version(void) { return SVKT_C_API_VERSION; }
+
 void svkt_config_init(svkt_config* c) {
     if (!c) return;
     std::memset(c, 0, sizeof *c);
@@ -218,7 +220,8 @@ void svkt_zone_flow(svkt_zone_ctx* z, uint8_t phase, uint64_t id) {
 void svkt_zone_severity(svkt_zone_ctx* z, uint8_t severity) {
     if (!z || !zc(z)->s.ctx) return;
     Payload& p = zc(z)->p;
-    p.flags = static_cast<uint16_t>((p.flags & ~kPlSeverityMask) | severity_flags(static_cast<svkt::Severity>(severity)));
+    p.flags =
+        static_cast<uint16_t>((p.flags & ~kPlSeverityMask) | severity_flags(static_cast<svkt::Severity>(severity)));
 }
 
 // ---- payload builder ----
@@ -314,24 +317,29 @@ uint64_t svkt_now_ticks(void) { return svkt::now_ticks(); }
 double svkt_ns_per_tick(void) { return svkt::ns_per_tick(); }
 uint64_t svkt_instance_id(void) { return svkt::instance_id(); }
 
+// Forward compatibility as svkt_init(): the caller declares its struct's size and gets only the bytes it has
+// room for (a caller built against an older, smaller svkt_stats is never overrun).
 void svkt_get_stats(svkt_stats* out) {
-    if (!out) return;
+    if (!out || out->struct_size < sizeof out->struct_size) return;
     const Stats s = svkt::stats();
-    std::memset(out, 0, sizeof *out);
-    out->events_written = s.events_written;
-    out->events_demoted = s.events_demoted;
-    out->events_discarded = s.events_discarded;
-    out->events_streamed = s.events_streamed;
-    out->events_dropped_stream = s.events_dropped_stream;
-    out->events_dropped_no_chunk = s.events_dropped_no_chunk;
-    out->events_dropped_reentrant = s.events_dropped_reentrant;
-    out->chunks_total = s.chunks_total;
-    out->chunks_free = s.chunks_free;
-    out->threads = s.threads;
-    out->fibers = s.fibers;
-    out->client_connected = s.client_connected ? 1 : 0;
-    out->port = s.port;
-    out->memory_locked = s.memory_locked ? 1 : 0;
+    svkt_stats r;
+    std::memset(&r, 0, sizeof r);
+    r.events_written = s.events_written;
+    r.events_demoted = s.events_demoted;
+    r.events_discarded = s.events_discarded;
+    r.events_streamed = s.events_streamed;
+    r.events_dropped_stream = s.events_dropped_stream;
+    r.events_dropped_no_chunk = s.events_dropped_no_chunk;
+    r.events_dropped_reentrant = s.events_dropped_reentrant;
+    r.chunks_total = s.chunks_total;
+    r.chunks_free = s.chunks_free;
+    r.threads = s.threads;
+    r.fibers = s.fibers;
+    r.client_connected = s.client_connected ? 1 : 0;
+    r.port = s.port;
+    r.memory_locked = s.memory_locked ? 1 : 0;
+    r.struct_size = static_cast<uint32_t>(std::min<size_t>(out->struct_size, sizeof r));
+    std::memcpy(out, &r, r.struct_size);
 }
 
 }  // extern "C"

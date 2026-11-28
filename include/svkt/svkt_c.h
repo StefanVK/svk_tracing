@@ -1,12 +1,18 @@
-/* SVKT — C API (DESIGN 1.10), for C code linked against the static svkt library.
+/* SVKT - C API (DESIGN 1.10), for C code linked against the static svkt library.
+ *
+ * Version 0.x (<svkt/version.h>: SVKT_VERSION, SVKT_VERSION_STRING): the API may still change between minor
+ * versions; SVKT_C_API_VERSION changes with it, and svkt_c_api_version() tells a binding which version the
+ * library it loaded implements. The flow functions (svkt_flow, svkt_zone_flow, svkt_args_flow,
+ * SVKT_FLOW_PHASE_*) are provisional: their names may change before 1.0.
  *
  * Only a static library is built, and these declarations carry no export attribute, so ctypes / cffi /
  * P-Invoke cannot load them as they are. To use them from another language today, build your own shared
  * library that links svkt and exports the svkt_* functions: on Windows list them in a .def file (EXPORTS
  * also pulls c_api.obj out of svkt.lib; WINDOWS_EXPORT_ALL_SYMBOLS alone exports nothing from a static
  * library); on Linux build svkt with POSITION_INDEPENDENT_CODE and link it with -Wl,--whole-archive.
- * Build the binding's struct layouts (svkt_config, svkt_zone_ctx, svkt_args) from this header of the
- * same version: svkt_config_init() writes sizeof(svkt_config) bytes.
+ * Build the binding's struct layouts (svkt_config, svkt_zone_ctx, svkt_args, svkt_stats) from this header of
+ * the same version: svkt_config_init() writes sizeof(svkt_config) bytes. svkt_init() and svkt_get_stats()
+ * read / write only the struct_size bytes the caller declares.
  *
  * Mirrors the C++ API (svkt.hpp). Source locations are registered once with svkt_loc_register()
  * (strings copied) and referenced by their id; zones use a caller-held svkt_zone_ctx (stack or
@@ -33,11 +39,15 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <svkt/version.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#define SVKT_C_API_VERSION 2 /* 2: severities (svkt_instant_sev, svkt_message_sev, svkt_zone_severity) */
+/* 2: severities (svkt_instant_sev, svkt_message_sev, svkt_zone_severity)
+ * 3: svkt_stats.struct_size (set by the caller), svkt_c_api_version() */
+#define SVKT_C_API_VERSION 3
 
 #define SVKT_LEVEL_DETAIL 0
 #define SVKT_LEVEL_NORMAL 1
@@ -93,7 +103,10 @@ typedef struct svkt_config {
     uint32_t max_consumers;        /* consumers served at the same time (1 .. 64); default 4 */
 } svkt_config;
 
+/* Library counters, filled by svkt_get_stats(); the fields are those of svkt::Stats (documented in svkt.hpp). */
 typedef struct svkt_stats {
+    /* in: sizeof(svkt_stats), set by the caller before svkt_get_stats(); out: the bytes written */
+    uint32_t struct_size;
     uint64_t events_written, events_demoted, events_discarded, events_streamed, events_dropped_stream,
         events_dropped_no_chunk, events_dropped_reentrant;
     uint64_t chunks_total, chunks_free;
@@ -116,6 +129,7 @@ typedef struct svkt_args {
 typedef struct svkt_fiber svkt_fiber;
 
 /* ---- lifecycle ---- */
+uint32_t svkt_c_api_version(void); /* SVKT_C_API_VERSION of the library's own build */
 void svkt_config_init(svkt_config* cfg);
 int svkt_init(const svkt_config* cfg); /* NULL = defaults; 1 on success, 0 on failure */
 void svkt_shutdown(void);
@@ -157,7 +171,7 @@ void svkt_args_bool(svkt_args* a, const char* key, int value);
 void svkt_args_str(svkt_args* a, const char* key, const char* value, size_t len);
 void svkt_args_flow(svkt_args* a, uint8_t phase, uint64_t flow_id);
 
-void svkt_instant(uint32_t loc, const svkt_args* args); /* args may be NULL */
+void svkt_instant(uint32_t loc, const svkt_args* args);                       /* args may be NULL */
 void svkt_instant_sev(uint32_t loc, uint8_t severity, const svkt_args* args); /* SVKT_SEVERITY_* */
 void svkt_plot(uint32_t loc, double value);
 void svkt_plot_named(uint32_t loc, const char* name, size_t len, double value);
@@ -188,6 +202,10 @@ uint64_t svkt_new_flow_id(void);
 uint64_t svkt_now_ticks(void);
 double svkt_ns_per_tick(void);
 uint64_t svkt_instance_id(void);
+/* Fills the first out->struct_size bytes of *out (at most sizeof(svkt_stats) of the library's header) and sets
+ * out->struct_size to the bytes written: a caller built against an older, smaller struct gets only the fields it
+ * knows, a newer, larger one learns which fields were filled (the rest are left as they were). Writes nothing if
+ * out is NULL or out->struct_size does not cover the struct_size field itself. */
 void svkt_get_stats(svkt_stats* out);
 
 #ifdef __cplusplus

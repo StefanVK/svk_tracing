@@ -1,6 +1,10 @@
-// SVKT — low-overhead instrumentation-based tracing. Public C++ API.
+// SVKT - low-overhead instrumentation-based tracing. Public C++ API (C++20).
 //
-// Design: docs/DESIGN.md section 1; wire/file format: docs/PROTOCOL.md.
+// Design: docs/DESIGN.md section 1; wire/file format: docs/PROTOCOL.md. Version: <svkt/version.h>
+// (SVKT_VERSION, SVKT_VERSION_STRING). Version 0.x: the source API may still change between minor
+// versions. The standalone flow points (SVKT_FLOW_BEGIN / STEP / END; svkt_flow() in the C API) are
+// provisional: their names may change before 1.0. The wire and file formats are versioned separately
+// (PROTOCOL.md).
 //
 // Quick start
 //   svkt::init();                                                  // once, early in main()
@@ -11,10 +15,15 @@
 //   SVKT_MESSAGEF(svkt::Level::Important, "camera %d: slow %.1f ms", cam, ms);
 //   svkt::save("trace.svkt");                                      // snapshot of everything retained
 //
-// Hot-path guarantees: recording a zone/instant/counter/message takes no lock, performs
-// no heap allocation and no system call (except the rare chunk handoff, which takes a
-// short global mutex, ~once per 1000 small events). Nothing stored in trace memory is a
-// pointer: names, keys and strings are copied.
+// Hot-path guarantees: recording a zone/instant/counter/message performs no heap allocation, no
+// system call and no I/O, and does not wait for other threads. Events go into the calling thread's
+// current chunk of a pool shared by all threads, without a lock. About once per 1000 small events the
+// thread switches to a new chunk, also lock-free in the common case; only when no free chunk is left
+// does it try the pool lock for at most ~50 us (spinning, never sleeping), and if it does not get it the
+// event is dropped and counted (Stats::events_dropped_no_chunk). What may wait for the pool lock (held
+// briefly by the library's threads): a thread's first event (or register_thread()), creating or
+// entering a Fiber, and new_flow_id().
+// Nothing stored in trace memory is a pointer: names, keys and strings are copied.
 //
 // Compile-time switches
 //   SVKT_ENABLED=0            all SVKT_* macros compile to no code (functions remain available)
@@ -22,6 +31,13 @@
 //                             (0 Detail, 1 Normal, 2 Important, 3 Critical)
 // See "Macros" below for the rules (options, chained calls, which arguments are evaluated when).
 #pragma once
+
+// MSVC reports the language version in _MSVC_LANG (__cplusplus only with /Zc:__cplusplus).
+#if (defined(_MSVC_LANG) ? _MSVC_LANG : __cplusplus) <= 201703L
+#error "svkt.hpp requires C++20 (MSVC /std:c++20, g++ / clang -std=c++20)"
+#endif
+
+#include <svkt/version.h>
 
 #include <atomic>
 #include <cstddef>
@@ -173,14 +189,29 @@ uint64_t instance_id();                              // random per process run, 
 // are copied (UTF-8; on the wire each is cut to 4096 bytes). Not for hot paths: it locks and allocates.
 bool set_system_info(std::string_view key, std::string_view value);
 
+// Library counters (events = records: a zone, instant, counter sample, message, ...). Read without a
+// lock, so the fields are not one consistent snapshot. All zero before init().
 struct Stats {
-    uint64_t events_written, events_demoted, events_discarded, events_streamed, events_dropped_stream,
-        events_dropped_no_chunk, events_dropped_reentrant;
-    uint64_t chunks_total, chunks_free;
-    uint32_t threads, fibers;
-    bool client_connected;
-    uint16_t port;
-    bool memory_locked;
+    uint64_t events_written;  // records written into trace memory (tier 0) by all threads
+    uint64_t events_demoted;  // records moved on to the next tier when a chunk was recycled
+    // records removed from trace memory: below the next tier's min_level at demotion, the oldest data
+    // of the last tier, or a chunk given up under pool pressure
+    uint64_t events_discarded;
+    uint64_t events_streamed;        // records sent to consumers (viewers, `svkt capture`), summed over them
+    uint64_t events_dropped_stream;  // records consumers did not get (fell behind; reported to them as Dropped)
+    // events not recorded: no free chunk in time (see "Hot-path guarantees") or no free thread slot
+    // (Config::max_threads)
+    uint64_t events_dropped_no_chunk;
+    // events not recorded because the thread was already inside the library recording another one (e.g.
+    // from a signal handler)
+    uint64_t events_dropped_reentrant;
+    uint64_t chunks_total;  // chunks in the pool (all tiers)
+    uint64_t chunks_free;   // of them, free right now
+    uint32_t threads;       // live threads holding a thread-table slot (library threads included)
+    uint32_t fibers;        // fibers alive now (AsyncZone and coroutine fibers included)
+    bool client_connected;  // at least one consumer is connected
+    uint16_t port;          // port the streaming server listens on; 0 = no server
+    bool memory_locked;     // Config::lock_memory succeeded
 };
 Stats stats();
 
@@ -1229,7 +1260,8 @@ struct Once {
 //   SVKT_MESSAGEF(options, fmt, ...)      log message, printf format (checked by g++ / clang)
 //   SVKT_PLOT("name", value[, options])   counter sample                   + .name(runtime_name)
 //   SVKT_FRAME("name")                    frame boundary (level Important)
-//   SVKT_FLOW_BEGIN(id[, "point name"]) / SVKT_FLOW_STEP / SVKT_FLOW_END   flow points (PROTOCOL 5.4)
+//   SVKT_FLOW_BEGIN(id[, "point name"]) / SVKT_FLOW_STEP / SVKT_FLOW_END   flow points (PROTOCOL 5.4;
+//                                         provisional: may be renamed before 1.0)
 //   SVKT_ASYNC_BEGIN(async_zone, "group"[, options])   begins an svkt::AsyncZone + chained calls
 //
 // Names are string literals (a static const char array also works): they belong to the site, cost nothing
@@ -1242,6 +1274,8 @@ struct Once {
 //
 // Chained calls (zones, instants, SVKT_ASYNC_BEGIN; part of the macro's statement):
 //   .args("k1", v1, "k2", v2, ...)  .arg("k", v)   values: integers, enums, floats, bool, strings
+//                          (bound by reference: write +v or a cast for a bit-field, a member of a packed
+//                          struct or an in-class static const member without a definition)
 //   .name(runtime_name)    a std::string / string_view / char*, or an invocable called only for an active zone
 //   .flow_begin(id) .flow_step(id) .flow_end(id)   flow points bound to the zone / instant
 //   .severity(svkt::Severity::Error)   may be a run-time value; the last one wins; the level stays
@@ -1258,8 +1292,15 @@ struct Once {
 // locals named after __LINE__ (svkt_zone_<line>, svkt_fzone_<line>, and <var>_loc), so two of them on one
 // line, also in nested blocks or a lambda on that line, or a user macro that expands to two of them, fail to
 // compile ("redefinition") or warn about a hidden local (C4456 / -Wshadow). (__COUNTER__ is not used: in
-// inline functions of headers it would give different names in different translation units.) The other
-// macros are single statements (also safe as the body of an unbraced if / else) and have no such limit.
+// inline functions of headers it would give different names in different translation units.) The same
+// warning can come from an instant inside the lambda of another instant's lazy .name([&] { ... }) (both
+// declare svkt_inst_loc_). The other macros are single statements (also safe as the body of an unbraced
+// if / else) and have no such limit.
+//
+// A zone macro is a declaration that lasts to the end of the enclosing scope, so it cannot be the body of
+// an unbraced if / else / for / while: `if (x) SVKT_ZONE("a");` does not compile (an error about an
+// undeclared svkt_zone_<line>_loc / <var>_loc) instead of silently recording the zone whatever x is.
+// Write `if (x) { SVKT_ZONE("a"); ... }`. (With SVKT_ENABLED=0 such a line compiles and does nothing.)
 //
 // Argument evaluation:
 // - SVKT_ENABLED=0: no argument and no chained call is evaluated. The arguments are named only in a
@@ -1310,10 +1351,11 @@ struct Once {
         name, __FUNCTION__, __FILE__, static_cast<uint32_t>(__LINE__), static_cast<uint32_t>(color), lvl \
     }
 
-// --- zones
+// --- zones. The location is declared first: as the body of an unbraced if / for it would then be the
+// whole sub-statement, and the zone variable below fails to compile (see "A zone macro is a declaration").
 #define SVKT_ZONE_IMPL_(var, name, o, fiberp)                                                                        \
-    static_assert((o).sev == ::svkt::Severity::Info, "svkt: a zone's severity is set with .severity()");             \
     SVKT_LOC_(SVKT_CAT_(var, _loc), name, (o).level, (o).color);                                                     \
+    static_assert((o).sev == ::svkt::Severity::Info, "svkt: a zone's severity is set with .severity()");             \
     [[maybe_unused]] auto&& var = ::svkt::detail::ZoneHead<SVKT_LEVEL_ON_((o).level)>{&SVKT_CAT_(var, _loc), fiberp} \
                                       ->*::svkt::detail::Builder<::svkt::detail::chain::Root> {}
 #define SVKT_ZONE(name, ...) SVKT_ZONE_IMPL_(SVKT_UNIQ_(svkt_zone_), name, SVKT_OPTS_(__VA_ARGS__), nullptr)
@@ -1324,8 +1366,8 @@ struct Once {
                     (SVKT_LEVEL_ON_(SVKT_OPTS_(__VA_ARGS__).level) ? &(fiber) : nullptr))
 
 #define SVKT_ZONE_NAMED_IMPL_(var, name, o, fiberp)                                                      \
-    static_assert((o).sev == ::svkt::Severity::Info, "svkt: a zone's severity is set with .severity()"); \
     SVKT_LOC_(SVKT_CAT_(var, _loc), name, (o).level, (o).color);                                         \
+    static_assert((o).sev == ::svkt::Severity::Info, "svkt: a zone's severity is set with .severity()"); \
     SVKT_NO_INIT_ [[maybe_unused]] ::svkt::detail::NamedZone<SVKT_LEVEL_ON_((o).level)> var {            \
         SVKT_CAT_(var, _loc), fiberp                                                                     \
     }
@@ -1381,7 +1423,8 @@ struct Once {
 
 // The optional point name is a string literal (what happens here, e.g. "post" where a task is handed to
 // another scheduler): viewers show it next to the point; it costs nothing per event (it belongs to the
-// site). `"" __VA_ARGS__` is "" without one.
+// site). `"" __VA_ARGS__` is "" without one. Provisional (version 0.x): the names of these macros may change
+// before 1.0.
 #define SVKT_FLOW_IMPL_(name, phase, id)                               \
     do {                                                               \
         if constexpr (SVKT_LEVEL_ON_(::svkt::Level::Normal)) {         \

@@ -153,6 +153,15 @@ int probe(svkt::Fiber& fib, uint64_t fid) {
     else SVKT_PLOT("unbraced_plot", eager_value()).name(eager_name());
     if (fid != 0) SVKT_FLOW_END(static_cast<uint64_t>(eager_value()), "run");
     else SVKT_MESSAGE(svkt::Level::Normal, "never");
+    // A zone macro is a declaration: it needs braces in an if / loop (unbraced, it does not compile with
+    // SVKT_ENABLED; svkt.hpp "A zone macro is a declaration").
+    if (fid != 0) {
+        SVKT_ZONE("braced_if").arg("k", chain_value());
+    }
+    for (int i = 0; i < 1; ++i) {
+        SVKT_ZONE_NAMED(zl, "braced_loop", svkt::Level::Detail);
+        zl.arg("i", i);
+    }
     // Side effects in arguments (API-R4: no clang -Wunevaluated-expression with SVKT_ENABLED=0).
     SVKT_PLOT("frames", ++frame_count);
     SVKT_MESSAGEF(svkt::Level::Normal, "%d", retries++);
@@ -178,7 +187,7 @@ int probe(svkt::Fiber& fib, uint64_t fid) {
     return frame_count + retries + assigned;  // 5 when compiled in, else 0
 }
 constexpr int kProbeEager = 14;
-constexpr int kProbeChain = 6;
+constexpr int kProbeChain = 7;
 constexpr int kProbeNamed = 2;
 constexpr int kProbeLazy = 3;
 constexpr int kProbeSideEffects = 5;

@@ -10,6 +10,8 @@
 #include <svkt/protocol.hpp>
 #include <svkt/reader/file.hpp>
 #include <svkt/reader/platform.hpp>
+// The library's version header (include/svkt), not on this target's include path (it links svkt::reader only).
+#include "../../include/svkt/version.h"
 
 #include <algorithm>
 #include <chrono>
@@ -201,7 +203,7 @@ private:
         w.str(std::string(pnames[i % 3]) + (i >= 3 ? "_" + std::to_string(i) : ""));
         w.str(foreign ? "edge-box" : "gen-host");
         w.str(s.domain);
-        w.str("svkt-gen 0.1.0");
+        w.str("svkt-gen " SVKT_VERSION_STRING);
         write_msg(s, P::Msg::Hello, m);
         // PROTOCOL 2.2: a file carries its clock samples before any event data. The synthetic tick clock is exactly
         // linear, so a sample at t = 0 plus one an hour ahead pin the mapping for everything generated (Hello's

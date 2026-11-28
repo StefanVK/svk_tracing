@@ -7,6 +7,8 @@
 #include "platform.hpp"
 #include "snapshot.hpp"
 
+#include <svkt/version.h>
+
 #include <algorithm>
 #include <charconv>
 #include <cinttypes>
@@ -623,7 +625,8 @@ bool save_chrome_json_impl(const char* path, bool exclusive, bool* created) {
         j.maybe_flush();
     }
 
-    j.raw("\n],\"displayTimeUnit\":\"ns\",\"otherData\":{\"producer\":\"svkt-cpp 0.1.0\",\"process_name\":");
+    j.raw("\n],\"displayTimeUnit\":\"ns\",\"otherData\":{\"producer\":\"svkt-cpp " SVKT_VERSION_STRING
+          "\",\"process_name\":");
     j.str(g->process_name);
     j.raw("}}\n");
     j.flush();
