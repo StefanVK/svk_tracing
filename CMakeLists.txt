@@ -1,15 +1,26 @@
 cmake_minimum_required(VERSION 3.21)
-project(svkt VERSION 0.1.0 LANGUAGES C CXX)
+# The libraries are C++ only; C is enabled below just for the tests that compile the C API as C.
+project(svkt VERSION 0.1.0
+  DESCRIPTION "Instrumentation tracing for C++ and Python applications, with reader, CLI and viewer"
+  HOMEPAGE_URL "https://github.com/StefanVK/svk_tracing"
+  LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
-set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-# Only a standalone build picks a default build type; an embedding project
-# (add_subdirectory) keeps its own.
-if(PROJECT_IS_TOP_LEVEL AND NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
-  set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
+# Global settings only in a standalone build; an embedding project (add_subdirectory) keeps its own
+# build type, output directories and compile_commands.json choice.
+if(PROJECT_IS_TOP_LEVEL)
+  if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
+  endif()
+  if(NOT DEFINED CMAKE_EXPORT_COMPILE_COMMANDS)
+    set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+  endif()
+  set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+  set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
+  set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 endif()
 
 # Everything beyond the libraries (svkt::svkt, svkt::reader) is built by default
@@ -26,11 +37,10 @@ option(SVKT_BUILD_BENCH    "Build benchmarks" ${PROJECT_IS_TOP_LEVEL})
 option(SVKT_BUILD_SOAK     "Build the CV-application soak harness (tests/soak)" OFF)
 option(SVKT_BUILD_STRESS   "Build the stress / sanitizer / throughput harnesses (tests/stress)" OFF)
 
-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
-set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
-set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
-
 include(FetchContent)
+if(POLICY CMP0135)
+  cmake_policy(SET CMP0135 NEW)  # extracted files get the extraction time (CMake >= 3.24)
+endif()
 
 # Common warning settings, applied per target via svkt_set_warnings(target)
 function(svkt_set_warnings target)
@@ -48,10 +58,14 @@ add_library(svkt::protocol ALIAS svkt_protocol)
 
 if(SVKT_BUILD_TESTS)
   enable_testing()
+  enable_language(C)  # tests/client/test_c_api.c compiles the C API as C
+  # Pinned like the viewer's dependencies. >= 2.5.3: 2.4.12's forward declaration of std::tuple makes
+  # MSVC 19.52 warn C5285 in test sources; tags before 2.4.12 declare cmake_minimum_required(3.0),
+  # which CMake 4 rejects.
   FetchContent_Declare(doctest
-    GIT_REPOSITORY https://github.com/doctest/doctest.git
-    GIT_TAG v2.4.12   # >= 2.4.12: older tags declare cmake_minimum_required(3.0), rejected by CMake 4
-    GIT_SHALLOW TRUE)
+    URL https://github.com/doctest/doctest/archive/refs/tags/v2.5.3.tar.gz
+    URL_HASH SHA256=174ebc4e769928959614789c5b4e9c3d0a0f81a62bb608756b127bfebfb21331)
+  set(DOCTEST_NO_INSTALL ON)  # `cmake --install` must not install doctest (CMP0077: a normal variable wins)
   FetchContent_MakeAvailable(doctest)
 endif()
 

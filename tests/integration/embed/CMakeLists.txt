@@ -1,5 +1,5 @@
-# Configured by run_embed_check.cmake (ctest integration_embed_add_subdirectory): an application
-# that embeds SVKT the documented way (add_subdirectory + svkt::svkt). Run with
+# Configured and built by run_embed_check.cmake (ctest integration_embed_add_subdirectory): an
+# application that embeds SVKT the documented way (add_subdirectory + svkt::svkt). Run with
 # FETCHCONTENT_FULLY_DISCONNECTED=ON, so any download attempt fails the configure.
 cmake_minimum_required(VERSION 3.21)
 project(svkt_embed_check LANGUAGES C CXX)
@@ -9,6 +9,8 @@ if(NOT SVKT_SOURCE_DIR)
 endif()
 get_property(_multi GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
 set(_bt_before "$CACHE{CMAKE_BUILD_TYPE}")
+# The application's own choice of one output directory; SVKT must neither change it nor set the others.
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/appbin)
 
 set(SVKT_BUILD_TOOLS ON)   # a component can still be opted into (needs no download)
 add_subdirectory(${SVKT_SOURCE_DIR} svkt)
@@ -31,12 +33,34 @@ endif()
 if(NOT _multi AND NOT "$CACHE{CMAKE_BUILD_TYPE}" STREQUAL "${_bt_before}")
   list(APPEND _errors "CMAKE_BUILD_TYPE changed from '${_bt_before}' to '$CACHE{CMAKE_BUILD_TYPE}'")
 endif()
+if(TARGET svkt_cli)
+  get_target_property(_dir svkt_cli RUNTIME_OUTPUT_DIRECTORY)
+  if(NOT "${_dir}" STREQUAL "${CMAKE_BINARY_DIR}/appbin")
+    list(APPEND _errors "svkt_cli goes to '${_dir}', not to the application's ${CMAKE_BINARY_DIR}/appbin")
+  endif()
+endif()
+foreach(t svkt svkt_reader)
+  if(TARGET ${t})
+    get_target_property(_dir ${t} ARCHIVE_OUTPUT_DIRECTORY)
+    if(_dir)
+      list(APPEND _errors "SVKT set an archive output directory for ${t}: ${_dir}")
+    endif()
+    get_target_property(_cc ${t} EXPORT_COMPILE_COMMANDS)
+    if(_cc AND NOT CMAKE_EXPORT_COMPILE_COMMANDS)
+      list(APPEND _errors "SVKT turned on compile_commands.json for ${t}")
+    endif()
+  endif()
+endforeach()
 
+# Built by run_embed_check.cmake: the C API from C and the C++ API from C++, both against svkt::svkt
+# (svkt::reader is left out: building it as well doubles the check's time).
 add_executable(embed_app app.c)
 target_link_libraries(embed_app PRIVATE svkt::svkt)
+add_executable(embed_app_cxx app.cpp)
+target_link_libraries(embed_app_cxx PRIVATE svkt::svkt)
 
 if(_errors)
   string(REPLACE ";" "\n  " _msg "${_errors}")
   message(FATAL_ERROR "SVKT embedding check failed:\n  ${_msg}")
 endif()
-message(STATUS "SVKT embedding check passed")
+message(STATUS "SVKT embedding configure checks passed")

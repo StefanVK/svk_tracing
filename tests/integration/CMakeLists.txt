@@ -11,7 +11,9 @@ endif()
 svkt_set_warnings(svkt_integration_check)
 
 # Embedding (README "Link your application"): add_subdirectory builds only the libraries, downloads
-# nothing and leaves the parent's build type alone.
+# nothing and leaves the parent's build type, output directories and compile_commands.json alone;
+# a C and a C++ program then build and link against svkt::svkt (same compilers and compiler launcher
+# as this build).
 add_test(NAME integration_embed_add_subdirectory
          COMMAND ${CMAKE_COMMAND}
                  -DSVKT_SOURCE_DIR=${svkt_SOURCE_DIR}
@@ -19,6 +21,11 @@ add_test(NAME integration_embed_add_subdirectory
                  -DGENERATOR=${CMAKE_GENERATOR}
                  -DPLATFORM=${CMAKE_GENERATOR_PLATFORM}
                  -DMAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}
+                 -DCONFIG=$<CONFIG>
+                 -DC_COMPILER=${CMAKE_C_COMPILER}
+                 -DCXX_COMPILER=${CMAKE_CXX_COMPILER}
+                 -DC_LAUNCHER=${CMAKE_C_COMPILER_LAUNCHER}
+                 -DCXX_LAUNCHER=${CMAKE_CXX_COMPILER_LAUNCHER}
                  -P ${CMAKE_CURRENT_SOURCE_DIR}/embed/run_embed_check.cmake)
 set_tests_properties(integration_embed_add_subdirectory PROPERTIES TIMEOUT 300 LABELS integration
                      PASS_REGULAR_EXPRESSION "SVKT embedding check passed")
