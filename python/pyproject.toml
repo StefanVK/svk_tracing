@@ -9,14 +9,29 @@ description = "SVKT tracing: pure-Python producer client (live streaming, multi-
 readme = "README.md"
 requires-python = ">=3.8"
 license = { text = "Proprietary" }
+authors = [{ name = "Stefan van Kessel" }]
 dependencies = []
 classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.8",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
     "Operating System :: Microsoft :: Windows",
     "Operating System :: POSIX :: Linux",
     "Topic :: Software Development :: Debuggers",
     "Topic :: System :: Monitoring",
 ]
+
+[project.urls]
+Homepage = "https://github.com/StefanVK/svk_tracing"
+Documentation = "https://github.com/StefanVK/svk_tracing/blob/master/python/README.md"
+Repository = "https://github.com/StefanVK/svk_tracing"
+Issues = "https://github.com/StefanVK/svk_tracing/issues"
 
 [tool.setuptools]
 packages = ["svkt"]
