@@ -1,0 +1,181 @@
+# Contributing to SVKT
+
+Bug reports, fixes and improvements are welcome. Security problems are reported privately: see
+[SECURITY.md](SECURITY.md).
+
+SVKT is at version 0.x: the source API may still change between minor versions, and the wire and
+file formats are versioned separately ([docs/PROTOCOL.md](docs/PROTOCOL.md), section 10). For a
+larger change (a new feature, a protocol or API change, a different design for a component),
+please open an issue first, so the approach can be agreed on before you spend time on it.
+
+Where to read up:
+
+* [docs/STATUS.md](docs/STATUS.md): current state, open items and open decisions.
+* [docs/PROTOCOL.md](docs/PROTOCOL.md): the wire and file format (normative).
+* [docs/DESIGN.md](docs/DESIGN.md): design and rationale of every component. It is long: read the
+  section of the component you change.
+* [docs/HISTORY.md](docs/HISTORY.md): change log with measurements and investigations.
+
+## Build
+
+Requirements: CMake 3.21 or newer (4.x for Visual Studio 2026), a C++20 compiler (MSVC 2022 or
+2026, g++ 11 or newer, clang 18; older clang versions are untested, see README.md, "Platforms
+and toolchains") and Python 3.8 or newer. CMake fetches doctest, Dear ImGui and GLFW at
+configure time.
+
+```bash
+# Windows (Visual Studio 2026; for VS 2022: -G "Visual Studio 17 2022")
+cmake -S . -B build/<name> -G "Visual Studio 18 2026" -A x64
+cmake --build build/<name> --config Release -j 8
+
+# Linux (packages: see README.md, "Build")
+cmake -S . -B build/<name> -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build/<name>
+```
+
+`-DSVKT_ONLY="src/client;tests/client"` builds only the listed component directories, which is
+much faster than the full tree while you work on one component. Keep build directories under
+`build/` (it is ignored by git and by the Docker build context).
+
+## Test
+
+```bash
+ctest --test-dir build/<name> -C Release -j 8 -LE perf --output-on-failure   # everyday run, parallel
+ctest --test-dir build/<name> -C Release -L perf --output-on-failure         # performance gates (serial)
+ctest --test-dir build/<name> -C Release -R <test> --output-on-failure       # one test
+
+# Python client (standard library only)
+cd python && python -m unittest discover -s tests
+cd python && python -m unittest discover -s tests -p "test_tiers.py"         # one module
+cd python && python -m unittest discover -s tests -k <part of a test name>   # one test
+```
+
+* ctest labels: `perf` marks the performance gates, `integration` the end-to-end scenarios in
+  `tests/integration` (they return 77 for "skipped", e.g. the viewer scenario when the viewer is not built or there is
+  no display and no `xvfb-run`).
+* Tests bind `127.0.0.1` port 0 and use private registry and temporary directories, so ctest runs
+  them in parallel.
+* Each client test executable is a separate process on purpose: the library state is
+  process-global and `init()` runs at most once per process. Do not merge them.
+* Performance gates measure wall time. `SVKT_PERF_CHECK` (`tests/client/perf_gate.hpp`) and the
+  Python `PERF_GATES` (`python/tests/helpers.py`) fail only with `SVKT_PERF_GATES=1`, which the
+  `<test>_perf` ctest entries (label `perf`, run serially) set; elsewhere a missed gate is only
+  reported. Run them after a change to hot-path, lock or timing code, on an otherwise idle
+  machine. A loaded or virtual machine can miss a gate once: rerun the single test case
+  (`-tc="<name>"` with `SVKT_PERF_GATES=1`) before calling it a regression.
+* A new latency, duty-cycle or promptness threshold goes through `SVKT_PERF_CHECK` in a test case
+  tagged `* doctest::test_suite("perf")`, in a binary registered with `svkt_client_perf_test`
+  (`tests/client/CMakeLists.txt`). Hang guards with a wide margin stay plain `CHECK`s.
+* `SVKT_STRESS_SECONDS=N` lengthens the time-bounded stress loops.
+* Soak, stress and sanitizer harnesses are opt-in (`-DSVKT_BUILD_SOAK=ON`,
+  `-DSVKT_BUILD_STRESS=ON`): see [tests/soak/README.md](tests/soak/README.md) and
+  [tests/stress/README.md](tests/stress/README.md).
+
+### Linux CI in Docker
+
+The Linux CI runs in a container (Ubuntu 24.04, g++ 13 by default, Python 3.12; script:
+[docker/ci.sh](docker/ci.sh)). It builds everything, runs ctest without the perf entries and the
+Python tests, and fails on any compiler warning outside third-party code.
+
+```bash
+docker build -t svkt-linux -f docker/Dockerfile .
+docker run --rm -v svkt-ccache:/ccache svkt-linux                                   # g++ 13
+docker run --rm -v svkt-ccache:/ccache -e CC=gcc-14 -e CXX=g++-14 svkt-linux        # g++ 14
+docker run --rm -v svkt-ccache:/ccache -e CC=clang-18 -e CXX=clang++-18 svkt-linux  # clang 18
+docker run --rm -v svkt-ccache:/ccache -e PERF=1 svkt-linux      # also the perf gates and svkt_bench
+docker run --rm -v svkt-ccache:/ccache -e BUILD_TYPE=Debug svkt-linux
+docker run --rm -v svkt-ccache:/ccache -e SANITIZE=asan-ubsan svkt-linux
+```
+
+* The `svkt-ccache` volume keeps the compiler cache between runs; without it every run compiles
+  everything again.
+* Run all three compilers after a change to the library, the reader or the protocol: each one
+  reports warnings the others do not. They may run at the same time (they share the volume), but
+  never together with `PERF=1`. A failure seen only in concurrent runs must be reproduced in a
+  single run before it is debugged.
+* `-e CTEST_ARGS="-R viewer"` limits ctest to the viewer tests (enough for most viewer-only
+  changes); the full build, the Python tests and (in a Release build without sanitizers) the
+  viewer self-test still run.
+* `.dockerignore` is an allowlist: a new top-level source directory must be added to it.
+
+GitHub Actions ([.github/workflows/ci.yml](.github/workflows/ci.yml)) builds and tests every pull
+request on Linux and Windows. It does not run the perf gates or the integration tests; run those
+locally.
+
+## Requirements for a change
+
+* **Warning-clean** on every compiler: MSVC `/W4 /permissive-`, g++ and clang
+  `-Wall -Wextra -Wpedantic`. CI fails on any warning outside third-party code.
+* **Formatted** with clang-format **22** and the repository's `.clang-format`
+  (`clang-format -i --style=file <files>`). Other versions format differently: check that
+  `clang-format --version` says 22. Visual Studio 2026 ships it in `VC\Tools\Llvm\x64\bin`.
+  `SortIncludes` is off on purpose (Windows include order).
+* **Tests** for every change of behaviour, and for a bug fix a test that fails without the fix.
+* **Docs in the same commit** as the code they describe: `README.md`, `docs/DESIGN.md`,
+  `docs/PROTOCOL.md`, `docs/STATUS.md` and `python/README.md` as applicable. `STATUS.md` holds
+  only the current state, open items and decisions; when a change closes an item, remove it there
+  (its number stays reserved) and add the closing note to the change log in `docs/HISTORY.md`.
+* The public headers (`include/`, `src/common/`) stay ASCII.
+* Line endings: `.gitattributes` forces LF for `*.sh`, `*.py` and `Dockerfile`.
+
+### Hot-path rules (`src/client`)
+
+Tracing must never stall the traced application. In short:
+
+* The recording path does no heap allocation, no system call and no I/O.
+* Locks on the hot path are acceptable only when held briefly (no allocation, system call or I/O
+  inside). Simple, briefly locked designs are preferred over complex lock-free ones.
+* Trace memory is one chunk pool shared by all threads. No per-thread rings or large per-thread
+  buffers: idle threads must not reserve memory.
+* Application threads never wait for the pool lock when switching chunks: a bounded `try_lock`
+  spin, then the event is dropped and counted (`events_dropped_no_chunk`). They only `try_lock`
+  tier mutexes.
+* Nothing on the application path wakes another thread (the service thread polls), and no loop
+  yields the CPU.
+* The library's bulk users (service, snapshot, streamer) never park in the kernel on the pool
+  lock; they use `lock_bulk()`, `lock_urgent()` and `polite_lock()` (DESIGN.md section 1.3).
+* The memory-ordering sequences in DESIGN.md (chunk switch, committed publication, closed list)
+  are load-bearing: change them only together with the document.
+* Trace memory contains no pointers.
+* `thread_local` state stays trivially constructible and destructible.
+
+[docs/DESIGN.md](docs/DESIGN.md) section 1 explains each rule.
+
+### Protocol changes
+
+A change to wire messages, record kinds, the args / flows blocks, discovery packets or the file
+format updates, together and in one change:
+
+1. `src/common/svkt/protocol.hpp`,
+2. the C++ client (`src/client`),
+3. the reader (`src/reader`),
+4. the Python client (`python/svkt`),
+5. both independent test decoders (`tests/client/svkt_test_decoder.hpp`,
+   `python/tests/svkt_decoder.py`),
+6. `docs/PROTOCOL.md`, including the versioning rules of its section 10.
+
+The checklist is in [.claude/skills/protocol-change/SKILL.md](.claude/skills/protocol-change/SKILL.md).
+The reader must never crash on malformed input, and the Python client behaves like the C++ client
+wherever PROTOCOL.md specifies the behaviour.
+
+## Commit messages
+
+A plain, descriptive subject line (no `feat:` / `fix:` prefixes), then a body with a bullet list
+of what changed and why. Mention what was verified (compilers, test runs, measurements) where it
+matters.
+
+## AI-assisted contributions
+
+Contributions written with the help of AI coding assistants are allowed. The contributor is
+responsible for them as for any other contribution: you must understand what you submit, have
+tested it as described above, and have the right to submit it under the project's licence. An
+`Assisted-by:` trailer in the commit message (naming the tool) is welcome but not required.
+
+The repository contains [CLAUDE.md](CLAUDE.md) and [.claude/skills/](.claude/skills/), which are
+instructions for AI coding assistants. They are also a compact summary of the project's build,
+test and review rules, and are worth reading for human contributors too.
+
+## Licence
+
+SVKT is under the MIT licence ([LICENSE](LICENSE)). By submitting a contribution you agree that it
+is distributed under the same licence.
