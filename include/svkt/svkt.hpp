@@ -106,7 +106,9 @@ struct Config {
     // IPv4 address the server listens on. The default is loopback: only consumers on this machine can
     // connect. The stream is neither authenticated nor encrypted, so listening on the network is an
     // explicit choice: "0.0.0.0" (every interface) or one interface's address. For a remote viewer
-    // prefer an SSH tunnel to the loopback port (README "Remote access").
+    // prefer an SSH tunnel to the loopback port (README "Remote access"). An empty string is refused
+    // (no server; it would otherwise listen on every interface). The local registry file is written
+    // only for "127.0.0.1" and "0.0.0.0", where a local consumer can reach the port on 127.0.0.1.
     std::string bind_address = "127.0.0.1";
     // If no port of the range can be bound (or bind_address is not a usable IPv4 address), init() still
     // returns true and records without the server; the library writes one line to stderr then (its only

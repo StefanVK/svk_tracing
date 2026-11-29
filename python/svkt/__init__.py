@@ -60,7 +60,8 @@ def init(process_name=None, port=P.DEFAULT_PORT, **options):
 
     * ``bind_address`` ("127.0.0.1": only consumers on this machine can connect; the
       stream is neither authenticated nor encrypted, so "0.0.0.0" or an interface
-      address is an explicit choice; for a remote viewer prefer an SSH tunnel),
+      address is an explicit choice; for a remote viewer prefer an SSH tunnel; "" is
+      refused: no server, a line on stderr),
       ``port`` (47474; 0 = ephemeral), ``port_range`` (16)
     * ``enable_server`` (True), ``enable_discovery`` (True: the local registry file),
       ``discovery_multicast`` (False; True also announces by multicast, only on the

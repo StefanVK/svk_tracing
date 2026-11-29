@@ -2655,8 +2655,23 @@ back from the `except` path, after repairing any record queue the section left
 half-updated, instead of relying on `with`/`finally` (up to Python 3.9 a signal
 handler can raise after the block was popped and before `__exit__`, bpo-29988): an
 exception raised by a signal handler (Ctrl+C) never leaves the lock held or the tiers
-inconsistent.
-Thread/fiber registration and track ends are lock-free (processed by the drain).
+inconsistent. The other locks taken on application threads (the clock log, the
+`set_system_info` entries, `init()` / `shutdown()`) are the same lock class
+(`svkt/_lock.py`): a signal handler that re-enters `save()` or `set_system_info()` inside
+their sections gets `_Reentrant`, and one that re-enters `init()` / `shutdown()` returns
+(`init()` False; `shutdown()` leaves the outer call to finish, so a `shutdown()` re-entered
+while the outer call is `init()` does not shut down).
+Thread/fiber registration and track ends are lock-free (processed by the drain). A track
+end also drops the track's entry from each consumer's `last_end`, so a viewer that stays
+connected does not grow with thread churn (a gap still open is reported from the drops).
+TrackEnd / TrackDef pseudo-records that do not fit a backpressured consumer's live queue
+(`live_pseudo_max`) are not lost silently: the loss is flagged, the next take returns the
+alive tracks, and the server thread reconciles the encoder's defined tracks (TrackEnd for
+those no longer alive, with the end time if still known, else 0; TrackDef again for the
+others), so a TrackEnd can come late but never goes missing, as in the C++ track
+maintenance. Save Responses and Pongs are dropped while a consumer's queue is at the
+outbound bound, counted in `Server.replies_dropped` (the C++ `control_replies_dropped`).
+Forced clock samples (handshake, save) do not move the periodic ClockSync schedule.
 Ended tracks keep their metadata while a retained or not yet streamed record refers to
 them, plus the 65536 most recently ended; the server thread forgets the rest (an
 amortized scan of the retained records and the ended tracks outside the lock, once per

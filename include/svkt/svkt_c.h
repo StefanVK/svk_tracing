@@ -93,7 +93,8 @@ typedef struct svkt_config {
     uint32_t max_fibers;
     int32_t lock_memory;
     int32_t enable_server;
-    const char* bind_address; /* NULL = "127.0.0.1" (this machine only); "0.0.0.0" = every interface */
+    const char* bind_address; /* NULL = "127.0.0.1" (this machine only); "0.0.0.0" = every interface;
+                                 "" is refused (no server), see svkt::Config::bind_address */
     uint16_t port;            /* 0 = ephemeral */
     uint16_t port_range;
     int32_t enable_discovery; /* local registry file */

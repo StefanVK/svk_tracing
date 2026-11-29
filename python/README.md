@@ -58,7 +58,7 @@ can still save its retained data after `shutdown()`.)
 
 | Function | Notes |
 |---|---|
-| `init(process_name=None, port=47474, **options)` | Starts recording + the `svkt-server` thread. Options: `bind_address` ("127.0.0.1": this machine only; "0.0.0.0" or an interface address to listen on the network, see ["Remote access"](https://github.com/StefanVK/svk_tracing/blob/master/README.md#remote-access) in the main README), `port_range` (16), `port=0` (ephemeral), `enable_server`, `enable_discovery` (local registry file), `discovery_multicast` (False), `tiers`, `min_level`, `stream_interval_ms`, `max_live_records` (per consumer), `max_consumers` (4; 1..64), `allow_remote_save`, `allow_remote_save_from_network`, `save_directory`, `save_max_files`, `save_max_bytes`. Returns False if already active. |
+| `init(process_name=None, port=47474, **options)` | Starts recording + the `svkt-server` thread. Options: `bind_address` ("127.0.0.1": this machine only; "0.0.0.0" or an interface address to listen on the network, see ["Remote access"](https://github.com/StefanVK/svk_tracing/blob/master/README.md#remote-access) in the main README; "" is refused like an address that cannot be bound: recording without a server, one stderr line), `port_range` (16), `port=0` (ephemeral), `enable_server`, `enable_discovery` (local registry file), `discovery_multicast` (False), `tiers`, `min_level`, `stream_interval_ms`, `max_live_records` (per consumer), `max_consumers` (4; 1..64), `allow_remote_save`, `allow_remote_save_from_network`, `save_directory`, `save_max_files`, `save_max_bytes`. Returns False if already active. |
 | `shutdown()` | Sends remaining live data + Goodbye, stops the server, removes the registry file. Also registered with `atexit`. |
 | `zone(name, level=NORMAL, color=0, severity=INFO, **args)` | Context manager (`with` / `async with`). Methods: `arg(k, v)`, `set_name(n)`, `severity(s)` (marks the zone `WARNING` / `ERROR` like the `severity` keyword, keeps its level; the last call wins), `flow_begin/step/end(fid)` (all chainable). Exceptions escaping the block are recorded as arg `exception` (`"ValueError: msg"`) and re-raised. |
 | `traced` / `traced("name", level=..., color=...)` | Decorator for sync and `async def` functions (generator functions are returned unchanged). |
@@ -108,11 +108,17 @@ record bodies never exceed 65535 bytes (excess args are dropped, flagged).
   recorded (or, for a brand-new call site, recorded without a source location);
   they never deadlock. A signal handler that raises inside tracer code (Ctrl+C,
   a Jupyter interrupt, caught by the application) leaves no lock or state
-  behind, on every supported Python (the tracer's locked sections release the
-  lock inside their `try`, because up to 3.9 a `with` block's `__exit__` can be
-  skipped, bpo-29988), and a section it interrupts half-way is repaired before
-  the lock is released: at most the records being moved are lost. (Two such
-  exceptions within a few bytecodes can still leave the lock held.)
+  behind, on every supported Python: every lock the client takes on
+  application threads (tracer, call sites, clock log, system info,
+  `init()` / `shutdown()`) is released inside its section's `try`, because up
+  to 3.9 a `with` block's `__exit__` can be skipped (bpo-29988), and a section
+  it interrupts half-way is repaired before the lock is released: at most the
+  records being moved are lost. (Two such exceptions within a few bytecodes
+  can still leave the lock held.) A signal handler that calls `save()` or
+  `set_system_info()` while its thread is inside one of these sections gets an
+  exception instead of a deadlock; one that calls `init()` or `shutdown()`
+  while its thread is already in `init()` / `shutdown()` returns at once
+  (`init()` returns False; the outer call finishes).
 * **Thread churn.** Metadata of ended threads / tasks is kept while retained
   records refer to it, plus the 65536 most recently ended; the rest is
   forgotten (by the server thread, never on an application thread, with the
@@ -176,7 +182,8 @@ record bodies never exceed 65535 bytes (excess args are dropped, flagged).
   history (oldest tier first, TierCoverage, open zones), then live data.
   Slow consumers get `Dropped` reports instead of stalling the application;
   while 8 MiB are unsent nothing else is queued for them either (no Pongs,
-  ClockSync or OpenZone sets), so a peer that never reads cannot grow memory.
+  save Responses, ClockSync or OpenZone sets), so a peer that never reads
+  cannot grow memory.
   `SaveRequest`: loopback peers need `allow_remote_save`, other peers
   `allow_remote_save_from_network` (off by default), producer-chosen exclusive file
   name `<process>_<pid>_<UTC yyyymmdd-hhmmss>[_<tag>].svkt/.json` in
@@ -186,7 +193,11 @@ record bodies never exceed 65535 bytes (excess args are dropped, flagged).
 * **Discovery.** A registry file
   `<temp>/svkt-registry/<instance_id>.ann` (deleted on exit; written through a
   randomly named O_EXCL temp file; a directory the producer creates is mode
-  1777): how viewers on the same machine find the process. Only with
+  1777): how viewers on the same machine find the process. Consumers connect to
+  127.0.0.1:port for it, so it is written only when the server listens there
+  (`bind_address` 127.0.0.1, 0.0.0.0, or a dual-stack "::" except on Windows);
+  a producer bound to another address is found by multicast only (PROTOCOL
+  7.2). A failed write is repeated at the next announce. Only with
   `discovery_multicast=True` also a multicast announcement every second
   (239.255.47.73:47473) on the interface(s) the server listens on (PROTOCOL
   7.1, as the C++ client): every up IPv4 interface for

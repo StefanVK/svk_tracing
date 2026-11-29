@@ -9,7 +9,9 @@ here and keeps its number, and its closing note goes into the HISTORY change log
 
 ## State
 
-* The tree of 2026-11-29 has six review rounds (HISTORY 1), the features since (severity, async
+* The tree of 2026-11-29 has six review rounds and the pre-release review with its fixes (HISTORY 1
+  and 6: 52 confirmed findings, 14 major, all fixed except the failed-save half of one, decision
+  25), the features since (severity, async
   zones, process metrics, SystemInfo, loopback-by-default with ssh tunnels, several consumers per
   producer, the chainable macros, decision 33), the 2026-11-24 to 2026-11-26 changes (snapshot
   over-claims, streamer accounting, reader speed, a memory budget of 10-20 GB without frame stalls,
@@ -21,12 +23,11 @@ here and keeps its number, and its closing note goes into the HISTORY change log
   without control bytes, doctest pinned by hash, the build leaving an embedding project's settings
   alone, and new CI jobs. Hosted CI last ran on ab0c5c3 (2026-11-22): green; the new CI jobs have
   not run on hosted runners yet.
-* Each change of 2026-11-28 / 29 was built and tested on Windows (MSVC 19.52, Release) on its own;
-  what each one did not run is listed in its HISTORY entry. A full Windows build, the three Linux
-  compilers, the sanitizers, the perf gates and a review of the whole tree are in progress.
+* Each change of 2026-11-28 / 29, the review fixes included, was built and tested on Windows (MSVC
+  19.52, Release) on its own; what each one did not run is listed in its HISTORY entry.
 
 <!-- verification-2026-11-29: replace this paragraph with the results -->
-**Verification of the 2026-11-29 tree: pending.**
+Verification of the final tree: in progress (Windows full build and ctest, Docker g++ 13 / g++ 14 / clang 18, g++ 13 Debug, ASan + UBSan, perf gates).
 <!-- /verification-2026-11-29 -->
 
 * Last complete check before that, the 2026-11-24 tree (373344c plus the review corrections,
@@ -35,15 +36,17 @@ here and keeps its number, and its closing note goes into the HISTORY change log
   4/4, tier tests 20x, `svkt_stress --hook` 10 runs 0 holes.
 * Earlier: TSan full ctest and 300 s `svkt_stress` on ab0c5c3, 0 warnings (WSL, 2026-11-23);
   30-minute Windows contention soak on 67f4ff6, drops 0, no stall attributed to svkt (its flows
-  were judged by a validator rule replaced since, item 1); ASan: not since round 6 (item 19).
+  were judged by a validator rule replaced since, item 1); ASan + UBSan (g++ 13, RelWithDebInfo)
+  on 5149476, the tree before the review fixes (2026-11-29): no sanitizer report, 30 of 31 tests
+  passed, the failure a wall-time hang guard (scaled for sanitizer builds since).
 * Closed items (notes in HISTORY): 2, 6, 11, 13, 15, 16, 18, 20, 21, 22. Done decisions: 21, 34.
 
 ## 1. Open items
 
 1. **Concurrency verification leftovers.** Not done: a contention soak on Linux, a rerun of the
    30-minute Windows soak judged by the FIFO validator (632604d; the 2026-11-23 run was judged by
-   the lax rule it replaced), and TSan / ASan / the soak on the 2026-11-24 streamer and snapshot
-   changes and on the seq floor (item 26). Done: round-6 adversarial read of the chunk pool,
+   the lax rule it replaced), and TSan / the soak on the 2026-11-24 streamer and snapshot changes
+   and on the seq floor (item 26; ASan + UBSan ran on them, State). Done: round-6 adversarial read of the chunk pool,
    recording path and attach / exit; 2026-11-24 adversarial review of `streamer.cpp` (defects fixed, HISTORY) and of the
    fiber-metadata code (no defect; two notes in item 7); TSan and the Windows soak above.
 3. **Burst-after-idle self-recycles (R5-HP-2 residual).** Writers never wake the polled service, so
@@ -70,9 +73,13 @@ here and keeps its number, and its closing note goes into the HISTORY change log
    residual (0% idle, ~1.3% under heavy WSL contention). A DLL detach with a killed lock holder is
    untested. From the 2026-11-24 review: DESIGN 1.8's "where the fiber's data is retained, so is
    its definition" holds only for records written by the destroying thread (records of the fiber
-   in another thread's chunks can outlive its FiberEnd, or the reverse); destroying an untracked
-   fiber while it is entered on another thread (a documented usage error) writes to freed memory
-   (`fiber_leave`, `on_thread_exit` point into the Fiber's `fallback_`).
+   in another thread's chunks can outlive its FiberEnd, or the reverse). Since 2026-11-29 an
+   untracked fiber (table full) takes its context from a never-freed side pool of max(64,
+   `max_fibers` / 4), so destroying one while it is entered elsewhere (still a usage error) no
+   longer writes to freed memory; beyond the pool a Fiber is inert (`Global::fibers_inert`,
+   decision 42). A coroutine whose exception escaped through a rethrowing `unhandled_exception()`
+   is left at the enclosing suspension; events between the catch and it still record on the
+   escaped fiber's track (DESIGN 1.8; a fix needs a hook in the resumer).
 8. **Known limitations:** one tracer per DLL / process image; a save while the app runs shows in
    the p99.9 of writer threads on the same cores (Windows).
 9. **Platforms:** macOS untested; no native-Linux hardware numbers (every Linux number is from the
@@ -90,7 +97,11 @@ here and keeps its number, and its closing note goes into the HISTORY change log
     a large pool (a perf-gated test) and, if it matters, read generations as atomics in the hold
     and the tier only when tier k removed chunks; (c) `SeqDedup::commit` / `remove` are quadratic
     with sparse seqs (outside all locks); (d) the F1 test reads its "tier 1 removed nothing" base
-    after the writing hook's fills (robustness); (e) WSL / Linux stress not rerun.
+    after the writing hook's fills (robustness); (e) WSL / Linux stress not rerun. Not part of
+    (a): the clang 18 CI failure of 2026-11-29 of "snapshots under concurrent demotion have no
+    silent holes inside the retained history" was a test accounting race (a drop whose loss
+    reports were still in flight), fixed in the test with a deterministic case (HISTORY); the
+    library was correct.
 12. **g++ 13 latency outliers in Docker, unexplained.** (a) The R2 test "chunk switch never waits
     for a descheduled pool-lock holder" emitted 6-11 ms against its 5 ms gate about five times
     (mostly while the host compiled; never on hosted runners; isolated reruns pass);
@@ -107,17 +118,25 @@ here and keeps its number, and its closing note goes into the HISTORY change log
 17. **CI coverage gaps.** Added 2026-11-29 and not yet run on hosted runners: a Linux g++ 13 Debug
     job, Python 3.8 next to 3.12 on Linux and Windows, a "Source checks" job (public headers are
     ASCII), every action pinned to a commit SHA. `docker/ci.sh` gained `BUILD_TYPE` (e.g. `Debug`)
-    and `SANITIZE=asan-ubsan`; neither mode has run yet (the clang 18 image may lack the ASan
-    runtime). Unknown: whether 1 GB of ccache and the 45-minute limit suffice for the Debug job.
+    and `SANITIZE=asan-ubsan`. The sanitizer mode ran with g++ 13 (State; its libstdc++
+    `-Warray-bounds` false positives are not fatal there, the plain builds stay the warning check),
+    not with clang 18 (the image may lack the ASan runtime); the Debug mode runs first in the
+    verification of the final tree. Linux-only tests added 2026-11-29 (fork with a churning
+    system-info lock, `capture` stopped by SIGTERM / SIGHUP, `convert` under `ulimit -f`, a FIFO
+    in the registry, `FD_CLOEXEC` of a save file) run in the Docker and hosted
+    Linux jobs only. Unknown: whether 1 GB of ccache and the 45-minute limit suffice for the
+    Debug job.
     Still not in CI: clang with libc++, clang 14/15, g++ 11/12 (the macro header was checked by hand
     with those), sanitizer builds, a Windows Debug build (MSVC `/RTC`, iterator debugging) or an
     MSVC `/Od` compile of the coroutine sources, `viewer_selftest` on the hosted Windows runner (no
     OpenGL), integration tests and perf gates on hosted runners (local / `docker/ci.sh` only).
     clang 18 runs with libstdc++ 14 only.
-19. **Not verified:** the full ASan + UBSan suite since round 6's first fix round (now
-    `docker run --rm -v svkt-ccache:/ccache -e SANITIZE=asan-ubsan svkt-linux`: the next step); by
-    hand in the viewer: the name click in the related list, zoom to range with follow live in a
-    live session, the ruler at the deepest zoom-out on a wall-clock axis, tooltips, a live session
+19. **Not verified:** ASan + UBSan ran once since round 6 (g++ 13, 2026-11-29, State), on the
+    tree before the review fixes; on the fixed tree it is part of the verification in progress
+    (`docker run --rm -v svkt-ccache:/ccache -e SANITIZE=asan-ubsan svkt-linux`). The CLI's
+    console close / logoff / shutdown path (Windows) has no automated test. By hand in the
+    viewer: the file dialog's replace question and refused save, a name with control bytes, the
+    name click in the related list, zoom to range with follow live in a live session, the ruler at the deepest zoom-out on a wall-clock axis, tooltips, a live session
     with a real trace, the mouse's back / forward buttons (the headless test injects ImGui buttons
     3 / 4). Load-sensitive tests (2026-11-29, HISTORY): the headless viewer tests now lay out and
     re-pack every frame; the reader connection test's rtt and time checks and the metrics test's
@@ -159,11 +178,16 @@ here and keeps its number, and its closing note goes into the HISTORY change log
     4-9 ms). Left: (a) not yet rerun against the application that showed it; (b) with
     tens of thousands of fiber rows in view the frame is draw-bound (~10 fps in that load_gen run,
     as on master): `draw_lane` / `zone_color` / ImGui; (c) only ended fibers retire: fibers without
-    TrackEnd (lost FiberEnd, item 7) and short-lived threads stay; a TrackEnd or TrackDef re-sent for
-    a retired id (snapshot after a reconnect) creates a new, empty track (bounded per reconnect); (d)
-    viewer state that keeps a track index (selection, find hits, related / arranged sets, flow
-    caches) may name the new fiber of a reused slot until it is refreshed (its zones no longer
-    resolve); only the fiber packing is invalidated (`track_reuse_generation`).
+    TrackEnd (lost FiberEnd, item 7) and short-lived threads stay (the Python client no longer
+    loses TrackEnd pseudo-records for a backpressured consumer, 2026-11-29); a TrackEnd or TrackDef
+    re-sent for a retired id (snapshot after a reconnect) creates a new, empty track (bounded per
+    reconnect); (d) viewer state that keeps a track index (selection, find hits, the related
+    search's reference, flow caches) may name the new fiber of a reused slot until it is refreshed
+    (its zones no longer resolve). Checked by producer id since 2026-11-29: the arranged set and
+    the problem items of the selection history; the fiber packing is invalidated
+    (`track_reuse_generation`). A producer that reuses a retired fiber's id for a new one in the
+    same slot still matches (a per-slot creation generation on `reader::Track` would tell them
+    apart).
 26. **Seq floor residuals (decision 34 closed 2026-11-29, HISTORY).** (a) Accepted, not handled: in
     one contrived interleaving (a chunk closed after the counter hold, a pinned tier-0 head, a
     discard-only recycle of the next chunk, the snapshot ageing the chunk out, recycling stopping
@@ -186,6 +210,42 @@ here and keeps its number, and its closing note goes into the HISTORY change log
     unchanged. Neither standalone harness was built after the change (nor after `SVKT_PERF_CHECK`
     moved to `tests/client/perf_gate.hpp`). Next: build both; set `CMAKE_RUNTIME_OUTPUT_DIRECTORY`
     in `tests/soak/CMakeLists.txt` before `add_subdirectory`, or document the path.
+29. **Discovery limits (pre-release review, 2026-11-29, HISTORY).** (a) A producer bound to one
+    interface's address writes no registry file and is found by multicast only; one bound to
+    another loopback address (127.0.0.2, Python `::1`) is not discovered (it was listed and
+    refused before); (b) a consumer of the same uid in another PID namespace (a container run
+    with the host's uid, rootless podman) hides a live producer's registry entry and deletes it
+    after 60 s; (c) after the ssh listing's silence watchdog ends a login, the remote shell loop
+    may stay blocked there (no remote `timeout` wrapper). (a) and (b) need the listen address or
+    a PID-namespace id in the announcement, or a lock held by the producer: a protocol change.
+    Next: decide whether it is wanted before 1.0.
+30. **Reader and CLI residuals (pre-release review, HISTORY).** (a) `ZoneLane::merge` compares a
+    late zone with at most the last 16 emitted zones: a re-sent copy more than 16 places back in a
+    run at one timestamp is kept twice; (b) `try_insert`'s overlap scan of an already overlapping
+    row is O(window) for a direct caller (the model no longer reaches it); (c) out-of-order
+    overflow inserts into a large block cost a block move each (time-sliced, total work
+    unchanged); (d) not checked: whether `range_statistics` and the zone / instant range walks
+    miss items of a stream mapped beyond a timeline end, as the severity queries did
+    (`local_range` could be reused); (e) `svkt convert x.svkt -o x.svkt` of a file with a corrupt
+    frame replaces it with the part before the corruption and exits 0: refusing that needs a
+    load-error kind that tells a truncated tail (a legitimate re-save) from corruption. Next: (e).
+31. **Viewer residuals (pre-release review, HISTORY).** (a) A file whose name holds an unpaired
+    surrogate (Windows) is listed but cannot be opened or saved under that name:
+    `FileDialog::paths()` and the reader's open functions take UTF-8 (`std::filesystem::path`
+    through them is an API change); (b) Statistics and Find counts can differ when Statistics is
+    limited to a range or a process; (c) one-line timeline text stops at C0 controls and DEL
+    only, UTF-8 C1 controls are drawn; (d) the `std::clamp` fix of the ruler and histogram labels
+    has run in Release only, which cannot detect the old bug (a Debug or `_GLIBCXX_ASSERTIONS`
+    build can).
+32. **Client residuals (pre-release review, HISTORY).** (a) A thread slot reused while the
+    snapshot reads its discard range can credit a small `TierCoverage` over-claim to the exited
+    thread (re-reading the slot's track after the loads not done; the harmful torn read is
+    fixed); (b) `fopen_utf8` (client) and `open_file_utf8` (reader) still open inheritable files
+    for callers other than the save and registry files; (c) not measured: the side-pool claim on
+    a full fiber table (perf case "fiber table claim ... full table is O(1)", `fm_cost`) and the
+    identity check of `svkt_leave` per suspension; (d) Python, not checked: whether `_server.py`
+    admits a newcomer before the pass read the other connections (the C++ replace-rule defect).
+    Next: (c) with `ctest -L perf` on an idle machine.
 
 ## 2. Open decisions
 
@@ -222,7 +282,8 @@ full text of each as of 2026-11-23 is in HISTORY 3.
 12. **VIEW-5: Hide idle tracks keeps only the selected zone's row** / revert (pieces listed in the
     2026-11-20 change-log entry).
 13. **Discovery follows `bind_address`** (loopback bind announces on 127.0.0.1 only; applies to
-    producers with `discovery_multicast`). Confirm.
+    producers with `discovery_multicast`; since 2026-11-29 the registry file is written only for
+    0.0.0.0 and 127.0.0.1, where consumers connect, item 29; an empty address is refused). Confirm.
 14. **Handshake snapshot rate limit (LC-5):** none, a peer can keep the server copying / limit per
     peer per second.
 15. **TracedPromise layout (API-1):** TUs sharing a promise type must agree on `SVKT_ENABLED` and the
@@ -252,7 +313,12 @@ full text of each as of 2026-11-23 is in HISTORY 3.
 24. **Runtime-filtered macros still evaluate their arguments** (and a zone's chained calls) /
     an inline runtime gate in the public header or one more out-of-line call per event.
 25. **Save semantics (LC-2):** `noexcept`, removes only a file it created; a throwing save over an
-    existing file leaves it truncated / temp file + rename.
+    existing file leaves it truncated / temp file + rename. Since 2026-11-29 `svkt convert`
+    replaces an existing regular file through a temp file and a rename (DESIGN 3); still in place:
+    `svkt::save` / `export_chrome_json` and the reader's `save_svkt` / Chrome exporter (the viewer's
+    saves, which now ask before replacing a file and refuse one still being loaded; the reader
+    itself does not check for an unfinished source). Trade-offs: symlinks, permissions, device
+    targets, rename over an open file on Windows.
 26. **Snapshot conservatism (item 10):** at tier k >= 1 cuts copies whose source left are dropped
     and re-taken, older kept copies are aged; under overload a few more records are aged than
     strictly necessary (counted, never claimed). Confirm, together with item 10's open risks.
@@ -292,8 +358,23 @@ full text of each as of 2026-11-23 is in HISTORY 3.
     perf-gate commands and the change rules, and keeps `CLAUDE.md` and the skills as a summary
     worth reading (2026-11-29, HISTORY). Left to confirm: keep them in the published tree / drop
     them.
-39. **Size of `docs/HISTORY.md`** (~2400 lines of change log and evidence) / keep it whole /
+39. **Size of `docs/HISTORY.md`** (~2700 lines of change log and evidence) / keep it whole /
     trim it to closing notes and measurements / move it out of the published tree.
+40. **Chrome export of strings over 4096 bytes:** the C++ in-process export
+    (`svkt::export_chrome_json`) writes names and arg values whole, while the wire (and so the
+    reader's export of a stream) cuts them at 4096 bytes, flagged TRUNCATED, as the Python
+    client does / cut them in the in-process export too, so both C++ outputs of a record agree.
+41. **`FiberScope(Fiber*)`:** none; code that has a Fiber only while tracing is active uses
+    `std::optional<svkt::FiberScope>` (README AsyncZone snippet) / an overload where `nullptr`
+    gives a scope that does nothing (decision 5).
+42. **`fibers_inert`:** Fibers left inert (fiber table and side pool full, item 7) are counted
+    internally only (`Global::fibers_inert`) / a field in `svkt::Stats` and `svkt_stats` (an API
+    addition; `svkt_stats` is size-versioned).
+43. **Fork handlers before `init()`:** `pthread_atfork` is registered at the first successful
+    `init()`, so a process that calls `set_system_info()` before `init()` and forks while another
+    thread is inside it can hang in the child on the system-info mutex / register them when the
+    system-info state is created (needs one registration shared with `init()`: registering twice
+    would lock `init_mutex` twice in the prepare handler).
 
 Decided, nothing left open: 9 (network exposure: loopback default, multicast opt-in, ssh tunnels),
 30 (`TracedPromise` creation / await flows on by default).

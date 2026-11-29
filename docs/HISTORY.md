@@ -6,7 +6,7 @@ of the open items and decisions as they stood on 2026-11-23 (with all their evid
 item and decision numbers are the ones STATUS still uses). Current state, open items and decisions:
 `docs/STATUS.md`. New change-log entries go into section 6 here, newest first.
 
-Map: 1 review rounds / 2 verification of the round-6 tree / 3 snapshot of the open items and
+Map: 1 review rounds (rounds 0-6 and the pre-release review) / 2 verification of the round-6 tree / 3 snapshot of the open items and
 decisions (2026-11-23) / 4 baselines up to 2026-11-23 / 5 hosted CI timing history / 6 change log.
 
 ## 1. Review rounds
@@ -20,6 +20,7 @@ decisions (2026-11-23) / 4 baselines up to 2026-11-23 / 5 hosted CI timing histo
 | 4 | 821682b | lock policy (bulk users never park), DLL-teardown use-after-free, hot path, soak findings |
 | 5 | 487615b | lock-free chunk hand-off, bounded self-recycle, polled service, fiber-metadata retention (FiberEnd), consumer and Python hardening. Cut short by the maintainer: adversarial verification and the 20-minute re-soak were not done (open item 1) |
 | 6 | 75a252e..1b7b4af | 58 findings in 7 areas (core switch 2, core lifecycle 6, reader / CLI 7, viewer 6, Python 5, API / examples 8, docs / CI / hygiene 24), a fix round, an adversarial re-review of the merged fixes (6 reviewers: 5 "ship after fixes", reader "ship") and a second fix round for every re-review finding |
+| pre-release review, 2026-11-29 | 5149476 (fixes 1db41bf..130177a) | the whole tree before publication, 14 component reviewers (core recording; fibers, coroutines and public API; streamer, server and network; snapshot, save and encoder; portability and UB; protocol parity; reader decoding and files; reader model and queries; reader network and ssh; CLI; viewer app; viewer timeline; viewer drawing; Python client), each finding checked by an independent verifier: 58 findings, 52 confirmed (1 refuted, 5 duplicates of confirmed ones), 14 major after verification (17 as reported). All 52 fixed except the failed-save half of one (decision 25) |
 
 Round 6, notable findings: CONC-1 (library bug: the snapshot never aged writing-chunk copies, the
 root cause of most stress "silent holes"); CONC-2 (`reset_slow_path_stats()` underflow biased the
@@ -36,6 +37,16 @@ traced back to it; the snapshot fix left two more over-claim paths (CIO-R1 and t
 path of item 10); a loopback bind announced on the network from Python (CIO-R2, PY-R1); the
 macro rework broke chaining, `co_await` in disabled macros and braced names (API-R1 to R5). All
 are addressed in the second fix round.
+
+Pre-release review, notable findings (fixes: change log 2026-11-29, 1db41bf..130177a): an untracked Fiber (table
+full) whose zone outlived it read and wrote freed memory; `TracedPromise` left the innermost fiber frame, not its
+own, after a rethrown exception; an empty `bind_address` listened on every interface (C++ and Python); a 160 KB file
+made the reader commit ~32 GiB of id tables, many zones at one timestamp, unbounded streams per source and the
+catch-all overflow row made ingest quadratic, and a save during a history wrote none of that stream's zones;
+`svkt capture` ignored Ctrl+C while a producer outran the disk; the viewer saved command-line budgets to its
+settings file, truncated a file still loading when saving over it (POSIX), and its pinned band took the mouse from
+rows under it; the Python client's per-consumer state and save replies grew without bound. A clang 18 failure of
+the tier test during the round was a test accounting race (change log).
 
 ## 2. Verification of the round-6 tree (2026-11-20)
 
@@ -541,6 +552,321 @@ were cancelled by quick follow-up pushes (fixed in the uncommitted `ci.yml`: can
 requests); since d95554b every run is green (7 green Linux runs in a row at ac11088).
 
 ## 6. Change log, newest first
+
+The entries from "ASan + UBSan run" up to "Python client: an empty `bind_address`" are the fixes of the
+pre-release review (section 1). Each fix commit was built and tested on Windows (MSVC 19.52, Release) on its own
+(some also had WSL compile checks, named in their entries), none in Docker and none with the perf gates: the three
+Linux compilers, g++ 13 Debug, ASan + UBSan and the perf gates on the merged tree are the verification of the final
+tree (STATUS "State").
+
+### 2026-11-29: Python client: an empty `bind_address` starts no streaming server
+
+`bind_listener` passed `""` to `socket.bind`, which listens on every interface: the stream (no authentication, no
+encryption) was reachable from the network although the default is loopback. The C++ client refuses an empty
+address since the client I/O fixes below. Now `bind_listener` returns no listener and writes one stderr line
+("empty bind_address (use 127.0.0.1, or 0.0.0.0 for every interface): streaming server not started"); recording
+goes on without a server, as for any address that cannot be bound. Test: `test_discovery`
+`test_empty_bind_address_does_not_listen_everywhere`. Not updated: the `bind_address` text of the `init()`
+docstring (`python/svkt/__init__.py`); `python/README.md` states it.
+
+### 2026-11-29: reader save keeps counter and flow levels; severity queries at the timeline ends; viewer file dialog, saving and find
+
+- `save_svkt` wrote level 0 (Detail) for every Counter and standalone Flow record: the reader dropped the level on
+  ingest. `CounterSample` keeps it in its spare byte (`reserved` is now `level`, still 24 bytes, not part of
+  `operator==` or the series key) and `FlowPointData` in its padding byte (still 64 bytes); `save_svkt` writes them
+  back. Test (`test_export.cpp`): Counter and Flow records at levels 0-3, saved and decoded raw with `FileReader` +
+  `decode_message`, Message and Frame levels too; it fails on the old code.
+- Severity queries (`severity_items`, the overview columns, E / Shift+E) missed items of streams mapped beyond an
+  end of the timeline: their times saturate to INT64_MIN / INT64_MAX and `Stream::to_local` does not invert that
+  (`to_local(INT64_MAX)` = -1 for a stream with alignment offset INT64_MIN). Found through `svkt info --severity
+  warning` printing "2 (first 0 listed)" on the CLI's extreme-offset test file. New `local_range` / `search_from`
+  in `model_query.cpp`: the fast path where `to_local` is exact, otherwise a 64-step binary search over the
+  monotone `to_timeline`. Such an item's overview column had also landed mid-strip (a saturated difference); it is
+  now computed in double. Test (`test_severity.cpp`): 4 warnings over 3 streams, two at INT64_MAX, listed, in the
+  end columns and stepped through both ways; fails on the old code. The timing guard of "severity: overview columns
+  and stepping stay fast" measured the same before and after (45-68 ms per 100 steps, hang guard 1 s).
+- Connection: the text of each Response kept is cut to 4 KiB at a UTF-8 boundary; with the 1024 cap of the reader
+  network fixes below, at most 4 MiB from a peer that floods them (was up to 64 KiB each). Test: the Response flood
+  case sends a 6001-byte text and expects 4095 bytes.
+- Viewer file dialog on Windows: MSVC's `path::u8string()` throws `std::system_error` on an unpaired surrogate (NTFS
+  accepts such names), which ended the viewer as soon as such a directory was listed. `to_utf8` / `from_utf8` use
+  `WideCharToMultiByte` / `MultiByteToWideChar` (bad units become U+FFFD); each entry keeps its own `fs::path` for
+  entering and opening; names copied into the fixed fields are cut at a code point (`copy_utf8`). Test
+  (`test_ui.cpp`): a CJK name cut at 510 bytes, half a character, and on Windows a file `x\uDC00.svkt` and a
+  directory `d\uD800` listed, opened and submitted; it fails on the old conversion. Still open: such a file cannot
+  be opened (STATUS 31).
+- Viewer: a save while a file source was still loading wrote only the part read so far, with HistoryEnd, and the
+  log said "saved". `do_pending_save` now reads every file source to its end first (`model_.ingest` with an
+  unlimited budget, at most 64 calls; never `ingest_all`, which waits for live queues). Test: the extended "no
+  save over a file that is still loading" saves to another path with ingest paused; source done, same zone count.
+- Viewer: "Find all with this name" in the zone menu of an unnamed zone did nothing (an empty request was taken for
+  none). `Timeline::take_find_request` returns `std::optional<std::string>`. Test: the zone menu opened on an
+  unnamed zone, the item clicked, a by-name search with 2 matches; fails on the old code.
+- Already fixed in the reader network fixes: the UI freeze on Disconnect / Close all / quit while a host name was
+  being resolved.
+- Checks (Windows, MSVC 19.52, Release): warning-clean; `reader_tests` (169 cases), `viewer_tests` and
+  `viewer_selftest` pass; each fix reverted in turn made its new test fail. Not run: g++ / clang (the reader changes
+  and the `#ifdef _WIN32` parts of `file_dialog.cpp`), the perf gates, the dialog and the zone menu by hand.
+
+### 2026-11-29: tier test: a drop whose loss reports are in flight no longer shows as a hole
+
+The clang 18 Docker run of 2026-11-29 failed "snapshots under concurrent demotion have no silent holes inside the
+retained history" once. Root cause: an accounting race in the test, not a library defect and not the documented
+residual of STATUS 10 (a). `reclaim_drop` takes the chunk out of the pool in one pool-lock hold (`lost_add`,
+unlink, generation bump, `recycles_in_flight++`) and only after the release reports its records to the loss hook
+(kind 2), counts `chunks_dropped` and calls `finish_recycle`. The test excluded a snapshot only when `chunks_dropped`
+changed across `take_snapshot`, so a snapshot taken while the dropping writer was descheduled in its report loop
+saw the unreported tail of a dropped tier-0 chunk as a hole.
+- Evidence: the CI numbers fit a chunk boundary (first missing record 480181; 480181 + 23 x 128 = 483125, the start
+  of the dropped chunk; a tier-0 chunk holds 128 records). An instrumented test in Docker clang 18 failed 1 of 96
+  runs at 24 in parallel; with a 3 ms stall in every 64th kind-2 report 5 of 36 and 7 of 120. Every hole showed
+  `recycles_in_flight` >= 1, and its records were reported as kind 2 later.
+- Fix (`tests/client/test_tiers.cpp` only): after each snapshot the test waits (bounded at 1 s) until
+  `recycles_in_flight` reads 0, then reads `chunks_dropped`; a snapshot that never settles is not checked. With the
+  stall: 0 of 120 runs failed.
+- New deterministic case "a snapshot taken while a dropped chunk's loss reports are in flight sees the drop in
+  flight": tier 1's mutex is held so the writer must drop, the loss hook stalls in the kind-2 run; the snapshot then
+  lacks 46 unreported Normal records with `chunks_dropped` unchanged and `recycles_in_flight` == 1, and after the
+  stall the drop is counted and a second snapshot has no unreported missing record. It does not fail before the fix
+  (the fix is in the test): it pins down the state the old rule missed.
+- Rejected: a library `drops_in_flight` counter (library state for a test only); `chunks_dropped++` inside the take
+  hold (the reports still lag); calling the hook under the pool lock (test code taking a mutex inside it).
+- Checks (Windows, MSVC 19.52, Release): both cases 30 of 30 runs (2370-7394 checked snapshots per run, 0
+  unaccounted holes), the full tier binary and `ctest -R tier -LE perf`. Not run: Docker g++ 13 / 14 and clang 18,
+  where the failure was seen.
+
+### 2026-11-29: client server, discovery, save and encoder: bind address, replace rule, inheritance, truncation, coverage
+
+- An empty `Config::bind_address` made `listen_tcp` bind INADDR_ANY: the stream was on every interface, and the
+  producer was announced on all of them. `listen_tcp` refuses it ("empty bind address (use 127.0.0.1, or 0.0.0.0
+  for every interface)"), so `init()` runs without the server and prints the usual stderr line (C++, C API, the
+  examples' `--bind ""`); `announce_interface_for_bind("")` is loopback.
+- A producer bound to one interface's address (or to 127.0.0.2) wrote a registry file; local consumers listed it at
+  127.0.0.1:port and were refused. `registry_for_bind` (C++) and `registry_for_address` (Python `Announcer`) write
+  the file only for 0.0.0.0 and 127.0.0.1 (Python also a dual-stack `::`, not on Windows); such a producer is found
+  by multicast only, one on another loopback address not at all (PROTOCOL 7.2, STATUS 29).
+- `accept_all` ran before the pass read the connections: after a handshake snapshot longer than
+  `replace_silence_ms`, a pending newcomer replaced a consumer that had kept pinging. Accept now runs after the
+  reads, with the same `now`. Test hook `ServerTestHooks::handshake_delay_ms`.
+- Save files and the registry file were inheritable: on Windows a child started during a save kept the handle, and
+  a failed save could not remove its partial file. They are opened with `N` (Windows) / `e` (POSIX).
+- `export_chrome_json` dropped the names of standalone flow points (a Flow record has no NAME item); it now writes
+  the point's name or its loc name to `args.name`, as the wire does.
+- The encoder cut names, arg strings and message text at 4096 bytes without setting TRUNCATED; it sets it now. The
+  in-process Chrome export still writes such strings whole (decision 40).
+- A torn read of a slot's `TierCov` (a discard in flight, or the reset in `attach_slow`) could send `TierCoverage`
+  with t_last = 2^64-1; times still at their sentinel are skipped. Test hook `g_snapshot_coverage_test_hook`.
+- Tests, each failing with the behavioural lines reverted: the new process `svkt_client_bind_tests` (empty address
+  refused; bind 127.0.0.2: connectable, no registry file); `test_server` cases for the replace rule, inheritance
+  (Windows: a child started from the save hook with inherited handles; Linux: `FD_CLOEXEC` on `/proc/self/fd`),
+  truncation flags and flow names, the torn coverage read; Python registry tests (`test_discovery`).
+- Checks (Windows, MSVC 19.52, Release): warning-clean; client ctest 15/15 (`svkt_client_server_tests` 56/56 cases);
+  Python 164 tests OK (6 skipped). Not run: Linux (the POSIX file modes, the `FD_CLOEXEC` check, binding 127.0.0.2),
+  the perf gates, a real `::` listener in Python. Not done: reloading the slot's track after the coverage loads (a
+  small over-claim, STATUS 32); `fopen_utf8` and the reader's `open_file_utf8` stay inheritable for other callers.
+
+### 2026-11-29: fibers, C config and client locks: no freed-memory access, leave by identity, fork-safe system info
+
+- Untracked fibers (fiber table full) kept their context inside the Fiber object (`fallback_`). A zone begun on one
+  and ended after `~Fiber` (supported: the Fiber destroyed inside its `FiberScope`; a fiber zone ended after
+  `svkt_fiber_destroy`) read and wrote freed memory in `end_common`. They now take a context from a side pool
+  allocated at `init()`: max(64, `max_fibers` / 4) contexts of 64 bytes, claimed next-fit like table entries, freed
+  only with the global state; with the pool full a Fiber is inert (counted in `Global::fibers_inert`, decision 42).
+  `Fiber` loses its 64-byte buffer (ABI change). This also removes the freed-memory write of STATUS 7. Test
+  (`test_fibermeta`): an untracked Fiber placement-constructed in a buffer, the zone ended after `~Fiber`, the buffer
+  unchanged (modes 0 and 1); nested depths 0, 1, 0; a stale zone on a reused context; pool full gives an inert
+  Fiber. Not run against the old code (the test needs the new fields); that it fails there is read from the code.
+- `TracedPromise::svkt_leave` popped the innermost context-stack frame whatever fiber it belonged to. After a nested
+  coroutine's exception escaped through a rethrowing `unhandled_exception()` with its frame alive, an outer
+  coroutine's `co_await` popped that frame instead of its own, and the outer fiber stayed entered on the thread for
+  good; `FiberScope` had the same cause. `detail::fiber_leave_to(track)` leaves by identity (frames above its own
+  first, at most 16, no lock or allocation); the C API's `svkt_fiber_leave` stays positional. Test (`test_coro`):
+  11 of 23 assertions fail without the fix. Left: events between the catch and the enclosing coroutine's next
+  suspension still record on the escaped fiber's track (DESIGN 1.8, STATUS 7).
+- `svkt_config` ended in 4 bytes of implicit tail padding on 64-bit (and MSVC x86), so the next appended 32-bit field
+  would have been read from an older caller's padding. New `reserved0`, a `static_assert` in `c_api.cpp` and a C99
+  check in `test_c_api.c`; `svkt_init()` refuses a `struct_size` that does not reach `process_name` (0 included);
+  `SVKT_C_API_VERSION` 4. Test: struct sizes 0 and 4 refused, an older layout with garbage after it takes the
+  declared fields and defaults for the rest.
+- README: the AsyncZone snippet ran the command only while tracing was active; it now uses
+  `std::optional<svkt::FiberScope>` and runs `execute()` always (a `FiberScope(Fiber*)` overload: decision 41).
+- `atfork_prepare` did not hold the application system-info mutex: a child's `set_system_info()` or a copy of the
+  entries could block for good on a lock owned by a thread that does not exist there. It is held across `fork()`
+  (POSIX test: a thread churning 4 KB values, 40 forks, each child sets and reads entries; compiled only, not run).
+  Left: the handlers are registered at the first successful `init()` only (decision 43).
+- A recording signal handler that interrupted a first-use location registration on its own thread and used a new
+  site locked the non-recursive `locs.mu` again (hang; SIGABRT on MSVC). `tl_loc_reg` / `LocTableLock` mark the
+  registration; such an event records under the reserved location "<svkt: site first used in a signal handler>".
+  Test (`test_pool`, hook `g_loc_reg_test_hook`): SIGABRT without the fix.
+- Checks (Windows, MSVC 19.52, Release): warning-clean; client and example ctest 22/22 twice; findings 2, 3 and 6
+  fail with their fix reverted; WSL g++ 12 / clang 15 `-fsyntax-only -Wall -Wextra -Wpedantic` clean (also the C
+  test as C99). Not run: the POSIX fork test, Docker, the heap variants under ASan, the perf gates (the side-pool
+  claim adds work to Fiber creation on a full table: "fiber table claim ... full table is O(1)" and `fm_cost` to be
+  re-measured), the cost of the identity check per suspension.
+
+### 2026-11-29: reader discovery, connection and ssh listing: hostile or unusual setups no longer hang or mislead
+
+- Discovery listed every local producer at 127.0.0.1, also one in a Linux bridge container (same boot_id) that
+  listened only at its container address. A local producer is now listed at 127.0.0.1 only once it was seen on
+  loopback (a 127.x source or its registry file), otherwise at its datagrams' source; a local entry moves only to
+  loopback or another of this machine's addresses, never to an announcement from elsewhere (PROTOCOL 7.1).
+- `Connection::responses_` had no bound (`svkt capture` never takes them): at most 1024 are kept, the oldest half
+  dropped and logged once.
+- The registry scan checked a file's size by name and then opened it with a blocking `fopen`: another user could
+  swap in a FIFO and hang the discovery thread and `stop()`. POSIX opens with `O_NOFOLLOW | O_NONBLOCK |
+  O_CLOEXEC`, `fstat` on the descriptor, regular files of 1-4096 bytes only. The ssh listing got a silence watchdog:
+  a login that prints nothing for max(15 s, 3 list intervals) after its first header is ended, reported as failed
+  and retried (the remote `od` may stay blocked there).
+- Dead-pid pruning judged pids in the consumer's own PID namespace, so a root consumer in a container sharing the
+  directory deleted every live host producer's file. A file of a pid not alive is hidden, and deleted only when it is
+  the consumer's own user's (POSIX euid) and at least 60 s old. Left: a same-uid consumer in another namespace
+  (STATUS 29).
+- `Connection::stop()` waited for a blocking `getaddrinfo` (10-15 s with a name server that does not answer): a
+  host name is resolved on a detached helper thread that shares only a result; the connection thread polls it and
+  `stop_` every 5 ms. Test seam `net::resolve_hook`.
+- Tests: a local non-loopback source keeps its address, a registry entry switches to loopback, the prune grace
+  period, a FIFO and links in the registry (Linux), a silent listing (`fake_ssh` mode `stall`, about 15 s), a
+  Response flood (10001 kept before), a stop during a slow lookup (2.99 s before). All but the registry-switch and
+  FIFO cases fail on the old code.
+- Checks (Windows, MSVC 19.52, Release): warning-clean, `reader_tests` 157 cases; WSL g++ 11 / 12 compile clean,
+  and a g++ 12 binary ran the 9 discovery cases. Not run: Docker, the ssh stall and slow-lookup tests on Linux, a
+  PID-namespace container, a real sshd (`svkt-ssh-e2e`), the perf gates.
+
+### 2026-11-29: svkt CLI: bounded capture drain, orderly stop on more signals, safe convert output, saturated info times
+
+- `capture` popped a connection until its queue was empty. With a producer at least as fast as the output (an
+  NTFS-compressed folder, about 5 MiB/s after about 490 MiB) Ctrl+C, `--seconds` and the status lines stopped
+  working (a 3 s capture ended after 8.2 s without a status line) and other producers starved; on a full disk it
+  spun popping and discarding. Now bounded round-robin passes (`svkt::cli::drain_pass`, 8 MiB or 50 ms per
+  connection, at least one batch; a refused write ends the pass); the final drain stays complete unless a second
+  stop request comes; status lines are scheduled from now. With the same probe: status lines at 1.17 s and 2.27 s
+  during the stall, the loop ended at about 3 s, then the 16 MiB queue was written.
+- Only SIGINT was handled: SIGTERM, SIGHUP, Ctrl+Break and closing the console ended a capture without its queued
+  tail and without StreamAlignment records. They take the orderly path now; a second request skips the queued rest,
+  a third ends the process; a signal ignored at start (`nohup`) stays ignored; the console-close handler waits up to
+  about 4.5 s. Test: the CLI as a child process against a stand-in producer (Windows: STATUS_CONTROL_C_EXIT and a
+  file that did not load before the fix).
+- `convert` opened its output with `wb`, so a failed write truncated an existing file, and with `convert x.svkt -o
+  x.svkt` that file was the only copy. An existing regular file is now replaced through `<out>.<pid>-<n>.tmp` and a
+  rename (POSIX mode bits copied); a new output is removed on failure; symlinks, devices, FIFOs and a directory that
+  takes no new file are written in place (DESIGN 3, decision 25). `cli_smoke`: no temporary file left; on Linux a
+  convert under `ulimit -f` must leave the input's SHA-256 unchanged.
+- `info` negated INT64_MIN in `fmt_ns` and subtracted saturated timeline ends unsaturated (UB; printed "timeline
+  span: -1 ns"). Unsigned magnitude and `sat_sub` / `sat_add`. Test: a file with INT64_MIN / INT64_MAX offsets.
+- Checks (Windows, MSVC 19.52, Release): warning-clean; `reader_tests` and `reader_cli_smoke` 3 runs; the signal and
+  offset tests fail on the old `main.cpp`; WSL g++ 11 / 12 and clang 15 syntax checks clean. Not run: the POSIX
+  signal test and the `ulimit` block on Linux, console close / logoff / shutdown, throughput to a fast disk.
+  Left: `convert x.svkt -o x.svkt` of a file with a corrupt frame still replaces it with the part before the
+  corruption and exits 0 (STATUS 30).
+
+### 2026-11-29: viewer timeline: band hit test, reused fiber slots, flow cache LRU, one-line names
+
+- Pinned band: a band row cut off at the band's bottom (a deep pinned fiber or a counter) took hover, click,
+  double-click and the menu from the visible zones of the rows scrolled under it. The band pass uses the mouse only
+  above its bottom line.
+- The arrangement kept bare track indices: a retired fiber slot reused for another fiber put that fiber into the
+  arranged section (and the focus view) and left a gap in its group. Entries keep the `Track::id` and are dropped
+  when it changes (checked when `track_reuse_generation` changes). STATUS 25 (d) for the rest.
+- Back / Forward to a problem item on a retired or reused fiber slot un-hid, expanded and scrolled to an unrelated
+  fiber: history entries keep the track id and such items are skipped.
+- The `flows_of` cache was round-robin: hovering over 3 new zones evicted the selection's entry and re-ran the full
+  `zone_flows` scan of a long zone every few frames. It is LRU.
+- A reveal of a fiber that packing leaves out (only a message, retired, no lifetime) forced 2 full re-packs per frame
+  of the zoom animation; `fiber_packable` is shared by packing and the reveal.
+- A thread renamed after it was pinned could not be unpinned from its label menu: thread pins are found by track and
+  follow its label.
+- Producer names with `\n` or other C0 control bytes were drawn as several lines over other rows: single-line
+  timeline text stops at the first C0 byte or DEL (`one_line`; also the Threads and fibers list). C1 is drawn.
+- `std::clamp` with crossed bounds (UB, asserts in debug STLs) in the ruler readouts and the histogram labels of a
+  narrow area.
+- Checks (Windows, MSVC 19.52, Release): warning-clean; `svkt_viewer_tests` 78/78; a build with the first six fixes
+  reverted failed all six regression tests. The clamp case only runs the path (Release cannot detect it; no Debug
+  or `_GLIBCXX_ASSERTIONS` build). Not run: Linux, the band, names and pins by hand, a live session under a budget.
+
+### 2026-11-29: viewer: safe saves, find by exact name, bounded save responses, settings file fixes
+
+- `--memory-budget-mb` / `--ingest-budget-ms` were saved to `viewer.ini` with the first change of any setting (the
+  App sets them before `PrefsFile::load` copied the caller's values into the saved ones), and later runs evicted
+  under that budget. `load()` builds the saved values from the file and the defaults only.
+- Save session / Export onto a `.svkt` still being loaded truncated it under the reader on POSIX (the unread rest
+  lost). `App::request_save` refuses a target that `std::filesystem::equivalent` finds among the unfinished file
+  sources, at the request and again when the save runs; the dialog reopens with the reason. The save dialog asks
+  before it replaces an existing file. Not fixed: a failed save over an existing file still leaves it partial
+  (`save_svkt` writes in place; decision 25).
+- "Find all with this name" and Statistics row clicks searched a 255-byte-cut, case-insensitive substring that also
+  matched arguments, and the "<unnamed>" row found nothing. `FindJob::start_name` matches the exact full name, the
+  "<unnamed>" row lists the unnamed zones (`StatsRow::unnamed`), `FindJob::restart` keeps the mode.
+- A connection's save responses were kept without limit and logged whole (up to 64 KiB each): 8 are kept per
+  session, each cut to 512 bytes.
+- An unreadable or over-64 KiB `viewer.ini` was replaced by defaults at the first change. One that cannot be read
+  whole (over 1 MiB, unreadable, not a regular file) is no longer written in that run.
+- Two viewers reverted each other's settings: each write re-reads the file and applies only this run's changed keys
+  (last writer wins per key, no lock); the temporary file is `viewer.ini.<pid>.tmp`.
+- Checks (Windows, MSVC 19.52, Release): warning-clean; `svkt_viewer_tests` 76/76, `viewer_selftest`; with each fix
+  disabled the 5 new test cases fail. Not run: Linux (the POSIX truncation itself), the dialog text by hand, two
+  viewer processes (two `PrefsFile` objects in one process only); the response cap has no test.
+
+### 2026-11-29: reader ingest: bounded id tables, streams per source and duplicate scans; save during a history
+
+- Per-session producer id tables grew to 2^20 entries for one high id: 8 MiB per session, 32 GiB from a file of
+  ~200 KB with 4096 sessions. `IdMap`: the dense vector grows only with the entries stored (4 slots each plus 256),
+  other ids go to the hash map, which `lookup()` consults for any id; the tables count in `memory_usage()` (32
+  sessions: 268,561,025 bytes with the old growth rule, under 4 MiB now).
+- `ZoneLane::merge` and the overflow rows scanned every zone at one timestamp per late or overflow zone. Now an early
+  stop at the first old zone beginning at or after the new one's end, an index after 32 candidates (at most 256
+  entries per key), the overflow duplicate scan capped at 256 per row, a binary-search insert position (equal zones
+  go after the existing ones), overflow inserts time-sliced every 256. 80k + 80k late zones: 15.5 s and 52 s -> 0.39 s;
+  40k overflow zones at one timestamp: 12.1 s -> 0.06 s.
+- Hellos of ever new instances created unbounded streams, and the alignment pass is O(streams^2): 20000 Hellos took
+  49 s. At most 4096 streams per source (next to 4096 sessions): a further new instance counts as malformed, is
+  logged once, and its session's messages are dropped up to the next Hello; 0.53-0.58 s (PROTOCOL 8).
+- `flush_pending()` skipped streams inside a history, so a save or export during a load or a live history held none
+  of their zones, without an error. It merges them now; a save / reload / Chrome JSON test checks the counts.
+- The overlapping catch-all overflow row: after one long zone every insert and lookup walked the zones within
+  `max_duration`. Direct insert once it may overlap; lookups skip blocks and 64-zone groups that end before t0;
+  `max_duration` shrinks on eviction. 100k inserts 7.5 s -> 0.01 s; 2000 lookups 1.16 s -> negligible.
+- Checks (Windows, MSVC 19.52, Release, reader only): warning-clean; `reader_tests` 160 cases; with the old
+  `src/reader` 7 new cases fail; the indexed merge matches a brute-force reference in 60 random rounds. Not run:
+  g++ / clang, `reader_cli_smoke`, the viewer (which calls `first_visible` on the catch-all row), the perf gates.
+  Left: STATUS 30 (a)-(c).
+
+### 2026-11-29: Python client: live state, replies, locks and protocol parity
+
+- Each live consumer's `last_end` gained one entry per source thread ever seen while it stayed connected (thread-
+  per-request servers: ~100 B per request per consumer; 900 entries for 900 threads). An ended track's entry is
+  dropped at its TrackEnd; an open gap is still reported.
+- A peer that sent SaveRequests without reading grew the producer's outbound queue without bound (refusals were
+  queued past `OUT_HIGH_WATER`, 4,068,932 B against a bound of 327,680): Responses are dropped like Pongs over the
+  bound and counted in `Server.replies_dropped`.
+- TrackEnd / TrackDef pseudo-records beyond `live_pseudo_max` were lost silently for a backpressured consumer, so
+  ended tracks stayed alive at the viewer (a cause of STATUS 25 (c) for Python producers) and renames were lost.
+  The loss sets `pseudo_lost`; the next `take_live` returns the alive tracks and `Encoder.reconcile_tracks` sends
+  TrackEnd for defined tracks no longer alive and TrackDef again for the others.
+- `zone(name > 4096 bytes, severity=...)` recorded Info: TRUNCATED replaced the severity bits (now `|=`).
+- The clock log, the system-info entries and `init()` / `shutdown()` used plain locks: a signal handler re-entering
+  `save()`, `set_system_info()` or `shutdown()` deadlocked (shutdown hung the process at exit), and on 3.8 / 3.9
+  Ctrl+C could leave them held. They use `_TracerLock` (moved to `svkt/_lock.py`): re-entry raises `_Reentrant`
+  (save, set_system_info) or returns (`init()` False, `shutdown()` at once). Left: a `shutdown()` re-entered while
+  the outer call is `init()` returns without shutting down (docstring).
+- Forced clock samples (handshakes, saves) restarted the periodic ClockSync interval, so frequent connects or saves
+  suppressed ClockSync to the connected consumers; they no longer move the schedule.
+- Parity with C++: SetStreamLevel above 3 silenced the stream instead of meaning Critical (clamped now); a too-short
+  known consumer message closed the connection instead of being ignored; both normative in PROTOCOL 3.2 / 6. A
+  failed registry-file write was never retried; it is repeated at the next announce until it succeeds.
+- Checks: a test per fix, each failing on the previous `python/` (the signal-handler shutdown test hung until the
+  60 s faulthandler guard); the suite 162 tests OK on Python 3.11 (6 skipped) and 3.8 (7 skipped), Windows. Not run:
+  Linux (POSIX-only tests skipped), 3.9 / 3.10 / 3.12, an end-to-end test of the reconcile and of the ClockSync
+  cadence. Not checked: whether `_server.py` admits newcomers before reading, as the C++ replace rule did (STATUS
+  32).
+
+### 2026-11-29: ASan + UBSan run (`docker/ci.sh SANITIZE=asan-ubsan`)
+
+First full ASan + UBSan run since review round 6, on the tree before the pre-release review fixes (g++ 13,
+RelWithDebInfo): no sanitizer report; 30 of 31 tests passed. The failure was a wall-time hang guard: the severity
+overview's 100-step walk took 1.13 s under the sanitizers against ~12 ms in Release; its guards now allow 20x under
+a sanitizer (`test_severity.cpp`). In this mode g++ 13 reports `-Warray-bounds` false positives inside
+`stl_algobase.h` under the instrumentation: they are not fatal there, the plain builds stay the warning check
+(5149476). Not run: clang 18 in this mode.
 
 ### 2026-11-29: licence and repository files for publishing
 

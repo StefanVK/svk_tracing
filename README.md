@@ -305,7 +305,9 @@ svkt::export_chrome_json("run.json");               // Perfetto / chrome://traci
   caller sets `struct_size` in `svkt_config` (`svkt_config_init()` does) and in `svkt_stats`
   before `svkt_get_stats()`, so a binding built against an older header keeps working;
   `svkt_c_api_version()` returns the C API version of the library actually loaded
-  (`SVKT_C_API_VERSION` is the header's).
+  (`SVKT_C_API_VERSION` is the header's, now 4). A `svkt_config` filled by hand is zeroed first
+  (its last field, `reserved0`, must be 0); `svkt_init()` fails for a `struct_size` that does not
+  reach `process_name`, 0 included.
 * **Process metrics** come for free: a library thread records the process's memory, CPU time,
   page faults, I/O and (per OS) handles or threads and context switches, plus the CPU and RAM
   use of the whole machine (`sys.machine.cpu %`, `sys.machine.mem.used MiB`), as `sys.*`
@@ -478,8 +480,9 @@ next start (right-click the host to forget it). `ssh://user@machine:47474` conne
   (or has no passphrase), and log in once in a terminal first to accept the host's key. When a
   login fails, the Sources panel (or the CLI) shows what `ssh` said.
 * What runs: one `ssh -N -L` per connection, from a free local port to `127.0.0.1:<port>` on the
-  machine, ended with the connection; and, per host in the viewer's list, one login that prints
-  that machine's registry directory every 2 s (a shell loop with `od` on Linux, PowerShell on
+  machine (so the producer there listens on `127.0.0.1` or `0.0.0.0`), ended with the
+  connection; and, per host in the viewer's list, one login that prints that machine's registry
+  directory every 2 s (a shell loop with `od` on Linux, PowerShell on
   Windows; nothing is installed there). That loop is the only thing it costs the traced machine
   while nobody is connected.
 * The traced machine needs an SSH server (OpenSSH on Linux; the optional *OpenSSH Server* feature
@@ -507,7 +510,12 @@ connect to `127.0.0.1:47474` (left number: any free local port; right: the produ
 Without SSH, on a network where everybody may read the trace: `cfg.bind_address = "0.0.0.0"` (or
 one interface's address; Python `bind_address=`) makes the port reachable from that network, and
 `cfg.discovery_multicast = true` (Python `discovery_multicast=True`) announces the process
-(host, process name, pid, port) there every second, so that viewers on the network list it.
+(host, process name, pid, port) there every second, so that viewers on the network list it. A
+producer bound to one interface's address writes no local registry file (consumers on its machine
+would connect to `127.0.0.1`, where it does not listen): it is listed through multicast only, else
+connect to that address. An empty `bind_address` is refused like any address that cannot be
+bound (the producer records without a server and says so on stderr): every interface is
+`"0.0.0.0"`.
 
 ### Capture, inspect, convert (CLI)
 
@@ -521,7 +529,11 @@ svkt convert a.svkt -o out.svkt                       # re-save (one input; to m
 svkt gen -o big.svkt --zones 10000000 --streams 3     # synthetic data for viewer testing
 ```
 
-`capture` buffers received data in a queue of 256 MiB by default (`--queue-mb M`). `discover`
+`capture` buffers received data in a queue of 256 MiB by default (`--queue-mb M`). Ctrl+C,
+SIGTERM, SIGHUP, Ctrl+Break and closing the console window all stop it in order: the data still
+queued is written and the file is closed complete; a second stop request skips the queued rest.
+`convert` onto an existing regular file (also `convert a.svkt -o a.svkt`) replaces it only once
+the new file is complete (a symlink or device is written in place). `discover`
 also takes `--no-multicast` (local registry only, for hosts where multicast is blocked),
 `--registry-dir DIR` and `--ssh user@machine` (the producers of another machine; `capture` takes
 `ssh://` addresses: see Remote access). `gen` further accepts `--threads`, `--fibers`, `--seed`, `--same-domain`
@@ -732,8 +744,11 @@ Against the design targets: static zones meet ≤ 25 ns with both compilers (the
 * **Containers**: a published port (`docker run -p`) reaches the container's network interface,
   not its loopback, so a producer in a container needs `bind_address = "0.0.0.0"`; publish it as
   `-p 127.0.0.1:47474:47474` to keep it local to the host. Discovery does not see it (its registry
-  file is inside the container): connect by port, also over ssh (`ssh://user@host:47474`). A
-  producer in WSL2 needs nothing: its
+  file is inside the container): connect by port, also over ssh (`ssh://user@host:47474`). With
+  `discovery_multicast` on a Linux bridge network the host's consumers list it at the container's
+  address. A registry directory shared with the container (a bind mount) does not work: pids
+  differ between PID namespaces, so consumers hide its entries, and one running as the same user
+  deletes them after 60 s (`--pid host` avoids it). A producer in WSL2 needs nothing: its
   `127.0.0.1` port is reachable from Windows at `127.0.0.1:<port>` (WSL's localhost forwarding);
   it is not in the Windows registry, so connect by address.
 * **Linux viewer packages**: OpenGL + X11 development packages (see Build). GLFW is built
@@ -799,7 +814,7 @@ Against the design targets: static zones meet ≤ 25 ns with both compilers (the
 * Reader / viewer: a stream's payload arena (args, flows, message text) ends at 4 GiB; payloads
   beyond it are not stored, which is logged and counted (STATUS item 23).
 * Viewer: after a fiber's track slot is reused, state that keeps a track index (selection, Find
-  hits, related or arranged sets, flow caches) can refer to the new fiber until it is refreshed
+  hits, the related search, flow caches) can refer to the new fiber until it is refreshed
   (STATUS item 25).
 * One tracer per module that links `svkt` (Plugins under [Platform notes](#platform-notes)).
 * A producer serves `max_consumers` consumers at once (default 4, up to 64; one more gets
@@ -808,16 +823,18 @@ Against the design targets: static zones meet ≤ 25 ns with both compilers (the
   server thread before sending it, once per connecting consumer (consumers that connect at
   the same moment hold their copies at the same time); saves also copy it to the heap first.
 * `svkt info` / `convert` load the whole file into memory (~37 bytes per zone).
-* The viewer's file dialog is a built-in ImGui browser; saving a big session blocks the UI
-  for a few seconds; process groups are reordered from a context menu (no drag and drop);
+* The viewer's file dialog is a built-in ImGui browser (Save asks before it replaces a file and
+  refuses a file that is still being loaded; on Windows a file whose name is not valid UTF-16 is
+  listed but cannot be opened); saving a big session blocks the UI for a few seconds; process groups are reordered from a context menu (no drag and drop);
   HiDPI scaling is untested on real HiDPI monitors.
 * Python: FiberSlices only for `@svkt.traced` coroutines; tier budgets are in records, not bytes.
 * Text limits (cut on a UTF-8 code point boundary and flagged `TRUNCATED`):
   * Python: names, arg keys and values and message text to 4096 bytes each.
   * C++: arg keys to 255 bytes; the run-time strings of one chained call share its budget (256
     bytes by default, `.args<N>(...)` raises it, up to the 32 KiB payload limit), and each string
-    is cut to 4096 bytes on the wire; `SVKT_ZONE_NAMED` and `AsyncZone` have 256 bytes in all;
-    message text (`SVKT_MESSAGE` / `SVKT_MESSAGEF`) 1 KiB.
+    is cut to 4096 bytes on the wire (`svkt::export_chrome_json` writes it whole, STATUS decision 40);
+    `SVKT_ZONE_NAMED` and `AsyncZone` have 256 bytes in all; message text (`SVKT_MESSAGE` /
+    `SVKT_MESSAGEF`) 1 KiB.
 * Python: `svkt.frame()` records at level `NORMAL` by default, C++ `SVKT_FRAME` always at
   `Important`, so a Python producer's frames are not kept in an Important-only tier and are
   removed by an Important stream filter, where a C++ producer's stay (pass
