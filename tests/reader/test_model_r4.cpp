@@ -167,7 +167,7 @@ TEST_CASE("r4: many short-lived tracks cost little model memory, and eviction re
     CHECK(m.memory_usage() == m.memory_usage_walk());
 
     // The next fibers reuse the retired slots: the track count stays bounded by the tracks that hold data (a
-    // application creates thousands of fibers per second).
+    // coroutine-heavy application creates thousands of fibers per second).
     Builder b2;
     for (uint64_t f = 0; f < kTracks; ++f) {
         const uint64_t id = 100000 + f;
@@ -190,10 +190,10 @@ TEST_CASE("r4: many short-lived tracks cost little model memory, and eviction re
 }
 
 TEST_CASE("r4: under a budget, a steady stream of short-lived fibers keeps memory and the track count bounded") {
-    // A coroutine-heavy application under load: thousands of fibers per second, each a track of its own with a few Normal zones,
-    // run by a thread (FiberSlice zones there, which low eviction steps keep) and ended. Their tracks used to stay
-    // forever (~0.9 KB each after eviction): the budget was exceeded by empty tracks alone after a few minutes, and
-    // every eviction step visited all of them.
+    // A coroutine-heavy application under load: thousands of fibers per second, each a track of its own with a few
+    // Normal zones, run by a thread (FiberSlice zones there, which low eviction steps keep) and ended. Their tracks
+    // used to stay forever (~0.9 KB each after eviction): the budget was exceeded by empty tracks alone after a few
+    // minutes, and every eviction step visited all of them.
     ModelOptions o;
     o.budget_without_live = true;  // (the budget is enforced while live; a manual source stands in here)
     TraceModel m(o);

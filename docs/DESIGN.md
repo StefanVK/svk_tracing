@@ -551,7 +551,7 @@ Memory model (similar to Perfetto's shared-memory buffer / LTTng sub-buffers):
   Windows, 48–651 on Linux (Docker), 375–904 / 357–473 with a concurrent save;
   `svkt_tp5` 8 writers: 0–99 per 24 reps in 4 of 6 runs, 23–37 K in the other 2. A burst
   after a long idle period is not measured (no harness yet). Remedies, each a trade-off
-  for the user to decide: a shorter idle period (more idle wake-ups), a larger reserve
+  still open (STATUS decisions 2 / 4): a shorter idle period (more idle wake-ups), a larger reserve
   or headroom cap (shorter tier-0 history), or a wake-up from the writer (a syscall on
   the switch path, see above).
 * **Reentrancy**: a per-thread `in_write` flag (with signal fence) guards record
@@ -1279,7 +1279,7 @@ exports so they never stall streaming.
   fiber per command gets what fibers already have: the group packs overlapping ones into
   rows, its header strip counts how many are in flight, `FiberScope` puts a worker's zones
   on the command's row with a linked slice on the thread, and the reader's related search
-  crosses between them. **Marked as async** (requested: a command is not a
+  crosses between them. **Marked as async** (requested, since a command is not a
   coroutine): its track goes out as `TrackKind::Async` (PROTOCOL 4, minor revision 1)
   instead of `Fiber`. The client keeps the kind in bit 61 of the track id (1.2), so nothing
   else stores it. The reader's `Track::is_fiber()` is true for both kinds (packing,
@@ -1445,7 +1445,7 @@ Used by the viewer and CLI; no GUI dependency.
   a hint) instead of asking.
   * Endpoint `ssh://[user@]host[:port]` (`parse_endpoint`): `port` is the producer's port there,
     as in `host:port`. (A first version had the ssh port after the colon and the producer's
-    after a slash, as URLs do; the first address the user typed was `ssh://host:47474`, meaning
+    after a slash, as URLs do; the first address typed in a trial was `ssh://host:47474`, meaning
     the producer.) The ssh port, like the key or a jump host, is not part of the address: it
     belongs to the host's entry in `~/.ssh/config`. User and host are restricted to
     `[A-Za-z0-9._-]`, not starting with `-`, and the destination follows `--`: they end up on
@@ -1662,8 +1662,8 @@ Used by the viewer and CLI; no GUI dependency.
     half). Memory is re-measured after every step. Every cost of a step is
     proportional to what it evicts, not to what is retained (nor to the tracks that
     hold nothing), so a budget of 10-20 GiB evicts as smoothly as 200 MiB:
-    - Tracks that hold nothing cost nothing, and dead fibers go (2026-11-26: an
-      coroutine-heavy application creates ~5,300 fiber tracks per second; each stayed for good at
+    - Tracks that hold nothing cost nothing, and dead fibers go (2026-11-26: a
+      coroutine-heavy application created ~5,300 fiber tracks per second; each stayed for good at
       ~0.9 KB after eviction, so empty tracks alone exceeded a 1 GiB budget after
       ~3.5 min, and every step, `memory_usage()` and the time base walked all of
       them: budget calls of 0.2-2 s and a model at 7+ GiB). Each stream keeps a
@@ -1996,7 +1996,7 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   group (one operation each, 1.8 "Async zones"; amber, also its group name), and the chip's
   outline without a letter for a custom track. Letters because they need no learning: the first
   icons were pictures (a wave for a thread, a square pulse for a fiber: it runs in
-  slices), and the user found they had to work out each time which was which. There is no
+  slices), and in use it took a moment each time to work out which was which. There is no
   common pictogram for thread vs fiber to borrow. The same icons mark thread names and
   fiber groups in the Sources panel's "Threads and fibers" list. They matter most where
   both kinds mix: the arranged section and that list. The divider between the column
@@ -2219,7 +2219,7 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   **Reveal**: selecting a zone from a panel (Find, related list) and every "zoom to zone"
   (Selection panel, context menu, double-click) scroll the zone's own row into view, not
   just its track header (a click on a zone's name in the related list reveals it without
-  selecting it, so the list stays). The user asked to go there, so a reveal also shows
+  selecting it, so the list stays). A reveal is an explicit request to go there, so it also shows
   the zone's process again when it is hidden (Sources panel, View > Processes), shows
   its name again (track filter), leaves the focus on an arrangement that does not hold
   its track and expands its fiber group. Placement: the header in the upper third when
@@ -2287,7 +2287,7 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   `geom_of` reports them as not laid out, so flow arrows and related highlights skip
   them as for hidden processes; arranged tracks with a hidden name stay hidden.
   Revealing a zone on a hidden track (Find, related list, Go to fiber) shows its name
-  again: the user asked to go there. *Go to* (double-click a name in the list, or its
+  again: a reveal is an explicit request to go there. *Go to* (double-click a name in the list, or its
   context menu; `Timeline::go_to_name`) finds one track among hundreds without hiding
   the others: it only scrolls the rows (the time range stays) to the name's first
   laid-out place from the top (a pinned item: the band scrolls instead; a collapsed
@@ -2301,7 +2301,7 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   packed fiber, the group key computed only for fibers of unpacked processes); the
   name list is rebuilt on data changes, at once while that takes < 1 ms, else at most
   every max(500 ms, 20 × its cost), and only while the panel is open.
-* **Warnings and errors** (record severity, PROTOCOL 5.1; `severity.hpp`): the user's aim is that an
+* **Warnings and errors** (record severity, PROTOCOL 5.1; `severity.hpp`): the aim is that an
   error detected somewhere stands out at once. Colours: warnings orange, errors red. A zone with a
   severity is tinted towards its colour, outlined in it and has a striped band along its bottom
   (`caution_band`: diagonal stripes of the colour on black, on a fixed screen grid so they do not
@@ -2322,7 +2322,7 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   many warnings do not hide an error): `TraceModel::severity_columns`, one pass over the problem
   items (tracks without any are skipped by their counts, blocks without any by their maximum). A
   `find_next_severity` per marked column searched every problem track (and long flow indexes) each
-  time: 5-8 s on a large trace with thousands of failed fibers. Rebuilt when the data, alignment
+  time: 5-8 s on a production trace with thousands of failed fibers. Rebuilt when the data, alignment
   or width change, at most every max(250 ms, 20 x its cost); while the width changes, the old columns
   stretch over it. Track labels
   carry chips with the error and warning counts (`Track::error_count` / `warning_count`, O(1)),

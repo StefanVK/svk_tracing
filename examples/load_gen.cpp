@@ -12,7 +12,8 @@
 // sample per tree and a message every 1000 trees, paced so that all workers together write about --rate events per
 // second (default 200000). With --important-every N, every Nth tree runs inside an Important zone with args and a
 // flow point of its own. With --fiber-every N, every Nth tree runs in a fiber of its own that ends with it (a
-// coroutine / request layer: thousands of short-lived fiber tracks per second, as a coroutine-heavy application under load).
+// coroutine / request layer: thousands of short-lived fiber tracks per second, as in a coroutine-heavy application
+// under load).
 #include <svkt/coro.hpp>  // FiberScope (--fiber-every)
 #include <svkt/svkt.hpp>
 
