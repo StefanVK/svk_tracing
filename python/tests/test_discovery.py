@@ -106,13 +106,16 @@ class DiscoveryTests(TracerTestCase):
 
 class DefaultExposureTests(TracerTestCase):
     """The defaults keep a producer off the network: loopback listener, registry
-    file only (the stream is neither authenticated nor encrypted)."""
+    file and multicast on loopback only (the stream is neither authenticated nor
+    encrypted); multicast is opt-out."""
 
     def test_defaults(self):
+        from svkt._discovery import announce_interfaces_for_bind
         cfg = svkt.Config()
         self.assertEqual(cfg.bind_address, "127.0.0.1")
         self.assertTrue(cfg.enable_discovery)
-        self.assertFalse(cfg.discovery_multicast)
+        self.assertTrue(cfg.discovery_multicast)
+        self.assertEqual(announce_interfaces_for_bind(cfg.bind_address), ["127.0.0.1"])
 
     def test_empty_bind_address_does_not_listen_everywhere(self):
         # socket.bind(("", p)) would listen on every interface; like the C++ client,
@@ -134,8 +137,8 @@ class DefaultExposureTests(TracerTestCase):
         udp.bind(("127.0.0.1", 0))
         udp.settimeout(1.5)
         reg = os.path.join(self.tmp, "registry")
-        # Everything a datagram would need is set up, except discovery_multicast.
-        self.restart(enable_discovery=True, registry_dir=reg, discovery_group="127.0.0.1",
+        # Everything a datagram would need is set up, but discovery_multicast is opted out.
+        self.restart(enable_discovery=True, discovery_multicast=False, registry_dir=reg, discovery_group="127.0.0.1",
                      discovery_port=udp.getsockname()[1], discovery_interfaces=["127.0.0.1"])
         tr = svkt._core.current_tracer()
         path = os.path.join(reg, "%016x.ann" % tr.instance_id)
@@ -301,7 +304,7 @@ class AnnounceInterfaceTests(TracerTestCase):
 
     def test_producer_bound_elsewhere_writes_no_registry_file(self):
         reg = os.path.join(self.tmp, "registry_bound")
-        self.restart(enable_discovery=True, bind_address="127.0.0.2", registry_dir=reg)
+        self.restart(enable_discovery=True, discovery_multicast=False, bind_address="127.0.0.2", registry_dir=reg)
         tr = svkt._core.current_tracer()
         self.assertNotEqual(svkt.port(), 0)
         self.assertFalse(tr.server.announcer.registry)

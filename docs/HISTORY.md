@@ -606,6 +606,20 @@ tree (STATUS "State").
   2/2 under ctest, the second 5/5. Not run: the perf gates (no hot-path change: the `std::forward` compiles to the
   same code), Debug, ASan + UBSan, MSVC 19.38.
 
+### 2026-11-29: multicast discovery on by default again (opt-out)
+
+* Decided by the maintainer (revises decision 9 of 2026-11-22): `Config::discovery_multicast`, the C API
+  field and Python `discovery_multicast` default to true; false keeps a producer to the registry file.
+  Announcements still go out only where the server listens, so with the default loopback bind a producer
+  is announced on loopback only and stays off the network; one told to listen on the network
+  (`bind_address`) is now also listed there without a second setting.
+* Examples: `--multicast` replaced by `--no-multicast`.
+* Tests: the default tests (C++, C, Python) expect multicast on and the loopback-only interface for the
+  default bind; the registry-only checks (C++ `Discovery` without multicast, Python
+  `test_registry_file_without_multicast`, the 127.0.0.2 bind tests) opt out explicitly.
+* Not changed: a producer bound to another loopback address (127.0.0.2, Python `::1`) announces on
+  loopback, where consumers connect to 127.0.0.1 for it and are refused (STATUS 29 (a)).
+
 ### 2026-11-29: benchmark results that describe their machine; numbers from eight machines (`docs/PERFORMANCE.md`)
 
 Until now every number was copied by hand from the text output of one PC into the README,

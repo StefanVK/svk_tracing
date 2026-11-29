@@ -119,8 +119,9 @@ struct Config {
     bool enable_discovery = true;
     // Also announce by multicast (PROTOCOL 7.1; needs enable_discovery), only where the server listens:
     // on every up interface for 0.0.0.0, on loopback only for a 127.x.x.x address (the producer is then
-    // not visible on the network), else on that interface only.
-    bool discovery_multicast = false;
+    // not visible on the network, as with the default bind_address), else on that interface only.
+    // false = registry file only (for hosts or networks where multicast is unwanted).
+    bool discovery_multicast = true;
     // Consumers (viewers, `svkt capture`) served at the same time (1 .. 64). Each one that connects costs a copy
     // of the retained data while its history is sent (up to the pool size) and its own streaming work on the
     // server thread; free slots cost nothing. One more connection gets Busy (PROTOCOL 3).

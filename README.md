@@ -511,8 +511,10 @@ connect to `127.0.0.1:47474` (left number: any free local port; right: the produ
 
 Without SSH, on a network where everybody may read the trace: `cfg.bind_address = "0.0.0.0"` (or
 one interface's address; Python `bind_address=`) makes the port reachable from that network, and
-`cfg.discovery_multicast = true` (Python `discovery_multicast=True`) announces the process
-(host, process name, pid, port) there every second, so that viewers on the network list it. A
+the process is then announced there by multicast (host, process name, pid, port) every second, so
+that viewers on the network list it. Multicast discovery is on by default and sent only where the
+server listens (loopback only for the default bind); `cfg.discovery_multicast = false` (Python
+`discovery_multicast=False`) keeps a producer to the local registry file. A
 producer bound to one interface's address writes no local registry file (consumers on its machine
 would connect to `127.0.0.1`, where it does not listen): it is listed through multicast only, else
 connect to that address. An empty `bind_address` is refused like any address that cannot be
@@ -752,9 +754,9 @@ Rapids, where the timestamp read alone takes 16 ns; the second is missed on the 
 * **Containers**: a published port (`docker run -p`) reaches the container's network interface,
   not its loopback, so a producer in a container needs `bind_address = "0.0.0.0"`; publish it as
   `-p 127.0.0.1:47474:47474` to keep it local to the host. Discovery does not see it (its registry
-  file is inside the container): connect by port, also over ssh (`ssh://user@host:47474`). With
-  `discovery_multicast` on a Linux bridge network the host's consumers list it at the container's
-  address. A registry directory shared with the container (a bind mount) does not work: pids
+  file is inside the container): connect by port, also over ssh (`ssh://user@host:47474`). On a
+  Linux bridge network the host's consumers list it by its multicast announcement (on by default)
+  at the container's address. A registry directory shared with the container (a bind mount) does not work: pids
   differ between PID namespaces, so consumers hide its entries, and one running as the same user
   deletes them after 60 s (`--pid host` avoids it). A producer in WSL2 needs nothing: its
   `127.0.0.1` port is reachable from Windows at `127.0.0.1:<port>` (WSL's localhost forwarding);
@@ -763,9 +765,9 @@ Rapids, where the timestamp read alone takes 16 ns; the second is missed on the 
   for X11 only (works under XWayland). Headless: `xvfb-run -a svkt_viewer --selftest`.
 * **Discovery** is IPv4 only. The local registry lives in `%TEMP%\svkt-registry` (Windows)
   and literally `/tmp/svkt-registry` (Linux, regardless of `TMPDIR`). `%TEMP%` is per user: a
-  Windows producer running under another account (a service) is not listed by your viewer; connect
-  to `127.0.0.1:<port>`, or set `discovery_multicast` on the producer (with the default loopback
-  bind it announces on loopback only).
+  Windows producer running under another account (a service) is not in your registry directory:
+  your viewer lists it by its multicast announcement (on by default; with the default loopback
+  bind on loopback only), else connect to `127.0.0.1:<port>`.
 * **WSL2**: its CLOCK_MONOTONIC changes rate against the TSC in steps of up to ~5 % and its
   wall clock is stepped by the host. SVKT compensates (10 Hz clock samples, consumers
   interpolate instead of extrapolating), which leaves a cross-process placement error of
@@ -857,7 +859,8 @@ Rapids, where the timestamp read alone takes 16 ns; the second is missed on the 
   encryption: whoever can connect reads the whole retained trace, and a loopback peer can ask the
   producer to save a snapshot on its machine (`allow_remote_save`, on by default for loopback).
 * By default the server listens on `127.0.0.1` only; listening on the network (`bind_address`)
-  and multicast discovery (`discovery_multicast`) are opt-in.
+  is opt-in. Multicast discovery (`discovery_multicast`, opt-out) follows the bind address, so a
+  producer with the default bind announces on loopback only.
 * For a viewer on another machine, use an SSH tunnel to the loopback port ([Remote
   access](#remote-access)).
 * The reader, CLI and viewer parse data from the network and from files and must not crash on

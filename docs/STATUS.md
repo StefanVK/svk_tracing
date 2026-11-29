@@ -246,8 +246,10 @@ here and keeps its number, and its closing note goes into the HISTORY change log
     in `tests/soak/CMakeLists.txt` before `add_subdirectory`, or document the path.
 29. **Discovery limits (pre-release review, 2026-11-29, HISTORY).** (a) A producer bound to one
     interface's address writes no registry file and is found by multicast only; one bound to
-    another loopback address (127.0.0.2, Python `::1`) is not discovered (it was listed and
-    refused before); (b) a consumer of the same uid in another PID namespace (a container run
+    another loopback address (127.0.0.2, Python `::1`) writes no registry file (it was listed and
+    refused before), but its multicast announcement (on by default since 2026-11-29) goes out on
+    loopback, and consumers connect to 127.0.0.1 for a loopback source (PROTOCOL 7.1), so it is
+    still listed there and refused (next: send no announcement for such a bind); (b) a consumer of the same uid in another PID namespace (a container run
     with the host's uid, rootless podman) hides a live producer's registry entry and deletes it
     after 60 s; (c) after the ssh listing's silence watchdog ends a login, the remote shell loop
     may stay blocked there (no remote `timeout` wrapper). (a) and (b) need the listen address or
@@ -315,9 +317,10 @@ full text of each as of 2026-11-23 is in HISTORY 3.
     service pass late) / stamp at the real exit and compare close sequences in the streamer.
 12. **VIEW-5: Hide idle tracks keeps only the selected zone's row** / revert (pieces listed in the
     2026-11-20 change-log entry).
-13. **Discovery follows `bind_address`** (loopback bind announces on 127.0.0.1 only; applies to
-    producers with `discovery_multicast`; since 2026-11-29 the registry file is written only for
-    0.0.0.0 and 127.0.0.1, where consumers connect, item 29; an empty address is refused). Confirm.
+13. **Discovery follows `bind_address`** (loopback bind announces on 127.0.0.1 only; multicast is
+    on by default, `discovery_multicast = false` opts out; since 2026-11-29 the registry file is
+    written only for 0.0.0.0 and 127.0.0.1, where consumers connect, item 29; an empty address is
+    refused). Confirm.
 14. **Handshake snapshot rate limit (LC-5):** none, a peer can keep the server copying / limit per
     peer per second.
 15. **TracedPromise layout (API-1):** TUs sharing a promise type must agree on `SVKT_ENABLED` and the
@@ -410,7 +413,8 @@ full text of each as of 2026-11-23 is in HISTORY 3.
     system-info state is created (needs one registration shared with `init()`: registering twice
     would lock `init_mutex` twice in the prepare handler).
 
-Decided, nothing left open: 9 (network exposure: loopback default, multicast opt-in, ssh tunnels),
+Decided, nothing left open: 9 (network exposure: loopback default, multicast opt-out since
+2026-11-29 and only where the server listens, ssh tunnels),
 30 (`TracedPromise` creation / await flows on by default).
 
 ## 3. How to run things
