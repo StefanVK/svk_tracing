@@ -417,7 +417,10 @@ TEST_CASE("snapshots under concurrent demotion have no silent holes inside the r
     // its switch budget, events_dropped_no_chunk) and qualifying records lost mid-demotion. Not
     // checked: snapshots during which an application thread dropped a chunk without demotion
     // (overload, counted in chunks_dropped), or during which tier 1 turned over completely (the
-    // snapshot cannot keep up with the recycler then).
+    // snapshot cannot keep up with the recycler then). A drop takes its chunk out of the pool under
+    // the pool lock but reports the records (kind 2) and counts chunks_dropped only afterwards, so
+    // after each snapshot the check waits until no recycle is in flight before it reads
+    // chunks_dropped (see the next test case).
     ensure_init();
     service_pause(false);
     std::atomic<bool> stop{false};
@@ -482,6 +485,18 @@ TEST_CASE("snapshots under concurrent demotion have no silent holes inside the r
         const uint64_t removed0 = g.tiers[1].removed.load();
         Snapshot s;
         REQUIRE(take_snapshot(s));
+        // A chunk the snapshot lacks may belong to a drop that is still reporting its records. Every
+        // recycle counts itself in recycles_in_flight in the pool-lock hold of its take and leaves it
+        // (release) after its reports and its chunks_dropped count, so once the counter reads 0 every
+        // drop that took a chunk before the snapshot listed the pool has reported it, and one taken
+        // during the snapshot shows in dropped1. Bounded wait; a snapshot that never settles is not
+        // checked.
+        bool settled = false;
+        for (const auto t_wait = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+             !settled && std::chrono::steady_clock::now() < t_wait;) {
+            settled = g.recycles_in_flight.load(std::memory_order_acquire) == 0;
+            if (!settled) std::this_thread::yield();
+        }
         const uint64_t dropped1 = slow_path_stats().chunks_dropped;
         const bool turned_over = g.tiers[1].removed.load() - removed0 >= g.tiers[1].budget;
         ++snaps;
@@ -489,7 +504,7 @@ TEST_CASE("snapshots under concurrent demotion have no silent holes inside the r
         for_each_record(s, [&](const rec::View& v) {
             if (v.src == src && v.level >= 1) seqs.push_back(v.seq);
         });
-        if (dropped0 != dropped1 || turned_over || seqs.size() < 2) continue;
+        if (!settled || dropped0 != dropped1 || turned_over || seqs.size() < 2) continue;
         ++checked;
         std::sort(seqs.begin(), seqs.end());
         seqs.erase(std::unique(seqs.begin(), seqs.end()), seqs.end());
@@ -517,6 +532,123 @@ TEST_CASE("snapshots under concurrent demotion have no silent holes inside the r
                          << period_us.load() << " us per 32 zones");
     CHECK(checked > 0);
     CHECK(holey == 0);
+}
+
+TEST_CASE("a snapshot taken while a dropped chunk's loss reports are in flight sees the drop in flight") {
+    // reclaim_drop unlinks the chunk under the pool lock; its kind-2 reports and the chunks_dropped
+    // count follow outside the lock. Here the reporting thread (the writer) is stalled inside the
+    // kind-2 run of the first tier-0 chunk it drops, and a snapshot is taken meanwhile: it lacks that
+    // chunk's records, some of them not reported yet, with chunks_dropped unchanged. What the test
+    // "snapshots under concurrent demotion have no silent holes" relies on: such a snapshot is
+    // recognisable (recycles_in_flight != 0 after it), and once the counter is back at 0 the drop is
+    // counted and every missing record is reported.
+    ensure_init();
+    quiesce_service();
+    service_run_once();
+    struct St {
+        std::mutex mu;
+        std::set<std::pair<uint64_t, uint64_t>> seqs;  // (src, 40-bit seq)
+        std::atomic<uint64_t> track{0};
+        std::atomic<uint64_t> rem0{0};
+        std::atomic<bool> armed{false};
+        std::atomic<int> of_chunk{0};  // kind-2 reports since a tier-0 chunk was dropped
+        std::atomic<int> phase{0};     // 1: tier 1's mutex held; 2: not stalled; 3: reporter stalled; 4: go on
+        std::atomic<bool> done{false};
+    };
+    static St st;
+    {
+        std::lock_guard<std::mutex> lk(st.mu);
+        st.seqs.clear();
+    }
+    st.track = 0;
+    st.armed = false;
+    st.of_chunk = 0;
+    st.phase = 0;
+    st.done = false;
+    constexpr int kStallAt = 10;
+    g_loss_test_hook.store(+[](uint64_t s_, uint64_t q, int kind) {
+        if (kind == 2 && st.armed.load() && s_ == st.track.load() && G()->tiers[0].removed.load() != st.rem0.load() &&
+            st.of_chunk.fetch_add(1) == kStallAt) {
+            st.phase = 3;  // (the holder releases tier 1's mutex: the snapshot can take its cut)
+            while (st.phase.load() != 4) std::this_thread::yield();
+        }
+        std::lock_guard<std::mutex> lk(st.mu);
+        st.seqs.insert({s_, q & ((1ull << 40) - 1)});
+    });
+    Global& g = *G();
+    constexpr int64_t kBase = 79000000;
+    constexpr size_t kN = 60000;
+    std::thread writer([&] {
+        st.track = current_slot()->ctx.track.load();
+        size_t written = 0;
+        auto emit = [&] {
+            const size_t i = written++;
+            svkt_test::instant_args(g_locs[i % 2], "i", kBase + static_cast<int64_t>(i));
+        };
+        while (written < 4000) emit();  // tier 0 overflows into tier 1: D(1) holds this thread's records
+        service_run_once();
+        std::thread holder([&] {
+            std::lock_guard<std::mutex> lk(g.tiers[1].mu);
+            st.phase = 1;
+            while (st.phase.load() == 1) std::this_thread::yield();
+        });
+        while (st.phase.load() != 1) std::this_thread::yield();
+        st.rem0 = g.tiers[0].removed.load();
+        st.armed = true;
+        // Only reclaim_drop takes tier 0's chunks now (the service is paused, demotion needs the mutex).
+        while (written < kN && g.tiers[0].removed.load() == st.rem0.load()) emit();
+        for (int i = 0; i < 200 && written < kN; ++i) emit();
+        int one = 1;
+        st.phase.compare_exchange_strong(one, 2);  // never stalled: let the holder go
+        holder.join();
+        st.done = true;
+    });
+    while (st.phase.load() != 3 && !st.done.load()) std::this_thread::yield();
+    const bool stalled = st.phase.load() == 3;
+    // Normal records of the writer missing between retained ones and not reported to the hook.
+    auto unreported = [&](const Snapshot& s) {
+        std::vector<uint64_t> seqs;
+        for_each_record(s, [&](const rec::View& v) {
+            if (v.src == st.track.load() && v.level == 1) seqs.push_back(v.seq);
+        });
+        std::sort(seqs.begin(), seqs.end());
+        seqs.erase(std::unique(seqs.begin(), seqs.end()), seqs.end());
+        size_t n = 0;
+        std::lock_guard<std::mutex> lk(st.mu);
+        for (size_t i = 1; i < seqs.size(); ++i)
+            for (uint64_t q = seqs[i - 1] + 2; q < seqs[i]; q += 2) n += st.seqs.count({st.track.load(), q}) == 0;
+        return n;
+    };
+    size_t unrep_mid = 0;
+    uint64_t dropped0 = 0, dropped1 = 0;
+    uint32_t in_flight = 0;
+    bool ok = false;
+    if (stalled) {
+        dropped0 = slow_path_stats().chunks_dropped;
+        Snapshot s;
+        ok = take_snapshot(s);
+        in_flight = g.recycles_in_flight.load(std::memory_order_acquire);  // after the snapshot, as the test above
+        dropped1 = slow_path_stats().chunks_dropped;
+        if (ok) unrep_mid = unreported(s);
+        st.phase = 4;
+    }
+    writer.join();
+    g_loss_test_hook.store(nullptr);
+    REQUIRE(stalled);
+    REQUIRE(ok);
+    MESSAGE("mid-drop snapshot: missing and unreported Normal records " << unrep_mid << ", chunks_dropped " << dropped0
+                                                                        << " -> " << dropped1 << ", recycles_in_flight "
+                                                                        << in_flight);
+    CHECK(unrep_mid > 0);         // the scenario: records gone from the pool, not reported yet
+    CHECK(dropped0 == dropped1);  // ... and chunks_dropped alone does not show it
+    CHECK(in_flight == 1);        // only the stalled drop (service paused): the snapshot is recognisable
+    // Settled: the drop is counted and every record the snapshot lacked was reported.
+    CHECK(g.recycles_in_flight.load(std::memory_order_acquire) == 0);
+    CHECK(slow_path_stats().chunks_dropped > dropped1);
+    Snapshot s2;
+    REQUIRE(take_snapshot(s2));
+    CHECK(unreported(s2) == 0);
+    service_pause(false);
 }
 
 TEST_CASE("a pinned FIFO head is demoted at once (no wait under the tier mutex) and reused only after unpin") {
