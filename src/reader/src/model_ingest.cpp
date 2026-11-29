@@ -14,29 +14,6 @@
 namespace svkt::reader {
 
 namespace {
-constexpr uint32_t kDenseIdLimit = 1u << 20;  // producer ids below this use a dense vector map
-
-// Producer id -> global id maps. Entries hold global id + 1 so that 0 means "not defined (yet)": a global id of 0 is
-// a real mapping (the empty string is global string 0; a StringDef with empty text must not become "<str N>").
-// lookup() returns kNone for an unknown id.
-uint32_t lookup(const std::vector<uint32_t>& small, const std::unordered_map<uint32_t, uint32_t>& big, uint32_t id) {
-    uint32_t v = 0;
-    if (id < small.size()) {
-        v = small[id];
-    } else if (id >= kDenseIdLimit) {
-        auto it = big.find(id);
-        if (it != big.end()) v = it->second;
-    }
-    return v == 0 ? kNone : v - 1;
-}
-void store(std::vector<uint32_t>& small, std::unordered_map<uint32_t, uint32_t>& big, uint32_t id, uint32_t v) {
-    if (id < kDenseIdLimit) {
-        if (id >= small.size()) small.resize(std::max<size_t>(id + 1, small.size() * 2), 0);
-        small[id] = v + 1;
-    } else {
-        big[id] = v + 1;
-    }
-}
 uint8_t clamp_level(uint8_t l) { return l > proto::kLevelCritical ? proto::kLevelCritical : l; }
 }  // namespace
 
@@ -59,19 +36,19 @@ uint32_t TraceModel::Session::ensure_stream() {
 
 uint32_t TraceModel::Session::gstr(uint32_t pid) {
     if (pid == 0) return 0;
-    uint32_t g = lookup(str_small, str_big, pid);
+    uint32_t g = str_ids.lookup(pid);
     if (g != kNone) return g;
     char buf[32];
     std::snprintf(buf, sizeof(buf), "<str %u>", pid);
     g = m.strings_.add_placeholder(buf);
-    store(str_small, str_big, pid, g);
+    str_ids.store(pid, g);
     str_placeholders[pid] = g;
     return g;
 }
 
 uint32_t TraceModel::Session::gloc(uint32_t pid) {
     if (pid == 0) return 0;
-    uint32_t g = lookup(loc_small, loc_big, pid);
+    uint32_t g = loc_ids.lookup(pid);
     if (g != kNone) return g;
     LocInfo li;
     char buf[32];
@@ -80,7 +57,7 @@ uint32_t TraceModel::Session::gloc(uint32_t pid) {
     li.defined = false;
     g = static_cast<uint32_t>(m.locs_.size());
     m.locs_.push_back(li);  // placeholders are never interned
-    store(loc_small, loc_big, pid, g);
+    loc_ids.store(pid, g);
     loc_placeholders[pid] = g;
     return g;
 }
@@ -181,6 +158,7 @@ void TraceModel::Session::close_live_span() {
 // Message handlers
 // ---------------------------------------------------------------------------------------------------------------
 void TraceModel::Session::on_hello(const HelloMsg& h) {
+    discard_until_hello = false;
     new_epoch();
     uint32_t target = kNone;
     if (h.instance_id != 0) {
@@ -194,6 +172,18 @@ void TraceModel::Session::on_hello(const HelloMsg& h) {
         // Anonymous stream created by data before the Hello: adopt it.
         target = stream;
     } else if (target == kNone) {
+        if (m.sources_info_[src.id].streams.size() >= kMaxStreamsPerSource) {
+            // Hostile or corrupt source: keep the current stream (its info, its instance mapping) and drop what
+            // belongs to the refused instance (process_message) instead of relabelling the current stream's data.
+            discard_until_hello = true;
+            if (stream != kNone) ++m.stream_mut(stream).malformed_;
+            if (!src.stream_cap_logged) {
+                src.stream_cap_logged = true;
+                m.log(m.sources_info_[src.id].name + ": more than " + std::to_string(kMaxStreamsPerSource) +
+                      " streams; the data of further instances is ignored");
+            }
+            return;
+        }
         target = m.new_stream();
     }
     if (stream != target) {
@@ -250,7 +240,7 @@ void TraceModel::Session::on_string_def(uint32_t id, std::string_view text) {
         return;
     }
     // Defined as empty text: a string of its own (global id 0 means "no name", e.g. a zone named by its location).
-    store(str_small, str_big, id, text.empty() ? m.strings_.defined_empty() : m.strings_.intern(text));
+    str_ids.store(id, text.empty() ? m.strings_.defined_empty() : m.strings_.intern(text));
 }
 
 void TraceModel::Session::on_source_loc_def(const SourceLocDefMsg& d) {
@@ -269,7 +259,7 @@ void TraceModel::Session::on_source_loc_def(const SourceLocDefMsg& d) {
         loc_placeholders.erase(ph);
         return;
     }
-    store(loc_small, loc_big, d.id, m.intern_loc(li));
+    loc_ids.store(d.id, m.intern_loc(li));
 }
 
 void TraceModel::Session::on_track_def(const TrackDefMsg& d) {
@@ -663,13 +653,14 @@ void TraceModel::process_message(Source& src, uint32_t stream_id, uint8_t type, 
                                  IngestStats& st) {
     auto it = src.sessions.find(stream_id);
     if (it == src.sessions.end()) {
-        if (src.sessions.size() >= 4096) return;  // absurd number of streams in one source: ignore the rest
+        if (src.sessions.size() >= kMaxSessionsPerSource) return;  // absurd number of streams: ignore the rest
         it = src.sessions.emplace(stream_id, std::make_unique<Session>(*this, src, stream_id)).first;
     }
     Session& s = *it->second;
     s.st = &st;
     ++st.messages;
     const auto t = static_cast<proto::Msg>(type);
+    if (s.discard_until_hello && t != proto::Msg::Hello) return;  // belongs to a refused instance (on_hello)
     if (t == proto::Msg::Events) {
         // Keep arrival order: once one Events message waits, every later one of this stream waits behind it.
         uint64_t max_tick = 0;
@@ -983,9 +974,10 @@ void TraceModel::insert_overflow(Track& t, const Zone& z) {
         ++s.dups_;
         return;
     }
+    // (Duplicates were looked for above: try_insert needs no second scan.)
     for (ZoneLane& l : t.overflow_) {
         if (l.may_overlap()) break;
-        if (l.try_insert(z, tol) == ZoneLane::AddResult::Appended) {
+        if (l.try_insert(z, -1) == ZoneLane::AddResult::Appended) {
             ++t.zone_count_;
             ++s.zones_;
             ++s.overflow_zones_;
@@ -994,7 +986,7 @@ void TraceModel::insert_overflow(Track& t, const Zone& z) {
     }
     if (t.overflow_.size() < opt_.max_overflow_lanes) {
         t.overflow_.emplace_back();
-        t.overflow_.back().try_insert(z, tol);
+        t.overflow_.back().try_insert(z, -1);
     } else {
         t.overflow_.back().force_insert(z);
     }
@@ -1031,19 +1023,30 @@ bool TraceModel::flush_track(Track& t, uint64_t deadline_ns) {
     }
     s.dups_ += dups.size();
     if (!lanes_done) {
-        // Resume with the remaining lanes next call; this call's conflicts go to the overflow rows now.
-        std::sort(conflicts.begin(), conflicts.end(),
-                  [](const Zone& a, const Zone& b) { return a.begin != b.begin ? a.begin < b.begin : a.end < b.end; });
-        for (const Zone& z : conflicts) insert_overflow(t, z);
+        // Resume with the remaining lanes next call; this call's conflicts wait with the other overflow zones.
+        t.overflow_pending_.insert(t.overflow_pending_.end(), conflicts.begin(), conflicts.end());
         return false;
     }
     if (!conflicts.empty() || !t.overflow_pending_.empty()) {
         conflicts.insert(conflicts.end(), t.overflow_pending_.begin(), t.overflow_pending_.end());
         t.overflow_pending_.clear();
+        auto zone_less = [](const Zone& a, const Zone& b) {
+            return a.begin != b.begin ? a.begin < b.begin : a.end < b.end;
+        };
+        if (!std::is_sorted(conflicts.begin(), conflicts.end(), zone_less))
+            std::sort(conflicts.begin(), conflicts.end(), zone_less);
+        // Time-sliced too: an insert into the middle of a row moves and re-summarizes a block. The rest (still
+        // sorted) waits in overflow_pending_ for the next call.
+        size_t k = 0;
+        for (; k < conflicts.size(); ++k) {
+            if (k % 256 == 255 && deadline_ns != ~0ull && monotonic_ns() >= deadline_ns) break;
+            insert_overflow(t, conflicts[k]);
+        }
+        if (k < conflicts.size()) {
+            t.overflow_pending_.assign(conflicts.begin() + std::ptrdiff_t(k), conflicts.end());
+            return false;
+        }
         t.overflow_pending_.shrink_to_fit();
-        std::sort(conflicts.begin(), conflicts.end(),
-                  [](const Zone& a, const Zone& b) { return a.begin != b.begin ? a.begin < b.begin : a.end < b.end; });
-        for (const Zone& z : conflicts) insert_overflow(t, z);
     }
     std::vector<Instant> idups;
     t.instants_.flush(tol, &idups);
@@ -1081,9 +1084,12 @@ bool TraceModel::flush_track(Track& t, uint64_t deadline_ns) {
     return true;
 }
 
-bool TraceModel::flush_all(uint64_t deadline_ns) {
+bool TraceModel::flush_all(uint64_t deadline_ns, bool include_history) {
     // Tracks/streams of a stream that is still receiving its history are merged once at HistoryEnd (merging
-    // partial history every frame would be quadratic for large snapshots). That merge is time-sliced per track:
+    // partial history every frame would be quadratic for large snapshots), or earlier by flush_pending()
+    // (include_history: a save / export must contain what was received; the rest of the history merges into it at
+    // HistoryEnd, as a reconnect's history merges into existing rows - overlapping zones may then take other rows
+    // than one merge would have given them, nothing is lost). The merge is time-sliced per track:
     // when the deadline passes, the remaining dirty tracks stay queued for the next call (their staged zones are
     // simply not visible yet), so a multi-million-zone HistoryEnd does not stall the caller's frame.
     std::vector<uint32_t> keep;
@@ -1092,7 +1098,7 @@ bool TraceModel::flush_all(uint64_t deadline_ns) {
         const uint32_t ti = dirty_tracks_[i];
         Track& t = *tracks_[ti];
         if (!t.dirty_) continue;
-        if (streams_[t.stream]->in_history_ > 0) {
+        if (!include_history && streams_[t.stream]->in_history_ > 0) {
             keep.push_back(ti);
             continue;
         }
@@ -1110,7 +1116,7 @@ bool TraceModel::flush_all(uint64_t deadline_ns) {
     dirty_tracks_.swap(keep);
     for (auto& sp : streams_) {
         Stream& s = *sp;
-        if (s.in_history_ > 0 || !s.dirty_) continue;
+        if ((!include_history && s.in_history_ > 0) || !s.dirty_) continue;
         std::vector<LogMessage> mdups;
         s.messages_.flush(opt_.dedupe_tolerance_ns, &mdups);
         for (const LogMessage& m : mdups) {
@@ -1155,7 +1161,7 @@ void TraceModel::flush_pending() {
             sess->st = nullptr;
         }
     ++data_generation_;
-    flush_all();
+    flush_all(~0ull, true);  // also streams still inside their history
 }
 
 void TraceModel::add_flow_point(FlowPointData fp, uint32_t epoch) {

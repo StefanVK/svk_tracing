@@ -116,6 +116,57 @@ std::vector<T> items(const BlockSeries<T, K>& s) {
     return v;
 }
 
+std::vector<Zone> lane_zones(const ZoneLane& l) {
+    std::vector<Zone> v;
+    for (const auto& b : l.blocks()) v.insert(v.end(), b.z.begin(), b.z.end());
+    return v;
+}
+
+bool zone_less_ref(const Zone& a, const Zone& b) { return a.begin != b.begin ? a.begin < b.begin : a.end < b.end; }
+bool overlaps_ref(const Zone& a, const Zone& b) { return a.begin < b.end && b.begin < a.end; }
+// The documented ZoneLane duplicate rule (ZoneLane::dup_of).
+bool dup_of_ref(const Zone& a, const Zone& b, int64_t tol) {
+    if (a.name != b.name || a.loc != b.loc || ((a.flags ^ b.flags) & (zflags::FiberSlice | zflags::SeverityMask)) != 0)
+        return false;
+    if (a.begin == b.begin && a.end == b.end) return true;
+    const int64_t db = a.begin - b.begin, de = a.end - b.end;
+    return overlaps_ref(a, b) && db <= tol && db >= -tol && de <= tol && de >= -tol;
+}
+
+// ZoneLane::merge with a brute-force duplicate scan over the old zones (the reference for its indexed lookup).
+std::vector<Zone> ref_merge(const std::vector<Zone>& old, std::vector<Zone> batch, int64_t tol,
+                            std::vector<Zone>& conflicts, size_t& ndups) {
+    std::sort(batch.begin(), batch.end(), zone_less_ref);
+    std::vector<Zone> out;
+    ndups = 0;
+    size_t i = 0, j = 0;
+    while (i < old.size() || j < batch.size()) {
+        if (j >= batch.size() || (i < old.size() && !zone_less_ref(batch[j], old[i]))) {
+            out.push_back(old[i++]);
+            continue;
+        }
+        const Zone& n = batch[j++];
+        bool dup = false;
+        int checked = 0;
+        for (size_t k = out.size(); k-- > 0 && checked < 16 && !dup; ++checked) {
+            if (out[k].end < n.begin - tol && out[k].begin < n.begin - tol) break;
+            dup = dup_of_ref(out[k], n, tol);
+        }
+        for (size_t k = i; !dup && k < old.size() && old[k].begin <= n.begin + tol; ++k)
+            dup = dup_of_ref(old[k], n, tol);
+        if (dup) {
+            ++ndups;
+            continue;
+        }
+        if ((!out.empty() && overlaps_ref(out.back(), n)) || (i < old.size() && overlaps_ref(old[i], n))) {
+            conflicts.push_back(n);
+            continue;
+        }
+        out.push_back(n);
+    }
+    return out;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -680,4 +731,382 @@ TEST_CASE("hardening: dropped ranges in any order give the same result; reverse 
     CHECK(t->dropped_count() == n);
     CHECK(std::is_sorted(t->dropped().begin(), t->dropped().end(),
                          [](const DroppedRange& x, const DroppedRange& y) { return x.t_from < y.t_from; }));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Producer id maps, streams per source (review round 3)
+// ---------------------------------------------------------------------------------------------------------------
+TEST_CASE("hardening: high producer ids do not commit a dense id table per session") {
+    // Each file stream id is a session with its own id maps. One record naming id 0xFFFFF grew both dense tables to
+    // 2^20 entries (8 MiB per session; a file may hold 4096 sessions: 32 GiB from 200 KB).
+    const uint32_t n = 32, hi = 0xFFFFF;
+    TraceModel m;
+    const SourceId src = m.add_manual_source("test");
+    for (uint32_t i = 0; i < n; ++i) {
+        Builder b;
+        b.hello(5000 + i, 1.0, "ids-domain");
+        b.str(hi, "x");
+        b.loc(hi, hi);
+        b.track(1, P::TrackKind::Thread, "t", 1);
+        b.begin_events(1);
+        b.instant(1, hi, hi, 1000 + i, {}, {TestArg::Id(hi - 1, hi - 2)});
+        b.instant(1, hi - 3, 0, 2000 + i);  // undefined location: a placeholder
+        b.end_events();
+        m.feed(src, i, b.out.data(), b.out.size());
+    }
+    m.end_manual_source(src);
+    m.ingest_all();
+    REQUIRE(m.streams().size() == n);
+    CHECK(m.memory_usage() < 4u * 1024 * 1024);  // was 256 MiB of id tables (counted since)
+    for (uint32_t i = 0; i < n; ++i) {
+        const Track* t = m.find_track(i, 1);
+        REQUIRE(t != nullptr);
+        REQUIRE(t->instants().size() == 2);
+        const Instant& a = t->instants().blocks()[0][0];
+        CHECK(m.str(a.name) == "x");
+        CHECK(m.str(m.loc(a.loc).name) == "x");
+        Payload p = m.payload(i, a.payload);
+        REQUIRE(p.args.size() == 1);
+        CHECK(p.args[0].key == "<str 1048574>");
+        CHECK(p.args[0].s == "<str 1048573>");
+        const Instant& b = t->instants().blocks()[0][1];
+        CHECK(m.str(m.loc(b.loc).name) == "<loc 1048572>");
+    }
+
+    // An id stored in the hash map (far beyond the dense table) still resolves after the table grew over it, and a
+    // later definition of it wins.
+    Builder c;
+    c.hello(77, 1.0, "ids-domain");
+    c.str(5000, "far");
+    c.str(5001, "far2");
+    for (uint32_t id = 1; id < 6000; ++id)
+        if (id != 5000 && id != 5001) c.str(id, "s" + std::to_string(id));
+    c.str(5001, "redefined");
+    c.track(1, P::TrackKind::Thread, "t", 1);
+    c.begin_events(1);
+    c.instant(1, 0, 5000, 1000);
+    c.instant(1, 0, 5001, 1100);
+    c.instant(1, 0, 4999, 1200);
+    c.end_events();
+    TraceModel m2;
+    ingest(m2, c);
+    const Track* t = m2.find_track(0, 1);
+    REQUIRE(t != nullptr);
+    REQUIRE(t->instants().size() == 3);
+    CHECK(m2.str(t->instants().blocks()[0][0].name) == "far");
+    CHECK(m2.str(t->instants().blocks()[0][1].name) == "redefined");
+    CHECK(m2.str(t->instants().blocks()[0][2].name) == "s4999");
+}
+
+TEST_CASE("hardening: Hellos of ever new instances cannot create unbounded streams in one source") {
+    // Every stream with a clock sample scanned all streams for a placed one of its clock domain: O(streams^2),
+    // ~20 s for 20000 Hellos of distinct domains.
+    const uint32_t n = 20000;
+    Builder b;
+    for (uint32_t i = 0; i < n; ++i) {
+        b.hello(100000 + i, 1.0, "domain-" + std::to_string(i));
+        b.clock(1000, 1000, kReal + 1000 + uint64_t(i) * 1000000000ull);
+    }
+    // Data after a refused Hello belongs to the refused instance: discarded.
+    b.track(1, P::TrackKind::Thread, "t", 1);
+    b.zone_msg(1, 0, 0, 0, 5000, 6000);
+    // A Hello of a known instance selects its stream again.
+    b.hello(100000 + 5, 1.0, "domain-5");
+    b.track(1, P::TrackKind::Thread, "t", 1);
+    b.zone_msg(1, 0, 0, 0, 7000, 8000);
+    const auto t0 = std::chrono::steady_clock::now();
+    TraceModel m;
+    ingest(m, b);
+    CHECK(seconds_since(t0) < 5.0);
+    REQUIRE(m.streams().size() == 4096);
+    CHECK(m.stream(4095).info.instance_id == 100000 + 4095);
+    CHECK(m.stream(4095).malformed_count() == n - 4096);
+    CHECK(m.stream(4095).zone_count() == 0);
+    CHECK(m.stream(5).zone_count() == 1);
+    CHECK(m.total_zones() == 1);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Save during a history (review round 3)
+// ---------------------------------------------------------------------------------------------------------------
+TEST_CASE("hardening: flush_pending merges a history still being received, so a save holds it") {
+    std::mt19937_64 rng(13);
+    const uint32_t n = 3000;
+    Builder b = preamble();
+    b.history_begin(0);
+    std::vector<uint64_t> begins;
+    for (uint32_t i = 0; i < n; ++i) begins.push_back(10000 + uint64_t(i) * 100);
+    std::shuffle(begins.begin(), begins.end(), rng);
+    b.begin_events(100);
+    for (uint64_t tb : begins) b.zone(1, 0, 1, 1, tb, tb + 50);
+    b.instant(1, 1, 2, 9000);  // out of order on its track
+    b.instant(1, 1, 2, 8000);
+    b.message(9500, "late message");
+    b.message(9400, "earlier message");
+    b.end_events();
+    TraceModel m;
+    const SourceId src = m.add_manual_source("test");
+    m.feed(src, 0, b.out.data(), b.out.size());
+    m.ingest(IngestBudget{1e9, ~0ull});
+    m.flush_pending();
+    const Track* t = m.find_track(0, 100);
+    REQUIRE(t != nullptr);
+    CHECK(t->zone_count() == n);
+    CHECK(t->instants().size() == 2);
+    CHECK(m.stream(0).messages().size() == 2);
+
+    const svkt::test::TempPath tmp_path("test_hardening_history_save.svkt");
+    REQUIRE(save_svkt(m, tmp_path.str()));
+    {
+        TraceModel r;
+        REQUIRE(r.load_file(tmp_path.str()));
+        REQUIRE(r.streams().size() == 1);
+        CHECK(r.total_zones() == n);
+        const Track* rt = r.find_track(0, 100);
+        REQUIRE(rt != nullptr);
+        CHECK(rt->instants().size() == 2);
+        CHECK(r.stream(0).messages().size() == 2);
+    }
+    const svkt::test::TempPath json_path("test_hardening_history_save.json");
+    {
+        ChromeJsonExporter ex(m);
+        REQUIRE(ex.write(json_path.str()));
+    }
+    const std::string json = svkt::test::read_file(json_path.path());
+    size_t zones_in_json = 0;
+    for (size_t p = json.find("\"ph\":\"X\""); p != std::string::npos; p = json.find("\"ph\":\"X\"", p + 1))
+        ++zones_in_json;
+    CHECK(zones_in_json == n);
+
+    // The rest of the history (with a re-sent copy) merges into what was merged early.
+    Builder c;
+    c.begin_events(100);
+    for (uint32_t i = 0; i < 100; ++i)
+        c.zone(1, 0, 1, 1, 10000 + uint64_t(n + i) * 100, 10000 + uint64_t(n + i) * 100 + 50);
+    c.zone(1, 0, 1, 1, begins[7], begins[7] + 50);
+    c.end_events();
+    c.history_end();
+    m.feed(src, 0, c.out.data(), c.out.size());
+    m.end_manual_source(src);
+    m.ingest_all();
+    CHECK(t->zone_count() == n + 100);
+    CHECK(m.stream(0).duplicates_dropped() == 1);
+    REQUIRE(t->lanes().size() == 1);
+    const std::vector<Zone> zs = lane_zones(t->lanes()[0]);
+    CHECK(zs.size() == n + 100);
+    CHECK(std::is_sorted(zs.begin(), zs.end(), zone_less_ref));
+    CHECK(t->overflow_lanes().empty());
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Late zones and overflow rows at one timestamp (review round 3)
+// ---------------------------------------------------------------------------------------------------------------
+TEST_CASE("hardening: late zones next to many zones at one timestamp merge without quadratic duplicate scans") {
+    const uint64_t T = 10000000;
+    const uint32_t n = 80000;
+    for (int variant = 0; variant < 2; ++variant) {
+        INFO("variant " << variant);
+        // Strings 1..2n: distinct names. In order: n zero-length zones at T; then n late ones: zero-length in
+        // [T-900, T-1] (variant 0: each walked all n stored zones) or [T-k, T+500] overlapping the stored ones
+        // (variant 1: duplicate candidates the early stop alone does not exclude; they conflict -> overflow rows).
+        Builder b = preamble();
+        b.begin_events(100);
+        for (uint32_t i = 0; i < n; ++i) b.zone(1, 0, 0, 10 + (i % 2), T, T);
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint64_t tb = T - 1 - (i % 900);
+            b.zone(1, 0, 0, 20 + i, tb, variant == 0 ? tb : T + 500);
+            if (i % 1000 == 999) {
+                b.end_events();
+                b.begin_events(100);
+            }
+        }
+        b.end_events();
+        const auto t0 = std::chrono::steady_clock::now();
+        TraceModel m;
+        ingest(m, b);
+        CHECK(seconds_since(t0) < 3.0);  // variant 0 was ~6 s (quadratic)
+        CHECK(m.total_zones() == 2 * n);
+        CHECK(m.stream(0).duplicates_dropped() == 0);
+        if (variant == 1) CHECK(m.stream(0).overflow_count() == n);
+    }
+}
+
+TEST_CASE("hardening: many zones at one timestamp in the overflow rows are not quadratic") {
+    // Zero-length CROSS_CONTEXT zones with distinct names never conflict: all land in overflow row 0, each insert
+    // scanned (twice) every zone at that time and moved the block (~3.5 s for 20000).
+    const uint32_t n = 40000;
+    Builder b = preamble();
+    b.begin_events(100);
+    for (uint32_t i = 0; i < n; ++i) b.zone(1, 0, 0, 10 + i, 5000000, 5000000, {}, {}, P::flags::CrossContext);
+    // A re-sent copy is still a duplicate.
+    b.zone(1, 0, 0, 10 + 7, 5000000, 5000000, {}, {}, P::flags::CrossContext);
+    b.end_events();
+    const auto t0 = std::chrono::steady_clock::now();
+    TraceModel m;
+    ingest(m, b);
+    CHECK(seconds_since(t0) < 3.0);
+    CHECK(m.stream(0).overflow_count() == n);
+    CHECK(m.stream(0).duplicates_dropped() == 1);
+    const Track* t = m.find_track(0, 100);
+    REQUIRE(t != nullptr);
+    REQUIRE(t->overflow_lanes().size() == 1);
+    CHECK(t->overflow_lanes()[0].size() == n);
+}
+
+TEST_CASE("hardening: overflow inserts are time-sliced and complete over later ingest calls") {
+    // Overlapping CROSS_CONTEXT zones staged by a history; its HistoryEnd is read by an ingest() with a tiny budget:
+    // that call inserts only a slice and reports pending; later calls finish it.
+    const uint32_t n = 60000;
+    Builder b = preamble();
+    b.history_begin(0);
+    b.begin_events(100);
+    for (uint32_t i = 0; i < n; ++i)
+        b.zone(1, 0, 0, 10 + i, 100000 + uint64_t(i) * 10, 100000 + uint64_t(i) * 10 + 25, {}, {},
+               P::flags::CrossContext);  // distinct names: overlapping, but no duplicates
+    b.end_events();
+    TraceModel m;
+    const SourceId src = m.add_manual_source("test");
+    m.feed(src, 0, b.out.data(), b.out.size());
+    m.ingest(IngestBudget{1e9, ~0ull});
+    const Track* t = m.find_track(0, 100);
+    REQUIRE(t != nullptr);
+    REQUIRE(t->zone_count() == 0);  // staged
+    Builder e;
+    e.history_end();
+    m.feed(src, 0, e.out.data(), e.out.size());
+    m.end_manual_source(src);
+    int calls = 0;
+    bool first = true, sliced = false;
+    for (; calls < 100000; ++calls) {
+        const IngestStats st = m.ingest(IngestBudget{0.001, ~0ull});
+        if (first && t->zone_count() > 0) {
+            first = false;
+            sliced = st.pending && t->zone_count() < n;
+        }
+        if (!st.pending) break;
+    }
+    CHECK(sliced);
+    CHECK(calls > 1);
+    CHECK(t->zone_count() == n);
+    CHECK(m.stream(0).overflow_count() == n);
+    for (const ZoneLane& l : t->overflow_lanes()) {
+        const std::vector<Zone> zs = lane_zones(l);
+        CHECK(std::is_sorted(zs.begin(), zs.end(), zone_less_ref));
+    }
+}
+
+TEST_CASE("hardening: the overlapping catch-all row stays cheap after one long zone") {
+    // One long zone widens the row's search window (max_duration): every insert scanned every zone of that window
+    // (quadratic: ~6 s for 100k), and every draw / lookup walked them too.
+    ZoneLane l;
+    for (int i = 0; i < 33; ++i) l.force_insert(Zone{i, 1000000000000ll + i, 1, 1, 0, 0, 0, 0});
+    REQUIRE(l.may_overlap());
+    CHECK(l.max_duration() >= 1000000000000ll);
+    const int64_t base = 2000000000000ll;
+    const uint32_t n = 100000;
+    auto t0 = std::chrono::steady_clock::now();
+    for (uint32_t i = 0; i < n; ++i) l.force_insert(Zone{base + int64_t(i) * 100, base + int64_t(i) * 100 + 50, 2, 1});
+    CHECK(seconds_since(t0) < 1.0);
+    REQUIRE(l.size() == n + 33);
+    const std::vector<Zone> zs = lane_zones(l);
+    CHECK(std::is_sorted(zs.begin(), zs.end(), zone_less_ref));
+    t0 = std::chrono::steady_clock::now();
+    size_t found = 0, visible = 0, lod = 0;
+    for (uint32_t k = 0; k < 2000; ++k) {
+        const uint32_t i = n - 1 - k * 7;
+        const int64_t mid = base + int64_t(i) * 100 + 25;
+        const Zone* z = l.find_containing(mid);
+        if (z && z->begin == base + int64_t(i) * 100) ++found;
+        l.for_each_visible(mid, mid, [&](const Zone& v) { visible += v.name == 2 ? 1 : 0; });
+        l.for_each_lod(mid - 30, mid + 30, 1, [&](const LodItem& it) { lod += it.count; });
+    }
+    CHECK(seconds_since(t0) < 1.0);  // was a walk over ~100k zones per call
+    CHECK(found == 2000);
+    CHECK(visible == 2000);
+    CHECK(lod == 2000);
+    // The long zones still show where they are.
+    const Zone* lz = l.find_containing(500000000000ll);
+    REQUIRE(lz != nullptr);
+    CHECK(lz->name == 1);
+    size_t long_visible = 0;
+    l.for_each_visible(500000000000ll, 500000000000ll, [&](const Zone&) { ++long_visible; });
+    CHECK(long_visible == 33);
+    // Once the long zones are evicted the window shrinks again.
+    CHECK(l.evict_before(base, ZoneLane::kEvictAll) == 33);
+    CHECK(l.max_duration() == 50);
+}
+
+TEST_CASE("hardening: catch-all overflow row through the model: long zone, then many short ones") {
+    const uint32_t n = 60000;
+    Builder b = preamble();
+    b.begin_events(100);
+    const uint64_t L = 1000000000000ull;
+    // Distinct names: overlapping zones of one name within the tolerance would be duplicates.
+    for (uint32_t i = 0; i < 33; ++i) b.zone(1, 0, 0, 10 + i, 1000 + i, L + i, {}, {}, P::flags::CrossContext);
+    for (uint32_t i = 0; i < 31; ++i) b.zone(1, 0, 0, 100 + i, 2 * L + i, 3 * L - i, {}, {}, P::flags::CrossContext);
+    for (uint32_t i = 0; i < n; ++i)
+        b.zone(1, 0, 0, 2, 2 * L + 1000 + uint64_t(i) * 100, 2 * L + 1000 + uint64_t(i) * 100 + 50, {}, {},
+               P::flags::CrossContext);
+    b.end_events();
+    const auto t0 = std::chrono::steady_clock::now();
+    TraceModel m;
+    ingest(m, b);
+    CHECK(seconds_since(t0) < 3.0);
+    CHECK(m.stream(0).overflow_count() == n + 64);
+    const Track* t = m.find_track(0, 100);
+    REQUIRE(t != nullptr);
+    REQUIRE(t->overflow_lanes().size() == 32);
+    const ZoneLane& last = t->overflow_lanes().back();
+    CHECK(last.may_overlap());
+    const int64_t mid = int64_t(2 * L + 1000 + uint64_t(n / 2) * 100 + 25);
+    const Zone* z = last.find_containing(mid);
+    REQUIRE(z != nullptr);
+    CHECK(z->begin == mid - 25);
+}
+
+TEST_CASE("hardening: ZoneLane::merge with the indexed duplicate lookup equals the brute-force rule") {
+    std::mt19937_64 rng(17);
+    for (int round = 0; round < 60; ++round) {
+        INFO("round " << round);
+        const int64_t span = round % 2 ? 3000 : 400000;  // dense rounds force the indexed path
+        const int64_t tol = round % 3 == 0 ? 0 : 1000;
+        auto rnd_zone = [&](int64_t at, int64_t len) {
+            Zone z;
+            z.begin = at;
+            z.end = at + len;
+            z.name = uint32_t(1 + rng() % 3);
+            z.loc = uint32_t(rng() % 2);
+            z.flags = rng() % 4 == 0 ? zflags::severity_bits(P::Severity::Warning) : 0;
+            return z;
+        };
+        std::vector<Zone> cand;
+        for (int i = 0; i < 700; ++i) {
+            const int64_t at = int64_t(rng() % uint64_t(span));
+            cand.push_back(rnd_zone(at - at % 7, rng() % 3 ? 0 : int64_t(rng() % 4)));
+        }
+        std::sort(cand.begin(), cand.end(), zone_less_ref);
+        ZoneLane lane;
+        for (const Zone& z : cand) (void)lane.append(z, tol);
+        const std::vector<Zone> old = lane_zones(lane);
+        std::vector<Zone> batch;
+        for (int i = 0; i < 500; ++i) {
+            if (rng() % 2 && !old.empty()) {
+                Zone c = old[rng() % old.size()];  // re-sent copy, shifted within / beyond tol
+                const int64_t d = rng() % 3 ? 0 : int64_t(rng() % 2500) - 1250;
+                c.begin += d;
+                c.end += d + (rng() % 4 ? 0 : int64_t(rng() % 3));
+                batch.push_back(c);
+            } else {
+                batch.push_back(rnd_zone(int64_t(rng() % uint64_t(span)), rng() % 2 ? 0 : int64_t(rng() % 2000)));
+            }
+        }
+        std::vector<Zone> ref_conflicts;
+        size_t ref_dups = 0;
+        const std::vector<Zone> expect = ref_merge(old, batch, tol, ref_conflicts, ref_dups);
+        std::vector<Zone> conflicts, dups;
+        lane.merge(batch, tol, conflicts, dups);
+        CHECK(dups.size() == ref_dups);
+        CHECK(conflicts == ref_conflicts);
+        CHECK(lane_zones(lane) == expect);
+    }
 }

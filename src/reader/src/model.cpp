@@ -1041,6 +1041,11 @@ size_t TraceModel::memory_fixed_bytes() const {
              s.held_.capacity() * sizeof(Stream::HeldTrack) +
              (s.free_fibers_.capacity() + s.free_async_.capacity()) * sizeof(uint32_t);
     }
+    // Producer id maps of the sessions (a file may hold thousands of them).
+    for (const auto& src : sources_)
+        for (const auto& [sid, sess] : src->sessions)
+            b += sizeof(Session) + sess->str_ids.memory_bytes() + sess->loc_ids.memory_bytes() +
+                 (sess->str_placeholders.size() + sess->loc_placeholders.size()) * 32;
     return b;
 }
 

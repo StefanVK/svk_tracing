@@ -1495,7 +1495,15 @@ Used by the viewer and CLI; no GUI dependency.
   * per stream (process instance): Hello, SystemInfo (`StreamInfo::system`: each key once with its
     last value, at most 256 entries), clock log + piecewise mapping, alignment
     (method, offset, rtt; PROTOCOL §2.3), user offset, string/loc tables, tracks.
-    Reconnecting to the same `instance_id` merges into the existing stream.
+    Reconnecting to the same `instance_id` merges into the existing stream. One
+    source (file or connection) opens at most 4096 sessions (file stream ids) and
+    creates at most 4096 streams; a Hello of a further new instance is counted as
+    malformed and its session's messages are dropped up to the next Hello (hostile
+    input: the alignment pass placing a new stream compares it with every stream).
+    Each session maps producer string / location ids to global ones in a dense
+    vector that grows only with the entries stored in it (at most 4 slots each, plus
+    256), other ids in a hash map: one record naming id 0xFFFFF must not commit
+    megabytes per session. The tables count in `memory_usage()`.
   * Stored times are **stream-local monotonic ns (int64)**; the per-stream offset
     is applied at query/render time. The mapping adds the bracketing sample's
     monotonic ns as an integer and puts only the tick delta from it through double,
@@ -1518,13 +1526,24 @@ Used by the viewer and CLI; no GUI dependency.
     16K zones, each block with min_begin / max_end; a lane's first block reserves
     room for 4 zones, later blocks 1024, then doubling, so hundreds of thousands of
     short-lived tracks stay cheap), sorted by begin. Between
-    HistoryBegin and HistoryEnd append unsorted and sort/merge once at HistoryEnd;
+    HistoryBegin and HistoryEnd append unsorted and sort/merge once at HistoryEnd
+    (or earlier by `flush_pending()`, before a save / export: the rest of the
+    history then merges into the rows as a reconnect's history does);
     live: append fast path, small per-lane "late" buffer merged once per frame.
     Duplicates (same depth/name, overlapping, begin and end within 1 µs — exact
-    equality cannot survive re-mapping across reconnects) are dropped; a zone that
+    equality cannot survive re-mapping across reconnects) are dropped. The merge
+    scans a late zone's candidates directly while there are at most 32, then (many
+    zones at one timestamp: a coarse clock or hostile input) through an index by
+    (name, loc, flags) built once per merge, walking at most 256 entries of a key;
+    the overflow rows look at most 256 zones within the tolerance per row. Only
+    hostile input exceeds these; there a re-sent copy may be kept twice. A zone that
     overlaps a neighbour at the same depth goes to an **overflow lane** (enforces the
     non-overlap invariant instead of trusting producers). CROSS_CONTEXT zones go to
-    the overflow lane. Depth-lane growth is bounded per model: all tracks together
+    the overflow lane. Overflow rows are packed first-fit up to 32; the last one is
+    the overlapping catch-all row: once it overlaps, a zone is inserted there without
+    an overlap scan, and lookups / drawing skip its blocks and 64-zone groups that
+    end before the time in question (its search window, the longest zone held, is
+    recomputed on eviction). Depth-lane growth is bounded per model: all tracks together
     may allocate 65536 lanes plus 4 per zone stored in depth lanes; a zone whose
     depth would exceed that allowance goes to the overflow rows (still counted and
     shown, keeping its recorded depth). This bounds memory amplification from hostile
@@ -1817,7 +1836,8 @@ Used by the viewer and CLI; no GUI dependency.
   A file source closes its file once it is fully read, so a session can be saved
   over the file it was loaded from.
 * Bounded UI work: `ingest(IngestBudget)` checks its time budget every 256 messages
-  or 64 KiB, and the HistoryEnd merge is time-sliced per track
+  or 64 KiB, and the merge of staged data (HistoryEnd, late zones) is time-sliced
+  per track, per depth lane and every 256 overflow-row inserts
   (`IngestStats::pending` stays true until it is done).
 * Headers: `src/reader/include/svkt/reader/*.hpp`; `reader.hpp` includes everything
   and ends with a usage guide (ingest loop, LOD drawing, hover, flows, alignment).

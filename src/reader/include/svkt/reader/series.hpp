@@ -148,7 +148,9 @@ public:
     Pos pos_of(uint64_t i) const;
 
     // First zone (in begin order) that may intersect [t0, ...): for non-overlapping rows the first zone with
-    // end >= t0; for the overlapping catch-all row the first zone with begin >= t0 - max_duration.
+    // end >= t0; for the overlapping catch-all row a zone at or before the first one with end >= t0 (from the first
+    // with begin >= t0 - max_duration, skipping whole blocks / 64-zone groups that end before t0). Code walking the
+    // overlapping row from there should skip such blocks / groups as it goes (as for_each_visible does).
     Pos first_visible(int64_t t0) const;
     // First zone at or after `from` with begin >= t.
     Pos lower_bound_begin(int64_t t, Pos from = Pos{0, 0}) const;
@@ -156,7 +158,9 @@ public:
     // Calls f(const Zone&) for every zone intersecting [t0, t1] (end >= t0 && begin <= t1), in begin order.
     template <class F>
     void for_each_visible(int64_t t0, int64_t t1, F&& f) const {
-        for (Pos p = first_visible(t0); valid(p); next(p)) {
+        for (Pos p = first_visible(t0);; next(p)) {
+            if (may_overlap_) skip_ended(p, t0);
+            if (!valid(p)) break;
             const Zone& z = at(p);
             if (z.begin > t1) break;
             if (z.end >= t0) f(z);
@@ -187,7 +191,9 @@ public:
     void merge(std::vector<Zone>& batch, int64_t dup_tol, std::vector<Zone>& conflicts, std::vector<Zone>& dups);
     // Inserts a single zone at its sorted position if it neither overlaps nor duplicates a neighbour.
     AddResult try_insert(const Zone& z, int64_t dup_tol);
-    // True if the row holds a duplicate of z (same name/loc, begin and end within tol).
+    // True if the row holds a duplicate of z (same name/loc, begin and end within tol). Looks at the first
+    // kMaxDupScan zones that begin within tol of z only.
+    static constexpr size_t kMaxDupScan = 256;
     bool contains_dup(const Zone& z, int64_t tol) const;
     // Inserts unconditionally (catch-all overflow row) - marks the row as may_overlap if needed.
     void force_insert(const Zone& z);
@@ -257,6 +263,10 @@ private:
     void finish_block(Block& b);      // evict_before_each: a block that lost zones and keeps some
     void finish_evict(bool emptied);  // evict_before_each: drop emptied blocks, renumber
     void append_unchecked(const Zone& z);
+    // First zone that sorts after z by (begin, end) (end_pos() if none): where z is inserted.
+    Pos upper_bound_zone(const Zone& z) const;
+    // Overlapping row: advances p over whole blocks / 64-zone groups whose zones all end before t0.
+    void skip_ended(Pos& p, int64_t t0) const;
     // Highest severity of the zones in [a, b) (b after a, or end_pos()), from the group summaries where possible.
     uint8_t range_max_severity(Pos a, Pos b) const;
     static bool dup_of(const Zone& a, const Zone& b, int64_t tol);
@@ -690,9 +700,13 @@ void ZoneLane::for_each_lod(int64_t t0, int64_t t1, int64_t min_ns, F&& f) const
     auto sev = [](const Zone& z) { return static_cast<uint8_t>(z.severity()); };
     Pos p = first_visible(t0);
     if (may_overlap_) {
-        // Catch-all overflow row (rare, small): linear merge without jumps.
+        // Catch-all overflow row: linear merge without jumps. Zones ending before t0 are skipped a block / group
+        // at a time, so a long zone (which widens the window first_visible starts from) does not make every call
+        // walk the zones of that whole window.
         LodItem run;
-        for (; valid(p); next(p)) {
+        for (;; next(p)) {
+            skip_ended(p, t0);
+            if (!valid(p)) break;
             const Zone& z = at(p);
             if (z.begin > t1) break;
             if (z.end < t0) continue;

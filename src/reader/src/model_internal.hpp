@@ -6,7 +6,10 @@
 #include <svkt/reader/file.hpp>
 #include <svkt/reader/model.hpp>
 
+#include <algorithm>
 #include <deque>
+#include <unordered_map>
+#include <vector>
 
 namespace svkt::reader {
 
@@ -17,12 +20,53 @@ inline constexpr uint32_t kMaxPages = (1u << (32 - kPageBits)) - 1;
 inline constexpr uint64_t kLaneAllowance = 65536;
 // Dropped ranges kept per track; further reports fold into a neighbour (counts stay exact).
 inline constexpr size_t kMaxDroppedRanges = 100000;
+// Sessions (file stream ids) one source may open, and streams its Hellos may create (save_svkt writes one file
+// stream id per stream, so a saved file never needs more). Beyond them a source is hostile or corrupt: further
+// sessions are ignored; a Hello that would create a further stream is counted as malformed and its session's
+// messages are discarded until a Hello of an already known instance.
+inline constexpr size_t kMaxSessionsPerSource = 4096;
+inline constexpr size_t kMaxStreamsPerSource = 4096;
 
 // Payload encoding (model-internal, in the stream arena):
 //   u32 length (of what follows) · u8 nflows · nflows x (u8 phase, u64 id) · u8 nargs ·
 //   nargs x (u32 key (global string id), u8 type, value)   value: I64/U64/F64 8 bytes, Bool 1 byte,
 //                                                            StrInline u16 len + bytes, StrId u32 global id
 // Message text: u32 length · bytes.
+
+// Producer id -> global id map of one session (string or source location ids). Entries hold global id + 1 so that 0
+// means "not defined (yet)": a global id of 0 is a real mapping (the empty string is global string 0; a StringDef
+// with empty text must not become "<str N>"). Producers number their ids from 1 up, so small ids go into a dense
+// vector. It grows only in proportion to the entries stored in it (at most 4 slots per entry plus kDenseSlack): a
+// hostile id such as 0xFFFFF must not commit megabytes per session (a file may hold 4096 sessions). Every other id
+// goes into the hash map; an id may sit in the map and later also in the vector (it grew over it): lookup() prefers
+// the vector, and a later store() of an id that fits the vector always writes there.
+struct IdMap {
+    static constexpr uint32_t kDenseLimit = 1u << 20;
+    static constexpr size_t kDenseSlack = 256;
+    std::vector<uint32_t> small;
+    std::unordered_map<uint32_t, uint32_t> big;
+    size_t small_used = 0;  // non-zero entries in small
+
+    // kNone for an unknown id.
+    uint32_t lookup(uint32_t id) const {
+        if (id < small.size() && small[id] != 0) return small[id] - 1;
+        if (big.empty()) return kNone;
+        auto it = big.find(id);
+        return it == big.end() ? kNone : it->second - 1;
+    }
+    void store(uint32_t id, uint32_t v) {
+        const size_t allowed = std::min<size_t>(kDenseLimit, 4 * (small_used + 1) + kDenseSlack);
+        if (id >= small.size() && id < allowed)
+            small.resize(std::min(allowed, std::max<size_t>(size_t(id) + 1, small.size() * 2)), 0);
+        if (id < small.size()) {
+            if (small[id] == 0) ++small_used;
+            small[id] = v + 1;
+        } else {
+            big[id] = v + 1;
+        }
+    }
+    size_t memory_bytes() const { return small.capacity() * sizeof(uint32_t) + big.size() * 32; }
+};
 
 // Ingestion: one Session per (source, file stream id). It owns the id spaces of that connection / file stream.
 
@@ -39,13 +83,12 @@ struct TraceModel::Session final : DecodeHandler {
     uint32_t epoch = 0;
     void new_epoch() { epoch = ++m.next_epoch_; }
     int64_t live_span = -1;  // index into Stream::live_spans_ of this live session's span (-1 = none)
+    // A Hello beyond kMaxStreamsPerSource was refused: everything up to the next Hello is discarded.
+    bool discard_until_hello = false;
 
-    // producer string id -> global string id (dense vector for small ids, map for the rest)
-    std::vector<uint32_t> str_small;
-    std::unordered_map<uint32_t, uint32_t> str_big;
+    IdMap str_ids;                                            // producer string id -> global string id
     std::unordered_map<uint32_t, uint32_t> str_placeholders;  // producer id -> placeholder global id
-    std::vector<uint32_t> loc_small;
-    std::unordered_map<uint32_t, uint32_t> loc_big;
+    IdMap loc_ids;                                            // producer loc id -> loc index
     std::unordered_map<uint32_t, uint32_t> loc_placeholders;  // producer loc id -> placeholder loc index
 
     uint64_t last_track_id = 0;
@@ -138,6 +181,7 @@ struct TraceModel::Source {
     size_t batch_pos = 0;
     std::unordered_map<uint32_t, std::unique_ptr<Session>> sessions;
     bool done = false;
+    bool stream_cap_logged = false;  // kMaxStreamsPerSource was reached (logged once)
 };
 
 uint64_t fnv1a(const void* p, size_t n, uint64_t h = 1469598103934665603ull);

@@ -165,9 +165,36 @@ ZoneLane::Pos ZoneLane::lower_bound_begin(int64_t t, Pos from) const {
     return p;
 }
 
+ZoneLane::Pos ZoneLane::upper_bound_zone(const Zone& z) const {
+    // The row is sorted by (begin, end) across blocks: the first block whose last zone sorts after z holds it.
+    auto bit = std::upper_bound(blocks_.begin(), blocks_.end(), z,
+                                [](const Zone& v, const Block& b) { return zone_less(v, b.z.back()); });
+    if (bit == blocks_.end()) return end_pos();
+    auto it = std::upper_bound(bit->z.begin(), bit->z.end(), z, zone_less);
+    return Pos{static_cast<uint32_t>(bit - blocks_.begin()), static_cast<uint32_t>(it - bit->z.begin())};
+}
+
+void ZoneLane::skip_ended(Pos& p, int64_t t0) const {
+    while (p.block < blocks_.size()) {
+        const Block& b = blocks_[p.block];
+        if (b.max_end < t0 || p.idx >= b.z.size()) {
+            p = Pos{p.block + 1, 0};
+            continue;
+        }
+        const uint32_t g = p.idx / kGroupZones;
+        if (b.groups[g].last_end >= t0) return;  // (last_end: the group's max end)
+        p.idx = (g + 1) * kGroupZones;
+        if (p.idx >= b.z.size()) p = Pos{p.block + 1, 0};
+    }
+}
+
 ZoneLane::Pos ZoneLane::first_visible(int64_t t0) const {
     if (empty()) return end_pos();
-    if (may_overlap_) return lower_bound_begin(sat_sub(t0, max_dur_));
+    if (may_overlap_) {
+        Pos p = lower_bound_begin(sat_sub(t0, max_dur_));
+        skip_ended(p, t0);
+        return p;
+    }
     // Non-overlapping row: ends are sorted too, and a block's max_end is its last zone's end.
     auto bit =
         std::lower_bound(blocks_.begin(), blocks_.end(), t0, [](const Block& b, int64_t tt) { return b.max_end < tt; });
@@ -184,7 +211,9 @@ ZoneLane::Pos ZoneLane::first_visible(int64_t t0) const {
 const Zone* ZoneLane::find_containing(int64_t t) const {
     const Zone* best = nullptr;
     if (may_overlap_) {
-        for (Pos p = lower_bound_begin(sat_sub(t, max_dur_)); valid(p); next(p)) {
+        for (Pos p = first_visible(t);; next(p)) {
+            skip_ended(p, t);
+            if (!valid(p)) break;
             const Zone& z = at(p);
             if (z.begin > t) break;
             if (z.end >= t) best = &z;
@@ -294,15 +323,49 @@ void ZoneLane::merge(std::vector<Zone>& batch, int64_t tol, std::vector<Zone>& c
         return false;
     };
     size_t i = 0, j = 0;
+    // Duplicates of n among the old zones not emitted yet (k >= i): they sort after n, so identical times are
+    // impossible and a duplicate must overlap n (begin < n.end) and begin within tol. Scanned directly while few;
+    // a dense window (many zones at one timestamp: a coarse producer clock, or hostile input) switches to an index
+    // by (name, loc, flags) built once per merge, whose walk per zone is bounded too (kMaxDupWalk candidates of
+    // n's key: only hostile input has more, and there a re-sent copy may be kept twice).
+    constexpr size_t kMaxScan = 32, kMaxDupWalk = 256;
+    constexpr uint8_t kDupFlags = zflags::FiberSlice | zflags::SeverityMask;
+    auto dup_key = [](const Zone& z) {
+        return (uint64_t(z.name) * 0x9E3779B97F4A7C15ull) ^ (uint64_t(z.loc) * 0xC2B2AE3D27D4EB4Full) ^
+               uint64_t(z.flags & kDupFlags);
+    };
+    std::vector<std::pair<uint64_t, size_t>> index;  // (dup_key, index into old), sorted
+    bool indexed = false;
+    auto dup_in_old = [&](const Zone& n) {
+        const int64_t hi = sat_add(n.begin, tol);
+        if (!indexed) {
+            size_t steps = 0;
+            for (size_t k = i; k < old.size() && old[k].begin <= hi && old[k].begin < n.end; ++k) {
+                if (dup_of(old[k], n, tol)) return true;
+                if (++steps >= kMaxScan) break;
+            }
+            if (steps < kMaxScan) return false;
+            index.reserve(old.size());
+            for (size_t k = 0; k < old.size(); ++k) index.emplace_back(dup_key(old[k]), k);
+            std::sort(index.begin(), index.end());
+            indexed = true;
+        }
+        const uint64_t key = dup_key(n);
+        auto it = std::lower_bound(index.begin(), index.end(), std::pair<uint64_t, size_t>{key, i});
+        for (size_t steps = 0; it != index.end() && it->first == key && steps < kMaxDupWalk; ++it, ++steps) {
+            const Zone& o = old[it->second];
+            if (o.begin > hi || o.begin >= n.end) break;  // later entries of the key begin later still
+            if (dup_of(o, n, tol)) return true;
+        }
+        return false;
+    };
     while (i < old.size() || j < batch.size()) {
         if (j >= batch.size() || (i < old.size() && !zone_less(batch[j], old[i]))) {
             append_unchecked(old[i++]);
             continue;
         }
         const Zone& n = batch[j++];
-        bool dup = is_dup_of_emitted(n);
-        for (size_t k = i; !dup && k < old.size() && old[k].begin <= sat_add(n.begin, tol); ++k)
-            if (dup_of(old[k], n, tol)) dup = true;
+        const bool dup = is_dup_of_emitted(n) || dup_in_old(n);
         if (dup) {
             dups.push_back(n);
             continue;
@@ -329,9 +392,7 @@ ZoneLane::AddResult ZoneLane::try_insert(const Zone& z, int64_t tol) {
         if (o.begin > sat_add(z.begin, tol)) break;
         if (dup_of(o, z, tol)) return AddResult::Duplicate;
     }
-    // Insertion position by (begin, end).
-    Pos p = lower_bound_begin(z.begin);
-    while (valid(p) && at(p).begin == z.begin && at(p).end < z.end) next(p);
+    const Pos p = upper_bound_zone(z);  // insertion position by (begin, end)
     if (valid(p) && overlaps(at(p), z)) return AddResult::Conflict;
     if (!may_overlap_) {
         Pos q = p;
@@ -363,7 +424,10 @@ ZoneLane::AddResult ZoneLane::try_insert(const Zone& z, int64_t tol) {
 }
 
 bool ZoneLane::contains_dup(const Zone& z, int64_t tol) const {
-    for (Pos p = lower_bound_begin(sat_sub(z.begin, tol)); valid(p); next(p)) {
+    // Bounded: only hostile input packs more than kMaxDupScan zones of a row into one tolerance window (there a
+    // re-sent copy may be kept twice).
+    size_t n = 0;
+    for (Pos p = lower_bound_begin(sat_sub(z.begin, tol)); valid(p) && n < kMaxDupScan; next(p), ++n) {
         const Zone& o = at(p);
         if (o.begin > sat_add(z.begin, tol)) break;
         if (dup_of(o, z, tol)) return true;
@@ -372,14 +436,16 @@ bool ZoneLane::contains_dup(const Zone& z, int64_t tol) const {
 }
 
 void ZoneLane::force_insert(const Zone& z) {
-    if (try_insert(z, -1) == AddResult::Appended) return;
+    // Once the row may overlap, try_insert's overlap scan (every zone beginning within max_dur_ before z) would
+    // only decide a flag that is already set: insert at the sorted position directly. Duplicates are the caller's
+    // check (insert_overflow).
+    if (!may_overlap_ && try_insert(z, -1) == AddResult::Appended) return;
     may_overlap_ = true;
     if (empty()) {
         append_unchecked(z);
         return;
     }
-    Pos p = lower_bound_begin(z.begin);
-    while (valid(p) && at(p).begin == z.begin && at(p).end < z.end) next(p);
+    const Pos p = upper_bound_zone(z);
     if (!valid(p)) {
         append_unchecked(z);
         return;
@@ -414,6 +480,9 @@ void ZoneLane::finish_evict(bool emptied) {
         }
     }
     rebuild_index();
+    // An evicted long zone must stop widening the overlapping row's search window (first_visible).
+    max_dur_ = 0;
+    for (const Block& b : blocks_) max_dur_ = std::max(max_dur_, b.max_dur);
 }
 
 void ZoneLane::finish_block(Block& b) {

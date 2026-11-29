@@ -466,7 +466,10 @@ repeat until EOF:
 * One or more **streams**, each one producer process instance (own Hello, ids,
   clocks). An application snapshot has one stream (id 0); a viewer session with
   several processes is saved as several streams. A truncated last record MUST be
-  tolerated.
+  tolerated. Consumers may bound what one file (or connection) creates: the C++
+  reader reads at most 4096 stream ids and creates at most 4096 streams (Hellos of
+  distinct instances) per source; a further Hello of a new instance counts as
+  malformed and the messages after it are ignored up to the next Hello.
 * Each stream contains: Hello, SystemInfo (if the producer sent one), all retained ClockSync, HistoryBegin{1},
   TierCoverage, definitions, Events (including OpenZone records for zones open at
   save time), HistoryEnd.

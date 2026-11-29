@@ -853,6 +853,8 @@ public:
     void ingest_all();
     // Merges all staged / late data now (ingest() merges incrementally within its time budget and reports
     // IngestStats::pending while merging remains). Use before saving or exporting a model that is being ingested.
+    // Also merges what a stream that is still inside its history received so far (later history data merges into
+    // it at HistoryEnd). A file source that is still being read contributes only what was read.
     void flush_pending();
 
     // ---- data ----
@@ -1075,8 +1077,9 @@ private:
     // limit; at least one lane per call). Returns true when the track is fully merged (no longer dirty).
     bool flush_track(Track& t, uint64_t deadline_ns = ~0ull);
     // Merges dirty tracks until deadline_ns (monotonic; ~0 = no limit; at least one lane per call).
-    // Returns true when nothing mergeable is left.
-    bool flush_all(uint64_t deadline_ns = ~0ull);
+    // Returns true when nothing mergeable is left. Streams inside a history are skipped unless include_history
+    // (flush_pending()).
+    bool flush_all(uint64_t deadline_ns = ~0ull, bool include_history = false);
     uint64_t ingest_deadline_ns_ = ~0ull;  // end of the current ingest() budget (consumer monotonic), ~0 = none
     void add_flow_point(FlowPointData fp, uint32_t epoch);
     // Track::warning_count() / error_count() of `track`: +1 (add) or -1 for an item of severity s (Info: no-op).
