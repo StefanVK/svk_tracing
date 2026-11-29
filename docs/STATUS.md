@@ -112,8 +112,8 @@ here and keeps its number, and its closing note goes into the HISTORY change log
    drops 0.07 % and 5 % of the events (accounted): expected at that rate, but it is the first
    measurement of where the default pool ends (decision 2); (c) not measured: an Intel desktop CPU
    (P and E cores), Intel without a hypervisor, Windows on a second machine, one machine with
-   each compiler (the 9950X row is the only GCC 15 one); (d) the viewer / reader table of the
-   README, `tests/stress/README.md` and HISTORY 4 are still hand-copied numbers of the
+   each compiler (the 9950X row is the only GCC 15 one); (d) the viewer / reader table of
+   PERFORMANCE.md, `tests/stress/README.md` and HISTORY 4 are still hand-copied numbers of the
    development PC; (e) `bench_report.py` has no automated test. Next: (a).
 10. **Stress "silent holes": root-caused and fixed 2026-11-24** (HISTORY): snapshot over-claims at
     tier k >= 1 cuts (staleness now decided from where each copy's source is at the cut, DESIGN
@@ -396,7 +396,7 @@ full text of each as of 2026-11-23 is in HISTORY 3.
     reader's export of a stream) cuts them at 4096 bytes, flagged TRUNCATED, as the Python
     client does / cut them in the in-process export too, so both C++ outputs of a record agree.
 41. **`FiberScope(Fiber*)`:** none; code that has a Fiber only while tracing is active uses
-    `std::optional<svkt::FiberScope>` (README AsyncZone snippet) / an overload where `nullptr`
+    `std::optional<svkt::FiberScope>` (USER_GUIDE AsyncZone snippet) / an overload where `nullptr`
     gives a scope that does nothing (decision 5).
 42. **`fibers_inert`:** Fibers left inert (fiber table and side pool full, item 7) are counted
     internally only (`Global::fibers_inert`) / a field in `svkt::Stats` and `svkt_stats` (an API
@@ -443,11 +443,12 @@ Decided, nothing left open: 9 (network exposure: loopback default, multicast opt
   C API (static library only).
 * `src/reader` (`svkt_reader`), `tools/cli` (`svkt` CLI, incl. ssh discovery), `viewer` (Dear ImGui
   timeline), `python/svkt` (pure-Python client, same protocol).
-* Contract: `docs/DESIGN.md`, `docs/PROTOCOL.md` (normative), `README.md` (usage, performance).
+* Contract: `docs/DESIGN.md`, `docs/PROTOCOL.md` (normative), `docs/USER_GUIDE.md` (usage, platforms,
+  limitations), `docs/PERFORMANCE.md`; `README.md` is the short overview.
 * Platforms: Windows 11 (MSVC 19.52 / VS 2026 primary, 19.38 / VS 2022 earlier), WSL2 Ubuntu 22.04
   (g++ 11 / 12), Docker Ubuntu 24.04 and hosted CI (g++ 13, g++ 14, g++ 15, clang 18).
 * Opt-in harnesses outside CI: `tests/soak/`, `tests/stress/`, `bench/` (`svkt_bench`,
-  `svkt_switch_latency`). Baselines: README "Performance", the two harness READMEs, HISTORY 4.
+  `svkt_switch_latency`). Baselines: `docs/PERFORMANCE.md`, the two harness READMEs, HISTORY 4.
 
 ## 5. Possible follow-ups (viewer), not done
 

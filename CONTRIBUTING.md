@@ -19,8 +19,8 @@ Where to read up:
 ## Build
 
 Requirements: CMake 3.21 or newer (4.x for Visual Studio 2026), a C++20 compiler (MSVC 2022 or
-2026, g++ 11 or newer, clang 18; older clang versions are untested, see README.md, "Platforms
-and toolchains") and Python 3.8 or newer. CMake fetches GoogleTest, Dear ImGui and GLFW at
+2026, g++ 11 or newer, clang 18; older clang versions are untested, see
+[docs/USER_GUIDE.md](docs/USER_GUIDE.md#platforms-and-toolchains)) and Python 3.8 or newer. CMake fetches GoogleTest, Dear ImGui and GLFW at
 configure time.
 
 ```bash
@@ -28,7 +28,7 @@ configure time.
 cmake -S . -B build/<name> -G "Visual Studio 18 2026" -A x64
 cmake --build build/<name> --config Release -j 8
 
-# Linux (packages: see README.md, "Build")
+# Linux (packages: see docs/USER_GUIDE.md, "Build")
 cmake -S . -B build/<name> -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build/<name>
 ```
@@ -79,21 +79,45 @@ cd python && python -m unittest discover -s tests -k <part of a test name>   # o
   `-DSVKT_BUILD_STRESS=ON`): see [tests/soak/README.md](tests/soak/README.md) and
   [tests/stress/README.md](tests/stress/README.md).
 
+### What the tests cover
+
+`ctest` runs, each as its own process: the library tests (`svkt_client_*`: unit, API and macro
+patterns, chained calls, tiers, record sizes, chunk pool, fiber metadata, no allocation on the
+recording path, streaming server, coroutines, process metrics, version, C API compiled as C), a
+plugin-DLL unload / process-exit test (Windows), the reader tests (incl. fuzzing, brute-force LOD
+checks and the CLI's output), a CLI smoke test, the viewer unit tests and a GL self-test, the
+example smoke tests, and the end-to-end integration tests in [tests/integration](tests/integration)
+(label `integration`; integration tests that cannot run, e.g. without a display, report "skipped"):
+
+| scenario | what it checks |
+|---|---|
+| `cpp_capture` | C++ example → `svkt capture` → `svkt info` / `convert` → JSON validated |
+| `mixed_capture` | Python + C++ producers in one capture: both streams, same clock domain, overlapping |
+| `saves` | `svkt::save()`, Python `save()`/JSON, SaveRequest (native + JSON) via the reader's `Connection` |
+| `multi_process` | 4 processes captured together: every cross-process flow chain complete and causally ordered |
+| `viewer` | `svkt_viewer --open <capture> --screenshot` (Xvfb on headless Linux) |
+| `embed_add_subdirectory` | SVKT added to another project with `add_subdirectory`: only the libraries are configured, nothing is downloaded, the parent's build type and output directories stay; a C and a C++ program build and link against `svkt::svkt` |
+
+The entries ending in `_perf` (label `perf`: four client test programs and the reader tests) rerun
+the test cases with wall-clock timing gates and enforce them; they run serially and belong on an
+idle machine (see above).
+
 ### Linux CI in Docker
 
 The Linux CI runs in a container (Ubuntu 24.04, g++ 13 by default, Python 3.12; script:
 [docker/ci.sh](docker/ci.sh)). It builds everything, runs ctest without the perf entries and the
-Python tests, and fails on any compiler warning outside third-party code.
+Python tests, and fails on any compiler warning outside third-party code. Every mode first checks
+that the public headers are ASCII; the other settings are listed at the top of `docker/ci.sh`.
 
 ```bash
 docker build -t svkt-linux -f docker/Dockerfile .
 docker run --rm -v svkt-ccache:/ccache svkt-linux                                   # g++ 13
 docker run --rm -v svkt-ccache:/ccache -e CC=gcc-14 -e CXX=g++-14 svkt-linux        # g++ 14
 docker run --rm -v svkt-ccache:/ccache -e CC=gcc-15 -e CXX=g++-15 svkt-linux        # g++ 15
-docker run --rm -v svkt-ccache:/ccache -e CC=clang-18 -e CXX=clang++-18 svkt-linux  # clang 18
-docker run --rm -v svkt-ccache:/ccache -e PERF=1 svkt-linux      # also the perf gates and svkt_bench
+docker run --rm -v svkt-ccache:/ccache -e CC=clang-18 -e CXX=clang++-18 svkt-linux  # clang 18 (libstdc++)
+docker run --rm -v svkt-ccache:/ccache -e PERF=1 svkt-linux      # also the perf gates and svkt_bench (idle machine)
 docker run --rm -v svkt-ccache:/ccache -e BUILD_TYPE=Debug svkt-linux
-docker run --rm -v svkt-ccache:/ccache -e SANITIZE=asan-ubsan svkt-linux
+docker run --rm -v svkt-ccache:/ccache -e SANITIZE=asan-ubsan svkt-linux             # ASan + UBSan, serial ctest
 ```
 
 * The `svkt-ccache` volume keeps the compiler cache between runs; without it every run compiles
@@ -107,9 +131,14 @@ docker run --rm -v svkt-ccache:/ccache -e SANITIZE=asan-ubsan svkt-linux
   viewer self-test still run.
 * `.dockerignore` is an allowlist: a new top-level source directory must be added to it.
 
-GitHub Actions ([.github/workflows/ci.yml](.github/workflows/ci.yml)) builds and tests every pull
-request on Linux and Windows. It does not run the perf gates or the integration tests; run those
-locally.
+GitHub Actions ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs for every push to
+`master` and every pull request: the full tree on Linux (g++ 13, g++ 14, g++ 15 and clang 18 in
+Release, g++ 13 in Debug; Ninja) and Windows (MSVC, Release), failing on compiler warnings; ctest
+without the `integration` and `perf` labels (on Windows also without `viewer_selftest`, which
+needs OpenGL), a failed test rerun once; the Python tests with Python 3.8 and 3.12 on Linux and
+Windows; and the ASCII check of the public headers. It does not run the perf gates or the
+integration tests; run those locally. Which platforms and compilers are tested where:
+[docs/USER_GUIDE.md](docs/USER_GUIDE.md#platforms-and-toolchains).
 
 ### Benchmark results of a machine
 
@@ -138,7 +167,8 @@ python bench/bench_report.py report build/bench-results/*.json                  
   machine itself is as welcome; the file records the compiler.
 * After adding or replacing a result file:
   `python bench/bench_report.py report "bench/results/*.json" --into docs/PERFORMANCE.md`, then
-  check the text above the tables (and the summary in the README) against them.
+  check the text above the tables (and the few numbers in the README and in
+  docs/USER_GUIDE.md, "What SVKT does") against them.
 * Tail latencies (p99.99, max, events above 100 µs) measure the operating system and a
   hypervisor as much as the library: compare them with the noise floor of the same result, and
   do not compare a virtual machine with bare metal.
@@ -152,7 +182,7 @@ python bench/bench_report.py report build/bench-results/*.json                  
   `clang-format --version` says 22. Visual Studio 2026 ships it in `VC\Tools\Llvm\x64\bin`.
   `SortIncludes` is off on purpose (Windows include order).
 * **Tests** for every change of behaviour, and for a bug fix a test that fails without the fix.
-* **Docs in the same commit** as the code they describe: `README.md`, `docs/DESIGN.md`,
+* **Docs in the same commit** as the code they describe: `README.md`, `docs/USER_GUIDE.md`, `docs/DESIGN.md`,
   `docs/PROTOCOL.md`, `docs/STATUS.md` and `python/README.md` as applicable. `STATUS.md` holds
   only the current state, open items and decisions; when a change closes an item, remove it there
   (its number stays reserved) and add the closing note to the change log in `docs/HISTORY.md`.

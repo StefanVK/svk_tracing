@@ -1,4 +1,4 @@
-// commands: commands from a client, each traced as an svkt::AsyncZone of the group "Commands" (README
+// commands: commands from a client, each traced as an svkt::AsyncZone of the group "Commands" (USER_GUIDE
 // "Async zones"). A client thread submits named commands; a pool of workers runs several at once; a command
 // that waits for the device is finished later by the "device" thread. Each command's bar runs from its
 // submission to its end, on whichever thread that happens: in the viewer the group "Commands" packs the

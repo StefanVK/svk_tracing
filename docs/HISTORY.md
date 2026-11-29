@@ -11,6 +11,18 @@ decisions (2026-11-23) / 4 baselines up to 2026-11-23 / 5 hosted CI timing histo
 
 ## 1. Review rounds
 
+SVKT was written with heavy use of an AI coding assistant, under the maintainer's direction and
+review. How it was checked (what is still open: [STATUS.md](STATUS.md), "State" and item 1):
+
+* six review rounds (table below); in the last one (58 findings) the fixes were re-reviewed
+  adversarially by separate reviewers and fixed again, followed by the pre-release review;
+* ThreadSanitizer and AddressSanitizer + UndefinedBehaviorSanitizer runs of the client tests and
+  the stress harness, stress runs that check the history for silent holes (`tests/stress`), and
+  a 30-minute contention soak on Windows (`tests/soak`);
+* C++ and Python clients tested against each other: independent test decoders in both languages,
+  and integration tests that capture both kinds of producer together;
+* CI on three Linux compilers and MSVC that fails on any compiler warning.
+
 | round | commit | scope / notable criticals |
 |---|---|---|
 | 0 | d160cc9 | v1 implementation (client, reader + CLI, viewer, Python, integration tests) |

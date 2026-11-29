@@ -1,8 +1,10 @@
 # SVKT performance on different machines
 
 What a recording call costs, how many events per second threads can record, and how long single
-events take, measured with `svkt_bench` on several CPUs. The numbers of the viewer and the reader
-and the description of the slow paths are in the [README](../README.md#performance).
+events take, measured with `svkt_bench` on several CPUs; below that the slow path of a recording
+thread ([Chunk switch](#chunk-switch)), live streaming, the Python client, and the viewer and
+reader ([Viewer and reader](#viewer-and-reader)). What an application thread can rely on:
+[USER_GUIDE.md](USER_GUIDE.md#recording-contract).
 
 Every row of the tables below comes from a result file in [`bench/results`](../bench/results),
 written by the benchmark together with a description of the machine. The tables are generated:
@@ -73,6 +75,57 @@ How to add a machine: [CONTRIBUTING](../CONTRIBUTING.md#benchmark-results-of-a-m
   PC that runs Windows with Hyper-V, whose noise floor shows such gaps with no zone recorded at
   all; and of the two nodes measured for Cascade Lake and for Sapphire Rapids, one had no event
   above 100 µs with the save loop and the other 24 and 92.
+
+* **Measure on your own hardware** before relying on a number
+  ([CONTRIBUTING](../CONTRIBUTING.md#benchmark-results-of-a-machine)): a zone reads the timestamp
+  counter twice, so its cost depends first on what that read costs on the CPU.
+
+## Chunk switch
+
+Once per ~1000 small events a recording thread switches chunks; after its attach to the pool
+(once per thread, [USER_GUIDE.md](USER_GUIDE.md#recording-contract)) that is its only slow path.
+It takes no lock in the common case (lock-free free stack and closed list, no syscall).
+Only when the free stack is empty does a thread recycle a chunk itself: it spins at most
+50 µs for the pool lock (never parks, sleeps or yields) and copies at most 64 KiB; if it
+cannot get the lock in time the event is dropped and counted (`events_dropped_no_chunk`)
+and the thread backs off for 0.2–2 ms, during which it only takes free chunks lock-free.
+Nothing in the library ever wakes another thread on this path. `svkt_switch_latency`
+measures it while a bulk lock holder is descheduled for milliseconds under CPU contention
+(`--hold-ms`, `--hogs`, `--cpus 4`); it and `svkt_bench` print the slow-path counters:
+self-recycles, lock timeouts, backoff drops, coverage ranges applied without the lock,
+records lost mid-demotion, the longest closed-list drain and the service thread's current
+free-chunk headroom. How long the switches took on each machine: the last two columns of the
+latency tables below.
+
+## Live streaming and Python
+
+Live streaming keeps up with about 7.6–10 M events/s (≈ 190–290 MB/s) over loopback; above
+that, losses are reported as `Dropped` and the application is unaffected. Python: ≈ 3 µs per
+zone (pure Python).
+
+## Viewer and reader
+
+`svkt gen --zones 10000000 --streams 3`: 3 processes × 8 threads + fibers, 10.2 M events,
+317 MiB; measured on the Ryzen 5 3600 desktop PC (`home-*`) only, with MSVC 19.38 and WSL2 Ubuntu
+22.04 / g++ 11.4, `svkt info --bench` and `svkt_viewer --selftest`:
+
+| | Windows | Linux (Xvfb, llvmpipe software GL) |
+|---|---|---|
+| generate the file | 1.9 s | 1.6 s |
+| load into the model (`svkt info`) | 1.09 s, 9.4 M events/s, 357 MiB (37 B/zone) | 1.18 s, 8.6 M events/s, 356 MiB |
+| LOD query, all 468 rows, 1920 px: full range / 1/10 / 1/100 / 1/1000 | 13.5 / 7.5 / 1.7 / 0.29 ms | 13.5 / 7.3 / 1.4 / 0.27 ms |
+| open in the viewer (time-sliced ingest) | 1.33 s, frames p50 8.3 / p95 15.2 / max 22 ms | 1.80 s, p50 10.7 / p95 16.4 / max 50 ms |
+| `--selftest --zones 1e7`: 600-frame zoom/pan sweep | p50 1.2 ms, p95 5.1 ms (≈ 540 fps) | p50 3.7 ms, p95 6.9 ms (≈ 240 fps) |
+| range statistics over 10 M zones / over 1 % | 160 / 2.0 ms | 119 / 2.2 ms |
+
+## Against the design targets
+
+The targets (DESIGN 6) are a static zone ≤ 25 ns and a zone with a runtime name and 2 args
+≤ 60 ns. Both are met on the five AMD CPUs measured (the recording hot path is force-inlined,
+which removed the ≈ 10 ns of call overhead MSVC used to add). On the three Intel Xeons measured
+the first is missed: 29 ns on Cascade Lake, 32 ns on Emerald Rapids and 43 ns on Sapphire
+Rapids, where the timestamp read alone takes 16 ns; the second is missed on the two newer ones
+(62 and 82 ns). The viewer stays well above 60 fps with 10 M zones in 3 processes.
 
 ## What is missing
 

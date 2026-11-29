@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 SVKT: C++20 instrumentation tracing library for industrial computer-vision applications, plus reader, `svkt` CLI, Dear ImGui viewer and a pure-Python client speaking the same protocol. Windows and Linux.
 
-Start by reading `docs/STATUS.md` (current state, open items, open decisions, how to run every harness). `docs/PROTOCOL.md` is the normative wire/file format; `docs/DESIGN.md` is design and rationale (long: read the relevant section, not the whole file).
+Start by reading `docs/STATUS.md` (current state, open items, open decisions, how to run every harness). `docs/USER_GUIDE.md` is the user-facing usage documentation (the README is a short overview); `docs/PROTOCOL.md` is the normative wire/file format; `docs/DESIGN.md` is design and rationale (long: read the relevant section, not the whole file).
 
 ## Build and test
 
@@ -55,7 +55,7 @@ Goal: tracing must never stall the traced application.
 ## Repo
 
 - `.vscode/` is the user's and stays uncommitted.
-- Commit style: plain descriptive subject (no conventional-commit prefix), bullet-list body; docs (`STATUS.md`, `DESIGN.md`, `PROTOCOL.md`, `README.md`) are updated in the same commit as the code they describe. `STATUS.md` holds only the current state, open items and decisions (keep each item short: state, what is left, next step); a closed item is removed (its number stays reserved), and its closing note plus measurements and investigation detail go into the change log of `docs/HISTORY.md`.
+- Commit style: plain descriptive subject (no conventional-commit prefix), bullet-list body; docs (`STATUS.md`, `DESIGN.md`, `PROTOCOL.md`, `USER_GUIDE.md`, `README.md`) are updated in the same commit as the code they describe. `STATUS.md` holds only the current state, open items and decisions (keep each item short: state, what is left, next step); a closed item is removed (its number stays reserved), and its closing note plus measurements and investigation detail go into the change log of `docs/HISTORY.md`.
 - `.gitattributes` forces LF for `*.sh`, `*.py` and `Dockerfile`.
 - C/C++ is formatted with clang-format **22** and `.clang-format` (other versions format differently). Format edited C/C++ files before committing: `<VS 2026>\VC\Tools\Llvm\x64\bin\clang-format.exe -i --style=file <files>`. `SortIncludes` is off on purpose (Windows include order).
-- Performance numbers: the tables of `docs/PERFORMANCE.md` are generated from the result files in `bench/results` (`python bench/bench_report.py report "bench/results/*.json" --into docs/PERFORMANCE.md`); never edit them by hand. A new machine: `bench/bench_report.py run` (CONTRIBUTING "Benchmark results of a machine"). The text above the tables and the README summary are written by hand: check them against the tables after a change, and state a claim about latency tails as what was measured where (they differ per machine and per day).
+- Performance numbers: the tables of `docs/PERFORMANCE.md` are generated from the result files in `bench/results` (`python bench/bench_report.py report "bench/results/*.json" --into docs/PERFORMANCE.md`); never edit them by hand. A new machine: `bench/bench_report.py run` (CONTRIBUTING "Benchmark results of a machine"). The text above the tables and the few numbers in `README.md` and `docs/USER_GUIDE.md` ("What SVKT does") are written by hand: check them against the tables after a change, and state a claim about latency tails as what was measured where (they differ per machine and per day).
