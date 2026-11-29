@@ -113,6 +113,32 @@ endif()
 file(COPY_FILE "${WORK}/upper.SVKT" "${WORK}/same.svkt")
 run_svkt(o convert "${WORK}/same.svkt" -o "${WORK}/same.svkt")
 run_svkt(o info "${WORK}/same.svkt")
+# (an existing file is replaced through a temporary file next to it, which must not be left behind)
+file(GLOB leftovers "${WORK}/*.tmp")
+if(leftovers)
+  message(FATAL_ERROR "convert left temporary files: ${leftovers}")
+endif()
+# A write that fails part-way (here: the file size limit, EFBIG) leaves an existing output, even the input itself,
+# as it was, and removes a new one: it was truncated and left half-written before.
+if(UNIX)
+  file(SHA256 "${WORK}/same.svkt" same_hash)
+  foreach(dst same.svkt failed.json)
+    execute_process(COMMAND sh -c "trap '' XFSZ; ulimit -f 64; exec \"$0\" convert \"$1\" -o \"$2\""
+                            "${SVKT}" "${WORK}/same.svkt" "${WORK}/${dst}"
+                    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err TIMEOUT 240)
+    if(rc EQUAL 0)
+      message(FATAL_ERROR "convert -o ${dst} under a 32 KiB file size limit succeeded:\n${out}${err}")
+    endif()
+  endforeach()
+  file(SHA256 "${WORK}/same.svkt" same_hash2)
+  if(NOT same_hash STREQUAL same_hash2)
+    message(FATAL_ERROR "a failed in-place convert changed the input")
+  endif()
+  file(GLOB leftovers "${WORK}/*.tmp")
+  if(EXISTS "${WORK}/failed.json" OR leftovers)
+    message(FATAL_ERROR "a failed convert left files behind: ${WORK}/failed.json ${leftovers}")
+  endif()
+endif()
 
 # Help: "svkt --help" and "svkt <command> --help" print the usage and exit 0.
 foreach(args "--help" "help" "info;--help" "capture;-h" "gen;--zones;5;--help" "convert;--help")

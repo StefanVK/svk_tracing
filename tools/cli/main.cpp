@@ -6,6 +6,7 @@
 //   svkt convert in.svkt -o out.json|out.svkt
 //   svkt info in.svkt [--tracks] [--bench] [--budget-mb M] [--severity warning|error [--limit N]]
 //   svkt gen -o big.svkt [--zones N] [--streams S] [--threads T] [--fibers F] [--seed X] [--same-domain]
+#include "capture_drain.hpp"
 #include "gen.hpp"
 
 #include <svkt/reader/connection.hpp>
@@ -26,19 +27,71 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <signal.h>  // sigaction
+#endif
 
 using namespace svkt::reader;
 namespace P = svkt::proto;
 
 namespace {
 
-volatile std::sig_atomic_t g_interrupted = 0;
-extern "C" void on_sigint(int) { g_interrupted = 1; }
+// Stop requests: Ctrl+C, SIGTERM, SIGHUP (POSIX), Ctrl+Break and closing the console window (Windows). The first ends
+// a capture in order (the queued data, the StreamAlignment records, the file closed), a second skips writing what is
+// still queued, after that a signal has its default effect (ends the process), in case the orderly path hangs.
+// A lock-free atomic may be used in a signal handler (and on Windows the handler runs on another thread).
+std::atomic<int> g_interrupted{0};
+static_assert(std::atomic<int>::is_always_lock_free);
+extern "C" void on_stop_signal(int sig) {
+    const int n = g_interrupted.fetch_add(1) + 1;
+    // The Windows CRT resets a handler before it calls it (glibc keeps it): set again, or to the default.
+    std::signal(sig, n >= 2 ? SIG_DFL : on_stop_signal);
+}
+
+#ifdef _WIN32
+std::atomic<bool> g_capture_done{false};
+// Closing the console window, logoff, shutdown: Windows ends the process when this returns, or about 5 s after the
+// event at the latest. Wait for the capture's orderly end meanwhile: about 3 s with the queued data, then without.
+// Ctrl+C and Ctrl+Break go on to the CRT's handler (SIGINT, SIGBREAK).
+BOOL WINAPI on_console_close(DWORD type) {
+    if (type != CTRL_CLOSE_EVENT && type != CTRL_LOGOFF_EVENT && type != CTRL_SHUTDOWN_EVENT) return FALSE;
+    if (g_interrupted.load() < 1) g_interrupted.store(1);
+    for (int i = 0; i < 450 && !g_capture_done.load(); ++i) {
+        if (i == 300 && g_interrupted.load() < 2) g_interrupted.store(2);
+        Sleep(10);
+    }
+    return TRUE;
+}
+#endif
+
+void install_stop_handlers() {
+#ifdef _WIN32
+    std::signal(SIGINT, on_stop_signal);
+    std::signal(SIGTERM, on_stop_signal);
+    std::signal(SIGBREAK, on_stop_signal);
+    SetConsoleCtrlHandler(on_console_close, TRUE);
+#else
+    // A signal this process was started with ignored (nohup, a background job of a script) stays ignored.
+    for (int s : {SIGINT, SIGTERM, SIGHUP}) {
+        struct sigaction old{};
+        if (sigaction(s, nullptr, &old) == 0 && old.sa_handler == SIG_IGN) continue;
+        std::signal(s, on_stop_signal);
+    }
+#endif
+}
 
 // Prints the usage to `f` (stdout for an explicit --help) and returns the exit code of a usage error.
 int usage(std::FILE* f = stderr) {
@@ -110,7 +163,8 @@ bool parse_seconds(const char* s, double& out) {
 
 std::string fmt_ns(int64_t ns) {
     char buf[64];
-    double a = double(ns < 0 ? -ns : ns);
+    // The magnitude in unsigned arithmetic: -ns overflows for INT64_MIN (an offset from a file can be anything).
+    const double a = double(ns < 0 ? uint64_t(0) - uint64_t(ns) : uint64_t(ns));
     const char* sign = ns < 0 ? "-" : "";
     if (a >= 1e9) std::snprintf(buf, sizeof(buf), "%s%.3f s", sign, a / 1e9);
     else if (a >= 1e6) std::snprintf(buf, sizeof(buf), "%s%.3f ms", sign, a / 1e6);
@@ -202,9 +256,9 @@ int cmd_discover(int argc, char** argv) {
     if (!ssh.empty()) return discover_ssh(ssh, o.registry_dir);
     Discovery d(o);
     if (!d.start()) std::fprintf(stderr, "warning: multicast listener unavailable: %s\n", d.multicast_error().c_str());
-    std::signal(SIGINT, on_sigint);
+    std::signal(SIGINT, on_stop_signal);
     double end = now_s() + seconds;
-    while (now_s() < end && !g_interrupted) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    while (now_s() < end && g_interrupted.load() == 0) std::this_thread::sleep_for(std::chrono::milliseconds(50));
     d.stop();
     auto list = d.producers();
     if (list.empty()) {
@@ -266,6 +320,13 @@ int cmd_capture(int argc, char** argv) {
         std::fprintf(stderr, "error: cannot create '%s': %s\n", out.c_str(), std::strerror(errno));
         return 1;
     }
+#ifdef _WIN32
+    // Set when everything below has been destroyed (file closed, connections joined): the console-close handler
+    // waits for it.
+    struct DoneFlag {
+        ~DoneFlag() { g_capture_done.store(true); }
+    } done_flag;
+#endif
     FileWriter fw;
     bool opened = false, open_failed = false;
     auto ensure_open = [&]() {
@@ -282,33 +343,33 @@ int cmd_capture(int argc, char** argv) {
         c->start();
         conns.push_back(std::move(c));
     }
-    std::signal(SIGINT, on_sigint);
+    install_stop_handlers();
     std::fprintf(stderr, "capturing from %zu producer(s) to %s%s\n", conns.size(), out.c_str(),
                  seconds > 0 ? "" : " (Ctrl+C to stop)");
     const double t_end = seconds > 0 ? now_s() + seconds : 1e300;
     double next_status = now_s() + 1.0;
     std::vector<uint64_t> bytes(conns.size(), 0);
-    auto drain = [&](bool wait) {
-        bool any = false;
-        for (size_t i = 0; i < conns.size(); ++i) {
-            Batch b;
-            while (conns[i]->pop(b)) {
-                if (!ensure_open()) return;
-                fw.write_framed_sequence(static_cast<uint32_t>(i), b.data);
-                bytes[i] += b.data.size();
-                any = true;
-            }
-        }
-        if (!any && wait) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    // Each pass gives every connection a bounded share (a merged batch can be 4 MiB, one message up to 16 MiB), so
+    // the checks below run even while a producer keeps its queue full (svkt::cli::drain_pass).
+    constexpr size_t kShareBytes = size_t(8) << 20;
+    constexpr auto kShareTime = std::chrono::milliseconds(50);
+    auto pop = [&](size_t i, Batch& b) { return conns[i]->pop(b); };
+    auto write = [&](size_t i, const Batch& b) {
+        if (!ensure_open()) return false;
+        fw.write_framed_sequence(static_cast<uint32_t>(i), b.data);
+        bytes[i] += b.data.size();
+        return fw.ok();
     };
-    while (!g_interrupted && now_s() < t_end) {
-        drain(true);
+    auto drain_once = [&] { return svkt::cli::drain_pass<Batch>(conns.size(), kShareBytes, kShareTime, pop, write); };
+    while (g_interrupted.load() == 0 && now_s() < t_end) {
+        // Sleep only when every queue was empty: a pass that ended at its share goes on at once.
+        if (!drain_once().any) std::this_thread::sleep_for(std::chrono::milliseconds(5));
         bool all_done = true;
         for (auto& c : conns)
             if (!c->finished()) all_done = false;
         if (all_done) break;
         if (now_s() >= next_status) {
-            next_status += 1.0;
+            next_status = now_s() + 1.0;  // (not += 1: after a long write stall, no burst of catch-up lines)
             for (size_t i = 0; i < conns.size(); ++i) {
                 ConnectionStatus st = conns[i]->status();
                 std::fprintf(stderr, "  %-22s %-10s %8.1f MiB  queue %5.1f MiB\n", conns[i]->endpoint().c_str(),
@@ -320,9 +381,20 @@ int cmd_capture(int argc, char** argv) {
     }
     // Snapshot alignment info before disconnecting, then stop (Bye) and drain what is left.
     std::vector<ConnectionStatus> status;
-    for (auto& c : conns) status.push_back(c->status());
+    uint64_t queued = 0;
+    for (auto& c : conns) {
+        status.push_back(c->status());
+        queued += status.back().queue_bytes;
+    }
+    if (g_interrupted.load() == 1 && queued >= (uint64_t(64) << 20))
+        std::fprintf(stderr, "writing the %.0f MiB still queued (stop again to skip it)\n", double(queued) / 1048576.0);
     for (auto& c : conns) c->stop(true);
-    drain(false);
+    // The connection threads have ended, so what is left is finite: drain it all, unless a second stop request
+    // comes (then the StreamAlignment records are written and the file closed without the rest).
+    while (g_interrupted.load() < 2) {
+        const svkt::cli::DrainResult r = drain_once();
+        if (!r.any || r.stopped) break;
+    }
     // The connection threads have ended: an attempt that failed after the snapshot reports its error now.
     for (size_t i = 0; i < conns.size(); ++i)
         if (!status[i].have_hello && status[i].error.empty()) status[i].error = conns[i]->status().error;
@@ -394,6 +466,57 @@ bool load_model(TraceModel& m, const std::string& path, double* seconds, bool pr
     return true;
 }
 
+std::filesystem::path path_from_utf8(const std::string& s) {
+#ifdef _WIN32
+    return std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(s.data()), s.size()));
+#else
+    return std::filesystem::path(s);
+#endif
+}
+
+// The output of `convert`. An existing regular file is replaced only once the new one is complete: it is written
+// next to it and renamed over it, so a failed write (disk full, a quota) leaves it as it was, also when it is the
+// input itself (`convert x.svkt -o x.svkt`). A new file is removed again on failure. Anything else (a symlink, a
+// device, a FIFO), and a directory that takes no new file, is written in place. write(path) returns false on error.
+template <class Write>
+bool write_output(const std::string& out, Write&& write, std::string& err) {
+    namespace fs = std::filesystem;
+    const fs::path target = path_from_utf8(out);
+    std::error_code ec;
+    const fs::file_status st = fs::symlink_status(target, ec);
+    if (!ec && fs::is_regular_file(st)) {
+        // A name nobody uses, in the same directory (a rename does not cross volumes).
+        std::string tmp;
+        for (int n = 0; n < 100 && tmp.empty(); ++n) {
+            std::string c = out + "." + std::to_string(current_pid()) + "-" + std::to_string(n) + ".tmp";
+            std::error_code e2;
+            if (fs::symlink_status(path_from_utf8(c), e2).type() == fs::file_type::not_found) tmp = std::move(c);
+        }
+        if (std::FILE* f = tmp.empty() ? nullptr : open_file_utf8(tmp, "wb")) {
+            std::fclose(f);
+            const fs::path tmp_path = path_from_utf8(tmp);
+            if (!write(tmp)) {
+                fs::remove(tmp_path, ec);
+                return false;
+            }
+#ifndef _WIN32
+            fs::permissions(tmp_path, st.permissions(), ec);  // the mode bits, best effort (not owner, ACLs)
+#endif
+            fs::rename(tmp_path, target, ec);
+            if (ec) {
+                err = "cannot replace '" + out + "': " + ec.message();
+                fs::remove(tmp_path, ec);
+                return false;
+            }
+            return true;
+        }
+    }
+    const bool existed = st.type() != fs::file_type::not_found;  // (file_type::none, status unknown: keep it)
+    if (write(out)) return true;
+    if (!existed) fs::remove(target, ec);
+    return false;
+}
+
 int cmd_convert(int argc, char** argv) {
     std::string in, out;
     for (int i = 0; i < argc; ++i) {
@@ -407,9 +530,9 @@ int cmd_convert(int argc, char** argv) {
     TraceModel m;
     if (!load_model(m, in, nullptr, true)) return 1;
     std::string err;
-    const bool native = has_suffix_ci(out, ".svkt");
+    const bool native = has_suffix_ci(out, ".svkt");  // (from `out`: the file may be written under another name)
     if (native) {
-        if (!save_svkt(m, out, &err)) {
+        if (!write_output(out, [&](const std::string& path) { return save_svkt(m, path, &err); }, err)) {
             std::fprintf(stderr, "error: %s\n", err.c_str());
             return 1;
         }
@@ -417,7 +540,7 @@ int cmd_convert(int argc, char** argv) {
         return 0;
     }
     ChromeJsonExporter ex(m);
-    if (!ex.write(out, {}, &err)) {
+    if (!write_output(out, [&](const std::string& path) { return ex.write(path, {}, &err); }, err)) {
         std::fprintf(stderr, "error: %s\n", err.c_str());
         return 1;
     }
@@ -431,17 +554,20 @@ void lod_bench(const TraceModel& m) {
     const int64_t first = m.timeline_first(), last = m.timeline_last();
     if (first > last) return;
     const double width_px = 1920.0;
-    const int64_t span = last - first;
+    // Saturating: times from a file can lie anywhere in the int64 range (a span past INT64_MAX is clamped).
+    const int64_t span = sat_sub(last, first);
     std::printf("\nLOD sweep (1920 px, all lanes of all tracks, merged runs < 1 px):\n");
     for (int64_t div : {1ll, 10ll, 100ll, 1000ll, 10000ll, 100000ll}) {
         const int64_t win = std::max<int64_t>(span / div, 1000);
         const int frames = 20;
+        const int64_t room = std::max<int64_t>(span - win, 0), steps = frames - 1;
         uint64_t items = 0, zones = 0;
         double t0 = now_s();
         for (int f = 0; f < frames; ++f) {
-            int64_t a = first + (span - win) * f / std::max(frames - 1, 1);
+            // room * f / steps without the product (it overflows once the span exceeds about 15 years).
+            int64_t a = sat_add(first, room / steps * f + room % steps * f / steps);
             if (div == 1) a = first;
-            const int64_t b = a + win;
+            const int64_t b = sat_add(a, win);
             const int64_t ns_per_px = std::max<int64_t>(1, static_cast<int64_t>(double(win) / width_px));
             for (const auto& tp : m.tracks()) {
                 const Stream& s = m.stream(tp->stream);
@@ -464,7 +590,8 @@ void lod_bench(const TraceModel& m) {
     auto stats = m.range_statistics(first, last);
     std::printf("range statistics over the full range: %.1f ms (%zu names)\n", (now_s() - t0) * 1000.0, stats.size());
     t0 = now_s();
-    stats = m.range_statistics(first + span / 2, first + span / 2 + span / 100);
+    const int64_t mid = sat_add(first, span / 2);
+    stats = m.range_statistics(mid, sat_add(mid, span / 100));
     std::printf("range statistics over 1%% of the range: %.2f ms (%zu names)\n", (now_s() - t0) * 1000.0, stats.size());
 }
 
@@ -529,7 +656,7 @@ void list_severity_items(const TraceModel& m, P::Severity min, uint64_t limit) {
             case ItemKind::Frame: what = std::string(m.str(m.stream(it.stream).frame_sets()[it.series].name)); break;
         }
         std::printf("  %s %14s  stream %u  %-20s %-8s %s\n", severity_marker(it.severity),
-                    ("+" + fmt_ns(it.t_timeline - first)).c_str(), it.stream, tty(t.name).c_str(),
+                    ("+" + fmt_ns(sat_sub(it.t_timeline, first))).c_str(), it.stream, tty(t.name).c_str(),
                     item_kind_name(it.kind), tty(what).c_str());
     }
 }
@@ -579,7 +706,7 @@ int cmd_info(int argc, char** argv) {
     }
     int64_t tf = m.timeline_first(), tl = m.timeline_last();
     if (tf <= tl) {
-        std::printf("timeline span: %s\n", fmt_ns(tl - tf).c_str());
+        std::printf("timeline span: %s\n", fmt_ns(sat_sub(tl, tf)).c_str());  // (offsets from a file: saturate)
         std::printf("wall clock (approx.): %s .. %s\n", format_wall_clock(m.timeline_wall_clock_ns(tf), 0, 3).c_str(),
                     format_wall_clock(m.timeline_wall_clock_ns(tl), 0, 3).c_str());
     }
@@ -599,7 +726,7 @@ int cmd_info(int argc, char** argv) {
                     fmt_ns(s.alignment.offset_ns).c_str(), s.alignment.approximate ? " (approximate)" : "",
                     s.alignment.from_file ? " (from file)" : "", fmt_ns(s.user_offset_ns).c_str());
         if (s.first_ns() <= s.last_ns())
-            std::printf("  time span: %s (local %lld .. %lld ns)\n", fmt_ns(s.last_ns() - s.first_ns()).c_str(),
+            std::printf("  time span: %s (local %lld .. %lld ns)\n", fmt_ns(sat_sub(s.last_ns(), s.first_ns())).c_str(),
                         static_cast<long long>(s.first_ns()), static_cast<long long>(s.last_ns()));
         if (int64_t w0 = 0, w1 = 0;
             s.first_ns() <= s.last_ns() && s.wall_clock_ns(s.first_ns(), w0) && s.wall_clock_ns(s.last_ns(), w1))

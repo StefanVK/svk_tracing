@@ -1867,11 +1867,26 @@ the trace start, stream, track, kind, name or text), at most `--limit` (default 
 `gen` marks about one zone in a thousand as Error and its cache-miss instants and
 every 1000th message as Warning. `capture` writes one stream per producer plus a
 `StreamAlignment` record each and stops when every producer has said Goodbye (or
-after `--seconds`, or Ctrl+C). It checks its arguments (endpoints, `--queue-mb`)
+after `--seconds`, or on a stop request: Ctrl+C, SIGTERM, SIGHUP, on Windows also
+Ctrl+Break and closing the console window; a signal ignored at start, as under
+`nohup`, stays ignored). It checks its arguments (endpoints, `--queue-mb`)
 before it touches the output file and creates (truncates) the file only when the
 first data arrives: a capture that receives nothing leaves an existing file alone
-and exits 1. `convert` writes the native format for a `.svkt` suffix in any case,
-otherwise JSON. Count options take whole numbers only (`1e7` is fine, `1.5` and
+and exits 1. Its main loop takes at most 8 MiB or 50 ms (at least one batch) from
+each connection per pass, round robin, so a producer that refills its queue as fast
+as the output is written (a slow disk or share) neither keeps the stop checks and
+status lines from running nor starves the other producers. On a stop request it
+still writes what is queued (up to `--queue-mb` per producer), the alignment records
+and the file end; a second request skips the queued rest, a third ends the process.
+Closing the console gives Windows' grace period of about 5 s: about 3 s with the
+queued data, then without. `convert` writes the native format for a `.svkt` suffix in any case,
+otherwise JSON. It replaces an existing regular file only once the new one is
+complete (written to `<out>.<pid>-<n>.tmp` next to it, then renamed over it; POSIX
+mode bits are copied, owner, ACLs and hard links are not), so a failed write leaves
+it as it was, also for `convert x.svkt -o x.svkt`; a new file is removed again on
+failure. A symlink, device or FIFO, and a directory that takes no new file, are
+written in place; a `convert` ended by a signal can leave the temporary file behind
+(the original is intact). Count options take whole numbers only (`1e7` is fine, `1.5` and
 `nan` are usage errors, exit 2); `--help` after any command prints the usage and
 exits 0. Text that comes from producers (process, host, thread, zone and counter
 names, Hello / SystemInfo strings, message text, a producer's or ssh's error text)
