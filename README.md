@@ -31,8 +31,8 @@ few things differently:
 | File formats | `.svkt`, export to Chrome Trace Event JSON (opens in Perfetto) | `.tracy`, Chrome JSON import | protobuf traces; the browser UI opens many trace formats |
 | Platforms | Windows, Linux (x86-64) | Windows, Linux, macOS, Android and more | Linux and Android; the SDK also on Windows and macOS |
 
-The Tracy and Perfetto columns summarise their documentation; check there before you choose. No
-claim is made that SVKT is faster than either tool: its own measurements are in
+The Tracy and Perfetto columns summarise their documentation; check there before you choose. SVKT
+has not been measured against either tool; its own measurements are in
 [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 
 ## Quick start
