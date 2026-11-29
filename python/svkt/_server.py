@@ -58,7 +58,13 @@ def _is_loopback(addr):
 
 def bind_listener(cfg):
     """Binds the TCP listener, probing ports [port, port+port_range). port 0 ->
-    ephemeral. Returns (socket, port) or (None, 0)."""
+    ephemeral. Returns (socket, port) or (None, 0). An empty bind_address is
+    refused (as in the C++ client): socket.bind(("", p)) would listen on every
+    interface, the opposite of the loopback default."""
+    if not cfg.bind_address:
+        sys.stderr.write("svkt: empty bind_address (use 127.0.0.1, or 0.0.0.0 for every "
+                         "interface): streaming server not started\n")
+        return None, 0
     family = socket.AF_INET6 if ":" in cfg.bind_address else socket.AF_INET
     if int(cfg.port) == 0:
         ports = [0]

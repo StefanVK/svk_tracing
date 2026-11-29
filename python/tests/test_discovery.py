@@ -1,5 +1,7 @@
 """Discovery: registry file and announcement datagrams (loopback / temp dir only)."""
 
+import contextlib
+import io
 import os
 import socket
 import sys
@@ -111,6 +113,20 @@ class DefaultExposureTests(TracerTestCase):
         self.assertEqual(cfg.bind_address, "127.0.0.1")
         self.assertTrue(cfg.enable_discovery)
         self.assertFalse(cfg.discovery_multicast)
+
+    def test_empty_bind_address_does_not_listen_everywhere(self):
+        # socket.bind(("", p)) would listen on every interface; like the C++ client,
+        # an empty address starts no streaming server.
+        from svkt._server import bind_listener
+        cfg = svkt.Config()
+        cfg.bind_address = ""
+        cfg.port = 0
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            sock, port = bind_listener(cfg)
+        self.assertIsNone(sock)
+        self.assertEqual(port, 0)
+        self.assertIn("empty bind_address", err.getvalue())
 
     def test_registry_file_without_multicast(self):
         udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
