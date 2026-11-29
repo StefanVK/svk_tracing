@@ -273,7 +273,7 @@ void App::frame() {
         memory_cost_ns_ = memory_ns_ - t_mem;
     }
     for (auto& l : model_.take_log()) log(std::move(l));
-    if (std::string req = timeline_.take_find_request(); !req.empty()) find_name(req);
+    if (std::optional<std::string> req = timeline_.take_find_request()) find_name(*req);
     handle_shortcuts();
 
     const ImGuiViewport* vp = ImGui::GetMainViewport();
@@ -833,6 +833,19 @@ void App::do_pending_save() {
         return;
     }
     const uint64_t t0 = monotonic_ns();
+    // A file that is still being read would be saved cut off at what was read so far (and end like a complete
+    // one): read the rest first. Without a time budget ingest() reads every file source to its end in one call;
+    // live sources contribute what has arrived (they never end, so ingest_all() would not return).
+    auto file_loading = [this] {
+        for (const SourceInfo& si : model_.sources())
+            if (si.kind == SourceKind::File && !si.done) return true;
+        return false;
+    };
+    if (file_loading()) {
+        log("save: reading the rest of the files that are still loading first");
+        for (int i = 0; i < 64 && file_loading(); ++i) model_.ingest(IngestBudget{1e9, ~0ull});  // (one call does)
+        if (file_loading()) log("save: a file is still loading: it is saved as far as it was read");
+    }
     model_.flush_pending();  // include data that is still staged for the time-sliced merge
     std::string err;
     bool ok;

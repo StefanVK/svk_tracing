@@ -26,13 +26,25 @@ public:
     // again, with the reason, the directory and the name kept.
     void reject(const std::string& why);
 
-    // UTF-8 <-> filesystem path helpers (also used elsewhere in the viewer).
+    // The directory the next open() lists (default: the last one, or the current directory at the first open).
+    void set_directory(const std::filesystem::path& dir) { dir_ = dir; }
+    // The listing (for tests): display names, directories included.
+    size_t entry_count() const { return entries_.size(); }
+    const std::string& entry_name(size_t i) const { return entries_[i].name; }
+
+    // UTF-8 <-> filesystem path helpers (also used elsewhere in the viewer). They never throw: on Windows a name that
+    // is not valid UTF-16 (an unpaired surrogate, which NTFS accepts) or a string that is not valid UTF-8 converts
+    // with U+FFFD in place of the bad units, so the result is for display and messages only and may not name the
+    // same file again.
     static std::string to_utf8(const std::filesystem::path& p);
     static std::filesystem::path from_utf8(const std::string& s);
+    // Copies s into dst[cap] (cap > 0), NUL-terminated, cut at a UTF-8 code point boundary when it does not fit.
+    static void copy_utf8(char* dst, size_t cap, const std::string& s);
 
 private:
     struct Entry {
-        std::string name;
+        std::string name;            // display name (UTF-8, see to_utf8)
+        std::filesystem::path path;  // the entry's own file name: opening and entering use it, not the display name
         bool dir = false;
         uint64_t size = 0;
     };

@@ -369,6 +369,19 @@ TEST_CASE("headless UI: no save over a file that is still loading") {
     CHECK_FALSE(app.request_save(path, true));
     for (int i = 0; i < 4; ++i) frame(app);
     CHECK(read_file(path) == original);
+    // Saved to another file while this one is still loading: the rest is read first, nothing is cut off.
+    REQUIRE_FALSE(app.model().sources()[0].done);
+    const std::string early = (dir / "early.svkt").string();
+    CHECK(app.request_save(early, false));
+    for (int i = 0; i < 4; ++i) frame(app);
+    CHECK(app.model().sources()[0].done);
+    {
+        TraceModel full, saved;
+        REQUIRE(full.load_file(path));
+        REQUIRE(saved.load_file(early));
+        CHECK(full.total_zones() > 30000);
+        CHECK(saved.total_zones() == full.total_zones());
+    }
     // Loaded completely: nothing lost.
     app.set_ingest_paused(false);
     load(app);
@@ -414,6 +427,51 @@ TEST_CASE("headless UI: the save dialog asks before it replaces a file") {
     CHECK_FALSE(d.replace_asked());
     CHECK_FALSE(d.submit());  // (asks again)
     fs::remove_all(dir, ec);
+}
+
+TEST_CASE("file dialog: names that are not valid UTF-16 and names cut in the name field do not throw") {
+    namespace fs = std::filesystem;
+    // A selected name longer than the field is cut at a code point (NTFS allows 255 UTF-16 units: 3 bytes each).
+    std::string cjk;
+    for (int i = 0; i < 200; ++i) cjk += "\xE4\xB8\xAD";
+    char buf[512];
+    FileDialog::copy_utf8(buf, sizeof(buf), cjk);
+    CHECK(std::string(buf) == cjk.substr(0, 510));
+    char tiny[3];
+    FileDialog::copy_utf8(tiny, sizeof(tiny), cjk);
+    CHECK(tiny[0] == 0);
+    FileDialog::copy_utf8(buf, sizeof(buf), "a.svkt");
+    CHECK(std::string(buf) == "a.svkt");
+    CHECK_NOTHROW((void)FileDialog::from_utf8("ab\xE4\xB8"));  // half a character (MSVC threw std::system_error)
+#ifdef _WIN32
+    // An unpaired surrogate in a file or directory name (Win32 accepts it): the listing shows U+FFFD in its place.
+    const fs::path dir = fs::temp_directory_path() / ("svkt_viewer_badname_" + std::to_string(current_pid()));
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir);
+    std::wstring file = L"x";
+    file += wchar_t(0xDC00);
+    file += L".svkt";
+    std::ofstream(dir / fs::path(file), std::ios::binary) << "x";
+    REQUIRE(fs::exists(dir / fs::path(file), ec));
+    std::string shown;
+    CHECK_NOTHROW(shown = FileDialog::to_utf8(fs::path(file)));
+    CHECK(shown == "x\xEF\xBF\xBD.svkt");
+    FileDialog d;
+    d.set_directory(dir);
+    CHECK_NOTHROW(d.open(FileDialog::Mode::Open, "Open", ".svkt"));
+    REQUIRE(d.entry_count() == 1);
+    CHECK(d.entry_name(0) == shown);
+    std::wstring sub = L"d";
+    sub += wchar_t(0xD800);
+    fs::create_directory(dir / fs::path(sub), ec);
+    REQUIRE(fs::is_directory(dir / fs::path(sub), ec));
+    d.set_directory(dir / fs::path(sub));
+    CHECK_NOTHROW(d.open(FileDialog::Mode::Save, "Save", ".svkt", cjk));
+    CHECK(d.entry_count() == 0);
+    CHECK_NOTHROW((void)d.submit());
+    fs::remove_all(dir, ec);
+#endif
 }
 
 namespace {
@@ -585,6 +643,51 @@ bool draw_data_finite() {
 }
 
 }  // namespace
+
+TEST_CASE("headless UI: the zone menu's Find all with this name lists the unnamed zones for an unnamed zone") {
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    Builder b = r3_stream();
+    b.loc(2, 0, 0, 0, 20, 0, 1);  // a location without a name
+    b.begin_events(1);
+    b.zone(1, 0, 1, 0, 2000, 3000);
+    b.zone(1, 0, 2, 0, 4000, 5000);  // unnamed
+    b.zone(1, 0, 1, 0, 6000, 7000);
+    b.zone(1, 0, 2, 0, 8000, 9000);  // unnamed
+    b.end_events();
+    r3_feed(app, b);
+    const Track* t = app.model().find_track(0, 1);
+    REQUIRE(t != nullptr);
+    const ZoneRef unnamed{t->index, 0, 4000};
+    REQUIRE(app.model().resolve(unnamed) != nullptr);
+    REQUIRE(app.model().zone_name(*app.model().resolve(unnamed)).empty());
+    app.timeline().open_zone_menu(unnamed);
+    for (int i = 0; i < 2; ++i) frame(app);
+    const ImGuiContext& g = *ImGui::GetCurrentContext();
+    REQUIRE(g.OpenPopupStack.Size == 1);
+    const ImGuiWindow* popup = g.OpenPopupStack[0].Window;
+    REQUIRE(popup != nullptr);
+    // Find the item by moving the mouse down the menu until it is hovered, then click it.
+    const ImGuiID item = ImHashStr("Find all with this name", 0, popup->ID);
+    ImVec2 mouse(popup->Pos.x + popup->Size.x * 0.5f, popup->Pos.y + 1);
+    bool found = false;
+    for (; mouse.y < popup->Pos.y + popup->Size.y && !found; mouse.y += 2) {
+        frame(app, &mouse);
+        found = g.HoveredId == item;
+    }
+    REQUIRE(found);
+    mouse.y -= 2;
+    frame(app, &mouse, 0, false);
+    frame(app, &mouse, 0, true);
+    for (int i = 0; i < 3; ++i) frame(app, &mouse);  // (the App takes the request at the next frame's start)
+    CHECK(g.OpenPopupStack.Size == 0);
+    for (int i = 0; i < 400 && app.find_job().running(); ++i) frame(app, &mouse);
+    CHECK(app.find_job().by_name());
+    CHECK(app.find_job().query().empty());
+    CHECK(app.find_job().total_matches() == 2);
+}
 
 TEST_CASE("headless UI: zoom animations end exactly on small targets at any time magnitude") {
     Headless h;

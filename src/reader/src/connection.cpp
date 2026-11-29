@@ -19,7 +19,8 @@ namespace {
 constexpr size_t kMergeBatchBelow = 1u << 20;  // append to the last queued batch while it is smaller than this
 constexpr size_t kMaxMergedBatch = 4u << 20;
 constexpr int kPollSliceMs = 20;
-constexpr size_t kMaxResponses = 1024;  // Responses kept until take_responses()
+constexpr size_t kMaxResponses = 1024;                     // Responses kept until take_responses()
+constexpr size_t kMaxResponseText = proto::kMaxTextBytes;  // bytes kept of each Response's message
 
 net::socket_t sock_of(uint64_t v) { return static_cast<net::socket_t>(v); }
 uint64_t sock_val(net::socket_t s) { return static_cast<uint64_t>(s); }
@@ -520,7 +521,8 @@ void Connection::handle_message(uint8_t type, const uint8_t* p, size_t n) {
             ResponseInfo r;
             r.request_id = m.request_id;
             r.status = static_cast<proto::ResponseStatus>(m.status);
-            r.message = std::string(m.message);
+            // The text too (a status line or a saved file's path): 4 KiB each, at most 4 MiB in all.
+            r.message = std::string(m.message.substr(0, proto::Writer::utf8_truncate_len(m.message, kMaxResponseText)));
             c.responses_.push_back(std::move(r));
         }
         void on_error(const ErrorMsg& m) override {

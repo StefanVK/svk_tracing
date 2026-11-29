@@ -324,7 +324,7 @@ struct CounterSample {
     uint32_t track = 0;  // global index of the track that recorded the sample
     uint16_t epoch = 0;  // low 16 bits of the ingest epoch (see Instant::epoch)
     uint8_t flags = 0;   // zflags: severity bits only
-    uint8_t reserved = 0;
+    uint8_t level = 0;   // proto::Level of the Counter record (kept for save_svkt; not part of the dedupe key)
     proto::Severity severity() const { return zflags::severity(flags); }
     bool operator==(const CounterSample& o) const {
         return t == o.t && v == o.v && track == o.track && severity() == o.severity();
@@ -568,6 +568,7 @@ struct FlowPointData {
     uint8_t flags = 0;
     uint8_t dead = 0;        // TraceModel internal: a free slot of the point store
     uint8_t zone_level = 0;  // bound == 1: the zone's level (eviction decides from the point alone)
+    uint8_t level = 0;       // bound == 0: proto::Level of the standalone Flow record (kept for save_svkt)
     uint32_t prev = kNone;   // previous point with the same flow id; TraceModel internal
     proto::Severity severity() const { return zflags::severity(flags); }
 };

@@ -350,7 +350,7 @@ bool save_svkt(const TraceModel& m, const std::string& path, std::string* error,
                     proto::Writer& rw = ev.begin(t.id);
                     size_t tok = rw.begin_record(proto::Rec::Flow);
                     rw.u8(f.phase);
-                    rw.u8(0);
+                    rw.u8(f.level);
                     rw.u16(proto::severity_to_flags(f.severity()));
                     rw.u16(f.depth);
                     rw.u64(f.flow_id);
@@ -406,7 +406,7 @@ bool save_svkt(const TraceModel& m, const std::string& path, std::string* error,
                 for (const CounterSample& cs : blk) {
                     proto::Writer& rw = ev.begin(m.track(cs.track).id);  // the thread that recorded the sample
                     size_t tok = rw.begin_record(proto::Rec::Counter);
-                    rw.u8(0);
+                    rw.u8(cs.level);
                     rw.u16(proto::severity_to_flags(cs.severity()));
                     rw.u32(0);
                     rw.u32(c.name);

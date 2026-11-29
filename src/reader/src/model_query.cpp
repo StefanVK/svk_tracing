@@ -337,6 +337,52 @@ bool item_before(const SeverityItem& a, const SeverityItem& b) {
     return a.index < b.index;
 }
 
+// The local times of `s` whose timeline time lies in [t0, t1], as [l0, l1]; false when there are none.
+// Stream::to_timeline is monotone but saturates, and to_local does not invert it there: with an extreme offset a
+// stream's items all sit at INT64_MIN or INT64_MAX on the timeline, and to_local(INT64_MAX) lies before them. So a
+// bound that to_local does not give exactly is searched for (64 steps of to_timeline).
+bool local_range(const Stream& s, int64_t t0, int64_t t1, int64_t& l0, int64_t& l1) {
+    if (t0 > t1) return false;
+    auto unbias = [](uint64_t u) { return static_cast<int64_t>(u ^ (1ull << 63)); };  // 0 -> INT64_MIN
+    // The first local time whose timeline time is >= t; false when there is none.
+    auto first_at_least = [&](int64_t t, int64_t& out) {
+        const int64_t guess = s.to_local(t);
+        if (s.to_timeline(guess) >= t && (guess == kTimeMin || s.to_timeline(guess - 1) < t)) {
+            out = guess;
+            return true;
+        }
+        if (s.to_timeline(kTimeMax) < t) return false;
+        uint64_t lo = 0, hi = ~0ull;
+        while (lo < hi) {
+            const uint64_t mid = lo + (hi - lo) / 2;
+            if (s.to_timeline(unbias(mid)) >= t) hi = mid;
+            else lo = mid + 1;
+        }
+        out = unbias(lo);
+        return true;
+    };
+    if (!first_at_least(t0, l0)) return false;
+    int64_t after = 0;  // the first local time beyond t1
+    if (t1 == kTimeMax || !first_at_least(t1 + 1, after)) l1 = kTimeMax;
+    else if (after == kTimeMin) return false;
+    else l1 = after - 1;
+    return l0 <= l1;
+}
+
+// The local time from which the strict searches (ZoneLane::find_severity, series_nearest) find the items of `s`
+// after (forward) / before timeline time t; false when no local time of `s` lies there (see local_range).
+bool search_from(const Stream& s, int64_t t, bool forward, int64_t& tl) {
+    int64_t l0 = 0, l1 = 0;
+    if (forward) {
+        if (t == kTimeMax || !local_range(s, t + 1, kTimeMax, l0, l1)) return false;
+        tl = l0 == kTimeMin ? kTimeMin : l0 - 1;
+    } else {
+        if (t == kTimeMin || !local_range(s, kTimeMin, t - 1, l0, l1)) return false;
+        tl = l1 == kTimeMax ? kTimeMax : l1 + 1;
+    }
+    return true;
+}
+
 }  // namespace
 
 SeverityItem TraceModel::find_next_severity(int64_t t, proto::Severity min_severity, uint32_t track) const {
@@ -423,7 +469,8 @@ SeverityItem TraceModel::find_severity(int64_t t, bool forward, proto::Severity 
     auto visit_track = [&](const Track& tr) {
         if (!counted(tr)) return;
         const Stream& s = *streams_[tr.stream];
-        const int64_t tl = s.to_local(t);
+        int64_t tl = 0;
+        if (!search_from(s, t, forward, tl)) return;
         auto rows = [&](const std::vector<ZoneLane>& lanes, bool overflow) {
             for (size_t i = 0; i < lanes.size(); ++i) {
                 const ZoneLane& l = lanes[i];
@@ -467,7 +514,8 @@ SeverityItem TraceModel::find_severity(int64_t t, bool forward, proto::Severity 
         auto track_ok = [&](uint32_t ti) {
             return only == kNone ? ti < tracks_.size() && counted(*tracks_[ti]) : ti == only;
         };
-        const int64_t tl = s.to_local(t);
+        int64_t tl = 0;
+        if (!search_from(s, t, forward, tl)) return;
         const uint64_t mi = series_nearest(s.messages_, tl, forward, want, stop_for(s), [&](const LogMessage& x) {
             return at_least(x.severity(), min) && track_ok(x.track);
         });
@@ -535,7 +583,8 @@ void TraceModel::for_each_severity_item(int64_t t0, int64_t t1, proto::Severity 
     auto visit_track = [&](const Track& tr) {
         if (!counted(tr)) return;
         const Stream& s = *streams_[tr.stream];
-        const int64_t l0 = s.to_local(t0), l1 = s.to_local(t1);
+        int64_t l0 = 0, l1 = 0;
+        if (!local_range(s, t0, t1, l0, l1)) return;
         auto rows = [&](const std::vector<ZoneLane>& lanes, bool overflow) {
             for (size_t i = 0; i < lanes.size(); ++i) {
                 const ZoneLane& l = lanes[i];
@@ -580,7 +629,8 @@ void TraceModel::for_each_severity_item(int64_t t0, int64_t t1, proto::Severity 
             if (!at_least(sev, min)) return false;
             return only == kNone ? ti < tracks_.size() && counted(*tracks_[ti]) : ti == only;
         };
-        const int64_t l0 = s.to_local(t0), l1 = s.to_local(t1);
+        int64_t l0 = 0, l1 = 0;
+        if (!local_range(s, t0, t1, l0, l1)) return;
         series_range(s.messages_, l0, l1, want, [&](const LogMessage& x, uint64_t idx) {
             if (!ok(x.severity(), x.track)) return;
             SeverityItem it = make(ItemKind::Message, x.severity(), x.track, x.t);
@@ -638,11 +688,14 @@ std::vector<proto::Severity> TraceModel::severity_columns(int64_t t0, int64_t t1
     std::vector<proto::Severity> out(columns, proto::Severity::Info);
     if (columns == 0 || t1 < t0) return out;
     // Column width (ns), > 0. (The difference in int64 first: absolute times near 1e18 have a double ulp of 128 ns.)
-    const int64_t d = sat_sub(t1, t0);
-    const double w = ((d == INT64_MAX ? double(t1) - double(t0) : double(d)) + 1.0) / double(columns);
+    // (A range wider than INT64_MAX saturates the difference: then in double, where the ulp no longer matters.)
+    auto span = [](int64_t a, int64_t b) {
+        const int64_t d = sat_sub(a, b);
+        return d == INT64_MAX ? double(a) - double(b) : double(d);
+    };
+    const double w = (span(t1, t0) + 1.0) / double(columns);
     for_each_severity_item(t0, t1, proto::Severity::Warning, only, [&](const SeverityItem& it) {
-        const auto c =
-            uint32_t(std::clamp(std::floor(double(sat_sub(it.t_timeline, t0)) / w), 0.0, double(columns - 1)));
+        const auto c = uint32_t(std::clamp(std::floor(span(it.t_timeline, t0) / w), 0.0, double(columns - 1)));
         if (uint8_t(it.severity) > uint8_t(out[c])) out[c] = it.severity;
     });
     return out;

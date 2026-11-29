@@ -464,8 +464,8 @@ void TraceModel::Session::on_counter(uint64_t track_id, const CounterRec& r) {
         static_cast<uint32_t>(s.counters_.size()));
     if (renamed) s.counters_[ci].name = renamed;  // resolved name of a series created under a placeholder
     int64_t tn = ns(r.t);
-    if (!s.counters_[ci].samples_.push(
-            CounterSample{tn, r.value, t.index, static_cast<uint16_t>(epoch), zflags::severity_bits(r.severity)})) {
+    if (!s.counters_[ci].samples_.push(CounterSample{tn, r.value, t.index, static_cast<uint16_t>(epoch),
+                                                     zflags::severity_bits(r.severity), clamp_level(r.level)})) {
         ++s.dups_;
         return;
     }
@@ -551,6 +551,7 @@ void TraceModel::Session::on_flow(uint64_t track_id, const FlowRec& r) {
     fp.name = gstr(r.name_id);
     fp.bound = 0;
     fp.flags = zflags::severity_bits(r.severity);
+    fp.level = clamp_level(r.level);
     m.add_flow_point(fp, epoch);
     t.first_ = std::min(t.first_, fp.t);
     t.last_ = std::max(t.last_, fp.t);

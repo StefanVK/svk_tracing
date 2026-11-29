@@ -477,6 +477,9 @@ void serve_responses(net::socket_t listen_sock, int count, std::atomic<bool>& do
     b.history_begin(0);
     b.history_end();
     for (int i = 0; i < count; ++i) b.response(7777, 0, "");
+    std::string long_text = "a";  // 6001 bytes; byte 4096 continues a character
+    for (int i = 0; i < 3000; ++i) long_text += "\xC3\xA9";
+    b.response(4241, 0, long_text);
     b.response(4242, 0, "the last one");
     b.goodbye();
     out.insert(out.end(), b.out.begin(), b.out.end());
@@ -523,6 +526,10 @@ TEST_CASE("connection: Responses nobody takes are bounded") {
     REQUIRE_FALSE(r.empty());
     CHECK(r.back().request_id == 4242);  // the newest are kept
     CHECK(r.back().message == "the last one");
+    REQUIRE(r.size() >= 2);
+    CHECK(r[r.size() - 2].request_id == 4241);
+    CHECK(r[r.size() - 2].message.size() == 4095);  // cut to 4 KiB, before the character byte 4096 is part of
+    CHECK(r[r.size() - 2].message.back() == '\xA9');
     bool logged = false;
     for (const std::string& l : c.take_log()) logged = logged || l.find("responses not taken") != std::string::npos;
     CHECK(logged);

@@ -1474,9 +1474,9 @@ Used by the viewer and CLI; no GUI dependency.
   SetStreamLevel, Bye. Hands decoded batches to the model through a **bounded**
   queue: when full, the network thread stops reading the socket, so TCP backpressure
   makes the producer lap and report `Dropped` (the correct overload path).
-  Responses not taken are bounded too (1024; beyond that the oldest half goes,
-  logged once): a producer may send them unasked and `svkt capture` never takes
-  them. A host name is looked up on a detached helper thread that shares only its
+  Responses not taken are bounded too (1024, each message text cut to 4 KiB at a
+  UTF-8 boundary; beyond that the oldest half goes, logged once): a producer may
+  send them unasked and `svkt capture` never takes them. A host name is looked up on a detached helper thread that shares only its
   result, so a stop or a closing viewer does not wait for a name service that does
   not answer (`getaddrinfo` cannot be interrupted; glibc retries 5 s per server,
   Windows takes about 10-15 s); a dotted quad needs no helper.

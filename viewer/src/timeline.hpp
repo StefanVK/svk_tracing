@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -471,8 +472,9 @@ public:
     bool animating() const { return animating_; }
     // True if the user clicked a zone this frame (the App switches to the selection panel).
     bool selection_changed() const { return selection_changed_; }
-    // Requests raised from context menus, consumed by the App ("find all zones named X").
-    std::string take_find_request() { return std::exchange(find_request_, std::string()); }
+    // Requests raised from context menus, consumed by the App ("find all zones named X"; an empty name is a request
+    // too: the unnamed zones).
+    std::optional<std::string> take_find_request() { return std::exchange(find_request_, std::nullopt); }
 
     // ---- process groups ----
     const std::vector<uint32_t>& stream_order() const { return order_; }
@@ -957,7 +959,7 @@ private:
     bool open_ctx_ = false;
     bool ctx_from_panel_ = false;  // opened by open_zone_menu
     bool zone_menu_open_ = false;  // in the last frame
-    std::string find_request_;
+    std::optional<std::string> find_request_;
     bool range_valid_ = false;
     int64_t range_t0_ = 0, range_t1_ = 0;
     int64_t flash_t_ = 0;

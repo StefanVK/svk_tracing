@@ -3,6 +3,7 @@
 #include "temp_path.hpp"
 
 #include <doctest/doctest.h>
+#include <svkt/reader/decoder.hpp>
 #include <svkt/reader/export.hpp>
 #include <svkt/reader/file.hpp>
 #include <svkt/reader/model.hpp>
@@ -283,6 +284,76 @@ TEST_CASE("file: multi-stream load, save_svkt and reload preserve the model") {
     auto chain2 = b.flow_chain(P::make_flow_id(100, 1));
     REQUIRE(chain2.size() == 2);
     CHECK(chain2[1].bound);
+}
+
+TEST_CASE("file: save_svkt keeps the level of Counter, standalone Flow, Frame and Message records") {
+    // The reload drops these levels again, so the saved file is decoded raw.
+    Builder b;
+    b.hello(1, 1.0, "lvl-domain");
+    b.clock(1000, 1000, kReal + 1000);
+    b.str(1, "q");
+    b.str(2, "fr");
+    b.track(7, P::TrackKind::Thread, "main", 1);
+    b.begin_events(7);
+    for (uint8_t lvl = 0; lvl <= P::kLevelCritical; ++lvl) {
+        std::vector<uint8_t> body;
+        P::Writer w(body);
+        w.u8(lvl);
+        w.u16(0);
+        w.u32(0);
+        w.u32(1);
+        w.u64(2000 + uint64_t(lvl) * 100);
+        w.f64(double(lvl));
+        b.unknown_record(static_cast<uint8_t>(P::Rec::Counter), body);
+        body.clear();
+        w.u8(1);  // phase
+        w.u8(lvl);
+        w.u16(0);
+        w.u16(P::kFlowDepthInnermost);
+        w.u64(P::make_flow_id(1, 10 + lvl));
+        w.u32(0);
+        w.u64(3000 + uint64_t(lvl) * 100);
+        b.unknown_record(static_cast<uint8_t>(P::Rec::Flow), body);
+        b.message(4000 + uint64_t(lvl) * 100, std::string(1, char('0' + lvl)), 0, lvl);
+    }
+    b.frame(2, 5000);  // the builder writes level 2
+    b.end_events();
+    TraceModel a;
+    SourceId src = a.add_manual_source("lvl");
+    a.feed(src, 0, b.out.data(), b.out.size());
+    a.end_manual_source(src);
+    a.ingest_all();
+    const svkt::test::TempPath tmp_path("test_reader_levels.svkt");
+    std::string err;
+    REQUIRE(save_svkt(a, tmp_path.str(), &err));
+
+    // Keyed by what identifies each record independently of how the saved file maps times: the counter value, the
+    // flow id and the message text.
+    struct Levels : svkt::reader::DecodeHandler {
+        std::map<int, int> counter, message, frame;  // record key -> level
+        std::map<uint64_t, int> flow;
+        void on_counter(uint64_t, const CounterRec& r) override { counter[int(r.value)] = r.level; }
+        void on_flow(uint64_t, const FlowRec& r) override { flow[r.flow_id] = r.level; }
+        void on_message(uint64_t, const MessageRec& r) override {
+            message[r.text.empty() ? -1 : r.text[0] - '0'] = r.level;
+        }
+        void on_frame(uint64_t, const FrameRec& r) override { frame[0] = r.level; }
+    } h;
+    FileReader fr;
+    REQUIRE(fr.open(tmp_path.str()));
+    FileMessage msg;
+    while (fr.next(msg)) decode_message(msg.type, msg.payload.data(), msg.payload.size(), h);
+    CHECK(fr.error().empty());
+    REQUIRE(h.counter.size() == 4);
+    REQUIRE(h.flow.size() == 4);
+    REQUIRE(h.message.size() == 4);
+    for (int lvl = 0; lvl <= int(P::kLevelCritical); ++lvl) {
+        CHECK(h.counter[lvl] == lvl);
+        CHECK(h.flow[P::make_flow_id(1, 10 + uint64_t(lvl))] == lvl);
+        CHECK(h.message[lvl] == lvl);
+    }
+    REQUIRE(h.frame.size() == 1);
+    CHECK(h.frame[0] == 2);
 }
 
 TEST_CASE("file: a fully read file is released, so the model can save over it and the file can be deleted") {

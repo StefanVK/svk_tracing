@@ -534,6 +534,70 @@ TEST_CASE("severity: zone search skips whole blocks without warnings") {
     CHECK(m.severity_items(kTimeMin, kTimeMax).size() == 2);
 }
 
+TEST_CASE("severity: items saturated to the ends of the timeline are listed and stepped through") {
+    // Offsets from a file can be anything: a stream mapped beyond an end of the timeline has all its items at
+    // INT64_MIN or INT64_MAX there, and Stream::to_local of that end lies before / after them.
+    auto stream = [](uint64_t instance, const char* domain) {
+        Builder b;
+        b.hello(instance, 1.0, domain);
+        b.clock(1000, 1000, kReal + 1000);
+        b.str(1, "z");
+        b.loc(1, 1);
+        b.track(100, P::TrackKind::Thread, "a", 1);
+        return b;
+    };
+    Builder b0 = stream(1, "ends-a");
+    b0.zone_msg(100, 0, 1, 0, 10000, 20000, kWarn);
+    b0.zone_msg(100, 0, 1, 0, 30000, 40000, kWarn);
+    b0.stream_alignment(uint8_t(P::AlignMethod::Ping), kTimeMin, 0);  // timeline = local - INT64_MIN: the top end
+    Builder b1 = stream(2, "ends-b");
+    b1.zone_msg(100, 0, 1, 0, 10000, 20000, kWarn);
+    b1.stream_alignment(uint8_t(P::AlignMethod::Ping), kTimeMax, 0);
+    b1.time_offset(kTimeMin);  // the bottom end
+    Builder b2 = stream(3, "ends-c");
+    b2.zone_msg(100, 0, 1, 0, 10000, 20000, kWarn);
+    b2.stream_alignment(uint8_t(P::AlignMethod::Ping), 0, 0);
+    std::vector<uint8_t> image = b0.file_image(0);
+    b1.append_to_file(image, 1);
+    b2.append_to_file(image, 2);
+    TraceModel m;
+    REQUIRE(m.add_file_image(image, "ends") != kNone);
+    m.ingest_all();
+    REQUIRE(m.streams().size() == 3);
+    CHECK(m.total_warnings() == 4);
+    const std::vector<SeverityItem> all = m.severity_items(kTimeMin, kTimeMax);
+    REQUIRE(all.size() == 4);
+    CHECK(all[0].t_timeline == kTimeMin);
+    CHECK(all[1].t_timeline > kTimeMin);
+    CHECK(all[1].t_timeline < kTimeMax);
+    CHECK(all[2].t_timeline == kTimeMax);
+    CHECK(all[3].t_timeline == kTimeMax);
+    CHECK(m.severity_items(kTimeMax, kTimeMax).size() == 2);
+    CHECK(m.severity_items(kTimeMin, kTimeMin).size() == 1);
+    CHECK(m.severity_items(kTimeMin + 1, kTimeMax - 1).size() == 1);
+    const std::vector<P::Severity> cols = m.severity_columns(kTimeMin, kTimeMax, 8);
+    CHECK(cols.front() == P::Severity::Warning);
+    CHECK(cols.back() == P::Severity::Warning);
+    // Next / previous (E / Shift+E) visit every item once, the two sharing INT64_MAX too.
+    SeverityItem it = all[0];
+    for (size_t k = 1; k < all.size(); ++k) {
+        it = m.find_next_severity(it);
+        REQUIRE(it.valid());
+        CHECK(it.t_timeline == all[k].t_timeline);
+        CHECK(it.t_local == all[k].t_local);
+    }
+    CHECK_FALSE(m.find_next_severity(it).valid());
+    for (size_t k = all.size() - 1; k-- > 0;) {
+        it = m.find_prev_severity(it);
+        REQUIRE(it.valid());
+        CHECK(it.t_timeline == all[k].t_timeline);
+        CHECK(it.t_local == all[k].t_local);
+    }
+    CHECK_FALSE(m.find_prev_severity(it).valid());
+    CHECK(m.find_next_severity(kTimeMin).t_timeline == all[1].t_timeline);  // (strictly after INT64_MIN)
+    CHECK(m.find_prev_severity(kTimeMax).t_timeline == all[1].t_timeline);
+}
+
 TEST_CASE("severity: eviction takes evicted items off the counts") {
     Builder b = preamble();
     b.begin_events(200);

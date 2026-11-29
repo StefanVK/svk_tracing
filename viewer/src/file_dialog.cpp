@@ -3,26 +3,57 @@
 #include "format.hpp"
 
 #include <imgui.h>
+#include <svkt/protocol.hpp>
 
 #include <algorithm>
+#include <climits>
 #include <cstring>
 #include <system_error>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 namespace svkt::viewer {
 
 namespace fs = std::filesystem;
 
+// MSVC's path::u8string() and path(u8string) convert with WC_ERR_INVALID_CHARS / MB_ERR_INVALID_CHARS and throw
+// std::system_error on a bad unit; nothing in the frame loop catches it. Without those flags Windows substitutes
+// U+FFFD. libstdc++ / libc++ copy the bytes and do not throw.
 std::string FileDialog::to_utf8(const fs::path& p) {
+#ifdef _WIN32
+    const std::wstring& w = p.native();
+    if (w.empty() || w.size() > size_t(INT_MAX)) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), int(w.size()), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string out(size_t(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), int(w.size()), out.data(), n, nullptr, nullptr);
+    return out;
+#else
     const std::u8string u = p.u8string();
     return std::string(reinterpret_cast<const char*>(u.data()), u.size());
+#endif
 }
 
 fs::path FileDialog::from_utf8(const std::string& s) {
+#ifdef _WIN32
+    if (s.empty() || s.size() > size_t(INT_MAX)) return {};
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring w(size_t(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), w.data(), n);
+    return fs::path(std::move(w));
+#else
     return fs::path(std::u8string(reinterpret_cast<const char8_t*>(s.data()), s.size()));
+#endif
 }
 
-static void copy_to(char* dst, size_t cap, const std::string& s) {
-    const size_t n = std::min(cap - 1, s.size());
+void FileDialog::copy_utf8(char* dst, size_t cap, const std::string& s) {
+    const size_t n = proto::Writer::utf8_truncate_len(s, cap - 1);
     std::memcpy(dst, s.data(), n);
     dst[n] = 0;
 }
@@ -34,7 +65,7 @@ void FileDialog::open(Mode mode, const std::string& title, const std::string& ex
     result_.clear();
     error_.clear();
     replace_.clear();
-    copy_to(name_buf_, sizeof(name_buf_), default_name);
+    copy_utf8(name_buf_, sizeof(name_buf_), default_name);
     if (dir_.empty()) {
         std::error_code ec;
         dir_ = fs::current_path(ec);
@@ -62,7 +93,7 @@ void FileDialog::navigate(const fs::path& dir) {
         return;
     }
     dir_ = d;
-    copy_to(dir_buf_, sizeof(dir_buf_), to_utf8(dir_));
+    copy_utf8(dir_buf_, sizeof(dir_buf_), to_utf8(dir_));
     refresh();
 }
 
@@ -79,7 +110,8 @@ void FileDialog::refresh() {
             if (ec) break;
             const fs::directory_entry& e = *it;
             Entry en;
-            en.name = to_utf8(e.path().filename());
+            en.path = e.path().filename();
+            en.name = to_utf8(en.path);
             std::error_code ec2;
             en.dir = e.is_directory(ec2);
             if (!en.dir) {
@@ -167,7 +199,7 @@ bool FileDialog::draw() {
                                       ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowDoubleClick)) {
                     const ImGuiIO& io = ImGui::GetIO();
                     if (e.dir) {
-                        if (ImGui::IsMouseDoubleClicked(0)) enter_dir = dir_ / from_utf8(e.name);
+                        if (ImGui::IsMouseDoubleClicked(0)) enter_dir = dir_ / e.path;
                     } else {
                         if (mode_ == Mode::Open && io.KeyShift && last_clicked_ >= 0) {
                             const int a = std::min(last_clicked_, i), b = std::max(last_clicked_, i);
@@ -180,7 +212,7 @@ bool FileDialog::draw() {
                             selected_[size_t(i)] = 1;
                         }
                         last_clicked_ = i;
-                        if (mode_ == Mode::Save) copy_to(name_buf_, sizeof(name_buf_), e.name);
+                        if (mode_ == Mode::Save) copy_utf8(name_buf_, sizeof(name_buf_), e.name);
                         if (ImGui::IsMouseDoubleClicked(0)) open_now = true;
                     }
                 }
@@ -242,7 +274,7 @@ bool FileDialog::submit() {
     result_.clear();
     if (mode_ == Mode::Open) {
         for (size_t i = 0; i < entries_.size(); ++i)
-            if (selected_[i] && !entries_[i].dir) result_.push_back(to_utf8(dir_ / from_utf8(entries_[i].name)));
+            if (selected_[i] && !entries_[i].dir) result_.push_back(to_utf8(dir_ / entries_[i].path));
         if (result_.empty() && name_buf_[0]) {
             fs::path p = from_utf8(name_buf_);
             result_.push_back(to_utf8(p.is_absolute() ? p : dir_ / p));
