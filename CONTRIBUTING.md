@@ -89,6 +89,7 @@ Python tests, and fails on any compiler warning outside third-party code.
 docker build -t svkt-linux -f docker/Dockerfile .
 docker run --rm -v svkt-ccache:/ccache svkt-linux                                   # g++ 13
 docker run --rm -v svkt-ccache:/ccache -e CC=gcc-14 -e CXX=g++-14 svkt-linux        # g++ 14
+docker run --rm -v svkt-ccache:/ccache -e CC=gcc-15 -e CXX=g++-15 svkt-linux        # g++ 15
 docker run --rm -v svkt-ccache:/ccache -e CC=clang-18 -e CXX=clang++-18 svkt-linux  # clang 18
 docker run --rm -v svkt-ccache:/ccache -e PERF=1 svkt-linux      # also the perf gates and svkt_bench
 docker run --rm -v svkt-ccache:/ccache -e BUILD_TYPE=Debug svkt-linux
@@ -97,7 +98,7 @@ docker run --rm -v svkt-ccache:/ccache -e SANITIZE=asan-ubsan svkt-linux
 
 * The `svkt-ccache` volume keeps the compiler cache between runs; without it every run compiles
   everything again.
-* Run all three compilers after a change to the library, the reader or the protocol: each one
+* Run all four compilers after a change to the library, the reader or the protocol: each one
   reports warnings the others do not. They may run at the same time (they share the volume), but
   never together with `PERF=1`. A failure seen only in concurrent runs must be reproduced in a
   single run before it is debugged.

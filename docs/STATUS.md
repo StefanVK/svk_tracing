@@ -31,6 +31,12 @@ here and keeps its number, and its closing note goes into the HISTORY change log
   every binary shuffled with 3 seeds; Docker g++ 13, g++ 14, clang 18 warning-clean, ctest 32/32
   (clang 18: one failure of `Server.MaxConsumersStreamAtOnce...` under three parallel runs, 5/5 solo).
   **Not run** with it: MSVC 19.38, Debug, ASan + UBSan, `svkt_stress`, hosted CI.
+* g++ 15 is a test environment since 2026-11-29 (15.2 from the `ubuntu-toolchain-r/test` PPA;
+  HISTORY 6, "g++ 15 in the test environments"). Verified on that tree: the rebuilt Docker image
+  with g++ 13, g++ 14, g++ 15 and clang 18 side by side, each warning-clean, ctest 32/32, Python
+  165, `CI OK`. In the image all four now run with the PPA's shared libstdc++ (a GCC 16 snapshot)
+  and clang 18 builds against libstdc++ 15. **Not run:** the hosted g++ 15 job (needs a push),
+  g++ 15 in Debug or with ASan + UBSan, the perf gates.
 
 * Checks of the 2026-11-29 tree (9141be5, branch `oss-prep`, verified): Windows MSVC 19.52 full
   build warning-clean outside `_deps`, ctest 33/33 and perf gates 5/5 (serial; the machine had the
@@ -423,8 +429,8 @@ Decided, nothing left open: 9 (network exposure: loopback default, multicast opt
   under `setarch x86_64 -R`.
 * Docker Desktop shares the WSL2 VM: never run latency benchmarks in WSL and Docker at once.
 * Hosted CI (`.github/workflows/ci.yml`, 2-core runners, actions pinned by commit SHA): Linux
-  g++ 13 / g++ 14 / clang 18 Release and g++ 13 Debug, Windows MSVC, all Ninja + ccache,
-  `ctest -LE "integration|perf"` in parallel, a failed test rerun once; Python 3.8 and 3.12 on
+  g++ 13 / g++ 14 / g++ 15 (PPA) / clang 18 Release and g++ 13 Debug, Windows MSVC, all Ninja +
+  ccache, `ctest -LE "integration|perf"` in parallel, a failed test rerun once; Python 3.8 and 3.12 on
   Linux and Windows; a "Source checks" job (public headers ASCII); `viewer_selftest` excluded on
   Windows. Warm cache ~2 min, cold ~11 min before the Debug job was added (timing history:
   HISTORY 5).
@@ -439,7 +445,7 @@ Decided, nothing left open: 9 (network exposure: loopback default, multicast opt
   timeline), `python/svkt` (pure-Python client, same protocol).
 * Contract: `docs/DESIGN.md`, `docs/PROTOCOL.md` (normative), `README.md` (usage, performance).
 * Platforms: Windows 11 (MSVC 19.52 / VS 2026 primary, 19.38 / VS 2022 earlier), WSL2 Ubuntu 22.04
-  (g++ 11 / 12), Docker Ubuntu 24.04 and hosted CI (g++ 13, g++ 14, clang 18).
+  (g++ 11 / 12), Docker Ubuntu 24.04 and hosted CI (g++ 13, g++ 14, g++ 15, clang 18).
 * Opt-in harnesses outside CI: `tests/soak/`, `tests/stress/`, `bench/` (`svkt_bench`,
   `svkt_switch_latency`). Baselines: README "Performance", the two harness READMEs, HISTORY 4.
 

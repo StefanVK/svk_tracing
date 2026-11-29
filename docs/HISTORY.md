@@ -629,6 +629,34 @@ Until now every number was copied by hand from the text output of one PC into th
   **Not run:** ctest (no library or test source changed), the Docker CI script, hosted CI. The script has no
   automated test.
 
+### 2026-11-29: g++ 15 in the test environments
+
+- **Docker:** the image installs `g++-15` (15.2.0) from the `ubuntu-toolchain-r/test` PPA (Ubuntu 24.04 has no
+  g++ 15), in a layer after the stock toolchain; `docker run --rm -e CC=gcc-15 -e CXX=g++-15 svkt-linux` is the full
+  Linux run with it. Only that one package is installed from the PPA: g++ 13.3, g++ 14.2 and clang 18.1.3 are the
+  same builds as before (`dpkg -l` compared with the old image). The default run is still g++ 13.
+- **Side effects on the other runs in the image, measured:** (1) `g++-15` depends on a newer shared libstdc++ than
+  24.04 has, and apt takes the PPA's newest: `libstdc++6` and `libgcc-s1` go from 14.2.0 to 16-20260315 (a GCC 16
+  snapshot), so the binaries of all four compilers run with that library. (2) clang selects the newest GCC
+  installation, so clang 18 builds against libstdc++ 15 (before: 14); not pinned, as on 2026-11-21. The hosted
+  jobs are separate machines: hosted g++ 13, g++ 14 and clang 18 (libstdc++ 14) keep the stock libraries. Rejected:
+  a second image only for g++ 15 (a second `docker build` per round, and clang 18 with libstdc++ 15 works).
+- **GitHub Actions:** a Linux matrix job "Linux (g++ 15, Ninja)" that adds the same PPA and installs `g++-15`.
+- **The first g++ 15 build of the full tree had one warning** (reported 7 times) that the other compilers do not
+  give: `-Wstringop-overflow` ("writing 1 byte into a region of size 0") inside `std::vector::insert`, for
+  `tools/cli/gen.cpp`, where `init_stream` cleared its reused message buffer and wrote a fiber's TrackDef starting
+  with `Writer::u64` (`-O3`; the code was correct: the flagged reallocation path copies the old elements, of which
+  there are none after `clear()`). Changed: the thread and the fiber TrackDef, written out twice before, go through
+  one `emit_track_def()` with a buffer of its own, like `emit_clock()`. Not changed: `proto::Writer::put`, which is
+  also the streamer's per-event encoder (a change there would need a benchmark). No other file warned.
+- Verified: the rebuilt image with g++ 15.2, g++ 14.2, g++ 13.3 and clang 18.1.3 (libstdc++ 15), one run each, the
+  four side by side: warning-clean, ctest 32/32, Python 165 tests OK (3 skipped), viewer selftest, `CI OK`.
+  `gen.cpp` alone at `-O3 -Wall -Wextra -Wpedantic` with the four compilers: 7 warnings with g++ 15 before, 0 with
+  all after. Windows, MSVC 19.52: `svkt_cli` built without a warning; `svkt gen` writes byte-identical files before
+  and after the change (two parameter sets, SHA-256).
+- Not verified: the hosted g++ 15 job (runs with the push); g++ 15 in Debug or with ASan + UBSan; the perf gates
+  (no library change); the full Windows ctest (only the CLI was rebuilt).
+
 ### 2026-11-29: tests independent of their order; plain GoogleTest where it is enough
 
 A review of the GoogleTest migration (next entry) against "plain GoogleTest unless it falls short", and a search for
