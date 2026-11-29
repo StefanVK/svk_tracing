@@ -10,6 +10,7 @@ function(svkt_example name)
   svkt_set_warnings(${name})
 endfunction()
 
+svkt_example(svkt_example_minimal minimal.cpp)
 svkt_example(svkt_example_cv_pipeline cv_pipeline.cpp)
 svkt_example(svkt_example_coroutines coroutines.cpp)
 svkt_example(svkt_example_multi_process multi_process.cpp)
@@ -41,6 +42,12 @@ if(SVKT_BUILD_TESTS)
                        svkt_example_quickstart_smoke svkt_example_async_pipeline_smoke svkt_example_commands_smoke
                        svkt_example_load_gen_smoke
                        PROPERTIES TIMEOUT 60 PASS_REGULAR_EXPRESSION "saved ")
+  # The README's first example takes no options: it listens on the default port (probing the next ones
+  # when that is taken) and must leave run.svkt in its working directory.
+  add_test(NAME svkt_example_minimal_smoke
+           COMMAND ${CMAKE_COMMAND} -DEXE=$<TARGET_FILE:svkt_example_minimal> -DDIR=${_out}/minimal
+                   -P ${CMAKE_CURRENT_SOURCE_DIR}/check_minimal.cmake)
+  set_tests_properties(svkt_example_minimal_smoke PROPERTIES TIMEOUT 60)
   # Every waker flow the coroutines example begins on a fiber must end (no dangling arrows).
   find_package(Python3 3.8 COMPONENTS Interpreter)
   if(Python3_Interpreter_FOUND)

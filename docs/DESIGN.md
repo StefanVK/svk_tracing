@@ -18,7 +18,32 @@ sensitive applications (e.g. industrial computer vision). Goals, in priority ord
 8. Interoperability where cheap: Chrome Trace Event JSON export (Perfetto UI /
    chrome://tracing).
 
-Normative protocol: `docs/PROTOCOL.md`. This document describes the components.
+Normative protocol: `docs/PROTOCOL.md`. This document describes the components; how to use
+them is in `docs/USER_GUIDE.md`.
+
+## Architecture
+
+```
+ application threads ──► shared chunk pool (tier 0 → demotion → tier 1 → tier 2)
+        │ lock-free append into the thread's current chunk         ▲  service thread:
+        ▼                                                          │  demotion, clock log
+   svkt-server thread ── TCP (4 consumers, up to 64) ──► svkt_viewer / svkt capture
+        │  history snapshot + live chunk tailing,                  (svkt_reader library:
+        │  Dropped/recovery, ClockSync 10/s, OpenZone sets           decoder, connection,
+        └─ svkt-save thread: save()/SaveRequest → .svkt / JSON       model, LOD, export)
+```
+
+* **Library** (`src/client`, target `svkt::svkt`): shared chunk pool with per-tier FIFOs,
+  16-byte record headers with 40-bit per-thread sequence numbers (deduplication and gap
+  detection through demotion), a fair-to-application-threads pool lock, background
+  demotion, clock log (TSC with piecewise-linear mapping to the OS monotonic clock),
+  streaming server with loss recovery from lower tiers, discovery, save worker (section 1).
+* **Reader** (`src/reader`, target `svkt::reader`): incremental decoder, multi-stream
+  `.svkt` files, TCP connection with bounded backpressure queue, discovery, the trace model
+  (chunked per-depth lanes with block summaries, LOD iteration, flows, statistics, memory
+  budget), Chrome JSON exporter (section 2).
+* **Viewer** (`viewer/`, section 4), **CLI** (`tools/cli`, section 3), **Python client**
+  (`python/`, section 5), examples, benchmarks and tests.
 
 ## Repository layout
 
@@ -829,7 +854,7 @@ exports so they never stall streaming.
   its own machine (registry file, multicast on loopback). Listening on the network
   (`bind_address`) is an explicit choice of the application; multicast announcements
   follow it there unless `discovery_multicast` is turned off. Remote viewing is meant to go through an SSH tunnel to the loopback
-  port (README "Remote access"): authentication and encryption are then SSH's, at no
+  port (USER_GUIDE "Remote access"): authentication and encryption are then SSH's, at no
   cost in the library; the tunnelled consumer is a loopback peer to the producer
   (`allow_remote_save` applies to it).
 * Accepts up to `max_consumers` consumers (default 4; busy/replace rules, heartbeat
@@ -2720,13 +2745,13 @@ distinguishable from a page-aligned mapping by address alone. Slow-path counters
 (`SlowPathStats`): `lock_timeouts`, `backoff_drops`, `cov_unlocked`, `events_lost_demote`,
 `drain_max`, `headroom`; `PoolMutex::parks()` / `bulk_sleeps()` are R1 diagnostics.
 
-Measured (details and conditions in README "Performance"; 12-thread desktop, TSC 3.6 GHz):
+Measured (details and conditions in `docs/PERFORMANCE.md`; 12-thread desktop, TSC 3.6 GHz):
 
 | target | Windows (MSVC) | Linux (g++, WSL2) |
 |---|---|---|
 | static zone ≤ ~25 ns | 22–23 ns (hot path force-inlined; the two `rdtsc` ≈ 19 ns on both) | 21–24 ns |
 | runtime name + 2 args ≤ ~60 ns | 37 ns (MSVC 19.52, chainable macros, 2026-11-22; 51–55 ns before) | 36 ns (g++ 13.3, Docker, 2026-11-22; 42–46 ns before) |
-| chunk switch: lock-free p50 < 1 µs; worst case ≤ 50–100 µs spin + one ≤ 64 KiB copy | see README "Performance" (lock-free switch, round 5) | see README "Performance" |
+| chunk switch: lock-free p50 < 1 µs; worst case ≤ 50–100 µs spin + one ≤ 64 KiB copy | see PERFORMANCE "Chunk switch" and the latency tables (lock-free switch, round 5) | see PERFORMANCE |
 | ≥ 1 M zones/s per thread | 42 M/s (1 thread) | 42 M/s |
 | localhost streaming ≥ 1 M events/s | 7.6–10 M/s | ≈ 10 M/s |
 | viewer ≥ 60 fps with ≥ 10 M zones / 3 processes | sweep p95 5.1 ms | p95 6.9 ms (software GL) |

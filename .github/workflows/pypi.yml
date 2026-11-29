@@ -1,0 +1,124 @@
+# Release: a pushed tag v<major>.<minor>.<patch> on master publishes the Python client to PyPI and creates a draft
+# GitHub release. The steps are in CONTRIBUTING.md, "Releasing".
+#   - build: checks the tag (format, equal to python/pyproject.toml's version and CMake's project(VERSION), on
+#     master), builds the sdist and the wheel, runs twine check, installs the wheel in a fresh venv and runs the
+#     Python client tests against it. The tests also keep svkt.__version__ equal to include/svkt/version.h.
+#   - pypi: uploads the two files with PyPI trusted publishing (OIDC, no stored token) and their attestations.
+#     The PyPI project "svkt" accepts uploads only from this file (pypi.yml) in StefanVK/svk_tracing running in
+#     the environment "pypi": renaming either one needs the same change in the project's publisher on pypi.org.
+#     The environment "pypi" (repository settings) requires the maintainer's approval, so a pushed tag alone
+#     publishes nothing.
+#   - github-release: a draft release for the tag with the two files attached and generated notes. GitHub adds
+#     the source archives itself (they are the C++ release); the maintainer edits the notes and publishes it.
+# A PyPI version can be uploaded only once, also after it is deleted: a failed upload is fixed with a new patch
+# version, not by moving the tag.
+#
+# Actions are pinned to full commit SHAs (the release tag in the comment beside each), as in ci.yml.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build and test the Python package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0 # all branches: the check below needs origin/master
+          persist-credentials: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+
+      - name: Tag, versions and branch
+        run: |
+          tag="$GITHUB_REF_NAME"
+          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::tag $tag is not v<major>.<minor>.<patch>"; exit 1
+          fi
+          version="${tag#v}"
+          py=$(python -c 'import tomllib; print(tomllib.load(open("python/pyproject.toml", "rb"))["project"]["version"])')
+          if [ "$py" != "$version" ]; then
+            echo "::error::tag $tag, but python/pyproject.toml has version $py"; exit 1
+          fi
+          if ! grep -qE "^project\(svkt VERSION ${version//./\\.}( |\$)" CMakeLists.txt; then
+            echo "::error::tag $tag, but CMakeLists.txt has another project(VERSION)"; exit 1
+          fi
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/master; then
+            echo "::error::tag $tag points to a commit that is not on master"; exit 1
+          fi
+
+      - name: Build the sdist and the wheel
+        run: |
+          python -m pip install --disable-pip-version-check build==1.6.1 twine==7.0.0
+          python -m build python --outdir dist
+          python -m twine check --strict dist/*
+          ls -l dist
+
+      - name: Python client tests against the installed wheel
+        env:
+          PYTHONDONTWRITEBYTECODE: 1
+        # From the repository root (it has no svkt/): `import svkt` finds the installed wheel, and the tests still
+        # find the C++ headers they compare with.
+        run: |
+          python -m venv "$RUNNER_TEMP/wheel"
+          "$RUNNER_TEMP/wheel/bin/python" -m pip install --disable-pip-version-check dist/*.whl
+          "$RUNNER_TEMP/wheel/bin/python" -c 'import sys, svkt; sys.exit(0 if "site-packages" in svkt.__file__ else "svkt imported from " + svkt.__file__)'
+          "$RUNNER_TEMP/wheel/bin/python" -m unittest discover -s python/tests
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  pypi:
+    name: Publish to PyPI
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/project/svkt/
+    permissions:
+      id-token: write # the OIDC token PyPI's trusted publishing checks
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+
+  github-release:
+    name: Draft GitHub release
+    needs: pypi
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --draft --verify-tag
+          --title "SVKT ${GITHUB_REF_NAME#v}" --generate-notes

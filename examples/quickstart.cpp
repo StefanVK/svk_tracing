@@ -1,4 +1,4 @@
-// quickstart: the SVKT instrumentation API in one file (the README's C++ example).
+// quickstart: most of the SVKT instrumentation API in one small pipeline (linked from docs/USER_GUIDE.md).
 //
 //   svkt_example_quickstart [--seconds N] [--port P] [--bind ADDR] [--save FILE] [--no-discovery] [--no-server]
 //

@@ -10,7 +10,7 @@ if(WIN32)
 endif()
 svkt_set_warnings(svkt_integration_check)
 
-# Embedding (README "Link your application"): add_subdirectory builds only the libraries, downloads
+# Embedding (docs/USER_GUIDE.md "Using SVKT in your project"): add_subdirectory builds only the libraries, downloads
 # nothing and leaves the parent's build type, output directories and compile_commands.json alone;
 # a C and a C++ program then build and link against svkt::svkt (same compilers and compiler launcher
 # as this build).

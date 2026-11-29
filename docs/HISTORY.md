@@ -11,6 +11,18 @@ decisions (2026-11-23) / 4 baselines up to 2026-11-23 / 5 hosted CI timing histo
 
 ## 1. Review rounds
 
+SVKT was written with heavy use of an AI coding assistant, under the maintainer's direction and
+review. How it was checked (what is still open: [STATUS.md](STATUS.md), "State" and item 1):
+
+* six review rounds (table below); in the last one (58 findings) the fixes were re-reviewed
+  adversarially by separate reviewers and fixed again, followed by the pre-release review;
+* ThreadSanitizer and AddressSanitizer + UndefinedBehaviorSanitizer runs of the client tests and
+  the stress harness, stress runs that check the history for silent holes (`tests/stress`), and
+  a 30-minute contention soak on Windows (`tests/soak`);
+* C++ and Python clients tested against each other: independent test decoders in both languages,
+  and integration tests that capture both kinds of producer together;
+* CI on three Linux compilers and MSVC that fails on any compiler warning.
+
 | round | commit | scope / notable criticals |
 |---|---|---|
 | 0 | d160cc9 | v1 implementation (client, reader + CLI, viewer, Python, integration tests) |
@@ -591,6 +603,23 @@ tree (STATUS "State").
 - Verification: Docker g++ 13 (with the cppcheck step: 0 findings), g++ 14, clang 18 run side by side, g++ 15 alone
   (side by side it failed two server tests once, under load); Windows MSVC 19.52 Release build warning-free. The
   GitHub job has not run on a hosted runner yet.
+
+### 2026-11-29: PyPI package and the release workflow
+
+- **PyPI:** the Python client is on PyPI as `svkt` 0.1.0, uploaded by hand with twine from e9d4174 (the files
+  were checked against that commit byte for byte, the wheel installed in a fresh venv and its `.svkt` save read by
+  `svkt info`), to hold the name before the repository is public.
+- **Release workflow** (`.github/workflows/pypi.yml`, CONTRIBUTING "Releasing"): a tag `vX.Y.Z` on master checks
+  the tag against `pyproject.toml` and `project(VERSION)`, builds the sdist and the wheel, runs `twine check
+  --strict` and the Python tests against the installed wheel, publishes with PyPI trusted publishing (environment
+  `pypi`, maintainer approval) and creates a draft GitHub release. Verified locally: the tag step with bash for a
+  correct tag, a wrong version, three malformed tags and a commit off master; the CMake pattern on CRLF and LF
+  copies; the 165 Python tests from the repository root against the installed 0.1.0 wheel (`import svkt` resolves
+  to site-packages). The jobs themselves run for the first time with the next release.
+- **`pyproject.toml`:** the licence as an SPDX expression (`license = "MIT"`, `license-files`) instead of the
+  table form and the licence classifier, which setuptools stops accepting on 2027-02-18; this needs setuptools
+  >= 77, which runs on Python >= 3.9, so building from source on Python 3.8 no longer works (the wheel still
+  installs there).
 
 ### 2026-11-29: clang-tidy (`.clang-tidy`, `tools/clang_tidy.py`, CI)
 
