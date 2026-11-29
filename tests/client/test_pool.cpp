@@ -604,6 +604,68 @@ TEST_CASE("a recording signal handler inside close_writing is dropped as reentra
     service_pause(false);
 }
 
+namespace {
+constinit svkt::SourceLoc g_reg_outer{"reg outer", "f", "test_pool.cpp", 10, 0, svkt::Level::Critical};
+constinit svkt::SourceLoc g_reg_inner{"reg inner", "f", "test_pool.cpp", 11, 0, svkt::Level::Critical};
+}  // namespace
+
+TEST_CASE("a recording signal handler inside a location registration records under the fallback location") {
+    // First use of a site takes the location table's mutex (loc_id_slow). A handler that interrupts that and
+    // records at a site of its own never used before must not lock the mutex again (not recursive: a hang).
+    ensure_init();
+    Global& g = *G();
+    REQUIRE(g.reentrant_loc != 0);
+    REQUIRE(g.reentrant_loc != g.overflow_loc);
+    LocEntry le;
+    REQUIRE(get_loc(g, g.reentrant_loc, le));
+    CHECK(std::string(le.name) == "<svkt: site first used in a signal handler>");
+    static std::atomic<std::thread::id> armed{};
+    static std::atomic<int> calls{0};
+    armed = std::thread::id{};
+    calls = 0;
+    g_loc_reg_test_hook.store(+[] {
+        if (armed.load() != std::this_thread::get_id() || calls.fetch_add(1) != 0) return;
+        svkt::detail::instant(g_reg_inner, nullptr);  // "signal handler" recording right now, at a new site
+    });
+    uint64_t track = 0;
+    bool done = false;
+    std::thread th([&] {
+        if (!current_slot()) return;  // attached first: the registration below is the only slow path
+        track = current_track();
+        armed = std::this_thread::get_id();
+        svkt::detail::instant(g_reg_outer, nullptr);
+        armed = std::thread::id{};
+        done = true;
+    });
+    // A hang (the bug) would block this join: ctest's timeout reports it.
+    th.join();
+    g_loc_reg_test_hook.store(nullptr);
+    REQUIRE(done);
+    CHECK(calls.load() == 1);
+    const uint32_t outer_id = g_reg_outer.id.load();
+    CHECK(outer_id != 0);
+    CHECK(outer_id != g.reentrant_loc);
+    CHECK(g_reg_inner.id.load() == 0);  // the fallback is not cached: a later use registers the site
+    Snapshot s;
+    REQUIRE(take_snapshot(s));
+    int outer_recs = 0, fallback_recs = 0;
+    for (const auto& ch : s.chunks) {
+        rec::View v;
+        for (size_t off = 0; off < ch.bytes.size();) {
+            REQUIRE(rec::decode(ch.bytes.data() + off, ch.bytes.size() - off, ch.owner_track, v));
+            off += v.size;
+            if (v.src != track || v.kind != static_cast<uint8_t>(svkt::proto::Rec::Instant)) continue;
+            outer_recs += v.loc == outer_id;
+            fallback_recs += v.loc == g.reentrant_loc;
+        }
+    }
+    CHECK(outer_recs == 1);
+    CHECK(fallback_recs == 1);
+    svkt::detail::instant(g_reg_inner, nullptr);  // an ordinary use now
+    CHECK(g_reg_inner.id.load() != 0);
+    CHECK(g_reg_inner.id.load() != g.reentrant_loc);
+}
+
 TEST_CASE("bulk users (service, snapshot) sleep-poll instead of parking on a lock an application thread holds (R1)") {
     ensure_init();
     service_pause(false);

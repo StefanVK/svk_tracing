@@ -147,8 +147,9 @@ const CoroSite* coro_site(const char* function, const char* file, uint32_t line)
     // First coroutine of this function. Like the first use of any source location, this takes the location
     // table's mutex and copies the strings.
     Global* g = G();
-    if (!g || !svkt::is_active() || g_sites_full.load(std::memory_order_relaxed)) return nullptr;
-    std::lock_guard<std::mutex> lk(g->locs.mu);
+    // (tl_loc_reg: called from a signal handler that interrupted a registration on this thread)
+    if (!g || !svkt::is_active() || g_sites_full.load(std::memory_order_relaxed) || tl_loc_reg) return nullptr;
+    LocTableLock lk(g->locs);
     if (const SiteEntry* e = site_find(function, file, line, slot)) return &e->site;  // lost a race
     if (g_site_count >= kSiteCap) {
         g_sites_full.store(true, std::memory_order_relaxed);

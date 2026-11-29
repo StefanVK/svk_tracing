@@ -794,6 +794,126 @@ TEST_CASE("exception escaping through a rethrowing unhandled_exception(): the th
 }
 
 namespace {
+// Lazy traced task resumed by hand (initial and final suspend_always).
+struct OuterTask {
+    struct promise_type : TracedPromise<promise_type> {
+        static constexpr const char* svkt_name = "outer of a rethrower";
+        OuterTask get_return_object() { return OuterTask{std::coroutine_handle<promise_type>::from_promise(*this)}; }
+        void return_void() noexcept {}
+        void unhandled_exception() noexcept { std::terminate(); }
+    };
+    std::coroutine_handle<promise_type> h;
+    explicit OuterTask(std::coroutine_handle<promise_type> hh) : h(hh) {}
+    OuterTask(OuterTask&& o) noexcept : h(std::exchange(o.h, {})) {}
+    ~OuterTask() {
+        if (h) h.destroy();
+    }
+};
+
+struct OuterState {
+    uint64_t outer = 0, inner = 0, after_catch = 0, resumed = 0;
+    bool caught = false;
+};
+
+// Resumes a rethrowing task, catches its exception and suspends while the task's frame is still alive
+// (owned by the caller): the task's fiber is still entered above this one when it suspends.
+OuterTask outer_of_rethrower(OuterState* st, RethrowTask* inner) {
+    st->outer = svkt::detail::current_track();
+    try {
+        inner->h.resume();
+    } catch (const std::runtime_error&) {
+        st->caught = true;
+    }
+    st->after_catch = svkt::detail::current_track();
+    co_await Hop{};
+    st->resumed = svkt::detail::current_track();
+    {
+        SVKT_ZONE("outer_after_hop");
+    }
+}
+}  // namespace
+
+TEST_CASE("a fiber left entered by a rethrown exception is left with the enclosing coroutine or FiberScope") {
+    ensure_init();
+    svkt::register_thread("rethrow leave main");
+    const uint64_t main_track = svkt::detail::current_track();
+    REQUIRE_FALSE(svkt::detail::is_fiber_track(main_track));
+    OuterState st;
+    uint64_t other_track = 0, other_after = 1;
+    bool outer_done = false;
+    {
+        RethrowTask inner = rethrower(&st.inner, false, nullptr);
+        OuterTask outer = outer_of_rethrower(&st, &inner);
+        outer.h.resume();  // runs to the co_await, with the rethrown task's frame still alive
+        CHECK(st.caught);
+        REQUIRE(svkt::detail::is_fiber_track(st.outer));
+        REQUIRE(svkt::detail::is_fiber_track(st.inner));
+        CHECK(st.after_catch == st.inner);  // documented: until the outer coroutine suspends
+        // Its suspension left both fibers: this thread no longer records on either of them ...
+        CHECK(svkt::detail::current_track() == main_track);
+        std::thread([&] {
+            svkt::register_thread("rethrow leave other");
+            other_track = svkt::detail::current_track();
+            outer.h.resume();  // ... and the outer coroutine's fiber is free to enter elsewhere
+            outer_done = outer.h.done();
+            outer.h.destroy();
+            outer.h = {};
+            other_after = svkt::detail::current_track();
+        }).join();
+        CHECK(outer_done);
+        CHECK(st.resumed == st.outer);
+        CHECK(other_after == other_track);
+        CHECK(svkt::detail::current_track() == main_track);
+    }  // the rethrown task's frame destroyed here: its fiber was left already
+    CHECK(svkt::detail::current_track() == main_track);
+
+    // FiberScope: a rethrown task resumed inside the scope is left when the scope ends
+    svkt::Fiber scoped("scope over a rethrower");
+    uint64_t in_scope = 0;
+    {
+        RethrowTask t = rethrower(&in_scope, false, nullptr);
+        {
+            svkt::FiberScope fs(scoped);
+            REQUIRE(fs.entered());
+            CHECK_THROWS_AS(t.h.resume(), std::runtime_error);
+            CHECK(svkt::detail::current_track() == in_scope);
+        }
+        CHECK(svkt::detail::current_track() == main_track);
+    }
+    CHECK(svkt::detail::current_track() == main_track);
+    bool other_entered = false;
+    std::thread([&] {
+        svkt::FiberScope fs(scoped);  // released by this thread: enterable elsewhere
+        other_entered = fs.entered() && svkt::detail::current_track() == scoped.track_id();
+    }).join();
+    CHECK(other_entered);
+    {
+        svkt::FiberScope again(scoped);
+        CHECK(again.entered());
+    }
+    CHECK(svkt::detail::current_track() == main_track);
+
+    File f = save_and_load("coro_rethrow_leave.svkt");
+    for (const auto& e : f.errors) FAIL_CHECK(e);
+    auto after = zones_named(f, "outer_after_hop");
+    REQUIRE(after.size() == 1);
+    CHECK(after[0]->track == st.outer);
+    // On the main thread the rethrown task's slice nests in the outer coroutine's
+    const Slice* s_outer = nullptr;
+    const Slice* s_inner = nullptr;
+    for (const auto& s : f.slices) {
+        if (s.track != main_track) continue;
+        if (s.fiber == st.outer) s_outer = &s;
+        if (s.fiber == st.inner) s_inner = &s;
+    }
+    REQUIRE(s_outer);
+    REQUIRE(s_inner);
+    CHECK(s_inner->depth == s_outer->depth + 1);
+    CHECK(s_outer->t0 <= s_inner->t0);
+    CHECK(s_inner->t1 <= s_outer->t1);
+}
+
+namespace {
 // TracedPromise as compiled in a translation unit built with SVKT_ENABLED=0 or
 // SVKT_MIN_COMPILE_LEVEL > 1 (TracedPromise<P> is BasicTracedPromise<P, false> there).
 struct OffGen {

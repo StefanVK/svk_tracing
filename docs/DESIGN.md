@@ -371,7 +371,9 @@ Memory model (similar to Perfetto's shared-memory buffer / LTTng sub-buffers):
   instrumentation of the others through it.
 * **POSIX `fork()`**: every library mutex a child can reach is either held across
   `fork()` (`pthread_atfork`) or never taken in the child, so a child never blocks on
-  a lock held by another parent thread. The server's status and details paths are
+  a lock held by another parent thread (`atfork_prepare` also takes the mutex of the
+  application's system-info entries, which `set_system_info()` and every copy for a
+  save or a consumer take, so both still work in the child). The server's status and details paths are
   lock-free, and in a forked child they report no server (port 0, not connected),
   because the child has no server thread.
   Tracing is disabled for good in the child: no service/server thread, the parent's
@@ -556,7 +558,13 @@ Memory model (similar to Perfetto's shared-memory buffer / LTTng sub-buffers):
   the switch path, see above).
 * **Reentrancy**: a per-thread `in_write` flag (with signal fence) guards record
   appends; a re-entrant call (signal handler, APC) drops its event
-  (`events_dropped_reentrant`).
+  (`events_dropped_reentrant`). The first use of a site registers its location under
+  the location table's mutex (`loc_id_slow`, also `register_loc`, `coro_site`), before
+  that guard: a thread-local flag (`tl_loc_reg`, `LocTableLock`) marks the thread while it
+  holds the mutex, and a handler that interrupts the registration and uses a site of its
+  own for the first time does not lock it again (not recursive: a hang) but records under
+  the reserved location `<svkt: site first used in a signal handler>`, without caching
+  it in the site (its next ordinary use registers it).
 * **Record** (variable length, 8-byte aligned; `src/client/record.hpp`): 16-byte
   header `u16 size` · `u8 kind` · `u8 seq_hi` · `u16 flags` (wire flags in bits 0–7,
   among them the severity in bits 4–5; level in bits 8–9, `0x4000` HAS_SRC, `0x8000`
@@ -1006,7 +1014,14 @@ exports so they never stall streaming.
     line), claimed *next-fit* from `Global::fiber_cursor` (64-id blocks per thread),
     bounded to `min(n, 16384)` probes with an O(1) fast fail when the table is full (the
     fiber is then *untracked*: slot = NoSlot, counted in `untracked_fibers`; it still
-    records, and its FiberEnd names it). A just-ended entry survives about n / creation
+    records, and its FiberEnd names it). An untracked fiber's context (no open-zone
+    stack) comes from a side pool of `max(64, n / 4)` contexts of 64 B allocated at
+    `init()` and never freed (`UntrackedCtx`, claimed the same way: next-fit, bounded,
+    O(1) fail), not from the `Fiber` object: a zone or a thread's context-stack frame
+    that outlives its `Fiber` then never touches freed memory, and the track comparison
+    protects a reused context as it does a reused table entry. With the side pool full
+    too, a new `Fiber` is inert (track 0, no context: `FiberScope` does not enter, fiber
+    zones are dropped), counted in `fibers_inert`. A just-ended entry survives about n / creation
     rate seconds (~1.3 s at the defaults) before reuse. Cost: full table 23 ns per
     create (was 320 ns), nearly full ~1.1-1.6 us (bounded).
   * Reading: `read_fiber_entry` is tri-state `Absent / Ok / Busy` (seqlock, 64 yields
@@ -1025,7 +1040,7 @@ exports so they never stall streaming.
     TrackDef re-sent before its TrackEnd; unknown NoSlot fibers are forgotten silently
     while untracked fibers are alive.
   * Memory: 64 B per fiber per tier holding qualifying data (80 B demoted), +4 B x
-    `max_fibers` fixed. Measured share of tier memory in a 3100 fibers/s workload:
+    `max_fibers` fixed (+68 B per side-pool context, `max(64, max_fibers / 4)`). Measured share of tier memory in a 3100 fibers/s workload:
     2-3% / 7% / 11-16% of tiers 0/1/2; a tiny-coroutine workload (4500/s, no inner
     zones): 5.5% / 19.6% (~24% of fiber data). Per-fiber cost: +6 ns without records,
     +35-50 ns with a FiberEnd. `max_fibers` now bounds only ALIVE fibers; the old
@@ -1048,7 +1063,8 @@ exports so they never stall streaming.
     (the thread's `t_lost` covers both, so TierCoverage does not claim that span); fibers
     living entirely within one snapshot window, and PROTOCOL 4 only says producers SHOULD
     (not MUST) send TrackEnd for them.
-* The `Fiber` object owns its own context (depth counter, open-zone stack).
+* The `Fiber` object owns a context (depth counter, open-zone stack) in library memory
+  that is never freed while the library lives (its table entry's, or a side-pool one).
   `SVKT_FIBER_ZONE(f, "read")` records on f's track using f's depth and never
   touches TLS — correct across any suspension and thread hop. Declare the Fiber as
   a local in the coroutine body (it lives in the coroutine frame).
@@ -1091,9 +1107,14 @@ exports so they never stall streaming.
 * `svkt::FiberScope` (manual enter/leave RAII) keeps the previous-context stack in
   TLS, asserts it is destroyed on the same thread, and must not span `co_await`.
   Its Fiber may be destroyed inside it (`~Fiber` leaves the fiber, or makes its frame
-  a zombie popped with the frame above): the scope then leaves only if the thread's
-  innermost frame is still its fiber's (compared by track id, `fiber_leave_scope`), so
-  an enclosing fiber stays entered.
+  a zombie popped with the frame above): the scope then leaves only if the thread still
+  holds a live frame of its fiber (compared by track id, `fiber_leave_to`), so an
+  enclosing fiber stays entered. The leave is by identity, not by position, for
+  `FiberScope` and for a `TracedPromise` suspension alike: frames above the fiber's own
+  (left behind by a fiber that cannot leave itself any more, see the rethrow case below)
+  are left first, each with its slice, nested in the fiber's own, and its owner
+  released; then the fiber's frame. The positional `fiber_leave()` stays for the C API
+  (`svkt_fiber_leave`) and explicit `fiber_enter` users.
 * Entering a fiber pushes a slice on the OS thread (depth = the thread's current
   depth; the thread depth counter is incremented while inside); leaving records
   `FiberSlice{fiber, depth, t_enter, t_leave}` on the thread track.
@@ -1262,8 +1283,14 @@ exports so they never stall streaming.
   entered on another thread is a usage error. `TracedPromise`: if
   `unhandled_exception()` rethrows, `final_suspend` is never evaluated; the fiber is
   left when the frame is destroyed (on the thread the exception escaped on), and the
-  lifetime zone ends at destruction. A coroutine destroyed while suspended likewise
-  ends its lifetime zone at destruction.
+  lifetime zone ends at destruction. If an enclosing `TracedPromise` suspends, or an
+  enclosing `FiberScope` ends, before that (a generator or task declared outside the
+  `try`, then a `co_await`), its leave by identity leaves the escaped fiber too, so the
+  thread does not keep running in either and the enclosing coroutine can be entered on
+  any thread again; the escaped frame's later destruction finds its fiber released.
+  What remains: between the `catch` and that leave, the enclosing code's events record
+  on the escaped fiber's track (the mixin has no hook in the resumer). A coroutine
+  destroyed while suspended likewise ends its lifetime zone at destruction.
   Because of the leave protocol, a `note_wake()` made by an executor *inside*
   `await_suspend` binds its flow point to the thread's current zone.
 * **Async zones** (`svkt::AsyncZone`, `SVKT_ASYNC_BEGIN(az, "group").name(name)`; asked for to
@@ -1330,13 +1357,21 @@ then a user builds their own: a DLL that links `svkt` and lists the `svkt_*` fun
 a `.def` file (the `EXPORTS` entries also pull `c_api.obj` out of `svkt.lib`;
 `WINDOWS_EXPORT_ALL_SYMBOLS` alone exports nothing from a static library), or on Linux a
 `.so` linking `svkt` built with `POSITION_INDEPENDENT_CODE` under `-Wl,--whole-archive`.
-`struct_size` lets `svkt_init` accept a smaller (older) `svkt_config`, but
-`svkt_config_init` writes `sizeof(svkt_config)` of the library's header, so a binding must
-use the struct layouts of the same header version. `svkt_stats` starts with a `struct_size`
+`struct_size` lets `svkt_init` accept a smaller (older) `svkt_config`: it copies that
+many bytes over the defaults. For that to hold, fields are only appended and the struct
+never ends in implicit tail padding (`reserved0` fills it now; `static_assert` in
+`c_api.cpp` and the C test, "end of the last member == sizeof", so it holds on 32-bit ABIs
+too): an appended field always starts at or after every older `sizeof`, never in bytes an
+older caller left as padding. A `struct_size` that does not reach `process_name` (0: never
+set) makes `svkt_init` fail rather than read past a smaller struct. Callers that fill the
+struct by hand zero it first. `svkt_config_init` writes `sizeof(svkt_config)` of the
+library's header, so a binding must use the struct layouts of the same header version.
+`svkt_stats` starts with a `struct_size`
 too, which the caller sets: `svkt_get_stats` writes at most that many bytes (nothing if it is
 0) and returns the number written in it, so a counter added later never overruns an older
 caller. `svkt_c_api_version()` returns the `SVKT_C_API_VERSION` the library was built with
-(3 since these two), for a binding that loads a library it was not compiled against. The
+(3 since these two, 4 since `reserved0`), for a binding that loads a library it was not
+compiled against. The
 library version is in `include/svkt/version.h` (`SVKT_VERSION_MAJOR` / `_MINOR` / `_PATCH`,
 `SVKT_VERSION_STRING`, `SVKT_VERSION` = major * 1000000 + minor * 1000 + patch), included by
 `svkt.hpp` and `svkt_c.h`; the `client_library` string of Hello and the Chrome export's

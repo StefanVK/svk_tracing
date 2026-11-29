@@ -175,7 +175,9 @@ const CoroSite* coro_site(const char* function, const char* file, uint32_t line)
 // The layout and the stores do not depend on NDEBUG (only the assert does), so translation units
 // compiled with and without NDEBUG can share this inline class.
 // The Fiber may be destroyed inside the scope (~Fiber leaves it): the scope then leaves nothing,
-// so an enclosing entered fiber stays entered.
+// so an enclosing entered fiber stays entered. The scope leaves its own fiber by identity: a fiber
+// still entered above it when it ends (a TracedPromise coroutine resumed inside the scope whose
+// exception escaped through a rethrowing unhandled_exception()) is left first.
 class FiberScope {
 public:
     explicit FiberScope(Fiber& fiber) noexcept
@@ -185,7 +187,7 @@ public:
     ~FiberScope() {
         assert(thread_ == std::this_thread::get_id() &&
                "svkt::FiberScope destroyed on another thread (spanned a co_await?)");
-        if (entered_) detail::fiber_leave_scope(track_);
+        if (entered_) detail::fiber_leave_to(track_);
     }
     FiberScope(const FiberScope&) = delete;
     FiberScope& operator=(const FiberScope&) = delete;
@@ -273,11 +275,14 @@ public:
         }
         if (entered_) svkt::detail::fiber_resumed(fiber_);
     }
-    // Leaves the fiber (records the FiberSlice, restores the thread's previous context).
+    // Leaves the fiber (records the FiberSlice, restores the thread's previous context). By identity
+    // (fiber_leave_to): a fiber left entered above this one (a coroutine resumed from here whose
+    // exception escaped through a rethrowing unhandled_exception(), its frame still alive) is left
+    // first, so this coroutine really leaves the thread and can be entered again elsewhere.
     void svkt_leave() noexcept {
         if (!entered_) return;
         entered_ = false;
-        svkt::detail::fiber_leave();
+        svkt::detail::fiber_leave_to(fiber_.track_id());
     }
     // At the final suspend point: ends the lifetime zone and leaves for good. A coroutine that
     // waits for this one (svkt_flow_await) gets a step of its flow in the lifetime zone first.
@@ -333,7 +338,10 @@ protected:
     // counts as suspended at its final point, but final_suspend() is never evaluated, so the
     // fiber may still be entered on the thread that ran it). The lifetime zone ends here, and
     // ~Fiber (member, destroyed right after) leaves the fiber if it is still entered on the
-    // calling thread. Destroying such a frame on another thread than the one the exception
+    // calling thread. Until then the escaped fiber stays entered on that thread: events of the
+    // code that caught the exception record on its track, up to the next leave of an enclosing
+    // FiberScope or TracedPromise there (its next suspension), which leaves the escaped fiber too
+    // (fiber_leave_to). Destroying such a frame on another thread than the one the exception
     // escaped on, while that thread has not left the fiber, cannot be repaired: do not.
     ~TracedPromiseBase() { end_life(); }
     TracedPromiseBase(const TracedPromiseBase&) = delete;

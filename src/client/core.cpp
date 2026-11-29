@@ -1387,9 +1387,13 @@ SVKT_NOINLINE uint32_t loc_id_slow(const SourceLoc& loc) noexcept {
     // register under the loc-table mutex (double-checked)
     Global* g = G();
     if (!g) return 0;
-    std::lock_guard<std::mutex> lk(g->locs.mu);
+    // A recording signal handler that interrupted this thread's own registration: the mutex is not
+    // recursive. Not cached in loc.id, so a later ordinary use registers the site.
+    if (tl_loc_reg) return g->reentrant_loc;
+    LocTableLock lk(g->locs);
     id = loc.id.load(std::memory_order_relaxed);
     if (id) return id;
+    if (void (*hook)() = g_loc_reg_test_hook.load(std::memory_order_acquire)) hook();
     id =
         register_loc_nolock(*g, loc.name, loc.function, loc.file, loc.line, loc.color, static_cast<uint8_t>(loc.level));
     loc.id.store(id, std::memory_order_release);
@@ -1690,7 +1694,7 @@ static_assert((proto::flags::SeverityMask & ~rec::kWireFlagMask) == 0);
 // ---------------------------------------------------------------------------------------
 // Fibers
 // ---------------------------------------------------------------------------------------
-static_assert(sizeof(Context) <= 64, "Fiber::fallback_ too small for Context");
+static_assert(sizeof(UntrackedCtx) == 64, "an untracked fiber's context is one cache line");
 
 SVKT_NOINLINE void fiber_saw_slow(Context* c, uint8_t bit) noexcept {
     c->levels_seen.fetch_or(bit, std::memory_order_relaxed);
@@ -1834,7 +1838,8 @@ Fiber::Fiber(std::string_view name, uint64_t parent_track, FiberKind kind) noexc
 // creation order and an ended entry keeps its metadata for about max_fibers / creation rate. At most
 // kFiberClaimScan consecutive states are scanned (dense array: 16 per cache line), and none when
 // every entry is alive: bounded work on the creating thread. Without a free entry the fiber is
-// untracked (track slot kFiberNoSlot, private context without open-zone tracking).
+// untracked (track slot kFiberNoSlot, a side-pool context without open-zone tracking), or inert when
+// the side pool is full too.
 void Fiber::create(std::string_view name, uint64_t parent_track, FiberKind kind) noexcept {
     Global* g = G();
     if (!g || g_gate.load(std::memory_order_relaxed) == 0xFF) return;  // inert
@@ -1886,13 +1891,30 @@ void Fiber::create(std::string_view name, uint64_t parent_track, FiberKind kind)
             return;
         }
     }
-    // No free entry: private context without open-zone tracking, fallback name while alive.
-    track_ = id_bits | kFiberNoSlot;
-    Context* c = new (fallback_) Context();
-    c->kind = CtxKind::Fiber;
-    c->track.store(track_, std::memory_order_relaxed);
-    ctx_ = c;
-    g->untracked_fibers.fetch_add(1, std::memory_order_relaxed);
+    // No free entry: a context of the untracked side pool (no open-zone tracking, fallback name while
+    // alive), claimed like a table entry (next-fit, bounded scan, O(1) fail when every one is in use).
+    // Never memory inside this object: zones and context-stack frames may outlive it (UntrackedCtx).
+    const uint32_t cap = g->untracked_cap;
+    if (g->untracked_fibers.load(std::memory_order_relaxed) < cap) {
+        const uint32_t scan = std::min(cap, kFiberClaimScan);
+        uint32_t idx = static_cast<uint32_t>(g->untracked_cursor.fetch_add(1, std::memory_order_relaxed) % cap);
+        for (uint32_t i = 0; i < scan; ++i, idx = idx + 1 == cap ? 0 : idx + 1) {
+            std::atomic<uint32_t>& state = g->untracked_state[idx];
+            uint32_t st = state.load(std::memory_order_relaxed);
+            if (st != FiberFree) continue;
+            if (!state.compare_exchange_strong(st, FiberClaiming, std::memory_order_acq_rel)) continue;
+            track_ = id_bits | kFiberNoSlot;
+            Context* c = &g->untracked[idx].ctx;
+            ctx_reset(c, track_);  // (a stale zone of its previous fiber compares the track)
+            state.store(FiberAlive, std::memory_order_release);
+            ctx_ = c;
+            g->untracked_fibers.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+    // Table and side pool full: inert (track 0, no context; FiberScope does not enter, fiber zones are
+    // dropped, as before init()).
+    g->fibers_inert.fetch_add(1, std::memory_order_relaxed);
 }
 
 Fiber::~Fiber() {
@@ -1919,6 +1941,9 @@ Fiber::~Fiber() {
         g->fiber_state[entry_].store(FiberEnded, std::memory_order_release);
         g->alive_fibers.fetch_sub(1, std::memory_order_relaxed);
     } else {
+        // A context of the untracked side pool: free for reuse (after the FiberEnd above read it).
+        const size_t idx = static_cast<size_t>(reinterpret_cast<UntrackedCtx*>(ctx_) - g->untracked);
+        if (idx < g->untracked_cap) g->untracked_state[idx].store(FiberFree, std::memory_order_release);
         g->untracked_fibers.fetch_sub(1, std::memory_order_relaxed);
     }
     ctx_ = nullptr;
@@ -1993,16 +2018,24 @@ void fiber_leave() noexcept {
     }
 }
 
-// FiberScope's leave: only if the innermost frame is still the scope's fiber. A Fiber destroyed
-// while entered (inside its scope) was already left by ~Fiber (fiber_destroyed: an ordinary leave,
-// or a zombie popped with the frame above it), and the top frame then belongs to an enclosing
-// fiber that must stay entered. Compared by track: a table Context is reused by later fibers.
-void fiber_leave_scope(uint64_t fiber_track) noexcept {
+// The leave of FiberScope and TracedPromise: by identity, not by position. Frames above the fiber's
+// own were left behind by fibers that can no longer leave themselves (a coroutine whose exception
+// escaped through a rethrowing unhandled_exception() stays entered until its frame is destroyed):
+// they are left first, each with its slice (nested in this one) and its ownership released, so the
+// thread never keeps running in them and this fiber's frame is really popped (its owner released).
+// No live frame of the fiber: nothing to do. A Fiber destroyed while entered (inside its scope) was
+// already left by ~Fiber (fiber_destroyed: an ordinary leave, or a zombie popped with the frame above
+// it), and the frames then belong to enclosing fibers that must stay entered. Compared by track (a
+// table Context is reused by later fibers); zombie frames (fiber == nullptr) never match.
+void fiber_leave_to(uint64_t fiber_track) noexcept {
     ThreadSlot* t = tls.slot;
-    if (!t || t->ctx_sp == 0) return;
-    const ThreadSlot::CtxFrame& f = t->ctx_stack[t->ctx_sp - 1];
-    if (f.fiber == nullptr || f.fiber_track != fiber_track) return;
-    fiber_leave();
+    if (!t) return;
+    uint32_t i = t->ctx_sp;
+    while (i > 0 && (t->ctx_stack[i - 1].fiber == nullptr || t->ctx_stack[i - 1].fiber_track != fiber_track)) --i;
+    if (i == 0) return;
+    // Bounded (at most kCtxStackDepth frames): each fiber_leave() pops the top frame (and zombies
+    // directly below it), until the fiber's own frame at i - 1 is gone too.
+    while (t->ctx_sp >= i) fiber_leave();
 }
 
 void fiber_destroyed(Context* c) noexcept {
@@ -2115,7 +2148,8 @@ uint32_t register_loc(const char* name, const char* function, const char* file, 
                       uint8_t level) noexcept {
     Global* g = G();
     if (!g) return 0;
-    std::lock_guard<std::mutex> lk(g->locs.mu);
+    if (tl_loc_reg) return g->reentrant_loc;  // from a signal handler inside a registration (loc_id_slow)
+    LocTableLock lk(g->locs);
     return register_loc_nolock(*g, name, function, file, line, color, level);
 }
 
@@ -2404,6 +2438,8 @@ void free_global(Global* g) noexcept {
     delete[] g->grave;
     delete[] g->fibers;
     delete[] g->fiber_state;
+    delete[] g->untracked;
+    delete[] g->untracked_state;
     delete[] g->locs.entries;
     delete[] g->locs.arena;
     delete g;
@@ -2462,10 +2498,12 @@ uint8_t gate_for(const Global& g, Level l) { return std::max<uint8_t>(static_cas
 std::atomic<bool> g_forked_child{false};
 
 #if !defined(_WIN32)
-// Lock order: init mutex, tier mutexes (increasing), loc table, service mutex, metrics mutex, clock
-// log, pool.
+// Lock order: init mutex, application system info, tier mutexes (increasing), loc table, service mutex,
+// metrics mutex, clock log, pool. (AppInfo::mu guards only vector work: nothing holds it while taking
+// another library lock, and set_system_info() / save() in the child take it again.)
 void atfork_prepare() noexcept {
     init_mutex().lock();
+    app_info().mu.lock();
     Global* g = G();
     if (!g) return;
     for (uint32_t k = 0; k < g->ntiers; ++k) g->tiers[k].mu.lock();
@@ -2485,6 +2523,7 @@ void atfork_release() noexcept {
         g->locs.mu.unlock();
         for (uint32_t k = g->ntiers; k-- > 0;) g->tiers[k].mu.unlock();
     }
+    app_info().mu.unlock();
     init_mutex().unlock();
 }
 void atfork_parent() noexcept { atfork_release(); }
@@ -2678,6 +2717,14 @@ bool init(const Config& cfg_in) {
             e.ctx.open = e.open;
             e.ctx.open_cap = kOpenStackDepth;
         }
+        // Side pool of the untracked fibers' contexts (UntrackedCtx; no open-zone stacks).
+        g->untracked_cap = std::max(kUntrackedMin, g->max_fibers / 4);
+        g->untracked = new UntrackedCtx[g->untracked_cap];
+        g->untracked_state = new std::atomic<uint32_t>[g->untracked_cap];
+        for (uint32_t i = 0; i < g->untracked_cap; ++i) {
+            g->untracked_state[i].store(FiberFree, std::memory_order_relaxed);
+            g->untracked[i].ctx.kind = CtxKind::Fiber;
+        }
 
         g->locs.cap = 32768;
         g->locs.entries = new LocEntry[g->locs.cap];
@@ -2719,11 +2766,13 @@ bool init(const Config& cfg_in) {
     os::install_thread_exit_hook(&on_thread_exit);
     g_global.store(g, std::memory_order_release);
     g->overflow_loc = register_loc("<svkt: source location table full>", "", "", 0, 0, 0);
+    g->reentrant_loc = register_loc("<svkt: site first used in a signal handler>", "", "", 0, 0, 0);
     static bool atexit_registered = false;
     if (!atexit_registered) {
         atexit_registered = true;
         std::atexit(&at_exit_handler);
 #if !defined(_WIN32)
+        (void)app_info();  // created here, not inside atfork_prepare (which locks its mutex)
         pthread_atfork(&atfork_prepare, &atfork_parent, &atfork_child);
 #endif
     }

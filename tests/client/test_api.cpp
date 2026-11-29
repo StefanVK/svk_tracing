@@ -1235,7 +1235,7 @@ TEST_CASE("a fiber destroyed while entered on this thread is left (innermost, be
         CHECK(svkt::detail::current_track() == main_track);
     }
     {
-        // Fiber table full: the fiber's context lives inside the Fiber object itself.
+        // Fiber table full: an untracked fiber, its context from the side pool (never freed).
         svkt::detail::Global& g = *svkt::detail::G();
         auto in_table = [&](const svkt::Fiber& f) {
             const auto* c = reinterpret_cast<const unsigned char*>(f.context());
@@ -1251,7 +1251,7 @@ TEST_CASE("a fiber destroyed while entered on this thread is left (innermost, be
         }
         REQUIRE(fb);
         REQUIRE(svkt::detail::fiber_enter(*fb));
-        fb.reset();  // its memory (and the context in it) is gone
+        fb.reset();  // its memory is gone (the context it used is free for reuse)
         CHECK(svkt::detail::current_track() == main_track);
     }
     {
@@ -1525,6 +1525,51 @@ TEST_CASE("fork() while other threads hold library locks: the child never hangs,
     check_clean(f);
     CHECK(zones_named(f, "parent after forks").size() == 1);
     CHECK(zones_named(f, "in child").empty());
+}
+
+TEST_CASE("fork() while another thread holds the system-info lock: the child's set_system_info never hangs") {
+    ensure_init();
+    std::atomic<bool> stop{false};
+    // Long values: every change allocates under the lock and keeps it a while.
+    const std::string a(4096, 'a'), b(4096, 'b');
+    REQUIRE(svkt::set_system_info("fork_key", a));
+    std::thread setter([&] {
+        for (uint64_t i = 0; !stop.load(std::memory_order_relaxed); ++i)
+            svkt::set_system_info("fork_key", i & 1 ? a : b);
+    });
+    std::thread reader([&] {  // what the server thread and saves do: copy the entries under the lock
+        while (!stop.load(std::memory_order_relaxed)) (void)svkt::detail::system_info_entries(*svkt::detail::G());
+    });
+    int hung = 0, bad = 0;
+    for (int k = 0; k < 40 && hung == 0; ++k) {
+        std::this_thread::sleep_for(std::chrono::microseconds(300));
+        const pid_t pid = fork();
+        if (pid == 0) {
+            signal(SIGALRM, SIG_DFL);
+            alarm(5);  // a hang shows up as SIGALRM
+            // the two paths that take the lock: an application call, and the copy a save or a
+            // consumer's SystemInfo message makes (system_info_entries)
+            const bool set = svkt::set_system_info("child_role", "worker");
+            bool has_key = false, has_role = false;
+            for (const auto& e : svkt::detail::system_info_entries(*svkt::detail::G())) {
+                has_key = has_key || e.first == "fork_key";
+                has_role = has_role || e.first == "child_role";
+            }
+            _exit(set && has_key && has_role ? 0 : 3);
+        }
+        REQUIRE(pid > 0);
+        int status = 0;
+        const pid_t r = waitpid(pid, &status, 0);
+        REQUIRE(r == pid);
+        if (WIFSIGNALED(status)) ++hung;
+        else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) ++bad;
+    }
+    stop = true;
+    setter.join();
+    reader.join();
+    CHECK(hung == 0);
+    CHECK(bad == 0);
+    svkt::set_system_info("fork_key", "");
 }
 #endif
 

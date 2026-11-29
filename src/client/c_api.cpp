@@ -25,6 +25,9 @@ static_assert(sizeof(CZone) <= sizeof(svkt_zone_ctx), "svkt_zone_ctx too small")
 static_assert(alignof(CZone) <= alignof(svkt_zone_ctx), "svkt_zone_ctx alignment");
 static_assert(sizeof(Payload) <= sizeof(svkt_args), "svkt_args too small");
 static_assert(alignof(Payload) <= alignof(svkt_args), "svkt_args alignment");
+// svkt_config ends without tail padding (versioning rule in svkt_c.h): its last member ends at sizeof.
+static_assert(sizeof(svkt_config) == offsetof(svkt_config, reserved0) + sizeof(uint32_t),
+              "svkt_config must not end in implicit padding: append a reserved field");
 
 inline CZone* zc(svkt_zone_ctx* z) noexcept { return reinterpret_cast<CZone*>(z); }
 inline const CZone* zc(const svkt_zone_ctx* z) noexcept { return reinterpret_cast<const CZone*>(z); }
@@ -96,16 +99,20 @@ void svkt_config_init(svkt_config* c) {
     c->metrics_important_ms = d.metrics_important_ms;
     c->discovery_multicast = d.discovery_multicast ? 1 : 0;
     c->max_consumers = d.max_consumers;
+    c->reserved0 = 0;
 }
 
 int svkt_init(const svkt_config* in) {
     try {
         if (!in) return svkt::init(Config{}) ? 1 : 0;
         // Forward compatibility: a caller compiled against an older (smaller) struct gets
-        // defaults for the fields it does not know.
+        // defaults for the fields it does not know (the struct has no tail padding, svkt_c.h). A
+        // struct_size that does not even cover process_name (0: never set) is refused: the struct
+        // behind it may be smaller than ours.
+        if (in->struct_size < offsetof(svkt_config, process_name)) return 0;
         svkt_config c;
         svkt_config_init(&c);
-        const size_t n = std::min<size_t>(in->struct_size ? in->struct_size : sizeof c, sizeof c);
+        const size_t n = std::min<size_t>(in->struct_size, sizeof c);
         std::memcpy(&c, in, n);
         Config cfg;
         if (c.process_name) cfg.process_name = c.process_name;

@@ -25,6 +25,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <random>
 #include <set>
@@ -939,6 +940,112 @@ TEST_CASE("fiber table claim: long-lived fibers never push others out of the tab
     MESSAGE("nearly full table (n-1 alive): create p99 " << best << " ns (best of 3 rounds)");
     SVKT_PERF_CHECK(best < 20000.0);
     first_untracked.reset();
+    fill.clear();
+    CHECK(g.untracked_fibers.load() == 0);
+}
+
+TEST_CASE("untracked fibers: contexts in library memory; zones that outlive the Fiber; side pool full = inert") {
+    ensure_init();
+    sd::Global& g = *sd::G();
+    REQUIRE(g.untracked_cap == std::max(sd::kUntrackedMin, kMaxFibers / 4));
+    REQUIRE(g.untracked_fibers.load() == 0);
+    std::vector<std::unique_ptr<svkt::Fiber>> fill;
+    while (fill.size() < kMaxFibers) {
+        fill.push_back(std::make_unique<svkt::Fiber>("filler"));
+        REQUIRE(sd::fiber_track_slot(fill.back()->track_id()) != sd::kFiberNoSlot);
+    }
+    auto in_pool = [&](const sd::Context* c) {
+        const auto* p = reinterpret_cast<const unsigned char*>(c);
+        const auto* lo = reinterpret_cast<const unsigned char*>(g.untracked);
+        return c && p >= lo && p < reinterpret_cast<const unsigned char*>(g.untracked + g.untracked_cap);
+    };
+    // An untracked Fiber placed in a buffer of ours: whatever happens after ~Fiber, the buffer is not written.
+    alignas(svkt::Fiber) unsigned char buf[sizeof(svkt::Fiber)];
+    unsigned char after_dtor[sizeof buf];
+    for (int mode = 0; mode < 2; ++mode) {
+        CAPTURE(mode);
+        auto* f = new (buf) svkt::Fiber("untracked in a buffer");
+        REQUIRE(sd::fiber_track_slot(f->track_id()) == sd::kFiberNoSlot);
+        CHECK(in_pool(f->context()));
+        CHECK(g.untracked_fibers.load() == 1);
+        sd::ZoneState z;
+        if (mode == 0) {
+            // ordinary zone inside a FiberScope, the Fiber destroyed inside the scope (coro.hpp allows it)
+            svkt::FiberScope s(*f);
+            REQUIRE(s.entered());
+            sd::zone_begin(z, g_lv[0]);  // Detail: its end would note the level in the fiber's context
+            REQUIRE(z.ctx == f->context());
+            f->~Fiber();
+            std::memcpy(after_dtor, buf, sizeof buf);
+            sd::zone_end(z);
+        } else {
+            // explicit fiber zone (SVKT_FIBER_ZONE / svkt_fiber_zone_begin) ended after its fiber
+            sd::zone_begin_fiber(z, g_lv[1], *f);
+            REQUIRE(z.ctx == f->context());
+            f->~Fiber();
+            std::memcpy(after_dtor, buf, sizeof buf);
+            sd::zone_end(z);  // would store the depth into the fiber's context
+        }
+        CHECK(std::memcmp(after_dtor, buf, sizeof buf) == 0);
+        CHECK(g.untracked_fibers.load() == 0);
+    }
+    {
+        // explicit fiber zones on a live untracked fiber that is not entered: depth 0, 1, back to 0
+        svkt::Fiber u("untracked, not entered");
+        REQUIRE(sd::fiber_track_slot(u.track_id()) == sd::kFiberNoSlot);
+        sd::ZoneState a, b, c;
+        sd::zone_begin_fiber(a, g_lv[1], u);
+        sd::zone_begin_fiber(b, g_lv[1], u);
+        CHECK(a.depth == 0);
+        CHECK(b.depth == 1);
+        sd::zone_end(b);
+        sd::zone_end(a);
+        sd::zone_begin_fiber(c, g_lv[1], u);
+        CHECK(c.depth == 0);
+        sd::zone_end(c);
+        CHECK(u.context()->depth.load() == 0);
+    }
+    {
+        // A zone that ends after its untracked fiber's context was reused never marks the new fiber.
+        auto old_fiber = std::make_unique<svkt::Fiber>("untracked old");
+        sd::ZoneState z;
+        sd::zone_begin_fiber(z, g_lv[3], *old_fiber);
+        sd::Context* const ctx = old_fiber->context();
+        old_fiber.reset();
+        std::unique_ptr<svkt::Fiber> reuser;
+        for (uint32_t i = 0; i < 4 * g.untracked_cap && !reuser; ++i) {
+            auto f = std::make_unique<svkt::Fiber>("untracked new");
+            if (f->context() == ctx) reuser = std::move(f);
+        }
+        REQUIRE(reuser);
+        CHECK(reuser->context()->levels_seen.load() == 0);
+        sd::zone_end(z);
+        CHECK(reuser->context()->levels_seen.load() == 0);
+        CHECK(reuser->context()->depth.load() == 0);
+    }
+    {
+        // Side pool full too: further fibers are inert (counted), and one becomes free again at ~Fiber.
+        std::vector<std::unique_ptr<svkt::Fiber>> untracked;
+        while (untracked.size() < g.untracked_cap) {
+            untracked.push_back(std::make_unique<svkt::Fiber>("untracked"));
+            REQUIRE(in_pool(untracked.back()->context()));
+        }
+        CHECK(g.untracked_fibers.load() == g.untracked_cap);
+        const uint64_t inert0 = g.fibers_inert.load();
+        {
+            svkt::Fiber inert("inert");
+            CHECK(inert.context() == nullptr);
+            CHECK(inert.track_id() == 0);
+            CHECK(g.fibers_inert.load() == inert0 + 1);
+            svkt::FiberScope s(inert);
+            CHECK_FALSE(s.entered());
+            SVKT_FIBER_ZONE(inert, "fm_inert_zone");  // dropped
+        }
+        untracked.pop_back();
+        svkt::Fiber again("untracked again");
+        CHECK(in_pool(again.context()));
+        CHECK(g.fibers_inert.load() == inert0 + 1);
+    }
     fill.clear();
     CHECK(g.untracked_fibers.load() == 0);
 }

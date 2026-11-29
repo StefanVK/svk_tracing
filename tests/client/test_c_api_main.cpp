@@ -2,6 +2,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
+#include "core.hpp"
 #include "json_check.hpp"
 #include "test_common.hpp"
 
@@ -17,6 +18,21 @@ namespace proto = svkt::proto;
 
 TEST_CASE("C API: init, locations, zones with args/flows, events, fibers, save/export") {
     REQUIRE(svkt_c_scenario_init() == 1);
+    {
+        // svkt_c_scenario_init() passed an older, smaller svkt_config with garbage behind it: the fields it
+        // declares are taken, the ones appended since get their defaults.
+        const svkt::detail::Global* g = svkt::detail::G();
+        REQUIRE(g);
+        const svkt::Config d;
+        CHECK(g->cfg.process_name == "svkt_c_test");
+        CHECK(g->max_threads == 16);
+        CHECK(g->max_fibers == 64);
+        CHECK_FALSE(g->cfg.enable_server);
+        CHECK(g->cfg.metrics_interval_ms == d.metrics_interval_ms);
+        CHECK(g->cfg.metrics_important_ms == d.metrics_important_ms);
+        CHECK(g->cfg.discovery_multicast == d.discovery_multicast);
+        CHECK(g->cfg.max_consumers == d.max_consumers);
+    }
     const std::string path = temp_path("c_api.svkt");
     const std::string json_path = temp_path("c_api.json");
     uint64_t fiber_track = 0, flow = 0;

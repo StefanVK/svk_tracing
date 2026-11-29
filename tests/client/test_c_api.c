@@ -3,10 +3,19 @@
 
 #include <string.h>
 
+/* svkt_config ends without implicit tail padding (versioning rule in svkt_c.h), checked by the C compiler too
+ * (C99 has no _Static_assert: a negative array size fails the build). */
+typedef char svkt_config_has_no_tail_padding[sizeof(svkt_config) == offsetof(svkt_config, reserved0) + sizeof(uint32_t)
+                                                 ? 1
+                                                 : -1];
+
+/* The size of the layout before metrics_interval_ms was appended: a caller built against it. */
+#define SVKT_C_OLDER_CONFIG_SIZE offsetof(svkt_config, metrics_interval_ms)
+
 int svkt_c_scenario_init(void) {
-    svkt_config cfg;
+    svkt_config cfg, older;
     svkt_config_init(&cfg);
-    if (cfg.struct_size != sizeof(svkt_config)) return 0;
+    if (cfg.struct_size != sizeof(svkt_config) || cfg.reserved0 != 0) return 0;
     if (cfg.tier_count < 1 || cfg.port != 47474) return 0;
     /* defaults keep a producer off the network: loopback listener (NULL), no multicast */
     if (cfg.bind_address != NULL || !cfg.enable_discovery || cfg.discovery_multicast) return 0;
@@ -22,7 +31,21 @@ int svkt_c_scenario_init(void) {
     cfg.tiers[1].min_level = SVKT_LEVEL_IMPORTANT;
     cfg.max_threads = 16;
     cfg.max_fibers = 64;
-    return svkt_init(&cfg);
+
+    /* struct_size never set (0) or too small to reach process_name: refused, nothing initialized */
+    memcpy(&older, &cfg, sizeof older);
+    older.struct_size = 0;
+    if (svkt_init(&older) || svkt_is_active()) return 0;
+    older.struct_size = 4;
+    if (svkt_init(&older) || svkt_is_active()) return 0;
+
+    /* A caller built against an older, smaller layout: the bytes after its struct_size are garbage (0xAB), and
+     * the fields appended since (metrics_*, discovery_multicast, max_consumers, reserved0) get their defaults
+     * (checked by test_c_api_main.cpp in the library's effective configuration). */
+    memset(&older, 0xAB, sizeof older);
+    memcpy(&older, &cfg, SVKT_C_OLDER_CONFIG_SIZE);
+    older.struct_size = (uint32_t)SVKT_C_OLDER_CONFIG_SIZE;
+    return svkt_init(&older);
 }
 
 /* svkt_get_stats() writes only the struct_size bytes the caller declares (forward compatibility, as svkt_config). */
@@ -61,7 +84,7 @@ static int svkt_c_scenario_stats_sizes(void) {
 #endif
 static int svkt_c_scenario_versions(void) {
     static const char version[] = SVKT_VERSION_STRING;
-    return svkt_c_api_version() == SVKT_C_API_VERSION && SVKT_C_API_VERSION >= 3 && sizeof version >= 6;
+    return svkt_c_api_version() == SVKT_C_API_VERSION && SVKT_C_API_VERSION >= 4 && sizeof version >= 6;
 }
 
 /* Records a known set of events; returns 1 on success. *out_fiber_track and *out_flow receive the

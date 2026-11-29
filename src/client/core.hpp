@@ -570,6 +570,19 @@ struct alignas(64) FiberEntry {
     OpenEntry open[kOpenStackDepth];
 };
 
+// Context of an untracked fiber (no table entry: every entry alive), taken from a side pool that is
+// allocated at init() and never freed while the library state lives, like the table: a zone, a
+// context-stack frame or a stale pointer that outlives its Fiber never points into freed memory (the
+// track comparison of end_common() / fiber_leave_scope() protects a reused one). No open-zone stack.
+// One cache line each: SVKT_FIBER_ZONE may write two of them from different threads at once. Claimed by
+// CAS on Global::untracked_state (FiberFree -> FiberClaiming -> FiberAlive, back to FiberFree at ~Fiber).
+struct alignas(64) UntrackedCtx {
+    Context ctx;
+};
+// Size of the side pool: max_fibers / 4, at least this many. A Fiber created while both the table and
+// the pool are full is inert (records nothing, counted in Global::fibers_inert).
+inline constexpr uint32_t kUntrackedMin = 64;
+
 // ---------------------------------------------------------------------------------------
 // Source locations
 // ---------------------------------------------------------------------------------------
@@ -698,13 +711,23 @@ struct Global {
     // roughly creation order, an ended entry survives about max_fibers / creation rate.
     std::atomic<uint64_t> fiber_cursor{0};
     std::atomic<uint32_t> alive_fibers{0};
-    // Fibers alive without a table entry (track slot kFiberNoSlot): +1 at create, -1 at ~Fiber.
+    // Fibers alive without a table entry (track slot kFiberNoSlot): +1 at create, -1 at ~Fiber. Each holds
+    // one context of the side pool below.
     std::atomic<uint32_t> untracked_fibers{0};
+    UntrackedCtx* untracked = nullptr;                 // [untracked_cap] side pool (see UntrackedCtx)
+    std::atomic<uint32_t>* untracked_state = nullptr;  // [untracked_cap] FiberFree / FiberClaiming / FiberAlive
+    uint32_t untracked_cap = 0;
+    std::atomic<uint64_t> untracked_cursor{0};  // next-fit position of side-pool claims
+    // Fibers created while the table and the side pool were both full: inert (no track, nothing recorded).
+    std::atomic<uint64_t> fibers_inert{0};
     // FiberEnd records that could not be written (no thread slot, no chunk, reentrancy).
     std::atomic<uint64_t> fiber_meta_lost{0};
 
     LocTable locs;
     uint32_t overflow_loc = 0;
+    // Location of an event whose site was used for the first time by a recording signal handler that
+    // interrupted a location registration on its own thread (LocTableLock): not cached in the site.
+    uint32_t reentrant_loc = 0;
 
     // global counters (slow paths)
     std::atomic<uint64_t> events_demoted{0};
@@ -887,6 +910,31 @@ uint32_t register_loc(const char* name, const char* function, const char* file, 
 uint32_t register_loc_nolock(Global& g, const char* name, const char* function, const char* file, uint32_t line,
                              uint32_t color, uint8_t level) noexcept;
 bool get_loc(const Global& g, uint32_t id, LocEntry& out) noexcept;
+// Set while the calling thread holds LocTable::mu through LocTableLock (DESIGN 1.3 "Reentrancy"). A
+// recording signal handler that interrupts the registration and needs a location itself must not lock
+// the non-recursive mutex again: it records under Global::reentrant_loc instead. Trivial (thread_local
+// rule, DESIGN 1.2).
+inline thread_local uint8_t tl_loc_reg = 0;
+// LocTable::mu for the location registrations (loc_id_slow, register_loc, coro_site): flags the thread
+// (tl_loc_reg) around the lock. Callers check tl_loc_reg first and never nest it.
+class LocTableLock {
+public:
+    explicit LocTableLock(LocTable& t) : mu_(t.mu) {
+        tl_loc_reg = 1;
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+        mu_.lock();
+    }
+    ~LocTableLock() {
+        mu_.unlock();
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+        tl_loc_reg = 0;
+    }
+    LocTableLock(const LocTableLock&) = delete;
+    LocTableLock& operator=(const LocTableLock&) = delete;
+
+private:
+    std::mutex& mu_;
+};
 
 // ---- misc ----
 uint64_t now() noexcept;
@@ -945,6 +993,8 @@ void reset_slow_path_stats() noexcept;
 inline std::atomic<void (*)(uint64_t src, uint64_t seq, int kind)> g_loss_test_hook{nullptr};
 // close_writing(): between the closed-list push and the unpublish of ThreadSlot::chunk.
 inline std::atomic<void (*)(uint32_t idx)> g_close_test_hook{nullptr};
+// loc_id_slow(): while it holds LocTable::mu, before it registers the site.
+inline std::atomic<void (*)()> g_loc_reg_test_hook{nullptr};
 // A recycler right after taking a chunk whose bookkeeping runs outside the pool lock (registered
 // in Global::pending), before that bookkeeping.
 inline std::atomic<void (*)(uint32_t idx)> g_recycle_test_hook{nullptr};

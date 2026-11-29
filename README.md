@@ -331,6 +331,7 @@ object it traces:
 ```cpp
 #include <svkt/svkt.hpp>   // svkt::AsyncZone, SVKT_ASYNC_BEGIN
 #include <svkt/coro.hpp>   // svkt::FiberScope
+#include <optional>
 
 struct Command { std::string name; uint64_t id; svkt::AsyncZone trace; /* ... */ };
 
@@ -338,7 +339,12 @@ struct Command { std::string name; uint64_t id; svkt::AsyncZone trace; /* ... */
 SVKT_ASYNC_BEGIN(cmd.trace, "Commands").name(cmd.name).arg("id", cmd.id);
 
 // optional, while a thread works on it: that thread's zones go onto the command's row
-if (svkt::Fiber* f = cmd.trace.fiber()) { svkt::FiberScope s(*f); execute(cmd); }
+// (fiber() is null while tracing is off or the zone is filtered out: execute() runs either way)
+{
+    std::optional<svkt::FiberScope> s;
+    if (svkt::Fiber* f = cmd.trace.fiber()) s.emplace(*f);
+    execute(cmd);
+}
 
 // when it is done, on any thread (destroying the Command does the same)
 cmd.trace.end();

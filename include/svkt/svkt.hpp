@@ -92,8 +92,10 @@ struct Config {
     uint32_t reserve_chunks = 16;         // background service keeps this many free chunks
     uint32_t max_threads = 1024;          // fixed-size thread metadata table
     // Fixed-size table of ALIVE fibers' metadata (at most 2^22 - 2 entries; ~1.2 KiB each): bounds the
-    // fibers that have a name and open-zone tracking while alive (more alive fibers get a fallback name
-    // until they end). An ended fiber's metadata is kept in trace memory with its data (DESIGN 1.8).
+    // fibers that have a name and open-zone tracking while alive (up to max_fibers / 4 more alive fibers,
+    // at least 64, still record, under a fallback name until they end; a Fiber created beyond that is
+    // inert and records nothing). An ended fiber's metadata is kept in trace memory with its data
+    // (DESIGN 1.8).
     uint32_t max_fibers = 4096;
     // VirtualLock / mlock the chunk pool (stats().memory_locked tells whether it worked). Windows:
     // the process minimum working set is raised by the pool size, and a soft maximum too; a hard
@@ -383,9 +385,13 @@ void flow(const SourceLoc& loc, uint8_t phase, uint64_t flow_id) noexcept;
 // track and restores the previous context.
 bool fiber_enter(Fiber& fiber) noexcept;
 void fiber_leave() noexcept;
-// fiber_leave() only if the calling thread's innermost entered fiber has track fiber_track (used by
-// FiberScope: a Fiber destroyed inside its scope has been left already by ~Fiber).
-void fiber_leave_scope(uint64_t fiber_track) noexcept;
+// Leave by identity (used by FiberScope and TracedPromise): if the calling thread holds an entered
+// frame of the fiber with track fiber_track, leaves every frame above it first (fibers left entered
+// above it, e.g. a coroutine whose exception escaped through a rethrowing unhandled_exception(): their
+// slices are recorded and their ownership released), then that frame. Does nothing if the thread holds
+// no such frame (a Fiber destroyed inside its scope was left already by ~Fiber). fiber_leave() is the
+// positional leave of the innermost frame, whatever fiber it belongs to.
+void fiber_leave_to(uint64_t fiber_track) noexcept;
 // Track id of the calling thread's current context (thread or entered fiber); 0 if unknown.
 uint64_t current_track() noexcept;
 
@@ -417,10 +423,11 @@ public:
 
 private:
     void create(std::string_view name, uint64_t parent_track, FiberKind kind) noexcept;
+    // In library memory that is never freed while the library lives (a fiber-table entry, or a context of
+    // the untracked side pool when the table is full), never inside this object: a zone or a thread that
+    // still refers to it after ~Fiber never touches freed memory.
     detail::Context* ctx_ = nullptr;
     uint64_t track_ = 0;
-    // Fallback context (no open-zone stack) used when the fiber table is full.
-    alignas(8) unsigned char fallback_[64];
     uint32_t entry_ = 0xFFFFFFFFu;
 };
 

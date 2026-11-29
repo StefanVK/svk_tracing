@@ -46,8 +46,9 @@ extern "C" {
 #endif
 
 /* 2: severities (svkt_instant_sev, svkt_message_sev, svkt_zone_severity)
- * 3: svkt_stats.struct_size (set by the caller), svkt_c_api_version() */
-#define SVKT_C_API_VERSION 3
+ * 3: svkt_stats.struct_size (set by the caller), svkt_c_api_version()
+ * 4: svkt_config.reserved0 (no tail padding), svkt_init() fails for struct_size 0 */
+#define SVKT_C_API_VERSION 4
 
 #define SVKT_LEVEL_DETAIL 0
 #define SVKT_LEVEL_NORMAL 1
@@ -72,7 +73,15 @@ typedef struct svkt_tier_config {
     uint8_t min_level; /* SVKT_LEVEL_* */
 } svkt_tier_config;
 
-/* Configuration; initialize with svkt_config_init() (defaults of svkt::Config), then modify. */
+/* Configuration; initialize with svkt_config_init() (defaults of svkt::Config), then modify. A caller that fills
+ * it by hand zeroes the whole struct first and sets struct_size = sizeof(svkt_config).
+ *
+ * Versioning: svkt_init() copies the first struct_size bytes over the defaults, so a caller built against an
+ * older, smaller layout gets the defaults for the fields appended since. Rule for every change: fields are only
+ * appended, and the struct never ends in implicit tail padding (a named reserved field fills it; a later field of
+ * the same size may take that field's place), so a field appended later always starts at or after the end of
+ * every older layout and is never read from an older caller's padding. struct_size below
+ * offsetof(svkt_config, process_name) (0 included: never set) makes svkt_init() fail. */
 typedef struct svkt_config {
     uint32_t struct_size;     /* sizeof(svkt_config); set by svkt_config_init() */
     const char* process_name; /* NULL or "" = executable name */
@@ -101,6 +110,7 @@ typedef struct svkt_config {
     uint32_t metrics_important_ms; /* one sample this often at SVKT_LEVEL_IMPORTANT; 0 = none */
     int32_t discovery_multicast;   /* also announce by multicast (needs enable_discovery); default 0 */
     uint32_t max_consumers;        /* consumers served at the same time (1 .. 64); default 4 */
+    uint32_t reserved0;            /* must be 0 (svkt_config_init sets it); ends the struct without padding */
 } svkt_config;
 
 /* Library counters, filled by svkt_get_stats(); the fields are those of svkt::Stats (documented in svkt.hpp). */
@@ -131,7 +141,8 @@ typedef struct svkt_fiber svkt_fiber;
 /* ---- lifecycle ---- */
 uint32_t svkt_c_api_version(void); /* SVKT_C_API_VERSION of the library's own build */
 void svkt_config_init(svkt_config* cfg);
-int svkt_init(const svkt_config* cfg); /* NULL = defaults; 1 on success, 0 on failure */
+/* NULL = defaults; 1 on success, 0 on failure (also for a struct_size that does not reach process_name) */
+int svkt_init(const svkt_config* cfg);
 void svkt_shutdown(void);
 int svkt_is_active(void);
 void svkt_set_min_level(uint8_t level);
