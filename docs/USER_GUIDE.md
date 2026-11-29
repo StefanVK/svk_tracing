@@ -8,8 +8,7 @@ Python client in [python/README.md](../python/README.md), measurements in
 
 Contents: [What SVKT does](#what-svkt-does) · [Build](#build) ·
 [Using SVKT in your project](#using-svkt-in-your-project) ·
-[Instrument a C++ application](#instrument-a-c-application) ·
-[Commands, requests, jobs: async zones](#commands-requests-jobs-async-zones) · [Python](#python) ·
+[Instrument a C++ application](#instrument-a-c-application) · [Python](#python) ·
 [Viewer](#viewer) · [Remote access](#remote-access) ·
 [Capture, inspect, convert (CLI)](#capture-inspect-convert-cli) ·
 [Recording contract](#recording-contract) · [Status and stability](#status-and-stability) ·
@@ -123,224 +122,379 @@ tree, `set(SVKT_BUILD_TOOLS ON)` / `set(SVKT_BUILD_VIEWER ON)` before `add_subdi
 
 ## Instrument a C++ application
 
-An excerpt of [examples/quickstart.cpp](../examples/quickstart.cpp), which is built and run by the
-smoke test `svkt_example_quickstart_smoke` (`// ...` marks left-out lines; `spin_us()` stands for
-work, `example::` for the examples' command-line and reporting helpers):
+One concept per section, each with the smallest snippet that shows it. Two complete programs:
+[examples/minimal.cpp](../examples/minimal.cpp) (init, one zone, save) and
+[examples/quickstart.cpp](../examples/quickstart.cpp), which uses most of what follows in one
+small pipeline; both are built and run by the tests.
+
+[Start and stop](#start-and-stop) · [Configuration](#configuration) · [Zones](#zones) ·
+[Arguments](#arguments) · [Runtime names](#runtime-names) ·
+[Arguments known later](#arguments-known-later) · [Thread names](#thread-names) ·
+[Counters](#counters) · [Instants and messages](#instants-and-messages) ·
+[Warnings and errors](#warnings-and-errors) · [Frames](#frames) · [Levels](#levels) ·
+[Tiers](#tiers) · [Colours and other options](#colours-and-other-options) ·
+[Compiling instrumentation out](#compiling-instrumentation-out) · [Flows](#flows) ·
+[Fibers](#fibers) · [Entering a fiber](#entering-a-fiber) · [Coroutines](#coroutines) ·
+[Async zones](#async-zones) · [Saving and exporting](#saving-and-exporting) ·
+[System info](#system-info) · [Process metrics](#process-metrics) · [C API](#c-api)
+
+### Start and stop
 
 ```cpp
-#include <svkt/svkt.hpp>
-
-void camera(int seconds) {
-    svkt::set_thread_name("camera");
-    const auto t_end = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
-    for (uint32_t frame = 0; std::chrono::steady_clock::now() < t_end && !example::stop_flag(); ++frame) {
-        SVKT_FRAME("camera0");  // frame boundary on the "camera0" frame set
-        const uint64_t fid = svkt::new_flow_id();
-        SVKT_ZONE("acquire").args("frame", frame, "exposure_us", 800.0).flow_begin(fid);  // args; arrow starts here
-        {
-            SVKT_ZONE("sensor readout", svkt::Level::Detail);  // Detail: kept only in the short-term tier
-            spin_us(300);
-        }
-        {
-            std::lock_guard<std::mutex> lk(g_mu);
-            g_queue.push_back({frame, fid});
-            SVKT_PLOT("queue depth", static_cast<double>(g_queue.size()));  // counter track
-        }
-        // ...
-    }
-    // ...
-}
-
-void worker(int index) {
-    svkt::set_thread_name("worker " + std::to_string(index));
-    for (;;) {
-        Task t;
-        // ... (wait for the next Task from the queue; return when the camera has stopped)
-        SVKT_ZONE("process frame").flow_end(t.flow).args("frame", t.frame, "worker", index);  // arrow ends here
-        {
-            SVKT_ZONE("detect");  // static zone: ~20-45 ns, no lock, no allocation
-            spin_us(1500 + static_cast<int>(t.frame % 7) * 200);
-        }
-        const std::string stage = t.frame % 2 ? "classify/odd" : "classify/even";
-        {
-            SVKT_ZONE("").name(stage);  // runtime-named zone
-            spin_us(400);
-        }
-        if (t.frame % 50 == 0) SVKT_MESSAGEF(svkt::Level::Important, "frame %u: checkpoint", t.frame);
-        if (t.frame % 97 == 0) SVKT_INSTANT("defect found").args("frame", t.frame, "score", 0.93);
-    }
-}
-
-// A unit of work that is suspended and resumed on different threads (e.g. a coroutine or a callback chain):
-// its own fiber track keeps depth and zones correct wherever it runs.
-void fiber_demo() {
-    svkt::Fiber conn("connection 1");
-    for (int step = 0; step < 3; ++step) {
-        std::thread([&conn, step] {
-            svkt::set_thread_name("io " + std::to_string(step));
-            SVKT_FIBER_ZONE(conn, "request step");  // recorded on conn's track, not the thread's
-            spin_us(200);
-        }).join();
-    }
-}
-
-int main(int argc, char** argv) {
-    // ... (command-line options)
-    svkt::Config cfg = example::make_config(o, "quickstart");
-    cfg.tiers = {                                    // one shared pool: 32 + 16 + 8 MiB
-        {32ull << 20, svkt::Level::Detail},          // tier 0: the most recent data, every level
-        {16ull << 20, svkt::Level::Normal},          // tier 1: older data, Normal and above
-        {8ull << 20, svkt::Level::Important}};       // tier 2: oldest data, Important and above
-    if (!svkt::init(cfg)) return 1;
-    // ... (run camera, two workers and fiber_demo, join them)
-    example::save_and_report(o.save);  // svkt::save("x.svkt") or svkt::export_chrome_json("x.json")
-    svkt::shutdown();
-    return 0;
-}
+svkt::init();       // once, early in main()
+// ...
+svkt::shutdown();   // optional
 ```
 
-A few more calls that the example does not make (this block is not compiled by the tests):
+Before `init()` (or without it) every macro records nothing, `save()` returns false and `stats()`
+is all zero; `set_thread_name()` and `set_system_info()` may be called before it. `shutdown()` is
+optional: at process exit the library's `atexit` handler stops its threads. After `shutdown()`
+the retained data can still be saved, and a later `init()` re-activates recording with the first
+call's configuration (only `min_level` is taken from the new one).
+
+### Configuration
 
 ```cpp
-svkt::Config cfg;                                   // without the examples' helper
-cfg.process_name = "inspection";
-// cfg.bind_address = "0.0.0.0";                    // default 127.0.0.1:47474 (+15 probing): this machine only
+svkt::Config cfg;
+cfg.process_name = "inspection";   // default: the executable's name
 svkt::init(cfg);
-
-SVKT_ZONE_NAMED(z, "acquire");                      // a zone variable, for args known later
-z.arg("frame", frame).arg("exposure_us", exposure);
-if (!ok) SVKT_ERROR("classify failed").args("frame", frame);   // an error instant, kept long-term
-
-svkt::save("run.svkt");                             // everything retained, any time
-svkt::export_chrome_json("run.json");               // Perfetto / chrome://tracing
 ```
 
-* **`init()` and `shutdown()`**: call `svkt::init()` once, early in `main()`. Before it (or
-  without it) every macro records nothing, `save()` returns false and `stats()` is all zero;
-  `set_thread_name()` and `set_system_info()` may be called before it. `shutdown()` is optional:
-  at process exit the library's `atexit` handler stops its threads. After `shutdown()` the
-  retained data can still be saved, and a later `init()` re-activates recording with the first
-  call's configuration (only `min_level` is taken from the new one). The smallest complete
-  program: [examples/minimal.cpp](../examples/minimal.cpp).
-* **Levels** (`Detail < Normal < Important < Critical`) drive tier retention, the runtime
-  filter `svkt::set_min_level()`, the per-connection stream filter, and compile-time
-  stripping (`-DSVKT_MIN_COMPILE_LEVEL=2` makes the Detail and Normal macros record nothing; the
-  chained calls of a stripped `SVKT_ZONE` / `SVKT_FUNCTION` / `SVKT_FIBER_ZONE` and the calls on a
-  stripped `SVKT_ZONE_NAMED` variable are still evaluated, those of instants, messages, plots,
-  frames, flows and `SVKT_ASYNC_BEGIN` are not; `-DSVKT_ENABLED=0` removes all `SVKT_*` macros
-  and the `svkt::coro::TracedPromise` instrumentation, which also compiles out with
-  `SVKT_MIN_COMPILE_LEVEL` > 1; explicit API objects such as `svkt::Fiber`, `svkt::FiberScope`
-  (in `<svkt/coro.hpp>`), `svkt::AsyncZone` and the functions stay functional).
-* **Options and chained calls**: a zone, instant or `SVKT_ASYNC_BEGIN` macro takes constant
-  options after its name, a plot after its value (`SVKT_PLOT("name", value[, options])`), in any
-  order (`svkt::Level::X`, `svkt::Color{0xRRGGBB}`, for instants
-  and messages `svkt::Severity::X`; combine with `|`). `SVKT_MESSAGE(options, text)` and
-  `SVKT_MESSAGEF(options, fmt, ...)` take them first, and need them:
-  `SVKT_MESSAGE(svkt::Level::Normal, "camera reconnected")`. Zones, instants and `SVKT_ASYNC_BEGIN` take
-  chained calls: `.args("k", v, ...)`, `.arg("k", v)`, `.name(runtime_name)`,
-  `.flow_begin/step/end(id)`, `.severity(sev)`:
-  `SVKT_ZONE("decode", svkt::Level::Detail, svkt::Color{0xff8000}).name(src).args("bytes", n);`.
-  `.name()` also takes an invocable (`.name([&] { return std::format(...); })`), called only
-  for an active zone. Chained arguments are evaluated before the zone begins, also when it
-  is filtered at run time (not with `SVKT_ENABLED=0`). A zone without chained calls is the
-  light 32-byte one; each call adds exactly the room it needs, and the run-time strings of one
-  call share a 256-byte budget (cut and flagged `TRUNCATED` when it runs out;
-  `.args<1024>(...)` raises it). `SVKT_ZONE_NAMED(var, "name"[, options])` declares a zone
-  variable for args added later (`var.arg(k, v)`), with a fixed 256-byte buffer. One zone macro
-  per source line, and braces around a zone in an `if` / `else` / loop body: an unbraced
-  `if (x) SVKT_ZONE("a");` does not compile (instants, messages and plots are single statements
-  and need no braces).
-* **Warnings and errors**: `SVKT_WARN("name")`, `SVKT_ERROR("name").args("k", v)`,
-  `SVKT_MESSAGEF(svkt::Severity::Warning, fmt, ...)`, `.severity(svkt::Severity::Error)` on a
-  zone (a message's severity is a constant option; for a run-time one use the C API
-  `svkt_message_sev`). The severity is separate from the level; instants and messages with a
-  severity default to `Level::Critical` so they survive demotion, and an explicit level option
-  wins: `SVKT_WARN("slow", svkt::Level::Normal)`, `SVKT_MESSAGE(svkt::Level::Detail | svkt::Severity::Error, "text")`
-  (PROTOCOL 5.1).
-* **Coroutines**: derive your promise from `svkt::coro::TracedPromise<P>` and every
-  coroutine gets its own fiber track automatically, with arrows from the zone that created
-  it, from a `co_await` through the awaited coroutine's completion back to the resumption
-  (the awaiter names the awaited coroutine with `svkt_awaited()`), and from the thread that
-  woke it (`svkt::coro::note_wake`, or `SVKT_NOTE_WAKE(handle, "post")` to name that point yourself;
-  `SVKT_FLOW_BEGIN(id, "post")` does the same for flows drawn by hand; these flow names are
-  provisional, see [Status and stability](#status-and-stability)). With one promise type for many
-  coroutine functions (`Task<T>`), `Task get_return_object(svkt::coro::Site site = {}) {
-  svkt_set_site(site); ... }` names each coroutine after its function (a lambda as
-  `fn::<lambda:LINE>` with g++ and clang; what each compiler reports is listed in coro.hpp). See
-  [include/svkt/coro.hpp](../include/svkt/coro.hpp) and [examples/coroutines.cpp](../examples/coroutines.cpp).
-* **Across processes**: pass the flow id in your own IPC message; `flow_begin` in one
-  process and `flow_step`/`flow_end` in another become one arrow chain
-  ([examples/multi_process.cpp](../examples/multi_process.cpp)).
-* **Whole chains in the viewer**: the Selection panel counts a zone's *preceding* and *following*
-  zones (as in Chrome's trace viewer: ancestors and incoming arrows, descendants and outgoing
-  arrows, transitively, also through coroutine fibers) and highlights them on click.
-  [examples/async_pipeline.cpp](../examples/async_pipeline.cpp) shows post / callback chains with a
-  fan-out, a join and a coroutine hop.
-* **C API** for C code linked against the static library: [include/svkt/svkt_c.h](../include/svkt/svkt_c.h)
-  (bindings for other languages need a shared library you build yourself; see the header). The
-  caller sets `struct_size` in `svkt_config` (`svkt_config_init()` does) and in `svkt_stats`
-  before `svkt_get_stats()`, so a binding built against an older header keeps working;
-  `svkt_c_api_version()` returns the C API version of the library actually loaded
-  (`SVKT_C_API_VERSION` is the header's, now 4). A `svkt_config` filled by hand is zeroed first
-  (its last field, `reserved0`, must be 0); `svkt_init()` fails for a `struct_size` that does not
-  reach `process_name`, 0 included.
-* **Process metrics** need no instrumentation: a library thread records the process's memory, CPU time,
-  page faults, I/O and (per OS) handles or threads and context switches, plus the CPU and RAM
-  use of the whole machine (`sys.machine.cpu %`, `sys.machine.mem.used MiB`), as `sys.*`
-  counters every 100 ms, one per second of them for the long-term tier (`Config::metrics_interval_ms`, 0 = off;
-  [DESIGN 1.11](DESIGN.md#111-process-metrics-srcclientmetricscpp)). The viewer shows them under "process metrics"; right-click a
-  plot to pin it (in its process or in all processes) to a band at the top of the timeline that
-  does not scroll, or to hide it. Each producer (C++ and Python) also reports its machine once
-  per connection (OS, CPU model, logical CPUs, RAM; PROTOCOL 4 SystemInfo): shown in the process
-  header's tooltip, the Sources panel and `svkt info`, and used as the top of the
-  whole-machine plots.
-* **Your own lines in that system info**: `svkt::set_system_info("version", "2.3.1")` (C
-  `svkt_set_system_info`, Python `svkt.set_system_info`), e.g. the build, the configuration in
-  use or the camera serial. Callable before `init()` and from any thread; setting a key again
-  replaces its value, an empty value removes it, and a connected viewer sees the change within
-  about 100 ms. Saves and Chrome exports carry the entries too.
+The producer listens on `127.0.0.1:47474` by default (the next 15 ports are tried when it is
+taken): only this machine can connect; `cfg.bind_address` changes that ([Remote
+access](#remote-access)). Every field with its default and meaning is in `svkt::Config` in
+[include/svkt/svkt.hpp](../include/svkt/svkt.hpp); the memory is set with `cfg.tiers`
+([Tiers](#tiers)).
 
-## Commands, requests, jobs: async zones
-
-Something that is not a scope (it begins in one place, ends in another, perhaps on another
-thread, and others of its kind run at the same time) is an `svkt::AsyncZone`. Keep one in the
-object it traces:
+### Zones
 
 ```cpp
-#include <svkt/svkt.hpp>   // svkt::AsyncZone, SVKT_ASYNC_BEGIN
-#include <svkt/coro.hpp>   // svkt::FiberScope
-#include <optional>
-
-struct Command { std::string name; uint64_t id; svkt::AsyncZone trace; /* ... */ };
-
-// when the command arrives: a bar in the group "Commands", named after the command
-SVKT_ASYNC_BEGIN(cmd.trace, "Commands").name(cmd.name).arg("id", cmd.id);
-
-// optional, while a thread works on it: that thread's zones go onto the command's row
-// (fiber() is null while tracing is off or the zone is filtered out: execute() runs either way)
-{
-    std::optional<svkt::FiberScope> s;
-    if (svkt::Fiber* f = cmd.trace.fiber()) s.emplace(*f);
-    execute(cmd);
+void decode() {
+    SVKT_FUNCTION();      // a zone named after the function, to the end of the scope
+    {
+        SVKT_ZONE("parse");   // a zone from here to the end of this block
+        parse();
+    }
 }
-
-// when it is done, on any thread (destroying the Command does the same)
-cmd.trace.end();
 ```
 
-The viewer shows the group "Commands" with an amber A (async) chip; overlapping commands are packed
-into as many rows as needed, the header strip counts how many are in flight, and each bar runs
-from `SVKT_ASYNC_BEGIN` to `end()`, so the gap before its first zone is the time it waited.
+A static zone costs no lock, no allocation and no system call: 14 to 43 ns depending on the CPU
+([PERFORMANCE.md](PERFORMANCE.md)). It is the light 32-byte record; each chained call below adds
+exactly the room it needs. One zone macro per source line, and braces around a zone in an `if` /
+`else` / loop body: an unbraced `if (x) SVKT_ZONE("a");` does not compile (instants, messages and
+plots are single statements and need no braces).
+
+### Arguments
+
+```cpp
+SVKT_ZONE("decode").args("frame", frame, "bytes", size);
+```
+
+`.arg("k", v)` adds one. Chained arguments are evaluated before the zone begins, also when it is
+filtered at run time (not with `SVKT_ENABLED=0`). The run-time strings of one call share a
+256-byte budget (cut and flagged `TRUNCATED` when it runs out); `.args<1024>(...)` raises it.
+Instants and `SVKT_ASYNC_BEGIN` take the same chained calls.
+
+### Runtime names
+
+```cpp
+SVKT_ZONE("").name(stage);   // the zone is named stage, e.g. "classify/odd"
+```
+
+`.name()` also takes an invocable (`.name([&] { return std::format(...); })`), called only for an
+active zone.
+
+### Arguments known later
+
+```cpp
+SVKT_ZONE_NAMED(z, "acquire");   // a zone variable
+// ...
+z.arg("exposure_us", exposure);
+```
+
+`SVKT_ZONE_NAMED(var, "name"[, options])` has a fixed 256-byte buffer for what is added later.
+
+### Thread names
+
+```cpp
+svkt::set_thread_name("camera");
+```
+
+Without a name, the thread's track is labelled with a number. The name is copied (at most 63
+bytes) and may be set before `init()`. `svkt::register_thread("camera")` also names the thread
+and attaches it to the pool at once, which moves the one wait of a thread's life out of
+latency-critical code ([Recording contract](#recording-contract)).
+
+### Counters
+
+```cpp
+SVKT_PLOT("queue depth", static_cast<double>(queue.size()));
+```
+
+Each name is a counter track. Options go after the value: `SVKT_PLOT("name", value[, options])`.
+The library records some counters of its own: [Process metrics](#process-metrics).
+
+### Instants and messages
+
+```cpp
+SVKT_INSTANT("defect found").args("score", 0.93);
+SVKT_MESSAGE(svkt::Level::Normal, "camera reconnected");
+SVKT_MESSAGEF(svkt::Level::Important, "frame %u: checkpoint", frame);
+```
+
+An instant is a point on its thread's track. A message is log text: `SVKT_MESSAGE(options, text)`
+and `SVKT_MESSAGEF(options, fmt, ...)` take their options first, and need them. Message text is
+cut at 1 KiB.
+
+### Warnings and errors
+
+```cpp
+SVKT_WARN("slow frame");
+SVKT_ERROR("classify failed").args("frame", frame);
+```
+
+Also `SVKT_MESSAGEF(svkt::Severity::Warning, fmt, ...)` and `.severity(svkt::Severity::Error)` on
+a zone (a message's severity is a constant option; for a run-time one use the C API
+`svkt_message_sev`). The severity is separate from the level; instants and messages with a
+severity default to `Level::Critical` so they survive demotion, and an explicit level option
+wins: `SVKT_WARN("slow", svkt::Level::Normal)`,
+`SVKT_MESSAGE(svkt::Level::Detail | svkt::Severity::Error, "text")` (PROTOCOL 5.1). The viewer
+makes them stand out ([Warnings, errors and messages](#warnings-errors-and-messages)).
+
+### Frames
+
+```cpp
+SVKT_FRAME("camera0");   // a frame boundary of the frame set "camera0"
+```
+
+`SVKT_FRAME` always records at `Important`.
+
+### Levels
+
+```cpp
+SVKT_ZONE("sensor readout", svkt::Level::Detail);
+```
+
+Levels (`Detail < Normal < Important < Critical`; the default is `Normal`) drive tier retention
+([Tiers](#tiers)), the runtime filter `svkt::set_min_level()`, the per-connection stream filter,
+and [compile-time stripping](#compiling-instrumentation-out).
+
+### Tiers
+
+```cpp
+cfg.tiers = {                                // one shared pool: 32 + 16 + 8 MiB
+    {32ull << 20, svkt::Level::Detail},      // tier 0: the most recent data, every level
+    {16ull << 20, svkt::Level::Normal},      // tier 1: older data, Normal and above
+    {8ull << 20, svkt::Level::Important}};   // tier 2: oldest data, Important and above
+```
+
+When a tier is full, its oldest data is demoted to the next one, which keeps only the events of
+its level and above; the last tier drops its oldest data. All tiers are one pool shared by all
+threads (1 to 8 tiers; default 88 MiB in all).
+
+### Colours and other options
+
+```cpp
+SVKT_ZONE("decode", svkt::Color{0xff8000});
+```
+
+A zone, instant or `SVKT_ASYNC_BEGIN` macro takes constant options after its name, in any order:
+`svkt::Level::X`, `svkt::Color{0xRRGGBB}`, for instants and messages `svkt::Severity::X`; combine
+them with `|` or list them: `SVKT_ZONE("decode", svkt::Level::Detail, svkt::Color{0xff8000})`.
+
+### Compiling instrumentation out
+
+```cmake
+target_compile_definitions(app PRIVATE SVKT_MIN_COMPILE_LEVEL=2)   # or SVKT_ENABLED=0
+```
+
+`SVKT_MIN_COMPILE_LEVEL=2` makes the Detail and Normal macros record nothing; the chained calls of
+a stripped `SVKT_ZONE` / `SVKT_FUNCTION` / `SVKT_FIBER_ZONE` and the calls on a stripped
+`SVKT_ZONE_NAMED` variable are still evaluated, those of instants, messages, plots, frames, flows
+and `SVKT_ASYNC_BEGIN` are not. `SVKT_ENABLED=0` removes all `SVKT_*` macros and the
+`svkt::coro::TracedPromise` instrumentation, which also compiles out with
+`SVKT_MIN_COMPILE_LEVEL` > 1; explicit API objects such as `svkt::Fiber`, `svkt::FiberScope` (in
+`<svkt/coro.hpp>`), `svkt::AsyncZone` and the functions stay functional. Set both project-wide:
+translation units that share a `TracedPromise` type must agree on them (coro.hpp).
+
+### Flows
+
+```cpp
+const uint64_t id = svkt::new_flow_id();
+{
+    SVKT_ZONE("acquire").flow_begin(id);   // the arrow starts here
+    queue.push({image, id});
+}
+
+// on another thread
+{
+    SVKT_ZONE("process").flow_end(item.id);   // the arrow ends here
+}
+```
+
+`.flow_step(id)` adds a point in between. Across processes, pass the id in your own IPC message:
+`flow_begin` in one process and `flow_step` / `flow_end` in another become one arrow chain
+([examples/multi_process.cpp](../examples/multi_process.cpp)). `SVKT_FLOW_BEGIN(id, "post")`,
+`SVKT_FLOW_STEP` and `SVKT_FLOW_END` record a named flow point in the innermost open zone; these
+names are provisional ([Status and stability](#status-and-stability)).
+
+In the viewer, the Selection panel counts a zone's *preceding* and *following* zones (as in
+Chrome's trace viewer: ancestors and incoming arrows, descendants and outgoing arrows,
+transitively, also through coroutine fibers) and highlights them on click.
+[examples/async_pipeline.cpp](../examples/async_pipeline.cpp) shows post / callback chains with a
+fan-out, a join and a coroutine hop.
+
+### Fibers
+
+```cpp
+svkt::Fiber conn("connection 1");
+// on whichever thread works for the connection:
+SVKT_FIBER_ZONE(conn, "request step");   // recorded on conn's track, not the thread's
+```
+
+A fiber is a track of its own for a unit of work that is suspended and resumed on different
+threads (a connection, a callback chain): depth and zones stay correct wherever it runs. At most
+`Config::max_fibers` (4096) alive at once keep their own name.
+
+### Entering a fiber
+
+```cpp
+#include <svkt/coro.hpp>
+
+svkt::FiberScope s(conn);   // until s ends, this thread's zones go onto conn's track
+```
+
+Also the zones of everything called meanwhile; the thread's own track shows the interval. A
+`FiberScope` is ended on the thread that created it and must not span a `co_await`.
+
+### Coroutines
+
+```cpp
+#include <svkt/coro.hpp>
+
+struct Task {   // a fire-and-forget coroutine type
+    struct promise_type : svkt::coro::TracedPromise<promise_type> {
+        static constexpr const char* svkt_name = "fetch";   // the fiber track's name
+        Task get_return_object() { return {}; }
+        std::suspend_never svkt_initial_suspend() noexcept { return {}; }
+        std::suspend_never svkt_final_suspend() noexcept { return {}; }
+        void return_void() {}
+        void unhandled_exception() { std::terminate(); }
+    };
+};
+
+Task fetch() {
+    SVKT_ZONE("parse");   // on fetch's own fiber track, whichever thread resumes it
+    co_return;
+}
+```
+
+Derive your promise from `svkt::coro::TracedPromise<P>` (and use the `svkt_*` hooks instead of
+`initial_suspend` / `final_suspend`) and every coroutine gets its own fiber track automatically,
+with arrows from the zone that created it, from a `co_await` through the awaited coroutine's
+completion back to the resumption (the awaiter names the awaited coroutine with
+`svkt_awaited()`), and from the thread that woke it (`svkt::coro::note_wake`, or
+`SVKT_NOTE_WAKE(handle, "post")` to name that point yourself; the flow names are provisional, see
+[Status and stability](#status-and-stability)). With one promise type for many coroutine functions
+(`Task<T>`), `Task get_return_object(svkt::coro::Site site = {}) { svkt_set_site(site); ... }`
+names each coroutine after its function (a lambda as `fn::<lambda:LINE>` with g++ and clang; what
+each compiler reports is listed in coro.hpp). See [include/svkt/coro.hpp](../include/svkt/coro.hpp)
+and [examples/coroutines.cpp](../examples/coroutines.cpp).
+
+### Async zones
+
+```cpp
+struct Request { svkt::AsyncZone trace; /* ... */ };
+
+SVKT_ASYNC_BEGIN(req.trace, "Requests");   // when it arrives
+req.trace.end();                          // when it is done, on any thread
+```
+
+For something that is not a scope: a command, request or job begins in one place, ends in
+another, perhaps on another thread, and others of its kind run at the same time. Keep the
+`svkt::AsyncZone` in the object it traces; destroying it ends it too. Chained calls name it and
+add arguments: `SVKT_ASYNC_BEGIN(cmd.trace, "Commands").name(cmd.name).arg("id", cmd.id)`.
+
+While a thread works on it, that thread's zones can go onto its row:
+
+```cpp
+std::optional<svkt::FiberScope> s;   // <svkt/coro.hpp>, <optional>
+if (svkt::Fiber* f = req.trace.fiber()) s.emplace(*f);   // null while tracing is off or filtered
+```
+
+The viewer shows the group "Requests" with an amber A (async) chip; overlapping requests are
+packed into as many rows as needed, the header strip counts how many are in flight, and each bar
+runs from `SVKT_ASYNC_BEGIN` to `end()`, so the gap before its first zone is the time it waited.
 Rules: the group is a string literal; begin and end may run on different threads but not at the
-same time; an `AsyncZone` cannot be copied or moved (hold the command in a `std::unique_ptr` if
-it travels between queues) and can be begun again after it ended. The command's name and args
-are written when it ends, so a running command in a live view is labelled with the group name.
-Under the hood each one is a fiber of kind async ([DESIGN 1.8](DESIGN.md#18-fibers--coroutines-includesvktcorohpp) "Async zones";
-Chrome JSON tracks `async: Commands`): about 110 ns and
-two records per command (a runtime-named zone alone: ~35 ns); an `AsyncZone` holds its fiber and a
-zone with a fixed 256-byte buffer in place; at most
-`Config::max_fibers` (4096) running at once keep their own name. Full example:
-[examples/commands.cpp](../examples/commands.cpp).
+same time; an `AsyncZone` cannot be copied or moved (hold the object in a `std::unique_ptr` if it
+travels between queues) and can be begun again after it ended. The name and args are written when
+it ends, so a running one in a live view is labelled with the group name. Under the hood each one
+is a fiber of kind async ([DESIGN 1.8](DESIGN.md#18-fibers--coroutines-includesvktcorohpp) "Async
+zones"; Chrome JSON tracks `async: Requests`): about 110 ns and two records per command (a
+runtime-named zone alone: ~35 ns); an `AsyncZone` holds its fiber and a zone with a fixed 256-byte
+buffer in place; at most `Config::max_fibers` (4096) running at once keep their own name. Full
+example: [examples/commands.cpp](../examples/commands.cpp).
+
+### Saving and exporting
+
+```cpp
+svkt::save("run.svkt");                 // everything retained, any time
+svkt::export_chrome_json("run.json");   // for Perfetto / chrome://tracing
+```
+
+Both run on the calling thread and may be slow; application threads are blocked at most for the
+short per-chunk critical sections of the copy. The path is UTF-8 on every platform (on Windows, pass a `std::filesystem::path` as
+`reinterpret_cast<const char*>(p.u8string().c_str())`). A viewer can also ask the producer to save
+on its side ([Sources and settings](#sources-and-settings); where to:
+[Platform notes](#platform-notes), "Save directory").
+
+### System info
+
+```cpp
+svkt::set_system_info("version", "2.3.1");
+```
+
+Each producer (C++ and Python) reports its machine once per connection (OS, CPU model, logical
+CPUs, RAM; PROTOCOL 4 SystemInfo): shown in the process header's tooltip, the Sources panel and
+`svkt info`. Your own lines go next to it, e.g. the build, the configuration in use or the camera
+serial (C `svkt_set_system_info`, Python `svkt.set_system_info`). Callable before `init()` and
+from any thread; setting a key again replaces its value, an empty value removes it, and a
+connected viewer sees the change within about 100 ms. Saves and Chrome exports carry the entries
+too. Not for hot paths: it locks and allocates.
+
+### Process metrics
+
+```cpp
+cfg.metrics_interval_ms = 0;   // turns them off (default 100)
+```
+
+Nothing to instrument: a library thread records the process's memory, CPU time, page faults, I/O
+and (per OS) handles or threads and context switches, plus the CPU and RAM use of the whole
+machine (`sys.machine.cpu %`, `sys.machine.mem.used MiB`), as `sys.*` counters every 100 ms, one
+per second of them for the long-term tier
+([DESIGN 1.11](DESIGN.md#111-process-metrics-srcclientmetricscpp)). The viewer shows them under
+"process metrics"; right-click a plot to pin it (in its process or in all processes) to a band at
+the top of the timeline that does not scroll, or to hide it. The machine's RAM from the system
+info is the top of the whole-machine plots.
+
+### C API
+
+```c
+#include <svkt/svkt_c.h>
+
+svkt_config cfg; svkt_config_init(&cfg); svkt_init(&cfg);
+uint32_t loc = svkt_loc_register("decode", "decode_frame", __FILE__, __LINE__, 0, SVKT_LEVEL_NORMAL);
+svkt_zone_ctx z; svkt_zone_begin(&z, loc); /* ... */ svkt_zone_end(&z);
+```
+
+For C code linked against the static library: [include/svkt/svkt_c.h](../include/svkt/svkt_c.h)
+(bindings for other languages need a shared library you build yourself; see the header). Register
+locations once at startup, not lazily from several threads. The caller sets `struct_size` in
+`svkt_config` (`svkt_config_init()` does) and in `svkt_stats` before `svkt_get_stats()`, so a
+binding built against an older header keeps working; `svkt_c_api_version()` returns the C API
+version of the library actually loaded (`SVKT_C_API_VERSION` is the header's, now 4). A
+`svkt_config` filled by hand is zeroed first (its last field, `reserved0`, must be 0);
+`svkt_init()` fails for a `struct_size` that does not reach `process_name`, 0 included.
 
 ## Python
 
