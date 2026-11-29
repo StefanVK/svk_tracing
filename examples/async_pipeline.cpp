@@ -79,7 +79,7 @@ public:
 private:
     void run(int i, int n) {
         const std::string tn = n == 1 ? name_ : name_ + " " + std::to_string(i);
-        svkt::set_thread_name(tn.c_str());
+        svkt::set_thread_name(tn);
         for (;;) {
             std::function<void()> fn;
             {
@@ -129,7 +129,7 @@ struct Inspection {
     };
 };
 
-void publish(Pools& p, std::shared_ptr<Frame> f, uint64_t flow) {
+void publish(Pools& p, const std::shared_ptr<Frame>& f, uint64_t flow) {
     SVKT_ZONE("publish").flow_end(flow).arg("frame", f->id);
     busy_us(40);
     (void)p;
@@ -152,13 +152,13 @@ Inspection inspect(Pools& p, std::shared_ptr<Frame> f) {
     }
 }
 
-void on_result(Pools& p, std::shared_ptr<Frame> f, uint64_t flow, const char* part) {
+void on_result(Pools& p, const std::shared_ptr<Frame>& f, uint64_t flow, const char* part) {
     SVKT_ZONE("on result").flow_end(flow).args("frame", f->id, "part", part);
     busy_us(20);
     if (f->parts.fetch_add(1) + 1 == 2) inspect(p, f);  // the join: both parts arrived
 }
 
-void analyze(Pools& p, std::shared_ptr<Frame> f, uint64_t flow, const char* what, double us) {
+void analyze(Pools& p, const std::shared_ptr<Frame>& f, uint64_t flow, const char* what, double us) {
     SVKT_ZONE_NAMED(z, "analyze");
     z.name(what).flow_end(flow).arg("frame", f->id);
     busy_us(us);
@@ -167,7 +167,7 @@ void analyze(Pools& p, std::shared_ptr<Frame> f, uint64_t flow, const char* what
     p.camera.post([&p, f, cb, what] { on_result(p, f, cb, what); });  // the callback, back on the servant
 }
 
-void preprocess(Pools& p, std::shared_ptr<Frame> f, uint64_t flow) {
+void preprocess(Pools& p, const std::shared_ptr<Frame>& f, uint64_t flow) {
     SVKT_ZONE_NAMED(z, "preprocess");
     z.flow_end(flow).arg("frame", f->id);
     busy_us(120);

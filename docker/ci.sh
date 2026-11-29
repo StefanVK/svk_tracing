@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Linux CI script: check that the public headers are ASCII, configure + build everything (library, reader, CLI,
-# viewer, examples, bench, tests), then run
+# viewer, examples, bench, tests), with clang also clang-tidy (.clang-tidy, tools/clang_tidy.py), then run
 #   1. ctest in parallel: client, reader, viewer and example smoke tests plus the cross-component integration tests
 #      (tests/integration: C++ and Python producers -> svkt capture -> info/convert/JSON, SaveRequest,
 #      multi-process flows, viewer --open --screenshot under xvfb-run), performance gates not enforced,
@@ -23,6 +23,8 @@
 #              change to hot-path, lock or timing code, on an otherwise idle machine; Release without SANITIZE only;
 #              SKIP_BENCH=1 skips the benchmark,
 #              SVKT_STRESS_SECONDS=N runs the time-bounded stress loops for N seconds (default 2-3),
+#              TIDY=0 / 1: clang-tidy-18 over the sources after the build (fails on any finding); default 1 in the
+#              clang Release build without SANITIZE, else 0; needs CXX=clang++-*,
 #              CC / CXX (compiler, read by CMake when BUILD is first configured; default: the system g++),
 #              CCACHE=0 to build without ccache (used when installed; persist it with -v svkt-ccache:/ccache),
 #              CPPCHECK=0 / 1: cppcheck over the sources (~30 s on 12 cores); default 1 in the Release build without
@@ -30,7 +32,8 @@
 # g++ 14:      docker run --rm -e CC=gcc-14 -e CXX=g++-14 svkt-linux
 # g++ 15:      docker run --rm -e CC=gcc-15 -e CXX=g++-15 svkt-linux
 # clang 18:    docker run --rm -e CC=clang-18 -e CXX=clang++-18 svkt-linux   (builds against the newest libstdc++
-#              installed, 15 in the image, not the default g++'s: the "Selected GCC installation" line below)
+#              installed, 15 in the image, not the default g++'s: the "Selected GCC installation" line below;
+#              runs clang-tidy too)
 # Debug:       docker run --rm -e BUILD_TYPE=Debug svkt-linux
 # ASan+UBSan:  docker run --rm -e SANITIZE=asan-ubsan svkt-linux   (LeakSanitizer needs ptrace: on a Docker without
 #              ptrace in its default seccomp profile add --cap-add SYS_PTRACE)
@@ -60,6 +63,17 @@ if [ -n "$SANITIZE" ]; then
   CTEST_JOBS=${CTEST_JOBS:-1}
 else
   CTEST_JOBS=${CTEST_JOBS:-$(nproc)}
+fi
+IS_CLANG=0
+case "$(basename "${CXX:-c++}")" in clang++*) IS_CLANG=1 ;; esac
+if [ "$IS_CLANG" = "1" ] && [ "$DEFAULT_MODE" = "1" ]; then
+  TIDY=${TIDY:-1}
+else
+  TIDY=${TIDY:-0}
+fi
+if [ "$TIDY" = "1" ] && [ "$IS_CLANG" != "1" ]; then
+  echo "error: TIDY=1 needs the clang build (CC=clang-18 CXX=clang++-18): clang-tidy reads its compile commands"
+  exit 2
 fi
 PERF=${PERF:-0}
 if [ "$PERF" = "1" ] && [ "$DEFAULT_MODE" != "1" ]; then
@@ -116,6 +130,11 @@ if grep -E "warning:" "$BUILD/build.log" | grep -v "/_deps/" ; then
   else
     echo "error: compiler warnings in SVKT sources (see above)"; exit 1
   fi
+fi
+
+if [ "$TIDY" = "1" ]; then
+  section "clang-tidy"
+  python3 tools/clang_tidy.py -p "$BUILD" --clang-tidy clang-tidy-18 -j"$JOBS"
 fi
 
 section "ctest"

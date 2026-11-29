@@ -30,7 +30,7 @@ inline int run_utf8(const std::string& cmd) {
 #ifdef _WIN32
     return _wsystem(u8path(cmd).c_str());
 #else
-    return std::system(cmd.c_str());
+    return std::system(cmd.c_str());  // NOLINT(bugprone-command-processor): tests run CLI command lines
 #endif
 }
 

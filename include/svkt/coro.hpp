@@ -344,6 +344,8 @@ protected:
     // (fiber_leave_to). Destroying such a frame on another thread than the one the exception
     // escaped on, while that thread has not left the fiber, cannot be repaired: do not.
     ~TracedPromiseBase() { end_life(); }
+
+public:
     TracedPromiseBase(const TracedPromiseBase&) = delete;
     TracedPromiseBase& operator=(const TracedPromiseBase&) = delete;
 

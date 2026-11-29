@@ -1,10 +1,10 @@
 # Linux build + test environment for SVKT.
 #   docker build -t svkt-linux -f docker/Dockerfile .
-#   docker run --rm -v svkt-ccache:/ccache svkt-linux   # configure, build, run ctest + python tests (g++ 13)
+#   docker run --rm -v svkt-ccache:/ccache svkt-linux   # configure, cppcheck, build, ctest + python tests (g++ 13)
 #                                                   # (the volume keeps the compiler cache between runs)
 #   docker run --rm -e CC=gcc-14 -e CXX=g++-14 svkt-linux            # the same with g++ 14
 #   docker run --rm -e CC=gcc-15 -e CXX=g++-15 svkt-linux            # the same with g++ 15
-#   docker run --rm -e CC=clang-18 -e CXX=clang++-18 svkt-linux      # the same with clang 18
+#   docker run --rm -e CC=clang-18 -e CXX=clang++-18 svkt-linux      # the same with clang 18, plus clang-tidy
 #   docker run --rm -e BUILD_TYPE=Debug svkt-linux                   # Debug build (same warning check)
 #   docker run --rm -e SANITIZE=asan-ubsan svkt-linux                # ASan + UBSan (RelWithDebInfo, serial ctest)
 #   docker run --rm -it svkt-linux bash             # interactive
@@ -25,6 +25,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Without the volume ccache still works, it just starts cold every run. Concurrent runs may share the volume.
 RUN apt-get update && apt-get install -y --no-install-recommends ccache && rm -rf /var/lib/apt/lists/*
 ENV CCACHE_DIR=/ccache CCACHE_MAXSIZE=5G
+
+# clang-tidy 18 (the distribution's, the version the GitHub CI job uses): docker/ci.sh runs it in the clang 18
+# Release run (TIDY there). Before the PPA below, so it cannot come from there.
+RUN apt-get update && apt-get install -y --no-install-recommends clang-tidy-18 && rm -rf /var/lib/apt/lists/*
 
 # g++ 15: not in Ubuntu 24.04, taken from the toolchain test PPA. A layer after the stock toolchain, and only this
 # one package is installed from the PPA, so g++ 13 / 14 and clang 18 stay the distribution's builds. Two things

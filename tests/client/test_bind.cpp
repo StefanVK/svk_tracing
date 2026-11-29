@@ -53,6 +53,7 @@ TEST(Bind, RegistryFileOnlyForAServerThatLocalConsumersReachAt127001) {
     c.process_name = "svkt_bind_test";
     c.enable_server = true;
     c.enable_discovery = true;
+    c.discovery_multicast = false;  // the registry file only (multicast for this bind: STATUS 29)
     c.bind_address = "127.0.0.2";
     c.port = 0;
     ASSERT_TRUE(svkt::init(c));

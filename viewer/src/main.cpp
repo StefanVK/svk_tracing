@@ -906,7 +906,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     const bool visible = !automated || o.show;
-    const int win_w = o.screenshot.empty() ? (automated ? 1600 : 1600) : o.width;
+    const int win_w = o.screenshot.empty() ? 1600 : o.width;
     const int win_h = o.screenshot.empty() ? (automated ? 900 : 950) : o.height;
     const char* glsl = "#version 330 core";
     glfwWindowHint(GLFW_VISIBLE, visible ? GLFW_TRUE : GLFW_FALSE);

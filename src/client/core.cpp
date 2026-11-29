@@ -1377,11 +1377,6 @@ SVKT_HOT_INLINE bool emit(ThreadSlot* t, proto::Rec kind, uint8_t level, uint16_
     return emit_w(t, kind, level, wflags, depth, loc, track, w[0], w[1], w[2], body_len, pl, pl_len);
 }
 
-}  // namespace
-uint32_t register_loc_nolock(Global& g, const char* name, const char* function, const char* file, uint32_t line,
-                             uint32_t color, uint8_t level) noexcept;
-namespace {
-
 SVKT_NOINLINE uint32_t loc_id_slow(const SourceLoc& loc) noexcept {
     uint32_t id;
     // register under the loc-table mutex (double-checked)
@@ -1814,7 +1809,7 @@ void emit_fiber_end(Global& g, Context* c, uint32_t entry, uint64_t track, uint6
     pl[8] = rec::TagName;
     const uint16_t n16 = static_cast<uint16_t>(n);
     std::memcpy(pl + 9, &n16, 2);
-    if (n) std::memcpy(pl + 11, name, n);
+    if (n) std::memcpy(pl + 11, name, n);  // NOLINT(bugprone-not-null-terminated-result): TLV, length above
     const uint64_t body[3] = {t_end, track, parent};
     if (!emit(t, static_cast<proto::Rec>(rec::kRecFiberEnd), level, 0, 0, 0, 0, body, 24, pl,
               static_cast<uint32_t>(11 + n)))

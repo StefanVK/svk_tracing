@@ -570,7 +570,8 @@ tree (STATUS "State").
 - Left out: `style` (~600 findings: taste such as `functionStatic` 220, `useStlAlgorithm` 166, `shadowFunction` 83;
   of ~35 defect-like ones nearly all false, e.g. `knownConditionTrueFalse` on a platform's `startup()` stub, an
   "unread" `std::string` that holds a `string_view`'s storage; the real ones harmless: an unused `std::set` in
-  `test_fibermeta.cpp`, `automated ? 1600 : 1600` in `viewer/src/main.cpp`), `performance` (8 by-value parameters on
+  `test_fibermeta.cpp`, `automated ? 1600 : 1600` in `viewer/src/main.cpp`, fixed by the clang-tidy change),
+  `performance` (8 by-value parameters on
   cold paths or by design; clang-tidy's `performance-*` covers it), `unusedFunction` (single-threaded, a library's
   API).
 - Fixed: `FileOut` (`src/client/save.cpp`) owned a `FILE*` and was copyable (never copied; a copy would have closed
@@ -590,6 +591,67 @@ tree (STATUS "State").
 - Verification: Docker g++ 13 (with the cppcheck step: 0 findings), g++ 14, clang 18 run side by side, g++ 15 alone
   (side by side it failed two server tests once, under load); Windows MSVC 19.52 Release build warning-free. The
   GitHub job has not run on a hosted runner yet.
+
+### 2026-11-29: clang-tidy (`.clang-tidy`, `tools/clang_tidy.py`, CI)
+
+- **Checks:** `bugprone-*`, `performance-*` and `misc-*` minus the left-out ones, plus about 25 named `modernize-`,
+  `readability-` and `cppcoreguidelines-` checks that find defects or dead code; no style checks. `.clang-tidy`
+  lists every left-out check with the reason. Chosen by measurement on the tree (97 translation units: library,
+  reader, CLI, viewer, examples, bench, tests): a superset of all groups gave 14,434 findings, nearly all style
+  (C arrays, varargs, const-correctness, implicit bool); every check whose findings were all intentional in this
+  tree was left out (samples read for each: string literals joined on purpose, index arithmetic in range by
+  construction, exception boundaries of noexcept code, CRTP promise hooks, `t1` / `tl` locals, ...).
+- **Cost, measured on 12 cores (clang-tidy 22.1.8):** parsing alone 44 s wall / 507 CPU-s, the chosen checks 48 s /
+  544 CPU-s (+7 %), the Clang Static Analyzer alone 463 s / 4,546 CPU-s (9x the parse) with **0** findings: left out,
+  as are `misc-const-correctness` (63 CPU-s, 1,886 findings) and `bugprone-unchecked-optional-access` (dataflow).
+  clang-tidy 18.1.3 needs about 3x the CPU of 22 for the same checks (132 s wall on 12 cores; one file: 5.6 s
+  parse, 20.9 s with the checks, spread over all checks): it still runs the matchers over system headers (STL,
+  GoogleTest), which clang-tidy 19 stopped doing.
+- **Version:** CI uses Ubuntu 24.04's clang-tidy 18 (no pip package, maintainer's choice); the tree is also clean with 22
+  (Visual Studio 2026 ships 22.1.3; measured with 22.1.8 from PyPI in a container). Findings of two versions only
+  add up, unlike clang-format's output. They differed by 4: 22 alone flagged a `string_view::data()` use and two
+  `system()` calls, 18 alone a `X == X` static_assert.
+- **Findings: 41 with both versions after leaving out the checks above, 27 fixed:** a dead branch
+  (`automated ? 1600 : 1600`, viewer `main.cpp`); `std::move` of a forwarding reference in the zone builder
+  (`std::forward` now; every caller passes a prvalue, so the generated code is the same); `TracedPromiseBase`'s
+  deleted copy operations moved to `public`; a redundant `register_loc_nolock` redeclaration in `core.cpp`; an
+  `--x == 0` inside a long condition split out (`TraceModel::series_ref`, same behaviour); two unchecked `::bind`
+  calls in `test_connection.cpp` now `ASSERT_EQ(..., 0)`; `.data()` for `&v[0]`, `nullptr` for `(locale_t)0`, unused
+  namespace aliases, redundant `{}` member initializers, `const&` for copied `shared_ptr` / string parameters in
+  examples and tests. The 14 intentional ones carry `// NOLINT(<check>): <reason>` (13 annotations): user-provided `Payload()` /
+  `AsyncZone()` (with `= default`, `Payload{}` would zero the 256-byte buffer), the zone macros' declarator argument
+  (cannot be parenthesized), the TLV `memcpy` (not a C string), `vfork`, `extern char** environ`, `StringTable`'s
+  defaulted move (std::deque's move may allocate), joined string literals, `system()` in two test helpers, the
+  version static_assert.
+- **Left out after the first run:** `readability-inconsistent-declaration-parameter-name` (31 findings, all a header
+  naming a parameter for its reader, `track` / `stream`, and the definition the short local name, `ti` / `si`),
+  `modernize-deprecated-headers` (all POSIX headers), `performance-inefficient-string-concatenation`.
+- **A Linux-only view misses Windows code:** clang-tidy called the `fs` alias of a viewer test unused; it was used
+  only under `#ifdef _WIN32`, and the Windows build failed until it moved into that block. CI checks the Linux side.
+- **CI:** a GitHub Actions job "clang-tidy 18" (configure only, no build; findings as annotations); `docker/ci.sh`
+  runs it in the clang Release run (`TIDY=0` skips it); the image installs `clang-tidy-18` before the PPA layer;
+  `.dockerignore` lets `.clang-tidy` in.
+- Verified: clang-tidy 18.1.3 and 22.1.8 over all 97 files, 0 findings each; Windows MSVC 19.52 full build
+  warning-clean, ctest 33/33; Docker g++ 13, g++ 14, g++ 15 and clang 18 (+ clang-tidy, 0 findings) side by side
+  with the Windows ctest, each warning-clean; g++ 15 and clang 18 ctest 32/32, Python 165 OK, `CI OK`. Under that
+  load g++ 13 failed `Server.MaxConsumersStreamAtOnce...` once (known, STATUS) and g++ 14 a 5 s guard of
+  `Hardening.HellosOfEverNewInstances...` (6.05 s); solo the first passed 5/5 (one process each) and its binary
+  2/2 under ctest, the second 5/5. Not run: the perf gates (no hot-path change: the `std::forward` compiles to the
+  same code), Debug, ASan + UBSan, MSVC 19.38.
+
+### 2026-11-29: multicast discovery on by default again (opt-out)
+
+* Decided by the maintainer (revises decision 9 of 2026-11-22): `Config::discovery_multicast`, the C API
+  field and Python `discovery_multicast` default to true; false keeps a producer to the registry file.
+  Announcements still go out only where the server listens, so with the default loopback bind a producer
+  is announced on loopback only and stays off the network; one told to listen on the network
+  (`bind_address`) is now also listed there without a second setting.
+* Examples: `--multicast` replaced by `--no-multicast`.
+* Tests: the default tests (C++, C, Python) expect multicast on and the loopback-only interface for the
+  default bind; the registry-only checks (C++ `Discovery` without multicast, Python
+  `test_registry_file_without_multicast`, the 127.0.0.2 bind tests) opt out explicitly.
+* Not changed: a producer bound to another loopback address (127.0.0.2, Python `::1`) announces on
+  loopback, where consumers connect to 127.0.0.1 for it and are refused (STATUS 29 (a)).
 
 ### 2026-11-29: benchmark results that describe their machine; numbers from eight machines (`docs/PERFORMANCE.md`)
 

@@ -1055,6 +1055,7 @@ void App::draw_stats_panel() {
         ImGui::TableSetupColumn("Max", ImGuiTableColumnFlags_PreferSortDescending);
         ImGui::TableSetupColumn(whole ? "% of total" : "% of range", ImGuiTableColumnFlags_PreferSortDescending);
         static_assert(std::size(kStatsPercentiles) == 4);
+        // NOLINTBEGIN(bugprone-suspicious-missing-comma): the first tooltip is one string over two lines
         headers_row(
             {"Zone name. Click a row to list its zones in the Find tab; hover it for the distribution of\n"
              "durations. Right-click a header to show or hide columns (p95, p99.9, ...).",
@@ -1065,6 +1066,7 @@ void App::draw_stats_panel() {
              whole ? "Share of the sum of all totals (nested zones count in every level)."
                    : "Total divided by the length of the range. Above 100 % when the zones\n"
                      "run in parallel on several threads (or nest within each other)."});
+        // NOLINTEND(bugprone-suspicious-missing-comma)
         ImGuiTableSortSpecs* specs = ImGui::TableGetSortSpecs();
         if (specs && specs->SpecsDirty) {
             stats_sort_dirty_ = true;

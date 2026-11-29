@@ -159,7 +159,7 @@ private:
     std::vector<uint8_t> buf_, rbuf_;
     bool closed_ = true;
     uint64_t ping_token_ = 0;
-    std::chrono::steady_clock::time_point last_ping_{};
+    std::chrono::steady_clock::time_point last_ping_;
 };
 
 }  // namespace svkt_test
