@@ -72,7 +72,7 @@ ctest --test-dir build -C Release -LE perf -j 8 --output-on-failure
 sudo apt install build-essential cmake ninja-build git ca-certificates python3 pkg-config \
      libgl-dev libgl1-mesa-dev libglu1-mesa-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev \
      xvfb xauth libgl1-mesa-dri       # the last three only for headless viewer tests
-                                      # (docker/Dockerfile installs these plus g++ 14, clang 18, ccache)
+                                      # (docker/Dockerfile installs these plus g++ 14, g++ 15, clang 18, ccache)
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ctest --test-dir build -LE perf -j 8 --output-on-failure
@@ -97,6 +97,7 @@ viewer self-test under Xvfb): `docker build -t svkt-linux -f docker/Dockerfile .
 
 ```bash
 docker run --rm -v svkt-ccache:/ccache -e CC=gcc-14 -e CXX=g++-14 svkt-linux        # g++ 14
+docker run --rm -v svkt-ccache:/ccache -e CC=gcc-15 -e CXX=g++-15 svkt-linux        # g++ 15
 docker run --rm -v svkt-ccache:/ccache -e CC=clang-18 -e CXX=clang++-18 svkt-linux  # clang 18 (libstdc++)
 docker run --rm -v svkt-ccache:/ccache -e BUILD_TYPE=Debug svkt-linux               # Debug build
 docker run --rm -v svkt-ccache:/ccache -e SANITIZE=asan-ubsan svkt-linux            # ASan + UBSan, serial ctest
@@ -107,10 +108,10 @@ Every mode first checks that the public headers are ASCII and fails on any compi
 outside `_deps`; the other settings are listed at the top of `docker/ci.sh`.
 
 GitHub Actions ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs for every push to
-`master` and every pull request: the full tree on Linux (g++ 13, g++ 14 and clang 18 in Release,
-g++ 13 in Debug; Ninja) and Windows (MSVC, Release), failing on compiler warnings; ctest without
-the `integration` and `perf` labels (on Windows also without `viewer_selftest`, which needs
-OpenGL), a failed test rerun once; the Python tests with Python 3.8 and 3.12 on Linux and
+`master` and every pull request: the full tree on Linux (g++ 13, g++ 14, g++ 15 and clang 18 in
+Release, g++ 13 in Debug; Ninja) and Windows (MSVC, Release), failing on compiler warnings; ctest
+without the `integration` and `perf` labels (on Windows also without `viewer_selftest`, which
+needs OpenGL), a failed test rerun once; the Python tests with Python 3.8 and 3.12 on Linux and
 Windows; and the ASCII check of the public headers.
 
 ### Using SVKT in your project
@@ -591,10 +592,14 @@ for the tracer lock ([python/README.md](python/README.md), "How it works").
 Only what is listed as tested has been built and run; nothing else is claimed.
 
 * **Hosted CI** (every push to `master` and every pull request): Ubuntu 24.04 x86-64 with g++ 13 (Release and
-  Debug), g++ 14 and clang 18 (with libstdc++, not libc++), Release; Windows (GitHub's
+  Debug), g++ 14, g++ 15 and clang 18 (with libstdc++, not libc++), Release; Windows (GitHub's
   `windows-latest`) with MSVC, Release; the Python client with Python 3.8 and 3.12 on both.
-* **Docker image** (`docker/ci.sh`): Ubuntu 24.04 with g++ 13, g++ 14 and clang 18, including the
-  integration tests and the viewer self-test under Xvfb.
+* **Docker image** (`docker/ci.sh`): Ubuntu 24.04 with g++ 13, g++ 14, g++ 15 and clang 18,
+  including the integration tests and the viewer self-test under Xvfb.
+* g++ 15 is not part of Ubuntu 24.04: both environments install 15.2 from the
+  `ubuntu-toolchain-r/test` PPA, which also replaces the shared libstdc++ with a newer one. In the
+  Docker image that holds for all four compilers, and clang 18 builds against libstdc++ 15 there
+  (against libstdc++ 14 in hosted CI).
 * **Built and tested locally**, not in CI: Windows 11 with MSVC 19.52 (Visual Studio 2026; the main
   development compiler) and, earlier, MSVC 19.38 (Visual Studio 2022); WSL2 Ubuntu 22.04 with
   g++ 11 and 12. These are not rebuilt for every change.

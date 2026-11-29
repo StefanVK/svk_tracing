@@ -24,8 +24,9 @@
 #              CC / CXX (compiler, read by CMake when BUILD is first configured; default: the system g++),
 #              CCACHE=0 to build without ccache (used when installed; persist it with -v svkt-ccache:/ccache).
 # g++ 14:      docker run --rm -e CC=gcc-14 -e CXX=g++-14 svkt-linux
+# g++ 15:      docker run --rm -e CC=gcc-15 -e CXX=g++-15 svkt-linux
 # clang 18:    docker run --rm -e CC=clang-18 -e CXX=clang++-18 svkt-linux   (builds against the newest libstdc++
-#              installed, 14 in the image, not the default g++'s: the "Selected GCC installation" line below)
+#              installed, 15 in the image, not the default g++'s: the "Selected GCC installation" line below)
 # Debug:       docker run --rm -e BUILD_TYPE=Debug svkt-linux
 # ASan+UBSan:  docker run --rm -e SANITIZE=asan-ubsan svkt-linux   (LeakSanitizer needs ptrace: on a Docker without
 #              ptrace in its default seccomp profile add --cap-add SYS_PTRACE)

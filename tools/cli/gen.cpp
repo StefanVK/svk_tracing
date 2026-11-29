@@ -239,15 +239,8 @@ private:
             tr.now = int64_t(rng_.below(100000));
             reset_buf(tr);
             s.threads.push_back(std::move(tr));
-            m.clear();
-            w.u64(s.threads.back().track_id);
-            w.u8(static_cast<uint8_t>(P::TrackKind::Thread));
-            w.u64(10000 + t);
-            w.u64(0);
-            w.u64(ticks(s, 0));
             std::string nm = t < 2 ? tnames[t] : std::string(tnames[2 + (t % 2)]) + "_" + std::to_string(t);
-            w.str(nm);
-            write_msg(s, P::Msg::TrackDef, m);
+            emit_track_def(s, s.threads.back().track_id, P::TrackKind::Thread, 10000 + t, 0, nm);
         }
         for (uint32_t f = 0; f < opt_.fibers; ++f) {
             TrackOut tr;
@@ -255,15 +248,25 @@ private:
             reset_buf(tr);
             s.fibers.push_back(std::move(tr));
             s.fiber_depth.push_back(0);
-            m.clear();
-            w.u64(s.fibers.back().track_id);
-            w.u8(static_cast<uint8_t>(P::TrackKind::Fiber));
-            w.u64(0);
-            w.u64(s.threads[std::min<uint32_t>(1, T - 1)].track_id);
-            w.u64(ticks(s, 0));
-            w.str("conn " + std::to_string(f));
-            write_msg(s, P::Msg::TrackDef, m);
+            emit_track_def(s, s.fibers.back().track_id, P::TrackKind::Fiber, 0,
+                           s.threads[std::min<uint32_t>(1, T - 1)].track_id, "conn " + std::to_string(f));
         }
+    }
+
+    // A buffer of its own, not init_stream's reused one: after clear(), g++ 15.2 at -O3 reports -Wstringop-overflow
+    // inside std::vector::insert for the u64 that follows (a reallocation path that copies nothing when the vector is
+    // empty).
+    void emit_track_def(StreamGen& s, uint64_t track_id, P::TrackKind kind, uint64_t os_thread_id, uint64_t parent,
+                        const std::string& name) {
+        std::vector<uint8_t> m;
+        P::Writer w(m);
+        w.u64(track_id);
+        w.u8(static_cast<uint8_t>(kind));
+        w.u64(os_thread_id);
+        w.u64(parent);
+        w.u64(ticks(s, 0));
+        w.str(name);
+        write_msg(s, P::Msg::TrackDef, m);
     }
 
     void emit_clock(StreamGen& s, int64_t rel) {

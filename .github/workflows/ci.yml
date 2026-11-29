@@ -1,5 +1,6 @@
 # Build check + quick tests on every push to master and every pull request.
-#   - Linux with g++ (the runner's default, 13), g++ 14 and clang 18 (one job each), Windows with MSVC (Ninja).
+#   - Linux with g++ (the runner's default, 13), g++ 14, g++ 15 and clang 18 (one job each), Windows with MSVC
+#     (Ninja).
 #   - Full tree (libraries, CLI, viewer, examples, bench, tests), Release, warning-clean (outside _deps).
 #   - The same full tree as a Debug build (-O0, asserts on) with the runner's default g++ in one more Linux job.
 #   - The public headers (include/, src/common/) must be ASCII: MSVC on a CJK code page warns C4819 otherwise.
@@ -65,6 +66,8 @@ jobs:
         include:
           - { name: "g++", cc: gcc, cxx: g++, packages: "" }
           - { name: "g++ 14", cc: gcc-14, cxx: g++-14, packages: g++-14 }
+          # g++ 15 is not in Ubuntu 24.04: from the toolchain test PPA (which also brings a newer libstdc++.so.6)
+          - { name: "g++ 15", cc: gcc-15, cxx: g++-15, packages: g++-15, ppa: "ppa:ubuntu-toolchain-r/test" }
           # clang with libstdc++, not libc++: the newest one installed (the Configure step prints which)
           - { name: "clang 18", cc: clang-18, cxx: clang++-18, packages: clang-18 }
           # Debug (-O0): what a new user builds first; its own compiler cache (-g objects are larger).
@@ -81,6 +84,7 @@ jobs:
       - name: Install dependencies
         # GLFW is built X11-only (viewer/CMakeLists.txt): no Wayland / xkbcommon packages.
         run: |
+          if [ -n "${{ matrix.ppa }}" ]; then sudo add-apt-repository -y "${{ matrix.ppa }}"; fi
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ${{ matrix.packages }} \
             ninja-build pkg-config \
