@@ -208,11 +208,13 @@ class Announcer:
         """Refreshes the registry file if the port/busy state changed and, with
         cfg.discovery_multicast, sends one announcement on every announcement
         interface (all up interfaces, or only the listener's, see __init__).
-        Never raises."""
+        A failed registry write (on Windows os.replace fails while a consumer
+        has the file open for reading) is repeated at the next call until it
+        succeeds, as in the C++ client: otherwise the file would keep the old
+        state, or never appear. Never raises."""
         data = announcement(self.tr, port, busy)
         state = (port, busy)
-        if state != self._last_state:
-            self._write_registry(data)
+        if state != self._last_state and self._write_registry(data):
             self._last_state = state
         if not self.multicast:
             return
@@ -239,8 +241,9 @@ class Announcer:
         """Atomically replaces <id>.ann. The temporary file is created with a
         random name and O_EXCL (tempfile.mkstemp), so a symlink planted in the
         shared, world-writable directory is never followed; os.replace swaps
-        the directory entry itself."""
+        the directory entry itself. Returns whether the file was replaced."""
         tmp = None
+        ok = False
         try:
             _ensure_registry_dir(self.registry_dir)
             fd, tmp = tempfile.mkstemp(prefix="%016x." % self.tr.instance_id, suffix=".tmp",
@@ -254,6 +257,7 @@ class Announcer:
                     pass
             os.replace(tmp, self.registry_path)
             tmp = None
+            ok = True
         except OSError:
             pass
         finally:
@@ -262,6 +266,7 @@ class Announcer:
                     os.remove(tmp)
                 except OSError:
                     pass
+        return ok
 
     def close(self):
         try:

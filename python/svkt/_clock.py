@@ -13,8 +13,9 @@ calling ``perf_counter_ns`` directly.
 
 import collections
 import sys
-import threading
 import time
+
+from ._lock import _TracerLock
 
 now = time.perf_counter_ns
 
@@ -126,10 +127,16 @@ class ClockLog:
     spacing; the 100 ms spacing only shortens how long a live consumer holds
     events back, see :func:`sample_interval_ns`.) Each new sample is also
     streamed to the consumer. Maintained by the background thread via
-    :meth:`tick`; thread safe."""
+    :meth:`tick`; thread safe.
+
+    The lock is a ``_TracerLock`` (sections run through ``run``): saves take
+    it on the application's thread, so a signal handler that saves while the
+    same thread is inside a section gets ``_Reentrant`` instead of a deadlock,
+    and an asynchronous exception (Ctrl+C) never leaves it held, which would
+    stop the server thread at its next tick."""
 
     def __init__(self, interval_ns=None):
-        self._lock = threading.Lock()
+        self._lock = _TracerLock()
         self.interval_ns = sample_interval_ns() if interval_ns is None else int(interval_ns)
         self._init = sample()
         self._seconds = collections.deque(maxlen=max(1, 60_000_000_000 // self.interval_ns))
@@ -139,31 +146,40 @@ class ClockLog:
         self._latest = self._init
 
     def tick(self, force=False):
-        """Takes a new sample if >= interval_ns passed since the last one (or
-        force). Returns the new sample or None."""
+        """Takes a new sample if >= interval_ns passed since the last periodic
+        one (or force). Returns the new sample or None. A forced sample (for a
+        handshake or a save) is retained but does not move the periodic
+        schedule: the next periodic sample, the one streamed to the consumers
+        already connected, is still due interval_ns after the previous one, however
+        often forced samples are taken (PROTOCOL 2.2)."""
         t = now()
         if not force and t - self._last_sec_tick < self.interval_ns:
             return None
         s = sample()
-        with self._lock:
-            self._seconds.append(s)
-            self._last_sec_tick = s[0]
-            if s[0] - self._last_min_tick >= 60_000_000_000:
-                self._minutes.append(s)
-                self._last_min_tick = s[0]
-            self._latest = s
+        self._lock.run(self._add, s, force)
         return s
 
+    def _add(self, s, force):
+        self._seconds.append(s)
+        if not force:
+            self._last_sec_tick = s[0]
+        if s[0] - self._last_min_tick >= 60_000_000_000:
+            self._minutes.append(s)
+            self._last_min_tick = s[0]
+        self._latest = s
+
     def latest(self):
-        with self._lock:
-            return self._latest
+        return self._latest     # one attribute load: atomic
+
+    def _items(self):
+        items = [self._init]
+        items.extend(self._minutes)
+        items.extend(self._seconds)
+        return items
 
     def samples(self):
         """All retained samples, sorted by ticks, without duplicates."""
-        with self._lock:
-            items = [self._init]
-            items.extend(self._minutes)
-            items.extend(self._seconds)
+        items = self._lock.run(self._items)
         seen = set()
         out = []
         for s in sorted(items):

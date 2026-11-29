@@ -242,6 +242,26 @@ class Encoder:
         # thread / task churn; like the C++ encoder's forget_track).
         self._tracks_sent.discard(track)
 
+    def reconcile_tracks(self, alive):
+        """After TrackEnd / TrackDef pseudo-records were lost for this live
+        stream (``Tracer.take_live``): every track defined on this connection
+        that is not in ``alive`` gets its TrackEnd (its end time if still
+        known, else 0, "unknown") and is forgotten; every other one is defined
+        again, which also carries a rename whose TrackDef was lost. Called right
+        after the records of the same take, so each TrackEnd still follows the
+        track's records; a TrackEnd already sent in that take forgot the track,
+        so none is sent twice."""
+        self.flush()
+        sent = self._tracks_sent
+        ended = self.tr.ended_tracks
+        for track in sorted(sent):
+            if track in alive:
+                self.track_def(track, force=True)
+            else:
+                info = ended.get(track)
+                self._msg(P.MSG_TRACK_END, _TRACKEND.pack(track, info[5] if info is not None else 0))
+                sent.discard(track)
+
     def dropped(self, drops):
         """drops: {src_track: (count, t_from, t_to)}"""
         if not drops:

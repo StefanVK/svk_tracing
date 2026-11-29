@@ -66,6 +66,7 @@ from contextvars import ContextVar
 
 from . import _proto as P
 from ._clock import ClockLog, clock_domain_id, now
+from ._lock import _RLockBase, _Reentrant, _TracerLock, _noop, _undo_acquire  # noqa: F401
 
 __version__ = "0.1.0"
 CLIENT_LIBRARY = "svkt-python " + __version__
@@ -128,152 +129,6 @@ _tracer = None
 
 
 _DummyThread = getattr(threading, "_DummyThread", None)
-
-
-class _Reentrant(Exception):
-    """Raised by ``_TracerLock.run`` / ``__enter__`` when the calling thread
-    already holds the lock (instrumentation re-entered from a finalizer / signal
-    handler)."""
-
-
-# The tracer lock's base: the C RLock (its owner bookkeeping and C-level
-# release), or the pure Python one where there is no C version.
-_RLockBase = getattr(threading, "_CRLock", None) or threading._PyRLock
-
-
-def _undo_acquire(lock):
-    """Gives ``lock`` back if this thread owns it. Called on every exceptional
-    exit from a locked section: an asynchronous exception (a signal handler
-    raising ``KeyboardInterrupt``, ``PyThreadState_SetAsyncExc``) raised right
-    after ``acquire()`` returned or anywhere inside the section, the only kind
-    of exception a section can raise. Before releasing, the lock's ``repair``
-    (if set) restores the invariants the interrupted section may have left
-    half-updated. A further asynchronous exception arriving in here is dropped
-    (the first one propagates) and the step repeated (``repair`` at most three
-    times), so the lock is never left behind."""
-    repairs = 0
-    while True:
-        try:
-            if lock._is_owned():
-                if repairs < 3:
-                    repairs += 1
-                    repair = getattr(lock, "repair", None)
-                    if repair is not None:
-                        repair()
-                    repairs = 3
-                lock.release()
-            return
-        except BaseException:   # noqa: BLE001 - see docstring
-            continue
-
-
-def _noop():
-    pass
-
-
-class _TracerLock(_RLockBase):
-    """The tracer lock: not re-entrant to its users, exact about whether the
-    calling thread holds it, and never left held by an asynchronous exception.
-
-    Python code can run inside any locked section on the same thread: the
-    cyclic GC runs ``__del__`` methods and weakref callbacks on whatever thread
-    allocates, and signal handlers (and, from 3.12, finalizers) run at the
-    interpreter's eval-breaker checks, so also between the underlying acquire
-    returning and the next statement. If such code records an SVKT event, a
-    blocking re-acquire would deadlock this thread and then every application
-    thread. Callers on paths reachable from instrumentation therefore either
-    ``try_run`` (never waits) or check ``held_by_me`` first; ``run`` raises
-    ``_Reentrant`` instead of deadlocking.
-
-    It is a C ``RLock`` used for its owner bookkeeping, never acquired
-    recursively (every entry point checks ownership first): acquire and release
-    update the owner inside the same C call that takes / gives back the lock,
-    so ``held_by_me()`` is exact at every bytecode boundary and there is no
-    separate "inside" mark that a signal handler raising (Ctrl+C) between two
-    statements could leave stale.
-
-    Locked sections are ``run`` / ``try_run``, never ``with lock`` or
-    ``try: ... finally: release()``: up to Python 3.9 the interpreter also
-    checks for pending signals right after a ``try`` / ``with`` block has been
-    popped and before its ``finally`` / ``__exit__`` runs (bpo-29988, fixed in
-    3.10), so an exception raised there skips the release. ``run`` releases
-    the lock as the last call *inside* its ``try`` and gives it back from the
-    ``except`` path (``_undo_acquire``) whenever an exception, wherever it was
-    raised, leaves the section with the lock still owned. The one remaining
-    window, on every version, is a second asynchronous exception raised at the
-    first bytecode of that ``except`` path, before ``_undo_acquire`` is called
-    (two exceptions within a few bytecodes). ``__enter__`` / ``try_acquire``
-    remain for diagnostics and tests; they are only safe against asynchronous
-    exceptions from Python 3.10.
-
-    An asynchronous exception can also end a section in the middle of an
-    update. ``repair`` (optional, called with the lock held before it is
-    given back) restores the invariants that later code relies on, so such an
-    exception costs at most the records being moved, never a later failure."""
-    __slots__ = ("repair",)
-
-    held_by_me = _RLockBase._is_owned
-
-    def run(self, fn, *args):
-        """Returns ``fn(*args)``, called holding the lock (waits for it). Raises
-        ``_Reentrant`` if this thread already holds it."""
-        if self._is_owned():
-            raise _Reentrant()
-        try:
-            self.acquire()
-            r = fn(*args)
-            self.release()      # inside the try: see the class docstring
-        except BaseException:
-            _undo_acquire(self)
-            raise
-        return r
-
-    def try_run(self, fn, *args):
-        """Calls ``fn(*args)`` holding the lock if it is free right now and not
-        held by this thread; never waits. Returns whether ``fn`` ran."""
-        if self._is_owned():
-            return False
-        try:
-            if not self.acquire(False):
-                return False
-            fn(*args)
-            self.release()      # inside the try: see the class docstring
-        except BaseException:
-            _undo_acquire(self)
-            raise
-        return True
-
-    def locked(self):
-        """Whether any thread holds the lock (diagnostics and tests only)."""
-        if self._is_owned():
-            return True
-        return not self.try_run(_noop)
-
-    def try_acquire(self):
-        """Acquires the lock if it is free right now and not held by this
-        thread; never waits. Diagnostics and tests only: up to Python 3.9 an
-        asynchronous exception can leave the lock held right after this
-        returns True (the client uses ``try_run``)."""
-        if self._is_owned():
-            return False
-        try:
-            return self.acquire(False)
-        except BaseException:
-            _undo_acquire(self)
-            raise
-
-    def __enter__(self):
-        """``with lock``: diagnostics and tests only, see ``try_acquire``."""
-        if self._is_owned():
-            raise _Reentrant()
-        try:
-            self.acquire()
-        except BaseException:   # KeyboardInterrupt while waiting, or right after
-            _undo_acquire(self)
-            raise
-        return self
-
-    # release() and __exit__ are inherited unchanged (C).
 
 
 class Ctx:
@@ -449,15 +304,19 @@ class LiveState:
     """One consumer's live stream (guarded by the tracer lock): the records
     drained since its last ``take_live``, its gaps per source track (see
     ``Tracer._live_drop``) and the end time of its last streamed record per
-    source track. Each consumer has its own, so one that stops reading only
-    loses records from its own queue (bounded by ``max_live_records``)."""
-    __slots__ = ("q", "drops", "last_end", "active")
+    source track (dropped at the track's end, so thread churn does not grow
+    it). Each consumer has its own, so one that stops reading only loses
+    records from its own queue (bounded by ``max_live_records``).
+    ``pseudo_lost``: a TrackEnd / TrackDef pseudo-record did not fit
+    (``live_pseudo_max``); ``take_live`` then tells the caller to reconcile."""
+    __slots__ = ("q", "drops", "last_end", "active", "pseudo_lost")
 
     def __init__(self):
         self.q = _RecQueue()
         self.drops = {}
         self.last_end = {}
         self.active = True
+        self.pseudo_lost = False
 
 
 class _ThreadSentinel:
@@ -1175,18 +1034,32 @@ class Tracer:
             rec = pop()
             k = rec[0]
             if k >= K_TRACK_END:
-                if k == K_TRACK_END:
+                ended = k == K_TRACK_END
+                if ended:
                     if not self._retire_track(rec[2], rec[4]):
                         continue   # already ended (or never registered)
                     retired = True
+                # The track's own records were drained before its end, and no
+                # later record names it as source: its last end time goes
+                # (bounded memory under thread churn; an open gap keeps its
+                # t_from in ``drops``). Beyond live_pseudo_max the pseudo-record
+                # is lost: the flag makes the server reconcile (take_live).
                 if live is not None:
+                    if ended:
+                        last_end.pop(rec[2], None)
                     if live.n < self.live_pseudo_max:
                         live.append(rec)
+                    else:
+                        one.pseudo_lost = True
                 elif lives:
                     pmax = self.live_pseudo_max
                     for ls in lives:
+                        if ended:
+                            ls.last_end.pop(rec[2], None)
                         if ls.q.n < pmax:
                             ls.q.append(rec)
+                        else:
+                            ls.pseudo_lost = True
                 continue
             if rec[1] < lvl0:
                 # Below tier 0's level: not retained (and therefore not streamed).
@@ -1338,24 +1211,39 @@ class Tracer:
         return history, discards
 
     def take_live(self, ls):
-        """(records, drops) streamed to the consumer ``ls`` (a LiveState from
-        ``snapshot(start_live=True)``) since the last call. ``drops`` maps a
-        source track to (count, t_from, t_to). A gap is reported once the first
-        record after it was streamed (t_to = that record's end); a gap still
-        open after two calls is reported with t_to = the latest end of a lost
-        record. Empty once ``ls`` was stopped."""
+        """(records, drops, alive) streamed to the consumer ``ls`` (a LiveState
+        from ``snapshot(start_live=True)``) since the last call. ``drops`` maps
+        a source track to (count, t_from, t_to). A gap is reported once the
+        first record after it was streamed (t_to = that record's end); a gap
+        still open after two calls is reported with t_to = the latest end of a
+        lost record. Empty once ``ls`` was stopped.
+
+        ``alive`` is None, unless a TrackEnd / TrackDef pseudo-record was lost
+        for ``ls`` since the last call (its queue was full up to
+        ``live_pseudo_max``): then it is the set of tracks alive right after
+        these records, and the caller ends every track it defined that is not
+        in it and defines the others again (``Encoder.reconcile_tracks``), as
+        the C++ client's track maintenance does: a TrackEnd may come late, but
+        is never lost."""
         self.drain()
         return self.lock.run(self._take_live_locked, ls)
 
     def _take_live_locked(self, ls):
         self._drain_locked()
         if not ls.active:
-            return (), {}
+            return (), {}, None
         recs = ls.q
         ls.q = _RecQueue()
+        alive = None
+        if ls.pseudo_lost:
+            # Same lock hold as the take: consistent with the records taken.
+            # O(alive tracks), rare (only after a lost pseudo-record), and
+            # take_live runs on the server thread only.
+            alive = set(self.tracks)
+            ls.pseudo_lost = False
         drops = ls.drops
         if not drops:
-            return recs, {}
+            return recs, {}, alive
         report = {}
         keep = {}
         for src, d in drops.items():
@@ -1367,7 +1255,7 @@ class Tracer:
                 d[5] += 1
                 keep[src] = d
         ls.drops = keep
-        return recs, report
+        return recs, report, alive
 
     def stop_live(self, ls=None):
         """Ends the live stream of the consumer ``ls`` (all consumers' if None)."""
@@ -1384,6 +1272,7 @@ class Tracer:
             x.q = _RecQueue()
             x.drops = {}
             x.last_end = {}
+            x.pseudo_lost = False
 
     def new_flow_id(self):
         return (self.flow_base + next(self._flow_counter) * 0x9E3779B97F4A7C15) & P.U64_MASK
@@ -1481,7 +1370,7 @@ class zone:  # noqa: N801 - public API name
         if name.__class__ is not str or len(name) > MAX_TEXT_CHARS:
             name, trunc = _norm_text(name)
             if trunc:
-                self._flags = P.FLAG_TRUNCATED
+                self._flags |= P.FLAG_TRUNCATED
         if _getframe is not None:
             f = _getframe(1)
             e = tr.loc_keys.get((f.f_code, f.f_lasti))

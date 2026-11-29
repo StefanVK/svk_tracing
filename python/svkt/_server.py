@@ -33,10 +33,10 @@ _SAVE = struct.Struct("<IB")
 
 # Outbound queue bound. At or above it the producer stops producing for the
 # consumer (PROTOCOL 3 backpressure): no live records (they lap -> Dropped), no
-# Pongs, ClockSync, SystemInfo or OpenZone sets (the latest clock sample is kept
-# and sent later; SystemInfo and open-zone sets are sent current once below).
-# Only a handshake's history
-# and save Responses (rate limited) can exceed it.
+# Pongs or save Responses (dropped, counted in Server.replies_dropped), no
+# ClockSync, SystemInfo or OpenZone sets (the latest clock sample is kept and
+# sent later; SystemInfo and open-zone sets are sent current once below). Only
+# a handshake's history can exceed it.
 OUT_HIGH_WATER = 8 << 20
 COALESCE_BYTES = 64 << 10         # small messages are merged into chunks of this size
 MAX_PENDING_CONNS = 8
@@ -146,6 +146,9 @@ class Server(threading.Thread):
         self._consumers = []
         self._pending = []
         self._responses = collections.deque()   # (conn_id, framed bytes); appended by save workers
+        # Pongs and save Responses not queued because the consumer's outbound
+        # queue was at OUT_HIGH_WATER (the C++ client's control_replies_dropped).
+        self.replies_dropped = 0
         self._sel = None
         self._next_announce = 0.0
 
@@ -508,27 +511,29 @@ class Server(threading.Thread):
         self._close_after_flush(conn, now)
 
     def _dispatch(self, conn, mtype, payload, now):
-        """Returns False when the connection was closed / is closing."""
+        """Returns False when the connection was closed / is closing. A known
+        message whose payload is shorter than its fields (a ``str`` cut short
+        included) is ignored like an unknown type, and the connection stays
+        (PROTOCOL 3.2, as the C++ client); trailing bytes are ignored."""
         if mtype == P.MSG_PING:
             if len(payload) < _PING.size:
-                self._protocol_error(conn, now, "short Ping")
-                return False
+                return True
             token, consumer_ns = _PING.unpack_from(payload, 0)
             if conn.out_bytes < OUT_HIGH_WATER:
                 # A peer that pings but does not read gets no Pongs: the queue
                 # stays bounded (the Ping still counts for liveness).
                 conn.push(pong_msg(token, consumer_ns, clock_sample()), now)
                 self._write(conn, now)
+            else:
+                self.replies_dropped += 1
         elif mtype == P.MSG_SAVE_REQUEST:
             if len(payload) < _SAVE.size + 2:
-                self._protocol_error(conn, now, "short SaveRequest")
-                return False
+                return True
             req_id, fmt = _SAVE.unpack_from(payload, 0)
             tlen = P.S_U16.unpack_from(payload, _SAVE.size)[0]
             raw = payload[_SAVE.size + 2:_SAVE.size + 2 + tlen]
             if len(raw) < tlen:
-                self._protocol_error(conn, now, "truncated SaveRequest tag")
-                return False
+                return True
             tag = raw.decode("utf-8", "replace")
             conn_id = conn.id
 
@@ -537,10 +542,11 @@ class Server(threading.Thread):
             self.saves.request(req_id, fmt, tag, conn.loopback, done)
         elif mtype == P.MSG_SET_STREAM_LEVEL:
             if len(payload) < 1:
-                self._protocol_error(conn, now, "short SetStreamLevel")
-                return False
+                return True
             if conn.encoder is not None:
-                conn.encoder.min_level = payload[0]
+                # Above Critical means Critical (PROTOCOL 6, as the C++ client):
+                # never a level no record has, which would silence the stream.
+                conn.encoder.min_level = min(payload[0], P.LEVEL_CRITICAL)
         elif mtype == P.MSG_BYE:
             self._close(conn)
             return False
@@ -554,12 +560,16 @@ class Server(threading.Thread):
         if c.live is None:
             return
         enc = c.encoder
-        recs, drops = self.tr.take_live(c.live)
-        if not recs and not drops:
+        recs, drops, alive = self.tr.take_live(c.live)
+        if not recs and not drops and alive is None:
             return
         before = enc.records
         enc.dropped(drops)
         enc.records_(recs)
+        if alive is not None:
+            # TrackEnd / TrackDef pseudo-records were lost while the consumer
+            # was backpressured: catch up, so no track it knows stays alive.
+            enc.reconcile_tracks(alive)
         self.tr.n_streamed += enc.records - before
         c.push(enc.take(), now)
 
@@ -592,7 +602,11 @@ class Server(threading.Thread):
             except Exception:  # noqa: BLE001 - one bad connection must not affect the others
                 self._close(c)
         # Save Responses, routed by connection id; those for connections that
-        # are gone are discarded.
+        # are gone are discarded, and like Pongs they are dropped while the
+        # consumer's queue is at its bound (PROTOCOL 3: a consumer treats a
+        # missing Response as a failed request). Refusals are answered at once,
+        # so a peer that floods SaveRequests without reading would otherwise
+        # grow the queue without limit (every request refreshes its liveness).
         if self._responses:
             by_id = {c.id: c for c in self._consumers
                      if c.sock is not None and c.state == "consumer"}
@@ -600,7 +614,10 @@ class Server(threading.Thread):
                 cid, data = self._responses.popleft()
                 c = by_id.get(cid)
                 if c is not None:
-                    c.push(data, now)
+                    if c.out_bytes < OUT_HIGH_WATER:
+                        c.push(data, now)
+                    else:
+                        self.replies_dropped += 1
         open_snap = None   # one open-zone snapshot per pass, shared by the consumers due
         for c in list(self._consumers):
             if c.sock is None or c.state != "consumer":

@@ -201,7 +201,10 @@ u8  payload[size-1]
 message MUST be ignored. A producer MAY skip, without processing, any consumer
 message larger than it buffers (the C++ client: > 128 KiB, which covers every
 request defined in version 1), in the same way as an unknown type; a size of 0
-or above 16 MiB is a framing violation (`Error{Protocol}`).
+or above 16 MiB is a framing violation (`Error{Protocol}`). A producer MUST
+ignore a known consumer message whose payload is shorter than its defined
+fields (including a `str` cut short), like an unknown type: the connection
+stays open.
 
 ## 4. Producer → consumer messages
 
@@ -407,7 +410,7 @@ tracks carry `FiberSlice` records for the intervals they executed each fiber.
 |------|------|---------|
 | 0x81 | Ping | `u64 token` · `u64 consumer_ns` (consumer **monotonic** ns) — producer answers with Pong. Also the heartbeat. |
 | 0x82 | SaveRequest | `u32 request_id` · `u8 format` (0 native, 1 Chrome JSON) · `str tag` — producer saves a snapshot to its save directory. The producer chooses the file name: `<process>_<pid>_<UTC yyyymmdd-hhmmss>[_<tag>].svkt/.json`, `tag` sanitised to `[A-Za-z0-9_-]{0,48}` and `<process>` to a safe file-name subset (disallowed characters replaced by `_` or dropped — implementation-defined; empty → `process`), created exclusively (never overwrites), subject to quota (count and bytes of `*.svkt`/`*.json` in the save directory; over quota → refused, old files are never deleted) and rate limit (1 in flight, starts ≥ 5 s apart). Loopback peers need the producer's `allow_remote_save`, others `allow_remote_save_from_network`. Answered with Response (message = final path). The default save directory is private to the producer's user. |
-| 0x83 | SetStreamLevel | `u8 level` — streaming filter for this connection only: records below `level` are not sent. Never changes what is recorded; reset on disconnect. |
+| 0x83 | SetStreamLevel | `u8 level` — streaming filter for this connection only: records below `level` are not sent; a `level` above 3 is treated as 3 (Critical). Never changes what is recorded; reset on disconnect. |
 | 0x84 | Bye | consumer disconnecting |
 
 ## 7. Discovery

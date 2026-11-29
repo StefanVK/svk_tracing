@@ -8,7 +8,7 @@ import time
 import unittest
 
 import svkt
-from svkt import _clock, _encode, _sysinfo
+from svkt import _clock, _core, _encode, _sysinfo
 from svkt import _proto as P
 from svkt._clock import clock_domain_id
 from helpers import TracerTestCase, system_monotonic_ns as qpc_ns
@@ -146,6 +146,29 @@ class PrimitiveTests(unittest.TestCase):
             self.assertLessEqual(before - 1000, mono)
             self.assertLessEqual(mono, after + 1000)
         self.assertEqual(_clock.MONO_OFFSET == 0, sys.version_info >= (3, 10))
+
+    def test_forced_clock_samples_do_not_delay_the_periodic_one(self):
+        # Handshakes and saves force a sample for the new consumer / the file.
+        # The periodic one, streamed to the consumers already connected, must
+        # still come every interval (PROTOCOL 2.2): before the fix each forced
+        # sample restarted the interval, so forced samples taken more often than
+        # that suppressed the periodic one for good.
+        log = _clock.ClockLog(interval_ns=50_000_000)
+        time.sleep(0.06)
+        self.assertIsNotNone(log.tick())
+        t_end = time.monotonic() + 1.0
+        periodic = None
+        forced = []
+        while periodic is None and time.monotonic() < t_end:
+            time.sleep(0.02)
+            forced.append(log.tick(force=True))
+            periodic = log.tick()
+        self.assertIsNotNone(periodic, "no periodic sample among %d forced ones" % len(forced))
+        # Forced samples are still retained and returned.
+        ticks = [s[0] for s in log.samples()]
+        for s in forced:
+            self.assertIn(s[0], ticks)
+        self.assertEqual(log.latest(), periodic)
 
 
 class AppSystemInfoTests(unittest.TestCase):
@@ -471,6 +494,23 @@ class SeverityTests(TracerTestCase):
         got = {z["name"]: z["severity"] for z in m.zones()}
         self.assertEqual(got, {"kw": "warning", "kw_cleared": "info"})
         self.assertEqual(m.zones("kw")[0]["args_d"], {"k": 1})
+
+    def test_zone_severity_keyword_with_truncated_name(self):
+        # A name cut to MAX_TEXT_CHARS adds TRUNCATED to the severity bits: before
+        # the fix it replaced them, so such a zone was recorded as Info.
+        class LongRepr:
+            def __str__(self):
+                return "r" * (_core.MAX_TEXT_CHARS + 10)
+        with svkt.zone("n" * (_core.MAX_TEXT_CHARS + 10), severity=svkt.ERROR):
+            pass
+        with svkt.zone(LongRepr(), severity=svkt.WARNING):
+            pass
+        m = self.roundtrip()
+        zs = sorted(m.zones(), key=lambda z: z["name"][0])
+        self.assertEqual([(z["name"][0], z["severity"]) for z in zs],
+                         [("n", "error"), ("r", "warning")])
+        for z in zs:
+            self.assertTrue(z["flags"] & P.FLAG_TRUNCATED, z["name"][0])
 
     def test_invalid_severities_are_clamped(self):
         for i, sev in enumerate((7, -1, "x", None, 1.5, 2.9, True, 0, 1, 2)):

@@ -22,7 +22,6 @@ Everything is a cheap no-op before :func:`init` and after :func:`shutdown`.
 
 import atexit
 import os
-import threading
 import time
 
 from . import _core
@@ -45,7 +44,12 @@ __all__ = [
     "Config", "DETAIL", "NORMAL", "IMPORTANT", "CRITICAL", "INFO", "WARNING", "ERROR", "__version__",
 ]
 
-_init_lock = threading.Lock()
+# init() / shutdown() run under this lock. A _TracerLock: a signal handler that
+# calls shutdown() (or init()) while this thread is already inside one of them,
+# e.g. a second Ctrl+C while the first shutdown joins the server thread, finds
+# the lock held by its own thread and returns instead of deadlocking, and an
+# asynchronous exception never leaves it held.
+_init_lock = _core._TracerLock()
 _atexit_registered = False
 
 
@@ -72,37 +76,44 @@ def init(process_name=None, port=P.DEFAULT_PORT, **options):
       POSIX <TMPDIR or /tmp>/svkt-<euid>, private),
       ``save_max_files`` (50), ``save_max_bytes`` (2 GiB)
 
-    Returns True if started, False if already active. Raises ValueError /
-    TypeError on invalid options.
+    Returns True if started, False if already active (also when called from a
+    signal handler while this thread is inside init() or shutdown()). Raises
+    ValueError / TypeError on invalid options.
     """
+    try:
+        return _init_lock.run(_init_locked, process_name, port, options)
+    except _core._Reentrant:
+        return False
+
+
+def _init_locked(process_name, port, options):
     global _atexit_registered
-    with _init_lock:
-        if _core._tracer is not None:
-            return False
-        cfg = Config(process_name=process_name, port=port, **options)
-        tr = _core.Tracer(cfg)
-        listener, bound_port = None, 0
-        if cfg.enable_server:
-            from ._server import bind_listener
-            listener, bound_port = bind_listener(cfg)
-        announcer = None
-        if cfg.enable_server and cfg.enable_discovery and listener is not None:
-            from ._discovery import Announcer
-            try:
-                listen_address = listener.getsockname()[0]
-            except OSError:
-                listen_address = None
-            # Announced only where the listener listens (PROTOCOL 7.1).
-            announcer = Announcer(tr, listen_address)
-        from ._server import Server
-        srv = Server(tr, listener, bound_port, announcer)
-        tr.server = srv
-        _core._set_tracer(tr)
-        srv.start()
-        if cfg.install_atexit and not _atexit_registered:
-            atexit.register(_atexit_shutdown)
-            _atexit_registered = True
-        return True
+    if _core._tracer is not None:
+        return False
+    cfg = Config(process_name=process_name, port=port, **options)
+    tr = _core.Tracer(cfg)
+    listener, bound_port = None, 0
+    if cfg.enable_server:
+        from ._server import bind_listener
+        listener, bound_port = bind_listener(cfg)
+    announcer = None
+    if cfg.enable_server and cfg.enable_discovery and listener is not None:
+        from ._discovery import Announcer
+        try:
+            listen_address = listener.getsockname()[0]
+        except OSError:
+            listen_address = None
+        # Announced only where the listener listens (PROTOCOL 7.1).
+        announcer = Announcer(tr, listen_address)
+    from ._server import Server
+    srv = Server(tr, listener, bound_port, announcer)
+    tr.server = srv
+    _core._set_tracer(tr)
+    srv.start()
+    if cfg.install_atexit and not _atexit_registered:
+        atexit.register(_atexit_shutdown)
+        _atexit_registered = True
+    return True
 
 
 def _atexit_shutdown():
@@ -114,15 +125,24 @@ def _atexit_shutdown():
 
 def shutdown(timeout=5.0):
     """Stops recording and the server thread (a connected consumer receives the
-    remaining live data and Goodbye); removes the registry file."""
-    with _init_lock:
-        tr = _core._tracer
-        if tr is None:
-            return
-        _core._set_tracer(None)
-        tr.active = False
-        if tr.server is not None:
-            tr.server.stop(timeout)
+    remaining live data and Goodbye); removes the registry file.
+
+    Called from a signal handler while this thread is already inside
+    shutdown() (or init()), it returns at once: the outer call finishes."""
+    try:
+        _init_lock.run(_shutdown_locked, timeout)
+    except _core._Reentrant:
+        pass
+
+
+def _shutdown_locked(timeout):
+    tr = _core._tracer
+    if tr is None:
+        return
+    _core._set_tracer(None)
+    tr.active = False
+    if tr.server is not None:
+        tr.server.stop(timeout)
 
 
 def is_active():
@@ -189,7 +209,7 @@ def _after_fork_in_child():
     # long-lived child does not keep the parent's port listening.
     # set_system_info() entries stay (process state); only their lock is renewed.
     global _init_lock
-    _init_lock = threading.Lock()
+    _init_lock = _core._TracerLock()
     _sysinfo._after_fork_in_child()
     tr = _core._tracer
     _core._set_tracer(None)

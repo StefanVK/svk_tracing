@@ -21,7 +21,7 @@ import unittest
 import svkt
 from svkt import _core
 from svkt import _proto as P
-from svkt import _server
+from svkt import _server, _sysinfo
 from helpers import PERF_GATES, TracerTestCase
 from svkt_decoder import Consumer
 
@@ -111,6 +111,82 @@ class ReentrancyTests(TracerTestCase):
                 with self.assertRaises(_core._Reentrant):
                     tr.stats()
         run_with_timeout(self, body)
+
+    def test_save_or_set_system_info_reentered_inside_their_locks_raises(self):
+        # A signal handler that calls svkt.save() / set_system_info() while the
+        # same thread is inside the clock log's or the system info's locked
+        # section. Before the fix (plain Locks) that deadlocked the thread.
+        tr = _core.current_tracer()
+        path = os.path.join(self.tmp, "reentrant.svkt")
+        self.addCleanup(_sysinfo._reset_app_info)
+
+        def inside_clock_lock():
+            with self.assertRaises(_core._Reentrant):
+                svkt.save(path)
+            self.assertTrue(svkt.set_system_info("reentrant", "1"))   # another lock
+
+        def inside_app_lock():
+            with self.assertRaises(_core._Reentrant):
+                svkt.save(path)
+            with self.assertRaises(_core._Reentrant):
+                svkt.set_system_info("reentrant", "2")
+
+        def body():
+            tr.clock._lock.run(inside_clock_lock)
+            _sysinfo._app_lock.run(inside_app_lock)
+        run_with_timeout(self, body)
+        self.assertEqual(svkt.save(path), path)     # both locks are free again
+
+    def test_shutdown_and_init_reentered_from_a_signal_handler_return(self):
+        # A SIGINT / SIGTERM handler that calls svkt.shutdown() (or init()) while
+        # this thread is already inside shutdown(), e.g. a second Ctrl+C while
+        # the first shutdown joins the server thread. Before the fix the handler
+        # blocked for good on the init lock its own thread held (the process hung
+        # at exit). The handler runs inside the server stop (signal.raise_signal
+        # runs it before returning).
+        if threading.current_thread() is not threading.main_thread():
+            self.skipTest("signal handlers only run on the main thread")
+        tr = _core.current_tracer()
+        srv = tr.server
+        real_stop = srv.stop
+        got = []
+
+        def handler(signum, frame):
+            got.append(svkt.init("nested", port=0, enable_discovery=False, install_atexit=False))
+            svkt.shutdown()
+            got.append("shutdown returned")
+
+        def stop(timeout=5.0):
+            signal.raise_signal(signal.SIGINT)
+            real_stop(timeout)
+        srv.stop = stop
+        # A deadlock here would hang this (main) thread: fail the run instead.
+        faulthandler.dump_traceback_later(60, exit=True)
+        self.addCleanup(faulthandler.cancel_dump_traceback_later)
+        old = signal.signal(signal.SIGINT, handler)
+        try:
+            svkt.shutdown()
+        finally:
+            signal.signal(signal.SIGINT, old)
+        self.assertEqual(got, [False, "shutdown returned"])
+        self.assertFalse(svkt.is_active())
+        self.assertFalse(srv.is_alive(), "the outer shutdown finished the job")
+        # init() re-entered from inside init(): returns False, starts nothing.
+        nested = []
+        real_set = _core._set_tracer
+
+        def set_tracer(t):
+            if t is not None and not nested:
+                nested.append(svkt.init("nested", port=0, enable_discovery=False, install_atexit=False))
+            real_set(t)
+        _core._set_tracer = set_tracer
+        try:
+            self.start()
+        finally:
+            _core._set_tracer = real_set
+        faulthandler.cancel_dump_traceback_later()
+        self.assertEqual(nested, [False])
+        self.assertEqual(_core.current_tracer().process_name, "svkt_test")
 
     def use_locks(self, cls):
         """Replaces both tracer locks by instances of the _TracerLock subclass
@@ -415,6 +491,9 @@ class ReentrancyTests(TracerTestCase):
                     sys.settrace(None)
                 self.assertFalse(tr.lock.held_by_me(), "%s: tier lock left held at bytecode %d" % (name, at))
                 self.assertFalse(tr.loc_lock.held_by_me(), "%s: loc lock left held at bytecode %d" % (name, at))
+                self.assertFalse(tr.clock._lock.held_by_me(), "%s: clock lock left held at bytecode %d" % (name, at))
+                self.assertFalse(_sysinfo._app_lock.held_by_me(),
+                                 "%s: system info lock left held at bytecode %d" % (name, at))
                 if st["n"] < at:
                     break       # completed before reaching the injection point
             self.assertGreater(raised, 10, name)
@@ -454,9 +533,19 @@ class ReentrancyTests(TracerTestCase):
         inject("register_loc", lambda: tr.register_loc(("inject", next(seq)), "n", "f", "file.py", 1, 0, 1))
         inject("ended-track scan", lambda: tr.drain(maintain=True), ended_track)
         tr.ended_soft_max = _core.MAX_ENDED_TRACKS
+        # The other locks taken on application threads (before the fix plain
+        # Locks in with blocks: on 3.8 / 3.9 left held, and the server thread
+        # then stopped at its next tick / connect).
+        inject("clock tick", lambda: tr.clock.tick(force=True))
+        inject("clock samples", tr.clock.samples)
+        self.addCleanup(_sysinfo._reset_app_info)
+        inject("set_system_info", lambda: svkt.set_system_info("injected", next(seq)))
+        inject("system info snapshot", _sysinfo.snapshot)
 
         self.assert_lock_clean(tr.lock)
         self.assert_lock_clean(tr.loc_lock)
+        self.assert_lock_clean(tr.clock._lock)
+        self.assert_lock_clean(_sysinfo._app_lock)
         recs = []
         for q in tr.tiers:
             self.assertEqual(sum(map(len, q.chunks())), len(q))
@@ -952,6 +1041,40 @@ class ConnectionTests(TracerTestCase):
         self.assertLess(c.out_bytes, limit + (256 << 10))
         self.assertLess(len(c.out), 64)
 
+    def test_outbound_queue_bounded_for_peer_that_floods_save_requests_but_never_reads(self):
+        # Every refused SaveRequest (here: an unknown format, refused whatever the
+        # save settings) is answered at once. Before the fix these Responses were
+        # queued without the bound: about 3 times the bytes the peer sent, for
+        # good, and every request kept the peer alive.
+        tr = _core.current_tracer()
+        old = _server.OUT_HIGH_WATER
+        limit = 64 << 10
+        _server.OUT_HIGH_WATER = limit
+        self.addCleanup(setattr, _server, "OUT_HIGH_WATER", old)
+        srv = tr.server
+        dropped0 = srv.replies_dropped
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.addCleanup(s.close)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        s.connect(("127.0.0.1", svkt.port()))
+        s.sendall(b"SVKT" + struct.pack("<HH", 1, 1))
+        req = struct.pack("<IB", 8, P.MSG_SAVE_REQUEST) + struct.pack("<IBH", 1, 7, 0)
+        burst = req * 5000
+        s.settimeout(10)
+        for _ in range(30):          # 150k requests (1.8 MB) -> would queue about 6 MB
+            s.sendall(burst)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            c = srv._consumers[0] if srv._consumers else None
+            if (c is not None and not c.inbuf and not srv._responses
+                    and time.monotonic() - c.last_rx > 0.2):
+                break
+            time.sleep(0.05)
+        c = srv._consumers[0] if srv._consumers else None
+        self.assertIsNotNone(c, "a consumer that keeps sending must be kept")
+        self.assertLess(c.out_bytes, limit + (256 << 10))
+        self.assertGreater(srv.replies_dropped - dropped0, 100000)
+
     def _burst_overflowing_live_queue(self, n=500):
         """Connects, then records a burst that reaches the live queue in one drain
         (max_live_records=20). Returns (consumer, t_last_lost_end_upper_bound)."""
@@ -1135,6 +1258,142 @@ class TrackChurnTests(TracerTestCase):
         gc.collect()
         tr.drain()
         self.assertLessEqual(len(tr.ended_tracks), 10)
+
+    def unowned_live_states(self, n, **options):
+        """A tracer without listener and ``n`` live streams no consumer owns
+        (the server thread is kept from ending them)."""
+        self.restart(enable_server=False, **options)
+        tr = _core.current_tracer()
+        tr.server._reap_orphan_lives = lambda: None
+        self.addCleanup(vars(tr.server).pop, "_reap_orphan_lives", None)
+        return tr, [tr.snapshot(start_live=True)[2] for _ in range(n)]
+
+    def churn_threads(self, tr, n):
+        """n short-lived threads, one zone each; returns once all have ended."""
+        def worker(i):
+            with svkt.zone("short-lived", i=i):
+                pass
+        for i in range(n):
+            th = threading.Thread(target=worker, args=(i,), name="worker-%d" % i)
+            th.start()
+            th.join()
+        deadline = time.monotonic() + 5
+        while True:
+            gc.collect()
+            tr.drain()
+            if not any(str(i[4]).startswith("worker-") for i in list(tr.tracks.values())):
+                break
+            self.assertLess(time.monotonic(), deadline, "the threads' ends were not seen")
+            time.sleep(0.01)
+
+    def test_live_last_end_forgets_ended_threads(self):
+        # Before the fix every source thread ever streamed left an entry in each
+        # live consumer's last_end until it disconnected (thread-per-request
+        # servers: about 100 B per request per consumer, for good).
+        for n in (1, 2):    # the inlined one-consumer path and the loop
+            tr, lives = self.unowned_live_states(n)
+            for _ in range(3):
+                self.churn_threads(tr, 300)
+                for ls in lives:
+                    recs, _drops, _alive = tr.take_live(ls)
+                    self.assertGreaterEqual(sum(1 for r in recs if r[0] == P.REC_ZONE), 300)
+            for ls in lives:
+                self.assertLess(len(ls.last_end), 10, "consumers: %d" % n)
+
+    def test_gap_of_an_ended_thread_is_still_reported(self):
+        # The live queue is full when the threads end: their gaps are open, and
+        # must still be reported (once each) after last_end forgot them.
+        tr, (ls,) = self.unowned_live_states(1, max_live_records=10)
+        with svkt.zone("fills"):
+            pass
+        self.churn_threads(tr, 30)
+        self.assertEqual(list(ls.last_end), [tr.thread_ctx().track])
+        reported = {}
+        streamed = 0
+        for _ in range(4):
+            recs, drops, _alive = tr.take_live(ls)
+            streamed += sum(1 for r in recs if r[0] == P.REC_ZONE)
+            for src, d in drops.items():
+                self.assertNotIn(src, reported, "a gap is reported once")
+                reported[src] = d
+        lost = sum(d[0] for d in reported.values())
+        self.assertGreater(lost, 10)
+        self.assertEqual(streamed + lost, 31)
+        self.assertEqual(lost, tr.n_dropped_stream)
+        self.assertEqual(ls.drops, {})
+
+    def test_lost_track_end_and_rename_are_reconciled(self):
+        # A consumer that pings but stops reading: its live queue fills up to
+        # live_pseudo_max with TrackEnd / TrackDef pseudo-records, and later ones
+        # are lost. Before the fix that was silent: a thread the consumer knew
+        # stayed alive at the consumer for good, and a rename was lost.
+        from svkt._encode import Encoder
+        from svkt_decoder import Model, iter_frames
+        tr, (ls,) = self.unowned_live_states(1, max_live_records=10)
+        phase2, phase3 = threading.Event(), threading.Event()
+        ready = []
+
+        def known(role):
+            with svkt.zone("known " + role):
+                pass
+            ready.append((role, tr.thread_ctx().track))
+            phase2.wait(10)
+            if role == "renamed":
+                svkt.set_thread_name("new name")
+            if role != "ends":
+                phase3.wait(10)
+        ths = [threading.Thread(target=known, args=(r,), name="known-" + r)
+               for r in ("ends", "renamed", "stays")]
+        for th in ths:
+            th.start()
+        self.addCleanup(phase3.set)
+        self.addCleanup(phase2.set)
+        deadline = time.monotonic() + 5
+        while len(ready) < 3 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        tracks = dict(ready)
+        self.assertEqual(len(tracks), 3)
+        enc = Encoder(tr)
+        recs, drops, alive = tr.take_live(ls)
+        self.assertIsNone(alive)
+        enc.records_(recs)                                   # the consumer knows the three
+        enc.take()
+        # Without a take: fill the queue up to live_pseudo_max.
+        main = tr.thread_ctx().track
+        for _ in range(tr.live_pseudo_max + 10):
+            tr.append((_core.K_TRACK_DEF, svkt.CRITICAL, main, main, 0))
+        tr.drain()
+        self.assertTrue(ls.pseudo_lost)
+        phase2.set()                                         # one ends, one is renamed
+        ths[0].join(5)
+        deadline = time.monotonic() + 5
+        while tracks["ends"] in tr.tracks and time.monotonic() < deadline:
+            gc.collect()
+            tr.drain()
+            time.sleep(0.01)
+        self.assertNotIn(tracks["ends"], tr.tracks)
+        while tr.tracks[tracks["renamed"]][4] != "new name" and time.monotonic() < deadline:
+            time.sleep(0.01)
+        tr.drain()
+        recs, drops, alive = tr.take_live(ls)
+        self.assertIsNotNone(alive)
+        self.assertFalse(ls.pseudo_lost)
+        enc.dropped(drops)
+        enc.records_(recs)
+        enc.reconcile_tracks(alive)
+        m = Model()
+        for mtype, payload in iter_frames(enc.take())[0]:
+            m.apply(mtype, payload)
+        self.assertEqual(list(m.track_ends), [tracks["ends"]])
+        self.assertGreater(m.track_ends[tracks["ends"]], 0, "its end time is still known")
+        self.assertEqual(m.tracks[tracks["renamed"]]["name"], "new name")
+        self.assertIn(tracks["stays"], m.tracks)
+        self.assertNotIn(tracks["ends"], enc._tracks_sent)
+        # Nothing was lost since: the next take needs no reconciling.
+        self.assertIsNone(tr.take_live(ls)[2])
+        phase3.set()
+        for th in ths:
+            th.join(5)
 
 
 class EndedTrackPruneTests(TracerTestCase):

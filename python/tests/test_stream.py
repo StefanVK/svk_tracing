@@ -315,6 +315,39 @@ class StreamTests(TracerTestCase):
         m = self.roundtrip()
         self.assertEqual(len(m.zones("filtered")), 1)
 
+    def test_set_stream_level_above_critical_means_critical(self):
+        # PROTOCOL 6 (as the C++ client): a level above 3 is treated as 3. Before
+        # the fix it filtered every record, warnings and open zones included.
+        c = self.connect()
+        self.assertTrue(c.wait_for(history_done))
+        entered = threading.Event()
+        release = threading.Event()
+
+        def hold():
+            with svkt.zone("open critical", level=svkt.CRITICAL):
+                entered.set()
+                release.wait(10)
+        c.set_stream_level(200)
+        time.sleep(0.1)   # let the producer process it
+        th = threading.Thread(target=hold)
+        th.start()
+        try:
+            self.assertTrue(entered.wait(5))
+            with svkt.zone("filtered", level=svkt.IMPORTANT):
+                pass
+            with svkt.zone("passes", level=svkt.CRITICAL):
+                pass
+            svkt.warn("warning passes")
+            self.assertTrue(c.wait_for(
+                lambda m: m.zones("passes") and m.of_kind("Instant") and any(
+                    o["name"] == "open critical" for s in m.open_sets.values() for o in s),
+                ping_every=0.5))
+        finally:
+            release.set()
+            th.join()
+        self.assertEqual(c.model.zones("filtered"), [])
+        self.assertEqual([r["name"] for r in c.model.of_kind("Instant")], ["warning passes"])
+
     def test_severity_in_history_and_live(self):
         """Severity reaches the consumer in history and live data; the stream
         level filters by level only (a warning with a low explicit level is
@@ -630,15 +663,29 @@ class StreamTests(TracerTestCase):
                 break
             data += chunk
         self.assertTrue(data.startswith(b"SVKT"))
-        # unknown message types are skipped; short known message -> protocol error
+        # unknown message types are skipped, and so are known messages that are
+        # too short (PROTOCOL 3.2, as the C++ client): the connection stays.
+        # Before the fix a short one was answered with Error{Protocol} and closed.
         c2 = self.connect()
         self.assertTrue(c2.wait_for(history_done))
         c2.send(0x99, b"whatever")
         c2.ping(token=5)
         self.assertTrue(c2.wait_for(lambda m: m.pongs))
-        c2.send(P.MSG_PING, b"\x01\x02")
-        self.assertTrue(c2.wait_for(lambda m: m.errors))
-        self.assertTrue(c2.wait_closed())
+        c2.send(P.MSG_PING, b"\x01\x02")                            # short Ping
+        c2.send(P.MSG_SAVE_REQUEST, struct.pack("<IB", 7, 0))       # no tag length
+        c2.send(P.MSG_SAVE_REQUEST, struct.pack("<IBH", 8, 0, 10) + b"ab")   # tag cut short
+        c2.send(P.MSG_SET_STREAM_LEVEL, b"")                        # no level
+        c2.ping(token=6)
+        self.assertTrue(c2.wait_for(lambda m: any(p["token"] == 6 for p in m.pongs)))
+        time.sleep(0.1)     # a Response to a SaveRequest would have been routed by now
+        c2.ping(token=7)
+        self.assertTrue(c2.wait_for(lambda m: any(p["token"] == 7 for p in m.pongs)))
+        self.assertEqual(c2.model.errors, [])
+        self.assertEqual(c2.model.responses, [], "the short SaveRequests were ignored")
+        self.assertFalse(c2.closed)
+        with svkt.zone("after short messages"):   # the stream level is unchanged
+            pass
+        self.assertTrue(c2.wait_for(lambda m: m.zones("after short messages"), ping_every=0.5))
         # the server survives and accepts a new consumer
         c3 = self.connect()
         self.assertTrue(c3.wait_for(history_done))

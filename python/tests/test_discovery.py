@@ -210,6 +210,60 @@ class AnnounceInterfaceTests(TracerTestCase):
         a.announce(1234, False)
         self.assertEqual(sock.sent, ["192.0.2.7"])
 
+    def test_failed_registry_write_is_repeated(self):
+        # On Windows os.replace fails while a consumer has the .ann file open
+        # for reading (the reader opens it without delete sharing). The write
+        # must be repeated at the next announce, also when the state did not
+        # change since: before the fix the file kept the old state for good.
+        from svkt import _discovery
+        a = self.announcer(discovery_multicast=False)
+        self.addCleanup(a.close)
+
+        def busy_in_file():
+            with open(a.registry_path, "rb") as f:
+                return parse_announcement(f.read())["busy"]
+
+        a.announce(1234, False)
+        self.assertEqual(busy_in_file(), 0)
+        real = _discovery.os.replace
+        fails = [2]
+
+        def flaky_replace(src, dst):
+            if fails[0]:
+                fails[0] -= 1
+                raise PermissionError(13, "file in use")
+            return real(src, dst)
+        _discovery.os.replace = flaky_replace
+        try:
+            a.announce(1234, True)
+            self.assertEqual(busy_in_file(), 0)       # failed: the old state is still there
+            a.announce(1234, True)                    # fails again
+            self.assertEqual(busy_in_file(), 0)
+            a.announce(1234, True)                    # same state, retried
+            self.assertEqual(busy_in_file(), 1)
+        finally:
+            _discovery.os.replace = real
+        self.assertEqual(fails[0], 0)
+        self.assertEqual([n for n in os.listdir(os.path.dirname(a.registry_path))
+                          if n.endswith(".tmp")], [], "temporary files are removed")
+
+    def test_failed_first_registry_write_is_repeated(self):
+        from svkt import _discovery
+        a = self.announcer(discovery_multicast=False)
+        self.addCleanup(a.close)
+        real = _discovery._ensure_registry_dir
+
+        def no_dir(path):
+            raise OSError("cannot create the directory yet")
+        _discovery._ensure_registry_dir = no_dir
+        try:
+            a.announce(1234, False)
+        finally:
+            _discovery._ensure_registry_dir = real
+        self.assertFalse(os.path.exists(a.registry_path))
+        a.announce(1234, False)
+        self.assertTrue(os.path.exists(a.registry_path))
+
     def test_explicit_interfaces_and_any_address(self):
         a = self.announcer(bind_address="127.0.0.1", discovery_interfaces=["127.0.0.1", "192.0.2.9"])
         self.addCleanup(a.close)
