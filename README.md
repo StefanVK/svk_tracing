@@ -8,9 +8,10 @@ a GUI from several processes at once, and saves whatever is retained on demand.
 
 * **Never stalls the application.** Recording is a lock-free append into a pre-faulted
   chunk; no heap allocation, no syscalls, no I/O on the hot path. A static zone costs
-  21–24 ns (Linux, g++) / 22–23 ns (Windows, MSVC) on the machine described under
-  [Performance](#performance); 0 of 20 M events took longer than 1 ms there even with the pool
-  full and a concurrent 88 MiB save running. If trace memory cannot be obtained within
+  21 to 43 ns depending on the CPU (21–23 ns on two AMD CPUs, 29 and 43 ns on two Intel Xeon
+  generations, see [Performance](#performance)); none of 200 M measured zones took 1 ms or
+  longer on any of them, even with the pool full and a concurrent 88 MiB save running. If
+  trace memory cannot be obtained within
   ~50-100 µs (a bulk user descheduled while holding the pool lock) the event is dropped and
   accounted, not waited for. The one exception is a thread's first contact with the pool,
   once per thread: see [Recording contract](#recording-contract).
@@ -189,7 +190,7 @@ void worker(int index) {
         // ... (wait for the next Task from the queue; return when the camera has stopped)
         SVKT_ZONE("process frame").flow_end(t.flow).args("frame", t.frame, "worker", index);  // arrow ends here
         {
-            SVKT_ZONE("detect");  // static zone: ~20-35 ns, no lock, no allocation
+            SVKT_ZONE("detect");  // static zone: ~20-45 ns, no lock, no allocation
             spin_us(1500 + static_cast<int>(t.frame % 7) * 200);
         }
         const std::string stage = t.frame % 2 ? "classify/odd" : "classify/even";
@@ -665,40 +666,32 @@ The Python client has its own suite: `cd python && python -m unittest discover -
 
 ## Performance
 
-Measured on one machine (12 hardware threads, invariant TSC 3.6 GHz), Release builds;
-instrumentation cost and latency on 2026-11-24 with Windows 11 / MSVC 19.52 and Linux = Ubuntu
-24.04 / g++ 13.3 in Docker (inside the WSL2 VM) (`svkt_bench`); the viewer and reader table with
-MSVC 19.38 and WSL2 Ubuntu 22.04 / g++ 11.4 (`svkt info --bench`, `svkt_viewer --selftest`).
+**Instrumentation cost and latency** are measured with `svkt_bench` on several machines; the
+full tables, how they were measured and what is still missing (bare-metal Linux, current desktop
+CPUs) are in [docs/PERFORMANCE.md](docs/PERFORMANCE.md), generated from the result files in
+`bench/results`. In short (2026-11-29, Release builds, single thread, median of five runs; the
+Linux rows are one g++ 13 binary):
 
-**Instrumentation cost** (single thread, per operation, incl. two timestamp reads per zone;
-median of three `svkt_bench --quick` runs, which spread by about ±1 ns; WSL2 with g++ 11.4 is
-within ±2 ns of the Linux column):
+| CPU (where) | timestamp read | static zone `SVKT_ZONE` | zone + 2 numeric args | runtime-named zone + 2 args | zone filtered out by level | M zones/s, 1 / 4 threads |
+|---|---:|---:|---:|---:|---:|---:|
+| AMD Ryzen 5 3600, Zen 2 (desktop PC, Windows, MSVC 19.52) | 9.4 ns | 23.3 ns | 28.0 ns | 36.6 ns | 2.3 ns | 42 / 145 |
+| the same PC (Linux in Docker / WSL2) | 9.5 ns | 22.4 ns | 27.7 ns | 38.0 ns | 2.4 ns | 43 / 153 |
+| AMD EPYC 9B14, Zen 4 (cloud VM) | 10.3 ns | 21.0 ns | 22.0 ns | 28.0 ns | 2.4 ns | 47 / 183 |
+| Intel Xeon, Cascade Lake (cloud VM) | 8.0 ns | 28.8 ns | 34.7 ns | 45.5 ns | 2.1 ns | 34 / 136 |
+| Intel Xeon Platinum 8481C, Sapphire Rapids (cloud VM) | 16.1 ns | 43.0 ns | 49.0 ns | 81.8 ns | 1.7 ns | 23 / 92 |
 
-| | Windows | Linux |
-|---|---:|---:|
-| `now_ticks()` (rdtsc) | 9.5 ns | 9.4 ns |
-| static zone `SVKT_ZONE` | 22.3 ns | 21.3 ns |
-| zone + 2 numeric args, `SVKT_ZONE("x").args(...)` | 27.1 ns | 25.5 ns |
-| zone + 1 `std::string` arg | 28.7 ns | 32.9 ns |
-| runtime-named zone + 2 args, `.name(s).args(...)` | 35.0 ns | 34.0 ns |
-| `SVKT_ZONE_NAMED` + 2 args added later | 35.5 ns | 29.3 ns |
-| instant / plot | 13.1 / 14.7 ns | 11.6 / 12.3 ns |
-| zone filtered out by level | 2.3 ns | 2.2 ns |
-| throughput, 1 / 2 / 4 / 8 threads (M zones/s) | 44 / 79 / 157 / 223 | 47 / 87 / 159 / 240 |
-
-Before the macros became chainable (2026-11-22) the "+ 2 args" rows cost 47.6 / 58.8 ns (named
-zone) and 53.3 / 45.4 ns (runtime-named zone).
-
-**Latency under load** (4 writer threads × 1 M static zones each, `svkt_bench --quick`, pool full
-so demotion runs continuously; per-event p50 / p99 / p99.9 / p99.99 / max, median of three runs):
-
-| | Windows | Linux |
-|---|---|---|
-| with background demotion | 29 / 49 / 189 / 399 ns / 141 µs | 30 / 50 / 220 / 520 ns / 118 µs |
-| + concurrent 88 MiB `save()` loop | 29 / 49 / 189 / 1289 ns / 148 µs | 30 / 60 / 330 / 2090 ns / 158 µs |
-| events slower than 1 ms | 0 | 0 |
-
-The rare >100 µs outliers (4–5 of 4 M per run) coincide with OS preemption.
+* A zone reads the timestamp counter twice, so its cost depends first on what that read costs
+  on the CPU. Measure on your own hardware before relying on a number
+  ([CONTRIBUTING](CONTRIBUTING.md#benchmark-results-of-a-machine)).
+* On the AMD CPUs the timestamp counter advances in steps of 10 ns: durations in a trace
+  recorded there are multiples of 10 ns.
+* Latency of single events with 4 writer threads, the pool full and background demotion running:
+  median 29–61 ns, p99.99 0.5–2.8 µs (1.4–4.4 µs with a concurrent 88 MiB `save()` loop), and
+  none of 200 M measured zones took 1 ms or longer. The library's own slow path, a chunk switch
+  that has to recycle a chunk itself (next paragraph), took at most 74 µs; the events above
+  100 µs (up to 470 µs, 0–1 per 20 M on a cloud VM with a node to itself, 16–35 on the desktop
+  PC) are the operating system or the hypervisor preempting the thread, which the same loop
+  without a zone shows too.
 
 **Chunk switch** (once per ~1000 small events, the only slow path of a recording thread after its
 attach, see [Recording contract](#recording-contract)):
@@ -718,7 +711,8 @@ that, losses are reported as `Dropped` and the application is unaffected. Python
 zone (pure Python).
 
 **Viewer and reader** (`svkt gen --zones 10000000 --streams 3`: 3 processes × 8 threads +
-fibers, 10.2 M events, 317 MiB):
+fibers, 10.2 M events, 317 MiB; measured on the desktop PC of the table above only, with MSVC
+19.38 and WSL2 Ubuntu 22.04 / g++ 11.4, `svkt info --bench` and `svkt_viewer --selftest`):
 
 | | Windows | Linux (Xvfb, llvmpipe software GL) |
 |---|---|---|
@@ -729,10 +723,12 @@ fibers, 10.2 M events, 317 MiB):
 | `--selftest --zones 1e7`: 600-frame zoom/pan sweep | p50 1.2 ms, p95 5.1 ms (≈ 540 fps) | p50 3.7 ms, p95 6.9 ms (≈ 240 fps) |
 | range statistics over 10 M zones / over 1 % | 160 / 2.0 ms | 119 / 2.2 ms |
 
-Against the design targets: static zones meet ≤ 25 ns with both compilers (the two
-`rdtsc` cost ≈ 19 ns of it; the recording hot path is force-inlined, which removed the
-≈ 10 ns of call overhead MSVC used to add). Zones with runtime name + 2 args meet
-≤ 60 ns on both; the viewer stays well above 60 fps with 10 M zones in 3 processes.
+Against the design targets (a static zone ≤ 25 ns, a zone with a runtime name and 2 args
+≤ 60 ns): both are met on the two AMD CPUs measured (the recording hot path is force-inlined,
+which removed the ≈ 10 ns of call overhead MSVC used to add). On the Intel CPUs measured the
+first is missed: 29 ns on Cascade Lake and 43 ns on Sapphire Rapids, where the timestamp read
+alone takes 16 ns; the second is missed on Sapphire Rapids only (82 ns). The viewer stays well
+above 60 fps with 10 M zones in 3 processes.
 
 ## Platform notes
 

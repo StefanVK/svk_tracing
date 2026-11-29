@@ -1,0 +1,912 @@
+{
+ "schema": 1,
+ "label": "home-windows",
+ "note": "desktop PC, Windows on the hardware (Hyper-V on for WSL2)",
+ "runs": [
+  {
+   "schema": 1,
+   "tool": "svkt_bench",
+   "svkt_version": "0.1.0",
+   "label": "home-windows",
+   "quick": true,
+   "time_utc": "2026-11-29T12:50:41Z",
+   "machine": {
+    "os": "Windows 11 (10.0.26200)",
+    "arch": "x86_64",
+    "cpu": "AMD Ryzen 5 3600 6-Core Processor",
+    "logical_cpus": 12,
+    "ram_bytes": 34281705472,
+    "page_size": 4096,
+    "physical_cores": 6,
+    "hypervisor": "Microsoft Hv"
+   },
+   "build": {
+    "compiler": "MSVC 19.52.37029",
+    "ndebug": true
+   },
+   "clock": {
+    "source": "tsc",
+    "ns_per_tick": 0.277776423,
+    "step_ns": 10.0
+   },
+   "pool": {
+    "chunks": 2832,
+    "mib": 88
+   },
+   "single_thread": {
+    "ops": 2000000,
+    "ns": {
+     "empty_loop": 2.011,
+     "now_ticks": 9.445,
+     "static_zone": 24.454,
+     "zone_2_args": 28.024,
+     "zone_string_arg": 30.731,
+     "zone_named": 24.451,
+     "zone_named_2_args": 36.985,
+     "zone_runtime_name": 28.848,
+     "zone_runtime_name_2_args": 35.921,
+     "instant": 13.717,
+     "instant_2_args": 16.461,
+     "plot": 15.214,
+     "zone_filtered": 2.591
+    }
+   },
+   "throughput": [
+    {
+     "threads": 1,
+     "mzones_per_s": 42.32,
+     "dropped": 0,
+     "self_recycled": 0,
+     "chunks_dropped": 0,
+     "max_switch_us": 131.6
+    },
+    {
+     "threads": 2,
+     "mzones_per_s": 76.965,
+     "dropped": 0,
+     "self_recycled": 0,
+     "chunks_dropped": 0,
+     "max_switch_us": 11.7
+    },
+    {
+     "threads": 4,
+     "mzones_per_s": 148.241,
+     "dropped": 0,
+     "self_recycled": 0,
+     "chunks_dropped": 0,
+     "max_switch_us": 29.9
+    },
+    {
+     "threads": 8,
+     "mzones_per_s": 231.048,
+     "dropped": 0,
+     "self_recycled": 260,
+     "chunks_dropped": 29,
+     "max_switch_us": 61.2
+    }
+   ],
+   "latency": {
+    "writers": 4,
+    "events_per_writer": 1000000,
+    "runs": [
+     {
+      "name": "fill_pool",
+      "n": 4000000,
+      "p50": 29,
+      "p90": 49,
+      "p99": 59,
+      "p99_9": 219,
+      "p99_99": 569,
+      "max": 164448,
+      "over_100us": 3,
+      "over_1ms": 0,
+      "demoted": 3998720,
+      "saves": 0,
+      "switches": 3904,
+      "self_recycled": 0,
+      "switches_over_100us": 0,
+      "max_switch_us": 17.5,
+      "chunks_dropped": 29
+     },
+     {
+      "name": "timing_only",
+      "n": 4000000,
+      "p50": 9,
+      "p90": 9,
+      "p99": 9,
+      "p99_9": 19,
+      "p99_99": 19,
+      "max": 111839,
+      "over_100us": 1,
+      "over_1ms": 0,
+      "demoted": 4096,
+      "saves": 0
+     },
+     {
+      "name": "zone_demotion",
+      "n": 4000000,
+      "p50": 29,
+      "p90": 39,
+      "p99": 59,
+      "p99_9": 209,
+      "p99_99": 949,
+      "max": 373038,
+      "over_100us": 6,
+      "over_1ms": 0,
+      "demoted": 3995904,
+      "saves": 0,
+      "switches": 3904,
+      "self_recycled": 543,
+      "switches_over_100us": 0,
+      "max_switch_us": 42.9,
+      "chunks_dropped": 53
+     },
+     {
+      "name": "zone_demotion_save",
+      "n": 4000000,
+      "p50": 29,
+      "p90": 39,
+      "p99": 79,
+      "p99_9": 209,
+      "p99_99": 1449,
+      "max": 147149,
+      "over_100us": 4,
+      "over_1ms": 0,
+      "demoted": 4000000,
+      "saves": 2,
+      "switches": 3904,
+      "self_recycled": 177,
+      "switches_over_100us": 0,
+      "max_switch_us": 19.7,
+      "chunks_dropped": 66
+     },
+     {
+      "name": "timing_only_save",
+      "n": 4000000,
+      "p50": 9,
+      "p90": 9,
+      "p99": 19,
+      "p99_9": 19,
+      "p99_99": 29,
+      "max": 42279,
+      "over_100us": 0,
+      "over_1ms": 0,
+      "demoted": 4096,
+      "saves": 1
+     }
+    ]
+   },
+   "stats": {
+    "events_written": 287719648,
+    "events_demoted": 285811022,
+    "events_discarded": 285286734,
+    "events_dropped_no_chunk": 0,
+    "events_dropped_reentrant": 0
+   }
+  },
+  {
+   "schema": 1,
+   "tool": "svkt_bench",
+   "svkt_version": "0.1.0",
+   "label": "home-windows",
+   "quick": true,
+   "time_utc": "2026-11-29T12:50:44Z",
+   "machine": {
+    "os": "Windows 11 (10.0.26200)",
+    "arch": "x86_64",
+    "cpu": "AMD Ryzen 5 3600 6-Core Processor",
+    "logical_cpus": 12,
+    "ram_bytes": 34281705472,
+    "page_size": 4096,
+    "physical_cores": 6,
+    "hypervisor": "Microsoft Hv"
+   },
+   "build": {
+    "compiler": "MSVC 19.52.37029",
+    "ndebug": true
+   },
+   "clock": {
+    "source": "tsc",
+    "ns_per_tick": 0.277776553,
+    "step_ns": 10.0
+   },
+   "pool": {
+    "chunks": 2832,
+    "mib": 88
+   },
+   "single_thread": {
+    "ops": 2000000,
+    "ns": {
+     "empty_loop": 2.007,
+     "now_ticks": 9.312,
+     "static_zone": 23.581,
+     "zone_2_args": 27.203,
+     "zone_string_arg": 29.921,
+     "zone_named": 24.424,
+     "zone_named_2_args": 34.509,
+     "zone_runtime_name": 28.768,
+     "zone_runtime_name_2_args": 35.91,
+     "instant": 13.201,
+     "instant_2_args": 15.911,
+     "plot": 15.226,
+     "zone_filtered": 2.237
+    }
+   },
+   "throughput": [
+    {
+     "threads": 1,
+     "mzones_per_s": 42.649,
+     "dropped": 0,
+     "self_recycled": 0,
+     "chunks_dropped": 0,
+     "max_switch_us": 143.2
+    },
+    {
+     "threads": 2,
+     "mzones_per_s": 70.937,
+     "dropped": 0,
+     "self_recycled": 0,
+     "chunks_dropped": 0,
+     "max_switch_us": 44.6
+    },
+    {
+     "threads": 4,
+     "mzones_per_s": 128.078,
+     "dropped": 0,
+     "self_recycled": 0,
+     "chunks_dropped": 0,
+     "max_switch_us": 48.9
+    },
+    {
+     "threads": 8,
+     "mzones_per_s": 202.593,
+     "dropped": 0,
+     "self_recycled": 98,
+     "chunks_dropped": 8,
+     "max_switch_us": 900.2
+    }
+   ],
+   "latency": {
+    "writers": 4,
+    "events_per_writer": 1000000,
+    "runs": [
+     {
+      "name": "fill_pool",
+      "n": 4000000,
+      "p50": 39,
+      "p90": 49,
+      "p99": 59,
+      "p99_9": 229,
+      "p99_99": 509,
+      "max": 188138,
+      "over_100us": 3,
+      "over_1ms": 0,
+      "demoted": 3997952,
+      "saves": 0,
+      "switches": 3904,
+      "self_recycled": 0,
+      "switches_over_100us": 0,
+      "max_switch_us": 17.9,
+      "chunks_dropped": 8
+     },
+     {
+      "name": "timing_only",
+      "n": 4000000,
+      "p50": 9,
+      "p90": 9,
+      "p99": 19,
+      "p99_9": 19,
+      "p99_99": 69,
+      "max": 97309,
+      "over_100us": 0,
+      "over_1ms": 0,
+      "demoted": 4096,
+      "saves": 0
+     },
+     {
+      "name": "zone_demotion",
+      "n": 4000000,
+      "p50": 29,
+      "p90": 49,
+      "p99": 59,
+      "p99_9": 199,
+      "p99_99": 679,
+      "max": 150139,
+      "over_100us": 2,
+      "over_1ms": 0,
+      "demoted": 3995904,
+      "saves": 0,
+      "switches": 3904,
+      "self_recycled": 291,
+      "switches_over_100us": 0,
+      "max_switch_us": 36.9,
+      "chunks_dropped": 13
+     },
+     {
+      "name": "zone_demotion_save",
+      "n": 4000000,
+      "p50": 39,
+      "p90": 49,
+      "p99": 109,
+      "p99_9": 249,
+      "p99_99": 1789,
+      "max": 172519,
+      "over_100us": 1,
+      "over_1ms": 0,
+      "demoted": 4000000,
+      "saves": 2,
+      "switches": 3904,
+      "self_recycled": 218,
+      "switches_over_100us": 0,
+      "max_switch_us": 73.8,
+      "chunks_dropped": 17
+     },
+     {
+      "name": "timing_only_save",
+      "n": 4000000,
+      "p50": 9,
+      "p90": 9,
+      "p99": 19,
+      "p99_9": 19,
+      "p99_99": 29,
+      "max": 46919,
+      "over_100us": 0,
+      "over_1ms": 0,
+      "demoted": 4096,
+      "saves": 1
+     }
+    ]
+   },
+   "stats": {
+    "events_written": 258038496,
+    "events_demoted": 256129870,
+    "events_discarded": 255605582,
+    "events_dropped_no_chunk": 0,
+    "events_dropped_reentrant": 0
+   }
+  },
+  {
+   "schema": 1,
+   "tool": "svkt_bench",
+   "svkt_version": "0.1.0",
+   "label": "home-windows",
+   "quick": true,
+   "time_utc": "2026-11-29T12:50:48Z",
+   "machine": {
+    "os": "Windows 11 (10.0.26200)",
+    "arch": "x86_64",
+    "cpu": "AMD Ryzen 5 3600 6-Core Processor",
+    "logical_cpus": 12,
+    "ram_bytes": 34281705472,
+    "page_size": 4096,
+    "physical_cores": 6,
+    "hypervisor": "Microsoft Hv"
+   },
+   "build": {
+    "compiler": "MSVC 19.52.37029",
+    "ndebug": true
+   },
+   "clock": {
+    "source": "tsc",
+    "ns_per_tick": 0.277776643,
+    "step_ns": 10.0
+   },
+   "pool": {
+    "chunks": 2832,
+    "mib": 88
+   },
+   "single_thread": {
+    "ops": 2000000,
+    "ns": {
+     "empty_loop": 2.007,
+     "now_ticks": 9.757,
+     "static_zone": 23.302,
+     "zone_2_args": 32.645,
+     "zone_string_arg": 40.751,
+     "zone_named": 27.698,
+     "zone_named_2_args": 38.19,
+     "zone_runtime_name": 32.376,
+     "zone_runtime_name_2_args": 36.595,
+     "instant": 14.414,
+     "instant_2_args": 20.54,
+     "plot": 17.718,
+     "zone_filtered": 2.375
+    }
+   },
+   "throughput": [
+    {
+     "threads": 1,
+     "mzones_per_s": 37.051,
+     "dropped": 0,
+     "self_recycled": 0,
+     "chunks_dropped": 0,
+     "max_switch_us": 44.1
+    },
+    {
+     "threads": 2,
+     "mzones_per_s": 76.615,
+     "dropped": 0,
+     "self_recycled": 0,
+     "chunks_dropped": 0,
+     "max_switch_us": 71.1
+    },
+    {
+     "threads": 4,
+     "mzones_per_s": 141.104,
+     "dropped": 0,
+     "self_recycled": 0,
+     "chunks_dropped": 0,
+     "max_switch_us": 32.4
+    },
+    {
+     "threads": 8,
+     "mzones_per_s": 229.936,
+     "dropped": 0,
+     "self_recycled": 102,
+     "chunks_dropped": 11,
+     "max_switch_us": 263.9
+    }
+   ],
+   "latency": {
+    "writers": 4,
+    "events_per_writer": 1000000,
+    "runs": [
+     {
+      "name": "fill_pool",
+      "n": 4000000,
+      "p50": 29,
+      "p90": 39,
+      "p99": 59,
+      "p99_9": 189,
+      "p99_99": 409,
+      "max": 337379,
+      "over_100us": 5,
+      "over_1ms": 0,
+      "demoted": 3998208,
+      "saves": 0,
+      "switches": 3904,
+      "self_recycled": 0,
+      "switches_over_100us": 1,
+      "max_switch_us": 132.7,
+      "chunks_dropped": 11
+     },
+     {
+      "name": "timing_only",
+      "n": 4000000,
+      "p50": 9,
+      "p90": 9,
+      "p99": 9,
+      "p99_9": 19,
+      "p99_99": 19,
+      "max": 29879,
+      "over_100us": 0,
+      "over_1ms": 0,
+      "demoted": 4096,
+      "saves": 0
+     },
+     {
+      "name": "zone_demotion",
+      "n": 4000000,
+      "p50": 29,
+      "p90": 49,
+      "p99": 59,
+      "p99_9": 179,
+      "p99_99": 409,
+      "max": 225709,
+      "over_100us": 1,
+      "over_1ms": 0,
+      "demoted": 3995904,
+      "saves": 0,
+      "switches": 3904,
+      "self_recycled": 0,
+      "switches_over_100us": 0,
+      "max_switch_us": 1.8,
+      "chunks_dropped": 11
+     },
+     {
+      "name": "zone_demotion_save",
+      "n": 4000000,
+      "p50": 39,
+      "p90": 49,
+      "p99": 99,
+      "p99_9": 239,
+      "p99_99": 1439,
+      "max": 146909,
+      "over_100us": 1,
+      "over_1ms": 0,
+      "demoted": 4000000,
+      "saves": 2,
+      "switches": 3904,
+      "self_recycled": 164,
+      "switches_over_100us": 0,
+      "max_switch_us": 5.0,
+      "chunks_dropped": 11
+     },
+     {
+      "name": "timing_only_save",
+      "n": 4000000,
+      "p50": 9,
+      "p90": 9,
+      "p99": 19,
+      "p99_9": 19,
+      "p99_99": 39,
+      "max": 64879,
+      "over_100us": 0,
+      "over_1ms": 0,
+      "demoted": 4096,
+      "saves": 1
+     }
+    ]
+   },
+   "stats": {
+    "events_written": 280139232,
+    "events_demoted": 278230606,
+    "events_discarded": 277706318,
+    "events_dropped_no_chunk": 0,
+    "events_dropped_reentrant": 0
+   }
+  },
+  {
+   "schema": 1,
+   "tool": "svkt_bench",
+   "svkt_version": "0.1.0",
+   "label": "home-windows",
+   "quick": true,
+   "time_utc": "2026-11-29T12:50:51Z",
+   "machine": {
+    "os": "Windows 11 (10.0.26200)",
+    "arch": "x86_64",
+    "cpu": "AMD Ryzen 5 3600 6-Core Processor",
+    "logical_cpus": 12,
+    "ram_bytes": 34281705472,
+    "page_size": 4096,
+    "physical_cores": 6,
+    "hypervisor": "Microsoft Hv"
+   },
+   "build": {
+    "compiler": "MSVC 19.52.37029",
+    "ndebug": true
+   },
+   "clock": {
+    "source": "tsc",
+    "ns_per_tick": 0.277775939,
+    "step_ns": 10.0
+   },
+   "pool": {
+    "chunks": 2832,
+    "mib": 88
+   },
+   "single_thread": {
+    "ops": 2000000,
+    "ns": {
+     "empty_loop": 1.998,
+     "now_ticks": 9.448,
+     "static_zone": 22.861,
+     "zone_2_args": 28.433,
+     "zone_string_arg": 31.871,
+     "zone_named": 26.25,
+     "zone_named_2_args": 34.375,
+     "zone_runtime_name": 28.118,
+     "zone_runtime_name_2_args": 36.626,
+     "instant": 14.581,
+     "instant_2_args": 17.248,
+     "plot": 15.627,
+     "zone_filtered": 2.232
+    }
+   },
+   "throughput": [
+    {
+     "threads": 1,
+     "mzones_per_s": 41.146,
+     "dropped": 0,
+     "self_recycled": 0,
+     "chunks_dropped": 0,
+     "max_switch_us": 9.5
+    },
+    {
+     "threads": 2,
+     "mzones_per_s": 84.447,
+     "dropped": 0,
+     "self_recycled": 0,
+     "chunks_dropped": 0,
+     "max_switch_us": 11.6
+    },
+    {
+     "threads": 4,
+     "mzones_per_s": 150.234,
+     "dropped": 0,
+     "self_recycled": 0,
+     "chunks_dropped": 0,
+     "max_switch_us": 156.4
+    },
+    {
+     "threads": 8,
+     "mzones_per_s": 233.944,
+     "dropped": 0,
+     "self_recycled": 263,
+     "chunks_dropped": 25,
+     "max_switch_us": 151.7
+    }
+   ],
+   "latency": {
+    "writers": 4,
+    "events_per_writer": 1000000,
+    "runs": [
+     {
+      "name": "fill_pool",
+      "n": 4000000,
+      "p50": 29,
+      "p90": 29,
+      "p99": 39,
+      "p99_9": 199,
+      "p99_99": 429,
+      "max": 78069,
+      "over_100us": 0,
+      "over_1ms": 0,
+      "demoted": 3999232,
+      "saves": 0,
+      "switches": 3904,
+      "self_recycled": 0,
+      "switches_over_100us": 0,
+      "max_switch_us": 1.9,
+      "chunks_dropped": 25
+     },
+     {
+      "name": "timing_only",
+      "n": 4000000,
+      "p50": 9,
+      "p90": 9,
+      "p99": 9,
+      "p99_9": 19,
+      "p99_99": 19,
+      "max": 28048,
+      "over_100us": 0,
+      "over_1ms": 0,
+      "demoted": 4096,
+      "saves": 0
+     },
+     {
+      "name": "zone_demotion",
+      "n": 4000000,
+      "p50": 29,
+      "p90": 49,
+      "p99": 59,
+      "p99_9": 199,
+      "p99_99": 499,
+      "max": 161189,
+      "over_100us": 4,
+      "over_1ms": 0,
+      "demoted": 3995904,
+      "saves": 0,
+      "switches": 3904,
+      "self_recycled": 0,
+      "switches_over_100us": 0,
+      "max_switch_us": 12.2,
+      "chunks_dropped": 25
+     },
+     {
+      "name": "zone_demotion_save",
+      "n": 4000000,
+      "p50": 39,
+      "p90": 49,
+      "p99": 69,
+      "p99_9": 259,
+      "p99_99": 2019,
+      "max": 245617,
+      "over_100us": 8,
+      "over_1ms": 0,
+      "demoted": 4000000,
+      "saves": 2,
+      "switches": 3904,
+      "self_recycled": 403,
+      "switches_over_100us": 0,
+      "max_switch_us": 45.7,
+      "chunks_dropped": 35
+     },
+     {
+      "name": "timing_only_save",
+      "n": 4000000,
+      "p50": 9,
+      "p90": 9,
+      "p99": 19,
+      "p99_9": 19,
+      "p99_99": 29,
+      "max": 37669,
+      "over_100us": 0,
+      "over_1ms": 0,
+      "demoted": 4096,
+      "saves": 1
+     }
+    ]
+   },
+   "stats": {
+    "events_written": 294639072,
+    "events_demoted": 292730446,
+    "events_discarded": 292206158,
+    "events_dropped_no_chunk": 0,
+    "events_dropped_reentrant": 0
+   }
+  },
+  {
+   "schema": 1,
+   "tool": "svkt_bench",
+   "svkt_version": "0.1.0",
+   "label": "home-windows",
+   "quick": true,
+   "time_utc": "2026-11-29T12:50:55Z",
+   "machine": {
+    "os": "Windows 11 (10.0.26200)",
+    "arch": "x86_64",
+    "cpu": "AMD Ryzen 5 3600 6-Core Processor",
+    "logical_cpus": 12,
+    "ram_bytes": 34281705472,
+    "page_size": 4096,
+    "physical_cores": 6,
+    "hypervisor": "Microsoft Hv"
+   },
+   "build": {
+    "compiler": "MSVC 19.52.37029",
+    "ndebug": true
+   },
+   "clock": {
+    "source": "tsc",
+    "ns_per_tick": 0.277776209,
+    "step_ns": 10.0
+   },
+   "pool": {
+    "chunks": 2832,
+    "mib": 88
+   },
+   "single_thread": {
+    "ops": 2000000,
+    "ns": {
+     "empty_loop": 1.986,
+     "now_ticks": 9.48,
+     "static_zone": 22.29,
+     "zone_2_args": 26.289,
+     "zone_string_arg": 29.091,
+     "zone_named": 25.942,
+     "zone_named_2_args": 39.904,
+     "zone_runtime_name": 32.497,
+     "zone_runtime_name_2_args": 37.481,
+     "instant": 15.276,
+     "instant_2_args": 16.841,
+     "plot": 14.777,
+     "zone_filtered": 2.276
+    }
+   },
+   "throughput": [
+    {
+     "threads": 1,
+     "mzones_per_s": 42.787,
+     "dropped": 0,
+     "self_recycled": 0,
+     "chunks_dropped": 0,
+     "max_switch_us": 15.9
+    },
+    {
+     "threads": 2,
+     "mzones_per_s": 78.459,
+     "dropped": 0,
+     "self_recycled": 0,
+     "chunks_dropped": 0,
+     "max_switch_us": 30.3
+    },
+    {
+     "threads": 4,
+     "mzones_per_s": 145.259,
+     "dropped": 0,
+     "self_recycled": 26,
+     "chunks_dropped": 2,
+     "max_switch_us": 171.5
+    },
+    {
+     "threads": 8,
+     "mzones_per_s": 226.888,
+     "dropped": 1,
+     "self_recycled": 578,
+     "chunks_dropped": 37,
+     "max_switch_us": 369.6
+    }
+   ],
+   "latency": {
+    "writers": 4,
+    "events_per_writer": 1000000,
+    "runs": [
+     {
+      "name": "fill_pool",
+      "n": 4000000,
+      "p50": 29,
+      "p90": 39,
+      "p99": 59,
+      "p99_9": 209,
+      "p99_99": 469,
+      "max": 197888,
+      "over_100us": 3,
+      "over_1ms": 0,
+      "demoted": 3999743,
+      "saves": 0,
+      "switches": 3904,
+      "self_recycled": 0,
+      "switches_over_100us": 0,
+      "max_switch_us": 1.5,
+      "chunks_dropped": 39
+     },
+     {
+      "name": "timing_only",
+      "n": 4000000,
+      "p50": 9,
+      "p90": 9,
+      "p99": 19,
+      "p99_9": 19,
+      "p99_99": 89,
+      "max": 47938,
+      "over_100us": 0,
+      "over_1ms": 0,
+      "demoted": 4096,
+      "saves": 0
+     },
+     {
+      "name": "zone_demotion",
+      "n": 4000000,
+      "p50": 29,
+      "p90": 49,
+      "p99": 59,
+      "p99_9": 199,
+      "p99_99": 479,
+      "max": 160469,
+      "over_100us": 3,
+      "over_1ms": 0,
+      "demoted": 3981568,
+      "saves": 0,
+      "switches": 3904,
+      "self_recycled": 80,
+      "switches_over_100us": 0,
+      "max_switch_us": 41.9,
+      "chunks_dropped": 43
+     },
+     {
+      "name": "zone_demotion_save",
+      "n": 4000000,
+      "p50": 29,
+      "p90": 49,
+      "p99": 79,
+      "p99_9": 229,
+      "p99_99": 1389,
+      "max": 176757,
+      "over_100us": 3,
+      "over_1ms": 0,
+      "demoted": 4000000,
+      "saves": 2,
+      "switches": 3904,
+      "self_recycled": 264,
+      "switches_over_100us": 0,
+      "max_switch_us": 29.1,
+      "chunks_dropped": 49
+     },
+     {
+      "name": "timing_only_save",
+      "n": 4000000,
+      "p50": 9,
+      "p90": 9,
+      "p99": 19,
+      "p99_9": 19,
+      "p99_99": 99,
+      "max": 108019,
+      "over_100us": 1,
+      "over_1ms": 0,
+      "demoted": 4096,
+      "saves": 1
+     }
+    ]
+   },
+   "stats": {
+    "events_written": 283376863,
+    "events_demoted": 281468237,
+    "events_discarded": 280943949,
+    "events_dropped_no_chunk": 1,
+    "events_dropped_reentrant": 0
+   }
+  }
+ ]
+}

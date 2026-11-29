@@ -110,6 +110,34 @@ GitHub Actions ([.github/workflows/ci.yml](.github/workflows/ci.yml)) builds and
 request on Linux and Windows. It does not run the perf gates or the integration tests; run those
 locally.
 
+### Benchmark results of a machine
+
+`svkt_bench` prints the cost per operation, the throughput and the latency of single events.
+With `--json FILE` it also writes them as one JSON document that describes where they were
+measured: CPU, cores and threads, OS, hypervisor, a container's CPU quota, the compiler, the clock
+source and the size of the clock's steps. [bench/bench_report.py](bench/bench_report.py) (Python
+3.8 or later, standard library only) collects several runs of a machine into one result file and
+renders the result files of any number of machines as Markdown tables, one row per machine:
+
+```bash
+python bench/bench_report.py run --exe build/bin/svkt_bench --label my-machine --note "what it is"   # 5 runs -> build/bench-results/my-machine.json
+python bench/bench_report.py report build/bench-results/*.json                   # tables on stdout, -o FILE for a file
+```
+
+* Run it on an idle machine; `run` warns when its runs disagree by more than 10 %. Look at what
+  else runs first (other containers, a build): a steady load gives five equal, wrong results
+  and no warning.
+* Give every configuration of a machine its own label (`office-windows`, `office-linux-gcc13`):
+  the label is the file name and the row name. `--out bench/results` puts the file where the
+  published results are ([docs/PERFORMANCE.md](docs/PERFORMANCE.md) is rendered from them).
+* A machine without Python (a minimal container): run `svkt_bench --quick --json rN.json` there
+  a few times, copy the files back and `python bench/bench_report.py merge r*.json --label NAME`.
+* To compare CPUs, run the same binary on them: the Linux results in `bench/results` come from
+  one g++ 13 Release build (no `-march`).
+* Tail latencies (p99.99, max, events above 100 µs) measure the operating system and a
+  hypervisor as much as the library: compare them with the noise floor of the same result, and
+  do not compare a virtual machine with bare metal.
+
 ## Requirements for a change
 
 * **Warning-clean** on every compiler: MSVC `/W4 /permissive-`, g++ and clang

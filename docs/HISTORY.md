@@ -559,6 +559,62 @@ pre-release review (section 1). Each fix commit was built and tested on Windows 
 Linux compilers, g++ 13 Debug, ASan + UBSan and the perf gates on the merged tree are the verification of the final
 tree (STATUS "State").
 
+### 2026-11-29: benchmark results that describe their machine; numbers from four machines (`docs/PERFORMANCE.md`)
+
+Until now every number was copied by hand from the text output of one PC into the README,
+`tests/stress/README.md` and section 4 above (STATUS item 9).
+
+- Result: `docs/PERFORMANCE.md` (tables generated from `bench/results/*.json`) replaces the cost and latency tables
+  of the README, which keeps a five-row summary. A static zone costs 21.0 ns (AMD EPYC 9B14, Zen 4), 22.4 / 23.3 ns
+  (the development PC, Zen 2: Docker / Windows), 28.8 ns (Intel Cascade Lake) and 43.0 ns (Intel Sapphire Rapids);
+  the timestamp read alone 10.3 / 9.5 / 8.0 / 16.1 ns. The README's "static zones meet <= 25 ns" was true of the
+  one CPU it was measured on; it now says where the targets are missed. On Sapphire Rapids a zone with a string
+  argument or a runtime name costs 81-82 ns, 38 ns more than a plain zone (5-17 ns more on the others): open,
+  STATUS 9 (a).
+- Tails: no chunk switch took 100 us in any of 50 zone runs (slowest 74 us, on Windows with the save loop); on the
+  cloud machines the slowest zone of a run usually is the slowest switch (42 us vs 41.4 us). Events above 100 us:
+  0-1 per 20 M on the cloud machines, 16-35 on the development PC, whose VM also shows 1.5 ms gaps in the noise floor.
+- The cloud runs: GKE Autopilot pods (`ubuntu:24.04`, Performance class with a machine-family node selector, so each
+  pod has its own 8-vCPU node; CPU request 6, no limit: `cgroup_cpu_max` reads `max`), the g++ 13 binary copied in
+  with `kubectl cp`, five runs fetched as JSON and combined with `bench_report.py merge`. A pod was running 77 s
+  after it was created; a batch of three machine series took about 5 minutes. The project's `CPUS_ALL_REGIONS`
+  quota (32) allows three such nodes next to the general-purpose node Autopilot adds for its system pods; C4, C4D
+  and C2D did not get a node in the same session (first "GCE quota exceeded", then no new scale-up within 10 minutes
+  after the quota was free again).
+- Two collections on the development PC were discarded: another session's four Docker CI containers ran at the same
+  time (static zone 36.4-37.0 ns in five runs on Windows instead of 22-25; `run` does not warn about a steady load,
+  only about runs that disagree). The stored ones ran with no other container and no build.
+
+- `svkt_bench --json FILE [--label NAME]` writes the run as one JSON document (`"schema": 1`): the cost per operation,
+  throughput per thread count, the latency runs with their percentiles and slow-path counters, the final stats, and
+  where it was measured: `os::system_info()` (OS, CPU name, logical CPUs, RAM), physical cores, the hypervisor's CPUID
+  vendor (`none` on bare metal), a cgroup v2 CPU quota, the compiler, the clock source with `ns_per_tick`, and the
+  size of the clock's steps. The text output is unchanged apart from one added line (`timestamp step`); an unknown
+  option is now an error (it was ignored).
+- `bench/bench_report.py` (standard library, Python >= 3.8): `run` runs the benchmark N times (default 5) into
+  `<out>/<label>.json` and warns when the static zone differs by more than 10 % between the runs; `merge` does the
+  same from single documents of a machine without Python; `report` renders any number of result files as Markdown,
+  one row per machine: machines, cost per operation, throughput, and the latency of single events next to the noise
+  floor of the same machine and to the slowest chunk switch; `report --into FILE` replaces the tables below a marker
+  line. A column "zone - 2 timestamps" (the part that is not the clock) was dropped again: it came out as 0.4 ns on
+  Zen 4 and 11-13 ns on the Intel CPUs, the read overlaps with the recording work on some CPUs.
+- Clock steps: on the development PC (Ryzen 5 3600, Zen 2) the TSC advances by 36 ticks = 10 ns at a time, which is
+  why every latency percentile published so far is a multiple of 10 ns (9 / 19 / 29 on Windows, where truncation
+  falls just below). A probe of 1 M back-to-back `rdtsc` differences in the container: 36 ticks 79 %, 72 ticks 8 %,
+  108 ticks 3.5 %, but also 1 tick 4.8 %, 107 ticks 4.2 %, 35 ticks 0.6 % (three residues modulo 36). A greatest
+  common divisor therefore reported one tick, and so did a first version that only tried observed differences as
+  the step (the clang build's slower loop saw 72 and 108 ticks, hardly ever 36). The estimate is now the largest
+  step that 90 % of the differences are a multiple of, give or take one tick, over reads a varying few ns apart:
+  36 ticks in 12 of 12 probe runs (g++ -O3, clang -O3, clang -O0), 10.000 ns from `svkt_bench` built with MSVC,
+  g++ 13 and clang 18. Why the one-tick deviations occur was not looked into (Windows runs under Hyper-V here, the
+  container in its VM).
+- The 10 ns step is a property of the AMD CPUs measured (also the EPYC 9B14 under KVM); the Intel CPUs step by one
+  tick (0.32 / 0.37 ns).
+- Verified: Windows MSVC 19.52 and, in the container, g++ 13, g++ 14 and clang 18 build `svkt_bench` warning-clean
+  (the bench target and the client library only).
+  **Not run:** ctest (no library or test source changed), the Docker CI script, g++ 15 (not in the image used),
+  hosted CI. The script has no automated test.
+
 ### 2026-11-29: tests independent of their order; plain GoogleTest where it is enough
 
 A review of the GoogleTest migration (next entry) against "plain GoogleTest unless it falls short", and a search for

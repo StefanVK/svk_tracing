@@ -93,8 +93,19 @@ here and keeps its number, and its closing note goes into the HISTORY change log
    escaped fiber's track (DESIGN 1.8; a fix needs a hook in the resumer).
 8. **Known limitations:** one tracer per DLL / process image; a save while the app runs shows in
    the p99.9 of writer threads on the same cores (Windows).
-9. **Platforms:** macOS untested; no native-Linux hardware numbers (every Linux number is from the
-   WSL2 VM or Docker on it).
+9. **Platforms and where the numbers come from:** macOS and CPUs other than x86-64 untested.
+   Since 2026-11-29 the cost and latency numbers come from result files of four machines
+   (`bench/results`, tables in `docs/PERFORMANCE.md`, HISTORY): the development PC (Ryzen 5 3600;
+   Windows, and Linux in Docker) and three cloud VMs (Intel Cascade Lake and Sapphire Rapids, AMD
+   Zen 4). A static zone costs 21-23 ns on AMD, 29 ns on Cascade Lake, 43 ns on Sapphire Rapids.
+   Open: (a) Sapphire Rapids: a zone with a string argument or a runtime name costs 81-82 ns
+   (+38 ns over a plain zone; +5 to +17 ns elsewhere) and the timestamp read 16 ns: not
+   investigated, the first is probably ours to fix; (b) not measured: Linux on bare metal, a
+   current desktop CPU (Intel Core with P and E cores, Ryzen 7000 / 9000), Windows on a second
+   machine, GCP C4 / C4D / C2D (the project's quota of 32 vCPUs); (c) the viewer / reader table of
+   the README, `tests/stress/README.md` and HISTORY 4 are still hand-copied numbers of the
+   development PC; (d) `bench_report.py` has no automated test, and `svkt_bench` was not built
+   with g++ 15. Next: the maintainer's second PC (`bench_report.py run`), then (a).
 10. **Stress "silent holes": root-caused and fixed 2026-11-24** (HISTORY): snapshot over-claims at
     tier k >= 1 cuts (staleness now decided from where each copy's source is at the cut, DESIGN
     1.5) and a test accounting gap (`reclaim_drop` losses not reported to the loss hook). Windows
