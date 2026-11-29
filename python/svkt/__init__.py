@@ -64,8 +64,8 @@ def init(process_name=None, port=P.DEFAULT_PORT, **options):
       refused: no server, a line on stderr),
       ``port`` (47474; 0 = ephemeral), ``port_range`` (16)
     * ``enable_server`` (True), ``enable_discovery`` (True: the local registry file),
-      ``discovery_multicast`` (False; True also announces by multicast, only on the
-      interface(s) ``bind_address`` listens on, PROTOCOL 7.1)
+      ``discovery_multicast`` (True: also announces by multicast, only on the
+      interface(s) ``bind_address`` listens on, PROTOCOL 7.1; False: registry file only)
     * ``tiers``: list of ``(capacity_in_records, min_level)``; shared by all threads.
       Default ``[(100000, DETAIL), (50000, NORMAL), (25000, IMPORTANT)]``.
     * ``min_level`` (DETAIL): runtime recording filter.

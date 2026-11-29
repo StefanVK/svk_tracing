@@ -1511,14 +1511,16 @@ TEST(Server, DiscoveryMulticastAnnouncementsGoOutOnlyOnTheInterfaceTheServerIsBo
     }
 }
 
-// discovery: the defaults keep a producer off the network
-TEST(Server, DiscoveryTheDefaultsKeepAProducerOffTheNetwork) {
-    // Loopback listener, registry file only: nothing listens on or is announced to the network unless the
-    // application asks for it (the stream is neither authenticated nor encrypted).
+// discovery: the defaults keep a producer off the network; multicast is opt-out
+TEST(Server, DiscoveryTheDefaultsKeepAProducerOffTheNetworkAndMulticastIsOptOut) {
+    // Loopback listener, registry file and multicast on loopback only: nothing listens on or is announced to the
+    // network unless the application asks for it (the stream is neither authenticated nor encrypted).
     const svkt::Config def;
     EXPECT_EQ(def.bind_address, "127.0.0.1");
     EXPECT_TRUE(def.enable_discovery);
-    EXPECT_FALSE(def.discovery_multicast);
+    EXPECT_TRUE(def.discovery_multicast);
+    EXPECT_EQ(sd::announce_interface_for_bind(def.bind_address), 0x7F000001u);
+    // Opted out (discovery_multicast = false): registry file only, nothing is sent even for 0.0.0.0.
     ASSERT_TRUE(env().ok);
     sd::AnnounceInfo info;
     info.tcp_port = 1;
@@ -1526,7 +1528,7 @@ TEST(Server, DiscoveryTheDefaultsKeepAProducerOffTheNetwork) {
     info.instance_id = 0x5EED00000000B1D1ull;  // not this process's
     info.process_name = "svkt_server_test_nomc";
     sd::Discovery d;
-    d.start(info, def.discovery_multicast, sd::announce_interface_for_bind("0.0.0.0"));
+    d.start(info, false, sd::announce_interface_for_bind("0.0.0.0"));
     ASSERT_TRUE(d.running());
     EXPECT_FALSE(d.multicast());
     EXPECT_TRUE(fs::exists(sd::registry_file_path(info.instance_id)));  // local consumers still find it
