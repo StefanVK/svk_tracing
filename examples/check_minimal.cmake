@@ -1,0 +1,16 @@
+# Smoke test of examples/minimal.cpp: run it in an empty directory and check that it saved run.svkt.
+# cmake -DEXE=<svkt_example_minimal> -DDIR=<work dir> -P check_minimal.cmake
+file(REMOVE_RECURSE "${DIR}")
+file(MAKE_DIRECTORY "${DIR}")
+execute_process(COMMAND "${EXE}" WORKING_DIRECTORY "${DIR}" RESULT_VARIABLE rc)
+if(NOT rc EQUAL 0)
+  message(FATAL_ERROR "svkt_example_minimal exited with ${rc}")
+endif()
+if(NOT EXISTS "${DIR}/run.svkt")
+  message(FATAL_ERROR "svkt_example_minimal wrote no run.svkt")
+endif()
+file(SIZE "${DIR}/run.svkt" size)
+if(size EQUAL 0)
+  message(FATAL_ERROR "run.svkt is empty")
+endif()
+message(STATUS "run.svkt: ${size} bytes")

@@ -62,7 +62,7 @@ can still save its retained data after `shutdown()`.)
 
 | Function | Notes |
 |---|---|
-| `init(process_name=None, port=47474, **options)` | Starts recording + the `svkt-server` thread. Options: `bind_address` ("127.0.0.1": this machine only; "0.0.0.0" or an interface address to listen on the network, see ["Remote access"](https://github.com/StefanVK/svk_tracing/blob/master/README.md#remote-access) in the main README; "" is refused like an address that cannot be bound: recording without a server, one stderr line), `port_range` (16), `port=0` (ephemeral), `enable_server`, `enable_discovery` (local registry file), `discovery_multicast` (True), `tiers`, `min_level`, `stream_interval_ms`, `max_live_records` (per consumer), `max_consumers` (4; 1..64), `allow_remote_save`, `allow_remote_save_from_network`, `save_directory`, `save_max_files`, `save_max_bytes`. Returns False if already active. |
+| `init(process_name=None, port=47474, **options)` | Starts recording + the `svkt-server` thread. Options: `bind_address` ("127.0.0.1": this machine only; "0.0.0.0" or an interface address to listen on the network, see ["Remote access"](https://github.com/StefanVK/svk_tracing/blob/master/docs/USER_GUIDE.md#remote-access) in the user guide; "" is refused like an address that cannot be bound: recording without a server, one stderr line), `port_range` (16), `port=0` (ephemeral), `enable_server`, `enable_discovery` (local registry file), `discovery_multicast` (True), `tiers`, `min_level`, `stream_interval_ms`, `max_live_records` (per consumer), `max_consumers` (4; 1..64), `allow_remote_save`, `allow_remote_save_from_network`, `save_directory`, `save_max_files`, `save_max_bytes`. Returns False if already active. |
 | `shutdown()` | Sends remaining live data + Goodbye, stops the server, removes the registry file. Also registered with `atexit`. |
 | `zone(name, level=NORMAL, color=0, severity=INFO, **args)` | Context manager (`with` / `async with`). Methods: `arg(k, v)`, `set_name(n)`, `severity(s)` (marks the zone `WARNING` / `ERROR` like the `severity` keyword, keeps its level; the last call wins), `flow_begin/step/end(fid)` (all chainable). Exceptions escaping the block are recorded as arg `exception` (`"ValueError: msg"`) and re-raised. |
 | `traced` / `traced("name", level=..., color=...)` | Decorator for sync and `async def` functions (generator functions are returned unchanged). |
@@ -212,8 +212,8 @@ record bodies never exceed 65535 bytes (excess args are dropped, flagged).
 * **Network exposure.** As the C++ client: the server listens on 127.0.0.1
   unless `bind_address` says otherwise, because the stream is neither
   authenticated nor encrypted. For a viewer on another machine use an SSH
-  tunnel (["Remote access"](https://github.com/StefanVK/svk_tracing/blob/master/README.md#remote-access)
-  in the main README).
+  tunnel (["Remote access"](https://github.com/StefanVK/svk_tracing/blob/master/docs/USER_GUIDE.md#remote-access)
+  in the user guide).
 
 ## Interop: viewing Python and C++ processes together
 

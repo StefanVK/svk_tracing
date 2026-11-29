@@ -109,7 +109,7 @@ Resource use a peer can cause:
 ### Remote access
 
 The intended way to a producer on another machine is an SSH tunnel to its loopback port
-(README, "Remote access"): SSH does the authentication and the encryption, and the producer keeps
+([docs/USER_GUIDE.md](docs/USER_GUIDE.md#remote-access), "Remote access"): SSH does the authentication and the encryption, and the producer keeps
 its loopback default. To the producer a tunnelled consumer is a loopback peer, so
 `allow_remote_save` applies to it.
 
