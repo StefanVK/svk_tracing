@@ -26,9 +26,14 @@ here and keeps its number, and its closing note goes into the HISTORY change log
 * Each change of 2026-11-28 / 29, the review fixes included, was built and tested on Windows (MSVC
   19.52, Release) on its own; what each one did not run is listed in its HISTORY entry.
 
-<!-- verification-2026-11-29: replace this paragraph with the results -->
-Verification of the final tree: in progress (Windows full build and ctest, Docker g++ 13 / g++ 14 / clang 18, g++ 13 Debug, ASan + UBSan, perf gates).
-<!-- /verification-2026-11-29 -->
+* Checks of the 2026-11-29 tree (9141be5, branch `oss-prep`, verified): Windows MSVC 19.52 full
+  build warning-clean outside `_deps`, ctest 33/33 and perf gates 5/5 (serial; the machine had the
+  usual desktop load, no builds); Docker g++ 13, g++ 14 and clang 18 each warning-clean, ctest
+  32/32; g++ 13 Debug (`BUILD_TYPE=Debug`) warning-clean, ctest 32/32; ASan + UBSan with g++ 13
+  (`SANITIZE=asan-ubsan`) ctest 32/32 with no sanitizer report; Python 165 tests in each Linux run
+  (3.12), 162 on Windows with 3.11 and 3.8 before the last two Python commits. The test-only Python
+  change after the first Linux runs was rerun in the g++ 14, Debug and ASan runs. **Not run:** TSan,
+  the soak (item 1), `svkt_stress`, hosted CI (needs a push), MSVC 19.38, the perf gates on Linux.
 
 * Last complete check before that, the 2026-11-24 tree (373344c plus the review corrections,
   HISTORY): Windows MSVC full build, changed sources warning-clean, ctest 30/30; Docker g++ 13,
