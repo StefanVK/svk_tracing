@@ -8,10 +8,10 @@ a GUI from several processes at once, and saves whatever is retained on demand.
 
 * **Never stalls the application.** Recording is a lock-free append into a pre-faulted
   chunk; no heap allocation, no syscalls, no I/O on the hot path. A static zone costs
-  21 to 43 ns depending on the CPU (21–23 ns on two AMD CPUs, 29 and 43 ns on two Intel Xeon
-  generations, see [Performance](#performance)); none of 200 M measured zones took 1 ms or
-  longer on any of them, even with the pool full and a concurrent 88 MiB save running. If
-  trace memory cannot be obtained within
+  14 to 43 ns depending on the CPU (14–23 ns on five AMD CPUs from Zen 2 to Zen 5, 29–43 ns on
+  three Intel Xeon generations, see [Performance](#performance)); one of 480 M measured zones
+  took longer than 1 ms (in a cloud VM), with the pool full and partly a concurrent 88 MiB save
+  running. If trace memory cannot be obtained within
   ~50-100 µs (a bulk user descheduled while holding the pool lock) the event is dropped and
   accounted, not waited for. The one exception is a thread's first contact with the pool,
   once per thread: see [Recording contract](#recording-contract).
@@ -667,31 +667,38 @@ The Python client has its own suite: `cd python && python -m unittest discover -
 ## Performance
 
 **Instrumentation cost and latency** are measured with `svkt_bench` on several machines; the
-full tables, how they were measured and what is still missing (bare-metal Linux, current desktop
-CPUs) are in [docs/PERFORMANCE.md](docs/PERFORMANCE.md), generated from the result files in
-`bench/results`. In short (2026-11-29, Release builds, single thread, median of five runs; the
-Linux rows are one g++ 13 binary):
+full tables, how they were measured and what is still missing (an Intel desktop CPU, Windows on
+a second machine) are in [docs/PERFORMANCE.md](docs/PERFORMANCE.md), generated from the result
+files in `bench/results`. In short (2026-11-29, Release builds, single thread, median of five
+runs; the cloud rows are one g++ 13 binary):
 
 | CPU (where) | timestamp read | static zone `SVKT_ZONE` | zone + 2 numeric args | runtime-named zone + 2 args | zone filtered out by level | M zones/s, 1 / 4 threads |
 |---|---:|---:|---:|---:|---:|---:|
+| AMD Ryzen 9 9950X, Zen 5 (desktop PC, Linux on the hardware, GCC 15.3) | 7.0 ns | 14.3 ns | 15.0 ns | 16.1 ns | 0.8 ns | 69 / 269 |
 | AMD Ryzen 5 3600, Zen 2 (desktop PC, Windows, MSVC 19.52) | 9.4 ns | 23.3 ns | 28.0 ns | 36.6 ns | 2.3 ns | 42 / 145 |
-| the same PC (Linux in Docker / WSL2) | 9.5 ns | 22.4 ns | 27.7 ns | 38.0 ns | 2.4 ns | 43 / 153 |
-| AMD EPYC 9B14, Zen 4 (cloud VM) | 10.3 ns | 21.0 ns | 22.0 ns | 28.0 ns | 2.4 ns | 47 / 183 |
-| Intel Xeon, Cascade Lake (cloud VM) | 8.0 ns | 28.8 ns | 34.7 ns | 45.5 ns | 2.1 ns | 34 / 136 |
-| Intel Xeon Platinum 8481C, Sapphire Rapids (cloud VM) | 16.1 ns | 43.0 ns | 49.0 ns | 81.8 ns | 1.7 ns | 23 / 92 |
+| AMD EPYC 9B45, Zen 5 (cloud VM) | 9.3 ns | 18.8 ns | 19.4 ns | 19.8 ns | 1.2 ns | 53 / 211 |
+| AMD EPYC 9B14, Zen 4 (cloud VM) | 10.3 ns | 21.1 ns | 22.1 ns | 28.1 ns | 2.4 ns | 47 / 183 |
+| AMD EPYC 7B13, Zen 3 (cloud VM) | 10.6 ns | 23.0 ns | 25.0 ns | 32.9 ns | 2.3 ns | 43 / 165 |
+| Intel Xeon, Cascade Lake (cloud VM) | 8.0 ns | 29.1 ns | 34.8 ns | 45.5 ns | 2.1 ns | 34 / 136 |
+| Intel Xeon Platinum 8581C, Emerald Rapids (cloud VM) | 11.9 ns | 32.3 ns | 37.2 ns | 61.7 ns | 1.2 ns | 30 / 111 |
+| Intel Xeon Platinum 8481C, Sapphire Rapids (cloud VM) | 16.1 ns | 43.1 ns | 49.0 ns | 82.0 ns | 1.9 ns | 23 / 91 |
 
 * A zone reads the timestamp counter twice, so its cost depends first on what that read costs
   on the CPU. Measure on your own hardware before relying on a number
   ([CONTRIBUTING](CONTRIBUTING.md#benchmark-results-of-a-machine)).
-* On the AMD CPUs the timestamp counter advances in steps of 10 ns: durations in a trace
-  recorded there are multiples of 10 ns.
+* On every AMD CPU measured the timestamp counter advances in steps of 10 ns: durations in a
+  trace recorded there are multiples of 10 ns. On the Intel CPUs the step is below 1 ns.
 * Latency of single events with 4 writer threads, the pool full and background demotion running:
-  median 29–61 ns, p99.99 0.5–2.8 µs (1.4–4.4 µs with a concurrent 88 MiB `save()` loop), and
-  none of 200 M measured zones took 1 ms or longer. The library's own slow path, a chunk switch
-  that has to recycle a chunk itself (next paragraph), took at most 74 µs; the events above
-  100 µs (up to 470 µs, 0–1 per 20 M on a cloud VM with a node to itself, 16–35 on the desktop
-  PC) are the operating system or the hypervisor preempting the thread, which the same loop
-  without a zone shows too.
+  median 20–61 ns, p99.99 0.2–2.8 µs (0.8–4.3 µs with a concurrent 88 MiB `save()` loop). One
+  of 480 M measured zones took longer than 1 ms (2.6 ms, in a cloud VM). The library's own slow
+  path, a chunk switch that has to recycle a chunk itself (next paragraph), took at most 74 µs
+  in all but one of 468 K switches (102 µs, in a cloud VM); nearly all events above 100 µs are
+  the operating system or the hypervisor preempting the thread, and how many there are depends
+  on the machine: at most 2 per 20 M on Linux without a hypervisor and on most cloud nodes,
+  16–51 on a desktop PC running Windows with Hyper-V, up to 92 on a noisy cloud node.
+* Above about 500 M zones/s in total (16 or more threads of the Zen 5 desktop at full speed) the
+  default 88 MiB pool is outrun and events are dropped and counted: 0.07 % at 16 threads, 5 %
+  at 32.
 
 **Chunk switch** (once per ~1000 small events, the only slow path of a recording thread after its
 attach, see [Recording contract](#recording-contract)):
@@ -724,11 +731,11 @@ fibers, 10.2 M events, 317 MiB; measured on the desktop PC of the table above on
 | range statistics over 10 M zones / over 1 % | 160 / 2.0 ms | 119 / 2.2 ms |
 
 Against the design targets (a static zone ≤ 25 ns, a zone with a runtime name and 2 args
-≤ 60 ns): both are met on the two AMD CPUs measured (the recording hot path is force-inlined,
-which removed the ≈ 10 ns of call overhead MSVC used to add). On the Intel CPUs measured the
-first is missed: 29 ns on Cascade Lake and 43 ns on Sapphire Rapids, where the timestamp read
-alone takes 16 ns; the second is missed on Sapphire Rapids only (82 ns). The viewer stays well
-above 60 fps with 10 M zones in 3 processes.
+≤ 60 ns): both are met on the five AMD CPUs measured (the recording hot path is force-inlined,
+which removed the ≈ 10 ns of call overhead MSVC used to add). On the three Intel Xeons measured
+the first is missed: 29 ns on Cascade Lake, 32 ns on Emerald Rapids and 43 ns on Sapphire
+Rapids, where the timestamp read alone takes 16 ns; the second is missed on the two newer ones
+(62 and 82 ns). The viewer stays well above 60 fps with 10 M zones in 3 processes.
 
 ## Platform notes
 

@@ -229,13 +229,16 @@ std::string cgroup_cpu_max() {
 }
 
 // Size of the clock's steps in ns: the resolution of every duration in a trace and of the latency
-// percentiles below. Some CPUs advance the TSC in steps of about 10 ns (AMD Zen 2: 36 ticks at 3.6 GHz),
-// others by one tick, a fraction of a ns.
+// percentiles below. The AMD CPUs measured (Zen 2 to Zen 5) advance the TSC in steps of 10 ns, the Intel
+// ones by one or two ticks, a fraction of a ns.
 //
 // Measured from the differences of timestamps taken a short, varying time apart: with coarse steps nearly
-// all of them are multiples of the step, on a fine clock they spread over many values. "Nearly" and a
-// tolerance of one tick, because a measured Zen 2 was off by one tick in about 5 % of the differences
-// (1, 35 and 107 ticks next to 36, 72 and 108), which rules out a plain greatest common divisor.
+// all of them are multiples of the step, on a fine clock they spread over many values. What ruled out the
+// simpler estimates (a greatest common divisor, the smallest frequent difference):
+// - 5 to 15 % of the differences are off by one tick (Zen 2: 1, 35 and 107 ticks next to 36, 72, 108);
+// - the step need not occur as a difference (a slower loop on the same CPU sees 72 and 108 ticks only);
+// - the step need not be a whole number of ticks (a Zen 3 in a virtual machine: 30, 31, 61, 91, 92 ticks,
+//   multiples of 30.5).
 double timestamp_step_ns() {
     const unsigned samples = 200000;
     std::map<uint64_t, unsigned> diffs;
@@ -247,9 +250,24 @@ double timestamp_step_ns() {
         ++diffs[t - prev];
         prev = t;
     }
-    // The largest step that 90 % of the differences are a multiple of, searched downwards from the smallest
-    // frequent difference (the step itself need not occur as a difference: a slower loop on the same CPU
-    // sees 72 and 108 ticks only). Below 4 ticks every number is "a multiple, give or take one": one tick.
+    // Mean distance of the differences from a multiple of `step` ticks, or -1 if fewer than 90 % of them
+    // are within one tick of a multiple.
+    const auto misfit = [&](double step) {
+        unsigned fit = 0;
+        double sum = 0;
+        for (const auto& [d, n] : diffs) {
+            const double x = static_cast<double>(d);
+            const double r = std::fabs(x - std::round(x / step) * step);
+            if (r <= 1.0) {
+                fit += n;
+                sum += r * n;
+            }
+        }
+        return fit >= samples / 10 * 9 ? sum / fit : -1.0;
+    };
+    // Steps in tenths of a tick, downwards from just above the smallest frequent difference: the best one
+    // of the first range that fits (below it every divisor of the step fits too). Below 4 ticks every
+    // number is "a multiple, give or take one": one tick.
     uint64_t limit = 0;
     for (const auto& [d, n] : diffs) {
         if (d >= 2 && n >= samples / 50) {
@@ -257,15 +275,21 @@ double timestamp_step_ns() {
             break;
         }
     }
-    for (uint64_t candidate = limit; candidate >= 4; --candidate) {
-        unsigned fit = 0;
-        for (const auto& [d, n] : diffs) {
-            const uint64_t r = d % candidate;
-            if (r <= 1 || r == candidate - 1) fit += n;
+    double best = 1.0;
+    double best_misfit = -1.0;
+    for (uint64_t tenths = (limit + 1) * 10; tenths >= 40; --tenths) {
+        const double step = static_cast<double>(tenths) / 10.0;
+        const double m = misfit(step);
+        if (m < 0) {
+            if (best_misfit >= 0) break;  // left the first range of steps that fit
+            continue;
         }
-        if (fit >= samples / 10 * 9) return static_cast<double>(candidate) * svkt::ns_per_tick();
+        if (best_misfit < 0 || m < best_misfit) {
+            best = step;
+            best_misfit = m;
+        }
     }
-    return svkt::ns_per_tick();
+    return best * svkt::ns_per_tick();
 }
 
 void describe_run(const char* label, bool quick, uint64_t pool_chunks) {

@@ -132,8 +132,12 @@ python bench/bench_report.py report build/bench-results/*.json                  
   published results are ([docs/PERFORMANCE.md](docs/PERFORMANCE.md) is rendered from them).
 * A machine without Python (a minimal container): run `svkt_bench --quick --json rN.json` there
   a few times, copy the files back and `python bench/bench_report.py merge r*.json --label NAME`.
-* To compare CPUs, run the same binary on them: the Linux results in `bench/results` come from
-  one g++ 13 Release build (no `-march`).
+* To compare CPUs, run the same binary on them: the `gcp-*` and `home-docker-gcc13` results in
+  `bench/results` come from one g++ 13 Release build (no `-march`). A result built on the
+  machine itself is as welcome; the file records the compiler.
+* After adding or replacing a result file:
+  `python bench/bench_report.py report "bench/results/*.json" --into docs/PERFORMANCE.md`, then
+  check the text above the tables (and the summary in the README) against them.
 * Tail latencies (p99.99, max, events above 100 µs) measure the operating system and a
   hypervisor as much as the library: compare them with the noise floor of the same result, and
   do not compare a virtual machine with bare metal.

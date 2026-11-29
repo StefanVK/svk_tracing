@@ -94,18 +94,21 @@ here and keeps its number, and its closing note goes into the HISTORY change log
 8. **Known limitations:** one tracer per DLL / process image; a save while the app runs shows in
    the p99.9 of writer threads on the same cores (Windows).
 9. **Platforms and where the numbers come from:** macOS and CPUs other than x86-64 untested.
-   Since 2026-11-29 the cost and latency numbers come from result files of four machines
+   Since 2026-11-29 the cost and latency numbers come from result files of eight machines
    (`bench/results`, tables in `docs/PERFORMANCE.md`, HISTORY): the development PC (Ryzen 5 3600;
-   Windows, and Linux in Docker) and three cloud VMs (Intel Cascade Lake and Sapphire Rapids, AMD
-   Zen 4). A static zone costs 21-23 ns on AMD, 29 ns on Cascade Lake, 43 ns on Sapphire Rapids.
-   Open: (a) Sapphire Rapids: a zone with a string argument or a runtime name costs 81-82 ns
-   (+38 ns over a plain zone; +5 to +17 ns elsewhere) and the timestamp read 16 ns: not
-   investigated, the first is probably ours to fix; (b) not measured: Linux on bare metal, a
-   current desktop CPU (Intel Core with P and E cores, Ryzen 7000 / 9000), Windows on a second
-   machine, GCP C4 / C4D / C2D (the project's quota of 32 vCPUs); (c) the viewer / reader table of
-   the README, `tests/stress/README.md` and HISTORY 4 are still hand-copied numbers of the
-   development PC; (d) `bench_report.py` has no automated test, and `svkt_bench` was not built
-   with g++ 15. Next: the maintainer's second PC (`bench_report.py run`), then (a).
+   Windows, and Linux in Docker), a Ryzen 9 9950X PC with Linux on the hardware, and six cloud VMs
+   (AMD Zen 3 / 4 / 5, Intel Cascade Lake / Sapphire Rapids / Emerald Rapids). A static zone costs
+   14-23 ns on AMD and 29-43 ns on the Intel Xeons.
+   Open: (a) Intel: a zone with a string argument or a runtime name costs 16 ns more than a plain
+   zone on Cascade Lake, 28 ns on Emerald Rapids, 38 ns on Sapphire Rapids (60 and 82 ns per
+   zone; +1 to +15 ns on AMD): not investigated, probably ours to fix (the copy of the string);
+   (b) at 500-590 M zones/s in total (16 and 32 threads of the 9950X) the default 88 MiB pool
+   drops 0.07 % and 5 % of the events (accounted): expected at that rate, but it is the first
+   measurement of where the default pool ends (decision 2); (c) not measured: an Intel desktop CPU
+   (P and E cores), Intel without a hypervisor, Windows on a second machine, one machine with
+   each compiler (the 9950X row is the only GCC 15 one); (d) the viewer / reader table of the
+   README, `tests/stress/README.md` and HISTORY 4 are still hand-copied numbers of the
+   development PC; (e) `bench_report.py` has no automated test. Next: (a).
 10. **Stress "silent holes": root-caused and fixed 2026-11-24** (HISTORY): snapshot over-claims at
     tier k >= 1 cuts (staleness now decided from where each copy's source is at the cut, DESIGN
     1.5) and a test accounting gap (`reclaim_drop` losses not reported to the loss hook). Windows
