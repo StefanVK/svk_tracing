@@ -2,6 +2,7 @@
 // columns, eviction, save / reload and the Chrome JSON cat suffix.
 #include "builder.hpp"
 #include "temp_path.hpp"
+#include "../client/perf_gate.hpp"  // svkt_test::kSanitized
 
 #include <doctest/doctest.h>
 #include <svkt/reader/decoder.hpp>
@@ -720,13 +721,15 @@ TEST_CASE("severity: overview columns and stepping stay fast with many problem f
     REQUIRE(m.total_errors() == kFailed + 1);
     REQUIRE(T(m, 100).flow_problem_count() == 0);
     const int64_t t0 = m.timeline_first(), t1 = m.timeline_last();
+    // The bounds below are hang guards; ASan + UBSan make these walks ~25-100x slower (steps: 1.13 s).
+    const double slow = svkt_test::kSanitized ? 20.0 : 1.0;
     const auto start = std::chrono::steady_clock::now();
     const std::vector<P::Severity> cols = m.severity_columns(t0, t1, 800);
     const double columns_s = seconds_since(start);
     MESSAGE("severity_columns, 800 columns: " << columns_s * 1000 << " ms");
     CHECK(cols == bucketed_items(m, t0, t1, 800));
     CHECK(std::count(cols.begin(), cols.end(), P::Severity::Error) == 800);
-    CHECK(columns_s < 0.1);  // ~0.2 ms; was ~0.54 s here (a search per column over all tracks and the flow tail)
+    CHECK(columns_s < 0.1 * slow);  // ~0.2 ms; was ~0.54 s here (a search per column over all tracks and the flow tail)
     // Stepping through the problems (E in the viewer): the thread's flow tail is skipped too.
     const auto step0 = std::chrono::steady_clock::now();
     SeverityItem it = m.find_next_severity(kTimeMin, P::Severity::Error);
@@ -735,5 +738,5 @@ TEST_CASE("severity: overview columns and stepping stay fast with many problem f
     const double steps_s = seconds_since(step0);
     MESSAGE("100 find_next_severity steps: " << steps_s * 1000 << " ms");
     CHECK(steps == 100);
-    CHECK(steps_s < 1.0);  // hang guard: ~12 ms; was ~70 ms (the flow tail walked at every step)
+    CHECK(steps_s < 1.0 * slow);  // hang guard: ~12 ms; was ~70 ms (the flow tail walked at every step)
 }

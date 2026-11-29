@@ -92,7 +92,13 @@ section "build"
 cmake --build "$BUILD" -j"$JOBS" 2>&1 | tee "$BUILD/build.log"
 [ ${#LAUNCHER[@]} -gt 0 ] && ccache --show-stats | sed -n '1,6p'   # hit rate (shared volume: includes concurrent runs)
 if grep -E "warning:" "$BUILD/build.log" | grep -v "/_deps/" ; then
-  echo "error: compiler warnings in SVKT sources (see above)"; exit 1
+  if [ -n "$SANITIZE" ]; then
+    # The instrumentation changes g++'s flow analysis: -Warray-bounds / -Wstringop-overflow false positives
+    # inside libstdc++ (stl_algobase.h) that the plain builds do not have. Those builds are the warning check.
+    echo "note: compiler warnings in a sanitizer build are not an error (see above)"
+  else
+    echo "error: compiler warnings in SVKT sources (see above)"; exit 1
+  fi
 fi
 
 section "ctest"
