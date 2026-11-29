@@ -221,15 +221,19 @@ def throughput_table(machines):
     counts = sorted({t["threads"] for _, runs in machines for r in runs for t in r.get("throughput", [])})
     rows = []
     for label, runs in machines:
-        row, dropped = [label], 0
+        row = [label]
         for n in counts:
-            values = [t["mzones_per_s"] for r in runs for t in r.get("throughput", []) if t["threads"] == n]
-            row.append(cell(median(values), 0))
-        for r in runs:
-            dropped += sum(t["dropped"] for t in r.get("throughput", []))
-        row.append(str(dropped))
+            # (million zones per second, dropped events, recorded zones) of every run with n threads
+            seen = [(t["mzones_per_s"], t["dropped"], t["mzones_per_s"] * 1e6 * (0.5 if r.get("quick") else 1.0))
+                    for r in runs for t in r.get("throughput", []) if t["threads"] == n]
+            text = cell(median([s[0] for s in seen]), 0)
+            dropped, recorded = sum(s[1] for s in seen), sum(s[2] for s in seen)
+            if dropped:
+                share = 100.0 * dropped / (dropped + recorded)
+                text += " (%.2g %% dropped)" % share if share >= 0.01 else " (%d dropped)" % dropped
+            row.append(text)
         rows.append(row)
-    return table(["machine"] + ["%d thr" % n for n in counts] + ["events dropped"], rows)
+    return table(["machine"] + ["%d thr" % n for n in counts], rows)
 
 
 def latency_table(machines, name):
@@ -273,8 +277,10 @@ def render(machines, notes):
                "up, because a CPU can overlap the read with the recording work.\n")
     out.append(cost_table(machines))
     out.append("\n### Throughput\n")
-    out.append("Static zones, all threads recording at full speed, million zones per second in total "
-               "(median of the runs); dropped events summed over all runs.\n")
+    out.append("Static zones, all threads doing nothing but recording, million zones per second in total (median "
+               "of the runs). In brackets the events that were dropped and counted at that thread count, over all "
+               "runs: a thread that needs a new chunk, finds none free and cannot get the pool lock within 50 µs "
+               "drops the event instead of waiting.\n")
     out.append(throughput_table(machines))
     out.append("\n### Latency of single events\n")
     out.append("%s writer threads, %s events each per run. Percentiles: median of the runs; max and the counts: "

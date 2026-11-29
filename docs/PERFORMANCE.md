@@ -52,7 +52,12 @@ How to add a machine: [CONTRIBUTING](../CONTRIBUTING.md#benchmark-results-of-a-m
   360 million zones per second in total next to no event is dropped (at most 3000 of several
   hundred million, with 8 threads); the Zen 5 desktop reaches 500 to 590 million per second with
   8 and 16 threads and then outruns the default pool of 88 MiB: 0.07 % of the events are dropped
-  (and counted) at 16 threads and 5 % at 32.
+  (and counted) at 16 threads and 5 % at 32. That is 19 GB of trace data per second: the whole
+  pool is rewritten every 5 ms and a thread fills a chunk every 27 µs, far more than the service
+  thread can recycle, so with 16 threads every chunk switch recycles a chunk itself under the
+  one pool lock (580 thousand times per second). A thread that does not get the lock within
+  50 µs drops the event rather than wait. With 32 threads there is no hardware thread left for
+  the one that holds the lock when the scheduler takes it off the CPU (one switch took 5 ms).
 * **Latency of single events**: the median is the cost above plus one timestamp read; p99.99 is
   0.2 to 2.8 µs with the pool full and background demotion running, and 0.8 to 4.3 µs while a
   `save()` loop runs as well. Of the 480 million measured zones one took longer than 1 ms:
@@ -114,19 +119,19 @@ Single thread, ns per operation, median of each machine's runs. A zone reads the
 
 ### Throughput
 
-Static zones, all threads recording at full speed, million zones per second in total (median of the runs); dropped events summed over all runs.
+Static zones, all threads doing nothing but recording, million zones per second in total (median of the runs). In brackets the events that were dropped and counted at that thread count, over all runs: a thread that needs a new chunk, finds none free and cannot get the pool lock within 50 µs drops the event instead of waiting.
 
-| machine | 1 thr | 2 thr | 4 thr | 8 thr | 16 thr | 32 thr | events dropped |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| gcp-c2 | 34 | 69 | 136 | 161 |  |  | 0 |
-| gcp-c2d | 43 | 87 | 165 | 201 |  |  | 2989 |
-| gcp-c3 | 23 | 46 | 91 | 134 |  |  | 828 |
-| gcp-c3d | 47 | 93 | 183 | 226 |  |  | 0 |
-| gcp-c4 | 30 | 54 | 111 | 194 |  |  | 0 |
-| gcp-c4d | 53 | 106 | 211 | 361 |  |  | 2341 |
-| home-docker-gcc13 | 46 | 89 | 157 | 249 |  |  | 2205 |
-| home-windows | 42 | 77 | 145 | 230 |  |  | 1 |
-| ryzen-linux | 69 | 136 | 269 | 502 | 588 | 494 | 61640062 |
+| machine | 1 thr | 2 thr | 4 thr | 8 thr | 16 thr | 32 thr |
+|---|---:|---:|---:|---:|---:|---:|
+| gcp-c2 | 34 | 69 | 136 | 161 |  |  |
+| gcp-c2d | 43 | 87 | 165 | 201 (2989 dropped) |  |  |
+| gcp-c3 | 23 | 46 | 91 | 134 (828 dropped) |  |  |
+| gcp-c3d | 47 | 93 | 183 | 226 |  |  |
+| gcp-c4 | 30 | 54 | 111 | 194 |  |  |
+| gcp-c4d | 53 | 106 | 211 | 361 (2341 dropped) |  |  |
+| home-docker-gcc13 | 46 | 89 | 157 | 249 (2205 dropped) |  |  |
+| home-windows | 42 | 77 | 145 | 230 (1 dropped) |  |  |
+| ryzen-linux | 69 | 136 | 269 | 502 (178 dropped) | 588 (0.073 % dropped) | 494 (4.7 % dropped) |
 
 ### Latency of single events
 
