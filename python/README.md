@@ -4,8 +4,16 @@ Pure-Python (>= 3.8, standard library only) producer for the SVKT tracing
 framework. It records zones, instants, counters, messages, frames and
 program-flow arrows into a shared multi-tier in-memory history, streams them
 live to the SVKT viewer over TCP, and saves snapshots as native `.svkt` files
-or Chrome Trace Event JSON (Perfetto UI / chrome://tracing). Wire format:
-`docs/PROTOCOL.md`; component design: `docs/DESIGN.md` section 5.
+or Chrome Trace Event JSON (Perfetto UI / chrome://tracing). Project and
+viewer: [github.com/StefanVK/svk_tracing](https://github.com/StefanVK/svk_tracing);
+wire format: [docs/PROTOCOL.md](https://github.com/StefanVK/svk_tracing/blob/master/docs/PROTOCOL.md);
+component design: [docs/DESIGN.md](https://github.com/StefanVK/svk_tracing/blob/master/docs/DESIGN.md)
+section 5.
+
+Version 0.1 (`svkt.__version__`, kept equal to the C++ library's version and
+checked by a test): the API, the wire protocol and the file format may change
+before 1.0. The flow functions (`flow_begin`, `flow_step`, `flow_end`) are
+provisional, like their C++ and C counterparts: their names may change.
 
 ```python
 import svkt
@@ -41,21 +49,24 @@ svkt.save()                                      # <save dir>/<process>_<pid>_<U
 svkt.export_chrome_json("trace.json")
 ```
 
-Everything is a cheap no-op before `init()` and after `shutdown()`.
+Recording calls are cheap no-ops before `init()` and after `shutdown()`
+(`stats()` returns `{}`, `port()` 0). `save()` and `export_chrome_json()` raise
+`RuntimeError` then; otherwise they return the path written. (The C++ library
+can still save its retained data after `shutdown()`.)
 
 ## API
 
 | Function | Notes |
 |---|---|
-| `init(process_name=None, port=47474, **options)` | Starts recording + the `svkt-server` thread. Options: `bind_address` ("127.0.0.1": this machine only; "0.0.0.0" or an interface address to listen on the network, see "Remote access" in the main README), `port_range` (16), `port=0` (ephemeral), `enable_server`, `enable_discovery` (local registry file), `discovery_multicast` (False), `tiers`, `min_level`, `stream_interval_ms`, `max_live_records` (per consumer), `max_consumers` (4; 1..64), `allow_remote_save`, `allow_remote_save_from_network`, `save_directory`, `save_max_files`, `save_max_bytes`. Returns False if already active. |
+| `init(process_name=None, port=47474, **options)` | Starts recording + the `svkt-server` thread. Options: `bind_address` ("127.0.0.1": this machine only; "0.0.0.0" or an interface address to listen on the network, see ["Remote access"](https://github.com/StefanVK/svk_tracing/blob/master/README.md#remote-access) in the main README), `port_range` (16), `port=0` (ephemeral), `enable_server`, `enable_discovery` (local registry file), `discovery_multicast` (False), `tiers`, `min_level`, `stream_interval_ms`, `max_live_records` (per consumer), `max_consumers` (4; 1..64), `allow_remote_save`, `allow_remote_save_from_network`, `save_directory`, `save_max_files`, `save_max_bytes`. Returns False if already active. |
 | `shutdown()` | Sends remaining live data + Goodbye, stops the server, removes the registry file. Also registered with `atexit`. |
 | `zone(name, level=NORMAL, color=0, severity=INFO, **args)` | Context manager (`with` / `async with`). Methods: `arg(k, v)`, `set_name(n)`, `severity(s)` (marks the zone `WARNING` / `ERROR` like the `severity` keyword, keeps its level; the last call wins), `flow_begin/step/end(fid)` (all chainable). Exceptions escaping the block are recorded as arg `exception` (`"ValueError: msg"`) and re-raised. |
 | `traced` / `traced("name", level=..., color=...)` | Decorator for sync and `async def` functions (generator functions are returned unchanged). |
-| `instant`, `plot`, `message`, `frame` | Point events, counters, log text (`LoggingHandler` forwards `logging`), frame boundaries. |
+| `instant`, `plot`, `message`, `frame` | Point events, counters, log text (`LoggingHandler` forwards `logging`), frame boundaries. All default to level `NORMAL`; `frame(name="frame", level=NORMAL)` differs from C++ `SVKT_FRAME`, which always records at `Important` (pass `level=svkt.IMPORTANT` to keep frames where a C++ producer's are kept). |
 | `warn(name, level=CRITICAL, color=0, **args)`, `error(...)`, `warn_message(text, level=CRITICAL, color=0)`, `error_message(...)` | Instants / messages with severity `WARNING` / `ERROR`. Level `CRITICAL` by default, so they survive tier demotion; an explicit `level` wins, and the level filters (`min_level`, tiers, stream level) apply as to any record. `instant(..., severity=...)` and `message(..., severity=...)` set a severity at any level (so `severity` is not an arg name there). `LoggingHandler` maps `WARNING` to severity `WARNING`, `ERROR` / `CRITICAL` to `ERROR`, all three at level `CRITICAL`. |
 | `flow_begin(flow_id=None, name=None, level=NORMAL)`, `flow_step(flow_id, ...)`, `flow_end(flow_id, ...)` | Standalone flow points bound to the innermost open zone of the current context. `flow_begin()` without an id creates one and returns it (also before `init()`, like `new_flow_id()`); `flow_step` / `flow_end` with `None` record nothing and return `None`. |
 | `new_flow_id()` | PROTOCOL 5.4 normative formula (`splitmix64(instance_id) + counter * 0x9E3779B97F4A7C15`). |
-| `save(path=None)`, `export_chrome_json(path)` | Snapshots of all tiers + open zones + clock log; run on the calling thread. |
+| `save(path=None)`, `export_chrome_json(path)` | Snapshots of all tiers + open zones + clock log; run on the calling thread. Return the path written; raise `RuntimeError` before `init()` and after `shutdown()`. |
 | `wsgi_middleware(app)` | One zone per request (method, path, query, status, remote_addr). Flask: `app.wsgi_app = svkt.wsgi_middleware(app.wsgi_app)`. Header `X-SVKT-Flow: <id>` ends that flow in the request zone. |
 | `set_system_info(key, value)` | Adds a line to the SystemInfo (PROTOCOL 4), e.g. `set_system_info("version", "2.3.1")` or the configuration in use: shown with the machine in the viewer and `svkt info`, kept in saves and Chrome exports. Works before `init()`, from any thread, and across `shutdown()` / `init()`. An existing key keeps its place and takes the new value; an empty value (or `None`) removes the key; a connected viewer gets the change at once. Returns False for an empty key, a machine key (`os`, `arch`, `cpu`, `logical_cpus`, `ram_bytes`, `page_size`) or a new key beyond 128 application keys. Non-`str` keys / values are converted with `str()`. |
 | `set_thread_name`, `set_min_level`, `stats()`, `port()`, `is_active()` | |
@@ -186,7 +197,8 @@ record bodies never exceed 65535 bytes (excess args are dropped, flagged).
 * **Network exposure.** As the C++ client: the server listens on 127.0.0.1
   unless `bind_address` says otherwise, because the stream is neither
   authenticated nor encrypted. For a viewer on another machine use an SSH
-  tunnel ("Remote access" in the main README).
+  tunnel (["Remote access"](https://github.com/StefanVK/svk_tracing/blob/master/README.md#remote-access)
+  in the main README).
 
 ## Interop: viewing Python and C++ processes together
 
@@ -228,6 +240,9 @@ plus `set_min_level()` for very hot code, or `@svkt.traced` on coarser
 functions.
 
 ## Examples and tests
+
+The examples and tests are in the repository's
+[python/](https://github.com/StefanVK/svk_tracing/tree/master/python) directory:
 
 ```
 cd python                                   # the commands below run from here

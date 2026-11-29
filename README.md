@@ -8,10 +8,12 @@ a GUI from several processes at once, and saves whatever is retained on demand.
 
 * **Never stalls the application.** Recording is a lock-free append into a pre-faulted
   chunk; no heap allocation, no syscalls, no I/O on the hot path. A static zone costs
-  21–24 ns (Linux, g++) / 22–23 ns (Windows, MSVC); 0 of 20 M events took longer than 1 ms
-  even with the pool full and a concurrent 88 MiB save running. If trace memory cannot be
-  obtained within ~50-100 µs (a bulk user descheduled while holding the pool lock) the
-  event is dropped and accounted, never waited for.
+  21–24 ns (Linux, g++) / 22–23 ns (Windows, MSVC) on the machine described under
+  [Performance](#performance); 0 of 20 M events took longer than 1 ms there even with the pool
+  full and a concurrent 88 MiB save running. If trace memory cannot be obtained within
+  ~50-100 µs (a bulk user descheduled while holding the pool lock) the event is dropped and
+  accounted, not waited for. The one exception is a thread's first contact with the pool,
+  once per thread: see [Recording contract](#recording-contract).
 * **Ring-buffer recording with tiers.** One shared pool (default 88 MiB) split into
   tiers: tier 0 keeps everything, older data is *demoted* to tiers that keep only
   `Normal+` / `Important+` events. Per-thread state is a slot in a fixed table plus
@@ -23,17 +25,32 @@ a GUI from several processes at once, and saves whatever is retained on demand.
   log messages, frame marks, **flow arrows across threads and processes**, fiber tracks
   for **C++20 coroutines** and asyncio tasks.
 * **Viewer for tens of millions of events.** Dear ImGui + OpenGL; 10 M zones across 3
-  processes load in ~1.3 s and render at hundreds of fps (level of detail work is
-  bounded by pixels, not events).
+  processes load in ~1.3 s and render at hundreds of fps on that machine (level of detail
+  work is bounded by pixels, not events).
 * **Interop.** C++ library, C API, pure-Python client (stdlib only), one documented wire
   protocol, `.svkt` files, Chrome Trace Event JSON for Perfetto / `chrome://tracing`.
-* Windows and Linux.
+* Windows and Linux on x86-64 ([Platforms and toolchains](#platforms-and-toolchains)).
+
+Version 0.1: the API, the wire protocol and the file format may still change before 1.0
+([Status and stability](#status-and-stability)).
 
 Documentation: [docs/DESIGN.md](docs/DESIGN.md) (components) ·
 [docs/PROTOCOL.md](docs/PROTOCOL.md) (normative wire/file format) ·
 [python/README.md](python/README.md) (Python client) ·
-[docs/STATUS.md](docs/STATUS.md) (project status, open items and decisions) ·
+[docs/STATUS.md](docs/STATUS.md) (current state, open items and open decisions) ·
 [docs/HISTORY.md](docs/HISTORY.md) (change log, review rounds, measurement history).
+
+Contents: [Quick start](#quick-start) ·
+[Using SVKT in your project](#using-svkt-in-your-project) ·
+[Instrument a C++ application](#instrument-a-c-application) · [Python](#python) ·
+[View it live](#view-it-live) · [Remote access](#remote-access) ·
+[CLI](#capture-inspect-convert-cli) · [Recording contract](#recording-contract) ·
+[Status and stability](#status-and-stability) ·
+[Platforms and toolchains](#platforms-and-toolchains) · [Architecture](#architecture) ·
+[Tests](#tests) · [Performance](#performance) · [Platform notes](#platform-notes) ·
+[Known limitations and roadmap](#known-limitations-and-roadmap) · [Security](#security) ·
+[SVKT, Tracy and Perfetto](#svkt-tracy-and-perfetto) ·
+[How this was built](#how-this-was-built) · [Licence](#licence)
 
 ---
 
@@ -41,122 +58,209 @@ Documentation: [docs/DESIGN.md](docs/DESIGN.md) (components) ·
 
 ### Build
 
-Requirements: CMake ≥ 3.21, a C++20 compiler (MSVC 2022 or 2026, g++ ≥ 11, clang ≥ 15), Python ≥ 3.8
-for the integration tests. Third-party code (doctest, Dear ImGui, GLFW) is fetched by CMake
-at pinned versions.
+Requirements: CMake ≥ 3.21, a C++20 compiler (what is tested: [Platforms and
+toolchains](#platforms-and-toolchains)), Python ≥ 3.8 for the integration tests and the Python
+client. Third-party code (doctest, Dear ImGui, GLFW) is fetched by CMake at pinned versions.
 
 ```bash
 # Windows (Visual Studio 2026; needs CMake 4.x. For VS 2022: -G "Visual Studio 17 2022")
 cmake -S . -B build -G "Visual Studio 18 2026" -A x64
 cmake --build build --config Release -j 8
-ctest --test-dir build -C Release --output-on-failure
+ctest --test-dir build -C Release -LE perf -j 8 --output-on-failure
 
 # Linux
-sudo apt install build-essential cmake ninja-build git python3 pkg-config \
+sudo apt install build-essential cmake ninja-build git ca-certificates python3 pkg-config \
      libgl-dev libgl1-mesa-dev libglu1-mesa-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev \
      xvfb xauth libgl1-mesa-dri       # the last three only for headless viewer tests
-                                      # (the list of docker/Dockerfile and the hosted CI)
+                                      # (docker/Dockerfile installs these plus g++ 14, clang 18, ccache)
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
-ctest --test-dir build --output-on-failure
+ctest --test-dir build -LE perf -j 8 --output-on-failure
 ```
 
-Binaries land in `build/bin` (`build/bin/Release` with Visual Studio): `svkt_viewer`, `svkt`
-(CLI), `svkt_example_*`, `svkt_bench`. Options: `SVKT_BUILD_{VIEWER,TOOLS,TESTS,EXAMPLES,BENCH}`
-(the tests fetch doctest, the viewer Dear ImGui and GLFW from GitHub at configure time);
-`SVKT_BUILD_SOAK` and `SVKT_BUILD_STRESS` (OFF by default) add the opt-in soak and stress harnesses;
-`-DSVKT_ONLY="src/client;tests/client"` builds only the listed component directories (faster
-for a single component).
+`-LE perf` leaves out the entries that enforce wall-clock timing gates. Run those on their own, on
+an otherwise idle machine: `ctest --test-dir build -C Release -L perf --output-on-failure` (they
+run serially; a loaded machine or a VM can miss a gate once, so rerun a failure before treating it
+as a regression).
 
-Link your application against the static library target `svkt::svkt`:
-
-```cmake
-add_subdirectory(svk_tracing)        # path to this checkout
-target_link_libraries(app PRIVATE svkt::svkt)
-```
-
-Embedded like this, only the libraries (`svkt::svkt`, `svkt::reader`) are built: the
-`SVKT_BUILD_*` options default to OFF unless SVKT is the top-level project, so nothing is
-downloaded and your build type is left alone. To also build e.g. the CLI or the viewer
-inside your tree, `set(SVKT_BUILD_TOOLS ON)` / `set(SVKT_BUILD_VIEWER ON)` before
-`add_subdirectory` (or pass `-DSVKT_BUILD_TOOLS=ON`).
+Binaries land in `build/bin` (`build/bin/Release` with Visual Studio) in a standalone build:
+`svkt_viewer`, `svkt` (CLI), `svkt_example_*`, `svkt_bench`. Options:
+`SVKT_BUILD_{VIEWER,TOOLS,TESTS,EXAMPLES,BENCH}` (the tests fetch doctest, the viewer Dear ImGui and
+GLFW from GitHub at configure time); `SVKT_BUILD_SOAK` and `SVKT_BUILD_STRESS` (OFF by default)
+add the opt-in soak and stress harnesses; `-DSVKT_ONLY="src/client;tests/client"` builds only the
+listed component directories (faster for a single component).
 
 A Linux container that builds everything and runs all tests (C++, integration, Python,
 viewer self-test under Xvfb): `docker build -t svkt-linux -f docker/Dockerfile .` then
-`docker run --rm svkt-linux` (script: [docker/ci.sh](docker/ci.sh); Ubuntu 24.04 with g++ 13,
-about 5 minutes). The same run with g++ 14 or clang 18:
-`docker run --rm -e CC=gcc-14 -e CXX=g++-14 svkt-linux`,
-`docker run --rm -e CC=clang-18 -e CXX=clang++-18 svkt-linux`.
+`docker run --rm -v svkt-ccache:/ccache svkt-linux` (script: [docker/ci.sh](docker/ci.sh); Ubuntu
+24.04 with g++ 13; the volume keeps the compiler cache between runs). Variants:
 
-GitHub Actions ([.github/workflows/ci.yml](.github/workflows/ci.yml)) builds the full tree on
-Linux (g++ 13, g++ 14 and clang 18, Ninja) and Windows (MSVC) for every push to `master` and
-every pull request, fails on compiler warnings, and runs ctest without the `integration` label plus the
-Python tests.
+```bash
+docker run --rm -v svkt-ccache:/ccache -e CC=gcc-14 -e CXX=g++-14 svkt-linux        # g++ 14
+docker run --rm -v svkt-ccache:/ccache -e CC=clang-18 -e CXX=clang++-18 svkt-linux  # clang 18 (libstdc++)
+docker run --rm -v svkt-ccache:/ccache -e BUILD_TYPE=Debug svkt-linux               # Debug build
+docker run --rm -v svkt-ccache:/ccache -e SANITIZE=asan-ubsan svkt-linux            # ASan + UBSan, serial ctest
+docker run --rm -v svkt-ccache:/ccache -e PERF=1 svkt-linux                         # + timing gates, svkt_bench (idle machine)
+```
+
+Every mode first checks that the public headers are ASCII and fails on any compiler warning
+outside `_deps`; the other settings are listed at the top of `docker/ci.sh`.
+
+GitHub Actions ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs for every push to
+`master` and every pull request: the full tree on Linux (g++ 13, g++ 14 and clang 18 in Release,
+g++ 13 in Debug; Ninja) and Windows (MSVC, Release), failing on compiler warnings; ctest without
+the `integration` and `perf` labels (on Windows also without `viewer_selftest`, which needs
+OpenGL), a failed test rerun once; the Python tests with Python 3.8 and 3.12 on Linux and
+Windows; and the ASCII check of the public headers.
+
+### Using SVKT in your project
+
+The library is the static target `svkt::svkt` (headers `<svkt/svkt.hpp>`, `<svkt/coro.hpp>`,
+`<svkt/svkt_c.h>`, `<svkt/version.h>`); `svkt::reader` is the library that consumers (CLI,
+viewer) are built on. Add the checkout as a subproject:
+
+```cmake
+add_subdirectory(path/to/svk_tracing svkt)   # the second argument is needed for a path outside your tree
+target_link_libraries(app PRIVATE svkt::svkt)
+```
+
+or let CMake fetch it:
+
+```cmake
+include(FetchContent)
+FetchContent_Declare(svkt
+  GIT_REPOSITORY https://github.com/StefanVK/svk_tracing.git
+  GIT_TAG        master)                     # better: a commit hash or a release tag
+FetchContent_MakeAvailable(svkt)
+target_link_libraries(app PRIVATE svkt::svkt)
+```
+
+Embedded either way, only the libraries (`svkt::svkt`, `svkt::reader`) are built: the
+`SVKT_BUILD_*` options default to OFF unless SVKT is the top-level project, so nothing is
+downloaded at configure time, and SVKT leaves your build type, your output directories and your
+`compile_commands.json` setting alone. To also build e.g. the CLI or the viewer inside your
+tree, `set(SVKT_BUILD_TOOLS ON)` / `set(SVKT_BUILD_VIEWER ON)` before `add_subdirectory` (or pass
+`-DSVKT_BUILD_TOOLS=ON`). The test `integration_embed_add_subdirectory` checks the
+`add_subdirectory` form; the FetchContent form runs the same code but is not tested.
+
+* Linking `svkt` into a shared object on Linux (a plugin `.so`) needs position-independent code:
+  configure with `-DCMAKE_POSITION_INDEPENDENT_CODE=ON` (otherwise the link fails with a
+  `R_X86_64_TPOFF32` relocation error). Each module that links `svkt` gets its own tracer (see
+  Plugins under [Platform notes](#platform-notes)).
+* There are no `install()` rules and no `find_package(svkt)` package yet; `cmake --install`
+  installs nothing.
+* The version is in `<svkt/version.h>` (`SVKT_VERSION_MAJOR` / `_MINOR` / `_PATCH`,
+  `SVKT_VERSION_STRING`, and `SVKT_VERSION` to compare with `SVKT_VERSION_NUMBER(0, 2, 0)`).
 
 ### Instrument a C++ application
 
-From [examples/quickstart.cpp](examples/quickstart.cpp) (built and smoke-tested):
+An excerpt of [examples/quickstart.cpp](examples/quickstart.cpp), which is built and run by the
+smoke test `svkt_example_quickstart_smoke` (`// ...` marks left-out lines; `spin_us()` stands for
+work, `example::` for the examples' command-line and reporting helpers):
 
 ```cpp
 #include <svkt/svkt.hpp>
 
-int main() {
-    svkt::Config cfg;
-    cfg.process_name = "inspection";
-    cfg.tiers = {                                   // one shared pool: 32 + 16 + 8 MiB
-        {32ull << 20, svkt::Level::Detail},         // tier 0: most recent data, every level
-        {16ull << 20, svkt::Level::Normal},         // tier 1: older data, Normal and above
-        {8ull << 20, svkt::Level::Important}};      // tier 2: oldest data, Important and above
-    // cfg.bind_address = "0.0.0.0";                // default 127.0.0.1:47474 (+15 probing): this machine only
-    svkt::init(cfg);
-    ...
-}
-
-void camera() {
+void camera(int seconds) {
     svkt::set_thread_name("camera");
-    for (uint32_t frame = 0;; ++frame) {
-        SVKT_FRAME("camera0");                               // frame boundary on a frame set
-        SVKT_ZONE_NAMED(z, "acquire");                       // zone bound to a variable, for args known later
+    const auto t_end = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+    for (uint32_t frame = 0; std::chrono::steady_clock::now() < t_end && !example::stop_flag(); ++frame) {
+        SVKT_FRAME("camera0");  // frame boundary on the "camera0" frame set
         const uint64_t fid = svkt::new_flow_id();
-        z.arg("frame", frame).arg("exposure_us", 800.0).flow_begin(fid);   // args + arrow start
+        SVKT_ZONE("acquire").args("frame", frame, "exposure_us", 800.0).flow_begin(fid);  // args; arrow starts here
         {
-            SVKT_ZONE("sensor readout", svkt::Level::Detail);  // option: kept only in tier 0
-            readout();
+            SVKT_ZONE("sensor readout", svkt::Level::Detail);  // Detail: kept only in the short-term tier
+            spin_us(300);
         }
-        queue.push({frame, fid});                            // the flow id travels with the work
-        SVKT_PLOT("queue depth", double(queue.size()));      // counter track
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            g_queue.push_back({frame, fid});
+            SVKT_PLOT("queue depth", static_cast<double>(g_queue.size()));  // counter track
+        }
+        // ...
     }
+    // ...
 }
 
 void worker(int index) {
-    for (Task t; queue.pop(t);) {
-        SVKT_ZONE("process frame").flow_end(t.flow).args("frame", t.frame, "worker", index);  // chained calls; arrow end: any thread / process
-        { SVKT_ZONE("detect"); detect(t); }                  // static zone: 21-24 ns
-        { SVKT_ZONE("classify").name(model_name); classify(t); }   // runtime name (the literal is its fallback)
+    svkt::set_thread_name("worker " + std::to_string(index));
+    for (;;) {
+        Task t;
+        // ... (wait for the next Task from the queue; return when the camera has stopped)
+        SVKT_ZONE("process frame").flow_end(t.flow).args("frame", t.frame, "worker", index);  // arrow ends here
+        {
+            SVKT_ZONE("detect");  // static zone: ~20-35 ns, no lock, no allocation
+            spin_us(1500 + static_cast<int>(t.frame % 7) * 200);
+        }
+        const std::string stage = t.frame % 2 ? "classify/odd" : "classify/even";
+        {
+            SVKT_ZONE("").name(stage);  // runtime-named zone
+            spin_us(400);
+        }
         if (t.frame % 50 == 0) SVKT_MESSAGEF(svkt::Level::Important, "frame %u: checkpoint", t.frame);
-        SVKT_INSTANT("defect found").args("frame", t.frame, "score", 0.93);
-        if (!t.ok) SVKT_ERROR("classify failed").args("frame", t.frame);  // an error, kept long-term
+        if (t.frame % 97 == 0) SVKT_INSTANT("defect found").args("frame", t.frame, "score", 0.93);
     }
 }
 
-// Work that suspends and resumes on different threads gets its own fiber track:
-svkt::Fiber conn("connection 1");
-SVKT_FIBER_ZONE(conn, "request step");                       // recorded on conn's track
+// A unit of work that is suspended and resumed on different threads (e.g. a coroutine or a callback chain):
+// its own fiber track keeps depth and zones correct wherever it runs.
+void fiber_demo() {
+    svkt::Fiber conn("connection 1");
+    for (int step = 0; step < 3; ++step) {
+        std::thread([&conn, step] {
+            svkt::set_thread_name("io " + std::to_string(step));
+            SVKT_FIBER_ZONE(conn, "request step");  // recorded on conn's track, not the thread's
+            spin_us(200);
+        }).join();
+    }
+}
 
-svkt::save("run.svkt");                                      // everything retained, any time
-svkt::export_chrome_json("run.json");                        // Perfetto / chrome://tracing
+int main(int argc, char** argv) {
+    // ... (command-line options)
+    svkt::Config cfg = example::make_config(o, "quickstart");
+    cfg.tiers = {                                    // one shared pool: 32 + 16 + 8 MiB
+        {32ull << 20, svkt::Level::Detail},          // tier 0: the most recent data, every level
+        {16ull << 20, svkt::Level::Normal},          // tier 1: older data, Normal and above
+        {8ull << 20, svkt::Level::Important}};       // tier 2: oldest data, Important and above
+    if (!svkt::init(cfg)) return 1;
+    // ... (run camera, two workers and fiber_demo, join them)
+    example::save_and_report(o.save);  // svkt::save("x.svkt") or svkt::export_chrome_json("x.json")
+    svkt::shutdown();
+    return 0;
+}
+```
+
+A few more calls that the example does not make (this block is not compiled by the tests):
+
+```cpp
+svkt::Config cfg;                                   // without the examples' helper
+cfg.process_name = "inspection";
+// cfg.bind_address = "0.0.0.0";                    // default 127.0.0.1:47474 (+15 probing): this machine only
+svkt::init(cfg);
+
+SVKT_ZONE_NAMED(z, "acquire");                      // a zone variable, for args known later
+z.arg("frame", frame).arg("exposure_us", exposure);
+if (!ok) SVKT_ERROR("classify failed").args("frame", frame);   // an error instant, kept long-term
+
+svkt::save("run.svkt");                             // everything retained, any time
+svkt::export_chrome_json("run.json");               // Perfetto / chrome://tracing
 ```
 
 * **Levels** (`Detail < Normal < Important < Critical`) drive tier retention, the runtime
   filter `svkt::set_min_level()`, the per-connection stream filter, and compile-time
-  stripping (`-DSVKT_MIN_COMPILE_LEVEL=2` removes Detail and Normal macros entirely;
-  `-DSVKT_ENABLED=0` removes all `SVKT_*` macros and the `svkt::coro::TracedPromise`
-  instrumentation, which also compiles out with `SVKT_MIN_COMPILE_LEVEL` > 1; explicit API
-  objects such as `svkt::Fiber`, `svkt::FiberScope`, `svkt::AsyncZone` and the functions stay
-  functional).
-* **Options and chained calls**: a zone, instant or message macro takes constant options after
-  its name, in any order (`svkt::Level::X`, `svkt::Color{0xRRGGBB}`, for instants and messages
-  `svkt::Severity::X`; combine with `|`), and zones, instants and `SVKT_ASYNC_BEGIN` take
+  stripping (`-DSVKT_MIN_COMPILE_LEVEL=2` makes the Detail and Normal macros record nothing; the
+  chained calls of a stripped `SVKT_ZONE` / `SVKT_FUNCTION` / `SVKT_FIBER_ZONE` and the calls on a
+  stripped `SVKT_ZONE_NAMED` variable are still evaluated, those of instants, messages, plots,
+  frames, flows and `SVKT_ASYNC_BEGIN` are not; `-DSVKT_ENABLED=0` removes all `SVKT_*` macros
+  and the `svkt::coro::TracedPromise` instrumentation, which also compiles out with
+  `SVKT_MIN_COMPILE_LEVEL` > 1; explicit API objects such as `svkt::Fiber`, `svkt::FiberScope`
+  (in `<svkt/coro.hpp>`), `svkt::AsyncZone` and the functions stay functional).
+* **Options and chained calls**: a zone, instant or `SVKT_ASYNC_BEGIN` macro takes constant
+  options after its name, a plot after its value (`SVKT_PLOT("name", value[, options])`), in any
+  order (`svkt::Level::X`, `svkt::Color{0xRRGGBB}`, for instants
+  and messages `svkt::Severity::X`; combine with `|`). `SVKT_MESSAGE(options, text)` and
+  `SVKT_MESSAGEF(options, fmt, ...)` take them first, and need them:
+  `SVKT_MESSAGE(svkt::Level::Normal, "camera reconnected")`. Zones, instants and `SVKT_ASYNC_BEGIN` take
   chained calls: `.args("k", v, ...)`, `.arg("k", v)`, `.name(runtime_name)`,
   `.flow_begin/step/end(id)`, `.severity(sev)`:
   `SVKT_ZONE("decode", svkt::Level::Detail, svkt::Color{0xff8000}).name(src).args("bytes", n);`.
@@ -167,7 +271,9 @@ svkt::export_chrome_json("run.json");                        // Perfetto / chrom
   call share a 256-byte budget (cut and flagged `TRUNCATED` when it runs out;
   `.args<1024>(...)` raises it). `SVKT_ZONE_NAMED(var, "name"[, options])` declares a zone
   variable for args added later (`var.arg(k, v)`), with a fixed 256-byte buffer. One zone macro
-  per source line.
+  per source line, and braces around a zone in an `if` / `else` / loop body: an unbraced
+  `if (x) SVKT_ZONE("a");` does not compile (instants, messages and plots are single statements
+  and need no braces).
 * **Warnings and errors**: `SVKT_WARN("name")`, `SVKT_ERROR("name").args("k", v)`,
   `SVKT_MESSAGEF(svkt::Severity::Warning, fmt, ...)`, `.severity(svkt::Severity::Error)` on a
   zone (a message's severity is a constant option; for a run-time one use the C API
@@ -180,10 +286,12 @@ svkt::export_chrome_json("run.json");                        // Perfetto / chrom
   it, from a `co_await` through the awaited coroutine's completion back to the resumption
   (the awaiter names the awaited coroutine with `svkt_awaited()`), and from the thread that
   woke it (`svkt::coro::note_wake`, or `SVKT_NOTE_WAKE(handle, "post")` to name that point yourself;
-  `SVKT_FLOW_BEGIN(id, "post")` does the same for flows drawn by hand). With one promise type for many coroutine functions
-  (`Task<T>`), `svkt_set_site(std::source_location)` names each coroutine after its
-  function (a lambda as `fn::<lambda:LINE>` with g++ and clang). See [include/svkt/coro.hpp](include/svkt/coro.hpp) and
-  [examples/coroutines.cpp](examples/coroutines.cpp).
+  `SVKT_FLOW_BEGIN(id, "post")` does the same for flows drawn by hand; these flow names are
+  provisional, see [Status and stability](#status-and-stability)). With one promise type for many
+  coroutine functions (`Task<T>`), `Task get_return_object(svkt::coro::Site site = {}) {
+  svkt_set_site(site); ... }` names each coroutine after its function (a lambda as
+  `fn::<lambda:LINE>` with g++ and clang; what each compiler reports is listed in coro.hpp). See
+  [include/svkt/coro.hpp](include/svkt/coro.hpp) and [examples/coroutines.cpp](examples/coroutines.cpp).
 * **Across processes**: pass the flow id in your own IPC message; `flow_begin` in one
   process and `flow_step`/`flow_end` in another become one arrow chain
   ([examples/multi_process.cpp](examples/multi_process.cpp)).
@@ -193,7 +301,11 @@ svkt::export_chrome_json("run.json");                        // Perfetto / chrom
   [examples/async_pipeline.cpp](examples/async_pipeline.cpp) shows post / callback chains with a
   fan-out, a join and a coroutine hop.
 * **C API** for C code linked against the static library: [include/svkt/svkt_c.h](include/svkt/svkt_c.h)
-  (bindings for other languages need a shared library you build yourself; see the header).
+  (bindings for other languages need a shared library you build yourself; see the header). The
+  caller sets `struct_size` in `svkt_config` (`svkt_config_init()` does) and in `svkt_stats`
+  before `svkt_get_stats()`, so a binding built against an older header keeps working;
+  `svkt_c_api_version()` returns the C API version of the library actually loaded
+  (`SVKT_C_API_VERSION` is the header's).
 * **Process metrics** come for free: a library thread records the process's memory, CPU time,
   page faults, I/O and (per OS) handles or threads and context switches, plus the CPU and RAM
   use of the whole machine (`sys.machine.cpu %`, `sys.machine.mem.used MiB`), as `sys.*`
@@ -217,6 +329,9 @@ thread, and others of its kind run at the same time) is an `svkt::AsyncZone`. Ke
 object it traces:
 
 ```cpp
+#include <svkt/svkt.hpp>   // svkt::AsyncZone, SVKT_ASYNC_BEGIN
+#include <svkt/coro.hpp>   // svkt::FiberScope
+
 struct Command { std::string name; uint64_t id; svkt::AsyncZone trace; /* ... */ };
 
 // when the command arrives: a bar in the group "Commands", named after the command
@@ -320,7 +435,7 @@ times between events stay exact. The Sources panel shows each
 connection's rate, queue, drops and clock alignment and can ask a producer to save a
 snapshot on its side ("save on producer"). The View menu's settings and those in *View > Settings*
 are remembered between runs, in `%APPDATA%\svkt\viewer.ini` (Windows) or
-`~/.config/svkt/viewer.ini`; `--no-settings` starts from the defaults without touching it. A memory
+`$XDG_CONFIG_HOME/svkt/viewer.ini` (Linux; `~/.config/svkt/viewer.ini` when it is not set); `--no-settings` starts from the defaults without touching it. A memory
 budget typed there applies on Enter or when the field loses focus, not while it is being typed.
 
 ### Remote access
@@ -375,7 +490,10 @@ next start (right-click the host to forget it). `ssh://user@machine:47474` conne
   alignment can be off by up to half the round trip (*rtt* of the session in the Sources panel).
   Measured to a producer on the same PC: 0.3 ms without ssh, 3 ms with the `ssh` that comes with
   Git for Windows, 57 ms with the one built into Windows (OpenSSH 9.5). Where times between
-  machines matter, name the faster client: `SVKT_SSH_COMMAND="C:\Program Files\Git\usr\bin\ssh.exe"`.
+  machines matter, name the faster client. The value is split at spaces and double quotes inside
+  it group a word, so a path with spaces needs quotes in the value itself, e.g. in PowerShell
+  `$env:SVKT_SSH_COMMAND = '"C:\Program Files\Git\usr\bin\ssh.exe"'` (in cmd.exe
+  `set SVKT_SSH_COMMAND="C:\Program Files\Git\usr\bin\ssh.exe"` keeps the quotes).
 
 The same by hand, for any other consumer: `ssh -N -L 47474:127.0.0.1:47474 user@machine`, then
 connect to `127.0.0.1:47474` (left number: any free local port; right: the producer's port there).
@@ -393,7 +511,7 @@ svkt capture 127.0.0.1:47474 127.0.0.1:47475 -o session.svkt [--seconds 30]   # 
 svkt info session.svkt [--tracks] [--bench] [--budget-mb M]   # streams, tracks, counts, alignment, wall-clock span
 svkt info session.svkt --severity warning [--limit N] # list warnings and errors (--severity error: errors only)
 svkt convert session.svkt -o session.json             # Chrome Trace Event JSON
-svkt convert a.svkt -o merged.svkt                    # re-save (several inputs -> use the viewer)
+svkt convert a.svkt -o out.svkt                       # re-save (one input; to merge files use the viewer)
 svkt gen -o big.svkt --zones 10000000 --streams 3     # synthetic data for viewer testing
 ```
 
@@ -401,12 +519,74 @@ svkt gen -o big.svkt --zones 10000000 --streams 3     # synthetic data for viewe
 also takes `--no-multicast` (local registry only, for hosts where multicast is blocked),
 `--registry-dir DIR` and `--ssh user@machine` (the producers of another machine; `capture` takes
 `ssh://` addresses: see Remote access). `gen` further accepts `--threads`, `--fibers`, `--seed`, `--same-domain`
-and `--quiet`; `svkt` without arguments prints the full usage.
+and `--quiet`; `svkt` without arguments prints the full usage. Text that a producer supplies
+(process and host names, track, zone and counter names, message text, SystemInfo, error text) is
+printed to the terminal with control characters replaced: tab, CR and LF by a space, other C0
+bytes, DEL and C1 controls by `?`. JSON output is written unchanged.
 
 Chrome JSON (from the CLI, `svkt::export_chrome_json`, `svkt.export_chrome_json`, or the
 viewer's *File → Export Chrome JSON*) opens in [ui.perfetto.dev](https://ui.perfetto.dev)
 and `chrome://tracing`; flows become `s`/`t`/`f` arrows, fibers separate threads, open
 zones `B` events (mapping: PROTOCOL §9).
+
+---
+
+## Recording contract
+
+What an application thread can expect from the C++ library (`svkt.hpp`, "Hot-path guarantees"):
+
+* Recording a zone, instant, counter sample or message does no heap allocation, no system call
+  and no I/O, and wakes no other thread.
+* Events go into the thread's current chunk without a lock. About once per 1000 small events the
+  thread switches chunks, lock-free in the common case. Only when no free chunk is left does it
+  try the pool lock, spinning for at most ~50 µs (never sleeping or yielding); if it does not get
+  it, the event is dropped and counted in `Stats::events_dropped_no_chunk`, and the thread backs
+  off for 0.2-2 ms. Events are dropped with accounting, not waited for.
+* The one exception: once per thread, the thread's attach to the pool (a slot in the thread table
+  and a first chunk) waits for the pool lock if a library thread holds it. The attach happens at
+  the thread's first event, or earlier when the thread first creates or enters an `svkt::Fiber`
+  or calls `svkt::new_flow_id()`. Calling `svkt::register_thread()` at thread start moves that
+  wait out of latency-critical code.
+* A thread that finds the thread table full (`Config::max_threads`) records nothing until a slot
+  is free again; its events are counted as dropped.
+* Losses on the way to a consumer (a slow viewer, a full tier) are reported to it as `Dropped`
+  ranges and in the coverage of each tier (PROTOCOL 3 and 4); the application is not slowed down.
+
+The Python client has no chunk pool: application threads append to an intake queue and never wait
+for the tracer lock ([python/README.md](python/README.md), "How it works").
+
+## Status and stability
+
+* Version 0.1 (`<svkt/version.h>`, Python `svkt.__version__`). Until 1.0, the C++, C and Python
+  APIs, the wire protocol and the `.svkt` file format may change between minor versions. The wire
+  and file format carry their own version numbers ([PROTOCOL.md](docs/PROTOCOL.md)).
+* The flow interface is provisional and its names may change before 1.0: `SVKT_FLOW_BEGIN` /
+  `SVKT_FLOW_STEP` / `SVKT_FLOW_END`, `SVKT_NOTE_WAKE`, in C `svkt_flow`, `svkt_zone_flow`,
+  `svkt_args_flow`, `SVKT_FLOW_PHASE_*` and `svkt_fiber_note_wake`, in Python `svkt.flow_begin` /
+  `flow_step` / `flow_end`.
+* Open items, known issues and open design decisions are kept in
+  [docs/STATUS.md](docs/STATUS.md); [Known limitations](#known-limitations-and-roadmap) below
+  summarises the ones a user may meet.
+
+## Platforms and toolchains
+
+Only what is listed as tested has been built and run; nothing else is claimed.
+
+* **Hosted CI** (every push to `master` and every pull request): Ubuntu 24.04 x86-64 with g++ 13 (Release and
+  Debug), g++ 14 and clang 18 (with libstdc++, not libc++), Release; Windows (GitHub's
+  `windows-latest`) with MSVC, Release; the Python client with Python 3.8 and 3.12 on both.
+* **Docker image** (`docker/ci.sh`): Ubuntu 24.04 with g++ 13, g++ 14 and clang 18, including the
+  integration tests and the viewer self-test under Xvfb.
+* **Built and tested locally**, not in CI: Windows 11 with MSVC 19.52 (Visual Studio 2026; the main
+  development compiler) and, earlier, MSVC 19.38 (Visual Studio 2022); WSL2 Ubuntu 22.04 with
+  g++ 11 and 12. These are not rebuilt for every change.
+* **Not tested**: macOS (there is no macOS-specific platform code), clang with libc++, clang
+  versions before 18 (the macro header was compiled by hand with clang 14 / 15 only), and every
+  architecture other than x86-64 (on other CPUs timestamps come from the OS clock instead of
+  `rdtsc`; that path has not been built). Every Linux measurement comes from WSL2 or Docker,
+  not from native Linux hardware.
+* The C++ headers need C++20 (`svkt.hpp` stops with an `#error` below it). The viewer on Linux is
+  built for X11 (XWayland works).
 
 ---
 
@@ -416,7 +596,7 @@ zones `B` events (mapping: PROTOCOL §9).
  application threads ──► shared chunk pool (tier 0 → demotion → tier 1 → tier 2)
         │ lock-free append into the thread's current chunk         ▲  service thread:
         ▼                                                          │  demotion, clock log
-   svkt-server thread ── TCP (up to 4 consumers) ──► svkt_viewer / svkt capture
+   svkt-server thread ── TCP (4 consumers, up to 64) ──► svkt_viewer / svkt capture
         │  history snapshot + live chunk tailing,                  (svkt_reader library:
         │  Dropped/recovery, ClockSync 10/s, OpenZone sets           decoder, connection,
         └─ svkt-save thread: save()/SaveRequest → .svkt / JSON       model, LOD, export)
@@ -439,10 +619,13 @@ consumer implements.
 
 ## Tests
 
-`ctest` runs 26 tests on Windows, 25 on Linux (≈ 2 min): library unit/API/tier/no-allocation/server/coroutine/C-API
-tests, a plugin-DLL unload/process-exit test (Windows), reader tests (incl. fuzzing and brute-force LOD checks), viewer unit tests and a GL
-self-test, example smoke tests, and the end-to-end integration scenarios in
-[tests/integration](tests/integration):
+`ctest` runs, each as its own process: the library tests (`svkt_client_*`: unit, API and macro
+patterns, chained calls, tiers, record sizes, chunk pool, fiber metadata, no allocation on the
+recording path, streaming server, coroutines, process metrics, version, C API compiled as C), a
+plugin-DLL unload / process-exit test (Windows), the reader tests (incl. fuzzing, brute-force LOD
+checks and the CLI's output), a CLI smoke test, the viewer unit tests and a GL self-test, the
+example smoke tests, and the end-to-end integration tests in [tests/integration](tests/integration)
+(label `integration`; integration tests that cannot run, e.g. without a display, report "skipped"):
 
 | scenario | what it checks |
 |---|---|
@@ -451,6 +634,11 @@ self-test, example smoke tests, and the end-to-end integration scenarios in
 | `saves` | `svkt::save()`, Python `save()`/JSON, SaveRequest (native + JSON) via the reader's `Connection` |
 | `multi_process` | 4 processes captured together: every cross-process flow chain complete and causally ordered |
 | `viewer` | `svkt_viewer --open <capture> --screenshot` (Xvfb on headless Linux) |
+| `embed_add_subdirectory` | SVKT added to another project with `add_subdirectory`: only the libraries are configured, nothing is downloaded, the parent's build type and output directories stay; a C and a C++ program build and link against `svkt::svkt` |
+
+The entries ending in `_perf` (label `perf`: four client test programs and the reader tests) rerun
+the test cases with wall-clock timing gates and enforce them; they run serially and belong on an
+idle machine (see Build).
 
 Long-running soak and sanitizer stress harnesses are opt-in: [tests/soak](tests/soak/README.md),
 [tests/stress](tests/stress/README.md) (`-DSVKT_BUILD_SOAK=ON` / `-DSVKT_BUILD_STRESS=ON`).
@@ -494,7 +682,8 @@ so demotion runs continuously; per-event p50 / p99 / p99.9 / p99.99 / max, media
 
 The rare >100 µs outliers (4–5 of 4 M per run) coincide with OS preemption.
 
-**Chunk switch** (once per ~1000 small events, the only slow path of a recording thread):
+**Chunk switch** (once per ~1000 small events, the only slow path of a recording thread after its
+attach, see [Recording contract](#recording-contract)):
 it takes no lock in the common case (lock-free free stack and closed list, no syscall).
 Only when the free stack is empty does a thread recycle a chunk itself: it spins at most
 50 µs for the pool lock (never parks, sleeps or yields) and copies at most 64 KiB; if it
@@ -568,7 +757,9 @@ Against the design targets: static zones meet ≤ 25 ns with both compilers (the
   get one tracer, link `svkt` into one module and route the other modules'
   instrumentation through it (e.g. wrapper functions exported by that module). Unloading a plugin that contains
   SVKT is supported: at unload the thread-exit hook (FLS index / pthread key) is removed,
-  and on Windows the tracer's memory (pool, tables, server) is freed.
+  and on Windows the tracer's memory (pool, tables, server) is freed. On Linux, a shared object
+  that links `svkt` needs `-DCMAKE_POSITION_INDEPENDENT_CODE=ON` (the library is not built
+  position-independent by default).
 * **`Config::lock_memory`** on Windows raises the process minimum working set by the pool
   size (and a soft maximum with it). A hard maximum working set
   (`QUOTA_LIMITS_HARDWS_MAX_ENABLE`) is respected, so locking then fails
@@ -585,8 +776,26 @@ Against the design targets: static zones meet ≤ 25 ns with both compilers (the
   periodic messages wait and Pongs/Responses may be dropped. Consumers close a connection
   that delivers nothing for 15 s while they are reading.
 
-## Limitations and roadmap
+## Known limitations and roadmap
 
+* A thread's attach to the pool can wait for the pool lock, once per thread
+  ([Recording contract](#recording-contract); STATUS item 5).
+* A fiber's end record (`FiberEnd`) can be lost when its thread has no slot or chunk, or under
+  pool overload; the loss is counted (internally), and the fiber's track then has no end
+  (STATUS item 7, DESIGN 1.8).
+* Destroying an `svkt::Fiber` while it is entered on another thread is a usage error (svkt.hpp);
+  it is not detected (STATUS item 7).
+* A save or connect history can still have a hole when a tier turns over completely while the
+  snapshot walks it, at extreme rates only (e.g. ~20 M events/s from one thread through a 768 KiB
+  last tier; DESIGN 1.5, STATUS item 10).
+* Reader: a live span counts as full detail even when the viewer set a stream level, so a later
+  connection's tier coverage for that time is discarded (display only, no data loss; STATUS item 14).
+* Reader / viewer: a stream's payload arena (args, flows, message text) ends at 4 GiB; payloads
+  beyond it are not stored, which is logged and counted (STATUS item 23).
+* Viewer: after a fiber's track slot is reused, state that keeps a track index (selection, Find
+  hits, related or arranged sets, flow caches) can refer to the new fiber until it is refreshed
+  (STATUS item 25).
+* One tracer per module that links `svkt` (Plugins under [Platform notes](#platform-notes)).
 * A producer serves `max_consumers` consumers at once (default 4, up to 64; one more gets
   *Busy*), e.g. two viewers and `svkt capture` on the same process.
 * History on connect copies all retained data (up to the pool size) on the producer's
@@ -597,8 +806,83 @@ Against the design targets: static zones meet ≤ 25 ns with both compilers (the
   for a few seconds; process groups are reordered from a context menu (no drag and drop);
   HiDPI scaling is untested on real HiDPI monitors.
 * Python: FiberSlices only for `@svkt.traced` coroutines; tier budgets are in records, not bytes.
-* Text limits: names, arg keys/values and Python message text are cut to 4096 UTF-8 bytes,
-  C++ message text (`SVKT_MESSAGE`/`SVKT_MESSAGEF`) to 1 KiB, on a code point boundary
-  and flagged `TRUNCATED`.
+* Text limits (cut on a UTF-8 code point boundary and flagged `TRUNCATED`):
+  * Python: names, arg keys and values and message text to 4096 bytes each.
+  * C++: arg keys to 255 bytes; the run-time strings of one chained call share its budget (256
+    bytes by default, `.args<N>(...)` raises it, up to the 32 KiB payload limit), and each string
+    is cut to 4096 bytes on the wire; `SVKT_ZONE_NAMED` and `AsyncZone` have 256 bytes in all;
+    message text (`SVKT_MESSAGE` / `SVKT_MESSAGEF`) 1 KiB.
+* Python: `svkt.frame()` records at level `NORMAL` by default, C++ `SVKT_FRAME` always at
+  `Important`, so a Python producer's frames are not kept in an Important-only tier and are
+  removed by an Important stream filter, where a C++ producer's stay (pass
+  `level=svkt.IMPORTANT` to match).
 * Roadmap: IPv6 discovery, incremental (streamed) history on connect, a native file dialog, a
-  shared C library (only a static one is built so far) as the base for other client languages.
+  shared C library (only a static one is built so far) as the base for other client languages,
+  `install()` rules and a `find_package(svkt)` package.
+
+## Security
+
+* Each producer runs an in-process TCP server. The stream has no authentication and no
+  encryption: whoever can connect reads the whole retained trace, and a loopback peer can ask the
+  producer to save a snapshot on its machine (`allow_remote_save`, on by default for loopback).
+* By default the server listens on `127.0.0.1` only; listening on the network (`bind_address`)
+  and multicast discovery (`discovery_multicast`) are opt-in.
+* For a viewer on another machine, use an SSH tunnel to the loopback port ([Remote
+  access](#remote-access)).
+* The reader, CLI and viewer parse data from the network and from files and must not crash on
+  malformed input. How to report a vulnerability: [SECURITY.md](SECURITY.md).
+
+## SVKT, Tracy and Perfetto
+
+[Tracy](https://github.com/wolfpld/tracy) and [Perfetto](https://perfetto.dev) are mature, widely
+used and have far richer tooling than SVKT. Prefer them when you need what they offer:
+
+* Tracy: a frame and sampling profiler with CPU zones, GPU zones (OpenGL, Vulkan, Direct3D, Metal,
+  OpenCL, CUDA and more), memory allocations, locks, context switches and frame screenshots, with
+  direct support for C, C++, Lua, Python and Fortran and third-party bindings for other languages.
+* Perfetto: system-wide tracing on Linux and Android (scheduling, CPU frequency, callstack
+  sampling), a C/C++ tracing SDK, SQL analysis of traces with its trace processor, and a browser UI
+  that opens many trace formats.
+
+SVKT has no sampling, no GPU zones, no memory or lock profiling and no OS scheduling data. What it
+does differently:
+
+* It records always, into one fixed pool of chunks shared by all threads (no per-thread buffers),
+  and drops with accounting when the pool is exhausted instead of waiting. A Tracy client, by
+  default, keeps its events in memory until a profiler connects (or, in on-demand mode, records
+  only while one is connected).
+* Older data is demoted through tiers by level: the recent past is kept in full detail, older
+  data only from a configured level up (by default `Normal`, then `Important`), all within the
+  same fixed memory.
+* A viewer or `svkt capture` can connect at any time, gets the retained history first and then
+  the live stream; the viewer shows several processes (C++ and pure-Python producers) on one
+  timeline, and a process can save what it retains on demand.
+* Traces export to Chrome Trace Event JSON, which the Perfetto UI opens.
+
+No claim is made that SVKT is faster than either tool; its own measurements are under
+[Performance](#performance).
+
+## How this was built
+
+SVKT was written with heavy use of an AI coding assistant, under the maintainer's direction and
+review. How it was checked (details in [docs/HISTORY.md](docs/HISTORY.md) section 1 and
+[docs/STATUS.md](docs/STATUS.md)):
+
+* six review rounds; in the last one (58 findings) the fixes were re-reviewed adversarially by
+  separate reviewers and fixed again;
+* ThreadSanitizer and AddressSanitizer + UndefinedBehaviorSanitizer runs of the client tests and
+  the stress harness, stress runs that check the history for silent holes (`tests/stress`), and
+  a 30-minute contention soak on Windows (`tests/soak`);
+* C++ and Python clients tested against each other: independent test decoders in both languages,
+  and integration tests that capture both kinds of producer together;
+* CI on three Linux compilers and MSVC that fails on any compiler warning.
+
+Gaps: TSan, ASan + UBSan and the soak have not been rerun on the current tree (TSan last on
+2026-11-23, ASan + UBSan only in round 6), a contention soak on Linux was never run, hosted CI
+has not run on the current tree, and the most recent changes were checked mostly on Windows;
+[docs/STATUS.md](docs/STATUS.md) ("State" and item 1) lists what is open.
+
+## Licence
+
+MIT, see [LICENSE](LICENSE). Third-party components and their licences are listed in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
