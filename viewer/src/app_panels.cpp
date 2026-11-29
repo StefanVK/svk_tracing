@@ -665,6 +665,7 @@ void App::draw_problem_item(const SeverityItem& it) {
                     row("level", level_name(i->level));
                     if (i->payload)
                         for (const Arg& a : model_.payload(it.stream, i->payload).args)
+                            // cppcheck-suppress danglingTempReference ; binding .args extends the Payload's life
                             row(std::string(a.key).c_str(), format_arg_value(a));
                 }
                 break;

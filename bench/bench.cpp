@@ -478,7 +478,7 @@ void print_percentiles(const char* label, std::vector<uint32_t>& v, double extra
     size_t over100us = static_cast<size_t>(v.end() - std::upper_bound(v.begin(), v.end(), 100000u));
     size_t over1ms = static_cast<size_t>(v.end() - std::upper_bound(v.begin(), v.end(), 1000000u));
     std::printf("  %-34s n=%9zu p50=%5u p90=%5u p99=%6u p99.9=%7u p99.99=%8u max=%9u ns  >100us=%zu >1ms=%zu", label,
-                v.size(), pct(50), pct(90), pct(99), pct(99.9), pct(99.99), v.empty() ? 0 : v.back(), over100us,
+                v.size(), pct(50), pct(90), pct(99), pct(99.9), pct(99.99), v.empty() ? 0u : v.back(), over100us,
                 over1ms);
     if (extra_info_demoted >= 0) std::printf("  demoted=%.0f", extra_info_demoted);
     if (saves) std::printf("  saves=%" PRIu64, saves);

@@ -712,6 +712,7 @@ struct RethrowTask {
             return RethrowTask{std::coroutine_handle<promise_type>::from_promise(*this)};
         }
         void return_void() noexcept {}
+        // cppcheck-suppress rethrowNoCurrentException ; called only inside the coroutine body's implicit catch
         void unhandled_exception() { throw; }
     };
     std::coroutine_handle<promise_type> h;
@@ -938,6 +939,7 @@ struct OffGen {
         int transformed = 0;
         OffGen get_return_object() { return OffGen{std::coroutine_handle<promise_type>::from_promise(*this)}; }
         void return_void() noexcept {}
+        // cppcheck-suppress rethrowNoCurrentException ; called only inside the coroutine body's implicit catch
         void unhandled_exception() { throw; }
         std::suspend_always svkt_yield_value(int v) noexcept {
             value = v;

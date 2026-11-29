@@ -10,6 +10,8 @@
 #     -e PERF=1).
 #   - The pure-Python client tests in a separate job per OS and Python version (they need no build): the declared
 #     minimum 3.8 (python/pyproject.toml) and 3.12.
+#   - cppcheck (tools/cppcheck.py: error, warning and portability checks) over the repository's own sources, in a
+#     job of its own (a configure, nothing is built); any finding fails it and is annotated.
 # The full Linux run including the integration tests, the viewer selftest and the benchmark stays in docker/ci.sh.
 #
 # Actions are pinned to full commit SHAs (the release tag in the comment beside each); update both together.
@@ -207,3 +209,38 @@ jobs:
         env:
           PYTHONDONTWRITEBYTECODE: 1
         run: python -m unittest discover -s tests -v
+
+  cppcheck:
+    # Static analysis, no build: a configure gives compile_commands.json. The cppcheck version is the one
+    # docker/build_cppcheck.sh pins, built once and then taken from the cache (the key changes with the script).
+    name: cppcheck
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - name: Install dependencies
+        # The X11 / GL headers only for the configure: GLFW's CMakeLists looks for them.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build pkg-config \
+            libgl-dev libgl1-mesa-dev libglu1-mesa-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev
+
+      - id: cppcheck-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          # The same path on every run: cppcheck finds its library files (googletest.cfg) by its install prefix.
+          path: ~/cppcheck
+          key: cppcheck-${{ hashFiles('docker/build_cppcheck.sh') }}-ubuntu-24.04
+
+      - name: Build cppcheck (cache miss only, ~6 min)
+        if: steps.cppcheck-cache.outputs.cache-hit != 'true'
+        run: bash docker/build_cppcheck.sh "$HOME/cppcheck"
+
+      - name: Configure (compile_commands.json)
+        run: |
+          echo "cores: $(nproc)"
+          cmake -S . -B build/cppcheck -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+
+      - name: cppcheck (fails on any finding)
+        run: python3 tools/cppcheck.py -p build/cppcheck --cppcheck "$HOME/cppcheck/bin/cppcheck" -j "$(nproc)" --github

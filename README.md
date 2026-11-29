@@ -106,14 +106,16 @@ docker run --rm -v svkt-ccache:/ccache -e PERF=1 svkt-linux                     
 ```
 
 Every mode first checks that the public headers are ASCII and fails on any compiler warning
-outside `_deps`; the other settings are listed at the top of `docker/ci.sh`.
+outside `_deps`; the default run (g++ 13, Release) also runs cppcheck
+([tools/cppcheck.py](tools/cppcheck.py)) and fails on any finding. The other settings are listed
+at the top of `docker/ci.sh`.
 
 GitHub Actions ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs for every push to
 `master` and every pull request: the full tree on Linux (g++ 13, g++ 14, g++ 15 and clang 18 in
 Release, g++ 13 in Debug; Ninja) and Windows (MSVC, Release), failing on compiler warnings; ctest
 without the `integration` and `perf` labels (on Windows also without `viewer_selftest`, which
 needs OpenGL), a failed test rerun once; the Python tests with Python 3.8 and 3.12 on Linux and
-Windows; and the ASCII check of the public headers.
+Windows; the ASCII check of the public headers; and cppcheck over the repository's sources.
 
 ### Using SVKT in your project
 
@@ -906,7 +908,8 @@ review. How it was checked (details in [docs/HISTORY.md](docs/HISTORY.md) sectio
   a 30-minute contention soak on Windows (`tests/soak`);
 * C++ and Python clients tested against each other: independent test decoders in both languages,
   and integration tests that capture both kinds of producer together;
-* CI on three Linux compilers and MSVC that fails on any compiler warning.
+* CI on three Linux compilers and MSVC that fails on any compiler warning, and on any cppcheck
+  finding.
 
 Gaps: TSan, ASan + UBSan and the soak have not been rerun on the current tree (TSan last on
 2026-11-23, ASan + UBSan only in round 6), a contention soak on Linux was never run, hosted CI

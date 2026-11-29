@@ -87,7 +87,7 @@ Python tests, and fails on any compiler warning outside third-party code.
 
 ```bash
 docker build -t svkt-linux -f docker/Dockerfile .
-docker run --rm -v svkt-ccache:/ccache svkt-linux                                   # g++ 13
+docker run --rm -v svkt-ccache:/ccache svkt-linux                                   # g++ 13 + cppcheck
 docker run --rm -v svkt-ccache:/ccache -e CC=gcc-14 -e CXX=g++-14 svkt-linux        # g++ 14
 docker run --rm -v svkt-ccache:/ccache -e CC=gcc-15 -e CXX=g++-15 svkt-linux        # g++ 15
 docker run --rm -v svkt-ccache:/ccache -e CC=clang-18 -e CXX=clang++-18 svkt-linux  # clang 18
@@ -143,6 +143,33 @@ python bench/bench_report.py report build/bench-results/*.json                  
   hypervisor as much as the library: compare them with the noise floor of the same result, and
   do not compare a virtual machine with bare metal.
 
+### cppcheck
+
+[tools/cppcheck.py](tools/cppcheck.py) (Python 3.8 or later, standard library only) runs cppcheck
+over the repository's own sources of a build tree and fails on any finding. It needs a
+`compile_commands.json`, so a Ninja configure (nothing has to be built):
+
+```bash
+cmake -S . -B build/cppcheck -G Ninja -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+python3 tools/cppcheck.py -p build/cppcheck              # everything, as CI
+python3 tools/cppcheck.py -p build/cppcheck src/reader   # only files under src/reader
+```
+
+* Checks: cppcheck's `error`, `warning` and `portability` classes with its GoogleTest library;
+  `style` and `performance` are off. The script's docstring says why, and why each suppressed id
+  is suppressed.
+* The tree is kept clean with the version [docker/build_cppcheck.sh](docker/build_cppcheck.sh)
+  pins, which the Docker image and the GitHub job build from source. Other versions report other
+  findings: Ubuntu 24.04's 2.13 has many false positives on this tree.
+* The Docker run with the default compiler runs it after the configure (`-e CPPCHECK=0` skips
+  it), the GitHub job `cppcheck` on every push and pull request.
+* Code inside `#ifdef _WIN32` is only seen by a run with a Windows compile database; CI checks the
+  Linux side only.
+* Cost: about 26 s on 12 cores, under 2 min on 2 cores. The GitHub job builds the pinned
+  cppcheck once (estimated 5-6 min on a 2-core runner) and caches it.
+* A false positive is marked where it occurs, with the reason:
+  `// cppcheck-suppress <id> ; <reason>` on the line before the finding.
+
 ## Requirements for a change
 
 * **Warning-clean** on every compiler: MSVC `/W4 /permissive-`, g++ and clang
@@ -151,6 +178,7 @@ python bench/bench_report.py report build/bench-results/*.json                  
   (`clang-format -i --style=file <files>`). Other versions format differently: check that
   `clang-format --version` says 22. Visual Studio 2026 ships it in `VC\Tools\Llvm\x64\bin`.
   `SortIncludes` is off on purpose (Windows include order).
+* **cppcheck-clean** (`tools/cppcheck.py`, the pinned version): see "cppcheck" above.
 * **Tests** for every change of behaviour, and for a bug fix a test that fails without the fix.
 * **Docs in the same commit** as the code they describe: `README.md`, `docs/DESIGN.md`,
   `docs/PROTOCOL.md`, `docs/STATUS.md` and `python/README.md` as applicable. `STATUS.md` holds

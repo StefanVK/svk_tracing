@@ -148,7 +148,8 @@ here and keeps its number, and its closing note goes into the HISTORY change log
     `min_level = min(piece.min_level, L)`; test with a manual source. Decision 20.
 17. **CI coverage gaps.** Added 2026-11-29 and not yet run on hosted runners: a Linux g++ 13 Debug
     job, Python 3.8 next to 3.12 on Linux and Windows, a "Source checks" job (public headers are
-    ASCII), every action pinned to a commit SHA. `docker/ci.sh` gained `BUILD_TYPE` (e.g. `Debug`)
+    ASCII), every action pinned to a commit SHA, a cppcheck job (its first run builds cppcheck,
+    estimated 5-6 min on 2 cores, then cached). `docker/ci.sh` gained `BUILD_TYPE` (e.g. `Debug`)
     and `SANITIZE=asan-ubsan`. The sanitizer mode ran with g++ 13 (State; its libstdc++
     `-Warray-bounds` false positives are not fatal there, the plain builds stay the warning check),
     not with clang 18 (the image may lack the ASan runtime); the Debug mode runs first in the
@@ -431,8 +432,9 @@ Decided, nothing left open: 9 (network exposure: loopback default, multicast opt
 * Hosted CI (`.github/workflows/ci.yml`, 2-core runners, actions pinned by commit SHA): Linux
   g++ 13 / g++ 14 / g++ 15 (PPA) / clang 18 Release and g++ 13 Debug, Windows MSVC, all Ninja +
   ccache, `ctest -LE "integration|perf"` in parallel, a failed test rerun once; Python 3.8 and 3.12 on
-  Linux and Windows; a "Source checks" job (public headers ASCII); `viewer_selftest` excluded on
-  Windows. Warm cache ~2 min, cold ~11 min before the Debug job was added (timing history:
+  Linux and Windows; a "Source checks" job (public headers ASCII); a cppcheck job
+  (`tools/cppcheck.py`, cppcheck built from source by `docker/build_cppcheck.sh` and cached);
+  `viewer_selftest` excluded on Windows. Warm cache ~2 min, cold ~11 min before the Debug job was added (timing history:
   HISTORY 5).
 
 ## 4. What exists

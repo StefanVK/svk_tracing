@@ -559,6 +559,38 @@ pre-release review (section 1). Each fix commit was built and tested on Windows 
 Linux compilers, g++ 13 Debug, ASan + UBSan and the perf gates on the merged tree are the verification of the final
 tree (STATUS "State").
 
+### 2026-11-29: cppcheck in CI (`tools/cppcheck.py`)
+
+- Checks: cppcheck's `error`, `warning` and `portability` classes with `--library=googletest`, over the 97 own
+  translation units of a full configure (the headers they include). Every finding of cppcheck 2.22 on the tree was
+  read before choosing. Suppressed ids (all findings intentional or false): `uninitMemberVar` (4) and
+  `uninitMemberVarNoCtor` (72), trivially constructible state and buffers left uninitialized on purpose;
+  `duplInheritedMember` (10), promise hooks and test option structs; `objectIndex` (5), vectors of pointers to
+  container elements.
+- Left out: `style` (~600 findings: taste such as `functionStatic` 220, `useStlAlgorithm` 166, `shadowFunction` 83;
+  of ~35 defect-like ones nearly all false, e.g. `knownConditionTrueFalse` on a platform's `startup()` stub, an
+  "unread" `std::string` that holds a `string_view`'s storage; the real ones harmless: an unused `std::set` in
+  `test_fibermeta.cpp`, `automated ? 1600 : 1600` in `viewer/src/main.cpp`), `performance` (8 by-value parameters on
+  cold paths or by design; clang-tidy's `performance-*` covers it), `unusedFunction` (single-threaded, a library's
+  API).
+- Fixed: `FileOut` (`src/client/save.cpp`) owned a `FILE*` and was copyable (never copied; a copy would have closed
+  it twice): copy deleted. `bench.cpp` passed `cond ? 0 : uint32` to `%u` (the type was unsigned all the same): `0u`.
+  Five false positives are marked in the code (`// cppcheck-suppress <id> ; <reason>`).
+- Version: 2.22.0, built from source (`docker/build_cppcheck.sh`, checksum-verified tag archive; 106 s on 12 cores)
+  in the Docker image and in the GitHub job (cached, keyed on the script). Ubuntu 24.04's 2.13 reported 53 findings
+  in the same classes, all false (`unique_ptr<uint8_t[]>::get()` taken as `void*`, out of bounds after an
+  `ASSERT_*`, placement-new buffers); with the final settings 12 (5 sites: `void*` arithmetic, `legacyUninitvar`
+  on placement new in `svkt.hpp`). Ubuntu 26.04 has 2.19, Debian testing 2.22.
+- A probe file with five planted defects (array out of bounds, null dereference, `FILE*` leak, a reference
+  invalidated by `push_back`, a returned reference to a local) gave five findings.
+- Cost (idle machine, 12 cores): 26 s, 104 s with `-j 2` (a hosted runner's cores); without the googletest library
+  27 s (a 153 s vs 30 s comparison under load had suggested a speed-up: it was the load). Enabling `style` and
+  `performance` as well did not lengthen the run measurably: parsing and value flow dominate, so no check was
+  left out for cost.
+- Verification: Docker g++ 13 (with the cppcheck step: 0 findings), g++ 14, clang 18 run side by side, g++ 15 alone
+  (side by side it failed two server tests once, under load); Windows MSVC 19.52 Release build warning-free. The
+  GitHub job has not run on a hosted runner yet.
+
 ### 2026-11-29: benchmark results that describe their machine; numbers from eight machines (`docs/PERFORMANCE.md`)
 
 Until now every number was copied by hand from the text output of one PC into the README,

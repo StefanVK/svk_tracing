@@ -36,6 +36,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends software-proper
     && apt-get update && apt-get install -y --no-install-recommends g++-15 \
     && rm -rf /var/lib/apt/lists/*
 
+# cppcheck, the version docker/ci.sh's cppcheck step is kept clean with, built from source (Ubuntu 24.04 has 2.13).
+# Only the script is copied first, so the layer is rebuilt (~2 min) only when the pinned version changes.
+COPY docker/build_cppcheck.sh /tmp/build_cppcheck.sh
+RUN bash /tmp/build_cppcheck.sh /usr/local && rm /tmp/build_cppcheck.sh
+
 WORKDIR /src
 COPY . /src
 

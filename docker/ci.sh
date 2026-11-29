@@ -9,6 +9,8 @@
 #      under Xvfb with software GL (ctest's viewer_selftest runs a smaller one in every mode),
 #   4. with PERF=1 only: the performance gates (ctest label perf, serially) and a short svkt_bench run
 #      (informational; prints overhead numbers, never fails the build on timing).
+# The Release run with the default g++ also runs cppcheck (tools/cppcheck.py, fails on any finding) right after the
+# configure: it needs the compile commands, not the build.
 #
 # Usage (from the repo root):   docker/ci.sh            or inside the container: docker run --rm svkt-linux
 # Environment: BUILD (build dir, default build/linux-ci; build/linux-ci-<build type>[-asan] for the other modes),
@@ -22,7 +24,9 @@
 #              SKIP_BENCH=1 skips the benchmark,
 #              SVKT_STRESS_SECONDS=N runs the time-bounded stress loops for N seconds (default 2-3),
 #              CC / CXX (compiler, read by CMake when BUILD is first configured; default: the system g++),
-#              CCACHE=0 to build without ccache (used when installed; persist it with -v svkt-ccache:/ccache).
+#              CCACHE=0 to build without ccache (used when installed; persist it with -v svkt-ccache:/ccache),
+#              CPPCHECK=0 / 1: cppcheck over the sources (~30 s on 12 cores); default 1 in the Release build without
+#              SANITIZE with the default compiler (CXX unset), else 0.
 # g++ 14:      docker run --rm -e CC=gcc-14 -e CXX=g++-14 svkt-linux
 # g++ 15:      docker run --rm -e CC=gcc-15 -e CXX=g++-15 svkt-linux
 # clang 18:    docker run --rm -e CC=clang-18 -e CXX=clang++-18 svkt-linux   (builds against the newest libstdc++
@@ -62,6 +66,12 @@ if [ "$PERF" = "1" ] && [ "$DEFAULT_MODE" != "1" ]; then
   echo "error: PERF=1 measures wall time and needs the Release build without SANITIZE (BUILD_TYPE=$BUILD_TYPE)"
   exit 2
 fi
+# One of the compiler runs is enough: cppcheck parses the sources itself, it reads only the -I / -D of the commands.
+if [ "$DEFAULT_MODE" = "1" ] && [ -z "${CXX:-}" ]; then
+  CPPCHECK=${CPPCHECK:-1}
+else
+  CPPCHECK=${CPPCHECK:-0}
+fi
 section() { printf '\n==== %s ====\n' "$*"; }
 
 section "public headers are ASCII"
@@ -86,7 +96,13 @@ if [ "$SANITIZE" = "asan-ubsan" ]; then
   export ASAN_OPTIONS="detect_leaks=1${ASAN_OPTIONS:+:$ASAN_OPTIONS}"
   export UBSAN_OPTIONS="print_stacktrace=1${UBSAN_OPTIONS:+:$UBSAN_OPTIONS}"
 fi
-cmake -S . -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE="$BUILD_TYPE" "${LAUNCHER[@]}" "${SAN_FLAGS[@]}"
+cmake -S . -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE="$BUILD_TYPE" -DCMAKE_EXPORT_COMPILE_COMMANDS=ON "${LAUNCHER[@]}" \
+  "${SAN_FLAGS[@]}"
+
+if [ "$CPPCHECK" = "1" ]; then
+  section "cppcheck"
+  python3 tools/cppcheck.py -p "$BUILD" -j"$JOBS"
+fi
 
 section "build"
 [ ${#LAUNCHER[@]} -gt 0 ] && ccache --zero-stats >/dev/null

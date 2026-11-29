@@ -2856,6 +2856,7 @@ void Timeline::draw_counter(ImDrawList* dl, const Row& r, float y) {
         const B& b = bs[i];
         const float xa = x_of(sat_add(b.t0, off));
         const float xb = std::max(x_of(sat_add(b.t1, off)), xa + 1);
+        // cppcheck-suppress containerOutOfBounds ; bs[i + 1] only when i + 1 < bs.size()
         const float xn = i + 1 < bs.size() ? x_of(sat_add(bs[i + 1].t0, off)) : std::max(xb, x_of(end_t));
         // Area under the step line, min/max bar for the bucket, step to the next bucket.
         dl->AddRectFilled(ImVec2(xb, vy(b.last)), ImVec2(std::max(xn, xb), py1), fill);

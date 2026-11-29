@@ -64,6 +64,8 @@ public:
     ~FileOut() {
         if (f_) std::fclose(f_);
     }
+    FileOut(const FileOut&) = delete;  // owns f_: a copy would close it twice
+    FileOut& operator=(const FileOut&) = delete;
     bool ok() const { return f_ != nullptr && ok_; }
     void write(const void* p, size_t n) {
         if (!f_ || n == 0) return;

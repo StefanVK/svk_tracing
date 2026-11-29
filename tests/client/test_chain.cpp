@@ -42,6 +42,7 @@ std::vector<const Instant*> instants_named(const File& f, const std::string& nam
 const Zone& one_zone(const File& f, const char* name) {
     auto v = zones_named(f, name);
     SVKT_THROW_ON_FAILURE(EXPECT_EQ(v.size(), 1));
+    // cppcheck-suppress returnReference ; v holds pointers into f, not the zones themselves
     return *v[0];
 }
 
