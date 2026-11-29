@@ -5,7 +5,7 @@
 // warning (the warning-clean build is the check). Zones filtered at run time evaluate their chained calls
 // but do not call an invocable name. macro_patterns.inc: chaining, co_await / co_yield and side effects in
 // arguments, fiber zones, all stripped here.
-#include "svkt_gtest.hpp"
+#include <gtest/gtest.h>
 
 #include <svkt/svkt.hpp>
 

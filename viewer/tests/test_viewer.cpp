@@ -1,7 +1,7 @@
 // Unit tests for the viewer's non-GUI logic: formatting, interval packing, PNG encoding, the synthetic generator
 // (through the real TraceModel), and the incremental jobs (statistics / find / messages) against the model's own
 // reference implementations.
-#include "svkt_gtest.hpp"
+#include <gtest/gtest.h>
 
 #include "format.hpp"
 #include "histogram_plot.hpp"
@@ -62,8 +62,8 @@ TEST(Viewer, NiceStepsAndValues) {
     EXPECT_EQ(nice_time_step(1000.0, 80), 100000);
     EXPECT_EQ(nice_time_step(0.001, 80), 1);
     EXPECT_EQ(nice_time_step(3e6, 100), 500000000);
-    EXPECT_TRUE(svkt_test::approx_eq(nice_value_step(10, 5), 2));
-    EXPECT_TRUE(svkt_test::approx_eq(nice_value_step(0.7, 7), 0.1));
+    EXPECT_DOUBLE_EQ(nice_value_step(10, 5), 2);
+    EXPECT_DOUBLE_EQ(nice_value_step(0.7, 7), 0.1);
     EXPECT_EQ(format_count(999), "999");
     EXPECT_EQ(format_count(1500), "1.5k");
     EXPECT_EQ(format_count(2500000), "2.50M");
@@ -461,25 +461,27 @@ TEST(Viewer, DurationHistogramOnALogAxisBinsKeepTheCountsTicksAreRound) {
         EXPECT_GE(c, 0);
         sum += c;
     }
-    EXPECT_TRUE(svkt_test::approx_eq(sum, double(h.count()), 1e-9));
-    EXPECT_TRUE(svkt_test::approx_eq(lb.x0, std::log2(double(h.min_value()))));
-    EXPECT_TRUE(svkt_test::approx_eq(lb.x1, std::log2(1e9 + 1)));
-    EXPECT_TRUE(svkt_test::approx_eq(lb.counts.back(), 1.0));
+    EXPECT_NEAR(sum, double(h.count()), double(h.count()) * 1e-9);
+    EXPECT_DOUBLE_EQ(lb.x0, std::log2(double(h.min_value())));
+    EXPECT_DOUBLE_EQ(lb.x1, std::log2(1e9 + 1));
+    EXPECT_NEAR(lb.counts.back(), 1.0, 1e-5);
     // No sawtooth from the buckets' uneven widths on a log axis: neighbouring bins of the log-uniform part are
     // within 25 % of each other (one bucket per bin would differ by up to 2x between the ends of a power of two).
     const int b0 = int((std::log2(2e3) - lb.x0) / (lb.x1 - lb.x0) * 100),
               b1 = int((std::log2(5e6) - lb.x0) / (lb.x1 - lb.x0) * 100);
-    for (int i = b0; i < b1; ++i)
-        EXPECT_TRUE(svkt_test::approx_eq(lb.counts[size_t(i + 1)], lb.counts[size_t(i)], 0.25));
+    for (int i = b0; i < b1; ++i) {
+        const double a = lb.counts[size_t(i + 1)], b = lb.counts[size_t(i)];
+        EXPECT_NEAR(a, b, 0.25 * (1 + std::max(a, b)));  // within 25 % of each other
+    }
     // A single value: one bar in the middle of an axis one power of two wide, whose bins are no narrower than a
     // bucket (at most 1 / log2(17/16) = 11.4 per power of two).
     for (int n : {6, 7, 200}) {
         DurationHistogram one;
         one.add(1000, 5);
         lb = log_bins(one, n);
-        EXPECT_TRUE(svkt_test::approx_eq(lb.x1 - lb.x0, 1.0));
+        EXPECT_NEAR(lb.x1 - lb.x0, 1.0, 1e-5);
         EXPECT_EQ(lb.counts.size(), size_t(std::min(n, 11)));
-        EXPECT_TRUE(svkt_test::approx_eq(lb.counts[lb.counts.size() / 2], 5.0));
+        EXPECT_NEAR(lb.counts[lb.counts.size() / 2], 5.0, 1e-5);
     }
     // Few zones: one bar per occupied bucket, none split over two bins, none outside the axis.
     DurationHistogram few;
@@ -499,12 +501,12 @@ TEST(Viewer, DurationHistogramOnALogAxisBinsKeepTheCountsTicksAreRound) {
     // Ticks: powers of ten over wide axes, 1-2-5 over narrow ones.
     const auto wide = log_ticks(std::log2(500.0), std::log2(2e7));
     ASSERT_EQ(wide.size(), 5);
-    EXPECT_TRUE(svkt_test::approx_eq(wide.front(), 1e3));
-    EXPECT_TRUE(svkt_test::approx_eq(wide.back(), 1e7));
+    EXPECT_NEAR(wide.front(), 1e3, 1e3 * 1e-5);
+    EXPECT_NEAR(wide.back(), 1e7, 1e7 * 1e-5);
     const auto narrow = log_ticks(std::log2(150.0), std::log2(600.0));
     ASSERT_EQ(narrow.size(), 2);
-    EXPECT_TRUE(svkt_test::approx_eq(narrow[0], 200.0));
-    EXPECT_TRUE(svkt_test::approx_eq(narrow[1], 500.0));
+    EXPECT_NEAR(narrow[0], 200.0, 200.0 * 1e-5);
+    EXPECT_NEAR(narrow[1], 500.0, 500.0 * 1e-5);
     EXPECT_EQ(format_tick(1e3), "1 \xC2\xB5s");
     EXPECT_EQ(format_tick(2e7), "20 ms");
     EXPECT_EQ(format_tick(500), "500 ns");

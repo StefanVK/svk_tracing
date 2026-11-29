@@ -9,6 +9,7 @@
 
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace svkt_test;
@@ -61,26 +62,33 @@ std::vector<uint8_t> name_payload(uint32_t n) {
 TEST(RecordSize, PayloadsAboveKMaxPayloadBytesAreDroppedAndTheRecordsAroundThemStayIntact) {
     ensure_init();
     const uint64_t d0 = svkt::stats().events_dropped_no_chunk;
-    instant_args(g_before, "i", 1);
-    // Bytes that would be parsed as record headers if a wrapped size let a scan continue inside the payload.
-    std::vector<uint8_t> junk(100000, 0x41);
-    for (uint32_t n : {100000u, 70000u, 65535u, kMaxPayloadBytes + 1}) instant_x(g_big, junk.data(), n, 0);
-    for (uint32_t n : {65535u, 65500u, kMaxPayloadBytes + 1}) {
-        ZoneState z;
-        zone_begin(z, g_big_zone);
-        ASSERT_NE(z.ctx, nullptr);
-        zone_end_x(z, junk.data(), n, 0);
-    }
-    const std::vector<uint8_t> cap = name_payload(kMaxPayloadBytes);
-    instant_x(g_at_cap, cap.data(), static_cast<uint32_t>(cap.size()), 0);
-    instant_args(g_after, "i", 2);
+    // On a thread of its own: the file also holds the records of the other test case if it ran before.
+    uint64_t track = 0;
+    std::thread([&] {
+        instant_args(g_before, "i", 1);
+        track = current_track();
+        // Bytes that would be parsed as record headers if a wrapped size let a scan continue inside the payload.
+        std::vector<uint8_t> junk(100000, 0x41);
+        for (uint32_t n : {100000u, 70000u, 65535u, kMaxPayloadBytes + 1}) instant_x(g_big, junk.data(), n, 0);
+        for (uint32_t n : {65535u, 65500u, kMaxPayloadBytes + 1}) {
+            ZoneState z;
+            zone_begin(z, g_big_zone);
+            ASSERT_NE(z.ctx, nullptr);
+            zone_end_x(z, junk.data(), n, 0);
+        }
+        const std::vector<uint8_t> cap = name_payload(kMaxPayloadBytes);
+        instant_x(g_at_cap, cap.data(), static_cast<uint32_t>(cap.size()), 0);
+        instant_args(g_after, "i", 2);
+    }).join();
+    ASSERT_NE(track, 0);
     EXPECT_EQ(svkt::stats().events_dropped_no_chunk - d0, 7);
 
     File f = save_and_load("record_size.svkt");
-    for (const auto& e : f.errors) SCOPED_TRACE(e);
+    for (const auto& e : f.errors) ADD_FAILURE() << e;
     EXPECT_TRUE(f.errors.empty());
     int before = 0, after = 0, at_cap = 0, other = 0;
     for (const auto& in : f.instants) {
+        if (in.track != track) continue;
         const std::string n = loc_name(f, in.loc);
         if (n == "before") ++before;
         else if (n == "after") ++after;
@@ -88,6 +96,7 @@ TEST(RecordSize, PayloadsAboveKMaxPayloadBytesAreDroppedAndTheRecordsAroundThemS
         else ++other;
     }
     for (const auto& z : f.zones) {
+        if (z.track != track) continue;
         SCOPED_TRACE(loc_name(f, z.loc));
         ++other;
     }
@@ -119,7 +128,7 @@ TEST(RecordSize, APayloadOfKMaxPayloadBytesSurvivesDemotionCopiedWithSrcTrackAnd
     EXPECT_EQ(g.events_lost_demote.load(), lost0);
 
     File f = save_and_load("record_size_demote.svkt");
-    for (const auto& e : f.errors) SCOPED_TRACE(e);
+    for (const auto& e : f.errors) ADD_FAILURE() << e;
     EXPECT_TRUE(f.errors.empty());
     int at_cap = 0;
     for (const auto& in : f.instants)

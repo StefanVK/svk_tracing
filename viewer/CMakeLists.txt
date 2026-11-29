@@ -102,8 +102,7 @@ set_source_files_properties(
 
 # ---- tests -------------------------------------------------------------------------------------------------------
 if(SVKT_BUILD_TESTS AND TARGET GTest::gtest_main)
-  # Name order: the tests run file by file in link order (the order doctest ran them in before).
-  add_executable(svkt_viewer_tests tests/test_ui.cpp tests/test_viewer.cpp)
+  add_executable(svkt_viewer_tests tests/test_viewer.cpp tests/test_ui.cpp)
   target_link_libraries(svkt_viewer_tests PRIVATE svkt_viewer_lib GTest::gtest_main)
   target_include_directories(svkt_viewer_tests PRIVATE ${PROJECT_SOURCE_DIR}/tests/common)
   svkt_set_warnings(svkt_viewer_tests)

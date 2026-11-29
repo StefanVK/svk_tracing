@@ -184,7 +184,7 @@ TEST(ViewerUi, HeadlessUILoadSweepHoverSelectPanels) {
         }
         EXPECT_FALSE(tl.animating());
         EXPECT_LT(frames, 60);
-        EXPECT_TRUE(svkt_test::approx_eq(tl.ns_per_px(), npp0 * 0.85 * 0.85, 1e-3));  // (edges are whole ns)
+        EXPECT_NEAR(tl.ns_per_px(), npp0 * 0.85 * 0.85, npp0 * 0.85 * 0.85 * 1e-3);  // (edges are whole ns)
     }
 
     // Click on a hovered zone selects it (mouse down + up without movement).
@@ -836,7 +836,7 @@ TEST(ViewerUi, HeadlessUIPinnedCountersSitInABandAtTheTopHiddenOnesAreLeftOut) {
     // Both leave the process's counters; the pinned one is drawn in the band.
     EXPECT_GT(tl.pinned_height(), 0);
     EXPECT_LE(tl.pinned_height(), counter_h + Timeline::kBandEdge);
-    EXPECT_TRUE(svkt_test::approx_eq(tl.content_height(), h0 - 2 * counter_h));
+    EXPECT_NEAR(tl.content_height(), h0 - 2 * counter_h, 0.05);
     EXPECT_GT(tl.stats().items, 0);
     // Pinning a hidden name shows it, hiding a pinned one unpins it.
     tl.set_counter_pinned("hidden_one", true);
@@ -847,13 +847,13 @@ TEST(ViewerUi, HeadlessUIPinnedCountersSitInABandAtTheTopHiddenOnesAreLeftOut) {
     EXPECT_EQ(tl.settings.pinned, std::vector<std::string>{"counter:hidden_one"});
     for (int i = 0; i < 2; ++i) frame(app);
     EXPECT_GT(tl.pinned_height(), 0);
-    EXPECT_TRUE(svkt_test::approx_eq(tl.content_height(), h0 - 2 * counter_h));
+    EXPECT_NEAR(tl.content_height(), h0 - 2 * counter_h, 0.05);
     // Nothing pinned in a shown process: no band.
     tl.set_counter_pinned("hidden_one", false);
     tl.set_counter_hidden("pinned_one", false);
     for (int i = 0; i < 2; ++i) frame(app);
     EXPECT_EQ(tl.pinned_height(), 0);
-    EXPECT_TRUE(svkt_test::approx_eq(tl.content_height(), h0));
+    EXPECT_NEAR(tl.content_height(), h0, 0.05);
     EXPECT_TRUE(draw_data_finite());
 
     // Right-click on one plot's label opens that plot's menu only (each row's menu has an ID of its own: they once
@@ -917,7 +917,7 @@ TEST(ViewerUi, HeadlessUIACounterPinnedInOneProcessOrInAllOfThem) {
     EXPECT_TRUE(pinned_in({true, false, false}));
     EXPECT_TRUE(tl.settings.pinned.empty());
     EXPECT_GT(tl.pinned_height(), 0);
-    EXPECT_TRUE(svkt_test::approx_eq(tl.content_height(), h0 - counter_h));
+    EXPECT_NEAR(tl.content_height(), h0 - counter_h, 0.05);
     const float band1 = tl.pinned_height();
 
     // In all processes: replaces the one-process pin, and is kept.
@@ -926,14 +926,14 @@ TEST(ViewerUi, HeadlessUIACounterPinnedInOneProcessOrInAllOfThem) {
     EXPECT_TRUE(pinned_in({true, true, true}));
     EXPECT_EQ(tl.settings.pinned, std::vector<std::string>{"counter:load"});
     EXPECT_GT(tl.pinned_height(), band1);
-    EXPECT_TRUE(svkt_test::approx_eq(tl.content_height(), h0 - 3 * counter_h));
+    EXPECT_NEAR(tl.content_height(), h0 - 3 * counter_h, 0.05);
 
     // Unpinned in one process: the others stay pinned, each on its own.
     tl.set_counter_pinned_in(1, "load", false);
     settle();
     EXPECT_TRUE(pinned_in({true, false, true}));
     EXPECT_TRUE(tl.settings.pinned.empty());
-    EXPECT_TRUE(svkt_test::approx_eq(tl.content_height(), h0 - 2 * counter_h));
+    EXPECT_NEAR(tl.content_height(), h0 - 2 * counter_h, 0.05);
 
     // Kept pinned in one process only.
     tl.set_counter_pinned("load", true);
@@ -941,8 +941,8 @@ TEST(ViewerUi, HeadlessUIACounterPinnedInOneProcessOrInAllOfThem) {
     settle();
     EXPECT_TRUE(pinned_in({false, false, true}));
     EXPECT_TRUE(tl.settings.pinned.empty());
-    EXPECT_TRUE(svkt_test::approx_eq(tl.content_height(), h0 - counter_h));
-    EXPECT_TRUE(svkt_test::approx_eq(tl.pinned_height(), band1));
+    EXPECT_NEAR(tl.content_height(), h0 - counter_h, 0.05);
+    EXPECT_NEAR(tl.pinned_height(), band1, 0.05);
 
     // A hidden name has no pins left, and pinning it in one process shows it again.
     tl.set_counter_pinned_in(0, "queue", true);
@@ -950,12 +950,12 @@ TEST(ViewerUi, HeadlessUIACounterPinnedInOneProcessOrInAllOfThem) {
     settle();
     EXPECT_TRUE(pinned_in({false, false, false}));
     EXPECT_TRUE(tl.counter_pinned_in(0, "queue"));
-    EXPECT_TRUE(svkt_test::approx_eq(tl.content_height(), h0 - 4 * counter_h));
+    EXPECT_NEAR(tl.content_height(), h0 - 4 * counter_h, 0.05);
     tl.set_counter_pinned_in(1, "load", true);
     settle();
     EXPECT_FALSE(tl.counter_hidden("load"));
     EXPECT_TRUE(pinned_in({false, true, false}));
-    EXPECT_TRUE(svkt_test::approx_eq(tl.content_height(), h0 - 2 * counter_h));
+    EXPECT_NEAR(tl.content_height(), h0 - 2 * counter_h, 0.05);
 
     // Unpinned in all processes: also its one-process pins.
     tl.set_counter_pinned("load", false);
@@ -964,7 +964,7 @@ TEST(ViewerUi, HeadlessUIACounterPinnedInOneProcessOrInAllOfThem) {
     EXPECT_TRUE(pinned_in({false, false, false}));
     EXPECT_FALSE(tl.counter_pinned_in(0, "queue"));
     EXPECT_EQ(tl.pinned_height(), 0);
-    EXPECT_TRUE(svkt_test::approx_eq(tl.content_height(), h0));
+    EXPECT_NEAR(tl.content_height(), h0, 0.05);
     EXPECT_TRUE(draw_data_finite());
 }
 
@@ -1045,7 +1045,7 @@ TEST(ViewerUi, HeadlessUIThreadsAndFiberGroupsPinnedToTheBandInTheOrderTheUserSo
     settle();
     const auto anchors = tl.flow_anchors(F);
     ASSERT_EQ(anchors.size(), 2);
-    EXPECT_TRUE(svkt_test::approx_eq(anchors[0].pos.y, y_io));
+    EXPECT_NEAR(anchors[0].pos.y, y_io, 0.05);
     EXPECT_GE(anchors[1].pos.y, tl.tracks_view_top());
     tl.clear_selection();
     // A zone in the band takes the mouse there.
@@ -1251,7 +1251,7 @@ TEST(ViewerUi, HeadlessUIThreadsAndFiberGroupsPinnedToTheBandInTheOrderTheUserSo
             }
             settle();
             EXPECT_EQ(tl.settings.pinned_band_share, Timeline::kDefaultBandShare);
-            EXPECT_TRUE(svkt_test::approx_eq(tl.pinned_height(), h1));
+            EXPECT_NEAR(tl.pinned_height(), h1, 0.05);
         }
         const ImVec2 badge(tl.area_left() - 10, tl.tracks_view_top() - Timeline::kBandEdge - 4);
         frame(app, &badge);
@@ -1292,7 +1292,7 @@ TEST(ViewerUi, HeadlessUIThreadsAndFiberGroupsPinnedToTheBandInTheOrderTheUserSo
     settle();
     EXPECT_TRUE(tl.pins().empty());
     EXPECT_EQ(tl.pinned_height(), 0);
-    EXPECT_TRUE(svkt_test::approx_eq(tl.content_height(), h0));
+    EXPECT_NEAR(tl.content_height(), h0, 0.05);
     for (const ZoneRef& r : {zio, zw2, zw3, zup, zmain}) EXPECT_EQ(where(r), 1);
     EXPECT_TRUE(draw_data_finite());
 }
@@ -1631,8 +1631,8 @@ TEST(ViewerUi, HeadlessUIDrawnFlowChainsPickUpZonesThatArriveLaterOverflowRowZon
     ASSERT_TRUE(tl.screen_pos_of(ch[0].zone, over));
     ASSERT_TRUE(tl.screen_pos_of(ch[1].zone, lane0));
     EXPECT_GT(over.y, lane0.y);
-    EXPECT_TRUE(svkt_test::approx_eq(ah[0].pos.y, over.y));
-    EXPECT_TRUE(svkt_test::approx_eq(ah[1].pos.y, lane0.y));
+    EXPECT_NEAR(ah[0].pos.y, over.y, 0.05);
+    EXPECT_NEAR(ah[1].pos.y, lane0.y, 0.05);
     EXPECT_TRUE(draw_data_finite());
 }
 
@@ -1826,8 +1826,8 @@ TEST(ViewerUi, HeadlessUIArrangingRelatedTracksPutsThemOnTopInFlowOrder) {
     // Flow arrows anchor at the arranged rows.
     const auto anchors = tl.flow_anchors(G);
     ASSERT_EQ(anchors.size(), 2);
-    EXPECT_TRUE(svkt_test::approx_eq(anchors[0].pos.y, y2));
-    EXPECT_TRUE(svkt_test::approx_eq(anchors[1].pos.y, y6));
+    EXPECT_NEAR(anchors[0].pos.y, y2, 0.05);
+    EXPECT_NEAR(anchors[1].pos.y, y6, 0.05);
 
     // A snapshot: another selection keeps it.
     tl.select(zmain, false);
@@ -3795,20 +3795,20 @@ TEST(ViewerUi, HeadlessUITheLabelColumnsSplitterResizesTheTrackNames) {
     // In the tracks: the column follows the mouse, although the label buttons of the rows lie under the divider.
     const float y_tracks = tl.tracks_view_top() + 60;
     drag(y_tracks, 100);
-    EXPECT_TRUE(svkt_test::approx_eq(tl.label_width(), w0 + 100));
-    EXPECT_TRUE(svkt_test::approx_eq(tl.area_left(), left + w0 + 100));
+    EXPECT_NEAR(tl.label_width(), w0 + 100, 0.05);
+    EXPECT_NEAR(tl.area_left(), left + w0 + 100, 0.05);
     // Nothing else reacted: no pan (the drag ended over the timeline area), no selection, no collapsed process.
     EXPECT_EQ(tl.view_begin(), view0);
     EXPECT_EQ(tl.ns_per_px(), npp0);
     EXPECT_FALSE(tl.selected().valid());
     // Over the ruler corner (above the tracks) too.
     drag(tl.tracks_view_top() - 12, -40);
-    EXPECT_TRUE(svkt_test::approx_eq(tl.label_width(), w0 + 60));
+    EXPECT_NEAR(tl.label_width(), w0 + 60, 0.05);
     // Limits: 8 font sizes, half of the timeline. The width follows the mouse back from beyond a limit without
     // an offset.
     const float fs = ImGui::GetFontSize();
     drag(y_tracks, -2000);
-    EXPECT_TRUE(svkt_test::approx_eq(tl.label_width(), fs * 8));
+    EXPECT_NEAR(tl.label_width(), fs * 8, 0.05);
     {
         const ImVec2 a(tl.area_left() - 2, y_tracks), beyond(a.x + 3000, y_tracks), back(a.x + 50, y_tracks);
         frame(app, &a);
@@ -3820,7 +3820,7 @@ TEST(ViewerUi, HeadlessUITheLabelColumnsSplitterResizesTheTrackNames) {
         frame(app, &back);
         frame(app, &back, 0, true);
         frame(app, &back);
-        EXPECT_TRUE(svkt_test::approx_eq(tl.label_width(), fs * 8 + 50));
+        EXPECT_NEAR(tl.label_width(), fs * 8 + 50, 0.05);
     }
     // A double-click on the divider restores the default width, and the button held after it does not drag.
     {

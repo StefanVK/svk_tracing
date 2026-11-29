@@ -754,7 +754,7 @@ constinit svkt::SourceLoc g_loc_xflow{"xctx_flow", "test", "test_api.cpp", 5, 0,
 // Open zones currently reported for a context, restricted to one source location.
 size_t open_count(const svkt::detail::Context* c, const svkt::SourceLoc& loc) {
     std::vector<svkt::detail::OpenZoneInfo> out;
-    SVKT_THROW_ON_FAILURE(EXPECT_TRUE(svkt::detail::read_open_zones(c, out)));
+    EXPECT_TRUE(svkt::detail::read_open_zones(c, out));  // (on a worker thread: no throwing check)
     return static_cast<size_t>(std::count_if(
         out.begin(), out.end(), [&](const svkt::detail::OpenZoneInfo& z) { return z.loc == loc.id.load(); }));
 }
@@ -768,7 +768,7 @@ TEST(Api, CROSSCONTEXTAZoneEndedOnAnotherThreadLeavesNoPhantomOpenZoneAndNoExtra
     ensure_init();
     std::unique_ptr<PlainZone> task;
     svkt::detail::Context* w0_ctx = nullptr;
-    uint64_t w0_track = 0;
+    uint64_t w0_track = 0, w1_track = 0;
     std::atomic<int> step{0};
     size_t open_after_end[2] = {9, 9};
     std::thread w0([&] {
@@ -790,6 +790,7 @@ TEST(Api, CROSSCONTEXTAZoneEndedOnAnotherThreadLeavesNoPhantomOpenZoneAndNoExtra
             task.reset();  // ends on w1
             step.store(2 + 2 * round);
         }
+        w1_track = svkt::detail::current_track();  // (0 if ending the zones did not attach w1)
     });
     w1.join();
     w0.join();
@@ -797,14 +798,21 @@ TEST(Api, CROSSCONTEXTAZoneEndedOnAnotherThreadLeavesNoPhantomOpenZoneAndNoExtra
     EXPECT_EQ(open_after_end[1], 0);
     File f = save_and_load("xctx_depth.svkt");
     check_clean(f);
-    auto nz = zones_named(f, "xctx_next");
+    // This test's zones: on w0 or w1 (the CROSS_CONTEXT test case below records zones at the same locations).
+    auto mine = [&](const char* name) {
+        std::vector<const Zone*> v;
+        for (const Zone* z : zones_named(f, name))
+            if (z->track == w0_track || (w1_track != 0 && z->track == w1_track)) v.push_back(z);
+        return v;
+    };
+    auto nz = mine("xctx_next");
     ASSERT_EQ(nz.size(), 2);
     for (auto* z : nz) {
         EXPECT_EQ(z->track, w0_track);
         EXPECT_EQ(z->depth, 0);
         EXPECT_EQ((z->flags & proto::flags::CrossContext), 0);
     }
-    auto tz = zones_named(f, "xctx_task");
+    auto tz = mine("xctx_task");
     ASSERT_EQ(tz.size(), 2);
     for (auto* z : tz) {
         EXPECT_EQ(z->depth, 0);
@@ -1902,6 +1910,9 @@ TEST(Api, MultiThreadedStressWithConcurrentSnapshotsAndSaves) {
 TEST(Api, Stats) {
     ensure_init();
     svkt::register_thread("stats-main");
+    {
+        SVKT_ZONE("stats_zone");  // (events_written > 0 below, also as the first test case in a process)
+    }
     svkt::Stats st = svkt::stats();
     EXPECT_GT(st.chunks_total, 0);
     EXPECT_LE(st.chunks_free, st.chunks_total);

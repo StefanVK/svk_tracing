@@ -335,6 +335,11 @@ TEST(Tiers, SparseChunksOfShortLivedThreadsAreCompactedIntoTheNextTierNotMovedWh
     for (int i = 0; i < kThreads; ++i) {
         // one Normal record per thread: its chunk is closed (nearly empty) when the thread exits
         std::thread([i] { svkt_test::instant_args(g_locs[1], "i", kBase + i); }).join();
+        // The service step after every thread keeps the free reserve, so the demotions are the service's.
+        // Left to the threads' own chunk switches (pool exhausted, where an application thread may drop a chunk
+        // instead of demoting it), how many records were kept depended on what earlier test cases had left in
+        // the pool: first in a process, only ~35.
+        service_run_once();
     }
     service_run_once();
     Snapshot s;
@@ -666,9 +671,30 @@ TEST(Tiers, APinnedFIFOHeadIsDemotedAtOnceNoWaitUnderTheTierMutexAndReusedOnlyAf
     service_run_once();
     Global& g = *G();
     // Mixed Detail/Normal chunks in tier 0: recycling one copies its Normal records to tier 1.
-    std::thread([] {
-        for (int i = 0; i < 3000; ++i) svkt_test::instant_args(g_locs[i % 2], "i", i);
+    uint64_t track = 0;
+    std::thread([&] {
+        for (int i = 0; i < 3000; ++i) {
+            svkt_test::instant_args(g_locs[i % 2], "i", i);
+            if (i == 0) track = current_track();
+        }
     }).join();
+    // Older chunks (of earlier test cases, e.g. Normal-only ones) may still be ahead of them in tier 0: recycle
+    // those first, so the head is one of the mixed chunks written above.
+    for (int guard = 0; guard < 64; ++guard) {
+        {
+            std::lock_guard<PoolMutex> lk(g.mu);
+            const uint32_t h = g.tiers[0].head;
+            if (h == kNone || g.chunks[h].owner_track.load() == track) break;
+        }
+        uint32_t freed = kNone;
+        const ReclaimResult r = reclaim_step(g, 0, Wait::Block, &freed);
+        if (r == ReclaimResult::Freed) {
+            std::lock_guard<PoolMutex> lk(g.mu);
+            push_free_locked(g, freed);
+        } else if (r == ReclaimResult::Failed) {
+            break;
+        }
+    }
     uint32_t head;
     uint32_t gen;
     {

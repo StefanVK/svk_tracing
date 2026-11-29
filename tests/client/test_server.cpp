@@ -124,6 +124,14 @@ size_t count_instants(const File& f, const std::string& name) {
     return n;
 }
 
+// After a test case's shutdown(): init() again (it keeps the first config; the server listens on a new port),
+// so the test cases after it find the library as env() left it.
+void reinit_after_shutdown() {
+    SVKT_THROW_ON_FAILURE(EXPECT_TRUE(svkt::init(svkt::Config{})));
+    env().port = svkt::stats().port;
+    SVKT_THROW_ON_FAILURE(EXPECT_NE(env().port, 0));
+}
+
 bool connect_history(Consumer& c) {
     if (!c.connect(env().port)) return false;
     return c.pump_until([](const File& f) { return f.history_end; }, 20000);
@@ -1000,6 +1008,7 @@ TEST(Server, SaveRequestProducerChosenNamesExclusiveFilesRateLimitQuotaRefusalFr
         return nullptr;
     };
 
+    a.pump_for(1100);  // (rate limit: an earlier test case may have had the server save within the last second)
     SVKT_INSTANT("save_marker");
     a.save_request(1, 0, "my tag/../x");
     a.save_request(2, 1, "second");  // in flight / rate limited
@@ -3730,6 +3739,7 @@ TEST(Server, ShutdownSendsGoodbyeAndRemovesTheRegistryFile) {
     b.pump_for(200);
     svkt::shutdown();
     EXPECT_FALSE(fs::exists(path));
+    reinit_after_shutdown();
 }
 
 // init() after a shutdown that timed out on a long save restarts the server
@@ -3763,4 +3773,5 @@ TEST(Server, InitAfterAShutdownThatTimedOutOnALongSaveRestartsTheServer) {
     }
     svkt::shutdown();
     std::this_thread::sleep_for(std::chrono::milliseconds(2000));  // the old save worker finishes
+    reinit_after_shutdown();
 }

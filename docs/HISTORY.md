@@ -559,6 +559,55 @@ pre-release review (section 1). Each fix commit was built and tested on Windows 
 Linux compilers, g++ 13 Debug, ASan + UBSan and the perf gates on the merged tree are the verification of the final
 tree (STATUS "State").
 
+### 2026-11-29: tests independent of their order; plain GoogleTest where it is enough
+
+A review of the GoogleTest migration (next entry) against "plain GoogleTest unless it falls short", and a search for
+order dependencies.
+
+- Order: every client binary was run with `--gtest_shuffle` (seeds 1-5, then 1-10 for the changed ones) and each of
+  the 495 tests alone in its own process, on Windows and (g++ 13, the 8 Linux-only tests included) in the container.
+  Before: 16 of 80 shuffled runs and 8 tests alone failed. 15 dependencies, all in the tests, none a library bug:
+  - a test that needed the main thread already attached (5: `Coro.InlineResumption...`,
+    `Coro.FramesDestroyedWhileSuspended...`, three in fibermeta): attaches it first;
+  - tests that counted everything in the saved file, including what earlier tests wrote (`Api.CROSSCONTEXT...`,
+    `Coro.TracedCoroutinesHopThreads...`, `RecordSize.PayloadsAbove...`, `MetricsPerf.ProcessMetrics...`): count only
+    their own tracks, flows or time range;
+  - `Api.Stats` needed an earlier test's events: records one zone;
+  - `Tiers.SparseChunks...` and `FiberMeta.TiersFiberEndFollows...`: with the service paused, how many records the
+    threads' own chunk switches kept (pool exhausted: an application thread may drop instead of demote) depended on
+    what earlier tests left in the pool; a service pass after each thread does the demotion;
+  - `Tiers.APinnedFIFOHead...` needed tier 0's head to be its own chunk: recycles older heads first;
+  - `Pool.ResetSlowPathStats...CONC2` (the known "first in this file" case, which in 4 of 5 shuffles skipped
+    silently): `shutdown()` + `init()` first, so a new service thread has seen no chunk rate;
+  - `Server.ShutdownSendsGoodbye...` and `Server.InitAfterAShutdown...` left the library shut down (the tests after
+    them failed or hung): `reinit_after_shutdown()`;
+  - `Server.SaveRequest...` hit the 1 s save rate limit after `ASaveThatThrows...`: waits 1.1 s first.
+  After: 0 failures in all of those runs. `Server.SaveRequest...` takes 1.1 s longer. The reader and viewer tests had
+  no dependency. The test source lists no longer need an order (the viewer's is back to its old order).
+- `svkt_gtest.hpp` keeps only `SVKT_THROW_ON_FAILURE` and `SVKT_NOTE` (GoogleTest has no way to end a test from a
+  value-returning helper, and no console message); sources that use neither include `<gtest/gtest.h>` (12 of 35).
+  `svkt_test::approx_eq` is gone: 37 sites are `EXPECT_NEAR` (pixel layouts 0.05 px, relative tolerances where the
+  value is a ratio or a count) or `EXPECT_DOUBLE_EQ` (4 sites); not `EXPECT_FLOAT_EQ` throughout, whose 4 ulps are
+  about 100 times tighter than doctest's default.
+- The perf gate macros compare with the plain operator again; the 3 sites that compared an unsigned value with a
+  signed literal write `15u` (no `std::cmp_less`). The `_perf` ctest entries add `--gtest_fail_if_no_test_selected`:
+  a filter that matched nothing passed before.
+- CMake: the copy of gtest's include directories into `INTERFACE_SYSTEM_INCLUDE_DIRECTORIES` is gone (gtest 1.18
+  declares them `SYSTEM` itself), and so is `gtest_force_shared_crt` (embedded, gtest 1.18 keeps the DLL runtime
+  anyway). The CMake minimum stays 3.21 (Ubuntu 22.04 ships 3.22).
+- Fixes from the review: `open_count()` in test_api.cpp runs on a worker thread, so its check no longer throws (a
+  failure there ended the binary in `std::terminate`); two loops `for (e : f.errors) SCOPED_TRACE(e);` in
+  test_record_size.cpp printed nothing (each trace ended with its iteration): `ADD_FAILURE() << e`; four "skipped"
+  notes before a `return` are `GTEST_SKIP()`.
+- Not changed: a failed check in a few test_server.cpp scenario helpers unwinds past joinable `std::thread`s
+  (`std::terminate` instead of a reported failure; as under doctest, failure path only); the 13 copies of one lookup
+  lambda in test_ui.cpp; the long test names.
+- Checks on the final tree: Windows MSVC 19.52 Release warning-clean, ctest `-LE perf` 33/33, every binary shuffled
+  with seeds 1-3: 0 failures. Docker g++ 13, g++ 14, clang 18 (concurrently): warning-clean, Python 165 each, ctest
+  32/32 for both g++; clang 18 failed `Server.MaxConsumersStreamAtOnce...` once (3 consumers counted right after a
+  replacement, 4 expected; not a test the order fixes touched) and passed 5 of 5 solo runs of the server binary.
+  Perf gates 5/5 (serial, idle machine). Not run: MSVC 19.38, Debug, ASan + UBSan.
+
 ### 2026-11-29: tests: GoogleTest instead of doctest
 
 - GoogleTest 1.18.0 replaces doctest 2.5.3 in the client, reader and viewer tests (the maintainer's choice: the framework
@@ -584,8 +633,10 @@ tree (STATUS "State").
   `_LE` / `_GT` / `_GE`): with the gates on it is `EXPECT_LT`; off, a miss is reported with both values (integers of
   different signedness compared with `std::cmp_less`).
 - Order: GoogleTest runs a binary's tests in registration order, file by file in link order; doctest sorted by file
-  name. The reader and viewer source lists are now in name order, so every binary runs its tests in the same order as
-  before (`test_pool.cpp` relies on its first test running first).
+  name. The reader and viewer source lists were put in name order to keep doctest's order (`test_pool.cpp` relied on
+  its first test running first). That was not enough: GoogleTest runs a file's tests suite by suite, so the `*Perf`
+  and fixture suites moved behind the file's other tests (found in review; the next entry made the tests independent
+  of order instead).
 - `__FUNCTION__` in a test body names `TestBody` (test_chain.cpp checked for doctest's `DOCTEST_ANON_FUNC`).
 - Counts: 495 tests on Windows (470 before; the split subcases add 25), plus 8 Linux-only ones. Every test in the
   sources that Windows compiles is registered (checked against `--gtest_list_tests`).

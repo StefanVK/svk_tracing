@@ -7,7 +7,7 @@
 //   named zone variable are ordinary calls on a NullZone.
 // - macro_patterns.inc: chaining, co_await / co_yield and side effects in arguments, fiber zones;
 //   constexpr functions may use the macros.
-#include "svkt_gtest.hpp"
+#include <gtest/gtest.h>
 
 #include <svkt/svkt.hpp>
 

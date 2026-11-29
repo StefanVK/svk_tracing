@@ -109,8 +109,8 @@ TEST(MetricsPerf, ProcessMetricsSysCountersOnTheMetricsThreadDetailWithAnImporta
         // ~650 ms at 20 ms: about 32 samples, an Important one every 100 ms (rates: an extra record). The
         // counts depend on the metrics thread getting the CPU: under parallel ctest load it was seen with 10-14
         // (2026-11-24, 1 of 3 full runs), so the expected counts are a perf gate and only a floor is a plain check.
-        SVKT_PERF_EXPECT_GE(s.all.size(), 15);
-        SVKT_PERF_EXPECT_GE(s.important.size(), 4);
+        SVKT_PERF_EXPECT_GE(s.all.size(), 15u);
+        SVKT_PERF_EXPECT_GE(s.important.size(), 4u);
         EXPECT_GE(s.all.size(), 5);
         EXPECT_GE(s.important.size(), 1);
         EXPECT_LE(s.important.size() * 2, s.all.size());
@@ -118,13 +118,24 @@ TEST(MetricsPerf, ProcessMetricsSysCountersOnTheMetricsThreadDetailWithAnImporta
             EXPECT_GE(c->value, 0);
             EXPECT_EQ(f.track_name(c->track), "svkt-metrics");
         }
-        for (size_t i = 1; i < s.all.size(); ++i) EXPECT_GE(s.all[i]->t, s.all[i - 1]->t);
+        // In time order per metrics thread (after shutdown / init cycles the file holds the samples of several
+        // metrics threads, each on a track of its own).
+        std::map<uint64_t, uint64_t> last_t;
+        for (const Counter* c : s.all) {
+            auto prev = last_t.find(c->track);
+            if (prev != last_t.end()) {
+                EXPECT_GE(c->t, prev->second);
+            }
+            last_t[c->track] = c->t;
+        }
     }
     // The touched 64 MiB show up (the pool and everything else were resident before the first sample).
     const Series& mem_s = m.at(mem_name);
-    SCOPED_TRACE(::testing::Message() << "mem_s.all.front()->value = " << mem_s.all.front()->value);
+    const Counter* first = *std::min_element(mem_s.all.begin(), mem_s.all.end(),
+                                             [](const Counter* a, const Counter* b) { return a->t < b->t; });
+    SCOPED_TRACE(::testing::Message() << "first sample = " << first->value);
     SCOPED_TRACE(::testing::Message() << "mem_s.max = " << mem_s.max);
-    EXPECT_GE(mem_s.max - mem_s.all.front()->value, 48.0);
+    EXPECT_GE(mem_s.max - first->value, 48.0);
     // One core busy for 250 ms: some 20 ms window reads well above half a core (Windows counts CPU
     // time in 15.6 ms steps, so single windows read 0 or ~78 %). That needs the busy thread to get its
     // core: a wall-time gate (a loaded machine was seen at 47 %); plainly checked only that it shows.
@@ -146,7 +157,8 @@ TEST(MetricsPerf, ProcessMetricsSysCountersOnTheMetricsThreadDetailWithAnImporta
     EXPECT_NE(x, 0);
 }
 
-// Last: the metrics thread stops with shutdown() and comes back with init(), without leaking slots or handles.
+// The metrics thread stops with shutdown() and comes back with init(), without leaking slots or handles (and
+// the test cases after it find the library active as before).
 // shutdown / init cycles: the metrics thread stops promptly and keeps one thread slot
 TEST(MetricsPerf, ShutdownInitCyclesTheMetricsThreadStopsPromptlyAndKeepsOneThreadSlot) {
     ensure_init();

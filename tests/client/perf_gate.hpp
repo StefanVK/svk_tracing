@@ -5,22 +5,8 @@
 
 #include <cstddef>
 #include <cstdlib>
-#include <type_traits>
-#include <utility>
 
 namespace svkt_test {
-
-// a < b; two integers of different signedness (SVKT_PERF_EXPECT_GE(n, 15) with a size_t n) are compared by value
-// (std::cmp_less), not after the usual arithmetic conversion, which -Wsign-compare warns about.
-template <class A, class B>
-constexpr bool perf_less(const A& a, const B& b) {
-    if constexpr (std::is_integral_v<A> && std::is_integral_v<B> && !std::is_same_v<A, bool> &&
-                  !std::is_same_v<B, bool>) {
-        return std::cmp_less(a, b);
-    } else {
-        return a < b;
-    }
-}
 
 // Integer value of an environment variable, 0 when unset or not a number.
 inline long env_long(const char* name) {
@@ -63,11 +49,11 @@ inline bool perf_gates() {
 }  // namespace svkt_test
 
 // SVKT_PERF_EXPECT_LT(a, b) etc.: EXPECT_LT(a, b) with the gates on; otherwise a miss is only reported, with both
-// values.
-#define SVKT_PERF_OK_LT(a, b) ::svkt_test::perf_less(a, b)
-#define SVKT_PERF_OK_LE(a, b) !::svkt_test::perf_less(b, a)
-#define SVKT_PERF_OK_GT(a, b) ::svkt_test::perf_less(b, a)
-#define SVKT_PERF_OK_GE(a, b) !::svkt_test::perf_less(a, b)
+// values. Both sides of the same signedness, as -Wsign-compare wants (SVKT_PERF_EXPECT_GE(v.size(), 15u)).
+#define SVKT_PERF_OP_LT <
+#define SVKT_PERF_OP_LE <=
+#define SVKT_PERF_OP_GT >
+#define SVKT_PERF_OP_GE >=
 #define SVKT_PERF_EXPECT_(op, a, b)                                                                 \
     do {                                                                                            \
         if (::svkt_test::perf_gates()) {                                                            \
@@ -75,7 +61,7 @@ inline bool perf_gates() {
         } else {                                                                                    \
             const auto& svkt_perf_a_ = (a);                                                         \
             const auto& svkt_perf_b_ = (b);                                                         \
-            if (!(SVKT_PERF_OK_##op(svkt_perf_a_, svkt_perf_b_)))                                   \
+            if (!(svkt_perf_a_ SVKT_PERF_OP_##op svkt_perf_b_))                                     \
                 SVKT_NOTE("perf gate not enforced (SVKT_PERF_GATES unset): " #a " " #op " " #b ": " \
                           << ::testing::PrintToString(svkt_perf_a_) << " vs "                       \
                           << ::testing::PrintToString(svkt_perf_b_));                               \

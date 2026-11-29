@@ -1,6 +1,6 @@
 // The version header (include/svkt/version.h) against the CMake project version, and the version strings
 // the library writes into a save (Hello.client_library) and a Chrome export (otherData.producer).
-#include "svkt_gtest.hpp"
+#include <gtest/gtest.h>
 
 #include "json_check.hpp"
 #include "test_common.hpp"

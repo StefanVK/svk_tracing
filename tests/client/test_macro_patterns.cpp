@@ -1,6 +1,6 @@
 // Macro usage patterns (macro_patterns.inc) in the enabled build, with no level stripped. The same
 // patterns are compiled stripped in test_compile_levels.cpp and disabled in test_disabled.cpp.
-#include "svkt_gtest.hpp"
+#include <gtest/gtest.h>
 
 #include <svkt/svkt.hpp>
 

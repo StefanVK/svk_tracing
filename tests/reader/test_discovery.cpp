@@ -198,8 +198,7 @@ TEST(Discovery, ALocalProducerNotSeenOnLoopbackKeepsTheAddressItAnnouncesFrom) {
     Announcement a = ann(0xCC, 3, 5100);
     a.clock_domain_id = local_clock_domain_id();
     if (a.clock_domain_id.empty()) {
-        SVKT_NOTE("no clock domain id on this machine: skipped");
-        return;
+        GTEST_SKIP() << "no clock domain id on this machine";
     }
     d.ingest_datagram(encode_announcement(a), "172.17.0.5");
     auto list = d.producers();

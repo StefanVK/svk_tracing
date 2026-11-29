@@ -423,11 +423,17 @@ TEST(Coro, TracedCoroutinesHopThreadsZonesOnFiberTracksSlicesWakerFlows) {
     // Flows. Every flow ends on a fiber (at an entry). Begun on a thread: the waker flows (poster -> resumed
     // fiber, one per hop of a hopper and one for its child) and the creation flows of the hoppers (main thread ->
     // first slice). Begun on a hopper's fiber: the creation flow of its child and its await flow, which has a
-    // step on the child's fiber (the child's completion).
+    // step on the child's fiber (the child's completion). Only this test's flows count: they begin after
+    // spawn_all did (the file also holds the flows of the test cases that ran before in this process).
+    uint64_t t_spawn = 0;
+    for (const Zone* z : zones_named(f, "spawn_all")) t_spawn = std::max(t_spawn, z->t0);
+    ASSERT_NE(t_spawn, 0);
     const auto chains = flow_chains(f);
     size_t from_thread = 0, child_created = 0, awaited = 0;
     for (const auto& kv : chains) {
         const FlowChain& c = kv.second;
+        const FlowRec* first = c.begin ? c.begin : c.end;
+        if (!first || first->t < t_spawn) continue;
         if (c.begin) {
             EXPECT_TRUE(c.end);
         }  // everything completed: no arrow without an end
@@ -460,6 +466,7 @@ TEST(Coro, TracedCoroutinesHopThreadsZonesOnFiberTracksSlicesWakerFlows) {
 // inline resumption, await_suspend returning false or throwing, ready and lvalue awaiters
 TEST(Coro, InlineResumptionAwaitSuspendReturningFalseOrThrowingReadyAndLvalueAwaiters) {
     ensure_init();
+    (void)svkt::detail::current_slot();  // attach (in a fresh process the thread has no track yet)
     const uint64_t main_track = svkt::detail::current_track();
     uint64_t fiber_track = 0;
     int sum = 0;
@@ -492,6 +499,7 @@ TEST(Coro, InlineResumptionAwaitSuspendReturningFalseOrThrowingReadyAndLvalueAwa
 // frames destroyed while suspended, traced detached coroutines, destruction on another thread
 TEST(Coro, FramesDestroyedWhileSuspendedTracedDetachedCoroutinesDestructionOnAnotherThread) {
     ensure_init();
+    (void)svkt::detail::current_slot();  // attach (in a fresh process the thread has no track yet)
     const uint64_t main_track = svkt::detail::current_track();
     Event ev;
     uint64_t suspended_track = 0;

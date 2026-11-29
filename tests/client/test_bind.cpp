@@ -3,7 +3,7 @@
 // to 127.0.0.1:port for one, where such a server does not listen). Own process: init() runs once with
 // bind_address 127.0.0.2, which stands for "one interface's address" without touching the network
 // (no firewall prompt, works without a configured interface).
-#include "svkt_gtest.hpp"
+#include <gtest/gtest.h>
 
 #include "discovery.hpp"
 #include "net.hpp"

@@ -61,19 +61,13 @@ if(SVKT_BUILD_TESTS)
   enable_language(C)  # tests/client/test_c_api.c compiles the C API as C
   # GoogleTest, pinned like the viewer's dependencies (1.17 and later need C++17). Only gtest and gtest_main:
   # no gMock, and `cmake --install` installs none of it (CMP0077: a normal variable wins over its options).
+  # Its targets declare their include directories SYSTEM, so warnings inside its templates are not ours.
   FetchContent_Declare(googletest
     URL https://github.com/google/googletest/releases/download/v1.18.0/googletest-1.18.0.tar.gz
     URL_HASH SHA256=6e3191c1455468b3fc35a417fb565c1c5071aee1b7e7f85e30cf48a98d37d8b5)
   set(BUILD_GMOCK OFF)
   set(INSTALL_GTEST OFF)
-  set(gtest_force_shared_crt ON)  # MSVC: the DLL runtime (/MD), as every other target here uses
   FetchContent_MakeAvailable(googletest)
-  # Its headers are system headers for the tests: warnings inside gtest's templates (a signed/unsigned
-  # comparison in EXPECT_EQ(size, 1)) are not the tests' own. FetchContent's SYSTEM option needs CMake 3.25.
-  foreach(svkt_gtest_target gtest gtest_main)
-    get_target_property(svkt_gtest_inc ${svkt_gtest_target} INTERFACE_INCLUDE_DIRECTORIES)
-    set_target_properties(${svkt_gtest_target} PROPERTIES INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${svkt_gtest_inc}")
-  endforeach()
 endif()
 
 # Components. Each lives in its own directory with its own CMakeLists.txt.

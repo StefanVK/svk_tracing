@@ -250,7 +250,7 @@ TEST(ConnectionPerf, HandshakePingPongOffsetRequestsModelIngestionBye) {
     EXPECT_LE(std::llabs(st.offset_ns - MockProducer::kOffset), int64_t(st.rtt_ns / 2) + 1000);
     // The best round trip on loopback: a wall-time gate (a loaded machine was seen at 20.04 ms), with a plain check
     // only against a hang.
-    SVKT_PERF_EXPECT_LT(st.rtt_ns, 20'000'000);
+    SVKT_PERF_EXPECT_LT(st.rtt_ns, 20'000'000u);
     EXPECT_LT(st.rtt_ns, 2'000'000'000);
     Alignment a = compute_live_alignment(st);
     EXPECT_EQ(a.method, P::AlignMethod::Ping);

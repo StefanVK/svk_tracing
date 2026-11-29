@@ -57,11 +57,13 @@ cd python && python -m unittest discover -s tests -k <part of a test name>   # o
   them in parallel.
 * Each client test executable is a separate process on purpose: the library state is
   process-global and `init()` runs at most once per process. Do not merge them.
-* The C++ tests use GoogleTest through `tests/common/svkt_gtest.hpp`, which every test source
-  includes instead of `<gtest/gtest.h>`. It adds what the tests need beyond GoogleTest: a fatal
-  check inside a helper function or lambda is `SVKT_THROW_ON_FAILURE(EXPECT_...)` (`ASSERT_*` only
-  returns from the helper), `SVKT_NOTE(...)` prints a measurement, and `svkt_test::approx_eq`
-  compares floating-point results. One test: `<binary> --gtest_filter=<Suite>.<Name>`.
+* The C++ tests use plain GoogleTest. `tests/common/svkt_gtest.hpp` adds the two things it lacks,
+  for the sources that need them: a fatal check inside a helper function or lambda is
+  `SVKT_THROW_ON_FAILURE(EXPECT_...)` (`ASSERT_*` only returns from the helper), and
+  `SVKT_NOTE(...)` prints a measurement. One test: `<binary> --gtest_filter=<Suite>.<Name>`.
+* Tests must not depend on the order they run in: a test binary runs all its tests in one process.
+  Check a new or changed test by running its binary with `--gtest_shuffle` and a few
+  `--gtest_random_seed=N` values, and the test alone with `--gtest_filter=<Suite>.<Name>`.
 * Performance gates measure wall time. `SVKT_PERF_EXPECT_LT/LE/GT/GE` (`tests/client/perf_gate.hpp`)
   and the Python `PERF_GATES` (`python/tests/helpers.py`) fail only with `SVKT_PERF_GATES=1`, which
   the `<test>_perf` ctest entries (label `perf`, run serially) set; elsewhere a missed gate is only

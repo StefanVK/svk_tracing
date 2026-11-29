@@ -3,7 +3,7 @@
 #include "builder.hpp"
 #include "temp_path.hpp"
 
-#include "svkt_gtest.hpp"
+#include <gtest/gtest.h>
 #include <svkt/reader/clock.hpp>
 #include <svkt/reader/export.hpp>
 #include <svkt/reader/model.hpp>

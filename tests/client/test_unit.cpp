@@ -338,8 +338,7 @@ TEST(Unit, MonotonicClockIsConsistentAndRealtimeIsPlausible) {
 
 TEST(Unit, TSCCalibrationSanity) {
     if (!clk::invariant_tsc()) {
-        SVKT_NOTE("no invariant TSC on this machine; skipping");
-        return;
+        GTEST_SKIP() << "no invariant TSC on this machine";
     }
     double a = clk::calibrate_tsc(30);
     double b = clk::calibrate_tsc(30);

@@ -4,7 +4,7 @@
 #include "temp_path.hpp"
 #include "process.hpp"
 
-#include "svkt_gtest.hpp"
+#include <gtest/gtest.h>
 #include <svkt/reader/connection.hpp>
 #include <svkt/reader/platform.hpp>
 #include <svkt/reader/ssh.hpp>

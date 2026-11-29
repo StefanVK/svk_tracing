@@ -13,9 +13,10 @@ endfunction()
 # Wall-clock performance gates (SVKT_PERF_EXPECT_* in perf_gate.hpp) only fail with SVKT_PERF_GATES=1.
 # <name>_perf reruns the binary's tests in the suites named *Perf (TEST(PoolPerf, ...)) with the gates on:
 # label perf, never alongside another test (RUN_SERIAL), so `ctest -j N -LE perf` is the fast parallel run
-# and `ctest -L perf` the opt-in performance check (after a change to hot-path or timing code).
+# and `ctest -L perf` the opt-in performance check (after a change to hot-path or timing code). The entry
+# fails when the filter selects no test (a renamed suite would otherwise drop its gates silently).
 function(svkt_client_perf_test name)
-  add_test(NAME ${name}_perf COMMAND ${name} --gtest_filter=*Perf.*)
+  add_test(NAME ${name}_perf COMMAND ${name} --gtest_filter=*Perf.* --gtest_fail_if_no_test_selected)
   set_tests_properties(${name}_perf PROPERTIES TIMEOUT 300 LABELS perf RUN_SERIAL TRUE ENVIRONMENT "SVKT_PERF_GATES=1")
 endfunction()
 

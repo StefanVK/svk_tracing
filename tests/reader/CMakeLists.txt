@@ -1,5 +1,4 @@
-# Reader library tests (GoogleTest) + CLI smoke test. The sources are listed in name order: GoogleTest runs the
-# tests in the order they register, file by file in link order (the order doctest ran them in before).
+# Reader library tests (GoogleTest) + CLI smoke test.
 add_executable(svkt_reader_tests
   test_cli_output.cpp
   test_clock_lod.cpp
@@ -46,7 +45,7 @@ add_test(NAME reader_tests COMMAND svkt_reader_tests WORKING_DIRECTORY ${CMAKE_C
 set_tests_properties(reader_tests PROPERTIES TIMEOUT 300)
 # Wall-clock gates (SVKT_PERF_EXPECT_*, ../client/perf_gate.hpp): the suites named *Perf again with the gates on,
 # serial and labelled perf, as svkt_client_perf_test does for the client tests.
-add_test(NAME reader_tests_perf COMMAND svkt_reader_tests --gtest_filter=*Perf.* WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+add_test(NAME reader_tests_perf COMMAND svkt_reader_tests --gtest_filter=*Perf.* --gtest_fail_if_no_test_selected WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
 set_tests_properties(reader_tests_perf PROPERTIES TIMEOUT 300 LABELS perf RUN_SERIAL TRUE ENVIRONMENT "SVKT_PERF_GATES=1")
 
 if(TARGET svkt_cli)

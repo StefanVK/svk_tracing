@@ -1,5 +1,5 @@
 // Drives the C scenario (test_c_api.c, compiled as C) and decodes the file it saved.
-#include "svkt_gtest.hpp"
+#include <gtest/gtest.h>
 
 #include "core.hpp"
 #include "json_check.hpp"

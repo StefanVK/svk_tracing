@@ -248,6 +248,7 @@ TEST(FiberMeta, FiberEndNoneWithoutRecordsItsLevelIsTheHighestLevelRecordedOnThe
 // FiberEnd carries the final name, parent and t_create; events_written counts it
 TEST(FiberMeta, FiberEndCarriesTheFinalNameParentAndTCreateEventsWrittenCountsIt) {
     ensure_init();
+    (void)sd::current_slot();  // attach (in a fresh process the thread has no track yet)
     const uint64_t parent = sd::current_track();
     const uint64_t w0 = written_total();
     uint64_t t = 0;
@@ -333,6 +334,7 @@ TEST(FiberMeta, AFiberZoneThatEndsAfterItsFibersEntryWasReusedNeverMarksTheNewFi
 // save: an ended fiber whose slot was reused keeps its metadata; TrackEnd at its end, TrackDef first
 TEST(FiberMeta, SaveAnEndedFiberWhoseSlotWasReusedKeepsItsMetadataTrackEndAtItsEndTrackDefFirst) {
     ensure_init();
+    (void)sd::current_slot();  // attach (in a fresh process the thread has no track yet)
     const uint64_t parent = sd::current_track();
     uint64_t t = 0;
     {
@@ -371,6 +373,7 @@ TEST(FiberMeta, SaveAnEndedFiberWhoseSlotWasReusedKeepsItsMetadataTrackEndAtItsE
 // Chrome JSON: reused-slot fiber named with its parent; no thread_name for a FiberEnd-only thread
 TEST(FiberMeta, ChromeJSONReusedSlotFiberNamedWithItsParentNoThreadNameForAFiberEndOnlyThread) {
     ensure_init();
+    (void)sd::current_slot();  // attach (in a fresh process the thread has no track yet)
     const uint64_t parent = sd::current_track();
     auto fp = std::make_unique<svkt::Fiber>("json fiber");
     const uint64_t ft = fp->track_id();
@@ -421,10 +424,17 @@ TEST(FiberMeta, ChromeJSONReusedSlotFiberNamedWithItsParentNoThreadNameForAFiber
 TEST(FiberMeta, TiersFiberEndFollowsTheFibersRecordsIntoTheLongTermTierAndOnlyIfTheyQualify) {
     ensure_init();
     quiesce_service();
+    // The filler runs the service step itself every 256 events (~1.5 chunks; the free reserve is 4), so the
+    // demotions are the service's. Left to the filler's own chunk switches (pool exhausted, where an application
+    // thread may drop a chunk instead of demoting it), whether the Important zone reached tier 2 depended on
+    // what earlier test cases had left in the pool: first in a process, it was lost.
     auto filler = [](int n) {
         std::thread([n] {
             svkt::set_thread_name("fm tier filler");
-            for (int i = 0; i < n; ++i) SVKT_INSTANT("fm_filler_normal");  // Normal: never enters tier 2
+            for (int i = 0; i < n; ++i) {
+                SVKT_INSTANT("fm_filler_normal");  // Normal: never enters tier 2
+                if (i % 256 == 255) sd::service_run_once();
+            }
         }).join();
     };
     uint64_t imp = 0, nrm = 0;
@@ -1238,7 +1248,8 @@ TEST(FiberMeta, ForkChildDestroyingAFiberWritesNothingAndDoesNotCrash) {
 }
 #endif
 
-// Last: shuts the library down (and re-initializes it).
+// Shuts the library down and re-initializes it (init() keeps the first config): the test cases after it find
+// it active as before.
 // after shutdown(): destroying a fiber writes nothing; it is inert and harmless
 TEST(FiberMeta, AfterShutdownDestroyingAFiberWritesNothingItIsInertAndHarmless) {
     ensure_init();

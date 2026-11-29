@@ -25,10 +25,12 @@ here and keeps its number, and its closing note goes into the HISTORY change log
   not run on hosted runners yet.
 * Each change of 2026-11-28 / 29, the review fixes included, was built and tested on Windows (MSVC
   19.52, Release) on its own; what each one did not run is listed in its HISTORY entry.
-* The C++ tests use GoogleTest 1.18.0 since 2026-11-29 (doctest before; HISTORY 6 "tests: GoogleTest
-  instead of doctest"). Verified on that tree: Windows MSVC 19.52 warning-clean, ctest 33/33, perf
-  gates 5/5; Docker g++ 13, g++ 14, clang 18 warning-clean, ctest 32/32. **Not run** with it: MSVC
-  19.38, Debug, ASan + UBSan, `svkt_stress`, hosted CI.
+* The C++ tests use plain GoogleTest 1.18.0 since 2026-11-29 (doctest before) and no longer depend
+  on their order (HISTORY 6, "tests: GoogleTest instead of doctest" and "tests independent of their
+  order"). Verified on the final tree: Windows MSVC 19.52 warning-clean, ctest 33/33, perf gates 5/5,
+  every binary shuffled with 3 seeds; Docker g++ 13, g++ 14, clang 18 warning-clean, ctest 32/32
+  (clang 18: one failure of `Server.MaxConsumersStreamAtOnce...` under three parallel runs, 5/5 solo).
+  **Not run** with it: MSVC 19.38, Debug, ASan + UBSan, `svkt_stress`, hosted CI.
 
 * Checks of the 2026-11-29 tree (9141be5, branch `oss-prep`, verified): Windows MSVC 19.52 full
   build warning-clean outside `_deps`, ctest 33/33 and perf gates 5/5 (serial; the machine had the

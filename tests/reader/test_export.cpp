@@ -2,7 +2,7 @@
 #include "builder.hpp"
 #include "temp_path.hpp"
 
-#include "svkt_gtest.hpp"
+#include <gtest/gtest.h>
 #include <svkt/reader/decoder.hpp>
 #include <svkt/reader/export.hpp>
 #include <svkt/reader/file.hpp>
@@ -509,8 +509,7 @@ TEST(Export, ChromeExportNumbersDoNotDependOnTheCLocaleOfTheEmbeddingProcess) {
     }
     if (!used) {
         std::setlocale(LC_NUMERIC, saved.c_str());
-        SVKT_NOTE("no comma-decimal locale installed: skipped");
-        return;
+        GTEST_SKIP() << "no comma-decimal locale installed";
     }
     TraceModel m;
     m.add_file_image(two_stream_file(), "two");

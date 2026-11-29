@@ -165,11 +165,13 @@ void wait_service_passes(uint64_t n) {
 
 }  // namespace
 
-// First in this file (GoogleTest runs a file's tests in definition order): it needs a service thread that has
-// seen only a low chunk rate (its peak-rate memory is ~10 s).
 // reset_slow_path_stats() under the running service does not read as a huge chunk rate (CONC-2)
 TEST(Pool, ResetSlowPathStatsUnderTheRunningServiceDoesNotReadAsAHugeChunkRateCONC2) {
     ensure_init();
+    // It needs a service thread that has seen only a low chunk rate (its peak-rate memory is ~10 s, local to the
+    // thread): shutdown + init starts a new one, whatever earlier test cases in this process wrote.
+    svkt::shutdown();
+    ASSERT_TRUE(svkt::init(pool_config()));
     service_pause(false);
     Global& g = *G();
     const uint32_t cap = g.nchunks / 16;
@@ -178,8 +180,7 @@ TEST(Pool, ResetSlowPathStatsUnderTheRunningServiceDoesNotReadAsAHugeChunkRateCO
     std::thread([] { write_switches(1); }).join();                // switch_count > 0 at a low rate
     wait_service_passes(3);                                       // the service has read it
     if (slow_path_stats().headroom >= cap) {
-        SVKT_NOTE("headroom already at its cap (earlier activity in this process): skipped");
-        return;
+        GTEST_SKIP() << "headroom already at its cap";
     }
     ASSERT_GT(g.switch_count.load(), 0);
     reset_slow_path_stats();
@@ -1061,7 +1062,8 @@ TEST(Pool, AThreadExitingWhileThePoolLockIsHeldReturnsAtOnceTheNextAcquisitionRe
     service_pause(false);
 }
 
-// Last: shuts the library down and re-initializes it repeatedly.
+// Shuts the library down and re-initializes it repeatedly (init() keeps the first config: the test cases
+// after it find it active as before).
 // shutdown / init cycles: the service stops promptly every time, no busy loop, no handle leak
 TEST(PoolPerf, ShutdownInitCyclesTheServiceStopsPromptlyEveryTimeNoBusyLoopNoHandleLeak) {
     ensure_init();

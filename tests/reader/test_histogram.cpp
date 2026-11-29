@@ -1,5 +1,5 @@
 // DurationHistogram: bucket layout, quantiles against exact percentiles, merging, edge values.
-#include "svkt_gtest.hpp"
+#include <gtest/gtest.h>
 #include <svkt/reader/histogram.hpp>
 
 #include <algorithm>
