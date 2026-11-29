@@ -6,6 +6,7 @@
 //   svkt convert in.svkt -o out.json|out.svkt
 //   svkt info in.svkt [--tracks] [--bench] [--budget-mb M] [--severity warning|error [--limit N]]
 //   svkt gen -o big.svkt [--zones N] [--streams S] [--threads T] [--fibers F] [--seed X] [--same-domain]
+//   svkt --version
 #include "capture_drain.hpp"
 #include "gen.hpp"
 
@@ -34,6 +35,9 @@
 #include <system_error>
 #include <thread>
 #include <vector>
+
+// The library's version header (include/svkt), not on this target's include path (it links svkt::reader only).
+#include "../../include/svkt/version.h"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -105,7 +109,8 @@ int usage(std::FILE* f = stderr) {
                  "  svkt convert in.svkt -o out.json|out.svkt\n"
                  "  svkt info in.svkt [--tracks] [--bench] [--budget-mb M] [--severity warning|error [--limit N]]\n"
                  "  svkt gen -o big.svkt [--zones N] [--streams S] [--threads T] [--fibers F] [--seed X]\n"
-                 "                       [--same-domain] [--quiet]\n");
+                 "                       [--same-domain] [--quiet]\n"
+                 "  svkt --version\n");
     return 2;
 }
 
@@ -842,6 +847,10 @@ int main(int argc, char** argv) {
     argv = argp.data();
     if (argc < 2) return usage();
     std::string cmd = argv[1];
+    if (cmd == "--version" || cmd == "version") {
+        std::printf("svkt %s\n", SVKT_VERSION_STRING);
+        return 0;
+    }
     // "svkt --help", "svkt help" and "svkt <command> ... --help" print the usage and succeed.
     bool help = cmd == "help";
     for (int i = 1; i < argc; ++i) help = help || is_help(argv[i]);

@@ -39,6 +39,18 @@ has not been measured against either tool; its own measurements are in
 
 ## Quick start
 
+### Viewer and CLI without building
+
+```bash
+pip install svkt-viewer        # svkt_viewer and svkt, prebuilt for Windows x64 and Linux x86_64
+```
+
+The same binaries are attached to each [GitHub release](https://github.com/StefanVK/svk_tracing/releases)
+from 0.1.1 on (`svkt-<version>-windows-x64.zip`, `svkt-<version>-linux-x86_64.tar.gz`: unpack
+and run). Requirements (Windows 10/11; Linux with glibc 2.28 or later and an X11 or XWayland
+display): [docs/USER_GUIDE.md](docs/USER_GUIDE.md#prebuilt-viewer-and-cli). The C++ library is
+built from source with your application, as below.
+
 ### Build
 
 Requirements: CMake ≥ 3.21 (4.x for Visual Studio 2026), a C++20 compiler, Python ≥ 3.8.

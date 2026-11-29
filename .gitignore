@@ -7,6 +7,7 @@ __pycache__/
 .cache/
 *.egg-info/
 python/build/
+/dist/
 build_*/
 CLAUDE.local.md
 .claude/settings.local.json

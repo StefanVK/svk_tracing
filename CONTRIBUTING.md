@@ -326,9 +326,32 @@ GPUs and drivers; the committed image was made on Windows. Needs Pillow; Linux w
 A release is a tag `v<major>.<minor>.<patch>` on `master`, made by the maintainer. Pushing the tag
 runs [.github/workflows/pypi.yml](.github/workflows/pypi.yml): it checks the tag against the
 version numbers, builds the Python package and runs the Python tests against the installed wheel,
-uploads it to [PyPI](https://pypi.org/project/svkt/) once the maintainer approves the deployment,
-and creates a draft GitHub release. The C++ library, reader, CLI and viewer are released as the
-tagged source (the release's source archives); there are no binary packages.
+builds and tests the viewer and CLI binaries
+([.github/workflows/binaries.yml](.github/workflows/binaries.yml)), uploads the Python client
+to [PyPI](https://pypi.org/project/svkt/) and the binary wheels to
+[PyPI](https://pypi.org/project/svkt-viewer/) once the maintainer approves the deployment, and
+creates a draft GitHub release with all of them attached. The C++ library and reader are
+released as the tagged source (the release's source archives).
+
+The binaries (`svkt_viewer`, `svkt`) come as an archive and as a wheel of the PyPI project
+`svkt-viewer` per platform, written by [tools/release/package.py](tools/release/package.py)
+(what is in them: its docstring):
+
+* Windows x64: MSVC with the static C++ runtime (`-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded`),
+  so the `.exe` files need nothing beyond Windows (the workflow checks the imports).
+* Linux x86_64: built in the `manylinux_2_28` container (glibc 2.28) by
+  [tools/release/linux_build.sh](tools/release/linux_build.sh), which checks the linked
+  libraries and runs `auditwheel`; then tested on stock Ubuntu 22.04 and 24.04 runners, the
+  viewer's self test under Xvfb included.
+
+[tools/release/smoke_test.py](tools/release/smoke_test.py) runs both packages (the archive
+unpacked, the wheel installed with pip into a new environment). `binaries.yml` also runs on
+master pushes, on pull requests that change the packaging, and by hand (Actions, "Binaries",
+"Run workflow"), so a release build that broke shows before a tag. To build the Linux packages
+locally (Docker): `docker run --rm -v "$PWD:/src" -w /src quay.io/pypa/manylinux_2_28_x86_64
+bash tools/release/linux_build.sh` (output in `dist/`); on Windows, configure with the flags of
+the workflow's Build step, then `python tools/release/package.py --bin <build>/bin --platform
+win_amd64` and `python tools/release/smoke_test.py`.
 
 1. Version: the same number in `CMakeLists.txt` (`project(VERSION)`), `include/svkt/version.h`,
    `python/svkt/_core.py` (`__version__`) and `python/pyproject.toml`; tests check that they
@@ -337,15 +360,20 @@ tagged source (the release's source archives); there are no binary packages.
    release is deleted: a broken release is followed by a new patch version, never by moving a tag.
 2. Commit, push `master` and wait for CI to pass on that commit.
 3. Tag and push the tag: `git tag -a v0.2.0 -m "SVKT 0.2.0"`, `git push origin v0.2.0`.
-4. In the workflow run (Actions), approve the `pypi` deployment ("Review deployments").
+4. In the workflow run (Actions), approve the `pypi` deployment ("Review deployments"). The job
+   uploads `svkt-viewer` first and `svkt` second; after a failure "Re-run failed jobs" skips the
+   files already on PyPI.
 5. Edit the draft release on GitHub (its notes are generated from the commits since the previous
    tag): summarise the changes a user notices, mention protocol or file-format changes, publish.
 
 One-time setup: the repository's environment `pypi` (Settings,
-Environments) requires the maintainer as reviewer and allows only tags `v*`; the PyPI project's
-trusted publisher is owner `StefanVK`, repository `svk_tracing`, workflow `pypi.yml`, environment
-`pypi`. PyPI accepts uploads only from that workflow, so renaming the file or the environment needs
-the same change on pypi.org. Version 0.1.0 was uploaded by hand, before this workflow existed.
+Environments) requires the maintainer as reviewer and allows only tags `v*`; the trusted
+publisher of both PyPI projects (`svkt` and `svkt-viewer`) is owner `StefanVK`, repository
+`svk_tracing`, workflow `pypi.yml`, environment `pypi`. PyPI accepts uploads only from that
+workflow, so renaming the file or the environment needs the same change on pypi.org for both
+projects. `svkt-viewer` is created by its first upload: before the first release with binaries,
+add it as a "pending publisher" (pypi.org, Your projects, Publishing) with those four values.
+Version 0.1.0 was uploaded by hand, before this workflow existed, and has no binaries.
 
 ## Licence
 

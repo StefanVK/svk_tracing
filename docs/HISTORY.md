@@ -745,6 +745,69 @@ tree (STATUS "State").
   behaviour (STATUS 5, "Time origin").
 - Verified: Windows (MSVC 19.52) viewer warning-clean, `svkt_viewer_tests` and ctest `-R viewer`.
 
+### 2026-11-30: prebuilt viewer and CLI (release archives, PyPI `svkt-viewer`; STATUS item 33)
+
+- **Packages** (`tools/release/package.py`, standard library only): per platform an archive for the GitHub release
+  (`svkt-<version>-windows-x64.zip`, `svkt-<version>-linux-x86_64.tar.gz`: `svkt_viewer`, `svkt`, README, LICENSE,
+  THIRD_PARTY_NOTICES) and a wheel of the new PyPI project `svkt-viewer` (`py3-none-win_amd64`,
+  `py3-none-manylinux_2_28_x86_64`). The wheel carries the two executables in `.data/scripts`, so pip installs them
+  as they are into the environment's `Scripts` / `bin` (as ruff and uv ship theirs), plus a small package
+  `svkt_viewer`: `executable(name)` finds them through the installed files' record (also when that directory is
+  not on `PATH`), `python -m svkt_viewer` runs the viewer. Written by the script rather than a build backend: no
+  compiled Python code, and the executables are CMake's. Metadata 2.4, `MIT AND Zlib AND Apache-2.0` (SVKT,
+  Dear ImGui, GLFW, Roboto). File times from `SOURCE_DATE_EPOCH`: the same binaries give byte-identical packages.
+  The script refuses binaries whose `--version` differs from `project(VERSION)`.
+- **Builds** (`.github/workflows/binaries.yml`, called by `pypi.yml`; also on master pushes, packaging pull requests
+  and by hand): Windows with MSVC and the static runtime (`CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded`; GLFW 3.4
+  inherits it, its `USE_MSVC_RUNTIME_LIBRARY_DLL` only adds flags when OFF), imports checked with dumpbin; Linux in
+  the `manylinux_2_28` container (AlmaLinux 8, glibc 2.28, gcc-toolset 14; `tools/release/linux_build.sh`): the
+  NEEDED libraries checked against a list (glibc, libstdc++, libgcc_s) and `auditwheel show` (the Windows imports
+  against a list of system DLLs likewise). GLFW 3.4 loads libX11,
+  its extensions and libGL with dlopen (read in its sources), so nothing of X11 or GL is linked. Tests
+  (`tools/release/smoke_test.py`): the archive unpacked and run, the wheel installed with pip into a new venv and
+  run by name, through `python -m` and through `executable()` without `PATH`; on Linux on stock Ubuntu 22.04
+  (Python 3.8) and 24.04 (3.12) runners with the viewer's self test under Xvfb.
+- **`pypi.yml`:** the `pypi` job waits for the Python build and the binaries, so a broken binary build publishes
+  nothing, and then uploads the two binary wheels (`svkt-viewer`, the newer and riskier upload) before `svkt`, both
+  with `skip-existing` so that "Re-run failed jobs" after a failure half-way does not stop at the files already up;
+  one job, one approval. The draft release gets the Python files, the archives, the binary wheels and
+  `SHA256SUMS.txt`.
+- **Viewer on Windows:** a manifest (`viewer/src/svkt_viewer.manifest`) sets the console allocation policy
+  `detached` (Windows 11 24H2 / build 26100 and later): started from Explorer the viewer gets no console window,
+  from a terminal it still uses that console and the shell waits for it. On older versions the interactive viewer
+  frees a console it is alone on (`GetConsoleProcessList` = 1), after pointing stdin / stdout / stderr at `NUL`:
+  `FreeConsole` closes their handles and Windows reuses the values for the next files and sockets, so a later
+  GLFW error message would have landed in one of them (found by the review below with a probe). Automated runs
+  (`--screenshot`, `--selftest`) keep the console. A start that fails before the window shows (no OpenGL 3)
+  without a console says so in a message box. The reader already starts `ssh.exe` with `CREATE_NO_WINDOW`, so a viewer without console opens no windows
+  for its tunnels. Kept a console program (not `/SUBSYSTEM:WINDOWS`): a shell would not wait for a GUI program,
+  and its `--help` / self-test output would land after the next prompt.
+- **`--version`** for `svkt_viewer` and `svkt` (also `svkt version`), checked against `project(VERSION)` by
+  `reader_cli_smoke` and the new ctest entry `viewer_version` (no display needed: it also runs on the Windows
+  runner).
+- Docs: USER_GUIDE "Prebuilt viewer and CLI", README quick start, CONTRIBUTING "Releasing" (one-time setup: the
+  pending publisher of `svkt-viewer`), THIRD_PARTY_NOTICES (the packages; the compiler runtime parts linked in),
+  CLAUDE.md (no new runtime dependencies), STATUS item 33 and decision 44 (the CLI in the same PyPI project).
+- Verification (2026-11-30, this machine): Windows MSVC 19.52 Release, static runtime: the two `.exe` import only
+  Windows system DLLs, the manifest is merged into the viewer's, `--selftest` passes (563 fps); packaged, smoke test
+  passed with Python 3.11 and 3.8; console checks with processes started like Explorer does (ShellExecute) and with
+  `CREATE_NEW_CONSOLE`: no `conhost.exe` for the viewer (the CLI, without manifest, gets one), and on a copy with
+  the policy removed (`mt.exe`) the interactive viewer's console closes within 3 s while a `--screenshot` run keeps
+  it. Linux: `linux_build.sh` in the manylinux image `2026.11.27-1`: warning-free, NEEDED glibc / libstdc++ /
+  libgcc_s only, auditwheel: consistent with `manylinux_2_27` (so the `2_28` tag holds); the archive and the wheel
+  passed the smoke test with the viewer's self test under Xvfb in `ubuntu:22.04` and `ubuntu:24.04` containers.
+  Both wheels pass `twine check --strict`; actionlint 1.7.7 and shellcheck report nothing. Normal build
+  (`SVKT_ONLY` client, reader, reader tests, viewer, CLI): warning-free, ctest 5/5 (`viewer_version` and
+  `reader_cli_smoke` with the version checks included). Docker g++ 13 (`docker/ci.sh`): warning-free, cppcheck 0
+  findings, ctest 34/34, Python 165, `CI OK`. A separate review of the change found the `FreeConsole` handle
+  reuse, a `git log` in the container job that git would refuse ("dubious ownership": the job now adds the
+  workspace as `safe.directory`), the risk of `svkt` going out while the first `svkt-viewer` upload fails (hence
+  one job, viewer first) and the deny-list of runtime DLLs (now an allow-list, checked against the static build
+  and, failing on `msvcp140.dll`, the normal one). **Not run:** the workflows on hosted runners, an
+  upload to PyPI, Windows 10, a real desktop double-click (the process checks above stand in for it), g++ 14 / 15
+  and clang 18 in Docker (the C++ change is two `--version` branches and Windows-only console code; g++ 14.2 built
+  it warning-free in the manylinux image).
+
 ### 2026-11-29: decisions 31 and 38 closed before publication
 
 - **Decision 31 (flow interface), closed:** the maintainer keeps the names (`SVKT_FLOW_BEGIN` / `STEP` / `END`

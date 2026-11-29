@@ -90,6 +90,11 @@ target_link_libraries(svkt_viewer PRIVATE svkt_viewer_lib glfw)
 if(WIN32)
   # GLFW and the ImGui GL loader load opengl32.dll dynamically; link it anyway for glFinish & friends via GetProcAddress.
   target_link_libraries(svkt_viewer PRIVATE opengl32)
+  # No console window when started from Explorer (Windows 11 24H2 and later; see the file). CMake hands .manifest
+  # sources to the MSVC linker, which merges them with its default manifest.
+  if(MSVC)
+    target_sources(svkt_viewer PRIVATE src/svkt_viewer.manifest)
+  endif()
 else()
   target_link_libraries(svkt_viewer PRIVATE ${CMAKE_DL_LIBS})
 endif()
@@ -108,6 +113,13 @@ if(SVKT_BUILD_TESTS AND TARGET GTest::gtest_main)
   svkt_set_warnings(svkt_viewer_tests)
   add_test(NAME viewer_tests COMMAND svkt_viewer_tests WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
   set_tests_properties(viewer_tests PROPERTIES TIMEOUT 600)
+
+  # --version needs no display: it is the viewer executable's one check on the Windows runner.
+  add_test(NAME viewer_version COMMAND svkt_viewer --version)
+  string(REPLACE "." "[.]" _version_re "${PROJECT_VERSION}")
+  # (Anything but a digit or a dot after the version: the line end, \r\n on Windows.)
+  set_tests_properties(viewer_version PROPERTIES TIMEOUT 60
+                       PASS_REGULAR_EXPRESSION "^svkt_viewer ${_version_re}[^.0-9]*$")
 
   # The real executable's --selftest needs a GL context: on Linux it runs under xvfb-run when no display is set
   # (reported as skipped when neither is available).

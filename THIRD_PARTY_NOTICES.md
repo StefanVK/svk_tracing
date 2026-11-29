@@ -16,10 +16,16 @@ repository.
 | `svkt_viewer` | Dear ImGui (with the parts listed under it below), GLFW, Roboto Medium font |
 | test executables | GoogleTest (plus, for `svkt_viewer_tests`, Dear ImGui and Roboto as in the viewer) |
 | Python package `svkt` | none |
+| Release archives and the PyPI package `svkt-viewer` (prebuilt `svkt_viewer` and `svkt`) | as `svkt_viewer` and the CLI; this file and [LICENSE](LICENSE) are included |
 
 The viewer links the system's OpenGL, X11 (Linux) and Win32 (Windows) libraries dynamically; they
 are not part of the binary. GoogleTest is used only by the tests: it is fetched only when
 `SVKT_BUILD_TESTS` is on and is not linked into the libraries, the CLI or the viewer.
+
+The prebuilt release binaries also contain parts of the compiler's runtime: on Windows the
+Microsoft C/C++ runtime, linked statically (redistributable under the Visual Studio licence
+terms), on Linux the parts of libstdc++ that gcc-toolset links statically on top of the system's
+`libstdc++.so.6` (GCC Runtime Library Exception). Neither adds a notice requirement.
 
 ## Summary
 

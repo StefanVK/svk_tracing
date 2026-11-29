@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!-- svkt_viewer.exe (merged with the linker's default manifest). Console allocation policy "detached"
+     (Windows 11 24H2 and later; older versions ignore it): started from Explorer, the viewer gets no console
+     window; started from a terminal it still uses that console, and the shell waits for it. main.cpp closes
+     a console of its own on older versions (release_own_console). -->
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <consoleAllocationPolicy xmlns="http://schemas.microsoft.com/SMI/2024/WindowsSettings">detached</consoleAllocationPolicy>
+    </windowsSettings>
+  </application>
+</assembly>
