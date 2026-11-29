@@ -9,6 +9,8 @@
 //   "hang"         forward: a login that never completes (the local port is never opened)
 //   "refused"      forward: accepts, reports that nothing listens there and closes (ssh keeps running)
 //   "banner"       as "ok", after the notes a login may print to stderr (a server's banner, ssh's own warnings)
+//   "stall"        command: prints one empty Linux listing, then nothing more while it keeps running (a listing
+//                  command that hangs there)
 // SVKT_FAKE_SSH_ARGS=<file>: its arguments are written to that file, one per line.
 #ifdef _WIN32
 #include <winsock2.h>
@@ -169,6 +171,12 @@ int main(int argc, char** argv) {
     if (rest.size() < 2) {
         std::fprintf(stderr, "fake ssh: no command\n");
         return 255;
+    }
+    if (mode == "stall") {
+        std::printf("SVKT-REGISTRY-1 Linux\nPIDS\n/proc/1\nSVKT-END\n");
+        std::fflush(stdout);
+        std::this_thread::sleep_for(std::chrono::hours(1));
+        return 0;
     }
     // As ssh does: the words after the destination, joined by spaces, are one command line for the shell there.
     std::string command;

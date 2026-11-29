@@ -455,6 +455,106 @@ TEST_CASE("connection: a producer that goes silent times out; a stop while conne
     }
 }
 
+namespace {
+
+// A producer that completes the handshake, then sends `count` Responses nobody asked for (id 7777) and one with id
+// 4242, then Goodbye, and closes.
+void serve_responses(net::socket_t listen_sock, int count, std::atomic<bool>& done) {
+    net::pollfd_t pf{};
+    pf.fd = listen_sock;
+    pf.events = POLLIN;
+    const auto deadline = Clock::now() + std::chrono::seconds(10);
+    while (Clock::now() < deadline && net::poll_fds(&pf, 1, 20) <= 0) {
+    }
+    net::socket_t c = ::accept(listen_sock, nullptr, nullptr);
+    if (c == net::kInvalid) return;
+    std::vector<uint8_t> out;
+    P::write_stream_header(out, P::Role::Producer);
+    Builder b;
+    const uint64_t mono = monotonic_ns();
+    b.hello(0x6161, 1.0, "mock-domain", 4243, "responder");
+    b.clock(mono, mono, realtime_ns());
+    b.history_begin(0);
+    b.history_end();
+    for (int i = 0; i < count; ++i) b.response(7777, 0, "");
+    b.response(4242, 0, "the last one");
+    b.goodbye();
+    out.insert(out.end(), b.out.begin(), b.out.end());
+    net::send_all(c, out.data(), out.size(), 5000);
+    done = true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    net::close_socket(c);
+}
+
+std::atomic<int> slow_lookups{0};
+
+bool slow_failing_lookup(const std::string&, in_addr&) {
+    ++slow_lookups;
+    std::this_thread::sleep_for(std::chrono::seconds(3));  // a name service that does not answer
+    return false;
+}
+
+}  // namespace
+
+TEST_CASE("connection: Responses nobody takes are bounded") {
+    net_init();
+    net::socket_t ls = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    sockaddr_in sa{};
+    sa.sin_family = AF_INET;
+    inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+    REQUIRE(::bind(ls, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) == 0);
+    REQUIRE(::listen(ls, 1) == 0);
+    socklen_t len = sizeof(sa);
+    getsockname(ls, reinterpret_cast<sockaddr*>(&sa), &len);
+    constexpr int kFlood = 10000;
+    std::atomic<bool> sent{false};
+    std::thread producer([&] { serve_responses(ls, kFlood, sent); });
+    ConnectionOptions o;
+    o.host = "127.0.0.1";
+    o.port = ntohs(sa.sin_port);
+    Connection c(o);
+    REQUIRE(c.start());
+    REQUIRE(wait_for([&] { return c.status().goodbye; }, 10000));
+    producer.join();
+    net::close_socket(ls);
+    const std::vector<ResponseInfo> r = c.take_responses();
+    CHECK(r.size() <= 1024);
+    CHECK(r.size() >= 512);
+    REQUIRE_FALSE(r.empty());
+    CHECK(r.back().request_id == 4242);  // the newest are kept
+    CHECK(r.back().message == "the last one");
+    bool logged = false;
+    for (const std::string& l : c.take_log()) logged = logged || l.find("responses not taken") != std::string::npos;
+    CHECK(logged);
+    c.stop(false);
+}
+
+TEST_CASE("connection: a stop does not wait for a host name lookup") {
+    net::resolve_hook.store(&slow_failing_lookup);
+    ConnectionOptions o;
+    o.host = "slow.invalid";
+    o.port = 47474;
+    {
+        Connection c(o);
+        REQUIRE(c.start());
+        REQUIRE(wait_for([] { return slow_lookups.load() >= 1; }, 2000));
+        const auto t0 = Clock::now();
+        c.stop(true);
+        const auto took = Clock::now() - t0;
+        CHECK(took < std::chrono::seconds(1));  // (the lookup itself takes 3 s; a hang guard, not a perf gate)
+        CHECK(c.status().state == ConnState::Closed);
+        CHECK(c.finished());
+    }
+    {
+        // Without a stop the failed lookup is reported as before.
+        Connection c(o);
+        REQUIRE(c.start());
+        REQUIRE(wait_for([&] { return c.status().state == ConnState::Failed; }, 10000));
+        CHECK(c.status().error.find("cannot resolve host 'slow.invalid'") != std::string::npos);
+    }
+    net::resolve_hook.store(nullptr);
+}
+
 TEST_CASE("model: a provisional Ping alignment survives the end of its live source") {
     MockProducer mock(MockProducer::Mode::FewPongs);
     ConnectionOptions o;

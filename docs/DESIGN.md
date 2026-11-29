@@ -1435,7 +1435,26 @@ Used by the viewer and CLI; no GUI dependency.
   SetStreamLevel, Bye. Hands decoded batches to the model through a **bounded**
   queue: when full, the network thread stops reading the socket, so TCP backpressure
   makes the producer lap and report `Dropped` (the correct overload path).
+  Responses not taken are bounded too (1024; beyond that the oldest half goes,
+  logged once): a producer may send them unasked and `svkt capture` never takes
+  them. A host name is looked up on a detached helper thread that shares only its
+  result, so a stop or a closing viewer does not wait for a name service that does
+  not answer (`getaddrinfo` cannot be interrupted; glibc retries 5 s per server,
+  Windows takes about 10-15 s); a dotted quad needs no helper.
 * `Discovery` — multicast listener + local registry scanner; dedupe by instance_id.
+  The address listed is 127.0.0.1 once the producer was seen on loopback (registry,
+  127.x source), else the source of its datagrams (PROTOCOL 7.1): forcing loopback
+  for every local producer listed one bound to a single interface, or one in a
+  container on a bridge network (same `boot_id`, so the same clock domain), at an
+  address nothing listens on. A local entry moves only to loopback or to another of
+  this machine's addresses, never to an announcement from elsewhere. Registry files
+  (PROTOCOL 7.2) are opened with `O_NOFOLLOW | O_NONBLOCK` and checked with `fstat`
+  on the open descriptor: a check by name followed by `fopen` let another user swap
+  a FIFO in between and block the scan, and with it `stop()`, for good. A file of a
+  pid that is not alive is hidden, and deleted only when it is this user's (POSIX
+  owner = euid) and at least 60 s old: pids are per PID namespace, so a root consumer
+  in a container sharing the directory deleted every host producer's file. Leftovers
+  of another user's crashed producers stay until that user's consumers remove them.
 * Producers on another machine (`ssh.hpp`): the stream has no authentication or encryption and
   producers listen on loopback (1.7), so the consumer goes through the system's `ssh` client,
   run as a child process. A library (libssh2) was not used: the user's `~/.ssh/config`, keys,
@@ -1469,7 +1488,8 @@ Used by the viewer and CLI; no GUI dependency.
   * Listing (`SshDiscovery`, one thread and one login per host): a shell command prints the
     registry directory of that machine (PROTOCOL 7.2) between marker lines, 150 times 2 s apart,
     then the login ends and is started again. Linux: a `sh -c` loop with `od` for the bytes and
-    `/proc/[0-9]*` for the live pids. Windows: PowerShell (`-EncodedCommand`, the same for
+    `/proc/[0-9]*` for the live pids (a producer whose pid the login cannot see, with `/proc`
+    mounted `hidepid=2` or in another PID namespace, is left out). Windows: PowerShell (`-EncodedCommand`, the same for
     cmd.exe and PowerShell login shells), which leaves out dead pids itself. The system is not
     known beforehand: the POSIX command goes first and is free of characters cmd.exe acts on
     (`& | < > ^ %`), so on a Windows machine it only fails to find `sh`; a listing whose
@@ -1479,7 +1499,12 @@ Used by the viewer and CLI; no GUI dependency.
     takes the output in pieces and is bounded (line length, file size, entry count). The
     registry directory is writable by every user of that machine, so the command prints at
     most 4097 bytes of a file (`od -N`; PowerShell checks the length): a planted huge file or
-    a link to one costs one rejected entry, not a transfer. The output is read without loss
+    a link to one costs one rejected entry, not a transfer. A command that hangs there (a FIFO
+    swapped in after the `[ -f ]` check blocks `od`, and plain `sh` cannot open it without
+    blocking) is cut by a watchdog: once the first listing header has arrived, a login that
+    prints nothing for max(15 s, 3 list intervals) is ended, reported as failed (its list is
+    cleared) and retried; the blocked `sh` / `od` stay on that machine until the FIFO is
+    opened. The output is read without loss
     however large it is (a machine with thousands of processes has a long pid line): stdout is
     taken from the pipe in pieces of at most 64 KiB, only stderr keeps just its latest part.
   * Child processes (`process.hpp`, internal): started without a shell, argv[0] looked up in

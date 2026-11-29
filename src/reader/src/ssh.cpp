@@ -15,6 +15,8 @@ namespace svkt::reader {
 namespace {
 
 constexpr std::string_view kScheme = "ssh://";
+constexpr const char* kStalledText =
+    "the listing command stopped answering on that machine (a file in its registry directory may block reading)";
 
 bool name_ok(std::string_view s) {
     if (s.empty() || s.size() > 255 || s.front() == '-') return false;
@@ -201,15 +203,18 @@ struct ListAttempt {
     bool wrong_system = false;  // the command ran, on another system than it is written for
     bool spawn_failed = false;
     bool timed_out = false;  // cut by the deadline
+    bool stalled = false;    // cut because it fell silent after its first listing header
     std::string system;
     int exit_code = -1;    // ssh's, once it ended by itself
     std::string err_text;  // ssh's stderr (since the first listing, once there was one), or why it did not start
 };
 
-// Runs the listing command until ssh ends, should_stop() says so, deadline_ns (consumer monotonic; 0: none) passes
-// or, with one_shot, the first listing arrived. Must run on the thread that owns the login (process.hpp).
+// Runs the listing command until ssh ends, should_stop() says so, deadline_ns (consumer monotonic; 0: none) passes,
+// the command has written nothing for silence_ns (0: no limit; counted from the first listing header, so the login's
+// own time is not) or, with one_shot, the first listing arrived. Must run on the thread that owns the login
+// (process.hpp).
 ListAttempt run_listing(const SshTarget& target, const SshOptions& opt, bool windows, bool one_shot,
-                        uint64_t deadline_ns, const std::function<bool()>& should_stop,
+                        uint64_t deadline_ns, uint64_t silence_ns, const std::function<bool()>& should_stop,
                         const std::function<void(const RemoteListing&)>& on_listing) {
     ListAttempt a;
     detail::ChildProcess child;
@@ -220,6 +225,7 @@ ListAttempt run_listing(const SshTarget& target, const SshOptions& opt, bool win
     RegistryDumpParser parser;
     std::string out;
     bool seen_header = false;
+    uint64_t last_output_ns = 0;
     for (;;) {
         child.wait_activity(100);
         int code = -1;
@@ -227,6 +233,7 @@ ListAttempt run_listing(const SshTarget& target, const SshOptions& opt, bool win
         child.read_output(out, a.err_text, 64u << 10);
         const bool got = !out.empty();
         if (got) {
+            last_output_ns = monotonic_ns();
             const bool complete = parser.feed(out);
             out.clear();
             if (!seen_header && parser.seen_header()) {
@@ -249,6 +256,12 @@ ListAttempt run_listing(const SshTarget& target, const SshOptions& opt, bool win
         if (should_stop()) break;
         if (deadline_ns && monotonic_ns() > deadline_ns) {
             a.timed_out = true;
+            break;
+        }
+        // A command that hangs there (a FIFO planted in the registry blocks `od` for good) would otherwise leave
+        // the last listing standing as if it were current.
+        if (silence_ns && seen_header && running && monotonic_ns() - last_output_ns > silence_ns) {
+            a.stalled = true;
             break;
         }
         // ssh has ended and nothing more came: done, also when something it started still holds the pipes open.
@@ -274,6 +287,7 @@ std::string attempt_error(const ListAttempt& a) {
     const std::string_view said = ssh_last_message(a.err_text);
     if (a.timed_out)
         return "no answer in time" + (said.empty() ? std::string() : " (" + ssh_error_text(said, -1) + ")");
+    if (a.stalled) return kStalledText;
     // ssh's own failures end with 255; any other code is the listing command's, which ran there and failed.
     if (said.empty() && a.exit_code >= 0 && a.exit_code != 255)
         return "the listing command failed on that machine (exit code " + std::to_string(a.exit_code) + ")";
@@ -283,22 +297,23 @@ std::string attempt_error(const ListAttempt& a) {
 // One listing attempt with the command for a POSIX machine and, when that did not run there, the one for Windows.
 // *windows: which one to start with, and which one worked.
 ListAttempt list_either(const SshTarget& target, const SshOptions& opt, bool& windows, bool know_system, bool one_shot,
-                        uint64_t deadline_ns, const std::function<bool()>& should_stop,
+                        uint64_t deadline_ns, uint64_t silence_ns, const std::function<bool()>& should_stop,
                         const std::function<void(const RemoteListing&)>& on_listing) {
-    ListAttempt a = run_listing(target, opt, windows, one_shot, deadline_ns, should_stop, on_listing);
+    ListAttempt a = run_listing(target, opt, windows, one_shot, deadline_ns, silence_ns, should_stop, on_listing);
     if (a.listed || windows || know_system || should_stop()) return a;
     // 255 is ssh's own failure (no login). Anything else: the command was not understood there (cmd.exe and
     // PowerShell do not know "sh"), or it ran in a POSIX layer on Windows.
-    if (a.spawn_failed || a.timed_out || (!a.wrong_system && a.exit_code == 255)) return a;
+    if (a.spawn_failed || a.timed_out || a.stalled || (!a.wrong_system && a.exit_code == 255)) return a;
     if (a.wrong_system && !is_windows_posix_layer(a.system)) return a;
-    ListAttempt w = run_listing(target, opt, true, one_shot, deadline_ns, should_stop, on_listing);
+    ListAttempt w = run_listing(target, opt, true, one_shot, deadline_ns, silence_ns, should_stop, on_listing);
     if (w.listed) {
         windows = true;
         return w;
     }
     // Which failure to report: the Windows attempt's when it says something of its own (no login, PowerShell's
     // error), else the first one's ("sh" failing on a POSIX machine is the more likely story than cmd.exe's reply).
-    const bool w_tells = a.wrong_system || w.timed_out || w.exit_code == 255 || !ssh_last_message(w.err_text).empty();
+    const bool w_tells =
+        a.wrong_system || w.timed_out || w.stalled || w.exit_code == 255 || !ssh_last_message(w.err_text).empty();
     return w_tells ? w : a;
 }
 
@@ -572,8 +587,11 @@ void SshDiscovery::run() {
         status_.updated_ns = monotonic_ns();
         ++status_.listings;
     };
+    // Between two rounds the command is silent for list_interval_s; a round itself prints at once.
+    const uint64_t silence_ns = std::max<uint64_t>(15, 3 * uint64_t(std::max(opt_.list_interval_s, 1))) * 1000000000ull;
     while (!stop_.load()) {
-        const ListAttempt a = list_either(target_, opt_, windows, know_system, false, 0, should_stop, on_listing);
+        const ListAttempt a =
+            list_either(target_, opt_, windows, know_system, false, 0, silence_ns, should_stop, on_listing);
         if (stop_.load()) break;
         if (a.listed) know_system = true;
         // The rounds of a login that listed are over: the next one follows in the listing's rhythm (the list stays
@@ -584,8 +602,8 @@ void SshDiscovery::run() {
         } else {
             std::lock_guard lk(mu_);
             status_.state = State::Failed;
-            status_.error =
-                a.listed ? "the ssh login ended: " + ssh_error_text(a.err_text, a.exit_code) : attempt_error(a);
+            status_.error = a.listed && !a.stalled ? "the ssh login ended: " + ssh_error_text(a.err_text, a.exit_code)
+                                                   : attempt_error(a);
             producers_.clear();
             pause_s = pause_s ? std::min(pause_s * 2, 30) : 5;
         }
@@ -605,7 +623,8 @@ bool SshDiscovery::list_once(const SshTarget& target, SshOptions opt, RemoteList
     bool windows = false;
     const uint64_t deadline = monotonic_ns() + uint64_t(std::max(timeout_ms, 1)) * 1000000ull;
     const ListAttempt a = list_either(
-        target, opt, windows, false, true, deadline, [] { return false; }, [&out](const RemoteListing& l) { out = l; });
+        target, opt, windows, false, true, deadline, 0, [] { return false; },
+        [&out](const RemoteListing& l) { out = l; });
     if (a.listed) return true;
     if (err) *err = attempt_error(a);
     return false;

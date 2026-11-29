@@ -444,15 +444,25 @@ if one of them has gone silent. Producers that serve a single consumer set it
 while that one is connected.
 
 Consumers bind 0.0.0.0:47473 with address reuse and join the group on all
-interfaces. Consumers dedupe by `instance_id` (prefer loopback for local hosts).
+interfaces. Consumers dedupe by `instance_id` and connect to the datagram's
+source address, which is connectable because producers announce only where they
+listen; once a producer has been seen on loopback (a 127.x source, or its
+registry file, 7.2) they prefer 127.0.0.1. A producer on the consumer's machine
+seen only from another address (bound to one interface's address, or in a
+container) keeps that address.
 
 ### 7.2 Local registry (works without any network)
 
 Each producer writes the same announcement bytes to
 `<temp>/svkt-registry/<instance_id as 16 hex digits>.ann` (Windows `%TEMP%`, Linux
 literally `/tmp`, ignoring `TMPDIR`, so producers and consumers with different environments meet; a producer creating the directory makes it world-writable with the sticky bit) at startup, rewrites it when its port/busy state changes, and deletes it
-on clean exit. Consumers list the directory, connect to 127.0.0.1:port, and
-delete files whose pid is no longer alive.
+on clean exit. Consumers list the directory and connect to 127.0.0.1:port. They
+leave out files whose pid is not alive, and delete such a file only when it is
+their own user's and at least 60 s old: the pid is the producer's in its own PID
+namespace, so a consumer in another one (a container sharing the directory) sees
+live producers as dead. Consumers read only regular files of at most 4096 bytes;
+on Linux they open them without following links and without blocking (the
+directory is writable by every user, who could put a FIFO there).
 
 ## 8. File format (`.svkt`)
 

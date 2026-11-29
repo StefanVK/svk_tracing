@@ -8,6 +8,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <memory>
+#include <system_error>
+#include <thread>
 #include <utility>
 
 namespace svkt::reader {
@@ -16,6 +19,7 @@ namespace {
 constexpr size_t kMergeBatchBelow = 1u << 20;  // append to the last queued batch while it is smaller than this
 constexpr size_t kMaxMergedBatch = 4u << 20;
 constexpr int kPollSliceMs = 20;
+constexpr size_t kMaxResponses = 1024;  // Responses kept until take_responses()
 
 net::socket_t sock_of(uint64_t v) { return static_cast<net::socket_t>(v); }
 uint64_t sock_val(net::socket_t s) { return static_cast<uint64_t>(s); }
@@ -90,6 +94,41 @@ uint16_t free_loopback_port() {
         port = ntohs(sa.sin_port);
     net::close_socket(s);
     return port;
+}
+
+enum class Lookup { Ok, Failed, Stopped };
+
+// The IPv4 address of host. A name is looked up on a helper thread, so that a stop need not wait for a name service
+// that does not answer: getaddrinfo cannot be interrupted, and gives up only after its own timeouts (glibc 5 s per
+// server and attempt, Windows about 10-15 s). The helper is detached and shares nothing but its result: it may end
+// after the Connection is gone.
+Lookup lookup_host(const std::string& host, const std::atomic<bool>& stop, in_addr& out) {
+    if (inet_pton(AF_INET, host.c_str(), &out) == 1) return Lookup::Ok;
+    struct Result {
+        std::atomic<int> state{0};  // 0 running, 1 found, 2 failed
+        in_addr addr{};
+    };
+    auto result = std::make_shared<Result>();
+    try {
+        std::thread([result, host] {
+            in_addr a{};
+            const bool ok = net::resolve_ipv4(host, a);
+            result->addr = a;
+            result->state.store(ok ? 1 : 2, std::memory_order_release);
+        }).detach();
+    } catch (const std::system_error&) {
+        return net::resolve_ipv4(host, out) ? Lookup::Ok : Lookup::Failed;  // no thread to be had: wait here
+    }
+    for (;;) {
+        const int st = result->state.load(std::memory_order_acquire);
+        if (st == 1) {
+            out = result->addr;
+            return Lookup::Ok;
+        }
+        if (st == 2) return Lookup::Failed;
+        if (stop.load()) return Lookup::Stopped;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
 }
 }  // namespace
 
@@ -332,7 +371,9 @@ bool Connection::do_connect() {
     }
     if (opt_.via_ssh) return connect_through_tunnel();
     in_addr addr{};
-    if (!net::resolve_ipv4(opt_.host, addr)) {
+    const Lookup found = lookup_host(opt_.host, stop_, addr);
+    if (found == Lookup::Stopped) return false;
+    if (found == Lookup::Failed) {
         set_failed("cannot resolve host '" + opt_.host + "'");
         return false;
     }
@@ -467,6 +508,15 @@ void Connection::handle_message(uint8_t type, const uint8_t* p, size_t n) {
             }
         }
         void on_response(const ResponseMsg& m) override {
+            // Bounded: a producer may send Responses nobody asked for, and a consumer may never take them (svkt
+            // capture). The oldest half goes when the limit is reached, far above what can be outstanding.
+            if (c.responses_.size() >= kMaxResponses) {
+                c.responses_.erase(c.responses_.begin(), c.responses_.begin() + kMaxResponses / 2);
+                if (!c.responses_dropped_)
+                    c.log(c.endpoint() + ": more than " + std::to_string(kMaxResponses) +
+                          " responses not taken: the oldest are dropped");
+                c.responses_dropped_ = true;
+            }
             ResponseInfo r;
             r.request_id = m.request_id;
             r.status = static_cast<proto::ResponseStatus>(m.status);

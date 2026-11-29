@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <ctime>
 #include <exception>
 #include <filesystem>
 #include <set>
@@ -13,9 +14,14 @@
 
 #ifdef _WIN32
 #include <iphlpapi.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 #else
+#include <fcntl.h>
 #include <ifaddrs.h>
 #include <net/if.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace svkt::reader {
@@ -88,6 +94,65 @@ bool is_hex16_ann(const std::string& name) {
         if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return false;
     }
     return true;
+}
+
+constexpr size_t kMaxRegistryFile = 4096;  // (an announcement is well under 1 KiB)
+// A registry file of a pid that is not alive is deleted only once it is this old: a producer that has just written
+// it may be invisible to this consumer for a moment (or for good, in another PID namespace; see the owner check).
+constexpr long long kPruneGraceS = 60;
+
+struct RegistryFile {
+    std::vector<uint8_t> bytes;
+    bool ours = true;       // owned by this process's effective user (always true on Windows: %TEMP% is per user)
+    long long mtime_s = 0;  // last modification, seconds since the Unix epoch
+};
+
+// Reads one registry file, bounded. Any process may create files in the registry directory, so on POSIX the file
+// is opened without following a link and without blocking (a FIFO swapped in after a check by name would block the
+// open forever), and the size and type are taken from the open descriptor. False for anything but a regular file
+// of 1..kMaxRegistryFile bytes.
+bool read_registry_file(const fs::path& path, RegistryFile& out) {
+#ifdef _WIN32
+    std::error_code ec;
+    const uintmax_t sz = fs::file_size(path, ec);
+    if (ec || sz == 0 || sz > kMaxRegistryFile) return false;
+    std::FILE* f = nullptr;
+    if (_wfopen_s(&f, path.c_str(), L"rb") != 0 || !f) return false;
+    out.bytes.resize(kMaxRegistryFile + 1);
+    const size_t got = std::fread(out.bytes.data(), 1, out.bytes.size(), f);
+    struct _stat64 st{};
+    const bool have_stat = _fstat64(_fileno(f), &st) == 0;
+    std::fclose(f);
+    if (got == 0 || got > kMaxRegistryFile) return false;
+    out.bytes.resize(got);
+    out.ours = true;
+    out.mtime_s = have_stat ? static_cast<long long>(st.st_mtime) : 0;
+    return true;
+#else
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        st.st_size > static_cast<off_t>(kMaxRegistryFile)) {
+        ::close(fd);
+        return false;
+    }
+    // One byte more than allowed: the file may have grown since the fstat.
+    out.bytes.resize(kMaxRegistryFile + 1);
+    size_t got = 0;
+    while (got < out.bytes.size()) {
+        const ssize_t n = ::read(fd, out.bytes.data() + got, out.bytes.size() - got);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        got += static_cast<size_t>(n);
+    }
+    ::close(fd);
+    if (got == 0 || got > kMaxRegistryFile) return false;
+    out.bytes.resize(got);
+    out.ours = st.st_uid == ::geteuid();
+    out.mtime_s = static_cast<long long>(st.st_mtime);
+    return true;
+#endif
 }
 }  // namespace
 
@@ -225,21 +290,31 @@ void Discovery::stop() {
 void Discovery::upsert(const Announcement& a, const std::string& address, bool via_mc, bool via_reg) {
     // caller holds mu_
     uint64_t now = monotonic_ns();
-    bool is_local =
-        address.rfind("127.", 0) == 0 || (!a.clock_domain_id.empty() && a.clock_domain_id == local_clock_domain_id());
-    if (!is_local) {
-        for (const std::string& ia : local_addrs_)
-            if (ia == address) is_local = true;
-    }
+    // Local: seen on loopback (a 127.x source or the registry), from one of this machine's addresses, or with this
+    // machine's clock domain (also a container on a bridge network: Linux's boot_id is not namespaced).
+    const bool on_loopback = address.rfind("127.", 0) == 0;
+    bool own_address = false;
+    for (const std::string& ia : local_addrs_)
+        if (ia == address) own_address = true;
+    const bool is_local =
+        on_loopback || own_address || (!a.clock_domain_id.empty() && a.clock_domain_id == local_clock_domain_id());
+    // The address to connect to: loopback once the producer was seen there (preferred), else where its datagram
+    // came from. Producers announce only on interfaces they listen on (PROTOCOL 7.1), so the source is connectable;
+    // 127.0.0.1 need not be (a producer bound to one interface's address, one in a container).
     auto found = index_.find(a.instance_id);
     if (found != index_.end() && found->second < list_.size() &&
         list_[found->second].ann.instance_id == a.instance_id) {
         ProducerInfo& p = list_[found->second];
         p.ann = a;
-        if (is_local) {
+        if (on_loopback) {
             p.local = true;
-            p.address = "127.0.0.1";  // prefer loopback for local producers
+            p.address = "127.0.0.1";
         } else if (!p.local) {
+            p.local = is_local;
+            p.address = address;
+        } else if (own_address && p.address.rfind("127.", 0) != 0) {
+            // A local entry moves only to loopback or to another of this machine's addresses: an announcement from
+            // elsewhere (anything on the LAN can send one, also with our clock domain) cannot redirect it.
             p.address = address;
         }
         p.via_multicast |= via_mc;
@@ -256,7 +331,7 @@ void Discovery::upsert(const Announcement& a, const std::string& address, bool v
     ProducerInfo p;
     p.ann = a;
     p.local = is_local;
-    p.address = is_local ? "127.0.0.1" : address;
+    p.address = on_loopback ? "127.0.0.1" : address;
     p.via_multicast = via_mc;
     p.via_registry = via_reg;
     p.last_seen_ns = now;
@@ -285,22 +360,10 @@ void Discovery::scan_registry_now() {
     for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
         const std::string name = ascii_filename(it->path());
         if (!is_hex16_ann(name)) continue;
-        std::error_code ec2;
-        uintmax_t sz = it->file_size(ec2);
-        if (ec2 || sz == 0 || sz > 4096) continue;
-        std::vector<uint8_t> bytes(static_cast<size_t>(sz));
-        std::FILE* f = nullptr;
-#ifdef _WIN32
-        if (_wfopen_s(&f, it->path().c_str(), L"rb") != 0) f = nullptr;
-#else
-        f = std::fopen(it->path().c_str(), "rb");
-#endif
-        if (!f) continue;
-        size_t got = std::fread(bytes.data(), 1, bytes.size(), f);
-        std::fclose(f);
-        bytes.resize(got);
+        RegistryFile file;
+        if (!read_registry_file(it->path(), file)) continue;
         Announcement a;
-        if (!parse_announcement(bytes, a)) continue;
+        if (!parse_announcement(file.bytes, a)) continue;
         // The file name must match the instance id, otherwise ignore (never delete files we do not understand).
         char expect[17];
         std::snprintf(expect, sizeof(expect), "%016llx", static_cast<unsigned long long>(a.instance_id));
@@ -309,7 +372,15 @@ void Discovery::scan_registry_now() {
                        [](char c) { return char(c >= 'A' && c <= 'F' ? c + 32 : c); });
         if (lower != expect) continue;
         if (!process_alive(a.pid)) {
-            if (opt_.prune_dead) fs::remove(it->path(), ec2);
+            // Hidden either way. Deleted only when it is this user's and not brand new: the pid is the producer's in
+            // its own PID namespace, so a consumer in a container (often root) that shares the directory would
+            // otherwise delete the files of every live producer outside it. Each user's consumers collect that
+            // user's leftovers.
+            const long long now_s = static_cast<long long>(std::time(nullptr));
+            if (opt_.prune_dead && file.ours && now_s - file.mtime_s >= kPruneGraceS) {
+                std::error_code ec2;
+                fs::remove(it->path(), ec2);
+            }
             continue;
         }
         seen.insert(a.instance_id);

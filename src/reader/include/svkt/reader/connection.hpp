@@ -121,7 +121,8 @@ public:
 
     // Starts the network thread (connect happens asynchronously). Returns false if already started.
     bool start();
-    // Requests shutdown. If send_bye, a Bye is sent before closing. Joins the thread.
+    // Requests shutdown. If send_bye, a Bye is sent before closing. Joins the thread: its waits look at the request
+    // every 20 ms, also while a host name is looked up (that runs on a helper thread, which is abandoned).
     void stop(bool send_bye = true);
 
     // Non-blocking: moves the oldest batch into out. Returns false if the queue is empty.
@@ -142,7 +143,8 @@ public:
     // (or the connection is not streaming yet).
     bool save_request(proto::SaveFormat format, const std::string& tag, uint32_t* request_id = nullptr);
     bool set_stream_level(uint8_t level);
-    // Responses received so far (removed from the connection).
+    // Responses received so far (removed from the connection). At most 1024 are kept: beyond that the oldest half is
+    // dropped (logged once).
     std::vector<ResponseInfo> take_responses();
     // Applies an offered Ping refinement (explicit, logged step - PROTOCOL 2.3). Returns true if applied.
     bool apply_offset_refinement();
@@ -175,6 +177,7 @@ private:
     size_t queue_bytes_ = 0;
     std::vector<std::vector<uint8_t>> outgoing_;
     std::vector<ResponseInfo> responses_;
+    bool responses_dropped_ = false;  // (logged once)
     std::vector<std::string> log_;
     ConnectionStatus status_;
     PingEstimator ping_;

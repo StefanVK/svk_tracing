@@ -177,9 +177,12 @@ void set_keepalive(socket_t s) {
     setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&one), sizeof(one));
 }
 
+std::atomic<resolve_hook_t> resolve_hook{nullptr};
+
 bool resolve_ipv4(const std::string& host, in_addr& out) {
     net_init();
     if (inet_pton(AF_INET, host.c_str(), &out) == 1) return true;
+    if (const resolve_hook_t hook = resolve_hook.load()) return hook(host, out);
     addrinfo hints{};
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;

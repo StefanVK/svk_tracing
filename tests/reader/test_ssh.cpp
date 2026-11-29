@@ -432,4 +432,27 @@ TEST_CASE("ssh: listing a registry with the real commands, through a stand-in ss
     std::error_code ec;
     fs::remove_all(dir.path(), ec);
 }
+
+// A listing command that hangs on the other machine after a first listing (a FIFO planted in its registry blocks
+// `od`) must not leave that listing standing as current: the login is ended and retried.
+TEST_CASE("ssh: a listing that falls silent is ended and reported") {
+    ScopedEnv env("SVKT_FAKE_SSH", "stall");
+    SshTarget t;
+    t.host = "line3";
+    SshOptions opt;
+    opt.command = {SVKT_FAKE_SSH_PATH};
+    opt.list_interval_s = 1;  // silence limit: max(15 s, 3 intervals)
+    SshDiscovery d(t, opt);
+    d.start();
+    REQUIRE(wait_for([&] { return d.status().listings >= 1; }, 30000));
+    CHECK(d.status().state == SshDiscovery::State::Listing);
+    const auto t0 = std::chrono::steady_clock::now();
+    REQUIRE(wait_for([&] { return d.status().state == SshDiscovery::State::Failed; }, 40000));
+    const auto waited = std::chrono::steady_clock::now() - t0;
+    CHECK(waited > std::chrono::seconds(10));  // (not before the limit)
+    CHECK(d.status().error.find("stopped answering") != std::string::npos);
+    const auto t1 = std::chrono::steady_clock::now();
+    d.stop();
+    CHECK(std::chrono::steady_clock::now() - t1 < std::chrono::seconds(5));
+}
 #endif

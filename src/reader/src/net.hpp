@@ -1,6 +1,7 @@
 // Internal socket helpers (not installed). Thin portability layer over BSD sockets / Winsock.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 
@@ -48,8 +49,12 @@ inline int poll_fds(pollfd_t* f, unsigned n, int timeout_ms) { return ::poll(f, 
 bool set_nonblocking(socket_t s, bool on);
 void set_nodelay(socket_t s);
 void set_keepalive(socket_t s);
-// Resolves host (name or dotted quad) to an IPv4 address. Returns false on failure.
+// Resolves host (name or dotted quad) to an IPv4 address. Returns false on failure. A name blocks for as long as
+// the system's resolver takes (Connection runs it on a helper thread).
 bool resolve_ipv4(const std::string& host, in_addr& out);
+// Test seam: when set, it replaces the system's lookup of a name (not of a dotted quad) in resolve_ipv4.
+using resolve_hook_t = bool (*)(const std::string& host, in_addr& out);
+extern std::atomic<resolve_hook_t> resolve_hook;
 std::string error_string(int err);
 // Sends all bytes, waiting with poll up to timeout_ms of no progress. Returns false on error/timeout.
 bool send_all(socket_t s, const uint8_t* p, size_t n, int timeout_ms);

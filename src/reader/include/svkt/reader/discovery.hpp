@@ -1,8 +1,10 @@
 // SVKT reader: producer discovery (PROTOCOL 7) - multicast announcements + the local registry directory.
 //
 // A background thread listens for multicast announcements and rescans the registry directory periodically.
-// Entries are deduplicated by instance_id; local producers are reported with a loopback address.
-// Registry files of dead processes are deleted (only files named <16 hex digits>.ann are ever touched).
+// Entries are deduplicated by instance_id; a producer seen on loopback (registry, 127.x source) is reported with a
+// loopback address, any other with the source address of its announcements.
+// Registry files of dead processes are hidden, and deleted once they are a minute old and (POSIX) owned by this
+// process's effective user (only files named <16 hex digits>.ann are ever touched).
 #pragma once
 
 #include <svkt/protocol.hpp>
@@ -34,7 +36,7 @@ std::vector<uint8_t> encode_announcement(const Announcement& a);
 
 struct ProducerInfo {
     Announcement ann;
-    std::string address;  // IPv4 address to connect to (127.0.0.1 for local producers)
+    std::string address;  // IPv4 address to connect to (127.0.0.1 once seen on loopback, else the datagrams' source)
     bool local = false;   // same machine (registry, loopback source or matching clock domain)
     bool via_multicast = false;
     bool via_registry = false;
@@ -52,7 +54,9 @@ struct DiscoveryOptions {
     bool loopback_only = false;
     bool registry = true;
     std::string registry_dir;  // empty = <temp>/svkt-registry
-    bool prune_dead = true;    // delete registry files of processes that no longer exist
+    // Delete registry files of processes that no longer exist (pids as this process sees them: only this user's
+    // files, at least 60 s old; others are only left out).
+    bool prune_dead = true;
     int scan_interval_ms = 1000;
     int expire_ms = 5000;  // forget producers not seen for this long
 };
