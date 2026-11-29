@@ -277,7 +277,7 @@ svkt::export_chrome_json("run.json");               // Perfetto / chrome://traci
   (`SVKT_C_API_VERSION` is the header's, now 4). A `svkt_config` filled by hand is zeroed first
   (its last field, `reserved0`, must be 0); `svkt_init()` fails for a `struct_size` that does not
   reach `process_name`, 0 included.
-* **Process metrics** come for free: a library thread records the process's memory, CPU time,
+* **Process metrics** need no instrumentation: a library thread records the process's memory, CPU time,
   page faults, I/O and (per OS) handles or threads and context switches, plus the CPU and RAM
   use of the whole machine (`sys.machine.cpu %`, `sys.machine.mem.used MiB`), as `sys.*`
   counters every 100 ms, one per second of them for the long-term tier (`Config::metrics_interval_ms`, 0 = off;

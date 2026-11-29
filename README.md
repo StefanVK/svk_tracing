@@ -65,69 +65,100 @@ FetchContent_MakeAvailable(svkt)             # or add_subdirectory(path/to/svk_t
 target_link_libraries(app PRIVATE svkt::svkt)
 ```
 
-### Instrument a C++ application
-
-Condensed from [examples/quickstart.cpp](examples/quickstart.cpp), which is built and run by the
-tests (this block itself is not; `// ...` marks left-out lines):
+### First trace
 
 ```cpp
 #include <svkt/svkt.hpp>
 
-void camera() {
-    svkt::set_thread_name("camera");
-    for (uint32_t frame = 0; running(); ++frame) {
-        SVKT_FRAME("camera0");                                   // frame boundary
-        const uint64_t fid = svkt::new_flow_id();
-        SVKT_ZONE("acquire").args("frame", frame, "exposure_us", 800.0).flow_begin(fid);  // args; arrow starts here
-        {
-            SVKT_ZONE("sensor readout", svkt::Level::Detail);    // Detail: kept only in the short-term tier
-            // ...
-        }
-        // ... (hand frame and fid to a worker)
-        SVKT_PLOT("queue depth", static_cast<double>(queue_size()));  // counter track
-    }
-}
-
-void worker(Task t) {
-    SVKT_ZONE("process frame").flow_end(t.flow).args("frame", t.frame);  // arrow ends here
-    // ...
-    if (!t.ok) SVKT_ERROR("classify failed").args("frame", t.frame);    // an error instant, kept long-term
-}
-
 int main() {
-    svkt::Config cfg;
-    cfg.process_name = "inspection";           // listens on 127.0.0.1:47474: this machine only
-    if (!svkt::init(cfg)) return 1;
-    // ... (run camera and workers)
-    svkt::save("run.svkt");                    // everything retained, any time
-    svkt::export_chrome_json("run.json");      // Perfetto / chrome://tracing
+    svkt::init();                // start recording; a viewer on this machine can connect live
+    {
+        SVKT_ZONE("work");       // a zone: from here to the end of the scope
+        do_work();
+    }
+    svkt::save("run.svkt");      // then: svkt_viewer --open run.svkt
     svkt::shutdown();
 }
 ```
 
-A static zone costs no lock, no allocation and no system call. Levels, options, warnings,
-coroutines, async zones for commands and requests, the C API and the process metrics recorded for
-free: [docs/USER_GUIDE.md](docs/USER_GUIDE.md#instrument-a-c-application).
+### Usage
+
+One scheme at a time; the full API is in [docs/USER_GUIDE.md](docs/USER_GUIDE.md#instrument-a-c-application).
+
+**Zone with arguments** (shown in the viewer's Selection panel):
+
+```cpp
+SVKT_ZONE("decode").args("frame", frame, "bytes", size);
+```
+
+**Thread name** (otherwise the thread's track is labelled with a number):
+
+```cpp
+svkt::set_thread_name("camera");
+```
+
+**Counter** (a plot track):
+
+```cpp
+SVKT_PLOT("queue depth", static_cast<double>(queue.size()));
+```
+
+**Instant, message, error** (points on the timeline):
+
+```cpp
+SVKT_INSTANT("defect found");
+SVKT_MESSAGE(svkt::Level::Normal, "camera reconnected");
+SVKT_ERROR("classify failed");
+```
+
+**Flow** (an arrow from one zone to another, across threads or processes):
+
+```cpp
+const uint64_t id = svkt::new_flow_id();
+{
+    SVKT_ZONE("acquire").flow_begin(id);   // producer: the arrow starts here
+    queue.push({image, id});
+}
+
+// on another thread
+{
+    SVKT_ZONE("process").flow_end(item.id);   // consumer: the arrow ends here
+}
+```
+
+**Async zone** (a command or request that begins in one place and ends in another, perhaps on
+another thread; each gets a bar of its own in the group):
+
+```cpp
+struct Request { svkt::AsyncZone trace; /* ... */ };
+
+SVKT_ASYNC_BEGIN(req.trace, "Requests");   // when it arrives
+req.trace.end();                          // when it is done, on any thread
+```
+
+**Level** (what is kept how long: `Detail` only in the short-term history):
+
+```cpp
+SVKT_ZONE("sensor readout", svkt::Level::Detail);
+```
+
+Further in the user guide: C++20 coroutines, fibers, warnings, the C API, compile-time stripping,
+configuration, and the process metrics the library records without any instrumentation.
 
 ### Python
 
 ```python
-import sys; sys.path.insert(0, "python")        # or: pip install ./python
-import svkt
-svkt.init(process_name="inspection")            # TCP 127.0.0.1:47474.., listed by local viewers
+import svkt                      # pip install ./python, or put python/ on sys.path
+svkt.init()
 
-with svkt.zone("load_image", path=p) as z:      # kwargs become args
-    z.arg("bytes", len(img))
+with svkt.zone("work"):
+    do_work()
 
-@svkt.traced                                     # sync and async; each asyncio task = fiber track
-async def infer(img): ...
-
-svkt.plot("queue_depth", q.qsize())
 svkt.save("run.svkt")
 ```
 
-Python and C++ processes appear side by side on the same timeline. Details:
-[python/README.md](python/README.md).
+Python and C++ processes appear side by side on the same timeline. Everything else (decorators,
+asyncio tasks, counters, flows): [python/README.md](python/README.md).
 
 ### View, capture, convert
 
