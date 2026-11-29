@@ -242,6 +242,32 @@ The repository contains [CLAUDE.md](CLAUDE.md) and [.claude/skills/](.claude/ski
 instructions for AI coding assistants. They are also a compact summary of the project's build,
 test and review rules, and are worth reading for human contributors too.
 
+## Releasing
+
+A release is a tag `v<major>.<minor>.<patch>` on `master`, made by the maintainer. Pushing the tag
+runs [.github/workflows/pypi.yml](.github/workflows/pypi.yml): it checks the tag against the
+version numbers, builds the Python package and runs the Python tests against the installed wheel,
+uploads it to [PyPI](https://pypi.org/project/svkt/) once the maintainer approves the deployment,
+and creates a draft GitHub release. The C++ library, reader, CLI and viewer are released as the
+tagged source (the release's source archives); there are no binary packages.
+
+1. Version: the same number in `CMakeLists.txt` (`project(VERSION)`), `include/svkt/version.h`,
+   `python/svkt/_core.py` (`__version__`) and `python/pyproject.toml`; tests check that they
+   agree. In 0.x a change of the source API, the wire protocol or the file format raises the minor
+   version, anything else the patch version. PyPI takes each version only once, also after a
+   release is deleted: a broken release is followed by a new patch version, never by moving a tag.
+2. Commit, push `master` and wait for CI to pass on that commit.
+3. Tag and push the tag: `git tag -a v0.2.0 -m "SVKT 0.2.0"`, `git push origin v0.2.0`.
+4. In the workflow run (Actions), approve the `pypi` deployment ("Review deployments").
+5. Edit the draft release on GitHub (its notes are generated from the commits since the previous
+   tag): summarise the changes a user notices, mention protocol or file-format changes, publish.
+
+One-time setup: the repository's environment `pypi` (Settings,
+Environments) requires the maintainer as reviewer and allows only tags `v*`; the PyPI project's
+trusted publisher is owner `StefanVK`, repository `svk_tracing`, workflow `pypi.yml`, environment
+`pypi`. PyPI accepts uploads only from that workflow, so renaming the file or the environment needs
+the same change on pypi.org. Version 0.1.0 was uploaded by hand, before this workflow existed.
+
 ## Licence
 
 SVKT is under the MIT licence ([LICENSE](LICENSE)). By submitting a contribution you agree that it

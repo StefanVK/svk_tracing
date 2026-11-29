@@ -371,7 +371,7 @@ zone with a fixed 256-byte buffer in place; at most
 ### Python
 
 ```python
-import sys; sys.path.insert(0, "python")        # or: pip install ./python
+import sys; sys.path.insert(0, "python")        # or: pip install svkt (PyPI), pip install ./python
 import svkt
 svkt.init(process_name="inspection")            # TCP 127.0.0.1:47474.., listed by local viewers
 

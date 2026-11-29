@@ -10,6 +10,10 @@ wire format: [docs/PROTOCOL.md](https://github.com/StefanVK/svk_tracing/blob/mas
 component design: [docs/DESIGN.md](https://github.com/StefanVK/svk_tracing/blob/master/docs/DESIGN.md)
 section 5.
 
+Install: `pip install svkt`. The only official package is
+[pypi.org/project/svkt](https://pypi.org/project/svkt/), released from this repository's version
+tags (CONTRIBUTING.md, "Releasing").
+
 Version 0.1 (`svkt.__version__`, kept equal to the C++ library's version and
 checked by a test): the API, the wire protocol and the file format may change
 before 1.0. The flow functions (`flow_begin`, `flow_step`, `flow_end`) are

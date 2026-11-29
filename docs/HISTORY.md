@@ -559,6 +559,23 @@ pre-release review (section 1). Each fix commit was built and tested on Windows 
 Linux compilers, g++ 13 Debug, ASan + UBSan and the perf gates on the merged tree are the verification of the final
 tree (STATUS "State").
 
+### 2026-11-29: PyPI package and the release workflow
+
+- **PyPI:** the Python client is on PyPI as `svkt` 0.1.0, uploaded by hand with twine from e9d4174 (the files
+  were checked against that commit byte for byte, the wheel installed in a fresh venv and its `.svkt` save read by
+  `svkt info`), to hold the name before the repository is public.
+- **Release workflow** (`.github/workflows/pypi.yml`, CONTRIBUTING "Releasing"): a tag `vX.Y.Z` on master checks
+  the tag against `pyproject.toml` and `project(VERSION)`, builds the sdist and the wheel, runs `twine check
+  --strict` and the Python tests against the installed wheel, publishes with PyPI trusted publishing (environment
+  `pypi`, maintainer approval) and creates a draft GitHub release. Verified locally: the tag step with bash for a
+  correct tag, a wrong version, three malformed tags and a commit off master; the CMake pattern on CRLF and LF
+  copies; the 165 Python tests from the repository root against the installed 0.1.0 wheel (`import svkt` resolves
+  to site-packages). The jobs themselves run for the first time with the next release.
+- **`pyproject.toml`:** the licence as an SPDX expression (`license = "MIT"`, `license-files`) instead of the
+  table form and the licence classifier, which setuptools stops accepting on 2027-02-18; this needs setuptools
+  >= 77, which runs on Python >= 3.9, so building from source on Python 3.8 no longer works (the wheel still
+  installs there).
+
 ### 2026-11-29: clang-tidy (`.clang-tidy`, `tools/clang_tidy.py`, CI)
 
 - **Checks:** `bugprone-*`, `performance-*` and `misc-*` minus the left-out ones, plus about 25 named `modernize-`,
