@@ -338,11 +338,9 @@ full text of each as of 2026-11-23 is in HISTORY 3.
     3.9 are past end of life; raising the minimum later breaks users, lowering it never does. 3.8
     is tested: Windows 3.8.10, 148 tests OK (7 skipped), and CI now runs 3.8 and 3.12 on Linux and
     Windows (not yet run on hosted runners; Linux 3.8 not run locally). Also `flow_step(None)` /
-    `flow_end(None)` record nothing silently / `TypeError`. Tied to it: `pyproject.toml` declares
-    the licence as `license = { text = "MIT" }` plus the MIT classifier, which `setuptools>=61`
-    accepts. setuptools 77 and later (PEP 639) want `license = "MIT"` with
-    `license-files = ["LICENSE"]` and no licence classifier, and deprecate the current form; they
-    need Python >= 3.9 to run (not tried here: the local setuptools is 68.2.2). Switch when the build floor goes to `setuptools>=77`.
+    `flow_end(None)` record nothing silently / `TypeError`. Tied to it: since 2026-11-29
+    `pyproject.toml` needs `setuptools>=77` (licence as an SPDX expression, HISTORY), which runs on
+    Python >= 3.9: on 3.8 the published wheel installs, a build from source does not.
 19. **`init()` after `shutdown()`** applies only `min_level` / apply network and save fields, or warn.
 20. **RD-4:** when a stream-level change takes effect on the stream-local timeline (item 14).
 23. **`SVKT_ENABLED=0` macros name their arguments** in a discarded statement (nothing evaluated;
@@ -368,11 +366,6 @@ full text of each as of 2026-11-23 is in HISTORY 3.
     storing the view per entry is a small change).
 29. **CI:** master pushes are never cancelled; a failed attempt gets a `::warning::`; `--repeat
     until-pass:2` for every test / only for the wall-time-gate tests.
-31. **Flow interface:** names (`SVKT_FLOW_*` with an optional point name, `SVKT_NOTE_WAKE`), a
-    named `note_wake` in the C API, `svkt::coro::note_wake` next to the macro. A rework is planned;
-    until then the flow macros and C functions are marked provisional in `svkt.hpp` and
-    `svkt_c.h` (names may change before 1.0), and `coro.hpp` calls the `SVKT_NOTE_WAKE` name
-    provisional. Nothing renamed yet; the names are still open.
 32. **Process metrics** are on by default (decided); defaults not confirmed separately: 100 ms
     samples at Detail and 1 s at Important, the `sys.` prefix with the unit in the name, the header
     starts collapsed. Not done: Python metrics, the library's own counters as plots.
@@ -391,11 +384,6 @@ full text of each as of 2026-11-23 is in HISTORY 3.
     Linux shared object fails (`R_X86_64_TPOFF32 ... recompile with -fPIC`, g++ 11.4) unless the
     consumer sets `CMAKE_POSITION_INDEPENDENT_CODE=ON` / an `SVKT_PIC` option / PIC by default
     (general-dynamic TLS in the hot path: cost not measured).
-38. **Contributor notes in `CLAUDE.md` and `.claude/skills/`** (build, perf-gate, Docker,
-    sanitizer and soak recipes). `CONTRIBUTING.md` now has the build, test, Docker CI and
-    perf-gate commands and the change rules, and keeps `CLAUDE.md` and the skills as a summary
-    worth reading (2026-11-29, HISTORY). Left to confirm: keep them in the published tree / drop
-    them.
 39. **Size of `docs/HISTORY.md`** (~2700 lines of change log and evidence) / keep it whole /
     trim it to closing notes and measurements / move it out of the published tree.
 40. **Chrome export of strings over 4096 bytes:** the C++ in-process export

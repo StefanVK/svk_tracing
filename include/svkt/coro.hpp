@@ -660,7 +660,7 @@ using TracedPromise = BasicTracedPromise<Derived, SVKT_CORO_ON_>;
 // SVKT_NOTE_WAKE(fiber_or_handle, "post"): svkt::coro::note_wake() with a name for the point (a string literal)
 // instead of "wake": what the hand-over is, e.g. "post" where a coroutine is given to another scheduler. Viewers
 // show the name next to the point. Compiled out like the other macros (SVKT_ENABLED=0, SVKT_MIN_COMPILE_LEVEL above
-// Normal: the arguments are not evaluated). The macro's name is provisional.
+// Normal: the arguments are not evaluated).
 #if SVKT_ENABLED
 #define SVKT_NOTE_WAKE(target, name)                                   \
     do {                                                               \

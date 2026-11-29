@@ -571,6 +571,21 @@ pre-release review (section 1). Each fix commit was built and tested on Windows 
 Linux compilers, g++ 13 Debug, ASan + UBSan and the perf gates on the merged tree are the verification of the final
 tree (STATUS "State").
 
+### 2026-11-29: decisions 31 and 38 closed before publication
+
+- **Decision 31 (flow interface), closed:** the maintainer keeps the names (`SVKT_FLOW_BEGIN` / `STEP` / `END`
+  with an optional point name, `SVKT_NOTE_WAKE`, `svkt::coro::note_wake`; C `svkt_flow`, `svkt_zone_flow`,
+  `svkt_args_flow`, `SVKT_FLOW_PHASE_*`, `svkt_fiber_note_wake`; Python `flow_begin` / `flow_step` / `flow_end`),
+  no rework. The "provisional" notes are gone from `svkt.hpp`, `svkt_c.h`, `coro.hpp`, DESIGN, USER_GUIDE and
+  `python/README.md`; the flow interface is now under the same 0.x rule as the rest of the API.
+- **Decision 38 (contributor notes for coding assistants), closed:** `CLAUDE.md` and `.claude/skills/` stay in the
+  published tree (project rules, nothing personal; `CLAUDE.local.md` and now `.claude/settings.local.json` are
+  git-ignored). Because coding assistants follow them in every clone, `.github/CODEOWNERS` names the maintainer
+  for `CLAUDE.md`, `.claude/` and `.github/` (CONTRIBUTING "AI-assisted contributions"); it takes effect as a
+  required review once branch protection asks for code-owner reviews. `CLAUDE.md`: the build-dir rule
+  reworded.
+- STATUS decision 18 updated: the licence form is switched (`setuptools>=77`, entry "PyPI package and the release workflow").
+
 ### 2026-11-29: cppcheck in CI (`tools/cppcheck.py`)
 
 - Checks: cppcheck's `error`, `warning` and `portability` classes with `--library=googletest`, over the 97 own

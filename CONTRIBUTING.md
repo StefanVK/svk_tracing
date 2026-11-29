@@ -300,7 +300,9 @@ tested it as described above, and have the right to submit it under the project'
 
 The repository contains [CLAUDE.md](CLAUDE.md) and [.claude/skills/](.claude/skills/), which are
 instructions for AI coding assistants. They are also a compact summary of the project's build,
-test and review rules, and are worth reading for human contributors too.
+test and review rules, and are worth reading for human contributors too. Coding assistants follow
+these instructions in every clone, so a change to them, like one to `.github/` (workflows), needs
+the maintainer's review ([.github/CODEOWNERS](.github/CODEOWNERS)).
 
 ## Releasing
 

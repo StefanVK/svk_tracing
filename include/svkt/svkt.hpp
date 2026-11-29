@@ -2,9 +2,7 @@
 //
 // Design: docs/DESIGN.md section 1; wire/file format: docs/PROTOCOL.md. Version: <svkt/version.h>
 // (SVKT_VERSION, SVKT_VERSION_STRING). Version 0.x: the source API may still change between minor
-// versions. The standalone flow points (SVKT_FLOW_BEGIN / STEP / END; svkt_flow() in the C API) are
-// provisional: their names may change before 1.0. The wire and file formats are versioned separately
-// (PROTOCOL.md).
+// versions. The wire and file formats are versioned separately (PROTOCOL.md).
 //
 // Quick start
 //   svkt::init();                                                  // once, early in main()
@@ -1272,8 +1270,7 @@ struct Once {
 //   SVKT_MESSAGEF(options, fmt, ...)      log message, printf format (checked by g++ / clang)
 //   SVKT_PLOT("name", value[, options])   counter sample                   + .name(runtime_name)
 //   SVKT_FRAME("name")                    frame boundary (level Important)
-//   SVKT_FLOW_BEGIN(id[, "point name"]) / SVKT_FLOW_STEP / SVKT_FLOW_END   flow points (PROTOCOL 5.4;
-//                                         provisional: may be renamed before 1.0)
+//   SVKT_FLOW_BEGIN(id[, "point name"]) / SVKT_FLOW_STEP / SVKT_FLOW_END   flow points (PROTOCOL 5.4)
 //   SVKT_ASYNC_BEGIN(async_zone, "group"[, options])   begins an svkt::AsyncZone + chained calls
 //
 // Names are string literals (a static const char array also works): they belong to the site, cost nothing
@@ -1437,8 +1434,7 @@ struct Once {
 
 // The optional point name is a string literal (what happens here, e.g. "post" where a task is handed to
 // another scheduler): viewers show it next to the point; it costs nothing per event (it belongs to the
-// site). `"" __VA_ARGS__` is "" without one. Provisional (version 0.x): the names of these macros may change
-// before 1.0.
+// site). `"" __VA_ARGS__` is "" without one.
 #define SVKT_FLOW_IMPL_(name, phase, id)                               \
     do {                                                               \
         if constexpr (SVKT_LEVEL_ON_(::svkt::Level::Normal)) {         \

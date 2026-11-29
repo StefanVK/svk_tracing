@@ -9,4 +9,5 @@ __pycache__/
 python/build/
 build_*/
 CLAUDE.local.md
+.claude/settings.local.json
 .claude/worktrees/

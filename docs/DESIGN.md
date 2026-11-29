@@ -1241,8 +1241,8 @@ exports so they never stall streaming.
   `SVKT_NOTE_WAKE(fiber_or_handle, "post")` for `note_wake()` (a macro because the
   static location has to live at the call site; `note_wake(x, const SourceLoc&)` is
   what it calls). Cost per event: none beyond the flow point (the name is in the
-  static location; the wire gets one string per name and connection). The macro
-  names are provisional (STATUS, open decisions); the C API has no named `note_wake`
+  static location; the wire gets one string per name and connection). The C API has
+  no named `note_wake`
   (`svkt_flow` with a location of its own is named already), Python has `name=`.
 * **Coroutine sites** (`svkt_set_site(svkt::coro::Site)`): one promise type usually
   serves every coroutine function of an application (`Task<T>`), so a static

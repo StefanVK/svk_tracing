@@ -335,8 +335,7 @@ const uint64_t id = svkt::new_flow_id();
 `.flow_step(id)` adds a point in between. Across processes, pass the id in your own IPC message:
 `flow_begin` in one process and `flow_step` / `flow_end` in another become one arrow chain
 ([examples/multi_process.cpp](../examples/multi_process.cpp)). `SVKT_FLOW_BEGIN(id, "post")`,
-`SVKT_FLOW_STEP` and `SVKT_FLOW_END` record a named flow point in the innermost open zone; these
-names are provisional ([Status and stability](#status-and-stability)).
+`SVKT_FLOW_STEP` and `SVKT_FLOW_END` record a named flow point in the innermost open zone.
 
 In the viewer, the Selection panel counts a zone's *preceding* and *following* zones (as in
 Chrome's trace viewer: ancestors and incoming arrows, descendants and outgoing arrows,
@@ -394,8 +393,7 @@ Derive your promise from `svkt::coro::TracedPromise<P>` (and use the `svkt_*` ho
 with arrows from the zone that created it, from a `co_await` through the awaited coroutine's
 completion back to the resumption (the awaiter names the awaited coroutine with
 `svkt_awaited()`), and from the thread that woke it (`svkt::coro::note_wake`, or
-`SVKT_NOTE_WAKE(handle, "post")` to name that point yourself; the flow names are provisional, see
-[Status and stability](#status-and-stability)). With one promise type for many coroutine functions
+`SVKT_NOTE_WAKE(handle, "post")` to name that point yourself). With one promise type for many coroutine functions
 (`Task<T>`), `Task get_return_object(svkt::coro::Site site = {}) { svkt_set_site(site); ... }`
 names each coroutine after its function (a lambda as `fn::<lambda:LINE>` with g++ and clang; what
 each compiler reports is listed in coro.hpp). See [include/svkt/coro.hpp](../include/svkt/coro.hpp)
@@ -740,10 +738,6 @@ for the tracer lock ([python/README.md](../python/README.md), "How it works").
 * Version 0.1 (`<svkt/version.h>`, Python `svkt.__version__`). Until 1.0, the C++, C and Python
   APIs, the wire protocol and the `.svkt` file format may change between minor versions. The wire
   and file format carry their own version numbers ([PROTOCOL.md](PROTOCOL.md)).
-* The flow interface is provisional and its names may change before 1.0: `SVKT_FLOW_BEGIN` /
-  `SVKT_FLOW_STEP` / `SVKT_FLOW_END`, `SVKT_NOTE_WAKE`, in C `svkt_flow`, `svkt_zone_flow`,
-  `svkt_args_flow`, `SVKT_FLOW_PHASE_*` and `svkt_fiber_note_wake`, in Python `svkt.flow_begin` /
-  `flow_step` / `flow_end`.
 * Open items, known issues and open design decisions are kept in
   [STATUS.md](STATUS.md); [Known limitations](#known-limitations-and-roadmap) below
   summarises the ones a user may meet.

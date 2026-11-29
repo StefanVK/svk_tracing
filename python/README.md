@@ -16,8 +16,7 @@ tags (CONTRIBUTING.md, "Releasing").
 
 Version 0.1 (`svkt.__version__`, kept equal to the C++ library's version and
 checked by a test): the API, the wire protocol and the file format may change
-before 1.0. The flow functions (`flow_begin`, `flow_step`, `flow_end`) are
-provisional, like their C++ and C counterparts: their names may change.
+before 1.0.
 
 ```python
 import svkt

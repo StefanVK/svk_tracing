@@ -2,8 +2,7 @@
  *
  * Version 0.x (<svkt/version.h>: SVKT_VERSION, SVKT_VERSION_STRING): the API may still change between minor
  * versions; SVKT_C_API_VERSION changes with it, and svkt_c_api_version() tells a binding which version the
- * library it loaded implements. The flow functions (svkt_flow, svkt_zone_flow, svkt_args_flow,
- * SVKT_FLOW_PHASE_*) are provisional: their names may change before 1.0.
+ * library it loaded implements.
  *
  * Only a static library is built, and these declarations carry no export attribute, so ctypes / cffi /
  * P-Invoke cannot load them as they are. To use them from another language today, build your own shared

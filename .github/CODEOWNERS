@@ -1,0 +1,7 @@
+# Changes to these paths need the maintainer's review.
+# CLAUDE.md and .claude/ are instructions that AI coding agents follow in every clone, and the workflows run with
+# repository and PyPI permissions: review a change to them as strictly as code (CONTRIBUTING.md, "AI-assisted
+# contributions" and "Releasing").
+/CLAUDE.md          @StefanVK
+/.claude/           @StefanVK
+/.github/           @StefanVK
