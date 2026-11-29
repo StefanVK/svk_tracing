@@ -25,14 +25,14 @@ review. How it was checked (what is still open: [STATUS.md](STATUS.md), "State" 
 
 | round | commit | scope / notable criticals |
 |---|---|---|
-| 0 | d160cc9 | v1 implementation (client, reader + CLI, viewer, Python, integration tests) |
-| 1 | f4eadd2 | 45 confirmed defects fixed. Criticals: unbounded per-connection output buffer; Python self-drain stalling app threads 10-110 ms |
-| 2 | f7319c1 | 32 findings: sanitizer, fuzzing, concurrency audit, new-user review |
-| 3 | c440e48 | 43 findings: latency, Windows-native, viewer robustness. Criticals: `PoolMutex::lock()` parking = ms stalls on app threads; FLS index never freed (crash on DLL unload) |
-| 4 | 821682b | lock policy (bulk users never park), DLL-teardown use-after-free, hot path, soak findings |
-| 5 | 487615b | lock-free chunk hand-off, bounded self-recycle, polled service, fiber-metadata retention (FiberEnd), consumer and Python hardening. Cut short by the maintainer: adversarial verification and the 20-minute re-soak were not done (open item 1) |
-| 6 | 75a252e..1b7b4af | 58 findings in 7 areas (core switch 2, core lifecycle 6, reader / CLI 7, viewer 6, Python 5, API / examples 8, docs / CI / hygiene 24), a fix round, an adversarial re-review of the merged fixes (6 reviewers: 5 "ship after fixes", reader "ship") and a second fix round for every re-review finding |
-| pre-release review, 2026-11-29 | 5149476 (fixes 1db41bf..130177a) | the whole tree before publication, 14 component reviewers (core recording; fibers, coroutines and public API; streamer, server and network; snapshot, save and encoder; portability and UB; protocol parity; reader decoding and files; reader model and queries; reader network and ssh; CLI; viewer app; viewer timeline; viewer drawing; Python client), each finding checked by an independent verifier: 58 findings, 52 confirmed (1 refuted, 5 duplicates of confirmed ones), 14 major after verification (17 as reported). All 52 fixed except the failed-save half of one (decision 25) |
+| 0 | bc3d674 | v1 implementation (client, reader + CLI, viewer, Python, integration tests) |
+| 1 | 4ccd038 | 45 confirmed defects fixed. Criticals: unbounded per-connection output buffer; Python self-drain stalling app threads 10-110 ms |
+| 2 | 9f0c00f | 32 findings: sanitizer, fuzzing, concurrency audit, new-user review |
+| 3 | d33dd1b | 43 findings: latency, Windows-native, viewer robustness. Criticals: `PoolMutex::lock()` parking = ms stalls on app threads; FLS index never freed (crash on DLL unload) |
+| 4 | eee03ce | lock policy (bulk users never park), DLL-teardown use-after-free, hot path, soak findings |
+| 5 | 2b4a650 | lock-free chunk hand-off, bounded self-recycle, polled service, fiber-metadata retention (FiberEnd), consumer and Python hardening. Cut short by the maintainer: adversarial verification and the 20-minute re-soak were not done (open item 1) |
+| 6 | 14de577..81a8665 | 58 findings in 7 areas (core switch 2, core lifecycle 6, reader / CLI 7, viewer 6, Python 5, API / examples 8, docs / CI / hygiene 24), a fix round, an adversarial re-review of the merged fixes (6 reviewers: 5 "ship after fixes", reader "ship") and a second fix round for every re-review finding |
+| pre-release review, 2026-11-29 | 9848553 (fixes 95c6ba7..5c5e49c) | the whole tree before publication, 14 component reviewers (core recording; fibers, coroutines and public API; streamer, server and network; snapshot, save and encoder; portability and UB; protocol parity; reader decoding and files; reader model and queries; reader network and ssh; CLI; viewer app; viewer timeline; viewer drawing; Python client), each finding checked by an independent verifier: 58 findings, 52 confirmed (1 refuted, 5 duplicates of confirmed ones), 14 major after verification (17 as reported). All 52 fixed except the failed-save half of one (decision 25) |
 
 Round 6, notable findings: CONC-1 (library bug: the snapshot never aged writing-chunk copies, the
 root cause of most stress "silent holes"); CONC-2 (`reset_slow_path_stats()` underflow biased the
@@ -50,7 +50,7 @@ path of item 10); a loopback bind announced on the network from Python (CIO-R2, 
 macro rework broke chaining, `co_await` in disabled macros and braced names (API-R1 to R5). All
 are addressed in the second fix round.
 
-Pre-release review, notable findings (fixes: change log 2026-11-29, 1db41bf..130177a): an untracked Fiber (table
+Pre-release review, notable findings (fixes: change log 2026-11-29, 95c6ba7..5c5e49c): an untracked Fiber (table
 full) whose zone outlived it read and wrote freed memory; `TracedPromise` left the innermost fiber frame, not its
 own, after a rethrown exception; an empty `bind_address` listened on every interface (C++ and Python); a 160 KB file
 made the reader commit ~32 GiB of id tables, many zones at one timestamp, unbounded streams per source and the
@@ -63,7 +63,7 @@ the tier test during the round was a test accounting race (change log).
 ## 2. Verification of the round-6 tree (2026-11-20)
 
 Final tree = the working tree after both fix rounds (79 files), committed unchanged as
-75a252e..1b7b4af on 2026-11-20:
+14de577..81a8665 on 2026-11-20:
 
 * Windows 11, MSVC 19.52 (VS 2026), Release, full tree in `build/vs2026`: 0 warnings outside
   `_deps`; ctest 26/26 (serial); Python 3.11: 117 tests OK (5 skipped). clang-format 22 reports
@@ -86,7 +86,7 @@ Final tree = the working tree after both fix rounds (79 files), committed unchan
   one TSan failure of that tree (`slow consumer: Dropped with exact accounting`, 4 of 4) was
   caused by the non-parking attach and passed 3 of 3 under TSan with the second-round core
   patch. **Not rerun on the final tree:** the full TSan / ASan suites.
-* Hosted GitHub Actions on 1b7b4af (2026-11-20): Windows (MSVC) and Linux (g++, Ninja) passed,
+* Hosted GitHub Actions on 81a8665 (2026-11-20): Windows (MSVC) and Linux (g++, Ninja) passed,
   no test annotated as needing a rerun.
 * Not verified at all: the soak (`tests/soak` compile-checked only), VS 2022, the viewer changes by
   hand (headless tests and screenshots only), `svkt_stress` on Windows with the final merged
@@ -110,7 +110,7 @@ of each item that is still open; the evidence and the history of each item are h
    `build/r5-verify-concurrency`, which may be deleted, see decision 22): 0 ThreadSanitizer
    warnings, 0 ASan/UBSan reports in the library, the only LSan report is the harness' own
    vector in `pure_writer` (`stress.cpp`); the silent-hole check of item 10 failed in both (TSan
-   1 hole, ASan about 13.6k). 2026-11-23 on ab0c5c3 (change log): TSan full ctest and 300 s stress 0
+   1 hole, ASan about 13.6k). 2026-11-23 on 5f9f44c (change log): TSan full ctest and 300 s stress 0
    warnings; the 30-minute Windows contention soak (4 CPUs + 4 hogs): drops 0, no stall attributed to
    svkt, handles / threads flat, zones / nesting / Dropped accounting clean; its flows were judged with a
    validator rule found too lax afterwards (change log). Still not done: the
@@ -153,7 +153,7 @@ of each item that is still open; the evidence and the history of each item are h
    mid-demotion or with a younger tier's dropped chunk, DESIGN 1.8 residual 5); cross-thread
    fiber destruction has a small skew residual (0% idle, ~1.3% under heavy WSL contention). The
    fibermeta CI flake (`same_thread_orphans` 1-2 per run on the hosted Windows runner) was
-   fixed in d95554b by relaxing the test's accounting after overload losses: a test change, not
+   fixed in c14bf58 by relaxing the test's accounting after overload losses: a test change, not
    a library change. closed 2026-11-20: a static `Fiber` destroyed at DLL detach no longer
    takes `PoolMutex::lock()` (`~Fiber` attaches without ever parking, counts `fiber_meta_lost`),
    covered by a `test_pool` test; a real DLL-detach scenario with a killed lock holder is still
@@ -255,7 +255,7 @@ of each item that is still open; the evidence and the history of each item are h
     `.svkt` under `tests/` would be dropped by `.dockerignore` (add `!tests/**/fixtures/*.svkt`);
     `.vscode/` is not in `.gitignore` on purpose.
 19. **Not verified on the final tree** (see "Verification of the final tree" for what ran):
-    the full ASan suite after the second fix round (TSan: done 2026-11-23 on ab0c5c3, 0 warnings;
+    the full ASan suite after the second fix round (TSan: done 2026-11-23 on 5f9f44c, 0 warnings;
     the 30-minute Windows soak passed 2026-11-23), and by hand in the
     viewer:
     clicking a name in the related list, Z / toolbar / View menu with follow live in a live
@@ -499,7 +499,7 @@ p99.99 0.89 us (Windows). The old-vs-new comparison with A/A controls is in the 
 
 Sanitizers:
 
-* End of round 5 (2026-11-15, uncommitted tree on top of 821682b): TSan (g++-12 + gcc-12, full
+* End of round 5 (2026-11-15, uncommitted tree on top of eee03ce): TSan (g++-12 + gcc-12, full
   ctest) 24/24, 0 reports; ASan + UBSan (full ctest, `LIBGL_ALWAYS_SOFTWARE=1`) 24/24, 0 reports.
   300 s TSan stress of the free stack and closed list (~1.03e9 pop/push operations): 0 warnings.
   The two 16-minute runs: open item 1.
@@ -519,7 +519,7 @@ Stress harness `svkt_stress` (extreme overload by default: 100-chunk pool, all w
 speed, 5-10M lost demotions), "silent holes" (open item 10):
 
 * End of round 5: Windows `--seconds=10 --hook` 104-515 holes per run; WSL `--seconds=20`
-  1026-1619; round-5 verifier 40-s runs 71-551 holes at HEAD (821682b) vs 72-764 with the round-5
+  1026-1619; round-5 verifier 40-s runs 71-551 holes at HEAD (eee03ce) vs 72-764 with the round-5
   tree (same failures, not a round-5 regression); with a realistic pool (772 chunks) one run was
   clean and one had 57 holes.
 * Round 6: Windows `--seconds=10 --hook`, snapshot fix step (a): holes=0 in 3 of 3 runs; final
@@ -545,7 +545,7 @@ log).
 ## 5. Hosted CI timing history
 
 Timing (private repo: 2-core runners): before 2026-11-22 a run took 12-13 min (Windows build
-8.5-9 min with the VS generator, ctest ~3 min serial on every job); run 45025373129 (373976b,
+8.5-9 min with the VS generator, ctest ~3 min serial on every job); run 45025373129 (0301158,
 faster stress tests, still serial, no cache) 9.3 min, Windows ctest 165 s of which 81 s
 `svkt_client_fibermeta_tests`: its "concurrent SVKT_FIBER_ZONE" case spun three threads in
 lockstep without yielding (175 s pinned to 2 cores locally, 0.3 s since it yields after 4096
@@ -556,12 +556,12 @@ ctest and the yielding fibermeta case (branch `gh-ci-speed`, 2026-11-22): cold c
 cores; Linux builds 209-319 s; ctest 54-64 s per job); warm cache, run 45030276323, **2.0 min**
 (114 / 114 ccache hits in every job, builds 3-12 s, ctest 51-57 s, no test rerun).
 History: run 44187652950 (2026-11-17) failed on Windows in the reader backpressure test
-(`test_connection.cpp:309`, fixed in 0f2bccc) and in `viewer_selftest` (excluded since);
+(`test_connection.cpp:309`, fixed in 13b3e14) and in `viewer_selftest` (excluded since);
 fibermeta (`test_fibermeta.cpp:652`) failed its first attempt in runs 44254716270 and
 44376723083 (green only through the rerun) and twice in 44384909165 (2026-11-18), fixed by
-d95554b; the test takes 82-124 s on the hosted Windows runner (the slowest); two master runs
+c14bf58; the test takes 82-124 s on the hosted Windows runner (the slowest); two master runs
 were cancelled by quick follow-up pushes (fixed in the uncommitted `ci.yml`: cancel only on pull
-requests); since d95554b every run is green (7 green Linux runs in a row at ac11088).
+requests); since c14bf58 every run is green (7 green Linux runs in a row at 26fdaca).
 
 ## 6. Change log, newest first
 
@@ -621,7 +621,7 @@ tree (STATUS "State").
 
 ### 2026-11-29: PyPI package and the release workflow
 
-- **PyPI:** the Python client is on PyPI as `svkt` 0.1.0, uploaded by hand with twine from e9d4174 (the files
+- **PyPI:** the Python client is on PyPI as `svkt` 0.1.0, uploaded by hand with twine from 7cb4d5c (the files
   were checked against that commit byte for byte, the wheel installed in a fresh venv and its `.svkt` save read by
   `svkt info`), to hold the name before the repository is public.
 - **Release workflow** (`.github/workflows/pypi.yml`, CONTRIBUTING "Releasing"): a tag `vX.Y.Z` on master checks
@@ -1189,7 +1189,7 @@ RelWithDebInfo): no sanitizer report; 30 of 31 tests passed. The failure was a w
 overview's 100-step walk took 1.13 s under the sanitizers against ~12 ms in Release; its guards now allow 20x under
 a sanitizer (`test_severity.cpp`). In this mode g++ 13 reports `-Warray-bounds` false positives inside
 `stl_algobase.h` under the instrumentation: they are not fatal there, the plain builds stay the warning check
-(5149476). Not run: clang 18 in this mode.
+(9848553). Not run: clang 18 in this mode.
 
 ### 2026-11-29: licence and repository files for publishing
 
@@ -1613,9 +1613,9 @@ collapses them all, each keeping its own track. DESIGN 4 "Thread groups".
 - `SynthOptions::pool_names` (on for `--synth`): the worker threads share the name "worker"; screenshot option
   `--collapse-group NAME`. Test: "threads of one name are grouped under a header that collapses them all".
 
-### 2026-11-24: end-of-day review of the day's commits (b4a97ed..373344c)
+### 2026-11-24: end-of-day review of the day's commits (af3610c..6b7d910)
 
-Requested: review the day's commits and rework what needs it. Read: the net source diff since 632604d
+Requested: review the day's commits and rework what needs it. Read: the net source diff since f1e5a41
 (client 1490, reader 1430, viewer 730 lines) and the surrounding code where a change depended on it; the test diff
 only for timing-dependent checks. No correctness defect found and nothing to rework. Checked in particular: the
 recovery walk's FIFO order (`close_seq` is assigned on every FIFO push, moved-whole chunks included), sources
@@ -1628,7 +1628,7 @@ with a standing view (the idle loop draws every 0.25 s).
   not reclaimed (`compact_flows()` rebuilds it); the usage sketch in `reader.hpp` points at the stream's eviction
   horizons; the `load_gen` example's comment (11 zones per tree, the flow ends in the same tree) and its missing
   `<algorithm>`; `src/client/clock.cpp` formatted; the three seq masks written as a literal use `rec::kSeqMask`.
-- Verification of 373344c, which STATUS listed as not run: Docker g++ 13, g++ 14 and clang 18, one at a time with
+- Verification of 6b7d910, which STATUS listed as not run: Docker g++ 13, g++ 14 and clang 18, one at a time with
   `-e JOBS=4` (8.6 GB free), each warning-clean, ctest 29/29, Python 148 tests; Windows MSVC ctest 30/30
   (`-LE perf`), the 17 changed sources rebuilt without a warning. With the corrections: Docker g++ 13 the same,
   Windows client build and tests 20/20.
@@ -1808,10 +1808,10 @@ the fix went through two independent re-reviews (the first found F1 / F2 below, 
 
 ### 2026-11-24: reader load and range statistics back to round-5 speed or better (item 22 closed)
 
-Found by the benchmark re-measurement (entry below): on one 10 M-zone file from 487615b's `svkt gen`, HEAD loaded
-21% slower and computed range statistics 24-32% slower than 487615b. Bisect (interleaved A/X pairs pinned to CPUs
-8-11, X/A median ratios): load stepped at 52ef093 (exact clock mapping; a7cc33e before it 1.02-1.03, 52ef093 1.17),
-range statistics at 6ecdae2 (duration histograms; 8649623 before it 1.00 / 0.95, 6ecdae2 1.26 / 1.39).
+Found by the benchmark re-measurement (entry below): on one 10 M-zone file from 2b4a650's `svkt gen`, HEAD loaded
+21% slower and computed range statistics 24-32% slower than 2b4a650. Bisect (interleaved A/X pairs pinned to CPUs
+8-11, X/A median ratios): load stepped at 2ac8924 (exact clock mapping; 1df1587 before it 1.02-1.03, 2ac8924 1.17),
+range statistics at dee1408 (duration histograms; e3cc4fa before it 1.00 / 0.95, dee1408 1.26 / 1.39).
 - Load: `ClockMap::to_ns` (2 calls per zone) paid `std::floor`, a base range check and `sat_add` per call in
   `base_plus` (a counting build: 20.25 M calls; `BlockSeries::equal_tol`, the other suspect, 0 calls). Now the
   cached segment precomputes its integer base and headroom and `to_ns` inlines the common case (delta >= 0 inside
@@ -1821,7 +1821,7 @@ range statistics at 6ecdae2 (duration histograms; 8649623 before it 1.00 / 0.95,
   and a `std::string` for fiber slices. `range_statistics` now keys accumulators by the raw name reference (an
   open-addressing table of indices), resolves the text once per key at the end and merges by text as before;
   `DurationHistogram::add` uses a branch-free `bucket_of` (`bit_width`) and one bounds compare.
-- Result (5 interleaved pairs, two series, busy machine): load 1.001 / 1.013 of 487615b, range statistics 0.675 /
+- Result (5 interleaved pairs, two series, busy machine): load 1.001 / 1.013 of 2b4a650, range statistics 0.675 /
   0.678 (full) and 0.858 / 0.852 (1%); model +1% (unchanged by this). Tests: `test_model` "range statistics equal a
   per-zone computation by name text" (120+ keys, shared texts, fiber slices, clipped and contained-only),
   `test_clock_lod` "the cached segment's inline path at its limits"; reader tests and the CLI smoke test pass,
@@ -1864,10 +1864,10 @@ g++ 11.4; 3+ runs each, min / median / max; raw logs were in the job's scratch d
   tp5 drop rate 0-0.00008% (was 0.009%), self-recycles bimodal over 6 runs (4 runs 0-99 per 24 reps, 2 runs
   23.6 K / 36.8 K, cause unknown; item 3); fm_cost TracedPromise 264-266 ns.
 - `svkt_switch_latency --hold-ms 50 --hogs 4 --cpus 4` on Windows: max 37-59 ms, 317-351 events > 1 ms per 20 s,
-  against the round-5 baseline of 0.7-5 ms / <= 2. An interleaved A/B with the round-5 commit 487615b (4 runs
+  against the round-5 baseline of 0.7-5 ms / <= 2. An interleaved A/B with the round-5 commit 2b4a650 (4 runs
   each, `--oncpu` 3 each) showed the same in both builds, worst on-CPU 56-59 us: machine / OS state, not the
   library. Docker: max 8-19 ms.
-- Same A/B, reader: `svkt info --bench` on one 10 M-zone file from 487615b's `svkt gen`: load 1.089 -> 1.320 s
+- Same A/B, reader: `svkt info --bench` on one 10 M-zone file from 2b4a650's `svkt gen`: load 1.089 -> 1.320 s
   (+21%), range statistics 164 -> 204 ms (+24%) and 2.01 -> 2.66 ms over 1% (+32%), spread 1-2%: a regression
   (item 22). The README viewer / reader table is still the round-5 one.
 - No harness measures a burst after a long idle period (item 3).
@@ -1918,7 +1918,7 @@ discovery busy case checks that `heartbeat_timeouts` / `connections_replaced` di
 
 ### 2026-11-23: full 30-minute contention soak (judged with the validator rule replaced above)
 
-Windows, `driver.py --minutes 30` on 67f4ff6 + the then-validator change, CPUs 0-3 with 4 busy-loop hogs,
+Windows, `driver.py --minutes 30` on 4dfaeed + the then-validator change, CPUs 0-3 with 4 busy-loop hogs,
 machine otherwise idle (no WSL / Docker work):
 
 - Ran 1838 s, 11 captures (2 killed by the driver on purpose), save requests, misbehaving consumers, level
@@ -1939,9 +1939,9 @@ machine otherwise idle (no WSL / Docker work):
   file 99.95%), mismatched 0, TrackEnd for 100% of 555834 dead fibers, alive-but-ended 0, `fiber_meta_lost`
   0, dropped 0.
 
-### 2026-11-23: soak and TSan runs on ab0c5c3; harness and test fixes from them
+### 2026-11-23: soak and TSan runs on 5f9f44c; harness and test fixes from them
 
-Runs on a `git archive` snapshot of ab0c5c3 (the chainable macros merged with several consumers per
+Runs on a `git archive` snapshot of 5f9f44c (the chainable macros merged with several consumers per
 producer). No library change.
 
 - TSan (WSL, g++-12, full tree, `setarch x86_64 -R`): ctest 31 of 32, 0 `WARNING: ThreadSanitizer`, 12
@@ -3079,7 +3079,7 @@ waker arrows.
   `headless UI: the names that change the timeline when toggled`. Verified on Windows (viewer
   tests, screenshots); not checked by hand with mouse interaction or on Linux.
 
-### 2026-11-20: review round 6, fix rounds 1 and 2 (committed as 75a252e..1b7b4af)
+### 2026-11-20: review round 6, fix rounds 1 and 2 (committed as 14de577..81a8665)
 
 First fix round (merged, verified on Windows and partly on Linux, see section 5):
 
@@ -3177,11 +3177,11 @@ Second fix round (every re-review finding; patches applied after the first merge
 * Viewer: tooltips for the toolbar, menus, status bar, Settings, bottom panels, Selection rows
   and buttons, flows, Statistics / Find / Messages, the Log, the Sources panel (discovery,
   address field with a `host:port` hint, live session) and the file dialog; existing control
-  tooltips use `SetItemTooltip` and were checked against the code (ac11088, DESIGN 4
+  tooltips use `SetItemTooltip` and were checked against the code (26fdaca, DESIGN 4
   "Tooltips"). Docker Linux CI was OK (25/25) for it.
-* Viewer: related zone buttons at the top of the Selection panel (2a99369), the Selection panel
-  adapts to its width with a draggable divider (99b3768).
-* d95554b / PR #3: fibermeta test accounting excuses same-thread orphans after overload losses
+* Viewer: related zone buttons at the top of the Selection panel (40cfccc), the Selection panel
+  adapts to its width with a draggable divider (f4e4c78).
+* c14bf58 / PR #3: fibermeta test accounting excuses same-thread orphans after overload losses
   (open item 7).
 
 ### 2026-11-18
@@ -3189,9 +3189,9 @@ Second fix round (every re-review finding; patches applied after the first merge
 * Viewer: every zoom to zone (Selection panel, context menu, double-click, Find) also scrolls
   the zone's row into view; a reveal from a panel scrolls to the zone's row; a fully visible row
   never scrolls; the frame that finishes a reveal forces a layout rebuild (with hide idle tracks
-  and a layout > 1 ms the reveal could miss the zone) (2cddb05, d5f7bbe, DESIGN 4 "Reveal").
-* Viewer: smaller, animated mouse wheel zoom (15cce8c); Find results sort by begin or duration
-  (3d45ea3) and search as you type with a 200 ms debounce (fb8c031); PR #2 merged (coroutines
+  and a layout > 1 ms the reveal could miss the zone) (4562803, d170558, DESIGN 4 "Reveal").
+* Viewer: smaller, animated mouse wheel zoom (ba4f08a); Find results sort by begin or duration
+  (9703f08) and search as you type with a 200 ms debounce (edd594b); PR #2 merged (coroutines
   example fix).
 
 ### 2026-11-17
@@ -3207,9 +3207,9 @@ Second fix round (every re-review finding; patches applied after the first merge
   `ClockMap::realtime_offset_at`, `Stream::wall_clock_ns`, `svkt/reader/wall_clock.hpp`;
   Selection row, ruler hover, local / UTC ruler axis, `svkt info` prints the span); W/S zoom
   around the cursor and wheel zoom on the ruler; flow arrows never bend back in time.
-* CI: GitHub Actions added (535a251), reader backpressure test fixed and `viewer_selftest`
-  excluded on Windows (0f2bccc), PR #1.
-* Coroutines example fix (d79fb21): the legacy connection steps scheduled the next step while
+* CI: GitHub Actions added (2030875), reader backpressure test fixed and `viewer_selftest`
+  excluded on Windows (13b3e14), PR #1.
+* Coroutines example fix (b4a3d70): the legacy connection steps scheduled the next step while
   still inside their `FiberScope`; a preemption longer than the step delay let another pool
   thread start the next step while the first still owned the fiber (`fiber_enter` refused, the
   step recorded on the thread track, and its `note_wake()` replaced the pending flow id). Every
@@ -3230,7 +3230,7 @@ Second fix round (every re-review finding; patches applied after the first merge
   `fiber_group_key` in `viewer/src/format.cpp`), a header row with an alive-count strip, expanded
   groups packed into as many rows as needed; setting "expand fiber groups up to N alive"
   (default 4). Asked for after a burst of 270 concurrent coroutines was unreadable.
-* Linux container CI passes (2171fc3); fault-injection test fixed for Python 3.12 (see 11-15).
+* Linux container CI passes (8c31ce3); fault-injection test fixed for Python 3.12 (see 11-15).
 
 ### 2026-11-15
 

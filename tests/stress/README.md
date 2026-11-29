@@ -74,7 +74,7 @@ stated; the round-5 lines below were measured with the CONC-2 bias):
   mixed + 4 fiber workers, 100-chunk pool): 0 TSan warnings, 0 ASan / UBSan reports in the
   library (one LSan report in the harness' `pure_writer`); the silent-hole check failed in both
   (TSan 1 hole, ASan ~13.6k: STATUS item 10, before the round-6 snapshot fixes).
-* 2026-11-23 on ab0c5c3 (WSL, TSan g++-12): full ctest 0 warnings; `svkt_stress --seconds=300`
+* 2026-11-23 on 5f9f44c (WSL, TSan g++-12): full ctest 0 warnings; `svkt_stress --seconds=300`
   on 4 CPUs `fails=0`, holes 0, 0 warnings.
 * Hot path, pinned, static zone: MSVC 21.2-21.9 ns, g++-11 and g++-12 20.8-21.3 ns;
   named + 2 args MSVC 42-43 ns, g++-12 34-35 ns, g++-11 34 ns (needs `-fno-tree-slp-vectorize`,
@@ -98,7 +98,7 @@ stated; the round-5 lines below were measured with the CONC-2 bias):
   HEAD (round 4) max event 63.7 ms, 74 events > 1 ms; round 5 max 0.7-5 ms, <= 2 events
   > 1 ms, on-CPU time of the worst event 11 us (the rest is OS preemption), at the price of
   ~16% accounted drops while the holder holds the lock and the free stack is empty.
-  Not reproducible on this machine any more: on 2026-11-24 the round-5 commit (487615b) and
+  Not reproducible on this machine any more: on 2026-11-24 the round-5 commit (2b4a650) and
   HEAD, interleaved 4 runs each on Windows, both gave max 37-59 ms and 317-351 events > 1 ms per
   20 s (drops 14.4-14.9%); with `--oncpu` the worst on-CPU time of any event > 1 ms was 56-59 us
   in every run of both, so the outliers are preemption by the hogs (OS / machine state), not the

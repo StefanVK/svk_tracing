@@ -81,11 +81,11 @@ directory: it writes `<prefix>.truth`, `<prefix>.saves`, `<prefix>_s1.svkt`) the
 
 ## Baselines (12-thread desktop; details in the change log of docs/HISTORY.md)
 
-* 2026-11-23, `driver.py --minutes 30` on 67f4ff6 (Windows, CPUs 0-3 + 4 hogs, machine otherwise
+* 2026-11-23, `driver.py --minutes 30` on 4dfaeed (Windows, CPUs 0-3 + 4 hogs, machine otherwise
   idle): 1838 s, 11 captures; drops 0, self-recycles 29, max chunk switch 366 us; 11 outliers
   > 1 ms among the timed app calls (frame max 18.1 ms), all off-CPU preemption, none attributed
   to svkt; handles 113-114, 26 threads; RSS 102 MB -> 196-220 MB once the pool had filled
-  (~10 min), flat after that. Its flows were judged by a validator rule replaced since (632604d,
+  (~10 min), flat after that. Its flows were judged by a validator rule replaced since (f1e5a41,
   FIFO frontiers): STATUS item 1.
 * 2026-11-23, `fm_soak` 60 s, same setup: 2917 fibers/s, named 99.981% (worst file 99.95%),
   mismatched 0, TrackEnd for 100% of 555834 dead fibers, `fiber_meta_lost` 0, dropped 0.

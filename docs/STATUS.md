@@ -21,7 +21,7 @@ here and keeps its number, and its closing note goes into the HISTORY change log
   20 closed), `<svkt/version.h>` and a forward-compatible C `svkt_stats`, zone macros that reject an
   unbraced `if`, load-sensitive tests made deterministic or moved behind the perf gate, CLI output
   without control bytes, doctest pinned by hash, the build leaving an embedding project's settings
-  alone, and new CI jobs. Hosted CI last ran on ab0c5c3 (2026-11-22): green; the new CI jobs have
+  alone, and new CI jobs. Hosted CI last ran on 5f9f44c (2026-11-22): green; the new CI jobs have
   not run on hosted runners yet.
 * Each change of 2026-11-28 / 29, the review fixes included, was built and tested on Windows (MSVC
   19.52, Release) on its own; what each one did not run is listed in its HISTORY entry.
@@ -41,7 +41,7 @@ here and keeps its number, and its closing note goes into the HISTORY change log
   "clang-tidy"): 0 findings with clang-tidy 18 (CI) and 22 (Visual Studio 2026). CI checks only the
   Linux side; code under `#ifdef _WIN32` is not covered.
 
-* Checks of the 2026-11-29 tree (9141be5, branch `oss-prep`, verified): Windows MSVC 19.52 full
+* Checks of the 2026-11-29 tree (c21c663, branch `oss-prep`, verified): Windows MSVC 19.52 full
   build warning-clean outside `_deps`, ctest 33/33 and perf gates 5/5 (serial; the machine had the
   usual desktop load, no builds); Docker g++ 13, g++ 14 and clang 18 each warning-clean, ctest
   32/32; g++ 13 Debug (`BUILD_TYPE=Debug`) warning-clean, ctest 32/32; ASan + UBSan with g++ 13
@@ -50,21 +50,21 @@ here and keeps its number, and its closing note goes into the HISTORY change log
   change after the first Linux runs was rerun in the g++ 14, Debug and ASan runs. **Not run:** TSan,
   the soak (item 1), `svkt_stress`, hosted CI (needs a push), MSVC 19.38, the perf gates on Linux.
 
-* Last complete check before that, the 2026-11-24 tree (373344c plus the review corrections,
+* Last complete check before that, the 2026-11-24 tree (6b7d910 plus the review corrections,
   HISTORY): Windows MSVC full build, changed sources warning-clean, ctest 30/30; Docker g++ 13,
-  g++ 14 and clang 18 each warning-clean, ctest 29/29, Python 148 tests. On 7f143a2: perf gates
+  g++ 14 and clang 18 each warning-clean, ctest 29/29, Python 148 tests. On c286a54: perf gates
   4/4, tier tests 20x, `svkt_stress --hook` 10 runs 0 holes.
-* Earlier: TSan full ctest and 300 s `svkt_stress` on ab0c5c3, 0 warnings (WSL, 2026-11-23);
-  30-minute Windows contention soak on 67f4ff6, drops 0, no stall attributed to svkt (its flows
+* Earlier: TSan full ctest and 300 s `svkt_stress` on 5f9f44c, 0 warnings (WSL, 2026-11-23);
+  30-minute Windows contention soak on 4dfaeed, drops 0, no stall attributed to svkt (its flows
   were judged by a validator rule replaced since, item 1); ASan + UBSan (g++ 13, RelWithDebInfo)
-  on 5149476, the tree before the review fixes (2026-11-29): no sanitizer report, 30 of 31 tests
+  on 9848553, the tree before the review fixes (2026-11-29): no sanitizer report, 30 of 31 tests
   passed, the failure a wall-time hang guard (scaled for sanitizer builds since).
 * Closed items (notes in HISTORY): 2, 6, 11, 13, 15, 16, 18, 20, 21, 22. Done decisions: 21, 34.
 
 ## 1. Open items
 
 1. **Concurrency verification leftovers.** Not done: a contention soak on Linux, a rerun of the
-   30-minute Windows soak judged by the FIFO validator (632604d; the 2026-11-23 run was judged by
+   30-minute Windows soak judged by the FIFO validator (f1e5a41; the 2026-11-23 run was judged by
    the lax rule it replaced), and TSan / the soak on the 2026-11-24 streamer and snapshot changes
    and on the seq floor (item 26; ASan + UBSan ran on them, State). Done: round-6 adversarial read of the chunk pool,
    recording path and attach / exit; 2026-11-24 adversarial review of `streamer.cpp` (defects fixed, HISTORY) and of the
