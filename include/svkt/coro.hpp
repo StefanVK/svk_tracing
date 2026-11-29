@@ -43,8 +43,8 @@
 //    it instead of a defaulted std::source_location::current() argument, which g++ 13 rejects at
 //    -O0 ("taking address of an immediate function", GCC PR 110855).
 //    The fiber track and the lifetime zone are then named with the short function name
-//    ("Net::Gateway::fetch": svkt::short_function_name in <svkt/func_name.hpp>, the function the
-//    viewer shortens fiber names with), and the lifetime zone carries the full
+//    ("Net::Gateway::fetch", shortened the same way as the viewer shortens fiber names), and the
+//    lifetime zone carries the full
 //    signature and, where the compiler reports them, file and line. The zone has the whole name;
 //    the fiber track its first 47 bytes (the viewer shows and groups by the zone's name then).
 //    A lambda coroutine is named after the function around it and its line, "fn::<lambda:31>",

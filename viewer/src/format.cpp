@@ -92,7 +92,7 @@ std::string format_axis_time(int64_t rel_ns, int64_t step_ns) {
     out += buf;
     if (digits > 0) {
         for (int i = digits; i < 9; ++i) frac /= 10;
-        char fb[16];
+        char fb[24];  // frac < 10^9; sized for any 64-bit value (g++ at -O0 cannot see the range)
         std::snprintf(fb, sizeof(fb), "%0*llu", digits, static_cast<unsigned long long>(frac));
         out += '.';
         // Digit groups only for long fractions ("12.345 678 901 s"); short ones stay compact ("0.2065 s").
