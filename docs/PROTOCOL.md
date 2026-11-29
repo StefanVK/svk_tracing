@@ -456,7 +456,11 @@ container) keeps that address.
 Each producer writes the same announcement bytes to
 `<temp>/svkt-registry/<instance_id as 16 hex digits>.ann` (Windows `%TEMP%`, Linux
 literally `/tmp`, ignoring `TMPDIR`, so producers and consumers with different environments meet; a producer creating the directory makes it world-writable with the sticky bit) at startup, rewrites it when its port/busy state changes, and deletes it
-on clean exit. Consumers list the directory and connect to 127.0.0.1:port. They
+on clean exit. Consumers list the directory and connect to 127.0.0.1:port, so a
+producer writes the file only when it listens there: on 0.0.0.0 or 127.0.0.1 (in
+the Python client also on a dual-stack `::`). One bound to another address writes
+none: bound to one interface's address it is found by multicast only (7.1); bound
+to another loopback address (such as 127.0.0.2) it is not discovered. They
 leave out files whose pid is not alive, and delete such a file only when it is
 their own user's and at least 60 s old: the pid is the producer's in its own PID
 namespace, so a consumer in another one (a container sharing the directory) sees

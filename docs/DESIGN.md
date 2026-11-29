@@ -816,7 +816,9 @@ One background thread (`svkt-server`); a second worker thread executes saves /
 exports so they never stall streaming.
 
 * Binds TCP (Windows `SO_EXCLUSIVEADDRUSE`; port probing over `port_range`;
-  `port = 0` → ephemeral for tests), registry file and, if `discovery_multicast`,
+  `port = 0` → ephemeral for tests; an empty `bind_address` is refused, not taken as
+  every interface), registry file (only when it listens on 0.0.0.0 or 127.0.0.1, where
+  consumers of the file connect) and, if `discovery_multicast`,
   multicast announcements every 1 s on the interfaces it listens on (a loopback bind
   announces on loopback only) (PROTOCOL §7), keeps the free-chunk reserve filled
   (background demotion), records clock samples.
@@ -837,7 +839,9 @@ exports so they never stall streaming.
   connection, and the Streamers only read shared state (pins are counts), so a slow
   or stalled consumer only loses its own records. A connection holds its slot from
   accept; the snapshot is taken at its handshake, after a valid consumer header.
-  Cost model: a free slot costs nothing; each connected consumer costs one copy of
+  Each server pass accepts after it has read every connection's socket, so the
+  replace rule measures silence up to that read: Pings that arrived during a long
+  handshake snapshot in the previous pass count. Cost model: a free slot costs nothing; each connected consumer costs one copy of
   the retained data while its history is sent (freed as it goes out), then its live
   passes (encoding, recovery scans, pool-lock listings) on the one server thread and
   up to 8 MiB of queued output. Consumers that connect together hold their copies at

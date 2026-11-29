@@ -38,6 +38,8 @@ svkt_client_perf_test(svkt_client_fibermeta_tests)
 svkt_client_test(svkt_client_noalloc_tests test_noalloc.cpp)
 svkt_client_test(svkt_client_server_tests test_server.cpp)
 set_tests_properties(svkt_client_server_tests PROPERTIES TIMEOUT 600)
+# Server bound to an address other than 0.0.0.0 / 127.0.0.1 (no registry file); empty bind address
+svkt_client_test(svkt_client_bind_tests test_bind.cpp)
 svkt_client_test(svkt_client_coro_tests test_coro.cpp)
 svkt_client_test(svkt_client_metrics_tests test_metrics.cpp)
 svkt_client_perf_test(svkt_client_metrics_tests)

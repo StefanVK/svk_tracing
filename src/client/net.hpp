@@ -2,7 +2,8 @@
 // consumer (Winsock2 on Windows, BSD sockets on Linux). IPv4 only (PROTOCOL 3/7).
 //
 // All sockets are created non-inheritable (CLOEXEC / WSA_FLAG_NO_HANDLE_INHERIT) so child
-// processes spawned by the application never hold the producer's listening port.
+// processes spawned by the application never hold the producer's listening port (the files the
+// library writes, saves and the registry file, are opened non-inheritable too).
 #pragma once
 
 #include <cstddef>
@@ -59,14 +60,15 @@ struct Addr4 {
     uint32_t ip = 0;
     uint16_t port = 0;
 };
-// Parses a dotted IPv4 address ("" and "0.0.0.0" = any). Returns false if invalid.
+// Parses a dotted IPv4 address ("" and "0.0.0.0" = any, 0). Returns false if invalid.
 bool parse_ipv4(const std::string& s, uint32_t& ip_host_order) noexcept;
 std::string ipv4_to_string(uint32_t ip_host_order);
 inline bool is_loopback(uint32_t ip_host_order) noexcept { return (ip_host_order >> 24) == 127; }
 
 // Listening TCP socket bound to addr, trying port, port+1, ... port+range-1 (port 0: one
 // ephemeral attempt). Windows: SO_EXCLUSIVEADDRUSE (never SO_REUSEADDR); Linux: SO_REUSEADDR.
-// The socket is non-blocking. On success *bound_port receives the actual port.
+// The socket is non-blocking. On success *bound_port receives the actual port. "0.0.0.0" listens on
+// every interface; an empty addr is refused (it is not taken as "any").
 bool listen_tcp(const std::string& addr, uint16_t port, uint16_t range, Socket& out, uint16_t* bound_port,
                 std::string* err);
 

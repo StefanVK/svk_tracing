@@ -2,6 +2,7 @@
 
 import os
 import socket
+import sys
 import threading
 import time
 import unittest
@@ -263,6 +264,35 @@ class AnnounceInterfaceTests(TracerTestCase):
         self.assertFalse(os.path.exists(a.registry_path))
         a.announce(1234, False)
         self.assertTrue(os.path.exists(a.registry_path))
+
+    def test_registry_only_where_consumers_connect(self):
+        # PROTOCOL 7.2: consumers connect to 127.0.0.1:port for a registry
+        # file, so a listener elsewhere must not write one (it would be listed
+        # and refused). Same rule as the C++ client's registry_for_bind.
+        from svkt._discovery import registry_for_address as f
+        for addr in ("", None, "0.0.0.0", "::ffff:0.0.0.0", "127.0.0.1", "::ffff:127.0.0.1", "not-an-address"):
+            self.assertTrue(f(addr), addr)
+        for addr in ("192.0.2.7", "::ffff:192.0.2.7", "127.0.0.2", "127.1.2.3", "::1", "2001:db8::1", "fe80::1%3"):
+            self.assertFalse(f(addr), addr)
+        self.assertEqual(f("::"), sys.platform != "win32")   # dual-stack unless IPV6_V6ONLY (Windows)
+        a = self.announcer(bind_address="192.0.2.7", discovery_multicast=False)
+        self.addCleanup(a.close)
+        self.assertFalse(a.registry)
+        a.announce(1234, False)
+        a.announce(1234, True)
+        self.assertFalse(os.path.exists(a.registry_path))
+        a.close()
+
+    def test_producer_bound_elsewhere_writes_no_registry_file(self):
+        reg = os.path.join(self.tmp, "registry_bound")
+        self.restart(enable_discovery=True, bind_address="127.0.0.2", registry_dir=reg)
+        tr = svkt._core.current_tracer()
+        self.assertNotEqual(svkt.port(), 0)
+        self.assertFalse(tr.server.announcer.registry)
+        time.sleep(0.3)   # a few server passes (each would write the file)
+        self.assertEqual([n for n in os.listdir(reg) if n.endswith(".ann")] if os.path.isdir(reg) else [], [])
+        s = socket.create_connection(("127.0.0.2", svkt.port()), timeout=5)   # it does listen there
+        s.close()
 
     def test_explicit_interfaces_and_any_address(self):
         a = self.announcer(bind_address="127.0.0.1", discovery_interfaces=["127.0.0.1", "192.0.2.9"])

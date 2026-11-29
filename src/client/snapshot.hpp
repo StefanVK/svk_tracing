@@ -157,6 +157,10 @@ inline std::atomic<void (*)(uint32_t tier)> g_snapshot_listed_test_hook{nullptr}
 // cut, after every copy from tier k-1 (tests use it to move or recycle copied chunks at exactly
 // that point).
 inline std::atomic<void (*)(uint32_t tier)> g_snapshot_cut_test_hook{nullptr};
+// Test hook: called while the tier coverage is computed, for each source thread `src` and tier k >= 1
+// whose slot reports discarded records, between the load of that count and the loads of the
+// discarded time range (tests use it to reset or update the slot's TierCov at exactly that point).
+inline std::atomic<void (*)(uint64_t src, uint32_t tier)> g_snapshot_coverage_test_hook{nullptr};
 
 // ---------------------------------------------------------------------------------------
 // Building blocks for live streaming (used by take_snapshot as well)

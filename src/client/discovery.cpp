@@ -46,7 +46,8 @@ fs::path temp_root() {
 bool write_new_file(const fs::path& p, const std::vector<uint8_t>& b) {
 #if defined(_WIN32)
     FILE* f = nullptr;
-    if (_wfopen_s(&f, p.wstring().c_str(), L"wb") != 0 || !f) return false;
+    // 'N': not inheritable (a child process started meanwhile would keep the file open: the rename fails)
+    if (_wfopen_s(&f, p.wstring().c_str(), L"wbN") != 0 || !f) return false;
     const bool ok = std::fwrite(b.data(), 1, b.size(), f) == b.size();
     const bool closed = std::fclose(f) == 0;
     return ok && closed;
@@ -82,9 +83,9 @@ bool read_small_file(const fs::path& p, std::vector<uint8_t>& out) {
     out.clear();
     FILE* f = nullptr;
 #if defined(_WIN32)
-    if (_wfopen_s(&f, p.wstring().c_str(), L"rb") != 0) f = nullptr;
+    if (_wfopen_s(&f, p.wstring().c_str(), L"rbN") != 0) f = nullptr;
 #else
-    f = std::fopen(p.c_str(), "rb");
+    f = std::fopen(p.c_str(), "rbe");
 #endif
     if (!f) return false;
     uint8_t buf[4096];
@@ -132,19 +133,27 @@ std::vector<uint8_t> build_announcement(const AnnounceInfo& a) {
 }
 
 uint32_t announce_interface_for_bind(const std::string& bind_address) noexcept {
+    if (bind_address.empty()) return 0x7F000001u;  // (refused by listen_tcp; never the network)
     uint32_t ip = 0;
     if (bind_address == "0.0.0.0" || !net::parse_ipv4(bind_address, ip) || ip == 0) return 0;
     return net::is_loopback(ip) ? 0x7F000001u : ip;
 }
 
-void Discovery::start(const AnnounceInfo& info, bool multicast, uint32_t only_iface) {
+bool registry_for_bind(const std::string& bind_address) noexcept {
+    if (bind_address.empty() || bind_address == "0.0.0.0") return true;
+    uint32_t ip = 0;
+    if (!net::parse_ipv4(bind_address, ip)) return true;  // (refused by listen_tcp)
+    return ip == 0 || ip == 0x7F000001u;
+}
+
+void Discovery::start(const AnnounceInfo& info, bool multicast, uint32_t only_iface, bool registry) {
     stop();
     info_ = info;
     only_iface_ = only_iface;
     ifaces_.clear();
     running_ = true;
-    path_ = registry_file_path(info.instance_id);
-    registry_retry_ns_ = write_registry() ? 0 : clk::monotonic_ns() + kRegistryRetryNs;
+    path_ = registry ? registry_file_path(info.instance_id) : std::string();
+    registry_retry_ns_ = !registry || write_registry() ? 0 : clk::monotonic_ns() + kRegistryRetryNs;
     multicast_ = multicast && net::open_multicast_sender(udp_);
     next_announce_ns_ = 0;
     next_iface_refresh_ns_ = 0;
@@ -159,6 +168,7 @@ void Discovery::set_busy(bool busy) {
     } else if (registry_retry_ns_ == 0 || clk::monotonic_ns() < registry_retry_ns_) {
         return;
     }
+    if (path_.empty()) return;  // no registry file (see registry_for_bind)
     // A failed write is retried (every kRegistryRetryNs): on Windows the rename fails while a consumer
     // has the file open for reading, and the file would otherwise keep the old busy state for good.
     registry_retry_ns_ = write_registry() ? 0 : clk::monotonic_ns() + kRegistryRetryNs;

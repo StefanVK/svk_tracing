@@ -35,6 +35,7 @@ struct ServerTestHooks {
     bool throw_in_handshake = false;        // simulate an allocation failure on the server thread
     bool throw_in_save_job = false;         // simulate an allocation failure while a SaveRequest's job is built
     uint32_t save_delay_ms = 0;             // simulate a slow save (the save worker sleeps first)
+    uint32_t handshake_delay_ms = 0;        // simulate a slow handshake snapshot (the server thread sleeps)
 };
 // Applies to subsequently started servers and to the running one (read on every use).
 void server_set_test_hooks(const ServerTestHooks& h);

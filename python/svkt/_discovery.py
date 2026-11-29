@@ -106,7 +106,8 @@ def announce_interfaces_for_bind(address):
     ::1). [address] for any other IPv4 address, also an IPv4-mapped one: if
     it cannot be selected as multicast interface, nothing is sent (never the
     default route). [] for any other IPv6 address: the announcement is IPv4
-    only, so it is not sent at all (the registry file is still written). An
+    only, so it is not sent at all (nor is a registry file written,
+    registry_for_address: such a producer is not discovered). An
     address that does not parse is treated like the C++ client treats it: all
     interfaces (init passes the listener's numeric address, never a name)."""
     if not address:
@@ -124,6 +125,29 @@ def announce_interfaces_for_bind(address):
     if ip.version == 4:
         return [str(ip)]
     return []
+
+
+def registry_for_address(address):
+    """Whether a listener bound to ``address`` gets a registry file (PROTOCOL
+    7.2; same rule as the C++ client's registry_for_bind): consumers connect
+    to 127.0.0.1:port for it, so only for 0.0.0.0, "::" (dual-stack: not on
+    Windows) and 127.0.0.1 itself (also IPv4-mapped). A listener on one interface's
+    address, on another loopback address (127.0.0.2, ::1) or on a specific
+    IPv6 address is not reachable there: it is found by multicast only. An
+    empty or unparsable address keeps the file, as in
+    announce_interfaces_for_bind."""
+    if not address:
+        return True
+    try:
+        ip = ipaddress.ip_address(str(address).split("%", 1)[0])
+    except ValueError:
+        return True
+    if getattr(ip, "ipv4_mapped", None) is not None:
+        ip = ip.ipv4_mapped
+    if ip.is_unspecified:
+        # "::" also accepts IPv4 unless IPV6_V6ONLY is on, which is the Windows default
+        return ip.version == 4 or sys.platform != "win32"
+    return ip.version == 4 and str(ip) == "127.0.0.1"
 
 
 def _ensure_registry_dir(path):
@@ -156,11 +180,13 @@ class Announcer:
         self.multicast = bool(cfg.discovery_multicast)   # False: registry file only
         self.group = cfg.discovery_group
         self.port = int(cfg.discovery_port)
+        bound = cfg.bind_address if listen_address is None else listen_address
         if cfg.discovery_interfaces:
             self.interfaces = list(cfg.discovery_interfaces)
         else:
-            self.interfaces = announce_interfaces_for_bind(
-                cfg.bind_address if listen_address is None else listen_address)
+            self.interfaces = announce_interfaces_for_bind(bound)
+        # False: no registry file (the listener is not reachable at 127.0.0.1)
+        self.registry = registry_for_address(bound)
         self.registry_dir = cfg.registry_dir or default_registry_dir()
         self.registry_path = os.path.join(self.registry_dir, "%016x.ann" % tr.instance_id)
         self._sock = None
@@ -214,7 +240,7 @@ class Announcer:
         state, or never appear. Never raises."""
         data = announcement(self.tr, port, busy)
         state = (port, busy)
-        if state != self._last_state and self._write_registry(data):
+        if self.registry and state != self._last_state and self._write_registry(data):
             self._last_state = state
         if not self.multicast:
             return
@@ -269,10 +295,11 @@ class Announcer:
         return ok
 
     def close(self):
-        try:
-            os.remove(self.registry_path)
-        except OSError:
-            pass
+        if self.registry:
+            try:
+                os.remove(self.registry_path)
+            except OSError:
+                pass
         if self._sock is not None:
             try:
                 self._sock.close()

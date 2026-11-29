@@ -133,6 +133,12 @@ bool listen_tcp(const std::string& addr, uint16_t port, uint16_t range, Socket& 
         if (err) *err = "socket library initialization failed";
         return false;
     }
+    // An empty address is refused, not taken as "every interface": it comes from an unset config value far more
+    // often than from a decision to put the unauthenticated stream on the network (that takes "0.0.0.0").
+    if (addr.empty()) {
+        if (err) *err = "empty bind address (use 127.0.0.1, or 0.0.0.0 for every interface)";
+        return false;
+    }
     uint32_t ip = 0;
     if (!parse_ipv4(addr == "0.0.0.0" ? std::string() : addr, ip)) {
         if (err) *err = "invalid bind address '" + addr + "' (IPv4 expected)";

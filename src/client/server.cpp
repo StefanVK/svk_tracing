@@ -265,9 +265,11 @@ bool Server::start(Global& g) {
         a.host_name = g.host_name;
         a.clock_domain = g.clock_domain;
         try {
-            // The registry file always; multicast only on request, and then only where the server listens
-            // (PROTOCOL 7.1): a loopback bind stays off the network.
-            disc_.start(a, g.cfg.discovery_multicast, announce_interface_for_bind(g.cfg.bind_address));
+            // The registry file whenever local consumers reach the server at 127.0.0.1 (PROTOCOL 7.2); multicast
+            // only on request, and then only where the server listens (PROTOCOL 7.1): a loopback bind stays off
+            // the network.
+            disc_.start(a, g.cfg.discovery_multicast, announce_interface_for_bind(g.cfg.bind_address),
+                        registry_for_bind(g.cfg.bind_address));
         } catch (...) {
         }
     }
@@ -427,7 +429,6 @@ void Server::iterate(std::vector<uint8_t>& rbuf) {
 
     hooks_ = server_test_hooks();  // after the wait: changes apply to everything handled below
     const uint64_t now = mono();
-    accept_all(now);
     // Every connection is serviced every pass (non-blocking reads/sends), whatever poll reported.
     for (size_t i = 0; i < conns_.size(); ++i) {
         if (!conns_[i]) continue;
@@ -435,6 +436,10 @@ void Server::iterate(std::vector<uint8_t>& rbuf) {
         service_conn(i, now, rbuf);
     }
     cur_ = kNoSlot;
+    // Accepted after every connection has read its socket in this pass, with the same `now`: the replace rule
+    // (silent > replace_silence_ms) then sees the Pings that arrived while the previous pass was busy (a long
+    // handshake snapshot), instead of taking a consumer that kept pinging for a silent one.
+    accept_all(now);
     service_lingering(now, rbuf);
     deliver_save_results();
     if (disc_.running() && !stop_.load(std::memory_order_relaxed)) {
@@ -807,6 +812,7 @@ void Server::handshake(size_t i, uint64_t now) {
     if (streaming_count() == 1) out_peak_ = 0;  // (the peak describes the consumers since one was alone)
     c.st->start(caps_);                         // snapshot + Hello, clock log, HistoryBegin, TierCoverage
     if (hooks_.throw_in_handshake) throw std::bad_alloc();
+    if (hooks_.handshake_delay_ms) std::this_thread::sleep_for(std::chrono::milliseconds(hooks_.handshake_delay_ms));
     std::vector<uint8_t> hdr;
     proto::write_stream_header(hdr, proto::Role::Producer);
     std::vector<uint8_t>& out = c.st->out();

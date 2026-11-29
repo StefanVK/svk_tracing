@@ -31,16 +31,21 @@ std::string registry_file_path(uint64_t instance_id);
 void set_discovery_overrides(const std::string& registry_dir, bool multicast_loopback_only);
 
 // The interface multicast announcements are restricted to for a server bound to bind_address
-// (Config::bind_address, already validated): 0 = every up interface (0.0.0.0 or ""), 127.0.0.1 for
-// any loopback address, else that address (the interface the server listens on). Host byte order.
+// (Config::bind_address, already validated): 0 = every up interface (0.0.0.0), 127.0.0.1 for any
+// loopback address (and for "", which listen_tcp refuses), else that address (the interface the
+// server listens on). Host byte order.
 uint32_t announce_interface_for_bind(const std::string& bind_address) noexcept;
+// Whether a server bound to bind_address gets a registry file (PROTOCOL 7.2): consumers connect to
+// 127.0.0.1:port for it, so only for 0.0.0.0 and 127.0.0.1 itself. A server bound to one interface's
+// address (or another loopback address) does not listen there: it is found by multicast only.
+bool registry_for_bind(const std::string& bind_address) noexcept;
 
 class Discovery {
 public:
-    // Writes the registry file and opens the multicast socket (if multicast is true). only_iface
-    // (host byte order, see announce_interface_for_bind): announce on that interface only; 0 = on
-    // every up interface.
-    void start(const AnnounceInfo& info, bool multicast, uint32_t only_iface = 0);
+    // Writes the registry file (if registry is true) and opens the multicast socket (if multicast is
+    // true). only_iface (host byte order, see announce_interface_for_bind): announce on that interface
+    // only; 0 = on every up interface.
+    void start(const AnnounceInfo& info, bool multicast, uint32_t only_iface = 0, bool registry = true);
     // Rewrites the registry file when the busy state changed, or when an earlier write failed (called
     // on every server loop iteration: retries are rate-limited).
     void set_busy(bool busy);
@@ -52,7 +57,7 @@ public:
     bool running() const { return running_; }
     // Whether announcements are also sent by multicast (asked for in start() and the socket opened).
     bool multicast() const { return multicast_; }
-    const std::string& registry_path() const { return path_; }
+    const std::string& registry_path() const { return path_; }  // "" without a registry file
     // Interfaces the last announcement went out on (empty: default route). For tests.
     const std::vector<uint32_t>& interfaces() const { return ifaces_; }
 

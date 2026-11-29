@@ -456,6 +456,9 @@ void WireEncoder::encode_record(std::vector<uint8_t>& buf, const rec::View& v) {
     args_.clear();
     flows_.clear();
     bool malformed = false;
+    // A text the wire cuts at kMaxTextBytes (PROTOCOL 1): the recording side bounds strings only by the call's
+    // budget, which may exceed it (.args<N>() / .name<N>(), literals), so the cut is flagged here.
+    bool cut = false;
     {
         rec::PayloadReader pr(v.payload, v.payload_len);
         rec::Item it;
@@ -472,17 +475,26 @@ void WireEncoder::encode_record(std::vector<uint8_t>& buf, const rec::View& v) {
                     if (it.phase >= 1 && it.phase <= 3 && flows_.size() < 255) flows_.push_back({it.phase, it.flow_id});
                     break;
                 case rec::TagArg:
-                    if (args_.size() < 255) args_.push_back({0, it});
+                    if (args_.size() < 255) {
+                        args_.push_back({0, it});
+                        if (it.arg_type == static_cast<uint8_t>(proto::ArgType::StrInline) &&
+                            it.sval.size() > proto::kMaxTextBytes)
+                            cut = true;
+                    }
                     break;
                 default: break;
             }
         }
         malformed = pr.malformed();
-        if (has_name) name_id = intern(name);
+        if (has_name) {
+            name_id = intern(name);
+            if (name.size() > proto::kMaxTextBytes) cut = true;
+        }
+        if (text.size() > proto::kMaxTextBytes) cut = true;
         for (auto& a : args_) a.key = intern(a.item.str);
     }
     uint16_t flags = static_cast<uint16_t>(v.flags & kKeptRecordFlags);
-    if (malformed) flags |= proto::flags::Truncated;
+    if (malformed || cut) flags |= proto::flags::Truncated;
     const uint32_t loc = ensure_loc(v.loc);
 
     auto write_flows_args = [&](uint16_t& fl, size_t flags_pos) {

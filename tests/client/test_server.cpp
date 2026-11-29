@@ -12,6 +12,7 @@
 #include "platform.hpp"
 #include "save.hpp"
 #include "server.hpp"
+#include "snapshot.hpp"
 #include "streamer.hpp"
 #include "svkt_test_consumer.hpp"
 #include "test_common.hpp"
@@ -36,6 +37,13 @@
 
 #if defined(_WIN32)
 #include <locale.h>
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #else
 #include <csignal>
 #include <fcntl.h>
@@ -526,6 +534,55 @@ TEST_CASE("max_consumers stream at once; one more gets Busy; the one silent the 
     for (int i = 0; i < 100 && sd::server_details().consumers != 0; ++i)
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     CHECK(sd::server_details().consumers == 0);
+}
+
+TEST_CASE("a long handshake does not make consumers that kept pinging look silent to the replace rule") {
+    // The replace rule (PROTOCOL 3: silent > 5 s, 700 ms here) must measure silence from the last read of the
+    // socket. A handshake snapshot longer than the threshold (large pool, loaded host) leaves every consumer's
+    // Pings unread meanwhile: a newcomer pending after it was accepted before those were read and replaced a
+    // consumer that never stopped pinging.
+    REQUIRE(env().ok);
+    wait_disconnected();
+    constexpr size_t kSlots = 4;
+    REQUIRE(sd::server_details().max_consumers == kSlots);
+    sd::ServerTestHooks h = test_hooks();
+    h.heartbeat_timeout_ms = 10000;  // the heartbeat check is not the subject here
+    sd::server_set_test_hooks(h);
+    Consumer cs[kSlots];
+    const auto first = {&cs[0], &cs[1], &cs[2]};
+    REQUIRE(connect_history_all(first));
+    const auto before = sd::server_details();
+
+    h.handshake_delay_ms = 1500;
+    sd::server_set_test_hooks(h);
+    REQUIRE(cs[3].connect(env().port));
+    // While the server thread sleeps in cs[3]'s handshake the others keep pinging (unread until it returns), and
+    // one more connection becomes pending.
+    const auto t0 = Clock::now();
+    pump_all_until(first, [&] { return Clock::now() - t0 > std::chrono::milliseconds(500); }, 5000);
+    Consumer extra;
+    extra.auto_ping = false;
+    REQUIRE(extra.connect(env().port));
+    REQUIRE(pump_all_until(
+        first,
+        [&] {
+            if (!cs[3].closed()) cs[3].pump_for(10);
+            extra.pump_for(10);
+            return extra.closed() && (cs[3].f.history_end || cs[3].closed());
+        },
+        20000));
+    REQUIRE(extra.f.error_msgs.size() == 1);
+    CHECK(extra.f.error_msgs[0].code == static_cast<uint32_t>(proto::ErrorCode::Busy));
+    for (auto& c : cs) CHECK_FALSE(c.closed());
+    const auto after = sd::server_details();
+    CHECK(after.connections_replaced == before.connections_replaced);
+    CHECK(after.heartbeat_timeouts == before.heartbeat_timeouts);
+    CHECK(after.connections_rejected_busy == before.connections_rejected_busy + 1);
+
+    sd::server_set_test_hooks(test_hooks());
+    for (auto& c : cs) c.bye();
+    pump_round({&cs[0], &cs[1], &cs[2], &cs[3]}, 50);
+    wait_disconnected();
 }
 
 TEST_CASE("a consumer joining while another streams gets every record once; the first one is undisturbed") {
@@ -1117,6 +1174,83 @@ TEST_CASE("a save that throws after creating its file returns failure and leaves
     fs::remove_all(dir, ec);
 }
 
+namespace {
+// State of the hook of the next test case (the save test hook is a plain function pointer).
+std::string g_inherit_path;
+int g_inherit_state = 0;  // 0 = not checked, 1 = not inherited, 2 = inherited
+#if defined(_WIN32)
+PROCESS_INFORMATION g_inherit_child{};
+#endif
+
+// Runs while the save has its file open: a child process the application starts now, inheriting handles
+// (std::system, _popen and most process libraries do), must not get the file.
+void inherit_check_hook() {
+#if defined(_WIN32)
+    wchar_t cmd[] = L"cmd.exe /c ping -n 6 127.0.0.1 >nul";
+    STARTUPINFOW si{};
+    si.cb = sizeof si;
+    if (CreateProcessW(nullptr, cmd, nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &g_inherit_child))
+        g_inherit_state = 1;  // decided below: whether the file can be removed while the child runs
+#else
+    struct stat want;
+    if (::stat(g_inherit_path.c_str(), &want) == 0) {
+        std::error_code ec;
+        for (fs::directory_iterator it("/proc/self/fd", ec), end; !ec && it != end; it.increment(ec)) {
+            int fd = -1;
+            try {
+                fd = std::stoi(it->path().filename().string());
+            } catch (...) {
+                continue;
+            }
+            struct stat st;
+            if (::fstat(fd, &st) != 0 || st.st_dev != want.st_dev || st.st_ino != want.st_ino) continue;
+            g_inherit_state = (::fcntl(fd, F_GETFD) & FD_CLOEXEC) ? std::max(g_inherit_state, 1) : 2;
+        }
+    }
+#endif
+    throw std::bad_alloc();  // the save fails: its partial file must be removed
+}
+}  // namespace
+
+TEST_CASE("a file being saved is not inherited by a child process the application starts meanwhile") {
+    Env& e = env();
+    REQUIRE(e.ok);
+    const fs::path dir = fs::path(e.dir) / "inherit_saves";
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    SVKT_INSTANT("before_inherit_save");
+    sd::g_save_test_hook.store(&inherit_check_hook);
+    for (const char* name : {"a.svkt", "b.json"}) {
+        g_inherit_path = (dir / name).string();
+        g_inherit_state = 0;
+        INFO(g_inherit_path);
+        const bool json = std::string(name).find(".json") != std::string::npos;
+        const bool saved = json ? svkt::export_chrome_json(g_inherit_path.c_str()) : svkt::save(g_inherit_path.c_str());
+        CHECK_FALSE(saved);
+#if defined(_WIN32)
+        if (g_inherit_state == 0) {
+            MESSAGE("child process could not be started; not verified");
+            continue;
+        }
+        // An inherited handle (opened without FILE_SHARE_DELETE) would keep the partial file in place.
+        const bool child_alive = WaitForSingleObject(g_inherit_child.hProcess, 0) == WAIT_TIMEOUT;
+        CHECK_FALSE(fs::exists(g_inherit_path));
+        if (!child_alive) MESSAGE("child exited before the check; not conclusive");
+        TerminateProcess(g_inherit_child.hProcess, 0);
+        WaitForSingleObject(g_inherit_child.hProcess, 5000);
+        CloseHandle(g_inherit_child.hThread);
+        CloseHandle(g_inherit_child.hProcess);
+        g_inherit_child = {};
+#else
+        if (g_inherit_state == 0) MESSAGE("no /proc/self/fd entry for the file; not verified");
+        CHECK(g_inherit_state != 2);  // FD_CLOEXEC set
+        CHECK_FALSE(fs::exists(g_inherit_path));
+#endif
+    }
+    sd::g_save_test_hook.store(nullptr);
+    fs::remove_all(dir, ec);
+}
+
 TEST_CASE("slow consumer: Dropped with exact accounting, demoted records recovered") {
     REQUIRE(env().ok);
     Consumer a;
@@ -1319,7 +1453,7 @@ TEST_CASE("discovery: multicast announcements go out only on the interface the s
     // A producer restricted to loopback (bind_address 127.0.0.1) must not announce itself (host
     // name, process, pid, port, machine id) on the network; one bound to one NIC only there.
     CHECK(sd::announce_interface_for_bind("0.0.0.0") == 0u);
-    CHECK(sd::announce_interface_for_bind("") == 0u);
+    CHECK(sd::announce_interface_for_bind("") == 0x7F000001u);  // (refused by listen_tcp: never the network)
     CHECK(sd::announce_interface_for_bind("127.0.0.1") == 0x7F000001u);
     CHECK(sd::announce_interface_for_bind("127.4.5.6") == 0x7F000001u);
     CHECK(sd::announce_interface_for_bind("192.0.2.17") == 0xC0000211u);
@@ -1334,9 +1468,15 @@ TEST_CASE("discovery: multicast announcements go out only on the interface the s
     for (const char* bind : {"127.0.0.1", "192.0.2.17"}) {
         INFO(bind);
         sd::Discovery d;
-        d.start(info, true, sd::announce_interface_for_bind(bind));
+        d.start(info, true, sd::announce_interface_for_bind(bind), sd::registry_for_bind(bind));
         REQUIRE(d.running());
+        // The registry file only where local consumers connect to it, 127.0.0.1 (PROTOCOL 7.2): a server bound
+        // to one interface's address would be listed there and refused.
+        CHECK(fs::exists(sd::registry_file_path(info.instance_id)) == sd::registry_for_bind(bind));
+        CHECK(d.registry_path().empty() == !sd::registry_for_bind(bind));
         d.tick(1);
+        d.set_busy(true);  // a state change rewrites an existing file only
+        CHECK(fs::exists(sd::registry_file_path(info.instance_id)) == sd::registry_for_bind(bind));
         CHECK(d.interfaces() == std::vector<uint32_t>{sd::announce_interface_for_bind(bind)});
         d.stop();
         CHECK_FALSE(fs::exists(sd::registry_file_path(info.instance_id)));
@@ -3272,6 +3412,169 @@ TEST_CASE("empty runtime names and arg keys are real strings; Chrome export foll
     CHECK(zones == 2);
     CHECK(messages == 1);
     CHECK(counters == 1);
+}
+
+TEST_CASE("texts the wire cuts at 4096 bytes are flagged TRUNCATED; Chrome export names flow points") {
+    // PROTOCOL 1: a string value is at most 4096 bytes, producers truncate AND flag. The recording side bounds a
+    // string only by the call's budget, which may be larger. PROTOCOL 5.4: a flow point is named after its loc in
+    // the Chrome export too, as on the wire.
+    REQUIRE(env().ok);
+    constexpr uint64_t kFlowId = 0x5EEDF10Bull;
+    std::thread th([] {
+        svkt::set_thread_name("cut writer");
+        {
+            SVKT_ZONE("cut_arg").args<8192>("blob", std::string(6000, 'x'));
+        }
+        {
+            SVKT_ZONE("cut_name").name<8192>(std::string(5000, 'n'));
+        }
+        SVKT_INSTANT("cut_instant").name<8192>(std::string(5000, 'i'));
+        {
+            SVKT_ZONE("fit_arg").args<8192>("blob", std::string(proto::kMaxTextBytes, 'y'));
+        }  // exactly the limit
+        SVKT_FLOW_BEGIN(kFlowId, "post");
+        SVKT_FLOW_END(kFlowId);
+    });
+    th.join();
+
+    const std::string native = (fs::path(env().dir) / "cut.svkt").string();
+    const std::string chrome = (fs::path(env().dir) / "cut.json").string();
+    std::error_code ec;
+    fs::remove(native, ec);
+    fs::remove(chrome, ec);
+    REQUIRE(svkt::save(native.c_str()));
+    REQUIRE(svkt::export_chrome_json(chrome.c_str()));
+
+    const File f = load(native);
+    check_clean(f);
+    const uint64_t tr = track_by_name(f, "cut writer");
+    REQUIRE(tr != 0);
+    const auto truncated = [](uint16_t fl) { return (fl & svkt::proto::flags::Truncated) != 0; };
+    int seen = 0;
+    for (const auto& z : f.zones) {
+        if (z.track != tr) continue;
+        const std::string loc = f.loc_name(z.loc);
+        INFO(loc);
+        if (loc == "cut_arg") {
+            ++seen;
+            const Arg* a = f.arg(z.args, "blob");
+            REQUIRE(a);
+            CHECK(a->s.size() == proto::kMaxTextBytes);
+            CHECK(truncated(z.flags));
+        } else if (loc == "cut_name") {
+            ++seen;
+            CHECK(f.name_of(z).size() == proto::kMaxTextBytes);
+            CHECK(truncated(z.flags));
+        } else if (loc == "fit_arg") {
+            ++seen;
+            const Arg* a = f.arg(z.args, "blob");
+            REQUIRE(a);
+            CHECK(a->s.size() == proto::kMaxTextBytes);
+            CHECK_FALSE(truncated(z.flags));
+        }
+    }
+    for (const auto& in : f.instants) {
+        if (in.track != tr || f.loc_name(in.loc) != "cut_instant") continue;
+        ++seen;
+        CHECK(f.name_of(in).size() == proto::kMaxTextBytes);
+        CHECK(truncated(in.flags));
+    }
+    CHECK(seen == 4);
+
+    const std::vector<uint8_t> bytes = read_all(chrome);
+    json::Value root;
+    std::string err;
+    REQUIRE_MESSAGE(json::parse(std::string(bytes.begin(), bytes.end()), root, err), err);
+    const json::Value* evs = root.get("traceEvents");
+    REQUIRE(evs);
+    double tid = -1;
+    for (const json::Value& e : evs->arr)
+        if (e.s("ph") == "M" && e.s("name") == "thread_name" && e.get("args") &&
+            e.get("args")->s("name") == "cut writer")
+            tid = e.get("tid")->num;
+    REQUIRE(tid >= 0);
+    int begins = 0, ends = 0;
+    for (const json::Value& e : evs->arr) {
+        const json::Value* t = e.get("tid");
+        if (e.s("cat") != "svkt.flow" || !t || t->num != tid) continue;
+        if (e.s("ph") == "s") {
+            ++begins;
+            REQUIRE(e.get("args"));
+            CHECK(e.get("args")->s("name") == "post");
+        } else if (e.s("ph") == "f") {
+            ++ends;
+            CHECK_FALSE(e.get("args"));  // an unnamed point: no args
+        }
+    }
+    CHECK(begins == 1);
+    CHECK(ends == 1);
+}
+
+namespace {
+std::atomic<sd::ThreadSlot*> g_tear_slot{nullptr};
+std::atomic<int> g_tear_hits{0};
+// Between the snapshot's load of a slot's discard count and its loads of the discarded time range: the slot is
+// reset as attach_slow does it for a new thread (or the range is not stored yet by a discard in flight).
+void coverage_tear_hook(uint64_t src, uint32_t tier) {
+    sd::ThreadSlot* s = g_tear_slot.load();
+    if (!s || s->ctx.track.load() != src) return;
+    s->cov[tier].t_first.store(~0ull);
+    s->cov[tier].t_last.store(0);
+    ++g_tear_hits;
+}
+}  // namespace
+
+TEST_CASE("tier coverage: a discard range read torn never claims reduced detail until the end of time") {
+    REQUIRE(env().ok);
+    sd::Global* g = sd::G();
+    REQUIRE(g);
+    REQUIRE(g->ntiers >= 2);
+    // A thread that is attached but holds no record (an idle thread whose only chunk was recycled): nothing in a
+    // younger tier bounds its tier-1 range.
+    std::mutex mu;
+    std::condition_variable cv;
+    sd::ThreadSlot* slot = nullptr;
+    bool done = false;
+    std::thread th([&] {
+        sd::ThreadSlot* s = sd::current_slot();
+        std::unique_lock<std::mutex> lk(mu);
+        slot = s;
+        cv.notify_all();
+        cv.wait(lk, [&] { return done; });
+    });
+    {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait(lk, [&] { return slot != nullptr; });
+    }
+    const uint64_t src = slot->ctx.track.load();
+    const uint64_t t0 = slot->t_create.load();
+    slot->cov[1].t_first.store(t0 + 1);
+    slot->cov[1].t_last.store(t0 + 2);
+    slot->cov[1].discarded.store(1);
+    g_tear_slot.store(slot);
+    g_tear_hits = 0;
+    sd::g_snapshot_coverage_test_hook.store(&coverage_tear_hook);
+    sd::Snapshot snap;
+    const bool ok = sd::take_snapshot(snap);
+    sd::g_snapshot_coverage_test_hook.store(nullptr);
+    g_tear_slot.store(nullptr);
+    slot->cov[1].discarded.store(0);
+    slot->cov[1].t_first.store(~0ull);
+    slot->cov[1].t_last.store(0);
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        done = true;
+    }
+    cv.notify_all();
+    th.join();
+    REQUIRE(ok);
+    CHECK(g_tear_hits.load() >= 1);
+    for (const sd::CoverageInfo& c : snap.coverage) {
+        if (c.src != src) continue;
+        INFO("tier " << int(c.tier) << ": " << c.t_first << ".." << c.t_last);
+        CHECK(c.t_last != ~0ull);
+        CHECK(c.t_first <= c.t_last);
+    }
 }
 
 #if !defined(_WIN32)

@@ -39,6 +39,17 @@ struct OpenKeyHash {
     }
 };
 
+// Modes of FileOut: the file is never inherited by a child process the application starts during the save
+// (Windows 'N', POSIX 'e' = O_CLOEXEC). An inherited Windows handle would keep the file open after the save, and a
+// failed save could not remove its partial file (no FILE_SHARE_DELETE).
+#if defined(_WIN32)
+constexpr const char* kModeCreate = "wbxN";
+constexpr const char* kModeWrite = "wbN";
+#else
+constexpr const char* kModeCreate = "wbxe";
+constexpr const char* kModeWrite = "wbe";
+#endif
+
 class FileOut {
 public:
     // exclusive: create the file, fail if it exists ("x": O_EXCL / CREATE_NEW, never follows a
@@ -46,9 +57,9 @@ public:
     // to overwrite, a symlink, a device such as /dev/null) is opened with plain "wb". *created is
     // set only when this call created a new regular file ("x" succeeded): only such a file may be
     // removed again on failure, never a path that existed before.
-    FileOut(const char* path, bool exclusive, bool* created) : f_(os::fopen_utf8(path, "wbx")) {
+    FileOut(const char* path, bool exclusive, bool* created) : f_(os::fopen_utf8(path, kModeCreate)) {
         if (created) *created = f_ != nullptr;
-        if (!f_ && !exclusive) f_ = os::fopen_utf8(path, "wb");
+        if (!f_ && !exclusive) f_ = os::fopen_utf8(path, kModeWrite);
     }
     ~FileOut() {
         if (f_) std::fclose(f_);
@@ -598,7 +609,9 @@ bool save_chrome_json_impl(const char* path, bool exclusive, bool* created) {
                 break;
             }
             case proto::Rec::Flow: {
-                flow_ev(v.phase, v.flow_id, v.track, ts_of(v.t0), d.has_name ? d.name : std::string_view());
+                // The point's name is its loc's name (a Flow record carries no NAME item), as the wire encoder
+                // sends it (PROTOCOL 5.4); a loc without a name ("" for SVKT_FLOW_* without one) writes no args.
+                flow_ev(v.phase, v.flow_id, v.track, ts_of(v.t0), name);
                 break;
             }
             case proto::Rec::FiberSlice: {

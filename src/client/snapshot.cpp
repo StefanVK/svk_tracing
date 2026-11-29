@@ -751,8 +751,17 @@ bool take_snapshot(Snapshot& out) {
             if (slot) {
                 ndisc[k] = slot->cov[k].discarded.load(std::memory_order_relaxed);
                 if (ndisc[k]) {
-                    disc[k].add(slot->cov[k].t_first.load(std::memory_order_relaxed));
-                    disc[k].add(slot->cov[k].t_last.load(std::memory_order_relaxed));
+                    if (void (*hook)(uint64_t, uint32_t) =
+                            g_snapshot_coverage_test_hook.load(std::memory_order_acquire))
+                        hook(src, k);
+                    // The three fields are separate atomics, read without the lock that orders their updates: a
+                    // discard in flight (count added, times not yet) or a slot reset by attach_slow between the
+                    // loads leaves a time at its sentinel (t_first ~0, t_last 0). Such a time is no range end
+                    // (as if read just before the update): [0, ~0] would claim reduced detail until the end of time.
+                    const uint64_t tf = slot->cov[k].t_first.load(std::memory_order_relaxed);
+                    const uint64_t tl = slot->cov[k].t_last.load(std::memory_order_relaxed);
+                    if (tf != ~0ull) disc[k].add(tf);
+                    if (tl != 0) disc[k].add(tl);
                 }
             }
             auto at = aged_discard.find(Collector::key(src, k));
