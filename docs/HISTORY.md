@@ -623,9 +623,9 @@ Until now every number was copied by hand from the text output of one PC into th
   one-tick deviations occur was not looked into.
 - The 10 ns step is a property of every AMD CPU measured (Zen 2 to Zen 5, desktop and server, with and without a
   hypervisor); the Intel CPUs step by one or two ticks (under 1 ns; Emerald Rapids shows even differences only).
-- Verified: Windows MSVC 19.52 and, in the container, g++ 13, g++ 14 and clang 18 build `svkt_bench` warning-clean
-  (the bench target and the client library only); the maintainer built it with GCC 15.3 on openSUSE (warnings not
-  looked at).
+- Verified: Windows MSVC 19.52 and, in the container, g++ 13, g++ 14, clang 18 and (after the merge with the
+  g++ 15 change below) g++ 15.2 build `svkt_bench` warning-clean (the bench target and the client library only);
+  the maintainer built it with GCC 15.3 on openSUSE.
   **Not run:** ctest (no library or test source changed), the Docker CI script, hosted CI. The script has no
   automated test.
 
