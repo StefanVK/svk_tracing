@@ -188,7 +188,7 @@ void stats_distribution_tooltip(const StatsRow& r) {
     ImGui::TextUnformatted(r.name.c_str());
     ImGui::PopTextWrapPos();
     distribution_body(r);
-    ImGui::TextDisabled("Click to list these zones in the Find tab.");
+    ImGui::TextDisabled("Click to list the zones with this name in the Find tab (all of the trace).");
 }
 
 }  // namespace
@@ -433,8 +433,8 @@ void App::draw_selection_panel() {
     if (ImGui::Button("Set range")) tl.set_range(b, e);
     ImGui::SetItemTooltip("Make its time span the selected range: measured on the time ruler, usable in Statistics.");
     ImGui::SameLine();
-    if (ImGui::Button("Find all with this name")) find(std::string(name));
-    ImGui::SetItemTooltip("Search for its name in the Find tab (all processes).");
+    if (ImGui::Button("Find all with this name")) find_name(std::string(name));
+    ImGui::SetItemTooltip("List the zones with exactly this name in the Find tab (all processes).");
     if (fiber) {
         ImGui::SameLine();
         if (ImGui::Button("Go to fiber")) tl.select_fiber_of_slice(ref);
@@ -1112,7 +1112,8 @@ void App::draw_stats_panel() {
                 ImGui::TableNextRow();
                 ImGui::TableNextColumn();
                 ImGui::PushID(k);
-                if (ImGui::Selectable(r.name.c_str(), false, ImGuiSelectableFlags_SpanAllColumns)) find(r.name);
+                if (ImGui::Selectable(r.name.c_str(), false, ImGuiSelectableFlags_SpanAllColumns))
+                    find_name(r.unnamed ? std::string() : r.name);
                 if (ImGui::BeginItemTooltip()) {
                     stats_distribution_tooltip(r);
                     ImGui::EndTooltip();
@@ -1412,20 +1413,22 @@ void App::draw_find_panel() {
                                 "key=value finds an argument with that value, e.g. camera=left. Searches as you type."
                               : "Part of a zone name, case-insensitive (Ctrl+F). Searches as you type.");
     ImGui::SameLine();
-    bool search_now = ImGui::Button("Find") || enter;
+    // A search by name (find_name) stays one when only the fiber slices, hidden processes or severity change; the
+    // text options and the field go back to a text search.
+    bool text_search = ImGui::Button("Find") || enter;
     ImGui::SetItemTooltip("Search now (Enter).");
     ImGui::SameLine();
-    search_now |= ImGui::Checkbox("exact", &find_exact_);
+    text_search |= ImGui::Checkbox("exact", &find_exact_);
     ImGui::SetItemTooltip(
         "Match the whole name (or an argument's whole key, value or key=value), not a part of it.\n"
         "Still case-insensitive.");
     ImGui::SameLine();
-    search_now |= ImGui::Checkbox("args", &find_args_);
+    text_search |= ImGui::Checkbox("args", &find_args_);
     ImGui::SetItemTooltip(
         "Also find zones by their arguments: the key / value pairs recorded with a zone\n"
         "(a key, a value as the Arguments column shows it, or key=value).");
     ImGui::SameLine();
-    search_now |= ImGui::Checkbox("fiber slices", &find_fibers_);
+    bool search_now = ImGui::Checkbox("fiber slices", &find_fibers_);
     ImGui::SetItemTooltip("Also find fiber slices: the spans in which a thread ran a fiber, named after the fiber.");
     ImGui::SameLine();
     search_now |= ImGui::Checkbox("hidden processes", &find_hidden_);
@@ -1438,7 +1441,10 @@ void App::draw_find_panel() {
     ImGui::SetItemTooltip(
         "Only zones the program marked as warnings or errors (SVKT_WARN, SVKT_ERROR, a zone's .severity(), ...).\n"
         "With an empty search text: all such zones.");
-    if (search_now) start_find();
+    if (text_search || (search_now && !find_.by_name())) start_find();
+    else if (search_now)
+        find_.start_name(model_, find_.query(), find_fibers_, find_keep_, find_skip_streams(),
+                         static_cast<proto::Severity>(find_severity_));
     const auto& hits = find_.hits();
     // Prev / next relative to the selection (or the view centre).
     auto navigate = [&](int dir) {
@@ -1479,7 +1485,9 @@ void App::draw_find_panel() {
         return;
     }
     // What was searched: the query and / or the severity filter.
-    std::string what = find_.query().empty() ? std::string() : "'" + find_.query() + "'";
+    std::string what = find_.by_name() ? (find_.query().empty() ? "unnamed zones" : "name '" + find_.query() + "'")
+                       : find_.query().empty() ? std::string()
+                                               : "'" + find_.query() + "'";
     if (find_.min_severity() != proto::Severity::Info)
         what += std::string(what.empty() ? "" : ", ") +
                 (find_.min_severity() == proto::Severity::Error ? "errors only" : "warnings and errors");
@@ -1540,8 +1548,7 @@ void App::draw_find_panel() {
         // A truncated list holds only the first kMaxHits of the order it was searched with: search again for the
         // first ones of the new order.
         if (find_.truncated() && find_.keep() != find_keep_) {
-            find_.start(model_, find_.query(), find_.exact(), find_.fiber_slices(), find_keep_, find_.args(),
-                        find_.skip_streams(), find_.min_severity());
+            find_.restart(model_, find_keep_, find_.skip_streams());
             ImGui::EndTable();
             return;
         }

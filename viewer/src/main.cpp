@@ -968,7 +968,8 @@ int main(int argc, char** argv) {
                 app.log("settings: no configuration directory (APPDATA / HOME unset); not saved");
                 prefs.reset();
             } else if (!prefs->load(ts)) {
-                app.log("settings: cannot read " + FileDialog::to_utf8(prefs->path()) + "; using the defaults");
+                app.log("settings: cannot read " + FileDialog::to_utf8(prefs->path()) +
+                        " (or longer than 1 MiB); using the defaults, changes are not saved");
             } else {
                 app.log("settings: " + FileDialog::to_utf8(prefs->path()));
             }

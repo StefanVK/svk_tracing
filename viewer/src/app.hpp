@@ -88,6 +88,9 @@ public:
     bool message_window_shown() const { return show_msg_window_; }
     // Searches in the Find tab (and shows it); min_severity: its severity filter (Warning: warnings and errors).
     void find(const std::string& query, proto::Severity min_severity = proto::Severity::Info);
+    // Lists the zones with exactly this name in the Find tab (FindJob::start_name; empty: the unnamed zones), whatever
+    // its text search options say: "Find all with this name", a click on a Statistics row.
+    void find_name(const std::string& name);
     const StatsJob& stats_job() const { return stats_; }
     // Whole-trace statistics per name (all processes, full durations, no fiber slices) for the distribution in the
     // tooltip of a zone name in Selection and Find. Computed in the background while tooltips ask for it (the first
@@ -103,6 +106,10 @@ public:
     void set_ingest_paused(bool p) { ingest_paused_ = p; }
     void set_ingest_budget_ms(double ms) { timeline_.settings.ingest_budget_ms = float(ms); }
     bool dialog_open() const { return dialog_.is_open(); }
+    // Saves everything loaded into path (chrome: as Chrome JSON) at the start of the frame after next (the save
+    // dialog's result). False, with the reason in *why, for a file that is still being loaded: writing it would cut
+    // off what is not read yet (on Windows the open file only makes the save fail).
+    bool request_save(const std::string& path, bool chrome, std::string* why = nullptr);
     // True for sources that never finish (live connections, realtime synthetic data).
     bool is_endless_source(reader::SourceId id) const;
     void show_settings(bool v) { show_settings_ = v; }
@@ -175,7 +182,8 @@ private:
     void draw_log_panel();
     void draw_dialogs();
     void do_pending_save();
-    void start_save(bool chrome);
+    // Why path must not be saved to (empty: it may): a file source still loading.
+    std::string save_target_problem(const std::string& path) const;
     uint64_t stream_events(const reader::SourceInfo& si) const;
 
     AppOptions opt_;

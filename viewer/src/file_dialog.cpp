@@ -33,6 +33,7 @@ void FileDialog::open(Mode mode, const std::string& title, const std::string& ex
     ext_ = ext;
     result_.clear();
     error_.clear();
+    replace_.clear();
     copy_to(name_buf_, sizeof(name_buf_), default_name);
     if (dir_.empty()) {
         std::error_code ec;
@@ -210,33 +211,61 @@ bool FileDialog::draw() {
                                     ? "Open the selected files (Ctrl+click or Shift+click selects several;\n"
                                       "double-click opens one directly)."
                                     : "Save (a missing extension is added).");
-    if (ok_clicked || open_now) {
-        result_.clear();
-        if (mode_ == Mode::Open) {
-            for (size_t i = 0; i < entries_.size(); ++i)
-                if (selected_[i] && !entries_[i].dir) result_.push_back(to_utf8(dir_ / from_utf8(entries_[i].name)));
-            if (result_.empty() && name_buf_[0]) {
-                fs::path p = from_utf8(name_buf_);
-                result_.push_back(to_utf8(p.is_absolute() ? p : dir_ / p));
-            }
-        } else if (name_buf_[0]) {
-            fs::path p = from_utf8(name_buf_);
-            if (!ext_.empty() && !p.has_extension()) p += from_utf8(ext_);
-            result_.push_back(to_utf8(p.is_absolute() ? p : dir_ / p));
-        }
-        if (!result_.empty()) {
-            confirmed = true;
-            keep = false;
-        }
+    if ((ok_clicked || open_now) && submit()) {
+        confirmed = true;
+        keep = false;
     }
     ImGui::SameLine();
     if (ImGui::Button("Cancel", ImVec2(fs * 6, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) keep = false;
+    if (keep && !replace_.empty() && replace_ == save_target()) {
+        ImGui::SameLine();
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.4f, 1), "%s exists: Save again to replace it.",
+                           to_utf8(from_utf8(replace_).filename()).c_str());
+    }
     if (!keep) {
         ImGui::CloseCurrentPopup();
         open_ = false;
     }
     ImGui::EndPopup();
     return confirmed;
+}
+
+std::string FileDialog::save_target() const {
+    if (!name_buf_[0]) return {};
+    fs::path p = from_utf8(name_buf_);
+    if (!ext_.empty() && !p.has_extension()) p += from_utf8(ext_);
+    return to_utf8(p.is_absolute() ? p : dir_ / p);
+}
+
+bool FileDialog::submit() {
+    result_.clear();
+    if (mode_ == Mode::Open) {
+        for (size_t i = 0; i < entries_.size(); ++i)
+            if (selected_[i] && !entries_[i].dir) result_.push_back(to_utf8(dir_ / from_utf8(entries_[i].name)));
+        if (result_.empty() && name_buf_[0]) {
+            fs::path p = from_utf8(name_buf_);
+            result_.push_back(to_utf8(p.is_absolute() ? p : dir_ / p));
+        }
+    } else if (std::string target = save_target(); !target.empty()) {
+        // A click on a file fills in its name: replacing it takes a second press.
+        std::error_code ec;
+        const fs::path tp = from_utf8(target);
+        if (target != replace_ && fs::exists(tp, ec) && !fs::is_directory(tp, ec)) {
+            replace_ = std::move(target);
+            return false;
+        }
+        result_.push_back(std::move(target));
+    }
+    replace_.clear();
+    return !result_.empty();
+}
+
+void FileDialog::reject(const std::string& why) {
+    error_ = why;
+    result_.clear();
+    replace_.clear();
+    request_open_ = true;
 }
 
 }  // namespace svkt::viewer

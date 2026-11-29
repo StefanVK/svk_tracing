@@ -14,6 +14,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <filesystem>
 #include <initializer_list>
 #include <utility>
 
@@ -204,6 +206,21 @@ void App::find(const std::string& query, proto::Severity min_severity) {
     tab_pending_ = true;
 }
 
+void App::find_name(const std::string& name) {
+    // The field shows the name (cut to fit, between characters); the search uses all of it. Editing the field, or
+    // the exact / args options, goes back to a text search.
+    size_t n = std::min(name.size(), sizeof(find_query_) - 1);
+    if (n < name.size())
+        while (n > 0 && (static_cast<unsigned char>(name[n]) & 0xC0) == 0x80) --n;
+    std::memcpy(find_query_, name.data(), n);
+    find_query_[n] = 0;
+    find_pending_ = false;
+    find_severity_ = 0;
+    find_.start_name(model_, name, find_fibers_, find_keep_, find_skip_streams());
+    pending_tab_ = Tab::Find;
+    tab_pending_ = true;
+}
+
 bool App::needs_redraw() const {
     if (timeline_.animating() || timeline_.flashing() || timeline_.follow_live || last_ingest_.pending ||
         timeline_.related_busy())
@@ -256,7 +273,7 @@ void App::frame() {
         memory_cost_ns_ = memory_ns_ - t_mem;
     }
     for (auto& l : model_.take_log()) log(std::move(l));
-    if (std::string req = timeline_.take_find_request(); !req.empty()) find(req);
+    if (std::string req = timeline_.take_find_request(); !req.empty()) find_name(req);
     handle_shortcuts();
 
     const ImGuiViewport* vp = ImGui::GetMainViewport();
@@ -771,8 +788,7 @@ void App::update_jobs() {
     // A process hidden or shown since the search: search again over the processes now shown (same query and
     // options; an unsubmitted edit of the query field stays pending).
     else if (find_.active() && !find_hidden_ && find_.skip_streams() != find_skip_streams())
-        find_.start(model_, find_.query(), find_.exact(), find_.fiber_slices(), find_.keep(), find_.args(),
-                    find_skip_streams(), find_.min_severity());
+        find_.restart(model_, find_.keep(), find_skip_streams());
     if (find_.running()) find_.advance(model_, 3.0);
     if (msgs_visible_ || show_msg_window_ || msgs_.building()) {
         msgs_.set_filter(msg_filter_, static_cast<uint8_t>(msg_level_), static_cast<proto::Severity>(msg_severity_));
@@ -783,14 +799,39 @@ void App::update_jobs() {
 // ---------------------------------------------------------------------------------------------------------------
 // Dialogs and saving
 // ---------------------------------------------------------------------------------------------------------------
-void App::start_save(bool chrome) {
+bool App::request_save(const std::string& path, bool chrome, std::string* why) {
+    if (std::string problem = save_target_problem(path); !problem.empty()) {
+        log("save refused: " + problem);
+        if (why) *why = std::move(problem);
+        return false;
+    }
+    pending_save_path_ = path;
     pending_save_chrome_ = chrome;
     pending_save_frames_ = 2;  // show the "saving" note for one frame, then save (blocking) at the next frame start
+    return true;
+}
+
+std::string App::save_target_problem(const std::string& path) const {
+    // The reader holds such a file open: on POSIX a save would truncate it under the reader (the rest of the trace
+    // lost, the reader then reading the new bytes). Compared as files, not as names (relative paths, links).
+    const std::filesystem::path target = FileDialog::from_utf8(path);
+    for (const SourceInfo& si : model_.sources()) {
+        if (si.kind != SourceKind::File || si.done) continue;
+        std::error_code ec;  // (no such file, or a name that is not a path: not this one)
+        if (std::filesystem::equivalent(FileDialog::from_utf8(si.name), target, ec) && !ec)
+            return path + " is still being loaded; save to another file, or once it has loaded";
+    }
+    return {};
 }
 
 void App::do_pending_save() {
     if (pending_save_frames_ <= 0) return;
     if (--pending_save_frames_ > 0) return;
+    // (Checked again: a file may have been opened since the request.)
+    if (std::string problem = save_target_problem(pending_save_path_); !problem.empty()) {
+        log("save refused: " + problem);
+        return;
+    }
     const uint64_t t0 = monotonic_ns();
     model_.flush_pending();  // include data that is still staged for the time-sliced merge
     std::string err;
@@ -810,20 +851,22 @@ void App::draw_dialogs() {
     bool budget_editing = false;  // the memory budget field (Settings) is being edited
     if (dialog_.draw()) {
         const auto& paths = dialog_.paths();
+        bool again = false;  // the dialog is shown again (same purpose)
         switch (dialog_purpose_) {
             case DialogPurpose::Open:
                 for (const auto& p : paths) open_file(p);
                 break;
             case DialogPurpose::SaveSession:
             case DialogPurpose::ExportChrome:
-                if (!paths.empty()) {
-                    pending_save_path_ = paths[0];
-                    start_save(dialog_purpose_ == DialogPurpose::ExportChrome);
+                if (std::string why;
+                    !paths.empty() && !request_save(paths[0], dialog_purpose_ == DialogPurpose::ExportChrome, &why)) {
+                    dialog_.reject(why);  // (with the reason)
+                    again = true;
                 }
                 break;
             case DialogPurpose::None: break;
         }
-        dialog_purpose_ = DialogPurpose::None;
+        if (!again) dialog_purpose_ = DialogPurpose::None;
     }
     if (pending_save_frames_ > 0) {
         const ImGuiViewport* vp = ImGui::GetMainViewport();

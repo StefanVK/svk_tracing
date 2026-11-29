@@ -57,7 +57,8 @@ private:
 // Range statistics (per name text)
 // ---------------------------------------------------------------------------------------------------------------
 struct StatsRow {
-    std::string name;
+    std::string name;      // "<unnamed>" for the zones without a name (unnamed set)
+    bool unnamed = false;  // (a zone really named "<unnamed>" has a row of its own)
     uint64_t count = 0;
     int64_t total_ns = 0, min_ns = 0, max_ns = 0;
     reader::DurationHistogram hist;  // the same durations: percentiles and the distribution tooltip
@@ -139,6 +140,13 @@ public:
     void start(const reader::TraceModel& m, const std::string& query, bool exact, bool include_fiber_slices,
                Keep keep = Keep::Earliest, bool include_args = false, std::vector<uint32_t> skip_streams = {},
                proto::Severity min_severity = proto::Severity::Info);
+    // The zones named exactly `name` (case-sensitive, the way Statistics tells names apart; empty: the zones without
+    // a name), not by a part of it nor by an argument: "Find all with this name" and a click on a Statistics row.
+    void start_name(const reader::TraceModel& m, const std::string& name, bool include_fiber_slices,
+                    Keep keep = Keep::Earliest, std::vector<uint32_t> skip_streams = {},
+                    proto::Severity min_severity = proto::Severity::Info);
+    // The same search again (text or name) with another keep order or other skipped processes.
+    void restart(const reader::TraceModel& m, Keep keep, std::vector<uint32_t> skip_streams);
     bool advance(const reader::TraceModel& m, double budget_ms);
     void clear();
     bool running() const { return running_; }
@@ -148,13 +156,14 @@ public:
     bool exact() const { return exact_; }
     bool fiber_slices() const { return fibers_; }
     bool args() const { return args_; }
+    bool by_name() const { return by_name_; }  // started by start_name: query() is the name
     Keep keep() const { return keep_; }
     proto::Severity min_severity() const { return min_severity_; }
-    // A search was started (a query, or a severity filter) and not cleared.
-    bool active() const { return !query_.empty() || min_severity_ != proto::Severity::Info; }
+    // A search was started (a query, a name, or a severity filter) and not cleared.
+    bool active() const { return by_name_ || !query_.empty() || min_severity_ != proto::Severity::Info; }
     const std::vector<uint32_t>& skip_streams() const { return skip_streams_; }
-    // An argument that matches the query of the running / last search (whatever include_args was).
-    bool arg_matches(const reader::Arg& a) const { return viewer::arg_matches(a, needle_, exact_); }
+    // An argument that matches the query of the running / last search (whatever include_args was; none by name).
+    bool arg_matches(const reader::Arg& a) const { return !by_name_ && viewer::arg_matches(a, needle_, exact_); }
     // Sorted by begin once finished; beyond kMaxHits matches only the first kMaxHits by keep() are kept.
     const std::vector<FindHit>& hits() const { return hits_; }
     uint64_t total_matches() const { return total_; }
@@ -167,10 +176,11 @@ public:
     uint64_t generation() const { return generation_; }
 
 private:
+    void begin(const reader::TraceModel& m);  // starts the search set up in the members
     bool name_matches(const reader::TraceModel& m, uint32_t id);
     std::string query_, needle_;
     std::vector<uint32_t> skip_streams_;
-    bool exact_ = false, fibers_ = false, args_ = false;
+    bool exact_ = false, fibers_ = false, args_ = false, by_name_ = false;
     Keep keep_ = Keep::Earliest;
     proto::Severity min_severity_ = proto::Severity::Info;
     ZoneScan scan_;

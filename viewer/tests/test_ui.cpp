@@ -17,6 +17,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <set>
 #include <string>
@@ -229,6 +231,11 @@ TEST_CASE("headless UI: load, sweep, hover, select, panels") {
         CHECK(r->hist.count() == expect);
         CHECK(app.whole_trace_stats("no such name") == nullptr);
         CHECK_FALSE(app.name_stats_job().running());
+        // "Find all with this name" / a Statistics row: as many zones as the row counts.
+        app.find_name("decode");
+        for (int i = 0; i < 400 && app.find_job().running(); ++i) frame(app);
+        CHECK(app.find_job().by_name());
+        CHECK(app.find_job().total_matches() == expect);
     }
     app.show_tab(App::Tab::Messages);
     for (int i = 0; i < 100; ++i) frame(app);
@@ -312,6 +319,101 @@ TEST_CASE("headless UI: open a saved session file and a realtime demo source") {
     CHECK(app.model().streams().size() == 4);
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
+}
+
+namespace {
+
+std::string read_file(const std::filesystem::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+}  // namespace
+
+TEST_CASE("headless UI: no save over a file that is still loading") {
+    Headless h;
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / ("svkt_viewer_save_" + std::to_string(current_pid()));
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir);
+    const std::string path = (dir / "session.svkt").string();
+    {
+        TraceModel m;
+        const SourceId src = m.add_manual_source("x");
+        SynthOptions so;
+        so.zones = 30000;
+        SynthGenerator gen(so, [&](uint32_t sid, std::vector<uint8_t>&& b) { m.feed(src, sid, b.data(), b.size()); });
+        while (gen.step(10000)) {
+        }
+        gen.finish();
+        m.end_manual_source(src);
+        m.ingest_all();
+        std::string err;
+        REQUIRE(save_svkt(m, path, &err));
+    }
+    const std::string original = read_file(path);
+    REQUIRE(!original.empty());
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    app.set_ingest_paused(true);  // (the file stays open, not read to its end)
+    REQUIRE(app.open_file(path));
+    frame(app);
+    REQUIRE_FALSE(app.model().sources()[0].done);
+    // Refused, also under another spelling of the same file, and as a Chrome JSON export.
+    std::string why;
+    CHECK_FALSE(app.request_save(path, false, &why));
+    CHECK(why.find("still being loaded") != std::string::npos);
+    CHECK_FALSE(app.request_save((dir / "." / "session.svkt").string(), false));
+    CHECK_FALSE(app.request_save(path, true));
+    for (int i = 0; i < 4; ++i) frame(app);
+    CHECK(read_file(path) == original);
+    // Loaded completely: nothing lost.
+    app.set_ingest_paused(false);
+    load(app);
+    CHECK(app.model().sources()[0].error.empty());
+    CHECK(app.model().total_zones() > 30000);
+    // Another file, or the same one once loaded: saved.
+    const std::string other = (dir / "other.svkt").string();
+    CHECK(app.request_save(other, false));
+    for (int i = 0; i < 4; ++i) frame(app);
+    CHECK(fs::file_size(other, ec) > 0);
+    CHECK(app.request_save(path, false));
+    for (int i = 0; i < 4; ++i) frame(app);
+    fs::remove_all(dir, ec);
+}
+
+TEST_CASE("headless UI: the save dialog asks before it replaces a file") {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / ("svkt_viewer_dialog_" + std::to_string(current_pid()));
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir);
+    std::ofstream(dir / "existing.svkt", std::ios::binary) << "x";
+    FileDialog d;
+    // An existing file (as a click on it fills in): the first press asks, the second replaces.
+    d.open(FileDialog::Mode::Save, "Save session", ".svkt", FileDialog::to_utf8(dir / "existing.svkt"));
+    CHECK_FALSE(d.submit());
+    CHECK(d.replace_asked());
+    CHECK(d.paths().empty());
+    CHECK(d.submit());
+    REQUIRE(d.paths().size() == 1);
+    CHECK(fs::equivalent(FileDialog::from_utf8(d.paths()[0]), dir / "existing.svkt"));
+    CHECK_FALSE(d.replace_asked());
+    // A new name (the extension added): at once.
+    d.open(FileDialog::Mode::Save, "Save session", ".svkt", FileDialog::to_utf8(dir / "new"));
+    CHECK(d.submit());
+    REQUIRE(d.paths().size() == 1);
+    CHECK(FileDialog::from_utf8(d.paths()[0]).filename() == "new.svkt");
+    // Asked again after reopening; a rejected result shows the dialog again.
+    d.open(FileDialog::Mode::Save, "Save session", ".svkt", FileDialog::to_utf8(dir / "existing.svkt"));
+    CHECK_FALSE(d.submit());
+    d.reject("busy");
+    CHECK(d.is_open());
+    CHECK_FALSE(d.replace_asked());
+    CHECK_FALSE(d.submit());  // (asks again)
+    fs::remove_all(dir, ec);
 }
 
 namespace {

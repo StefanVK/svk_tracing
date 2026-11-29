@@ -117,7 +117,8 @@ bool StatsJob::advance(const TraceModel& m, double budget_ms) {
     results_.reserve(merged.size());
     for (auto& [name, a] : merged) {
         StatsRow r;
-        r.name = name.empty() ? std::string("<unnamed>") : name;
+        r.unnamed = name.empty();
+        r.name = r.unnamed ? std::string("<unnamed>") : name;
         r.count = a.count;
         r.total_ns = a.total;
         r.min_ns = a.count ? a.mn : 0;
@@ -186,6 +187,7 @@ void FindJob::clear() {
     total_ = 0;
     by_arg_ = 0;
     query_.clear();
+    by_name_ = false;
     min_severity_ = proto::Severity::Info;
     ++generation_;
 }
@@ -198,8 +200,33 @@ void FindJob::start(const TraceModel& m, const std::string& query, bool exact, b
     exact_ = exact;
     fibers_ = include_fiber_slices;
     args_ = include_args;
+    by_name_ = false;
     keep_ = keep;
     min_severity_ = min_severity;
+    begin(m);
+}
+
+void FindJob::start_name(const TraceModel& m, const std::string& name, bool include_fiber_slices, Keep keep,
+                         std::vector<uint32_t> skip_streams, proto::Severity min_severity) {
+    query_ = name;
+    skip_streams_ = std::move(skip_streams);
+    needle_.clear();
+    exact_ = true;
+    fibers_ = include_fiber_slices;
+    args_ = false;
+    by_name_ = true;
+    keep_ = keep;
+    min_severity_ = min_severity;
+    begin(m);
+}
+
+void FindJob::restart(const TraceModel& m, Keep keep, std::vector<uint32_t> skip_streams) {
+    keep_ = keep;
+    skip_streams_ = std::move(skip_streams);
+    begin(m);
+}
+
+void FindJob::begin(const TraceModel& m) {
     match_.assign(m.strings().size(), int8_t(-1));
     hits_.clear();
     total_ = 0;
@@ -236,7 +263,9 @@ bool FindJob::name_matches(const TraceModel& m, uint32_t id) {
     int8_t& c = match_[id];
     if (c < 0) {
         std::string_view text = m.str(id);
-        c = exact_ ? int8_t(to_lower_ascii(text) == needle_) : int8_t(icontains(text, needle_));
+        c = by_name_ ? int8_t(text == query_)
+            : exact_ ? int8_t(to_lower_ascii(text) == needle_)
+                     : int8_t(icontains(text, needle_));
     }
     return c != 0;
 }
@@ -255,7 +284,7 @@ bool FindJob::advance(const TraceModel& m, double budget_ms) {
             default: return a.begin_tl < b.begin_tl;
         }
     };
-    const bool any_name = needle_.empty();  // (a severity filter alone)
+    const bool any_name = !by_name_ && needle_.empty();  // (a severity filter alone)
     const auto min_sev = uint8_t(min_severity_);
     const bool finished = scan_.run(m, budget, [&](uint32_t ti, int32_t lane, const Zone& z) {
         if (uint8_t(z.severity()) < min_sev) return;
@@ -269,7 +298,7 @@ bool FindJob::advance(const TraceModel& m, double budget_ms) {
                 by_name = any_name || name_matches(m, nid);
             } else {
                 std::string_view n = m.zone_name(z);
-                by_name = any_name || (exact_ ? iequals(n, needle_) : icontains(n, needle_));
+                by_name = any_name || (by_name_ ? n == query_ : exact_ ? iequals(n, needle_) : icontains(n, needle_));
             }
         } else {
             nid = m.zone_name_id(z);

@@ -659,6 +659,97 @@ TEST_CASE("find job keeps the first matches of the sort order when the list is t
     }
 }
 
+TEST_CASE("find job by name: exactly that name, whole and case-sensitive, no arguments; the unnamed zones") {
+    namespace P = svkt::proto;
+    using svkt::test::Builder;
+    using svkt::test::TestArg;
+    TraceModel m;
+    const SourceId src = m.add_manual_source("by-name");
+    Builder b;
+    b.hello(8, 1.0, "find-name-domain");
+    b.clock(0, 0, 1700000000000000000ull);
+    // Two names longer than the Find field (255 bytes) that differ only after 300 bytes.
+    const std::string common(300, 'n');
+    const std::string long_a = common + "<int>", long_b = common + "<float>";
+    b.str(1, "decode");
+    b.str(2, "decode_header");
+    b.str(3, "Decode");
+    b.str(4, "other");
+    b.str(5, long_a);
+    b.str(6, long_b);
+    b.str(7, "what");
+    for (uint32_t i = 1; i <= 6; ++i) b.loc(i, i, 0, 0, 10 + i, 0, 1);
+    b.loc(7, 0, 0, 0, 20, 0, 1);  // no name
+    b.track(1, P::TrackKind::Thread, "main", 1);
+    // Zone i lasts 1000 + i ns.
+    b.begin_events(1);
+    b.zone(1, 0, 1, 0, 10000, 11000);                                 // 0 decode
+    b.zone(1, 0, 2, 0, 20000, 21001);                                 // 1 decode_header
+    b.zone(1, 0, 3, 0, 30000, 31002);                                 // 2 Decode
+    b.zone(1, 0, 4, 0, 40000, 41003, {}, {TestArg::S(7, "decode")});  // 3 other, what=decode
+    b.zone(1, 0, 5, 0, 50000, 51004);                                 // 4 long a
+    b.zone(1, 0, 6, 0, 60000, 61005);                                 // 5 long b
+    b.zone(1, 0, 7, 0, 70000, 71006);                                 // 6 unnamed
+    b.zone(1, 0, 1, 0, 80000, 81007);                                 // 7 decode
+    b.end_events();
+    m.feed(src, 0, b.out.data(), b.out.size());
+    m.end_manual_source(src);
+    m.ingest_all();
+    REQUIRE(m.total_zones() == 8);
+
+    FindJob fj;
+    using V = std::vector<int>;
+    auto ids = [&] {
+        while (!fj.advance(m, 0.0)) {
+        }
+        V out;
+        for (const FindHit& h : fj.hits()) out.push_back(int(h.duration - 1000));
+        CHECK(fj.total_matches() == out.size());
+        return out;
+    };
+    auto by_name = [&](const std::string& name) {
+        fj.start_name(m, name, false);
+        CHECK(fj.by_name());
+        CHECK(fj.active());
+        return ids();
+    };
+    CHECK(by_name("decode") == V{0, 7});
+    CHECK(by_name("Decode") == V{2});
+    CHECK(by_name(long_a) == V{4});
+    CHECK(by_name(long_b) == V{5});
+    CHECK(by_name("") == V{6});  // (the Statistics row "<unnamed>")
+    CHECK(by_name("<unnamed>").empty());
+    // Another keep order or other skipped processes: still by name.
+    fj.start_name(m, "decode", false);
+    ids();
+    fj.restart(m, FindJob::Keep::Longest, {});
+    CHECK(fj.by_name());
+    CHECK(ids() == V{0, 7});
+    // A text search is still by part of the name and by argument, case-insensitive.
+    fj.start(m, "decode", false, false, FindJob::Keep::Earliest, true);
+    CHECK_FALSE(fj.by_name());
+    CHECK(ids() == V{0, 1, 2, 3, 7});
+    fj.start(m, common.substr(0, 255), false, false, FindJob::Keep::Earliest, false);
+    CHECK(ids() == V{4, 5});
+
+    // Statistics marks the unnamed row (a zone really named "<unnamed>" would have a row of its own).
+    StatsJob sj;
+    StatsJob::Params params;
+    params.t0 = m.timeline_first();
+    params.t1 = m.timeline_last();
+    sj.start(m, params);
+    while (!sj.advance(m, 0.0)) {
+    }
+    size_t unnamed = 0;
+    for (const StatsRow& r : sj.results())
+        if (r.unnamed) {
+            ++unnamed;
+            CHECK(r.name == "<unnamed>");
+            CHECK(r.count == 1);
+        }
+    CHECK(unnamed == 1);
+}
+
 TEST_CASE("find job matches zone arguments: key, value and key=value") {
     namespace P = svkt::proto;
     using svkt::test::Builder;
@@ -1079,8 +1170,149 @@ TEST_CASE("settings file: saves what the user changes, not the command line's va
         parse_prefs(read_all(), f);
         CHECK(f.max_depth_shown == 5);
     }
-    CHECK_FALSE(fs::exists(fs::path(path) += ".tmp"));
+    for (const auto& e : fs::directory_iterator(path.parent_path())) CHECK(e.path().extension() != ".tmp");
     fs::remove_all(dir, ec);
+}
+
+namespace {
+
+struct PrefsDir {
+    std::filesystem::path dir, path;
+    explicit PrefsDir(const char* name) {
+        dir = std::filesystem::temp_directory_path() /
+              ("svkt_viewer_prefs_" + std::string(name) + "_" + std::to_string(current_pid()));
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir);
+        path = dir / "viewer.ini";
+    }
+    ~PrefsDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+    PrefsDir(const PrefsDir&) = delete;
+    PrefsDir& operator=(const PrefsDir&) = delete;
+    std::string text() const {
+        std::ifstream in(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    void put(const std::string& s) const { std::ofstream(path, std::ios::binary | std::ios::trunc) << s; }
+    bool no_tmp() const {
+        for (const auto& e : std::filesystem::directory_iterator(dir))
+            if (e.path().extension() == ".tmp") return false;
+        return true;
+    }
+};
+
+}  // namespace
+
+TEST_CASE("settings file: command-line values set before load() are not saved (no file, a file without the key)") {
+    // The App sets the budgets of --memory-budget-mb / --ingest-budget-ms before main reads the file.
+    for (const bool file : {false, true}) {
+        CAPTURE(file);
+        PrefsDir d("cli");
+        if (file) d.put("flow_names=1\n");  // (an older file: no budget keys)
+        PrefsFile p(d.path);
+        TimelineSettings s;
+        s.memory_budget_mib = 256;
+        s.ingest_budget_ms = 20;
+        CHECK(p.load(s));
+        CHECK(s.memory_budget_mib == 256);  // (the run keeps them)
+        CHECK(s.flow_labels == file);
+        p.start(s);
+        s.hide_idle_tracks = !s.hide_idle_tracks;  // any change
+        p.update(s, 5000000000ull);
+        p.flush();
+        TimelineSettings f;
+        parse_prefs(d.text(), f);
+        CHECK(f.memory_budget_mib == TimelineSettings{}.memory_budget_mib);
+        CHECK(f.ingest_budget_ms == TimelineSettings{}.ingest_budget_ms);
+        CHECK(f.hide_idle_tracks == s.hide_idle_tracks);
+        CHECK(f.flow_labels == file);
+        // Changed in the UI: saved.
+        s.memory_budget_mib = 512;
+        p.update(s, 7000000000ull);
+        p.flush();
+        parse_prefs(d.text(), f);
+        CHECK(f.memory_budget_mib == 512);
+        CHECK(f.ingest_budget_ms == TimelineSettings{}.ingest_budget_ms);
+    }
+}
+
+TEST_CASE("settings file: one that cannot be read whole is never rewritten") {
+    PrefsDir d("unreadable");
+    // Longer than kMaxBytes: a key before the cut, then a key and an unknown key after it.
+    std::string big = "max_depth_shown=7\n";
+    while (big.size() <= PrefsFile::kMaxBytes) big += "# padding padding padding padding padding padding padding\n";
+    big += "flow_names=1\nfuture_key=42\n";
+    d.put(big);
+    {
+        PrefsFile p(d.path);
+        TimelineSettings s;
+        CHECK_FALSE(p.load(s));
+        CHECK(s == TimelineSettings{});  // the defaults
+        p.start(s);
+        s.animate_highlights = !s.animate_highlights;
+        p.update(s, 5000000000ull);
+        CHECK(p.take_error().find("not saved") != std::string::npos);  // said once
+        s.lod_px = 4.0f;
+        p.update(s, 7000000000ull);
+        p.flush();
+        CHECK(p.take_error().empty());
+        CHECK(d.text() == big);
+        CHECK(d.no_tmp());
+    }
+    // A directory in its place: not read, and no temporary file is written next to it.
+    std::filesystem::remove(d.path);
+    std::filesystem::create_directories(d.path);
+    {
+        PrefsFile p(d.path);
+        TimelineSettings s;
+        CHECK_FALSE(p.load(s));
+        p.start(s);
+        s.flow_labels = true;
+        p.update(s, 5000000000ull);
+        p.flush();
+        CHECK(std::filesystem::is_directory(d.path));
+        CHECK(d.no_tmp());
+    }
+}
+
+TEST_CASE("settings file: two viewers keep each other's changes") {
+    PrefsDir d("two");
+    d.put("time_axis=seconds\n");
+    PrefsFile a(d.path), b(d.path);
+    TimelineSettings sa, sb;
+    CHECK(a.load(sa));
+    CHECK(b.load(sb));
+    a.start(sa);
+    b.start(sb);
+    // A changes the time axis and adds a remote host.
+    sa.time_axis = TimeAxis::LocalTime;
+    sa.remote_hosts = {"ssh://cell-7"};
+    a.update(sa, 5000000000ull);
+    a.flush();
+    // A newer version adds a key meanwhile.
+    std::ofstream(d.path, std::ios::binary | std::ios::app) << "future_key=42\n";
+    // B, started before, changes something else.
+    sb.hide_idle_tracks = !sb.hide_idle_tracks;
+    b.update(sb, 5000000000ull);
+    b.flush();
+    TimelineSettings f;
+    std::string unknown;
+    parse_prefs(d.text(), f, &unknown);
+    CHECK(f.time_axis == TimeAxis::LocalTime);
+    CHECK(f.remote_hosts == std::vector<std::string>{"ssh://cell-7"});
+    CHECK(f.hide_idle_tracks == sb.hide_idle_tracks);
+    CHECK(unknown == "future_key=42\n");
+    // A changes its own key again: B's change stays.
+    sa.time_axis = TimeAxis::Utc;
+    a.update(sa, 7000000000ull);
+    a.flush();
+    parse_prefs(d.text(), f);
+    CHECK(f.time_axis == TimeAxis::Utc);
+    CHECK(f.hide_idle_tracks == sb.hide_idle_tracks);
+    CHECK(d.no_tmp());
 }
 
 // ---------------------------------------------------------------------------------------------------------------

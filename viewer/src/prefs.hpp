@@ -25,15 +25,18 @@ std::string format_prefs(const TimelineSettings& s);
 size_t parse_prefs(std::string_view text, TimelineSettings& s, std::string* unknown = nullptr);
 
 // Keeps the file in step with what the user changes. Only the fields that change while the viewer runs are written
-// back: a value given on the command line for one run (applied between load() and start()) is not saved unless the
-// user then changes it.
+// back: a value given on the command line for one run (set in the settings before or after load(), before start())
+// is not saved unless the user then changes it. Each write reads the file again and puts this run's changes on top
+// of what it holds, so that several viewers running at once keep each other's changes (per key; not locked).
 class PrefsFile {
 public:
+    static constexpr size_t kMaxBytes = 1024 * 1024;  // a longer file is not read (a settings file has a few KiB)
+
     explicit PrefsFile(std::filesystem::path path) : path_(std::move(path)) {}
 
     const std::filesystem::path& path() const { return path_; }
-    // Reads the file into s (keys it lacks, or no file at all: s unchanged). False only when the file exists but
-    // cannot be read.
+    // Reads the file into s (keys it lacks, or no file at all: s unchanged). False when the file exists but cannot be
+    // read, or is longer than kMaxBytes: nothing is written back then (it would replace the file with the defaults).
     bool load(TimelineSettings& s);
     // The settings the UI starts from (after load() and the command-line overrides).
     void start(const TimelineSettings& s);
@@ -46,12 +49,17 @@ public:
     std::string take_error();
 
 private:
+    enum class Read { Ok, Missing, Failed };
+    Read read(std::string& text) const;
     bool write();
 
     std::filesystem::path path_;
-    TimelineSettings saved_{};  // what the file holds (or will, once written)
+    TimelineSettings saved_{};  // what the file holds (or will, once written); the defaults for keys it lacks
     TimelineSettings seen_{};   // the UI's settings at the last update()
     std::string unknown_;       // lines of keys this version does not know, kept
+    uint64_t changed_ = 0;      // a bit per field the user changed in this run
+    bool read_only_ = false;    // load() failed: never written
+    bool read_only_said_ = false;
     bool dirty_ = false;
     uint64_t last_write_ns_ = 0;
     std::string error_;

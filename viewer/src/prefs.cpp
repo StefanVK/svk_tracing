@@ -2,6 +2,8 @@
 
 #include "file_dialog.hpp"
 
+#include <svkt/reader/platform.hpp>
+
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -219,6 +221,7 @@ const Field kFields[] = {
          return true;
      }},
 };
+static_assert(std::size(kFields) <= 64, "PrefsFile::changed_ has a bit per field");
 
 std::string_view trim(std::string_view s) {
     while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
@@ -278,23 +281,34 @@ size_t parse_prefs(std::string_view text, TimelineSettings& s, std::string* unkn
     return applied;
 }
 
-bool PrefsFile::load(TimelineSettings& s) {
+PrefsFile::Read PrefsFile::read(std::string& text) const {
     std::error_code ec;
-    if (path_.empty() || !std::filesystem::exists(path_, ec)) {
-        saved_ = s;
-        return true;
-    }
-    saved_ = s;
+    if (path_.empty() || !std::filesystem::exists(path_, ec)) return Read::Missing;
+    if (!std::filesystem::is_regular_file(path_, ec)) return Read::Failed;  // (a directory opens on POSIX)
     std::ifstream in(path_, std::ios::binary);
-    if (!in) return false;
-    constexpr size_t kMax = 64 * 1024;  // a settings file is a few hundred bytes
-    std::string text(kMax, '\0');
-    in.read(text.data(), std::streamsize(kMax));  // a short read sets eof / fail, not bad
-    if (in.bad()) return false;
+    if (!in) return Read::Failed;
+    text.assign(kMaxBytes + 1, '\0');
+    in.read(text.data(), std::streamsize(kMaxBytes + 1));  // a short read sets eof / fail, not bad
+    if (in.bad()) return Read::Failed;
     text.resize(size_t(in.gcount()));
+    // Longer: not a settings file this version wrote. Not cut off and written back without its end.
+    return text.size() > kMaxBytes ? Read::Failed : Read::Ok;
+}
+
+bool PrefsFile::load(TimelineSettings& s) {
+    // saved_ is what the file holds, the defaults for the keys it lacks: never a value the caller set before (the
+    // command line's), which would be saved with the first change.
+    saved_ = TimelineSettings{};
     unknown_.clear();
-    parse_prefs(text, s, &unknown_);
-    saved_ = s;
+    changed_ = 0;
+    std::string text;
+    const Read r = read(text);
+    read_only_ = r == Read::Failed;
+    if (r != Read::Ok) return r == Read::Missing;
+    std::string unknown;
+    parse_prefs(text, saved_, &unknown);
+    parse_prefs(text, s);
+    unknown_ = std::move(unknown);
     return true;
 }
 
@@ -302,10 +316,13 @@ void PrefsFile::start(const TimelineSettings& s) { seen_ = s; }
 
 void PrefsFile::update(const TimelineSettings& s, uint64_t now_ns) {
     if (!(s == seen_)) {
-        for (const Field& f : kFields) {
+        for (size_t i = 0; i < std::size(kFields); ++i) {
+            const Field& f = kFields[i];
             if (!f.get) continue;
             const std::string v = f.get(s);
-            if (v != f.get(seen_)) f.set(saved_, v);
+            if (v == f.get(seen_)) continue;
+            f.set(saved_, v);
+            changed_ |= uint64_t(1) << i;
         }
         seen_ = s;
         dirty_ = true;
@@ -326,11 +343,29 @@ bool PrefsFile::write() {
     // A failed write is not retried until the next change (no attempt every second).
     dirty_ = false;
     if (path_.empty()) return false;
+    if (read_only_) {
+        // Unreadable at the start: writing would replace what it holds with the defaults. Said once.
+        if (!read_only_said_) error_ = "not saved: " + FileDialog::to_utf8(path_) + " could not be read at the start";
+        read_only_said_ = true;
+        return false;
+    }
+    // Another viewer may have written it since this one read it: what the file holds now, with the changes made here
+    // on top (per key; a list such as the remote hosts is one key).
+    if (std::string text; read(text) == Read::Ok) {
+        TimelineSettings now = saved_;
+        std::string unknown;
+        parse_prefs(text, now, &unknown);
+        for (size_t i = 0; i < std::size(kFields); ++i)
+            if (((changed_ >> i) & 1) != 0 && kFields[i].get) kFields[i].set(now, kFields[i].get(saved_));
+        saved_ = std::move(now);
+        unknown_ = std::move(unknown);
+    }
     std::error_code ec;
     std::filesystem::create_directories(path_.parent_path(), ec);
-    // Written next to it and renamed over it, so that a crash or a full disk never leaves half a file.
+    // Written next to it and renamed over it, so that a crash or a full disk never leaves half a file. The name is
+    // the process's own: two viewers writing at once do not share one.
     std::filesystem::path tmp = path_;
-    tmp += ".tmp";
+    tmp += "." + std::to_string(reader::current_pid()) + ".tmp";
     {
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
         out << "# svkt_viewer settings: rewritten by the viewer when a setting changes\n"

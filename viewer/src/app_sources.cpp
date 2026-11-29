@@ -192,9 +192,22 @@ void App::pump_sources() {
             const char* st = r.status == proto::ResponseStatus::Ok        ? "ok"
                              : r.status == proto::ResponseStatus::Refused ? "refused"
                                                                           : "failed";
-            std::string line = "save request #" + std::to_string(r.request_id) + " " + st + ": " + r.message;
-            s.responses.push_back(line);
+            // Bounded: a peer may send any number of responses, each with up to 64 KiB of text (the panel shows the
+            // last 3; the log keeps 5000 lines).
+            constexpr size_t kMaxMessage = 512, kKeep = 8;
+            std::string_view msg = r.message;
+            bool cut = false;
+            if (msg.size() > kMaxMessage) {
+                size_t n = kMaxMessage;
+                while (n > 0 && (static_cast<unsigned char>(msg[n]) & 0xC0) == 0x80) --n;  // (between characters)
+                msg = msg.substr(0, n);
+                cut = true;
+            }
+            std::string line = "save request #" + std::to_string(r.request_id) + " " + st + ": " + std::string(msg) +
+                               (cut ? " ..." : "");
             log(s.endpoint + ": " + line);
+            s.responses.push_back(std::move(line));
+            if (s.responses.size() > kKeep) s.responses.erase(s.responses.begin());
         }
         if (now - s.last_ns >= 1000000000ull && s.source < model_.sources().size()) {
             const SourceInfo& si = model_.sources()[s.source];

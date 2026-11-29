@@ -2506,8 +2506,13 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   (temporary file + rename) at most once a second while settings change and at exit.
   Only the fields changed in the UI are written back, so a command-line value for one
   run (`--max-depth`, `--time-axis`, `--ingest-budget-ms`, `--memory-budget-mb`) is not saved
-  unless changed afterwards; keys this version does not know are kept; malformed values are
-  skipped, numbers clamped.
+  unless changed afterwards (what the file is compared with is the file's content and the
+  defaults, never the settings as the command line left them); keys this version does not know are kept; malformed values are
+  skipped, numbers clamped. Each write reads the file again and applies this run's changed keys
+  on top, so two viewers keep each other's changes (last writer wins per key, a list is one key;
+  not locked: two writes in the same moment can still lose one), through a temporary file named
+  after the process. A file that exists but cannot be read, or is longer than 1 MiB, is
+  never written back in that run (it would be replaced by the defaults).
   `--screenshot` and `--selftest` neither read nor write it (reproducible output);
   `--no-settings` turns it off for an interactive run. Not persisted: window size, panel
   layout, label column width, track filter.
