@@ -407,7 +407,7 @@ class Config:
         self.bind_address = "127.0.0.1"
         self.enable_server = True
         self.enable_discovery = True         # local registry file (PROTOCOL 7.2)
-        self.discovery_multicast = False     # also announce by multicast (PROTOCOL 7.1)
+        self.discovery_multicast = True      # also announce by multicast (PROTOCOL 7.1)
         # Shared tiers: (capacity in records, min_level). Tier 0 receives everything
         # >= its min_level; tier k+1 is fed by demotion out of tier k.
         self.tiers = [(100_000, DETAIL), (50_000, NORMAL), (25_000, IMPORTANT)]

@@ -182,7 +182,7 @@ int main(int argc, char** argv) {
     std::string command;
     for (size_t i = 1; i < rest.size(); ++i) command += (i > 1 ? " " : "") + rest[i];
     std::fflush(stdout);
-    const int st = std::system(command.c_str());
+    const int st = std::system(command.c_str());  // NOLINT(bugprone-command-processor): it stands in for ssh
 #ifdef _WIN32
     return st;
 #else

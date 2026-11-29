@@ -30,10 +30,11 @@ what it protects and what it does not. They hold for the C++ library and the Pyt
   (`"0.0.0.0"` or one interface's address) is an explicit choice of the application. The C++
   library listens on IPv4 only; the Python client also accepts an IPv6 address (`"::"` listens on
   every IPv6 interface, and such a listener is not announced by multicast).
-* Discovery: by default the process writes only a registry file on its own machine
-  (`enable_discovery`). Multicast announcements on the network are off unless the application sets
-  `discovery_multicast = true`; they are then sent only on the interfaces the server listens on
-  (loopback only for a `127.x.x.x` bind), with TTL 1.
+* Discovery: the process writes a registry file on its own machine (`enable_discovery`) and sends
+  multicast announcements (`discovery_multicast`, on by default) only on the interfaces the server
+  listens on, with TTL 1: with the default loopback bind on loopback only, so nothing is announced
+  on the network unless the application also listens there. `discovery_multicast = false` turns
+  the announcements off.
 * Loopback is not private on a multi-user machine: **any local user** who can connect to the port
   can read the trace. What it carries can contain sensitive data:
   * zone names, arguments, messages and thread names;

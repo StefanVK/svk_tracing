@@ -1,6 +1,7 @@
 # Allowlist: the build context is only the source tree. Everything else in the checkout (build*/ dirs,
 # out/, .vs/, .git/, captures) stays out. A new top-level source directory must be added here.
 *
+!.clang-tidy
 !CMakeLists.txt
 !README.md
 !bench/

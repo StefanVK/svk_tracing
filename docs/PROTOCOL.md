@@ -417,8 +417,8 @@ tracks carry `FiberSlice` records for the intervals they executed each fiber.
 
 ### 7.1 Multicast announcements
 
-Optional, and off unless the application enables it (`discovery_multicast` in the C++ and
-Python clients; the local registry of 7.2 does not depend on it). Such producers send an
+Optional; on unless the application turns it off (`discovery_multicast` in the C++ and
+Python clients; the local registry of 7.2 does not depend on it). Producers send an
 announcement every second to IPv4 multicast
 group **239.255.47.73**, UDP port **47473**, TTL 1, `IP_MULTICAST_LOOP` on, on
 every up interface the producer listens on (`IP_MULTICAST_IF`): all of them for

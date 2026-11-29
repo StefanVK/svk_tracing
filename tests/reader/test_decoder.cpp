@@ -195,6 +195,7 @@ const std::vector<std::string> kExpected = {
     "track 9 1 11 5 99 fib",
     "hbegin 1",
     "events 9",
+    // NOLINTNEXTLINE(bugprone-suspicious-missing-comma): one line, split for the line length
     "zone 2 3 7 2 1 1000 2000 f=1/42;3/43; "
     "a=[1:1:-5:0:0:][1:2:0:7:0:][1:3:0:0:2.5:][1:4:0:1:0:][1:5:0:0:0:txt][1:6:0:1:0:]",
     "instant 1 5 2 0 1500 f=2/44; a=[1:1:1:0:0:]",
@@ -427,7 +428,7 @@ TEST(Decoder, DecoderModelRandomMutationFuzzingNeverCrashesOrHangs) {
                 case 1: v[pos] ^= uint8_t(1u << (rng() % 8)); break;
                 case 2: v.erase(v.begin() + std::ptrdiff_t(pos)); break;
                 case 3: v.insert(v.begin() + std::ptrdiff_t(pos), uint8_t(rng())); break;
-                case 4: v.resize(pos + 1); break;
+                default: v.resize(pos + 1); break;
             }
             if (v.empty()) v.push_back(0);
         }

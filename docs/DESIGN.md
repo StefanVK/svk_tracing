@@ -102,7 +102,7 @@ struct Config {
     uint16_t port = 47474;                    // tries port..port+port_range-1; 0 = ephemeral (tests)
     uint16_t port_range = 16;
     bool     enable_discovery = true;         // local registry file
-    bool     discovery_multicast = false;     // also announce by multicast, where the server listens
+    bool     discovery_multicast = true;      // also announce by multicast, where the server listens
     uint32_t stream_interval_ms = 2;          // streamer poll period
     bool     use_tsc = true;                  // rdtsc when an invariant TSC is available
     bool     allow_remote_save = true;        // SaveRequest from loopback peers
@@ -843,17 +843,17 @@ exports so they never stall streaming.
 * Binds TCP (Windows `SO_EXCLUSIVEADDRUSE`; port probing over `port_range`;
   `port = 0` → ephemeral for tests; an empty `bind_address` is refused, not taken as
   every interface), registry file (only when it listens on 0.0.0.0 or 127.0.0.1, where
-  consumers of the file connect) and, if `discovery_multicast`,
+  consumers of the file connect) and, unless `discovery_multicast` is turned off,
   multicast announcements every 1 s on the interfaces it listens on (a loopback bind
   announces on loopback only) (PROTOCOL §7), keeps the free-chunk reserve filled
   (background demotion), records clock samples.
 * Network exposure: the stream has no authentication and no encryption, and a peer
   that can connect gets the whole retained history, holds a consumer slot and
   makes the server thread copy the pool for its handshake. The defaults therefore
-  keep a producer off the network: it listens on 127.0.0.1 and is announced only by
-  the registry file on its own machine. Listening on the network (`bind_address`) and
-  announcing there (`discovery_multicast`) are separate, explicit choices of the
-  application. Remote viewing is meant to go through an SSH tunnel to the loopback
+  keep a producer off the network: it listens on 127.0.0.1 and is announced only on
+  its own machine (registry file, multicast on loopback). Listening on the network
+  (`bind_address`) is an explicit choice of the application; multicast announcements
+  follow it there unless `discovery_multicast` is turned off. Remote viewing is meant to go through an SSH tunnel to the loopback
   port (USER_GUIDE "Remote access"): authentication and encryption are then SSH's, at no
   cost in the library; the tunnelled consumer is a loopback peer to the producer
   (`allow_remote_save` applies to it).

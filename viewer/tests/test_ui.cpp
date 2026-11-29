@@ -437,7 +437,6 @@ TEST(ViewerUi, HeadlessUITheSaveDialogAsksBeforeItReplacesAFile) {
 
 // file dialog: names that are not valid UTF-16 and names cut in the name field do not throw
 TEST(ViewerUi, FileDialogNamesThatAreNotValidUTF16AndNamesCutInTheNameFieldDoNotThrow) {
-    namespace fs = std::filesystem;
     // A selected name longer than the field is cut at a code point (NTFS allows 255 UTF-16 units: 3 bytes each).
     std::string cjk;
     for (int i = 0; i < 200; ++i) cjk += "\xE4\xB8\xAD";
@@ -451,6 +450,7 @@ TEST(ViewerUi, FileDialogNamesThatAreNotValidUTF16AndNamesCutInTheNameFieldDoNot
     EXPECT_EQ(std::string(buf), "a.svkt");
     EXPECT_NO_THROW((void)FileDialog::from_utf8("ab\xE4\xB8"));  // half a character (MSVC threw std::system_error)
 #ifdef _WIN32
+    namespace fs = std::filesystem;
     // An unpaired surrogate in a file or directory name (Win32 accepts it): the listing shows U+FFFD in its place.
     const fs::path dir = fs::temp_directory_path() / ("svkt_viewer_badname_" + std::to_string(current_pid()));
     std::error_code ec;

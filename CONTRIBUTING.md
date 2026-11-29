@@ -116,7 +116,7 @@ docker build -t svkt-linux -f docker/Dockerfile .
 docker run --rm -v svkt-ccache:/ccache svkt-linux                                   # g++ 13
 docker run --rm -v svkt-ccache:/ccache -e CC=gcc-14 -e CXX=g++-14 svkt-linux        # g++ 14
 docker run --rm -v svkt-ccache:/ccache -e CC=gcc-15 -e CXX=g++-15 svkt-linux        # g++ 15
-docker run --rm -v svkt-ccache:/ccache -e CC=clang-18 -e CXX=clang++-18 svkt-linux  # clang 18 (libstdc++)
+docker run --rm -v svkt-ccache:/ccache -e CC=clang-18 -e CXX=clang++-18 svkt-linux  # clang 18 (libstdc++) + clang-tidy
 docker run --rm -v svkt-ccache:/ccache -e PERF=1 svkt-linux      # also the perf gates and svkt_bench (idle machine)
 docker run --rm -v svkt-ccache:/ccache -e BUILD_TYPE=Debug svkt-linux
 docker run --rm -v svkt-ccache:/ccache -e SANITIZE=asan-ubsan svkt-linux             # ASan + UBSan, serial ctest
@@ -138,9 +138,30 @@ GitHub Actions ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs for e
 Release, g++ 13 in Debug; Ninja) and Windows (MSVC, Release), failing on compiler warnings; ctest
 without the `integration` and `perf` labels (on Windows also without `viewer_selftest`, which
 needs OpenGL), a failed test rerun once; the Python tests with Python 3.8 and 3.12 on Linux and
-Windows; and the ASCII check of the public headers. It does not run the perf gates or the
-integration tests; run those locally. Which platforms and compilers are tested where:
+Windows; clang-tidy 18; and the ASCII check of the public headers. It does not run the perf gates
+or the integration tests; run those locally. Which platforms and compilers are tested where:
 [docs/USER_GUIDE.md](docs/USER_GUIDE.md#platforms-and-toolchains).
+
+### clang-tidy
+
+[tools/clang_tidy.py](tools/clang_tidy.py) (Python 3.8 or later, standard library only) runs
+clang-tidy with `.clang-tidy` over the repository's own sources of a build tree in parallel and
+fails on any finding. It needs a `compile_commands.json`, so a Ninja configure (nothing has to be
+built):
+
+```bash
+cmake -S . -B build/tidy -G Ninja -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_COMPILER=clang++-18
+python3 tools/clang_tidy.py -p build/tidy --clang-tidy clang-tidy-18             # everything, as CI
+python3 tools/clang_tidy.py -p build/tidy --clang-tidy clang-tidy-18 src/reader  # only files under src/reader
+```
+
+* The Docker clang 18 run (`-e CC=clang-18 -e CXX=clang++-18`) runs it after the build; `-e TIDY=0`
+  skips it.
+* Code inside `#ifdef _WIN32` is only seen by a run with a Windows compile database; CI checks the
+  Linux side only.
+* Cost: about the time of parsing every source once (on 12 cores ~2 min with clang-tidy 18, under
+  1 min with 22). The Clang Static Analyzer (`clang-analyzer-*`) is left out: about 9 times that,
+  and it found nothing in this tree.
 
 ### Benchmark results of a machine
 
@@ -179,6 +200,11 @@ python bench/bench_report.py report build/bench-results/*.json                  
 
 * **Warning-clean** on every compiler: MSVC `/W4 /permissive-`, g++ and clang
   `-Wall -Wextra -Wpedantic`. CI fails on any warning outside third-party code.
+* **clang-tidy-clean** with the checks of `.clang-tidy` (checks that find defects, no style checks;
+  the file says why each left-out check is left out). CI runs clang-tidy 18; keep the tree clean
+  with clang-tidy 22 (Visual Studio 2026) as well: findings of different versions add up, they do
+  not conflict. Mark an intentional exception where it occurs, with the check and the reason:
+  `// NOLINT(<check>): <reason>`. See "clang-tidy" below.
 * **Formatted** with clang-format **22** and the repository's `.clang-format`
   (`clang-format -i --style=file <files>`). Other versions format differently: check that
   `clang-format --version` says 22. Visual Studio 2026 ships it in `VC\Tools\Llvm\x64\bin`.

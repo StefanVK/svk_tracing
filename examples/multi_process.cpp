@@ -153,7 +153,7 @@ int run_parent(const example::Options& o) {
         std::vector<std::string> args = {"--child", std::to_string(i),      "--parent-port", std::to_string(ipc_port),
                                          "--port",  std::to_string(o.port), "--bind",        o.bind};
         if (!o.discovery) args.push_back("--no-discovery");
-        if (o.multicast) args.push_back("--multicast");
+        if (!o.multicast) args.push_back("--no-multicast");
         if (!o.server) args.push_back("--no-server");
         if (!o.save.empty()) {
             args.push_back("--save");

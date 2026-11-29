@@ -212,7 +212,8 @@ measured, and the slow paths: [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 A producer's stream has no authentication and no encryption: whoever can connect reads the whole
 retained trace, and a loopback peer can ask it to save a snapshot (`allow_remote_save`). By
 default a producer therefore listens on `127.0.0.1` only; listening on the network
-(`bind_address`) and multicast discovery (`discovery_multicast`) are opt-in, and the way to a
+(`bind_address`) is opt-in, multicast discovery (on by default) follows the bind address, so a
+producer with the default bind announces on loopback only, and the way to a
 viewer on another machine is an SSH tunnel
 ([docs/USER_GUIDE.md](docs/USER_GUIDE.md#remote-access)). The reader, CLI and viewer must not
 crash on malformed input from the network or from files. Reporting a vulnerability:

@@ -391,7 +391,7 @@ TEST(Connection, BusyProducerAndRefusedConnectionsFailCleanly) {
         sockaddr_in sa{};
         sa.sin_family = AF_INET;
         inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
-        ::bind(s, reinterpret_cast<sockaddr*>(&sa), sizeof(sa));
+        ASSERT_EQ(::bind(s, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)), 0);
         socklen_t len = sizeof(sa);
         getsockname(s, reinterpret_cast<sockaddr*>(&sa), &len);
         uint16_t port = ntohs(sa.sin_port);
@@ -443,7 +443,7 @@ TEST(Connection, AProducerThatGoesSilentTimesOutAStopWhileConnectingEndsClosed) 
         sockaddr_in sa{};
         sa.sin_family = AF_INET;
         inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
-        ::bind(s, reinterpret_cast<sockaddr*>(&sa), sizeof(sa));
+        ASSERT_EQ(::bind(s, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)), 0);
         socklen_t len = sizeof(sa);
         getsockname(s, reinterpret_cast<sockaddr*>(&sa), &len);
         net::close_socket(s);

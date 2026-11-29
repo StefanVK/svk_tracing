@@ -1580,7 +1580,6 @@ TEST(Viewer, SeverityNextPreviousProblemVisitsEveryItemOnceInOrderAlsoAtSharedTi
 
 // severity: Timeline::goto_problem selects zones, keeps other items current, counts problems
 TEST(Viewer, SeverityTimelineGotoProblemSelectsZonesKeepsOtherItemsCurrentCountsProblems) {
-    namespace P = svkt::proto;
     ProblemTrace pt;
     TraceModel& m = pt.m;
     Timeline tl(m);
