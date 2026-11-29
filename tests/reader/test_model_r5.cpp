@@ -3,7 +3,7 @@
 #include "builder.hpp"
 #include "temp_path.hpp"
 
-#include <doctest/doctest.h>
+#include "svkt_gtest.hpp"
 #include <svkt/reader/export.hpp>
 #include <svkt/reader/model.hpp>
 
@@ -41,7 +41,8 @@ const uint64_t F = P::make_flow_id(1, 7), G = P::make_flow_id(1, 8);
 
 }  // namespace
 
-TEST_CASE("r5: distinct late flow steps split across ingests are all kept") {
+// r5: distinct late flow steps split across ingests are all kept
+TEST(ModelR5, R5DistinctLateFlowStepsSplitAcrossIngestsAreAllKept) {
     TraceModel m;
     const SourceId s = m.add_manual_source("r5");
     Builder b = r5_preamble();
@@ -52,14 +53,14 @@ TEST_CASE("r5: distinct late flow steps split across ingests are all kept") {
     b.flow(2, F, 1000);  // step 1 of F
     b.end_events();
     r5_feed(m, s, b);
-    REQUIRE(m.flow_chain_size(F) == 1);
+    ASSERT_EQ(m.flow_chain_size(F), 1);
     // Next frame (a separate ingest): the chunk with step 2 of F, 600 ns after step 1, late on the track.
     Builder c;
     c.begin_events(100);
     c.flow(2, F, 1600);
     c.end_events();
     r5_feed(m, s, c);
-    CHECK(m.flow_chain_size(F) == 2);
+    EXPECT_EQ(m.flow_chain_size(F), 2);
     // ... and more steps, each in its own ingest, even 1 ns apart.
     for (uint64_t t : {1601ull, 1602ull, 999ull}) {
         Builder d;
@@ -68,11 +69,12 @@ TEST_CASE("r5: distinct late flow steps split across ingests are all kept") {
         d.end_events();
         r5_feed(m, s, d);
     }
-    CHECK(m.flow_chain_size(F) == 5);
-    CHECK(m.flow_chain_size(G) == 1);
+    EXPECT_EQ(m.flow_chain_size(F), 5);
+    EXPECT_EQ(m.flow_chain_size(G), 1);
 }
 
-TEST_CASE("r5: control - the same steps in one ingest are kept") {
+// r5: control - the same steps in one ingest are kept
+TEST(ModelR5, R5ControlTheSameStepsInOneIngestAreKept) {
     TraceModel m;
     const SourceId s = m.add_manual_source("r5");
     Builder b = r5_preamble();
@@ -86,10 +88,11 @@ TEST_CASE("r5: control - the same steps in one ingest are kept") {
     b.flow(2, F, 1600);
     b.end_events();
     r5_feed(m, s, b);
-    CHECK(m.flow_chain_size(F) == 2);
+    EXPECT_EQ(m.flow_chain_size(F), 2);
 }
 
-TEST_CASE("r5: re-sent flow points of a new connection are still deduplicated, in any number of ingests") {
+// r5: re-sent flow points of a new connection are still deduplicated, in any number of ingests
+TEST(ModelR5, R5ReSentFlowPointsOfANewConnectionAreStillDeduplicatedInAnyNumberOfIngests) {
     TraceModel m;
     const SourceId s1 = m.add_manual_source("r5 first connection");
     Builder b = r5_preamble();
@@ -105,8 +108,8 @@ TEST_CASE("r5: re-sent flow points of a new connection are still deduplicated, i
     r5_feed(m, s1, b);
     m.end_manual_source(s1);
     m.ingest_all();
-    REQUIRE(m.flow_chain_size(F) == 2);
-    REQUIRE(m.flow_chain_size(G) == 1);
+    ASSERT_EQ(m.flow_chain_size(F), 2);
+    ASSERT_EQ(m.flow_chain_size(G), 1);
 
     // Reconnect: a new connection of the same instance re-sends its history (mapped up to 40 ns apart), one copy
     // per ingest, then a new point.
@@ -131,12 +134,13 @@ TEST_CASE("r5: re-sent flow points of a new connection are still deduplicated, i
     e.flow(2, F, 9000);  // new (live) step
     e.end_events();
     r5_feed(m, s2, e);
-    CHECK(m.streams().size() == 1);
-    CHECK(m.flow_chain_size(F) == 3);
-    CHECK(m.flow_chain_size(G) == 1);
+    EXPECT_EQ(m.streams().size(), 1);
+    EXPECT_EQ(m.flow_chain_size(F), 3);
+    EXPECT_EQ(m.flow_chain_size(G), 1);
 }
 
-TEST_CASE("r5: HistoryBegin starts a new epoch within a session") {
+// r5: HistoryBegin starts a new epoch within a session
+TEST(ModelR5, R5HistoryBeginStartsANewEpochWithinASession) {
     TraceModel m;
     const SourceId s = m.add_manual_source("r5");
     Builder b = r5_preamble();
@@ -152,7 +156,7 @@ TEST_CASE("r5: HistoryBegin starts a new epoch within a session") {
     r.end_events();
     r.history_end();
     r5_feed(m, s, r);
-    CHECK(m.flow_chain_size(F) == 1);
+    EXPECT_EQ(m.flow_chain_size(F), 1);
     // Distinct late steps of the new epoch, closer than the tolerance and each in its own ingest, are kept.
     for (uint64_t t : {3000ull, 3010ull}) {
         Builder d;
@@ -161,10 +165,11 @@ TEST_CASE("r5: HistoryBegin starts a new epoch within a session") {
         d.end_events();
         r5_feed(m, s, d);
     }
-    CHECK(m.flow_chain_size(F) == 3);
+    EXPECT_EQ(m.flow_chain_size(F), 3);
 }
 
-TEST_CASE("r5: flow compaction after eviction keeps the ingest epochs of the remaining points") {
+// r5: flow compaction after eviction keeps the ingest epochs of the remaining points
+TEST(ModelR5, R5FlowCompactionAfterEvictionKeepsTheIngestEpochsOfTheRemainingPoints) {
     // A depth-0 Important zone keeps its standalone point alive; dense depth-1 Detail zones make the eviction (below
     // the threshold) drop another point, so compact_flows() rebuilds the track indices.
     Builder b = r5_preamble();
@@ -190,15 +195,15 @@ TEST_CASE("r5: flow compaction after eviction keeps the ingest epochs of the rem
     const SourceId s = m.add_manual_source("r5");
     r5_feed(m, s, b);
     m.evict_to(m.memory_usage() - ZoneLane::kBlockZones * sizeof(Zone));
-    REQUIRE(m.evicted_flow_points() == 1);
-    REQUIRE(m.flow_chain_size(Fs) == 1);
+    ASSERT_EQ(m.evicted_flow_points(), 1);
+    ASSERT_EQ(m.flow_chain_size(Fs), 1);
     // The same session sends a distinct step of Fs 300 ns later, late on the track: kept (same epoch).
     Builder c;
     c.begin_events(100);
     c.flow(1, Fs, kBase + 150350);
     c.end_events();
     r5_feed(m, s, c);
-    CHECK(m.flow_chain_size(Fs) == 2);
+    EXPECT_EQ(m.flow_chain_size(Fs), 2);
     // A re-sent copy (new epoch) is still recognised against the compacted points.
     Builder r;
     r.history_begin(0);
@@ -208,14 +213,15 @@ TEST_CASE("r5: flow compaction after eviction keeps the ingest epochs of the rem
     r.end_events();
     r.history_end();
     r5_feed(m, s, r);
-    CHECK(m.flow_chain_size(Fs) == 2);
-    CHECK(m.flow_chain_size(Fnew) == 1);
+    EXPECT_EQ(m.flow_chain_size(Fs), 2);
+    EXPECT_EQ(m.flow_chain_size(Fnew), 1);
 }
 
 // The last Events of a stream (after its last ClockSync: deferred until the clock log covers them) are mapped by
 // finish_source() when the source ends. Their zones can bind earlier flow points (lazy binding), so results cached on
 // data_generation() (the viewer's flow-chain cache) must be invalidated.
-TEST_CASE("r5: data_generation changes when finish_source maps the deferred tail of a stream") {
+// r5: data_generation changes when finish_source maps the deferred tail of a stream
+TEST(ModelR5, R5DataGenerationChangesWhenFinishSourceMapsTheDeferredTailOfAStream) {
     const uint64_t H = P::make_flow_id(1, 31);
     Builder b;
     b.hello(1, 1.0, "r5-domain");
@@ -232,25 +238,26 @@ TEST_CASE("r5: data_generation changes when finish_source maps the deferred tail
     TraceModel m;
     const SourceId s = m.add_manual_source("r5 tail");
     r5_feed(m, s, b);
-    REQUIRE(m.flow_chain(H).size() == 1);
-    REQUIRE_FALSE(m.flow_chain(H)[0].bound);
+    ASSERT_EQ(m.flow_chain(H).size(), 1);
+    ASSERT_FALSE(m.flow_chain(H)[0].bound);
     const uint64_t zones_before = m.total_zones();
     const uint64_t g0 = m.data_generation();
     m.ingest();
-    REQUIRE(m.data_generation() == g0);  // idle
+    ASSERT_EQ(m.data_generation(), g0);  // idle
     m.end_manual_source(s);              // the producer went away
     m.ingest_all();
-    REQUIRE(m.total_zones() == zones_before + 1);
-    CHECK(m.flow_chain(H)[0].bound);
-    CHECK(m.data_generation() != g0);
+    ASSERT_EQ(m.total_zones(), zones_before + 1);
+    EXPECT_TRUE(m.flow_chain(H)[0].bound);
+    EXPECT_NE(m.data_generation(), g0);
     const uint64_t g1 = m.data_generation();
     m.ingest();
-    CHECK(m.data_generation() == g1);  // a finished source is not finished again
+    EXPECT_EQ(m.data_generation(), g1);  // a finished source is not finished again
 }
 
 // PROTOCOL 4: TrackEnd t = 0 means the track ended at an unknown time. It must count as ended (memory budget: fully
 // evictable), a TrackDef re-sent afterwards does not revive it, and a save keeps it ended.
-TEST_CASE("r5: TrackEnd t = 0 ends a track at an unknown time") {
+// r5: TrackEnd t = 0 ends a track at an unknown time
+TEST(ModelR5, R5TrackEndT0EndsATrackAtAnUnknownTime) {
     constexpr uint64_t kFibers = 50, kAlive = 1000, kZones = ZoneLane::kBlockZones + 10;  // two blocks per lane
     Builder b = r5_preamble();
     auto fill = [&](uint64_t id, uint64_t t0) {
@@ -271,32 +278,32 @@ TEST_CASE("r5: TrackEnd t = 0 ends a track at an unknown time") {
     const SourceId s = m.add_manual_source("r5 ends");
     r5_feed(m, s, b);
     const Track* alive = m.find_track(0, kAlive);
-    REQUIRE(alive != nullptr);
-    CHECK_FALSE(alive->ended);
-    CHECK(alive->t_end == kTimeMax);
+    ASSERT_NE(alive, nullptr);
+    EXPECT_FALSE(alive->ended);
+    EXPECT_EQ(alive->t_end, kTimeMax);
     for (uint64_t f = 0; f < kFibers; ++f) {
         const Track* t = m.find_track(0, 2000 + f);
-        REQUIRE(t != nullptr);
-        CHECK(t->ended);
-        CHECK((t->t_end == kTimeMax) == (f % 2 == 1));
+        ASSERT_NE(t, nullptr);
+        EXPECT_TRUE(t->ended);
+        EXPECT_EQ((t->t_end == kTimeMax), (f % 2 == 1));
     }
-    CHECK(m.find_track(0, 2000)->name == "task renamed");
-    CHECK(m.find_track(0, 2000)->ended);
+    EXPECT_EQ(m.find_track(0, 2000)->name, "task renamed");
+    EXPECT_TRUE(m.find_track(0, 2000)->ended);
 
     // Saved and reloaded: the unknown end stays an (unknown) end.
     const svkt::test::TempPath tmp_path("test_reader_r5_trackend0.svkt");
     const std::string& path = tmp_path.str();
     std::string err;
-    REQUIRE(save_svkt(m, path, &err));
+    ASSERT_TRUE(save_svkt(m, path, &err));
     TraceModel r;
-    REQUIRE(r.load_file(path, &err));
+    ASSERT_TRUE(r.load_file(path, &err));
     for (uint64_t f = 0; f < kFibers; ++f) {
         const Track* t = r.find_track(0, 2000 + f);
-        REQUIRE(t != nullptr);
-        CHECK(t->ended);
-        CHECK((t->t_end == kTimeMax) == (f % 2 == 1));
+        ASSERT_NE(t, nullptr);
+        EXPECT_TRUE(t->ended);
+        EXPECT_EQ((t->t_end == kTimeMax), (f % 2 == 1));
     }
-    CHECK_FALSE(r.find_track(0, kAlive)->ended);
+    EXPECT_FALSE(r.find_track(0, kAlive)->ended);
 
     // Memory budget: ended tracks are evicted completely (also those whose end time is unknown) and their slots are
     // retired; live ones lose their data once the horizon passes it, but stay.
@@ -308,16 +315,16 @@ TEST_CASE("r5: TrackEnd t = 0 ends a track at an unknown time") {
     for (uint64_t f = 0; f < kFibers; ++f) {
         const Track* t = m.find_track(0, 2000 + f);
         if (!t) continue;
-        CHECK(t->t_end > hi);
-        CHECK(t->zone_count() == 0);
+        EXPECT_GT(t->t_end, hi);
+        EXPECT_EQ(t->zone_count(), 0);
         ++waiting;
     }
-    CHECK(waiting < kFibers / 4);
-    CHECK(m.tracks_retired() == kFibers - waiting);
-    CHECK(m.retired_slots() == kFibers - waiting);
-    CHECK(m.find_track(0, kAlive) == alive);
-    CHECK(alive->zone_count() == 0);
-    CHECK(m.total_zones() == 0);
+    EXPECT_LT(waiting, kFibers / 4);
+    EXPECT_EQ(m.tracks_retired(), kFibers - waiting);
+    EXPECT_EQ(m.retired_slots(), kFibers - waiting);
+    EXPECT_EQ(m.find_track(0, kAlive), alive);
+    EXPECT_EQ(alive->zone_count(), 0);
+    EXPECT_EQ(m.total_zones(), 0);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -369,35 +376,37 @@ size_t r5_items(const TraceModel& m, SeriesKind k) {
 
 }  // namespace
 
-TEST_CASE("r5: distinct late instants / messages / frames / counter samples split across ingests are all kept") {
+// r5: distinct late instants / messages / frames / counter samples split across ingests are all kept
+TEST(ModelR5, R5DistinctLateInstantsMessagesFramesCounterSamplesSplitAcrossIngestsAreAllKept) {
     for (SeriesKind k : kSeriesKinds) {
-        INFO(series_kind_name(k));
+        SCOPED_TRACE(series_kind_name(k));
         TraceModel m;
         const SourceId s = m.add_manual_source("r5");
         Builder b = r5_preamble();
         r5_item(b, k, 5000);  // the newest item (another OS thread's chunk arrived first)
         r5_item(b, k, 1000);
         r5_feed(m, s, b);
-        REQUIRE(r5_items(m, k) == 2);
+        ASSERT_EQ(r5_items(m, k), 2);
         // Next frame (a separate ingest): 600 ns after the item at 1000, late.
         Builder c;
         r5_item(c, k, 1600);
         r5_feed(m, s, c);
-        CHECK(r5_items(m, k) == 3);
+        EXPECT_EQ(r5_items(m, k), 3);
         // ... and more, each in its own ingest, even 1 ns apart.
         for (uint64_t t : {1601ull, 1602ull, 999ull}) {
             Builder d;
             r5_item(d, k, t);
             r5_feed(m, s, d);
         }
-        CHECK(r5_items(m, k) == 6);
-        CHECK(m.stream(0).duplicates_dropped() == 0);
+        EXPECT_EQ(r5_items(m, k), 6);
+        EXPECT_EQ(m.stream(0).duplicates_dropped(), 0);
     }
 }
 
-TEST_CASE("r5: control - the same instants / messages / frames / counter samples in one ingest are kept") {
+// r5: control - the same instants / messages / frames / counter samples in one ingest are kept
+TEST(ModelR5, R5ControlTheSameInstantsMessagesFramesCounterSamplesInOneIngestAreKept) {
     for (SeriesKind k : kSeriesKinds) {
-        INFO(series_kind_name(k));
+        SCOPED_TRACE(series_kind_name(k));
         TraceModel m;
         const SourceId s = m.add_manual_source("r5");
         Builder b = r5_preamble();
@@ -405,13 +414,14 @@ TEST_CASE("r5: control - the same instants / messages / frames / counter samples
         r5_item(b, k, 1000);
         r5_item(b, k, 1600);
         r5_feed(m, s, b);
-        CHECK(r5_items(m, k) == 3);
+        EXPECT_EQ(r5_items(m, k), 3);
     }
 }
 
-TEST_CASE("r5: re-sent instants / messages / frames / counter samples of a new connection are still deduplicated") {
+// r5: re-sent instants / messages / frames / counter samples of a new connection are still deduplicated
+TEST(ModelR5, R5ReSentInstantsMessagesFramesCounterSamplesOfANewConnectionAreStillDeduplicated) {
     for (SeriesKind k : kSeriesKinds) {
-        INFO(series_kind_name(k));
+        SCOPED_TRACE(series_kind_name(k));
         TraceModel m;
         const SourceId s1 = m.add_manual_source("r5 first connection");
         Builder b = r5_preamble();
@@ -423,7 +433,7 @@ TEST_CASE("r5: re-sent instants / messages / frames / counter samples of a new c
         r5_feed(m, s1, b);
         m.end_manual_source(s1);
         m.ingest_all();
-        REQUIRE(r5_items(m, k) == 3);
+        ASSERT_EQ(r5_items(m, k), 3);
 
         // Reconnect: the new connection re-sends its history (mapped up to 40 ns apart), one copy per ingest, then
         // a new item.
@@ -442,15 +452,16 @@ TEST_CASE("r5: re-sent instants / messages / frames / counter samples of a new c
         e.history_end();
         r5_item(e, k, 9000);  // new (live)
         r5_feed(m, s2, e);
-        CHECK(m.streams().size() == 1);
-        CHECK(r5_items(m, k) == 4);
-        CHECK(m.stream(0).duplicates_dropped() == 4);
+        EXPECT_EQ(m.streams().size(), 1);
+        EXPECT_EQ(r5_items(m, k), 4);
+        EXPECT_EQ(m.stream(0).duplicates_dropped(), 4);
     }
 }
 
-TEST_CASE("r5: HistoryBegin starts a new epoch for instants / messages / frames / counter samples") {
+// r5: HistoryBegin starts a new epoch for instants / messages / frames / counter samples
+TEST(ModelR5, R5HistoryBeginStartsANewEpochForInstantsMessagesFramesCounterSamples) {
     for (SeriesKind k : kSeriesKinds) {
-        INFO(series_kind_name(k));
+        SCOPED_TRACE(series_kind_name(k));
         TraceModel m;
         const SourceId s = m.add_manual_source("r5");
         Builder b = r5_preamble();
@@ -462,13 +473,13 @@ TEST_CASE("r5: HistoryBegin starts a new epoch for instants / messages / frames 
         r5_item(r, k, 1000 + 40);  // re-sent copy within the tolerance
         r.history_end();
         r5_feed(m, s, r);
-        CHECK(r5_items(m, k) == 2);
+        EXPECT_EQ(r5_items(m, k), 2);
         // Distinct late items of the new epoch, closer than the tolerance and each in its own ingest, are kept.
         for (uint64_t t : {3000ull, 3010ull}) {
             Builder d;
             r5_item(d, k, t);
             r5_feed(m, s, d);
         }
-        CHECK(r5_items(m, k) == 4);
+        EXPECT_EQ(r5_items(m, k), 4);
     }
 }

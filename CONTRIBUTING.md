@@ -20,7 +20,7 @@ Where to read up:
 
 Requirements: CMake 3.21 or newer (4.x for Visual Studio 2026), a C++20 compiler (MSVC 2022 or
 2026, g++ 11 or newer, clang 18; older clang versions are untested, see README.md, "Platforms
-and toolchains") and Python 3.8 or newer. CMake fetches doctest, Dear ImGui and GLFW at
+and toolchains") and Python 3.8 or newer. CMake fetches GoogleTest, Dear ImGui and GLFW at
 configure time.
 
 ```bash
@@ -57,15 +57,21 @@ cd python && python -m unittest discover -s tests -k <part of a test name>   # o
   them in parallel.
 * Each client test executable is a separate process on purpose: the library state is
   process-global and `init()` runs at most once per process. Do not merge them.
-* Performance gates measure wall time. `SVKT_PERF_CHECK` (`tests/client/perf_gate.hpp`) and the
-  Python `PERF_GATES` (`python/tests/helpers.py`) fail only with `SVKT_PERF_GATES=1`, which the
-  `<test>_perf` ctest entries (label `perf`, run serially) set; elsewhere a missed gate is only
+* The C++ tests use GoogleTest through `tests/common/svkt_gtest.hpp`, which every test source
+  includes instead of `<gtest/gtest.h>`. It adds what the tests need beyond GoogleTest: a fatal
+  check inside a helper function or lambda is `SVKT_THROW_ON_FAILURE(EXPECT_...)` (`ASSERT_*` only
+  returns from the helper), `SVKT_NOTE(...)` prints a measurement, and `svkt_test::approx_eq`
+  compares floating-point results. One test: `<binary> --gtest_filter=<Suite>.<Name>`.
+* Performance gates measure wall time. `SVKT_PERF_EXPECT_LT/LE/GT/GE` (`tests/client/perf_gate.hpp`)
+  and the Python `PERF_GATES` (`python/tests/helpers.py`) fail only with `SVKT_PERF_GATES=1`, which
+  the `<test>_perf` ctest entries (label `perf`, run serially) set; elsewhere a missed gate is only
   reported. Run them after a change to hot-path, lock or timing code, on an otherwise idle
-  machine. A loaded or virtual machine can miss a gate once: rerun the single test case
-  (`-tc="<name>"` with `SVKT_PERF_GATES=1`) before calling it a regression.
-* A new latency, duty-cycle or promptness threshold goes through `SVKT_PERF_CHECK` in a test case
-  tagged `* doctest::test_suite("perf")`, in a binary registered with `svkt_client_perf_test`
-  (`tests/client/CMakeLists.txt`). Hang guards with a wide margin stay plain `CHECK`s.
+  machine. A loaded or virtual machine can miss a gate once: rerun the single test
+  (`--gtest_filter=<Suite>.<Name>` with `SVKT_PERF_GATES=1`) before calling it a regression.
+* A new latency, duty-cycle or promptness threshold goes through `SVKT_PERF_EXPECT_*` in a test
+  whose suite name ends in `Perf` (`TEST(PoolPerf, ...)`; the `_perf` entries run
+  `--gtest_filter=*Perf.*`), in a binary registered with `svkt_client_perf_test`
+  (`tests/client/CMakeLists.txt`). Hang guards with a wide margin stay plain `EXPECT_*`s.
 * `SVKT_STRESS_SECONDS=N` lengthens the time-bounded stress loops.
 * Soak, stress and sanitizer harnesses are opt-in (`-DSVKT_BUILD_SOAK=ON`,
   `-DSVKT_BUILD_STRESS=ON`): see [tests/soak/README.md](tests/soak/README.md) and

@@ -2,8 +2,7 @@
 // payload fits a chunk but not the 16-bit record size, so the recorder must drop it (not write a header whose
 // size wraps and whose bits spill into the kind), and a payload at the limit must still survive demotion and
 // encoding. Own executable: the library is initialized once per process with 1 MiB chunks.
-#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
-#include <doctest/doctest.h>
+#include "svkt_gtest.hpp"
 
 #include "core.hpp"
 #include "test_common.hpp"
@@ -29,8 +28,8 @@ void ensure_init() {
         c.max_threads = 8;
         return svkt::init(c);
     }();
-    REQUIRE(done);
-    REQUIRE(svkt::is_active());
+    SVKT_THROW_ON_FAILURE(EXPECT_TRUE(done));
+    SVKT_THROW_ON_FAILURE(EXPECT_TRUE(svkt::is_active()));
 }
 
 constinit svkt::SourceLoc g_before = {"before", "f", "test_record_size.cpp", 1, 0, svkt::Level::Normal};
@@ -58,7 +57,8 @@ std::vector<uint8_t> name_payload(uint32_t n) {
 
 }  // namespace
 
-TEST_CASE("payloads above kMaxPayloadBytes are dropped and the records around them stay intact") {
+// payloads above kMaxPayloadBytes are dropped and the records around them stay intact
+TEST(RecordSize, PayloadsAboveKMaxPayloadBytesAreDroppedAndTheRecordsAroundThemStayIntact) {
     ensure_init();
     const uint64_t d0 = svkt::stats().events_dropped_no_chunk;
     instant_args(g_before, "i", 1);
@@ -68,17 +68,17 @@ TEST_CASE("payloads above kMaxPayloadBytes are dropped and the records around th
     for (uint32_t n : {65535u, 65500u, kMaxPayloadBytes + 1}) {
         ZoneState z;
         zone_begin(z, g_big_zone);
-        REQUIRE(z.ctx != nullptr);
+        ASSERT_NE(z.ctx, nullptr);
         zone_end_x(z, junk.data(), n, 0);
     }
     const std::vector<uint8_t> cap = name_payload(kMaxPayloadBytes);
     instant_x(g_at_cap, cap.data(), static_cast<uint32_t>(cap.size()), 0);
     instant_args(g_after, "i", 2);
-    CHECK(svkt::stats().events_dropped_no_chunk - d0 == 7);
+    EXPECT_EQ(svkt::stats().events_dropped_no_chunk - d0, 7);
 
     File f = save_and_load("record_size.svkt");
-    for (const auto& e : f.errors) INFO(e);
-    CHECK(f.errors.empty());
+    for (const auto& e : f.errors) SCOPED_TRACE(e);
+    EXPECT_TRUE(f.errors.empty());
     int before = 0, after = 0, at_cap = 0, other = 0;
     for (const auto& in : f.instants) {
         const std::string n = loc_name(f, in.loc);
@@ -88,18 +88,19 @@ TEST_CASE("payloads above kMaxPayloadBytes are dropped and the records around th
         else ++other;
     }
     for (const auto& z : f.zones) {
-        INFO(loc_name(f, z.loc));
+        SCOPED_TRACE(loc_name(f, z.loc));
         ++other;
     }
-    CHECK(before == 1);
-    CHECK(after == 1);
-    CHECK(at_cap == 1);
-    CHECK(other == 0);
-    CHECK(f.counters.empty());
-    CHECK(f.messages.empty());
+    EXPECT_EQ(before, 1);
+    EXPECT_EQ(after, 1);
+    EXPECT_EQ(at_cap, 1);
+    EXPECT_EQ(other, 0);
+    EXPECT_TRUE(f.counters.empty());
+    EXPECT_TRUE(f.messages.empty());
 }
 
-TEST_CASE("a payload of kMaxPayloadBytes survives demotion (copied with src + track) and encoding") {
+// a payload of kMaxPayloadBytes survives demotion (copied with src + track) and encoding
+TEST(RecordSize, APayloadOfKMaxPayloadBytesSurvivesDemotionCopiedWithSrcTrackAndEncoding) {
     ensure_init();
     service_pause(true);
     Global& g = *G();
@@ -114,16 +115,16 @@ TEST_CASE("a payload of kMaxPayloadBytes survives demotion (copied with src + tr
         instant_args(g_filler, "i", i);
     }
     service_run_once();
-    CHECK(svkt::stats().events_demoted > demoted0);
-    CHECK(g.events_lost_demote.load() == lost0);
+    EXPECT_GT(svkt::stats().events_demoted, demoted0);
+    EXPECT_EQ(g.events_lost_demote.load(), lost0);
 
     File f = save_and_load("record_size_demote.svkt");
-    for (const auto& e : f.errors) INFO(e);
-    CHECK(f.errors.empty());
+    for (const auto& e : f.errors) SCOPED_TRACE(e);
+    EXPECT_TRUE(f.errors.empty());
     int at_cap = 0;
     for (const auto& in : f.instants)
         if (loc_name(f, in.loc) == "at_cap") ++at_cap;
     // tier 1 (16 chunks) keeps far more than tier 0 alone (4 chunks, about 31 records each) could hold
-    CHECK(at_cap > 4 * 31);
+    EXPECT_GT(at_cap, 4 * 31);
     service_pause(false);
 }

@@ -11,7 +11,7 @@ import svkt
 from svkt_decoder import read_file
 
 # Wall-clock performance gates (latency / overhead thresholds) are enforced only with SVKT_PERF_GATES=1
-# (docker/ci.sh PERF=1), like the C++ SVKT_PERF_CHECK: on a loaded machine they fail without a bug.
+# (docker/ci.sh PERF=1), like the C++ SVKT_PERF_EXPECT_*: on a loaded machine they fail without a bug.
 PERF_GATES = os.environ.get("SVKT_PERF_GATES", "0") not in ("", "0")
 
 

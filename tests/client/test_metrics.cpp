@@ -1,6 +1,5 @@
 // Process metrics thread (DESIGN 1.11): "sys.*" counters, their levels, and the thread's lifecycle.
-#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
-#include <doctest/doctest.h>
+#include "svkt_gtest.hpp"
 
 #include "core.hpp"
 #include "test_common.hpp"
@@ -39,7 +38,7 @@ svkt::Config metrics_config() {
 
 void ensure_init() {
     static bool done = svkt::init(metrics_config());
-    REQUIRE(done);
+    SVKT_THROW_ON_FAILURE(EXPECT_TRUE(done));
 }
 
 struct Series {
@@ -64,8 +63,8 @@ double ms_since(Clock::time_point t0) { return std::chrono::duration<double, std
 
 }  // namespace
 
-TEST_CASE("process metrics: sys.* counters on the metrics thread, Detail with an Important one per period" *
-          doctest::test_suite("perf")) {
+// process metrics: sys.* counters on the metrics thread, Detail with an Important one per period
+TEST(MetricsPerf, ProcessMetricsSysCountersOnTheMetricsThreadDetailWithAnImportantOnePerPeriod) {
     ensure_init();
     std::this_thread::sleep_for(std::chrono::milliseconds(150));
     // Busy CPU on this thread, then 64 MiB more resident memory.
@@ -79,7 +78,7 @@ TEST_CASE("process metrics: sys.* counters on the metrics thread, Detail with an
     std::this_thread::sleep_for(std::chrono::milliseconds(250));
 
     const File f = save_and_load("metrics.svkt");
-    REQUIRE(f.errors.empty());
+    ASSERT_TRUE(f.errors.empty());
     const auto m = sys_series(f);
 #if defined(_WIN32)
     const char* mem_name = "sys.mem.working_set MiB";
@@ -103,53 +102,53 @@ TEST_CASE("process metrics: sys.* counters on the metrics thread, Detail with an
                                             "sys.io.write MiB/s"};
 #endif
     for (const std::string& n : names) {
-        CAPTURE(n);
+        SCOPED_TRACE(::testing::Message() << "n = " << n);
         auto it = m.find(n);
-        REQUIRE(it != m.end());
+        ASSERT_NE(it, m.end());
         const Series& s = it->second;
         // ~650 ms at 20 ms: about 32 samples, an Important one every 100 ms (rates: an extra record). The
         // counts depend on the metrics thread getting the CPU: under parallel ctest load it was seen with 10-14
         // (2026-11-24, 1 of 3 full runs), so the expected counts are a perf gate and only a floor is a plain check.
-        SVKT_PERF_CHECK(s.all.size() >= 15);
-        SVKT_PERF_CHECK(s.important.size() >= 4);
-        CHECK(s.all.size() >= 5);
-        CHECK(s.important.size() >= 1);
-        CHECK(s.important.size() * 2 <= s.all.size());
+        SVKT_PERF_EXPECT_GE(s.all.size(), 15);
+        SVKT_PERF_EXPECT_GE(s.important.size(), 4);
+        EXPECT_GE(s.all.size(), 5);
+        EXPECT_GE(s.important.size(), 1);
+        EXPECT_LE(s.important.size() * 2, s.all.size());
         for (const Counter* c : s.all) {
-            CHECK(c->value >= 0);
-            CHECK(f.track_name(c->track) == "svkt-metrics");
+            EXPECT_GE(c->value, 0);
+            EXPECT_EQ(f.track_name(c->track), "svkt-metrics");
         }
-        for (size_t i = 1; i < s.all.size(); ++i) CHECK(s.all[i]->t >= s.all[i - 1]->t);
+        for (size_t i = 1; i < s.all.size(); ++i) EXPECT_GE(s.all[i]->t, s.all[i - 1]->t);
     }
     // The touched 64 MiB show up (the pool and everything else were resident before the first sample).
     const Series& mem_s = m.at(mem_name);
-    CAPTURE(mem_s.all.front()->value);
-    CAPTURE(mem_s.max);
-    CHECK(mem_s.max - mem_s.all.front()->value >= 48.0);
+    SCOPED_TRACE(::testing::Message() << "mem_s.all.front()->value = " << mem_s.all.front()->value);
+    SCOPED_TRACE(::testing::Message() << "mem_s.max = " << mem_s.max);
+    EXPECT_GE(mem_s.max - mem_s.all.front()->value, 48.0);
     // One core busy for 250 ms: some 20 ms window reads well above half a core (Windows counts CPU
     // time in 15.6 ms steps, so single windows read 0 or ~78 %). That needs the busy thread to get its
     // core: a wall-time gate (a loaded machine was seen at 47 %); plainly checked only that it shows.
-    CAPTURE(m.at("sys.cpu %").max);
-    SVKT_PERF_CHECK(m.at("sys.cpu %").max >= 50.0);
-    CHECK(m.at("sys.cpu %").max > 0.0);
+    SCOPED_TRACE(::testing::Message() << "m.at(\"sys.cpu %\").max = " << m.at("sys.cpu %").max);
+    SVKT_PERF_EXPECT_GE(m.at("sys.cpu %").max, 50.0);
+    EXPECT_GT(m.at("sys.cpu %").max, 0.0);
     // The machine counts this process too: its busiest window reads at least about as much. Tick granularity
     // differs (per thread vs. per CPU), hence the margin.
-    CHECK(m.at("sys.machine.cpu %").max >= 40.0);
+    EXPECT_GE(m.at("sys.machine.cpu %").max, 40.0);
     // The machine's used RAM holds at least the 64 MiB this process touched (other processes come and go,
     // so no growth is checked). In MiB: a factor 1024 off either way (bytes, kB, GiB) leaves 64 MiB .. 4 TiB.
     const Series& machine_mem = m.at("sys.machine.mem.used MiB");
-    CAPTURE(machine_mem.max);
-    CHECK(machine_mem.max >= 64.0);
-    CHECK(machine_mem.max < 4.0 * 1024 * 1024);
+    SCOPED_TRACE(::testing::Message() << "machine_mem.max = " << machine_mem.max);
+    EXPECT_GE(machine_mem.max, 64.0);
+    EXPECT_LT(machine_mem.max, 4.0 * 1024 * 1024);
 #if !defined(_WIN32)
-    CHECK(m.at("sys.threads").max >= 3);  // main, service, metrics
+    EXPECT_GE(m.at("sys.threads").max, 3);  // main, service, metrics
 #endif
-    CHECK(x != 0);
+    EXPECT_NE(x, 0);
 }
 
 // Last: the metrics thread stops with shutdown() and comes back with init(), without leaking slots or handles.
-TEST_CASE("shutdown / init cycles: the metrics thread stops promptly and keeps one thread slot" *
-          doctest::test_suite("perf")) {
+// shutdown / init cycles: the metrics thread stops promptly and keeps one thread slot
+TEST(MetricsPerf, ShutdownInitCyclesTheMetricsThreadStopsPromptlyAndKeepsOneThreadSlot) {
     ensure_init();
     svkt::detail::Global& g = *svkt::detail::G();
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -163,21 +162,21 @@ TEST_CASE("shutdown / init cycles: the metrics thread stops promptly and keeps o
         const auto t0 = Clock::now();
         svkt::shutdown();
         worst_ms = std::max(worst_ms, ms_since(t0));
-        CHECK_FALSE(g.metrics.running.load());
-        REQUIRE(svkt::init(metrics_config()));
-        CHECK(g.metrics.running.load());
+        EXPECT_FALSE(g.metrics.running.load());
+        ASSERT_TRUE(svkt::init(metrics_config()));
+        EXPECT_TRUE(g.metrics.running.load());
         std::this_thread::sleep_for(std::chrono::milliseconds(30));
     }
-    MESSAGE("slowest shutdown: " << worst_ms << " ms");
-    SVKT_PERF_CHECK(worst_ms < 50.0);
+    SVKT_NOTE("slowest shutdown: " << worst_ms << " ms");
+    SVKT_PERF_EXPECT_LT(worst_ms, 50.0);
     // The exited metrics threads released their slots (the hand-off may complete at the next pool
     // lock acquisition: give it a moment).
     const auto until = Clock::now() + std::chrono::seconds(2);
     while (svkt::stats().threads != threads0 && Clock::now() < until)
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    CHECK(svkt::stats().threads == threads0);
+    EXPECT_EQ(svkt::stats().threads, threads0);
 #if defined(_WIN32)
     GetProcessHandleCount(GetCurrentProcess(), &h1);
-    CHECK(h1 <= h0 + 4);
+    EXPECT_LE(h1, h0 + 4);
 #endif
 }

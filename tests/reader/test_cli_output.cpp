@@ -6,7 +6,7 @@
 #include "net.hpp"
 #include "../../tools/cli/capture_drain.hpp"
 
-#include <doctest/doctest.h>
+#include "svkt_gtest.hpp"
 #include <svkt/reader/decoder.hpp>
 #include <svkt/reader/discovery.hpp>
 #include <svkt/reader/model.hpp>
@@ -31,7 +31,8 @@
 #include <unistd.h>
 #endif
 
-TEST_CASE("cli: a capture drain pass gives each connection a bounded share, also when a queue never runs empty") {
+// cli: a capture drain pass gives each connection a bounded share, also when a queue never runs empty
+TEST(CliOutput, CliACaptureDrainPassGivesEachConnectionABoundedShareAlsoWhenAQueueNeverRunsEmpty) {
     using Clock = std::chrono::steady_clock;
     struct B {
         std::vector<uint8_t> data;
@@ -57,22 +58,22 @@ TEST_CASE("cli: a capture drain pass gives each connection a bounded share, also
     // Byte share: 8 MiB of connection 0, then connection 1 gets its turn (before: popped until connection 0 ran
     // empty, i.e. never).
     svkt::cli::DrainResult r = svkt::cli::drain_pass<B>(2, size_t(8) << 20, std::chrono::seconds(600), pop, write);
-    CHECK(r.any);
-    CHECK(r.more);
-    CHECK(!r.stopped);
-    CHECK(written[0] == (uint64_t(8) << 20));
-    CHECK(written[1] == 3000);
+    EXPECT_TRUE(r.any);
+    EXPECT_TRUE(r.more);
+    EXPECT_FALSE(r.stopped);
+    EXPECT_EQ(written[0], (uint64_t(8) << 20));
+    EXPECT_EQ(written[1], 3000);
     // Time share alone (no byte limit): the pass still returns.
     const auto t0 = Clock::now();
     r = svkt::cli::drain_pass<B>(1, 0, std::chrono::milliseconds(20), pop, write);
-    CHECK(r.more);
-    CHECK(Clock::now() - t0 < std::chrono::seconds(30));  // hang guard
+    EXPECT_TRUE(r.more);
+    EXPECT_LT(Clock::now() - t0, std::chrono::seconds(30));  // hang guard
     // A share below one batch still takes one batch per connection.
     written.assign(2, 0);
     left1 = 2;
     r = svkt::cli::drain_pass<B>(2, 1, std::chrono::seconds(600), pop, write);
-    CHECK(written[0] == (uint64_t(1) << 20));
-    CHECK(written[1] == 1000);
+    EXPECT_EQ(written[0], (uint64_t(1) << 20));
+    EXPECT_EQ(written[1], 1000);
     // Finite queues (the final drain after the connections ended): passes until none takes anything deliver all.
     int left0 = 20;
     left1 = 7;
@@ -90,14 +91,14 @@ TEST_CASE("cli: a capture drain pass gives each connection a bounded share, also
         r = svkt::cli::drain_pass<B>(2, size_t(4) << 20, std::chrono::seconds(600), pop_finite, write);
         if (!r.any || r.stopped) break;
     }
-    CHECK(written[0] == (uint64_t(20) << 20));
-    CHECK(written[1] == (uint64_t(7) << 20));
-    CHECK(passes == 6);  // 5 passes with data (20 / 4), one that finds the queues empty
+    EXPECT_EQ(written[0], (uint64_t(20) << 20));
+    EXPECT_EQ(written[1], (uint64_t(7) << 20));
+    EXPECT_EQ(passes, 6);  // 5 passes with data (20 / 4), one that finds the queues empty
     // A refused write ends the pass at once.
     left0 = 5;
     r = svkt::cli::drain_pass<B>(2, 0, Clock::duration::zero(), pop_finite, [](size_t, const B&) { return false; });
-    CHECK(r.stopped);
-    CHECK(left0 == 4);
+    EXPECT_TRUE(r.stopped);
+    EXPECT_EQ(left0, 4);
 }
 
 #ifdef SVKT_CLI_PATH
@@ -144,8 +145,8 @@ public:
         sockaddr_in sa{};
         sa.sin_family = AF_INET;
         inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
-        REQUIRE(::bind(listen_, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) == 0);
-        REQUIRE(::listen(listen_, 4) == 0);
+        SVKT_THROW_ON_FAILURE(EXPECT_EQ(::bind(listen_, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)), 0));
+        SVKT_THROW_ON_FAILURE(EXPECT_EQ(::listen(listen_, 4), 0));
         socklen_t len = sizeof(sa);
         getsockname(listen_, reinterpret_cast<sockaddr*>(&sa), &len);
         port = ntohs(sa.sin_port);
@@ -362,7 +363,8 @@ private:
 
 }  // namespace
 
-TEST_CASE("cli: discover prints announcement names without control bytes") {
+// cli: discover prints announcement names without control bytes
+TEST(CliOutput, CliDiscoverPrintsAnnouncementNamesWithoutControlBytes) {
     namespace fs = std::filesystem;
     const svkt::test::TempPath tmp_dir("test_cli_ctl_registry"), tmp_log("test_cli_ctl_registry.log");
     fs::create_directories(tmp_dir.path());
@@ -382,15 +384,16 @@ TEST_CASE("cli: discover prints announcement names without control bytes") {
     }
     const int rc = run_cli("discover --seconds 1 --no-multicast --registry-dir \"" + tmp_dir.str() + "\"", tmp_log);
     const std::string text = svkt::test::read_file(tmp_log.path());
-    INFO(text);
-    CHECK(rc == 0);
-    CHECK(terminal_safe(text));
-    CHECK(text.find("ev?]0;owned?il?") != std::string::npos);
-    CHECK(text.find("ho?[2J?31mst \xc3\xa4") != std::string::npos);
-    CHECK(text.find("127.0.0.1:45680") != std::string::npos);
+    SCOPED_TRACE(text);
+    EXPECT_EQ(rc, 0);
+    EXPECT_TRUE(terminal_safe(text));
+    EXPECT_NE(text.find("ev?]0;owned?il?"), std::string::npos);
+    EXPECT_NE(text.find("ho?[2J?31mst \xc3\xa4"), std::string::npos);
+    EXPECT_NE(text.find("127.0.0.1:45680"), std::string::npos);
 }
 
-TEST_CASE("cli: info prints names and strings of a file without control bytes") {
+// cli: info prints names and strings of a file without control bytes
+TEST(CliOutput, CliInfoPrintsNamesAndStringsOfAFileWithoutControlBytes) {
     Builder b;
     b.hello(7, 1.0, "dom\x1b[1m", 4321, "proc\x1b[31m\nname");
     b.system_info({{"cpu\x1b", "fast\r\x1b[Kcpu"}});
@@ -410,21 +413,22 @@ TEST_CASE("cli: info prints names and strings of a file without control bytes") 
     }
     const int rc = run_cli("info \"" + tmp_file.str() + "\" --tracks --severity warning", tmp_log);
     const std::string text = svkt::test::read_file(tmp_log.path());
-    INFO(text);
-    CHECK(rc == 0);
-    CHECK(terminal_safe(text));
-    CHECK(text.find("proc?[31m name") != std::string::npos);  // process name (stream line)
-    CHECK(text.find("dom?[1m") != std::string::npos);         // clock domain
-    CHECK(text.find("cpu?: fast ?[Kcpu") != std::string::npos);
-    CHECK(text.find("thr?[0m?") != std::string::npos);  // track listing and severity listing
-    CHECK(text.find("zo?[5mne") != std::string::npos);
-    CHECK(text.find("msg?[2J line2") != std::string::npos);
+    SCOPED_TRACE(text);
+    EXPECT_EQ(rc, 0);
+    EXPECT_TRUE(terminal_safe(text));
+    EXPECT_NE(text.find("proc?[31m name"), std::string::npos);  // process name (stream line)
+    EXPECT_NE(text.find("dom?[1m"), std::string::npos);         // clock domain
+    EXPECT_NE(text.find("cpu?: fast ?[Kcpu"), std::string::npos);
+    EXPECT_NE(text.find("thr?[0m?"), std::string::npos);  // track listing and severity listing
+    EXPECT_NE(text.find("zo?[5mne"), std::string::npos);
+    EXPECT_NE(text.find("msg?[2J line2"), std::string::npos);
 }
 
 // The orderly end of a capture (queued data written, StreamAlignment per stream, file closed, exit code 0) also on
 // other stop requests than Ctrl+C: before, SIGTERM (timeout, kill, service managers), SIGHUP (the ssh session or
 // terminal closes) and Ctrl+Break ended the process at once and lost the buffered data and every StreamAlignment.
-TEST_CASE("cli: capture ends in order on SIGTERM / SIGHUP / SIGINT (Windows: Ctrl+Break)") {
+// cli: capture ends in order on SIGTERM / SIGHUP / SIGINT (Windows: Ctrl+Break)
+TEST(CliOutput, CliCaptureEndsInOrderOnSIGTERMSIGHUPSIGINTWindowsCtrlBreak) {
 #ifdef _WIN32
     const std::vector<std::pair<int, const char*>> requests = {{0, "ctrl-break"}};
 #else
@@ -434,40 +438,42 @@ TEST_CASE("cli: capture ends in order on SIGTERM / SIGHUP / SIGINT (Windows: Ctr
     for (const auto& req : requests) {
         const int sig = req.first;
         const char* const name = req.second;  // (no structured binding: CAPTURE captures it in a lambda)
-        CAPTURE(name);
+        SCOPED_TRACE(::testing::Message() << "name = " << name);
         StandInProducer producer;
         const svkt::test::TempPath tmp_out(std::string("test_cli_stop_") + name + ".svkt"),
             tmp_log(std::string("test_cli_stop_") + name + ".log");
         CliChild child;
-        REQUIRE(child.start({"capture", "127.0.0.1:" + std::to_string(producer.port), "-o", tmp_out.str()}, tmp_log));
+        ASSERT_TRUE(
+            child.start({"capture", "127.0.0.1:" + std::to_string(producer.port), "-o", tmp_out.str()}, tmp_log));
         // Streaming: the consumer has the Hello and pings (its first pings come quickly, a few ms apart).
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
         while (producer.pings.load() < 3 && std::chrono::steady_clock::now() < deadline)
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        REQUIRE(producer.pings.load() >= 3);
+        ASSERT_GE(producer.pings.load(), 3);
         std::this_thread::sleep_for(std::chrono::milliseconds(200));  // the zones have long been popped
         if (!child.request_stop(sig)) {
-            MESSAGE("no console to send Ctrl+Break through: skipped");
+            SVKT_NOTE("no console to send Ctrl+Break through: skipped");
             continue;
         }
         const int rc = child.wait(60000);
         const std::string text = svkt::test::read_file(tmp_log.path());
-        INFO(text);
-        CHECK(rc == 0);
-        CHECK(text.find("alignment ping") != std::string::npos);
+        SCOPED_TRACE(text);
+        EXPECT_EQ(rc, 0);
+        EXPECT_NE(text.find("alignment ping"), std::string::npos);
         svkt::reader::TraceModel m;
         std::string err;
-        REQUIRE(m.load_file(tmp_out.str(), &err));
-        CHECK(err.empty());
-        REQUIRE(m.streams().size() == 1);
-        CHECK(m.stream(0).zone_count() == StandInProducer::kZones);
-        CHECK(m.stream(0).alignment.from_file);
+        ASSERT_TRUE(m.load_file(tmp_out.str(), &err));
+        EXPECT_TRUE(err.empty());
+        ASSERT_EQ(m.streams().size(), 1);
+        EXPECT_EQ(m.stream(0).zone_count(), StandInProducer::kZones);
+        EXPECT_TRUE(m.stream(0).alignment.from_file);
     }
 }
 
 // Offsets from a file can be anything: INT64_MIN as a StreamAlignment or TimeOffset (formatting negated it), and
 // streams saturated to opposite ends of the timeline (span, severity times and the LOD sweep subtracted them).
-TEST_CASE("cli: info on streams with extreme offsets prints saturated spans, not wrapped ones") {
+// cli: info on streams with extreme offsets prints saturated spans, not wrapped ones
+TEST(CliOutput, CliInfoOnStreamsWithExtremeOffsetsPrintsSaturatedSpansNotWrappedOnes) {
     constexpr int64_t kMin = std::numeric_limits<int64_t>::min(), kMax = std::numeric_limits<int64_t>::max();
     Builder b0;
     b0.hello(1, 1.0, "domain-a", 11, "low");
@@ -504,15 +510,15 @@ TEST_CASE("cli: info on streams with extreme offsets prints saturated spans, not
     }
     const int rc = run_cli("info \"" + tmp_file.str() + "\" --severity warning --bench", tmp_log);
     const std::string text = svkt::test::read_file(tmp_log.path());
-    INFO(text);
-    CHECK(rc == 0);
+    SCOPED_TRACE(text);
+    EXPECT_EQ(rc, 0);
     const size_t span = text.find("timeline span: ");
-    REQUIRE(span != std::string::npos);
-    CHECK(text.compare(span, 22, "timeline span: 9223372") == 0);  // INT64_MAX ns (was -1 ns: wrapped)
-    CHECK(text.find("offset -9223372036.855 s") != std::string::npos);
-    CHECK(text.find("user offset -9223372036.855 s") != std::string::npos);
-    CHECK(text.find(" +9223372036.855 s  stream 2") != std::string::npos);  // saturated (was negative: wrapped)
-    CHECK(text.find("+-") == std::string::npos);
-    CHECK(text.find("LOD sweep") != std::string::npos);
+    ASSERT_NE(span, std::string::npos);
+    EXPECT_EQ(text.compare(span, 22, "timeline span: 9223372"), 0);  // INT64_MAX ns (was -1 ns: wrapped)
+    EXPECT_NE(text.find("offset -9223372036.855 s"), std::string::npos);
+    EXPECT_NE(text.find("user offset -9223372036.855 s"), std::string::npos);
+    EXPECT_NE(text.find(" +9223372036.855 s  stream 2"), std::string::npos);  // saturated (was negative: wrapped)
+    EXPECT_EQ(text.find("+-"), std::string::npos);
+    EXPECT_NE(text.find("LOD sweep"), std::string::npos);
 }
 #endif

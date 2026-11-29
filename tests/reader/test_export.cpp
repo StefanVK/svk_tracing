@@ -2,7 +2,7 @@
 #include "builder.hpp"
 #include "temp_path.hpp"
 
-#include <doctest/doctest.h>
+#include "svkt_gtest.hpp"
 #include <svkt/reader/decoder.hpp>
 #include <svkt/reader/export.hpp>
 #include <svkt/reader/file.hpp>
@@ -228,65 +228,67 @@ Summary summarize(const TraceModel& m) {
 
 }  // namespace
 
-TEST_CASE("file: multi-stream load, save_svkt and reload preserve the model") {
+// file: multi-stream load, save_svkt and reload preserve the model
+TEST(Export, FileMultiStreamLoadSaveSvktAndReloadPreserveTheModel) {
     TraceModel a;
-    REQUIRE(a.add_file_image(two_stream_file(), "two") != kNone);
+    ASSERT_NE(a.add_file_image(two_stream_file(), "two"), kNone);
     a.ingest_all();
-    REQUIRE(a.streams().size() == 2);
-    CHECK(a.stream(0).info.process_name == "alpha");
-    CHECK(a.stream(1).user_offset_ns == 1234);
+    ASSERT_EQ(a.streams().size(), 2);
+    EXPECT_EQ(a.stream(0).info.process_name, "alpha");
+    EXPECT_EQ(a.stream(1).user_offset_ns, 1234);
     const std::vector<std::pair<std::string, std::string>> sys = {
         {"os", "Test \"OS\""}, {"ram_bytes", "2048"}, {"x-key", "v"}};
-    CHECK(a.stream(0).info.system == sys);
-    CHECK(a.stream(0).info.system_number("ram_bytes") == 2048);
-    CHECK(a.stream(0).info.system_number("os") == 0);
-    CHECK(a.stream(0).info.system_value("missing").empty());
-    CHECK(a.stream(1).info.system.empty());
+    EXPECT_EQ(a.stream(0).info.system, sys);
+    EXPECT_EQ(a.stream(0).info.system_number("ram_bytes"), 2048);
+    EXPECT_EQ(a.stream(0).info.system_number("os"), 0);
+    EXPECT_TRUE(a.stream(0).info.system_value("missing").empty());
+    EXPECT_TRUE(a.stream(1).info.system.empty());
     // Cross-stream flow: begin in stream 0, end bound in stream 1.
     auto chain = a.flow_chain(P::make_flow_id(100, 1));
-    REQUIRE(chain.size() == 2);
-    CHECK(chain[0].stream == 0);
-    CHECK(chain[1].stream == 1);
-    CHECK(chain[1].bound);
-    CHECK(chain[1].zone.lane == 1);
+    ASSERT_EQ(chain.size(), 2);
+    EXPECT_EQ(chain[0].stream, 0);
+    EXPECT_EQ(chain[1].stream, 1);
+    EXPECT_TRUE(chain[1].bound);
+    EXPECT_EQ(chain[1].zone.lane, 1);
     const svkt::test::TempPath tmp_path("test_reader_model_roundtrip.svkt");
     const std::string& path = tmp_path.str();
     std::string err;
-    REQUIRE(save_svkt(a, path, &err));
+    ASSERT_TRUE(save_svkt(a, path, &err));
     TraceModel b;
-    REQUIRE(b.load_file(path, &err));
-    CHECK(err.empty());
+    ASSERT_TRUE(b.load_file(path, &err));
+    EXPECT_TRUE(err.empty());
     Summary sa = summarize(a), sb = summarize(b);
-    CHECK(sa == sb);
-    CHECK(sa.zones == 2 * (40 + 1 + 1));  // 40 zones + 1 fiber slice per stream + 1 fiber zone
+    EXPECT_EQ(sa, sb);
+    EXPECT_EQ(sa.zones, 2 * (40 + 1 + 1));  // 40 zones + 1 fiber slice per stream + 1 fiber zone
     // Times, alignment, args and names survive.
     for (uint32_t si = 0; si < 2; ++si) {
         const Stream& x = a.stream(si);
         const Stream& y = b.stream(si);
-        CHECK(x.first_ns() == y.first_ns());
-        CHECK(x.last_ns() == y.last_ns());
-        CHECK(x.alignment.offset_ns == y.alignment.offset_ns);
-        CHECK(y.alignment.from_file);
-        CHECK(x.user_offset_ns == y.user_offset_ns);
-        CHECK(x.clock.realtime_offset_ns() == y.clock.realtime_offset_ns());
-        CHECK(x.info.system == y.info.system);
+        EXPECT_EQ(x.first_ns(), y.first_ns());
+        EXPECT_EQ(x.last_ns(), y.last_ns());
+        EXPECT_EQ(x.alignment.offset_ns, y.alignment.offset_ns);
+        EXPECT_TRUE(y.alignment.from_file);
+        EXPECT_EQ(x.user_offset_ns, y.user_offset_ns);
+        EXPECT_EQ(x.clock.realtime_offset_ns(), y.clock.realtime_offset_ns());
+        EXPECT_EQ(x.info.system, y.info.system);
     }
     const Track* t = b.find_track(0, 1);
-    REQUIRE(t);
+    ASSERT_TRUE(t);
     const Zone& z = t->lanes()[0].blocks()[0].z[3];
     Payload p = b.payload(0, z.payload);
-    REQUIRE(p.args.size() == 2);
-    CHECK(p.args[0].key == "k");
-    CHECK(p.args[0].i == 3);
-    CHECK(p.args[1].s == "s\"q");
-    REQUIRE(p.flows.size() == 1);
-    CHECK(b.zone_color(z) == 0x00ff00);
+    ASSERT_EQ(p.args.size(), 2);
+    EXPECT_EQ(p.args[0].key, "k");
+    EXPECT_EQ(p.args[0].i, 3);
+    EXPECT_EQ(p.args[1].s, "s\"q");
+    ASSERT_EQ(p.flows.size(), 1);
+    EXPECT_EQ(b.zone_color(z), 0x00ff00);
     auto chain2 = b.flow_chain(P::make_flow_id(100, 1));
-    REQUIRE(chain2.size() == 2);
-    CHECK(chain2[1].bound);
+    ASSERT_EQ(chain2.size(), 2);
+    EXPECT_TRUE(chain2[1].bound);
 }
 
-TEST_CASE("file: save_svkt keeps the level of Counter, standalone Flow, Frame and Message records") {
+// file: save_svkt keeps the level of Counter, standalone Flow, Frame and Message records
+TEST(Export, FileSaveSvktKeepsTheLevelOfCounterStandaloneFlowFrameAndMessageRecords) {
     // The reload drops these levels again, so the saved file is decoded raw.
     Builder b;
     b.hello(1, 1.0, "lvl-domain");
@@ -325,7 +327,7 @@ TEST_CASE("file: save_svkt keeps the level of Counter, standalone Flow, Frame an
     a.ingest_all();
     const svkt::test::TempPath tmp_path("test_reader_levels.svkt");
     std::string err;
-    REQUIRE(save_svkt(a, tmp_path.str(), &err));
+    ASSERT_TRUE(save_svkt(a, tmp_path.str(), &err));
 
     // Keyed by what identifies each record independently of how the saved file maps times: the counter value, the
     // flow id and the message text.
@@ -340,23 +342,24 @@ TEST_CASE("file: save_svkt keeps the level of Counter, standalone Flow, Frame an
         void on_frame(uint64_t, const FrameRec& r) override { frame[0] = r.level; }
     } h;
     FileReader fr;
-    REQUIRE(fr.open(tmp_path.str()));
+    ASSERT_TRUE(fr.open(tmp_path.str()));
     FileMessage msg;
     while (fr.next(msg)) decode_message(msg.type, msg.payload.data(), msg.payload.size(), h);
-    CHECK(fr.error().empty());
-    REQUIRE(h.counter.size() == 4);
-    REQUIRE(h.flow.size() == 4);
-    REQUIRE(h.message.size() == 4);
+    EXPECT_TRUE(fr.error().empty());
+    ASSERT_EQ(h.counter.size(), 4);
+    ASSERT_EQ(h.flow.size(), 4);
+    ASSERT_EQ(h.message.size(), 4);
     for (int lvl = 0; lvl <= int(P::kLevelCritical); ++lvl) {
-        CHECK(h.counter[lvl] == lvl);
-        CHECK(h.flow[P::make_flow_id(1, 10 + uint64_t(lvl))] == lvl);
-        CHECK(h.message[lvl] == lvl);
+        EXPECT_EQ(h.counter[lvl], lvl);
+        EXPECT_EQ(h.flow[P::make_flow_id(1, 10 + uint64_t(lvl))], lvl);
+        EXPECT_EQ(h.message[lvl], lvl);
     }
-    REQUIRE(h.frame.size() == 1);
-    CHECK(h.frame[0] == 2);
+    ASSERT_EQ(h.frame.size(), 1);
+    EXPECT_EQ(h.frame[0], 2);
 }
 
-TEST_CASE("file: a fully read file is released, so the model can save over it and the file can be deleted") {
+// file: a fully read file is released, so the model can save over it and the file can be deleted
+TEST(Export, FileAFullyReadFileIsReleasedSoTheModelCanSaveOverItAndTheFileCanBeDeleted) {
     // svkt convert x.svkt -o x.svkt and the viewer's "Save session" to the loaded path: a finished file source
     // kept its handle open, and Windows opens it deny-write ("Permission denied").
     TraceModel a;
@@ -365,23 +368,24 @@ TEST_CASE("file: a fully read file is released, so the model can save over it an
     const svkt::test::TempPath tmp_path("test_reader_resave.svkt");
     const std::string& path = tmp_path.str();
     std::string err;
-    REQUIRE(save_svkt(a, path, &err));
+    ASSERT_TRUE(save_svkt(a, path, &err));
     TraceModel b;
-    REQUIRE(b.load_file(path, &err));
-    REQUIRE(b.sources().size() == 1);
-    CHECK(b.sources()[0].done);
-    CHECK(b.sources()[0].error.empty());
-    CHECK(b.sources()[0].bytes == b.sources()[0].total_bytes);
-    CHECK(save_svkt(b, path, &err));
-    INFO(err);
+    ASSERT_TRUE(b.load_file(path, &err));
+    ASSERT_EQ(b.sources().size(), 1);
+    EXPECT_TRUE(b.sources()[0].done);
+    EXPECT_TRUE(b.sources()[0].error.empty());
+    EXPECT_EQ(b.sources()[0].bytes, b.sources()[0].total_bytes);
+    EXPECT_TRUE(save_svkt(b, path, &err));
+    SCOPED_TRACE(err);
     TraceModel c;
-    REQUIRE(c.load_file(path, &err));
-    CHECK(summarize(b) == summarize(c));
+    ASSERT_TRUE(c.load_file(path, &err));
+    EXPECT_EQ(summarize(b), summarize(c));
     std::error_code ec;
-    CHECK(std::filesystem::remove(tmp_path.path(), ec));  // the finished file source released its handle
+    EXPECT_TRUE(std::filesystem::remove(tmp_path.path(), ec));  // the finished file source released its handle
 }
 
-TEST_CASE("chrome export: valid JSON with all event kinds") {
+// chrome export: valid JSON with all event kinds
+TEST(Export, ChromeExportValidJSONWithAllEventKinds) {
     TraceModel m;
     m.add_file_image(two_stream_file(), "two");
     m.ingest_all();
@@ -389,50 +393,51 @@ TEST_CASE("chrome export: valid JSON with all event kinds") {
     const std::string& path = tmp_path.str();
     ChromeJsonExporter ex(m);
     std::string err;
-    REQUIRE(ex.write(path, {}, &err));
+    ASSERT_TRUE(ex.write(path, {}, &err));
     std::string json = svkt::test::read_file(tmp_path.path());
     Json j(json);
-    REQUIRE(j.parse());
-    CHECK(j.ph_counts["X"] == 2 * (40 + 1 + 1));  // zones + fiber slices + fiber zone
-    CHECK(j.ph_counts["B"] == 2);
-    CHECK(j.ph_counts["i"] == 2 * 3);  // instant + message + frame per stream
-    CHECK(j.ph_counts["C"] == 4);
-    CHECK(j.ph_counts["s"] == 1);
-    CHECK(j.ph_counts["f"] == 1);
-    CHECK(j.ph_counts["M"] >= 2 * 3 + 4 * 2);
-    CHECK(json.find("\"id\":\"0x") != std::string::npos);
-    CHECK(json.find("\"bp\":\"e\"") != std::string::npos);
-    CHECK(json.find("\"svkt_origin_realtime_ns\":\"") != std::string::npos);  // a string (PROTOCOL 9)
-    CHECK(json.find("fiber: fib") != std::string::npos);
+    ASSERT_TRUE(j.parse());
+    EXPECT_EQ(j.ph_counts["X"], 2 * (40 + 1 + 1));  // zones + fiber slices + fiber zone
+    EXPECT_EQ(j.ph_counts["B"], 2);
+    EXPECT_EQ(j.ph_counts["i"], 2 * 3);  // instant + message + frame per stream
+    EXPECT_EQ(j.ph_counts["C"], 4);
+    EXPECT_EQ(j.ph_counts["s"], 1);
+    EXPECT_EQ(j.ph_counts["f"], 1);
+    EXPECT_GE(j.ph_counts["M"], 2 * 3 + 4 * 2);
+    EXPECT_NE(json.find("\"id\":\"0x"), std::string::npos);
+    EXPECT_NE(json.find("\"bp\":\"e\""), std::string::npos);
+    EXPECT_NE(json.find("\"svkt_origin_realtime_ns\":\""), std::string::npos);  // a string (PROTOCOL 9)
+    EXPECT_NE(json.find("fiber: fib"), std::string::npos);
     // PROTOCOL 9 metadata keys and categories (shared with the C++ library and Python exporters).
-    CHECK(json.find("\"svkt_origin_monotonic_ns\":") != std::string::npos);
-    CHECK(json.find("\"track_id\":\"0x") != std::string::npos);
-    CHECK(json.find("\"track_kind\":\"fiber\"") != std::string::npos);
-    CHECK(json.find("\"track_kind\":\"thread\"") != std::string::npos);
-    CHECK(json.find("\"fiber_track\":\"0x") != std::string::npos);
-    CHECK(json.find("\"cat\":\"zone\"") == std::string::npos);  // zones carry their level name as cat
-    CHECK(json.find("\"cat\":\"counter\"") != std::string::npos);
-    CHECK(json.find("\"level\":\"") != std::string::npos);  // message level as its name
-    CHECK(json.find("\"level\":0") == std::string::npos);
-    CHECK(json.find("\"ts\":-") == std::string::npos);  // relative to the earliest event
-    CHECK(json.find("\\ufffd") == std::string::npos);   // invalid UTF-8 is replaced by the raw U+FFFD bytes
-    CHECK(json.find("\xEF\xBF\xBD") != std::string::npos);
+    EXPECT_NE(json.find("\"svkt_origin_monotonic_ns\":"), std::string::npos);
+    EXPECT_NE(json.find("\"track_id\":\"0x"), std::string::npos);
+    EXPECT_NE(json.find("\"track_kind\":\"fiber\""), std::string::npos);
+    EXPECT_NE(json.find("\"track_kind\":\"thread\""), std::string::npos);
+    EXPECT_NE(json.find("\"fiber_track\":\"0x"), std::string::npos);
+    EXPECT_EQ(json.find("\"cat\":\"zone\""), std::string::npos);  // zones carry their level name as cat
+    EXPECT_NE(json.find("\"cat\":\"counter\""), std::string::npos);
+    EXPECT_NE(json.find("\"level\":\""), std::string::npos);  // message level as its name
+    EXPECT_EQ(json.find("\"level\":0"), std::string::npos);
+    EXPECT_EQ(json.find("\"ts\":-"), std::string::npos);  // relative to the earliest event
+    EXPECT_EQ(json.find("\\ufffd"), std::string::npos);   // invalid UTF-8 is replaced by the raw U+FFFD bytes
+    EXPECT_NE(json.find("\xEF\xBF\xBD"), std::string::npos);
     // SystemInfo of stream 0 as a "system" object, each key once (PROTOCOL 9); stream 1 has none.
-    CHECK(json.find("\"system\":{\"os\":\"Test \\\"OS\\\"\",\"ram_bytes\":\"2048\",\"x-key\":\"v\"}") !=
-          std::string::npos);
-    CHECK(json.find("\"system\":") == json.rfind("\"system\":"));
+    EXPECT_TRUE(json.find("\"system\":{\"os\":\"Test \\\"OS\\\"\",\"ram_bytes\":\"2048\",\"x-key\":\"v\"}") !=
+                std::string::npos);
+    EXPECT_EQ(json.find("\"system\":"), json.rfind("\"system\":"));
     // Range-limited export.
     ChromeExportOptions o;
     o.streams = {0};
     o.flows = false;
-    REQUIRE(ex.write(path, o, &err));
+    ASSERT_TRUE(ex.write(path, o, &err));
     std::string json2 = svkt::test::read_file(tmp_path.path());
     Json j2(json2);
-    REQUIRE(j2.parse());
-    CHECK(j2.ph_counts["X"] == 42);
+    ASSERT_TRUE(j2.parse());
+    EXPECT_EQ(j2.ph_counts["X"], 42);
 }
 
-TEST_CASE("async tracks (kind 3) are fiber-like, exported as async; an unknown kind is custom") {
+// async tracks (kind 3) are fiber-like, exported as async; an unknown kind is custom
+TEST(Export, AsyncTracksKind3AreFiberLikeExportedAsAsyncAnUnknownKindIsCustom) {
     std::vector<uint8_t> f;
     P::write_file_header(f);
     Builder b;
@@ -452,39 +457,41 @@ TEST_CASE("async tracks (kind 3) are fiber-like, exported as async; an unknown k
     TraceModel m;
     m.add_file_image(std::move(f), "async");
     m.ingest_all();
-    REQUIRE(m.streams().size() == 1);
+    ASSERT_EQ(m.streams().size(), 1);
     const Track* async = nullptr;
     const Track* unknown = nullptr;
     for (uint32_t ti : m.stream(0).tracks()) {
         if (m.track(ti).id == 2) async = &m.track(ti);
         if (m.track(ti).id == 3) unknown = &m.track(ti);
     }
-    REQUIRE(async);
-    REQUIRE(unknown);
-    CHECK(async->kind == P::TrackKind::Async);
-    CHECK(async->is_fiber());
-    CHECK(async->is_async());
-    CHECK(async->zone_count() == 1);
-    CHECK(unknown->kind == P::TrackKind::Custom);
-    CHECK_FALSE(unknown->is_fiber());
-    CHECK_FALSE(unknown->is_async());
+    ASSERT_TRUE(async);
+    ASSERT_TRUE(unknown);
+    EXPECT_EQ(async->kind, P::TrackKind::Async);
+    EXPECT_TRUE(async->is_fiber());
+    EXPECT_TRUE(async->is_async());
+    EXPECT_EQ(async->zone_count(), 1);
+    EXPECT_EQ(unknown->kind, P::TrackKind::Custom);
+    EXPECT_FALSE(unknown->is_fiber());
+    EXPECT_FALSE(unknown->is_async());
     const svkt::test::TempPath tmp_path("test_reader_export_async.json");
     ChromeJsonExporter ex(m);
     std::string err;
-    REQUIRE(ex.write(tmp_path.str(), {}, &err));
+    ASSERT_TRUE(ex.write(tmp_path.str(), {}, &err));
     const std::string json = svkt::test::read_file(tmp_path.path());
-    CHECK(json.find("\"track_kind\":\"async\"") != std::string::npos);
-    CHECK(json.find("\"async: Commands\"") != std::string::npos);
-    CHECK(json.find("\"track_kind\":\"custom\"") != std::string::npos);
+    EXPECT_NE(json.find("\"track_kind\":\"async\""), std::string::npos);
+    EXPECT_NE(json.find("\"async: Commands\""), std::string::npos);
+    EXPECT_NE(json.find("\"track_kind\":\"custom\""), std::string::npos);
 }
 
-TEST_CASE("json escaping") {
+TEST(Export, JsonEscaping) {
     std::string out;
     json_escape_append(out, std::string("a\"b\\c\n\t\x01\x7f") + "\xC3\xA9" + "\xC0\xAF" + "\xED\xA0\x80");
-    CHECK(out == "a\\\"b\\\\c\\n\\t\\u0001\\u007f\xC3\xA9\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD");
+    EXPECT_EQ(out,
+              "a\\\"b\\\\c\\n\\t\\u0001\\u007f\xC3\xA9\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD");
 }
 
-TEST_CASE("chrome export: numbers do not depend on the C locale of the embedding process") {
+// chrome export: numbers do not depend on the C locale of the embedding process
+TEST(Export, ChromeExportNumbersDoNotDependOnTheCLocaleOfTheEmbeddingProcess) {
     // An application embedding the reader may set a comma-decimal LC_NUMERIC; snprintf("%g") would then write
     // "1,5" (invalid JSON). Skipped when no such locale is installed.
     const std::string saved = std::setlocale(LC_NUMERIC, nullptr) ? std::setlocale(LC_NUMERIC, nullptr) : "C";
@@ -502,7 +509,7 @@ TEST_CASE("chrome export: numbers do not depend on the C locale of the embedding
     }
     if (!used) {
         std::setlocale(LC_NUMERIC, saved.c_str());
-        MESSAGE("no comma-decimal locale installed: skipped");
+        SVKT_NOTE("no comma-decimal locale installed: skipped");
         return;
     }
     TraceModel m;
@@ -513,11 +520,11 @@ TEST_CASE("chrome export: numbers do not depend on the C locale of the embedding
     ChromeJsonExporter ex(m);
     const bool ok = ex.write(path);
     std::setlocale(LC_NUMERIC, saved.c_str());
-    REQUIRE(ok);
+    ASSERT_TRUE(ok);
     std::string json = svkt::test::read_file(tmp_path.path());
-    INFO(used);
+    SCOPED_TRACE(used);
     Json j(json);
-    CHECK(j.parse());
-    CHECK(json.find(":1.5}") != std::string::npos);  // counter value
-    CHECK(json.find(":0.25") != std::string::npos);  // F64 arg
+    EXPECT_TRUE(j.parse());
+    EXPECT_NE(json.find(":1.5}"), std::string::npos);  // counter value
+    EXPECT_NE(json.find(":0.25"), std::string::npos);  // F64 arg
 }

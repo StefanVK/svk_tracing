@@ -7,7 +7,7 @@
 //   named zone variable are ordinary calls on a NullZone.
 // - macro_patterns.inc: chaining, co_await / co_yield and side effects in arguments, fiber zones;
 //   constexpr functions may use the macros.
-#include <doctest/doctest.h>
+#include "svkt_gtest.hpp"
 
 #include <svkt/svkt.hpp>
 
@@ -93,7 +93,8 @@ int disabled_counted_value() {
 
 }  // namespace
 
-TEST_CASE("SVKT_ENABLED=0: locals used only in tracing macros are used (warning-clean build)") {
+// SVKT_ENABLED=0: locals used only in tracing macros are used (warning-clean build)
+TEST(Disabled, SVKTENABLED0LocalsUsedOnlyInTracingMacrosAreUsedWarningCleanBuild) {
     // Scalars and pointers (no non-trivial constructor that would hide C4189 / -Wunused-variable).
     volatile int seed = 3;
     const double fps = seed * 0.5;
@@ -141,12 +142,13 @@ TEST_CASE("SVKT_ENABLED=0: locals used only in tracing macros are used (warning-
     SVKT_FIBER_ZONE(fib_ref, kName);
     SVKT_FIBER_ZONE_NAMED(fz, fib_ref, kName);
     SVKT_ASYNC_BEGIN(*az, kName);
-    CHECK(!z.active());
-    CHECK(!zl.active());
-    CHECK(!fz.active());
+    EXPECT_FALSE(z.active());
+    EXPECT_FALSE(zl.active());
+    EXPECT_FALSE(fz.active());
 }
 
-TEST_CASE("SVKT_ENABLED=0: macros and their chained calls evaluate none of their arguments") {
+// SVKT_ENABLED=0: macros and their chained calls evaluate none of their arguments
+TEST(Disabled, SVKTENABLED0MacrosAndTheirChainedCallsEvaluateNoneOfTheirArguments) {
     g_disabled_evals = 0;
     svkt::Fiber fib("fib");
     svkt::AsyncZone az;
@@ -184,21 +186,22 @@ TEST_CASE("SVKT_ENABLED=0: macros and their chained calls evaluate none of their
         if (i == 1) SVKT_INSTANT("i_if").arg("k", disabled_counted_value());
         else SVKT_ASYNC_BEGIN(az, "else_group").name(disabled_counted_name());
     }
-    CHECK(g_disabled_evals == 0);
-    CHECK(!az.active());
-    CHECK(disabled_counted_value() == 7);  // the counter itself works
-    CHECK(g_disabled_evals == 1);
+    EXPECT_EQ(g_disabled_evals, 0);
+    EXPECT_FALSE(az.active());
+    EXPECT_EQ(disabled_counted_value(), 7);  // the counter itself works
+    EXPECT_EQ(g_disabled_evals, 1);
 }
 
-TEST_CASE("SVKT_ENABLED=0: calls on a named zone are ordinary calls on a NullZone") {
+// SVKT_ENABLED=0: calls on a named zone are ordinary calls on a NullZone
+TEST(Disabled, SVKTENABLED0CallsOnANamedZoneAreOrdinaryCallsOnANullZone) {
     g_disabled_evals = 0;
     {
         SVKT_ZONE_NAMED(z, "named");
         z.arg("k", disabled_counted_value());            // an ordinary call: its argument is evaluated
         z.name([] { return disabled_counted_name(); });  // an invocable name is never called
-        CHECK(!z.active());
+        EXPECT_FALSE(z.active());
     }
-    CHECK(g_disabled_evals == 1);
+    EXPECT_EQ(g_disabled_evals, 1);
 }
 
 // The disabled macros are usable in a constexpr function (nothing is evaluated).
@@ -215,6 +218,7 @@ constexpr int disabled_constexpr(int v) {
 }
 static_assert(disabled_constexpr(2) == 2);
 
-TEST_CASE("SVKT_ENABLED=0: macro patterns compile and evaluate nothing") {
+// SVKT_ENABLED=0: macro patterns compile and evaluate nothing
+TEST(Disabled, SVKTENABLED0MacroPatternsCompileAndEvaluateNothing) {
     patterns::run_and_check(patterns::Build::Disabled, false);
 }

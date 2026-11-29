@@ -2,8 +2,7 @@
 // closed list under concurrency, drain order, chunk switches that never wait for a descheduled
 // pool-lock holder (bounded spin, R2 backoff), validated listings of writing chunks (stale slot
 // publication), close_writing reentrancy, bulk users never parking (R1), the service timer.
-#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
-#include <doctest/doctest.h>
+#include "svkt_gtest.hpp"
 
 #include "core.hpp"
 #include "snapshot.hpp"
@@ -51,8 +50,8 @@ svkt::Config pool_config() {
 
 void ensure_init() {
     static bool done = svkt::init(pool_config());
-    REQUIRE(done);
-    REQUIRE(svkt::is_active());
+    SVKT_THROW_ON_FAILURE(EXPECT_TRUE(done));
+    SVKT_THROW_ON_FAILURE(EXPECT_TRUE(svkt::is_active()));
 }
 
 constinit svkt::SourceLoc g_locs[4] = {
@@ -81,19 +80,19 @@ void check_accounting() {
     wait_service_pass_done();
     service_run_once();                   // frees limbo chunks nobody pins
     std::lock_guard<PoolMutex> lk(g.mu);  // drains the closed list
-    CHECK(g.fl.closed_head.load() == kNone);
-    CHECK(g.limbo_head == kNone);
+    EXPECT_EQ(g.fl.closed_head.load(), kNone);
+    EXPECT_EQ(g.limbo_head, kNone);
     uint32_t used = 0;
     for (uint32_t k = 0; k < g.ntiers; ++k) used += g.tiers[k].count.load();
-    CHECK(used + g.fl.free_count.load() == g.nchunks);
+    EXPECT_EQ(used + g.fl.free_count.load(), g.nchunks);
     // the free stack really holds free_count chunks, all Free
     uint32_t n = 0;
     for (uint32_t i = static_cast<uint32_t>(g.fl.free_head.load()); i != kNone && n <= g.nchunks;
          i = g.chunks[i].link.load()) {
-        CHECK(g.chunks[i].state.load() == ChunkState::Free);
+        EXPECT_EQ(g.chunks[i].state.load(), ChunkState::Free);
         ++n;
     }
-    CHECK(n == g.fl.free_count.load());
+    EXPECT_EQ(n, g.fl.free_count.load());
 }
 
 // Writes records on the calling thread until it has switched chunks `switches` times; returns the
@@ -152,7 +151,7 @@ void exhaust_free_stack() {
         for (int i = 0; i < 400000 && g.fl.free_count.load() != 0; ++i) svkt_test::instant_args(g_locs[i % 4], "i", i);
         for (int i = 0; i < 20000; ++i) svkt_test::instant_args(g_locs[i % 4], "i", i);
     }).join();
-    REQUIRE(g.fl.free_count.load() == 0);
+    SVKT_THROW_ON_FAILURE(EXPECT_EQ(g.fl.free_count.load(), 0));
 }
 
 // Waits until the service thread has started `n` more loop iterations.
@@ -166,35 +165,37 @@ void wait_service_passes(uint64_t n) {
 
 }  // namespace
 
-// First in this file (doctest runs a file's cases in line order): it needs a service thread that has
+// First in this file (GoogleTest runs a file's tests in definition order): it needs a service thread that has
 // seen only a low chunk rate (its peak-rate memory is ~10 s).
-TEST_CASE("reset_slow_path_stats() under the running service does not read as a huge chunk rate (CONC-2)") {
+// reset_slow_path_stats() under the running service does not read as a huge chunk rate (CONC-2)
+TEST(Pool, ResetSlowPathStatsUnderTheRunningServiceDoesNotReadAsAHugeChunkRateCONC2) {
     ensure_init();
     service_pause(false);
     Global& g = *G();
     const uint32_t cap = g.nchunks / 16;
-    REQUIRE(cap > 0);
+    ASSERT_GT(cap, 0);
     std::this_thread::sleep_for(std::chrono::milliseconds(100));  // the idle period backs off to 16 ms
     std::thread([] { write_switches(1); }).join();                // switch_count > 0 at a low rate
     wait_service_passes(3);                                       // the service has read it
     if (slow_path_stats().headroom >= cap) {
-        MESSAGE("headroom already at its cap (earlier activity in this process): skipped");
+        SVKT_NOTE("headroom already at its cap (earlier activity in this process): skipped");
         return;
     }
-    REQUIRE(g.switch_count.load() > 0);
+    ASSERT_GT(g.switch_count.load(), 0);
     reset_slow_path_stats();
     wait_service_passes(3);
     // Before the fix the pass after the reset computed 0 - N (unsigned wrap) switches: the peak rate
     // pinned the headroom at its cap (and the period at 1 ms) for ~10 s.
-    CHECK(slow_path_stats().headroom < cap);
+    EXPECT_LT(slow_path_stats().headroom, cap);
 }
 
-TEST_CASE("chunk switches do not need the pool lock while the free stack is non-empty; close order = FIFO order") {
+// chunk switches do not need the pool lock while the free stack is non-empty; close order = FIFO order
+TEST(Pool, ChunkSwitchesDoNotNeedThePoolLockWhileTheFreeStackIsNonEmptyCloseOrderFIFOOrder) {
     ensure_init();
     service_pause(true);
     service_run_once();
     Global& g = *G();
-    REQUIRE(g.fl.free_count.load() >= 8);
+    ASSERT_GE(g.fl.free_count.load(), 8);
     std::atomic<int> phase{0};
     std::vector<uint32_t> closed;
     uint64_t dropped = 0, track = 0;
@@ -218,8 +219,8 @@ TEST_CASE("chunk switches do not need the pool lock while the free stack is non-
         phase = 2;
         const auto t0 = Clock::now();
         while (phase.load() != 3 && ms_since(t0) < 15000) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        CHECK(phase.load() == 3);  // finished while the lock was held
-        CHECK_FALSE(hold.released());
+        EXPECT_EQ(phase.load(), 3);  // finished while the lock was held
+        EXPECT_FALSE(hold.released());
         hold.release();
     }
     // The next acquisition drains them into the tier-0 FIFO in close order (checked below, before
@@ -228,7 +229,7 @@ TEST_CASE("chunk switches do not need the pool lock while the free stack is non-
     bool seq_increasing = true, owners_ok = true;
     {
         std::lock_guard<PoolMutex> lk(g.mu);
-        CHECK(g.fl.closed_head.load() == kNone);
+        EXPECT_EQ(g.fl.closed_head.load(), kNone);
         uint64_t last_seq = 0;
         for (uint32_t c = g.tiers[0].head; c != kNone; c = g.chunks[c].next) {
             if (g.chunks[c].close_seq <= last_seq) seq_increasing = false;
@@ -242,23 +243,24 @@ TEST_CASE("chunk switches do not need the pool lock while the free stack is non-
     }
     phase = 4;
     w.join();
-    CHECK(sw1 - sw0 >= 5);
-    CHECK(dropped == 0);
-    REQUIRE(closed.size() == 5);
-    CHECK(seq_increasing);
-    CHECK(owners_ok);
-    CHECK(order == closed);
+    EXPECT_GE(sw1 - sw0, 5);
+    EXPECT_EQ(dropped, 0);
+    ASSERT_EQ(closed.size(), 5);
+    EXPECT_TRUE(seq_increasing);
+    EXPECT_TRUE(owners_ok);
+    EXPECT_EQ(order, closed);
     check_accounting();
     service_pause(false);
 }
 
-TEST_CASE("concurrent lock-free closes are drained in per-thread order; the drain cost is O(chunks closed)") {
+// concurrent lock-free closes are drained in per-thread order; the drain cost is O(chunks closed)
+TEST(Pool, ConcurrentLockFreeClosesAreDrainedInPerThreadOrderTheDrainCostIsOChunksClosed) {
     ensure_init();
     service_pause(true);
     service_run_once();
     Global& g = *G();
     constexpr int kThreads = 4, kSwitches = 3;
-    REQUIRE(g.fl.free_count.load() >= kThreads * kSwitches + kThreads);
+    ASSERT_GE(g.fl.free_count.load(), kThreads * kSwitches + kThreads);
     std::atomic<int> attached{0}, wrote{0};
     std::atomic<bool> go{false}, leave{false};
     std::vector<std::vector<uint32_t>> closed(kThreads);
@@ -289,8 +291,8 @@ TEST_CASE("concurrent lock-free closes are drained in per-thread order; the drai
         hold_us = static_cast<uint64_t>(ms_since(t0) * 1000.0);
     }
     const SlowPathStats st = slow_path_stats();
-    MESSAGE("drained " << st.drain_max << " chunks in one acquisition (" << hold_us << " us incl. the lock)");
-    CHECK(st.drain_max >= static_cast<uint32_t>(kThreads * kSwitches));
+    SVKT_NOTE("drained " << st.drain_max << " chunks in one acquisition (" << hold_us << " us incl. the lock)");
+    EXPECT_GE(st.drain_max, static_cast<uint32_t>(kThreads * kSwitches));
     {
         std::lock_guard<PoolMutex> lk(g.mu);
         std::map<uint64_t, std::vector<uint32_t>> fifo_by_owner;
@@ -300,7 +302,7 @@ TEST_CASE("concurrent lock-free closes are drained in per-thread order; the drai
             std::vector<uint32_t> mine;
             for (uint32_t c : fifo_by_owner[tracks[i]])
                 if (std::find(closed[i].begin(), closed[i].end(), c) != closed[i].end()) mine.push_back(c);
-            CHECK(mine == closed[i]);
+            EXPECT_EQ(mine, closed[i]);
         }
     }
     leave = true;
@@ -309,8 +311,8 @@ TEST_CASE("concurrent lock-free closes are drained in per-thread order; the drai
     service_pause(false);
 }
 
-TEST_CASE("chunk switch never waits for a descheduled pool-lock holder; failed switches back off (R2)" *
-          doctest::test_suite("perf")) {
+// chunk switch never waits for a descheduled pool-lock holder; failed switches back off (R2)
+TEST(PoolPerf, ChunkSwitchNeverWaitsForADescheduledPoolLockHolderFailedSwitchesBackOffR2) {
     // The free stack is empty (service paused, pool full), so every chunk switch has to recycle on
     // the application thread and needs the pool lock, which another thread holds for 200 ms
     // (a bulk user descheduled by the OS). Every event must return quickly (dropped and counted),
@@ -382,25 +384,26 @@ TEST_CASE("chunk switch never waits for a descheduled pool-lock holder; failed s
         std::chrono::duration<double, std::micro>(last_drop_start - released_at).count();
     const SlowPathStats st1 = slow_path_stats();
     const svkt::Stats s1 = svkt::stats();
-    MESSAGE("hold " << hold_ms << " ms: " << events_during_hold << " events, " << drops_during_hold
-                    << " dropped, max emit " << max_emit_us << " us, time in slow emits " << slow_sum_us / 1000.0
-                    << " ms; lock timeouts " << st1.lock_timeouts - st0.lock_timeouts << ", backoff drops "
-                    << st1.backoff_drops - st0.backoff_drops << ", last drop " << last_drop_after_release_ms
-                    << " ms after release (dropped emit started " << drop_start_after_release_us << " us after it)");
-    SVKT_PERF_CHECK(max_emit_us < 5000.0);
-    SVKT_PERF_CHECK(slow_sum_us < 0.10 * hold_ms * 1000.0);  // duty cycle of spinning for the lock <= 10%
-    CHECK(st1.lock_timeouts > st0.lock_timeouts);
-    CHECK(st1.backoff_drops > st0.backoff_drops);
-    CHECK(s1.events_dropped_no_chunk > s0.events_dropped_no_chunk);
-    CHECK(drops_during_hold > 0);
-    SVKT_PERF_CHECK(last_drop_after_release_ms < 5.0);  // recording resumes within the backoff bound
+    SVKT_NOTE("hold " << hold_ms << " ms: " << events_during_hold << " events, " << drops_during_hold
+                      << " dropped, max emit " << max_emit_us << " us, time in slow emits " << slow_sum_us / 1000.0
+                      << " ms; lock timeouts " << st1.lock_timeouts - st0.lock_timeouts << ", backoff drops "
+                      << st1.backoff_drops - st0.backoff_drops << ", last drop " << last_drop_after_release_ms
+                      << " ms after release (dropped emit started " << drop_start_after_release_us << " us after it)");
+    SVKT_PERF_EXPECT_LT(max_emit_us, 5000.0);
+    SVKT_PERF_EXPECT_LT(slow_sum_us, 0.10 * hold_ms * 1000.0);  // duty cycle of spinning for the lock <= 10%
+    EXPECT_GT(st1.lock_timeouts, st0.lock_timeouts);
+    EXPECT_GT(st1.backoff_drops, st0.backoff_drops);
+    EXPECT_GT(s1.events_dropped_no_chunk, s0.events_dropped_no_chunk);
+    EXPECT_GT(drops_during_hold, 0);
+    SVKT_PERF_EXPECT_LT(last_drop_after_release_ms, 5.0);  // recording resumes within the backoff bound
     // No emit that started after the release is dropped (50 us of slack for clock reads).
-    SVKT_PERF_CHECK(drop_start_after_release_us < 50.0);
+    SVKT_PERF_EXPECT_LT(drop_start_after_release_us, 50.0);
     check_accounting();
     service_pause(false);
 }
 
-TEST_CASE("free stack: concurrent pop / push never hands one chunk to two threads (lock-free stress)") {
+// free stack: concurrent pop / push never hands one chunk to two threads (lock-free stress)
+TEST(Pool, FreeStackConcurrentPopPushNeverHandsOneChunkToTwoThreadsLockFreeStress) {
     ensure_init();
     service_pause(true);
     service_run_once();
@@ -457,13 +460,14 @@ TEST_CASE("free stack: concurrent pop / push never hands one chunk to two thread
     for (auto& t : ts) t.join();
     writer.join();
     drainer.join();
-    MESSAGE(ops.load() << " pop/push operations in " << secs << " s");
-    CHECK(dup.load() == 0);
+    SVKT_NOTE(ops.load() << " pop/push operations in " << secs << " s");
+    EXPECT_EQ(dup.load(), 0);
     check_accounting();
     service_pause(false);
 }
 
-TEST_CASE("a slot naming a chunk its owner closed, that was recycled and re-opened by another writer, is not listed") {
+// a slot naming a chunk its owner closed, that was recycled and re-opened by another writer, is not listed
+TEST(Pool, ASlotNamingAChunkItsOwnerClosedThatWasRecycledAndReOpenedByAnotherWriterIsNotListed) {
     // Writer A is preempted between the closed-list push and the unpublish of ThreadSlot::chunk
     // (test hook). Meanwhile its chunk X is drained, recycled and re-opened by writer B without the
     // lock. Listings must not attribute X to A (the streamer would stream B's chunk as A's).
@@ -497,11 +501,11 @@ TEST_CASE("a slot naming a chunk its owner closed, that was recycled and re-open
     });
     while (!parked.load()) std::this_thread::yield();
     const uint32_t x = parked_idx.load();
-    REQUIRE(x != kNone);
+    ASSERT_NE(x, kNone);
     {
         std::lock_guard<PoolMutex> lk(g.mu);  // drains X into the tier-0 FIFO
-        CHECK(g.chunks[x].state.load() == ChunkState::Closed);
-        CHECK(g.slots[a_slot].chunk.load() == x);  // stale publication
+        EXPECT_EQ(g.chunks[x].state.load(), ChunkState::Closed);
+        EXPECT_EQ(g.slots[a_slot].chunk.load(), x);  // stale publication
     }
     // Recycle tier 0 up to and including X (the others are returned to the free stack first).
     bool x_freed = false;
@@ -516,7 +520,7 @@ TEST_CASE("a slot naming a chunk its owner closed, that was recycled and re-open
             push_free_locked(g, freed);
         }
     }
-    REQUIRE(x_freed);
+    ASSERT_TRUE(x_freed);
     {
         std::lock_guard<PoolMutex> lk(g.mu);
         push_free_locked(g, x);  // top of the free stack
@@ -528,31 +532,31 @@ TEST_CASE("a slot naming a chunk its owner closed, that was recycled and re-open
         ThreadSlot* t = current_slot();
         tb = t->ctx.track.load();
         for (int i = 0; i < 20; ++i) svkt_test::instant_args(g_locs[3], "b", 2000000 + i);
-        CHECK(t->chunk.load() == x);
+        EXPECT_EQ(t->chunk.load(), x);
         b_phase = 1;
         while (b_phase.load() != 2) std::this_thread::yield();
     });
     while (b_phase.load() != 1) std::this_thread::yield();
     {
         std::lock_guard<PoolMutex> lk(g.mu);
-        CHECK(g.slots[a_slot].chunk.load() == x);  // A still parked: stale
+        EXPECT_EQ(g.slots[a_slot].chunk.load(), x);  // A still parked: stale
         uint32_t gen = 0;
         uint64_t owner = 0;
-        CHECK(writing_chunk_locked(g, a_slot, &gen, &owner) == kNone);
+        EXPECT_EQ(writing_chunk_locked(g, a_slot, &gen, &owner), kNone);
         const uint32_t b_slot = static_cast<uint32_t>(tb & (kMaxThreadsLimit - 1));
-        CHECK(writing_chunk_locked(g, b_slot, &gen, &owner) == x);
-        CHECK(owner == tb);
+        EXPECT_EQ(writing_chunk_locked(g, b_slot, &gen, &owner), x);
+        EXPECT_EQ(owner, tb);
     }
     int listed_x = 0;
     for (const ChunkRef& r : list_writing(g)) listed_x += r.idx == x;
-    CHECK(listed_x == 1);  // once (for B), not twice
+    EXPECT_EQ(listed_x, 1);  // once (for B), not twice
     Snapshot s;
-    REQUIRE(take_snapshot(s));
+    ASSERT_TRUE(take_snapshot(s));
     size_t b_recs = 0, misattributed = 0;
     for (const auto& ch : s.chunks) {
         rec::View v;
         for (size_t off = 0; off < ch.bytes.size();) {
-            REQUIRE(rec::decode(ch.bytes.data() + off, ch.bytes.size() - off, ch.owner_track, v));
+            ASSERT_TRUE(rec::decode(ch.bytes.data() + off, ch.bytes.size() - off, ch.owner_track, v));
             off += v.size;
             rec::PayloadReader pr(v.payload, v.payload_len);
             rec::Item it;
@@ -563,8 +567,8 @@ TEST_CASE("a slot naming a chunk its owner closed, that was recycled and re-open
                 }
         }
     }
-    CHECK(b_recs == 20);
-    CHECK(misattributed == 0);
+    EXPECT_EQ(b_recs, 20);
+    EXPECT_EQ(misattributed, 0);
     unpark = true;
     a.join();
     b_phase = 2;
@@ -574,7 +578,8 @@ TEST_CASE("a slot naming a chunk its owner closed, that was recycled and re-open
     service_pause(false);
 }
 
-TEST_CASE("a recording signal handler inside close_writing is dropped as reentrant (no double push)") {
+// a recording signal handler inside close_writing is dropped as reentrant (no double push)
+TEST(Pool, ARecordingSignalHandlerInsideCloseWritingIsDroppedAsReentrantNoDoublePush) {
     ensure_init();
     service_pause(true);
     static std::atomic<std::thread::id> armed{};
@@ -598,8 +603,8 @@ TEST_CASE("a recording signal handler inside close_writing is dropped as reentra
         for (int i = 0; i < 10; ++i) svkt_test::instant_args(g_locs[3], "i", i);  // new chunk, fine
     }).join();
     g_close_test_hook.store(nullptr);
-    CHECK(calls.load() == 1);
-    CHECK(reentrant == 1);
+    EXPECT_EQ(calls.load(), 1);
+    EXPECT_EQ(reentrant, 1);
     check_accounting();  // a double push would make the closed list cyclic (the drain would hang)
     service_pause(false);
 }
@@ -609,16 +614,17 @@ constinit svkt::SourceLoc g_reg_outer{"reg outer", "f", "test_pool.cpp", 10, 0, 
 constinit svkt::SourceLoc g_reg_inner{"reg inner", "f", "test_pool.cpp", 11, 0, svkt::Level::Critical};
 }  // namespace
 
-TEST_CASE("a recording signal handler inside a location registration records under the fallback location") {
+// a recording signal handler inside a location registration records under the fallback location
+TEST(Pool, ARecordingSignalHandlerInsideALocationRegistrationRecordsUnderTheFallbackLocation) {
     // First use of a site takes the location table's mutex (loc_id_slow). A handler that interrupts that and
     // records at a site of its own never used before must not lock the mutex again (not recursive: a hang).
     ensure_init();
     Global& g = *G();
-    REQUIRE(g.reentrant_loc != 0);
-    REQUIRE(g.reentrant_loc != g.overflow_loc);
+    ASSERT_NE(g.reentrant_loc, 0);
+    ASSERT_NE(g.reentrant_loc, g.overflow_loc);
     LocEntry le;
-    REQUIRE(get_loc(g, g.reentrant_loc, le));
-    CHECK(std::string(le.name) == "<svkt: site first used in a signal handler>");
+    ASSERT_TRUE(get_loc(g, g.reentrant_loc, le));
+    EXPECT_EQ(std::string(le.name), "<svkt: site first used in a signal handler>");
     static std::atomic<std::thread::id> armed{};
     static std::atomic<int> calls{0};
     armed = std::thread::id{};
@@ -640,33 +646,34 @@ TEST_CASE("a recording signal handler inside a location registration records und
     // A hang (the bug) would block this join: ctest's timeout reports it.
     th.join();
     g_loc_reg_test_hook.store(nullptr);
-    REQUIRE(done);
-    CHECK(calls.load() == 1);
+    ASSERT_TRUE(done);
+    EXPECT_EQ(calls.load(), 1);
     const uint32_t outer_id = g_reg_outer.id.load();
-    CHECK(outer_id != 0);
-    CHECK(outer_id != g.reentrant_loc);
-    CHECK(g_reg_inner.id.load() == 0);  // the fallback is not cached: a later use registers the site
+    EXPECT_NE(outer_id, 0);
+    EXPECT_NE(outer_id, g.reentrant_loc);
+    EXPECT_EQ(g_reg_inner.id.load(), 0);  // the fallback is not cached: a later use registers the site
     Snapshot s;
-    REQUIRE(take_snapshot(s));
+    ASSERT_TRUE(take_snapshot(s));
     int outer_recs = 0, fallback_recs = 0;
     for (const auto& ch : s.chunks) {
         rec::View v;
         for (size_t off = 0; off < ch.bytes.size();) {
-            REQUIRE(rec::decode(ch.bytes.data() + off, ch.bytes.size() - off, ch.owner_track, v));
+            ASSERT_TRUE(rec::decode(ch.bytes.data() + off, ch.bytes.size() - off, ch.owner_track, v));
             off += v.size;
             if (v.src != track || v.kind != static_cast<uint8_t>(svkt::proto::Rec::Instant)) continue;
             outer_recs += v.loc == outer_id;
             fallback_recs += v.loc == g.reentrant_loc;
         }
     }
-    CHECK(outer_recs == 1);
-    CHECK(fallback_recs == 1);
+    EXPECT_EQ(outer_recs, 1);
+    EXPECT_EQ(fallback_recs, 1);
     svkt::detail::instant(g_reg_inner, nullptr);  // an ordinary use now
-    CHECK(g_reg_inner.id.load() != 0);
-    CHECK(g_reg_inner.id.load() != g.reentrant_loc);
+    EXPECT_NE(g_reg_inner.id.load(), 0);
+    EXPECT_NE(g_reg_inner.id.load(), g.reentrant_loc);
 }
 
-TEST_CASE("bulk users (service, snapshot) sleep-poll instead of parking on a lock an application thread holds (R1)") {
+// bulk users (service, snapshot) sleep-poll instead of parking on a lock an application thread holds (R1)
+TEST(Pool, BulkUsersServiceSnapshotSleepPollInsteadOfParkingOnALockAnApplicationThreadHoldsR1) {
     ensure_init();
     service_pause(false);
     Global& g = *G();
@@ -686,18 +693,19 @@ TEST_CASE("bulk users (service, snapshot) sleep-poll instead of parking on a loc
     while (!held.load()) std::this_thread::yield();
     std::thread snap([&] {
         Snapshot s;
-        CHECK(take_snapshot(s));
+        EXPECT_TRUE(take_snapshot(s));
         done = true;
     });
     service_run_once();  // bulk path on this thread too
     snap.join();
     app.join();
-    CHECK(done.load());
-    CHECK(g.mu.bulk_sleeps() > sleeps0);
-    CHECK(g.mu.parks() == parks0);  // only lock() may park; nobody used it here
+    EXPECT_TRUE(done.load());
+    EXPECT_GT(g.mu.bulk_sleeps(), sleeps0);
+    EXPECT_EQ(g.mu.parks(), parks0);  // only lock() may park; nobody used it here
 }
 
-TEST_CASE("service thread: idle polling backs off, a writer that runs low needs no wake-up syscall") {
+// service thread: idle polling backs off, a writer that runs low needs no wake-up syscall
+TEST(Pool, ServiceThreadIdlePollingBacksOffAWriterThatRunsLowNeedsNoWakeUpSyscall) {
     ensure_init();
     service_pause(false);
     Global& g = *G();
@@ -705,8 +713,8 @@ TEST_CASE("service thread: idle polling backs off, a writer that runs low needs 
     const uint64_t p0 = g.svc_passes.load();
     std::this_thread::sleep_for(std::chrono::seconds(1));
     const uint64_t idle = g.svc_passes.load() - p0;
-    MESSAGE("idle service passes per second: " << idle);
-    CHECK(idle < 100);
+    SVKT_NOTE("idle service passes per second: " << idle);
+    EXPECT_LT(idle, 100);
     // A sustained chunk rate is served from the free stack (report; timing-dependent).
     reset_slow_path_stats();
     std::thread([] {
@@ -717,9 +725,9 @@ TEST_CASE("service thread: idle polling backs off, a writer that runs low needs 
         }
     }).join();
     const SlowPathStats st = slow_path_stats();
-    MESSAGE("500 ms writer: " << st.switches << " switches, " << st.self_recycles << " self-recycles, headroom "
-                              << st.headroom << ", max switch " << st.max_switch_ns / 1000.0 << " us");
-    CHECK(st.switches > 0);
+    SVKT_NOTE("500 ms writer: " << st.switches << " switches, " << st.self_recycles << " self-recycles, headroom "
+                                << st.headroom << ", max switch " << st.max_switch_ns / 1000.0 << " us");
+    EXPECT_GT(st.switches, 0);
 }
 
 namespace {
@@ -738,12 +746,13 @@ struct NeverWaitAttach {
 };
 }  // namespace
 
-TEST_CASE("by default a thread's first event waits for a busy pool lock and is recorded, not dropped (CA-1)") {
+// by default a thread's first event waits for a busy pool lock and is recorded, not dropped (CA-1)
+TEST(Pool, ByDefaultAThreadsFirstEventWaitsForABusyPoolLockAndIsRecordedNotDroppedCA1) {
     ensure_init();
     service_pause(true);
     wait_service_pass_done();
     Global& g = *G();
-    REQUIRE_FALSE(g_attach_never_waits.load());
+    ASSERT_FALSE(g_attach_never_waits.load());
     {
         std::lock_guard<PoolMutex> lk(g.mu);
     }  // retire pending exits of earlier threads
@@ -762,32 +771,33 @@ TEST_CASE("by default a thread's first event waits for a busy pool lock and is r
         });
         while (!started.load()) std::this_thread::yield();
         std::this_thread::sleep_for(std::chrono::milliseconds(30));
-        CHECK_FALSE(done.load());  // still waiting for the lock (not dropped after a short spin)
+        EXPECT_FALSE(done.load());  // still waiting for the lock (not dropped after a short spin)
         t_held = svkt::detail::now();
         hold.release();
     }
     w.join();
     const svkt::Stats s1 = svkt::stats();
-    CHECK(done.load());
-    REQUIRE(idx != kNone);
+    EXPECT_TRUE(done.load());
+    ASSERT_NE(idx, kNone);
     {
         // t_create is sampled under the lock, after the wait (Streamer::start's t_create rule).
         std::lock_guard<PoolMutex> lk(g.mu);
-        CHECK(g.slots[idx].t_create.load() > t_held);
+        EXPECT_GT(g.slots[idx].t_create.load(), t_held);
     }
-    CHECK(s1.events_dropped_no_chunk == s0.events_dropped_no_chunk);
-    CHECK(s1.events_written - s0.events_written >= 1);
+    EXPECT_EQ(s1.events_dropped_no_chunk, s0.events_dropped_no_chunk);
+    EXPECT_GE(s1.events_written - s0.events_written, 1);
     service_pause(false);
 }
 
-TEST_CASE("~Fiber on a thread without a slot never parks on a busy pool lock, also with the waiting default (7)") {
+// ~Fiber on a thread without a slot never parks on a busy pool lock, also with the waiting default (7)
+TEST(Pool, FiberOnAThreadWithoutASlotNeverParksOnABusyPoolLockAlsoWithTheWaitingDefault7) {
     ensure_init();
     service_pause(true);
     wait_service_pass_done();
     Global& g = *G();
-    REQUIRE_FALSE(g_attach_never_waits.load());
+    ASSERT_FALSE(g_attach_never_waits.load());
     auto f = std::make_unique<svkt::Fiber>("pool-fiber");
-    REQUIRE(svkt::detail::fiber_enter(*f));
+    ASSERT_TRUE(svkt::detail::fiber_enter(*f));
     svkt_test::instant_args(g_locs[3], "in fiber", 1);  // a record: ~Fiber writes a FiberEnd
     svkt::detail::fiber_leave();
     const uint64_t lost0 = g.fiber_meta_lost.load();
@@ -801,18 +811,19 @@ TEST_CASE("~Fiber on a thread without a slot never parks on a busy pool lock, al
             f.reset();  // this thread has no slot: ~Fiber's attach must not wait for the holder
             destroy_ms = ms_since(t0);
         }).join();
-        CHECK_FALSE(hold.released());
+        EXPECT_FALSE(hold.released());
         hold.release();
     }
-    MESSAGE("~Fiber with the pool lock held took " << destroy_ms << " ms");
-    CHECK(destroy_ms < 1000.0);
-    CHECK(g.fiber_meta_lost.load() == lost0 + 1);  // its FiberEnd is counted as lost
-    CHECK(g.mu.parks() == parks0);
-    CHECK(g.active_threads.load() == threads0);
+    SVKT_NOTE("~Fiber with the pool lock held took " << destroy_ms << " ms");
+    EXPECT_LT(destroy_ms, 1000.0);
+    EXPECT_EQ(g.fiber_meta_lost.load(), lost0 + 1);  // its FiberEnd is counted as lost
+    EXPECT_EQ(g.mu.parks(), parks0);
+    EXPECT_EQ(g.active_threads.load(), threads0);
     service_pause(false);
 }
 
-TEST_CASE("g_attach_never_waits: inside the attach backoff each event tries once; attach right after the release") {
+// g_attach_never_waits: inside the attach backoff each event tries once; attach right after the release
+TEST(Pool, GAttachNeverWaitsInsideTheAttachBackoffEachEventTriesOnceAttachRightAfterTheRelease) {
     ensure_init();
     service_pause(true);
     wait_service_pass_done();
@@ -841,13 +852,13 @@ TEST_CASE("g_attach_never_waits: inside the attach backoff each event tries once
     g.mu.unlock();
     phase = 2;
     w.join();
-    CHECK_FALSE(attached_first);
-    CHECK(attached_second);
+    EXPECT_FALSE(attached_first);
+    EXPECT_TRUE(attached_second);
     service_pause(false);
 }
 
-TEST_CASE("a thread's first event never parks on a busy pool lock: dropped and counted, attach after the release (5a)" *
-          doctest::test_suite("perf")) {
+// a thread's first event never parks on a busy pool lock: dropped and counted, attach after the release (5a)
+TEST(PoolPerf, AThreadsFirstEventNeverParksOnABusyPoolLockDroppedAndCountedAttachAfterTheRelease5a) {
     ensure_init();
     service_pause(true);
     wait_service_pass_done();
@@ -888,7 +899,7 @@ TEST_CASE("a thread's first event never parks on a busy pool lock: dropped and c
             while (phase.load() != 4) std::this_thread::yield();
         });
         while (phase.load() != 1) std::this_thread::yield();
-        CHECK(g.active_threads.load() == threads0);  // no slot while the lock was held
+        EXPECT_EQ(g.active_threads.load(), threads0);  // no slot while the lock was held
         hold.release();
     }
     const svkt::Stats s1 = svkt::stats();
@@ -897,17 +908,17 @@ TEST_CASE("a thread's first event never parks on a busy pool lock: dropped and c
     const svkt::Stats s2 = svkt::stats();
     phase = 4;
     w.join();
-    MESSAGE("50 events during the hold: max " << max_us << " us each; attached after " << after << " more events");
-    SVKT_PERF_CHECK(max_us < 5000.0);  // before: the first event parked until the holder released the lock
-    CHECK(g.mu.parks() == parks0);
-    CHECK(s1.events_dropped_no_chunk - s0.events_dropped_no_chunk == 50);  // every event accounted
-    CHECK(attached);
-    CHECK(s2.events_written - s1.events_written >= 10);
+    SVKT_NOTE("50 events during the hold: max " << max_us << " us each; attached after " << after << " more events");
+    SVKT_PERF_EXPECT_LT(max_us, 5000.0);  // before: the first event parked until the holder released the lock
+    EXPECT_EQ(g.mu.parks(), parks0);
+    EXPECT_EQ(s1.events_dropped_no_chunk - s0.events_dropped_no_chunk, 50);  // every event accounted
+    EXPECT_TRUE(attached);
+    EXPECT_GE(s2.events_written - s1.events_written, 10);
     service_pause(false);
 }
 
-TEST_CASE("set_thread_name never parks on a busy pool lock: applied at the next chunk switch or at exit (5b)" *
-          doctest::test_suite("perf")) {
+// set_thread_name never parks on a busy pool lock: applied at the next chunk switch or at exit (5b)
+TEST(PoolPerf, SetThreadNameNeverParksOnABusyPoolLockAppliedAtTheNextChunkSwitchOrAtExit5b) {
     ensure_init();
     service_pause(true);
     wait_service_pass_done();
@@ -941,7 +952,7 @@ TEST_CASE("set_thread_name never parks on a busy pool lock: applied at the next 
         while (phase.load() != 8) std::this_thread::yield();
     });
     while (phase.load() != 1) std::this_thread::yield();
-    CHECK(slot_name(g, idx) == "rename-a");
+    EXPECT_EQ(slot_name(g, idx), "rename-a");
     uint32_t ver0 = 0;
     {
         LockHolder hold(g, 5000);
@@ -951,15 +962,15 @@ TEST_CASE("set_thread_name never parks on a busy pool lock: applied at the next 
     }
     {
         std::lock_guard<PoolMutex> lk(g.mu);
-        CHECK(std::string(g.slots[idx].name) == "rename-a");  // not applied yet
+        EXPECT_EQ(std::string(g.slots[idx].name), "rename-a");  // not applied yet
         ver0 = g.slots[idx].name_version;
     }
     phase = 4;
     while (phase.load() != 5) std::this_thread::yield();
     {
         std::lock_guard<PoolMutex> lk(g.mu);
-        CHECK(std::string(g.slots[idx].name) == "rename-b");
-        CHECK(g.slots[idx].name_version == ver0 + 1);
+        EXPECT_EQ(std::string(g.slots[idx].name), "rename-b");
+        EXPECT_EQ(g.slots[idx].name_version, ver0 + 1);
     }
     {
         LockHolder hold(g, 5000);
@@ -971,19 +982,20 @@ TEST_CASE("set_thread_name never parks on a busy pool lock: applied at the next 
     w.join();
     {
         std::lock_guard<PoolMutex> lk(g.mu);
-        CHECK(g.slots[idx].state.load() == SlotState::Exited);
-        CHECK(std::string(g.slots[idx].name) == "rename-c");  // applied by the exit
+        EXPECT_EQ(g.slots[idx].state.load(), SlotState::Exited);
+        EXPECT_EQ(std::string(g.slots[idx].name), "rename-c");  // applied by the exit
     }
-    MESSAGE("deferred rename took " << rename_us << " us, applied after " << switches_needed << " chunk switches");
-    CHECK(pending_after_rename);
-    SVKT_PERF_CHECK(rename_us < 5000.0);  // before: parked until the holder released the lock
-    CHECK(switches_needed >= 1);
-    CHECK(switches_needed < 1000);
-    CHECK(g.mu.parks() == parks0);
+    SVKT_NOTE("deferred rename took " << rename_us << " us, applied after " << switches_needed << " chunk switches");
+    EXPECT_TRUE(pending_after_rename);
+    SVKT_PERF_EXPECT_LT(rename_us, 5000.0);  // before: parked until the holder released the lock
+    EXPECT_GE(switches_needed, 1);
+    EXPECT_LT(switches_needed, 1000);
+    EXPECT_EQ(g.mu.parks(), parks0);
     service_pause(false);
 }
 
-TEST_CASE("a thread exiting while the pool lock is held returns at once; the next acquisition retires its slot (5c)") {
+// a thread exiting while the pool lock is held returns at once; the next acquisition retires its slot (5c)
+TEST(Pool, AThreadExitingWhileThePoolLockIsHeldReturnsAtOnceTheNextAcquisitionRetiresItsSlot5c) {
     ensure_init();
     service_pause(true);
     wait_service_pass_done();
@@ -1018,8 +1030,8 @@ TEST_CASE("a thread exiting while the pool lock is held returns at once; the nex
         const auto t0 = Clock::now();
         w.join();
         exit_ms = ms_since(t0);
-        CHECK_FALSE(hold.released());
-        CHECK(g.slots[idx].state.load() == SlotState::Active);  // handed off, not retired yet
+        EXPECT_FALSE(hold.released());
+        EXPECT_EQ(g.slots[idx].state.load(), SlotState::Active);  // handed off, not retired yet
         epoch0 = g.slot_epoch.load();
         t_held = svkt::detail::now();  // after the exit, during the hold (CA-2: like Streamer::start)
         hold.release();
@@ -1027,31 +1039,31 @@ TEST_CASE("a thread exiting while the pool lock is held returns at once; the nex
     {
         std::lock_guard<PoolMutex> lk(g.mu);  // the next acquisition retires it
         const ThreadSlot& s = g.slots[idx];
-        CHECK(s.state.load() == SlotState::Exited);
-        CHECK(s.ctx.track.load() == track);
-        CHECK(s.seq == last_seq);
-        CHECK(s.t_exit != 0);
+        EXPECT_EQ(s.state.load(), SlotState::Exited);
+        EXPECT_EQ(s.ctx.track.load(), track);
+        EXPECT_EQ(s.seq, last_seq);
+        EXPECT_NE(s.t_exit, 0);
         // Sampled by the retiring holder, under the lock: later than any earlier hold's now(), so
         // the streamer's 't_exit <= hist_start means exited before the connection' holds.
-        CHECK(s.t_exit > t_held);
-        CHECK(std::string(s.name) == "exiting-d");
-        CHECK(g.fl.exit_pending_head.load() == kNone);
+        EXPECT_GT(s.t_exit, t_held);
+        EXPECT_EQ(std::string(s.name), "exiting-d");
+        EXPECT_EQ(g.fl.exit_pending_head.load(), kNone);
         bool queued = false;
         for (uint32_t k = 0; k < g.exited_count; ++k) queued |= g.exited_q[(g.exited_head + k) % g.max_threads] == idx;
-        CHECK(queued);  // reusable
-        CHECK(g.slot_epoch.load() == epoch0 + 1);
+        EXPECT_TRUE(queued);  // reusable
+        EXPECT_EQ(g.slot_epoch.load(), epoch0 + 1);
     }
-    CHECK(g.active_threads.load() == threads0);
-    CHECK(svkt::stats().threads == threads0);
-    MESSAGE("exit with the pool lock held took " << exit_ms << " ms (join)");
-    CHECK(exit_ms < 1000.0);
+    EXPECT_EQ(g.active_threads.load(), threads0);
+    EXPECT_EQ(svkt::stats().threads, threads0);
+    SVKT_NOTE("exit with the pool lock held took " << exit_ms << " ms (join)");
+    EXPECT_LT(exit_ms, 1000.0);
     check_accounting();  // the thread's last chunk reached the tier-0 FIFO
     service_pause(false);
 }
 
 // Last: shuts the library down and re-initializes it repeatedly.
-TEST_CASE("shutdown / init cycles: the service stops promptly every time, no busy loop, no handle leak" *
-          doctest::test_suite("perf")) {
+// shutdown / init cycles: the service stops promptly every time, no busy loop, no handle leak
+TEST(PoolPerf, ShutdownInitCyclesTheServiceStopsPromptlyEveryTimeNoBusyLoopNoHandleLeak) {
     ensure_init();
     Global& g = *G();
 #if defined(_WIN32)
@@ -1063,20 +1075,20 @@ TEST_CASE("shutdown / init cycles: the service stops promptly every time, no bus
         const auto t0 = Clock::now();
         svkt::shutdown();
         worst_ms = std::max(worst_ms, ms_since(t0));
-        CHECK_FALSE(g.svc.running.load());
-        REQUIRE(svkt::init(pool_config()));
+        EXPECT_FALSE(g.svc.running.load());
+        ASSERT_TRUE(svkt::init(pool_config()));
         svkt_test::instant_args(g_locs[3], "cycle", i);
     }
-    MESSAGE("slowest shutdown: " << worst_ms << " ms");
-    SVKT_PERF_CHECK(worst_ms < 50.0);
+    SVKT_NOTE("slowest shutdown: " << worst_ms << " ms");
+    SVKT_PERF_EXPECT_LT(worst_ms, 50.0);
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
     const uint64_t p0 = g.svc_passes.load();
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
-    CHECK(g.svc_passes.load() - p0 < 50);  // no busy loop after restarts (16 ms idle period)
+    EXPECT_LT(g.svc_passes.load() - p0, 50);  // no busy loop after restarts (16 ms idle period)
 #if defined(_WIN32)
     GetProcessHandleCount(GetCurrentProcess(), &h1);
-    MESSAGE("handles before " << h0 << ", after " << h1);
-    CHECK(h1 <= h0 + 4);
+    SVKT_NOTE("handles before " << h0 << ", after " << h1);
+    EXPECT_LE(h1, h0 + 4);
 #endif
-    CHECK(svkt::is_active());
+    EXPECT_TRUE(svkt::is_active());
 }

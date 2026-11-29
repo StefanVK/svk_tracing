@@ -1,8 +1,7 @@
 // Unit tests for the viewer's non-GUI logic: formatting, interval packing, PNG encoding, the synthetic generator
 // (through the real TraceModel), and the incremental jobs (statistics / find / messages) against the model's own
 // reference implementations.
-#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
-#include <doctest/doctest.h>
+#include "svkt_gtest.hpp"
 
 #include "format.hpp"
 #include "histogram_plot.hpp"
@@ -31,100 +30,105 @@
 using namespace svkt::viewer;
 using namespace svkt::reader;
 
-TEST_CASE("format_duration picks sensible units") {
-    CHECK(format_duration(0) == "0 ns");
-    CHECK(format_duration(999) == "999 ns");
-    CHECK(format_duration(1000) == "1.00 \xC2\xB5s");
-    CHECK(format_duration(12345) == "12.3 \xC2\xB5s");
-    CHECK(format_duration(999999) == "1.00 ms");
-    CHECK(format_duration(2500000) == "2.50 ms");
-    CHECK(format_duration(1500000000) == "1.50 s");
-    CHECK(format_duration(-2500000) == "-2.50 ms");
-    CHECK(format_duration(125ll * 1000000000ll) == "2 min 05 s");
-    CHECK(format_duration(7322ll * 1000000000ll) == "2 h 02 min");
-    CHECK(format_duration_precise(1234567) == "1.235 ms");
+// format_duration picks sensible units
+TEST(Viewer, FormatDurationPicksSensibleUnits) {
+    EXPECT_EQ(format_duration(0), "0 ns");
+    EXPECT_EQ(format_duration(999), "999 ns");
+    EXPECT_EQ(format_duration(1000), "1.00 \xC2\xB5s");
+    EXPECT_EQ(format_duration(12345), "12.3 \xC2\xB5s");
+    EXPECT_EQ(format_duration(999999), "1.00 ms");
+    EXPECT_EQ(format_duration(2500000), "2.50 ms");
+    EXPECT_EQ(format_duration(1500000000), "1.50 s");
+    EXPECT_EQ(format_duration(-2500000), "-2.50 ms");
+    EXPECT_EQ(format_duration(125ll * 1000000000ll), "2 min 05 s");
+    EXPECT_EQ(format_duration(7322ll * 1000000000ll), "2 h 02 min");
+    EXPECT_EQ(format_duration_precise(1234567), "1.235 ms");
 }
 
-TEST_CASE("format_axis_time resolves the step") {
-    CHECK(format_axis_time(0, 1000000000) == "0 s");
-    CHECK(format_axis_time(1500000000, 500000000) == "1.5 s");
-    CHECK(format_axis_time(12345678901ll, 1) == "12.345 678 901 s");
-    CHECK(format_axis_time(12345678901ll, 1000) == "12.345678 s");
-    CHECK(format_axis_time(206500000, 500000) == "0.2065 s");
-    CHECK(format_axis_time(-2000000, 1000000) == "-0.002 s");
-    CHECK(format_timestamp(1234567890) == "1.234567 s");
+// format_axis_time resolves the step
+TEST(Viewer, FormatAxisTimeResolvesTheStep) {
+    EXPECT_EQ(format_axis_time(0, 1000000000), "0 s");
+    EXPECT_EQ(format_axis_time(1500000000, 500000000), "1.5 s");
+    EXPECT_EQ(format_axis_time(12345678901ll, 1), "12.345 678 901 s");
+    EXPECT_EQ(format_axis_time(12345678901ll, 1000), "12.345678 s");
+    EXPECT_EQ(format_axis_time(206500000, 500000), "0.2065 s");
+    EXPECT_EQ(format_axis_time(-2000000, 1000000), "-0.002 s");
+    EXPECT_EQ(format_timestamp(1234567890), "1.234567 s");
 }
 
-TEST_CASE("nice steps and values") {
-    CHECK(nice_time_step(1.0, 80) == 100);
-    CHECK(nice_time_step(1.0, 101) == 200);
-    CHECK(nice_time_step(1000.0, 80) == 100000);
-    CHECK(nice_time_step(0.001, 80) == 1);
-    CHECK(nice_time_step(3e6, 100) == 500000000);
-    CHECK(nice_value_step(10, 5) == doctest::Approx(2));
-    CHECK(nice_value_step(0.7, 7) == doctest::Approx(0.1));
-    CHECK(format_count(999) == "999");
-    CHECK(format_count(1500) == "1.5k");
-    CHECK(format_count(2500000) == "2.50M");
-    CHECK(format_bytes(1536) == "1.5 KiB");
-    CHECK(format_value(1234.6) == "1235");
-    CHECK(format_value(0) == "0");
-    CHECK(format_wallclock_utc(0) == "1970-01-01 00:00:00.000 UTC");
-    CHECK(format_wallclock_utc(1700000000123000000ll) == "2023-11-14 22:13:20.123 UTC");
+TEST(Viewer, NiceStepsAndValues) {
+    EXPECT_EQ(nice_time_step(1.0, 80), 100);
+    EXPECT_EQ(nice_time_step(1.0, 101), 200);
+    EXPECT_EQ(nice_time_step(1000.0, 80), 100000);
+    EXPECT_EQ(nice_time_step(0.001, 80), 1);
+    EXPECT_EQ(nice_time_step(3e6, 100), 500000000);
+    EXPECT_TRUE(svkt_test::approx_eq(nice_value_step(10, 5), 2));
+    EXPECT_TRUE(svkt_test::approx_eq(nice_value_step(0.7, 7), 0.1));
+    EXPECT_EQ(format_count(999), "999");
+    EXPECT_EQ(format_count(1500), "1.5k");
+    EXPECT_EQ(format_count(2500000), "2.50M");
+    EXPECT_EQ(format_bytes(1536), "1.5 KiB");
+    EXPECT_EQ(format_value(1234.6), "1235");
+    EXPECT_EQ(format_value(0), "0");
+    EXPECT_EQ(format_wallclock_utc(0), "1970-01-01 00:00:00.000 UTC");
+    EXPECT_EQ(format_wallclock_utc(1700000000123000000ll), "2023-11-14 22:13:20.123 UTC");
 }
 
-TEST_CASE("wall-clock axis: steps on clock boundaries and labels") {
+// wall-clock axis: steps on clock boundaries and labels
+TEST(Viewer, WallClockAxisStepsOnClockBoundariesAndLabels) {
     constexpr int64_t s = 1000000000ll, mn = 60 * s, h = 60 * mn, d = 24 * h;
-    CHECK(nice_wall_step(1000.0, 80) == 100000);  // below a second: 1/2/5 x 10^k
-    CHECK(nice_wall_step(5e6, 80) == 500000000);
-    CHECK(nice_wall_step(1e7, 80) == s);
-    CHECK(nice_wall_step(1.2e8, 100) == 15 * s);  // 12 s -> 15 s, not 20 s
-    CHECK(nice_wall_step(4e8, 100) == mn);        // 40 s -> 1 min, not 50 s
-    CHECK(nice_wall_step(1.5e10, 100) == 1800 * s);
-    CHECK(nice_wall_step(1e11, 100) == 3 * h);
-    CHECK(nice_wall_step(1e12, 100) == 2 * d);
-    CHECK(nice_wall_step(5e16, 100) == 100000 * d);  // 5.8e4 days -> 10^5 days, the largest step that fits int64
+    EXPECT_EQ(nice_wall_step(1000.0, 80), 100000);  // below a second: 1/2/5 x 10^k
+    EXPECT_EQ(nice_wall_step(5e6, 80), 500000000);
+    EXPECT_EQ(nice_wall_step(1e7, 80), s);
+    EXPECT_EQ(nice_wall_step(1.2e8, 100), 15 * s);  // 12 s -> 15 s, not 20 s
+    EXPECT_EQ(nice_wall_step(4e8, 100), mn);        // 40 s -> 1 min, not 50 s
+    EXPECT_EQ(nice_wall_step(1.5e10, 100), 1800 * s);
+    EXPECT_EQ(nice_wall_step(1e11, 100), 3 * h);
+    EXPECT_EQ(nice_wall_step(1e12, 100), 2 * d);
+    EXPECT_EQ(nice_wall_step(5e16, 100), 100000 * d);  // 5.8e4 days -> 10^5 days, the largest step that fits int64
     // The deepest zoom-out (4e17 ns/px): no nice step fits int64 any more, and the step stays at 10^5 days (no
     // signed overflow, no wrapped value).
-    CHECK(nice_wall_step(4e17, 80) == 100000 * d);
-    CHECK(nice_wall_step(4e17, 1e4) == 100000 * d);
+    EXPECT_EQ(nice_wall_step(4e17, 80), 100000 * d);
+    EXPECT_EQ(nice_wall_step(4e17, 1e4), 100000 * d);
     for (int64_t st :
          {int64_t(100000), int64_t(200000000), s, 15 * s, mn, 5 * mn, h, 3 * h, 12 * h, d, 2 * d, 5 * d, 100000 * d}) {
         const int64_t mi = wall_minor_step(st);
-        CHECK(mi > 0);
-        CHECK(mi < st);
-        CHECK(st % mi == 0);
+        EXPECT_GT(mi, 0);
+        EXPECT_LT(mi, st);
+        EXPECT_EQ(st % mi, 0);
     }
     const int64_t t = 1700000000ll * s;  // 2023-11-14 22:13:20 (as local-zone ns)
-    CHECK(format_wall_tick(t, 2 * d) == "2023-11-14");
-    CHECK(format_wall_tick(t - (22 * h + 13 * mn + 20 * s), h) == "2023-11-14");  // midnight: the date
-    CHECK(format_wall_tick(t - 20 * s, 5 * mn) == "22:13");
-    CHECK(format_wall_tick(t, 10 * s) == "22:13:20");
-    CHECK(format_wall_tick(t, 200000000) == "22:13:20");  // whole second below a second step
-    CHECK(format_wall_tick(t + 400000000, 200000000) == ".4");
-    CHECK(format_wall_tick(t + 482315000, 1000) == ".482315");
-    CHECK(format_wall_tick(t + 482315700, 100) == ".482 315 7");
+    EXPECT_EQ(format_wall_tick(t, 2 * d), "2023-11-14");
+    EXPECT_EQ(format_wall_tick(t - (22 * h + 13 * mn + 20 * s), h), "2023-11-14");  // midnight: the date
+    EXPECT_EQ(format_wall_tick(t - 20 * s, 5 * mn), "22:13");
+    EXPECT_EQ(format_wall_tick(t, 10 * s), "22:13:20");
+    EXPECT_EQ(format_wall_tick(t, 200000000), "22:13:20");  // whole second below a second step
+    EXPECT_EQ(format_wall_tick(t + 400000000, 200000000), ".4");
+    EXPECT_EQ(format_wall_tick(t + 482315000, 1000), ".482315");
+    EXPECT_EQ(format_wall_tick(t + 482315700, 100), ".482 315 7");
 }
 
-TEST_CASE("parse_duration and icontains") {
+// parse_duration and icontains
+TEST(Viewer, ParseDurationAndIcontains) {
     int64_t v = 0;
-    CHECK(parse_duration("12.5ms", v));
-    CHECK(v == 12500000);
-    CHECK(parse_duration(" -3 us ", v));
-    CHECK(v == -3000);
-    CHECK(parse_duration("100", v, 1e6));
-    CHECK(v == 100000000);
-    CHECK(parse_duration("2 s", v));
-    CHECK(v == 2000000000);
-    CHECK_FALSE(parse_duration("abc", v));
-    CHECK_FALSE(parse_duration("5 parsecs", v));
-    CHECK(icontains("Process_Request", "request"));
-    CHECK(icontains("anything", ""));
-    CHECK_FALSE(icontains("abc", "abcd"));
-    CHECK(to_lower_ascii("MiXeD") == "mixed");
+    EXPECT_TRUE(parse_duration("12.5ms", v));
+    EXPECT_EQ(v, 12500000);
+    EXPECT_TRUE(parse_duration(" -3 us ", v));
+    EXPECT_EQ(v, -3000);
+    EXPECT_TRUE(parse_duration("100", v, 1e6));
+    EXPECT_EQ(v, 100000000);
+    EXPECT_TRUE(parse_duration("2 s", v));
+    EXPECT_EQ(v, 2000000000);
+    EXPECT_FALSE(parse_duration("abc", v));
+    EXPECT_FALSE(parse_duration("5 parsecs", v));
+    EXPECT_TRUE(icontains("Process_Request", "request"));
+    EXPECT_TRUE(icontains("anything", ""));
+    EXPECT_FALSE(icontains("abc", "abcd"));
+    EXPECT_EQ(to_lower_ascii("MiXeD"), "mixed");
 }
 
-TEST_CASE("pack_intervals is optimal and bounded") {
+// pack_intervals is optimal and bounded
+TEST(Viewer, PackIntervalsIsOptimalAndBounded) {
     // Brute-force check against the maximum overlap on random interval sets.
     uint64_t rng = 99;
     auto rnd = [&](uint32_t n) {
@@ -148,78 +152,83 @@ TEST_CASE("pack_intervals is optimal and bounded") {
         uint32_t rows = 0;
         bool over = false;
         const auto row = pack_intervals(iv, 1000, &rows, &over);
-        CHECK(rows == max_overlap);
-        CHECK_FALSE(over);
+        EXPECT_EQ(rows, max_overlap);
+        EXPECT_FALSE(over);
         for (size_t i = 0; i < iv.size(); ++i)
             for (size_t j = i + 1; j < iv.size(); ++j)
-                if (row[i] == row[j]) CHECK((iv[i].end <= iv[j].begin || iv[j].end <= iv[i].begin));
+                if (row[i] == row[j]) {
+                    EXPECT_TRUE((iv[i].end <= iv[j].begin || iv[j].end <= iv[i].begin));
+                }
         // Bounded: never more rows than allowed, overlap reported.
         const auto row2 = pack_intervals(iv, 2, &rows, &over);
-        CHECK(rows <= 2);
-        for (uint32_t r : row2) CHECK(r < 2);
-        CHECK(over == (max_overlap > 2));
+        EXPECT_LE(rows, 2);
+        for (uint32_t r : row2) EXPECT_LT(r, 2);
+        EXPECT_EQ(over, (max_overlap > 2));
     }
 }
 
-TEST_CASE("fiber names: short name and group key") {
+// fiber names: short name and group key
+TEST(Viewer, FiberNamesShortNameAndGroupKey) {
     // GCC / Clang __PRETTY_FUNCTION__ and MSVC __FUNCSIG__ style.
-    CHECK(fiber_short_name("async::Task<bool> Net::GatewayClient::fetchJson(std::string)") ==
-          "Net::GatewayClient::fetchJson");
-    CHECK(fiber_short_name("class async::Task<bool> __cdecl Store::Cache::remove(class std::basic_string<char,"
-                           "struct std::char_traits<char>,class std::allocator<char> >)") == "Store::Cache::remove");
-    CHECK(fiber_short_name("std::map<int, std::pair<int, int> > ns::f<std::vector<int> >(int)") ==
-          "ns::f<std::vector<int> >");
-    CHECK(fiber_short_name("bool Foo::operator()(int) const") == "Foo::operator()");
-    CHECK(fiber_short_name("bool Foo::operator<(const Foo&) const") == "Foo::operator<");
-    CHECK(fiber_short_name("Task<void> run()") == "run");
-    CHECK(fiber_short_name("Task<int>* ns::make(int)") == "ns::make");
+    EXPECT_TRUE(fiber_short_name("async::Task<bool> Net::GatewayClient::fetchJson(std::string)") ==
+                "Net::GatewayClient::fetchJson");
+    EXPECT_EQ(fiber_short_name("class async::Task<bool> __cdecl Store::Cache::remove(class std::basic_string<char,"
+                               "struct std::char_traits<char>,class std::allocator<char> >)"),
+              "Store::Cache::remove");
+    EXPECT_TRUE(fiber_short_name("std::map<int, std::pair<int, int> > ns::f<std::vector<int> >(int)") ==
+                "ns::f<std::vector<int> >");
+    EXPECT_EQ(fiber_short_name("bool Foo::operator()(int) const"), "Foo::operator()");
+    EXPECT_EQ(fiber_short_name("bool Foo::operator<(const Foo&) const"), "Foo::operator<");
+    EXPECT_EQ(fiber_short_name("Task<void> run()"), "run");
+    EXPECT_EQ(fiber_short_name("Task<int>* ns::make(int)"), "ns::make");
     // Lambdas: MSVC numbers them, g++ appends a marker to the function around them (kept, so that the lambda is not
     // named like that function).
-    CHECK(fiber_short_name("struct Task __cdecl main::<lambda_1>::operator ()(int) const") ==
-          "main::<lambda_1>::operator ()");
-    CHECK(fiber_short_name("Net::Session::run(int)::<lambda(std::vector<int>)>") ==
-          "Net::Session::run(int)::<lambda(std::vector<int>)>");
-    CHECK(fiber_short_name("Task<void> run()::<lambda()>::<lambda(int)>") == "run()::<lambda()>::<lambda(int)>");
+    EXPECT_TRUE(fiber_short_name("struct Task __cdecl main::<lambda_1>::operator ()(int) const") ==
+                "main::<lambda_1>::operator ()");
+    EXPECT_TRUE(fiber_short_name("Net::Session::run(int)::<lambda(std::vector<int>)>") ==
+                "Net::Session::run(int)::<lambda(std::vector<int>)>");
+    EXPECT_EQ(fiber_short_name("Task<void> run()::<lambda()>::<lambda(int)>"), "run()::<lambda()>::<lambda(int)>");
     // A short name is left alone (the client names TracedPromise coroutines with it).
     for (const char* n : {"Net::GatewayClient::fetchJson", "ns::f<std::vector<int> >", "Foo::operator()",
                           "main::<lambda_1>::operator ()", "run()::<lambda()>::<lambda(int)>"})
-        CHECK(fiber_short_name(n) == n);
+        EXPECT_EQ(fiber_short_name(n), n);
     // Cut off by the producer's 47-byte fiber name limit: a return type and a qualified name are still recognised.
-    CHECK(fiber_short_name("async::Task<bool> Media::PreviewRenderer::rende") == "Media::PreviewRenderer::rende");
-    CHECK(fiber_short_name("async::Task<std::vector<std::pair<int, std::str") ==
-          "async::Task<std::vector<std::pair<int, std::str");
+    EXPECT_EQ(fiber_short_name("async::Task<bool> Media::PreviewRenderer::rende"), "Media::PreviewRenderer::rende");
+    EXPECT_TRUE(fiber_short_name("async::Task<std::vector<std::pair<int, std::str") ==
+                "async::Task<std::vector<std::pair<int, std::str");
     // Plain names stay as they are.
-    CHECK(fiber_short_name("conn 17") == "conn 17");
-    CHECK(fiber_short_name("conn (retry)") == "conn (retry)");
-    CHECK(fiber_short_name("") == "");
-    CHECK(fiber_short_name("grab camera 2") == "grab camera 2");
+    EXPECT_EQ(fiber_short_name("conn 17"), "conn 17");
+    EXPECT_EQ(fiber_short_name("conn (retry)"), "conn (retry)");
+    EXPECT_EQ(fiber_short_name(""), "");
+    EXPECT_EQ(fiber_short_name("grab camera 2"), "grab camera 2");
 
-    CHECK(fiber_group_key("conn 17") == "conn #");
-    CHECK(fiber_group_key("conn 0x1f") == "conn #");
-    CHECK(fiber_group_key("conn #17") == "conn #");
-    CHECK(fiber_group_key("cam2 frame 7/12") == "cam2 frame #/#");
-    CHECK(fiber_group_key("async::Task<bool> Net::Gateway::wait(int)") == "Net::Gateway::wait");
-    CHECK(fiber_group_key("Foo::bar2(int)") == "Foo::bar2");
-    CHECK(fiber_group_key("") == "(unnamed)");
-    CHECK(fiber_group_key("17") == "#");
+    EXPECT_EQ(fiber_group_key("conn 17"), "conn #");
+    EXPECT_EQ(fiber_group_key("conn 0x1f"), "conn #");
+    EXPECT_EQ(fiber_group_key("conn #17"), "conn #");
+    EXPECT_EQ(fiber_group_key("cam2 frame 7/12"), "cam2 frame #/#");
+    EXPECT_EQ(fiber_group_key("async::Task<bool> Net::Gateway::wait(int)"), "Net::Gateway::wait");
+    EXPECT_EQ(fiber_group_key("Foo::bar2(int)"), "Foo::bar2");
+    EXPECT_EQ(fiber_group_key(""), "(unnamed)");
+    EXPECT_EQ(fiber_group_key("17"), "#");
 
     // The client's name of a lambda coroutine (g++, clang: svkt::coroutine_name) is left alone, and its line is not
     // an id: two lambdas of one function are two groups.
     for (const char* n : {"Net::Session::run::<lambda:31>", "Foo::operator()::<lambda:58>", "<lambda:7>"}) {
-        CHECK(fiber_short_name(n) == n);
-        CHECK(fiber_group_key(n) == n);
+        EXPECT_EQ(fiber_short_name(n), n);
+        EXPECT_EQ(fiber_group_key(n), n);
     }
-    CHECK(fiber_group_key("Net::Session::run::<lambda:31>") != fiber_group_key("Net::Session::run::<lambda:34>"));
-    CHECK(fiber_group_key("conn 17 <lambda:31>") == "conn # <lambda:31>");
+    EXPECT_NE(fiber_group_key("Net::Session::run::<lambda:31>"), fiber_group_key("Net::Session::run::<lambda:34>"));
+    EXPECT_EQ(fiber_group_key("conn 17 <lambda:31>"), "conn # <lambda:31>");
 }
 
-TEST_CASE("PNG encoder produces a valid stored-deflate PNG") {
+// PNG encoder produces a valid stored-deflate PNG
+TEST(Viewer, PNGEncoderProducesAValidStoredDeflatePNG) {
     const int w = 37, h = 19;
     std::vector<uint8_t> px(size_t(w) * h * 3);
     for (size_t i = 0; i < px.size(); ++i) px[i] = uint8_t(i * 7 + 3);
     const auto png = encode_png(w, h, 3, px.data(), false);
-    REQUIRE(png.size() > 8 + 25 + 12);
-    CHECK(std::memcmp(png.data(), "\x89PNG\r\n\x1a\n", 8) == 0);
+    ASSERT_GT(png.size(), 8 + 25 + 12);
+    EXPECT_EQ(std::memcmp(png.data(), "\x89PNG\r\n\x1a\n", 8), 0);
     // Walk the chunks and verify the CRCs.
     size_t pos = 8;
     std::vector<uint8_t> idat;
@@ -230,41 +239,41 @@ TEST_CASE("PNG encoder produces a valid stored-deflate PNG") {
     while (pos + 12 <= png.size()) {
         const uint32_t len = be32(pos);
         const std::string type(reinterpret_cast<const char*>(&png[pos + 4]), 4);
-        CHECK(crc32(&png[pos + 4], len + 4) == be32(pos + 8 + len));
+        EXPECT_EQ(crc32(&png[pos + 4], len + 4), be32(pos + 8 + len));
         if (type == "IHDR") {
-            CHECK(be32(pos + 8) == uint32_t(w));
-            CHECK(be32(pos + 12) == uint32_t(h));
+            EXPECT_EQ(be32(pos + 8), uint32_t(w));
+            EXPECT_EQ(be32(pos + 12), uint32_t(h));
         }
         if (type == "IDAT") idat.insert(idat.end(), png.begin() + long(pos + 8), png.begin() + long(pos + 8 + len));
         pos += 12 + len;
         ++chunks;
     }
-    CHECK(pos == png.size());
-    CHECK(chunks == 3);
+    EXPECT_EQ(pos, png.size());
+    EXPECT_EQ(chunks, 3);
     // Inflate the stored blocks and compare with filter-0 scanlines.
-    REQUIRE(idat.size() > 6);
-    CHECK((idat[0] * 256 + idat[1]) % 31 == 0);
+    ASSERT_GT(idat.size(), 6);
+    EXPECT_EQ((idat[0] * 256 + idat[1]) % 31, 0);
     std::vector<uint8_t> raw;
     size_t p = 2;
     for (;;) {
         const uint8_t hdr = idat[p];
         const uint16_t n = uint16_t(idat[p + 1] | (idat[p + 2] << 8));
         const uint16_t nn = uint16_t(idat[p + 3] | (idat[p + 4] << 8));
-        CHECK(uint16_t(~n) == nn);
+        EXPECT_EQ(uint16_t(~n), nn);
         raw.insert(raw.end(), idat.begin() + long(p + 5), idat.begin() + long(p + 5 + n));
         p += 5 + n;
         if (hdr & 1) break;
     }
     const uint32_t adler =
         (uint32_t(idat[p]) << 24) | (uint32_t(idat[p + 1]) << 16) | (uint32_t(idat[p + 2]) << 8) | idat[p + 3];
-    CHECK(adler == adler32(raw.data(), raw.size()));
-    REQUIRE(raw.size() == size_t(h) * (size_t(w) * 3 + 1));
+    EXPECT_EQ(adler, adler32(raw.data(), raw.size()));
+    ASSERT_EQ(raw.size(), size_t(h) * (size_t(w) * 3 + 1));
     for (int y = 0; y < h; ++y) {
-        CHECK(raw[size_t(y) * (w * 3 + 1)] == 0);
-        CHECK(std::memcmp(&raw[size_t(y) * (w * 3 + 1) + 1], &px[size_t(y) * w * 3], size_t(w) * 3) == 0);
+        EXPECT_EQ(raw[size_t(y) * (w * 3 + 1)], 0);
+        EXPECT_EQ(std::memcmp(&raw[size_t(y) * (w * 3 + 1) + 1], &px[size_t(y) * w * 3], size_t(w) * 3), 0);
     }
-    CHECK(crc32(reinterpret_cast<const uint8_t*>("123456789"), 9) == 0xCBF43926u);
-    CHECK(adler32(reinterpret_cast<const uint8_t*>("Wikipedia"), 9) == 0x11E60398u);
+    EXPECT_EQ(crc32(reinterpret_cast<const uint8_t*>("123456789"), 9), 0xCBF43926u);
+    EXPECT_EQ(adler32(reinterpret_cast<const uint8_t*>("Wikipedia"), 9), 0x11E60398u);
 }
 
 namespace {
@@ -288,9 +297,10 @@ void load_synth(Loaded& L, const SynthOptions& so) {
 
 }  // namespace
 
-TEST_CASE("synthetic generator feeds a consistent multi-process trace") {
+// synthetic generator feeds a consistent multi-process trace
+TEST(Viewer, SyntheticGeneratorFeedsAConsistentMultiProcessTrace) {
     for (bool history : {false, true}) {
-        CAPTURE(history);
+        SCOPED_TRACE(::testing::Message() << "history = " << history);
         Loaded L;
         SynthOptions so;
         so.zones = 150000;
@@ -300,37 +310,37 @@ TEST_CASE("synthetic generator feeds a consistent multi-process trace") {
         so.history = history;
         so.batch_bytes = 64 * 1024;
         load_synth(L, so);
-        CHECK(L.zones >= so.zones);
-        REQUIRE(L.m.streams().size() == 3);
-        CHECK(L.m.total_zones() == L.zones + L.slices);
-        CHECK(L.m.total_events() == L.events);
+        EXPECT_GE(L.zones, so.zones);
+        ASSERT_EQ(L.m.streams().size(), 3);
+        EXPECT_EQ(L.m.total_zones(), L.zones + L.slices);
+        EXPECT_EQ(L.m.total_events(), L.events);
         uint64_t dups = 0, malformed = 0, overflow = 0;
         bool have_open = false, have_dropped = false, have_tiers = false, have_fiber = false, have_counters = true;
         for (const auto& s : L.m.streams()) {
             dups += s->duplicates_dropped();
             malformed += s->malformed_count();
             overflow += s->overflow_count();
-            CHECK(s->frame_sets().size() == 1);
+            EXPECT_EQ(s->frame_sets().size(), 1);
             have_counters = have_counters && s->counters().size() == 2;
-            CHECK(s->messages().size() > 0);
-            CHECK(s->synchronized());
+            EXPECT_GT(s->messages().size(), 0);
+            EXPECT_TRUE(s->synchronized());
         }
-        CHECK(dups == 0);
-        CHECK(malformed == 0);
-        CHECK(overflow > 0);  // CROSS_CONTEXT zones
-        CHECK(have_counters);
+        EXPECT_EQ(dups, 0);
+        EXPECT_EQ(malformed, 0);
+        EXPECT_GT(overflow, 0);  // CROSS_CONTEXT zones
+        EXPECT_TRUE(have_counters);
         for (const auto& t : L.m.tracks()) {
             if (!t->open_zones().empty()) have_open = true;
             if (!t->dropped().empty()) have_dropped = true;
             if (!t->tier_coverage().empty()) have_tiers = true;
             if (t->is_fiber() && t->zone_count() > 0) have_fiber = true;
         }
-        CHECK(have_open);
-        CHECK(have_dropped);
-        CHECK(have_tiers);
-        CHECK(have_fiber);
+        EXPECT_TRUE(have_open);
+        EXPECT_TRUE(have_dropped);
+        EXPECT_TRUE(have_tiers);
+        EXPECT_TRUE(have_fiber);
         // Flows: chains exist, and at least one crosses processes.
-        CHECK(L.m.flow_point_count() != 0);
+        EXPECT_NE(L.m.flow_point_count(), 0);
         bool cross = false;
         std::set<uint64_t> ids;
         size_t n = 0;
@@ -343,11 +353,12 @@ TEST_CASE("synthetic generator feeds a consistent multi-process trace") {
             for (const auto& p : chain) streams.insert(p.stream);
             if (streams.size() > 1) cross = true;
         }
-        CHECK(cross);
+        EXPECT_TRUE(cross);
     }
 }
 
-TEST_CASE("realtime synthetic data follows the consumer clock") {
+// realtime synthetic data follows the consumer clock
+TEST(Viewer, RealtimeSyntheticDataFollowsTheConsumerClock) {
     TraceModel m;
     const SourceId src = m.add_manual_source("rt");
     SynthOptions so;
@@ -361,15 +372,15 @@ TEST_CASE("realtime synthetic data follows the consumer clock") {
     SynthGenerator gen(so, [&](uint32_t sid, std::vector<uint8_t>&& b) { m.feed(src, sid, b.data(), b.size()); });
     gen.step_until(300000000);  // pretend 300 ms have passed
     m.ingest_all();
-    REQUIRE(m.streams().size() == 2);
-    CHECK(m.total_zones() > 100);
+    ASSERT_EQ(m.streams().size(), 2);
+    EXPECT_GT(m.total_zones(), 100);
     // Same clock domain as this process: placed 1:1 on the consumer timeline, never in the future of t0 + 300 ms.
-    CHECK(m.timeline_last() <= t0 + 300000000 + 50000000);
-    CHECK(m.timeline_first() >= t0 - 1000000);
+    EXPECT_LE(m.timeline_last(), t0 + 300000000 + 50000000);
+    EXPECT_GE(m.timeline_first(), t0 - 1000000);
     const uint64_t before = m.total_zones();
     gen.step_until(600000000);
     m.ingest_all();
-    CHECK(m.total_zones() > before);
+    EXPECT_GT(m.total_zones(), before);
 }
 
 namespace {
@@ -387,7 +398,8 @@ std::map<std::string, std::pair<uint64_t, int64_t>> as_map(const std::vector<Sta
 
 }  // namespace
 
-TEST_CASE("incremental statistics match the model's range_statistics") {
+// incremental statistics match the model's range_statistics
+TEST(Viewer, IncrementalStatisticsMatchTheModelsRangeStatistics) {
     Loaded L;
     SynthOptions so;
     so.zones = 120000;
@@ -408,13 +420,15 @@ TEST_CASE("incremental statistics match the model's range_statistics") {
             int steps = 0;
             // A tiny budget forces many resumptions (exercises the resume-by-time logic).
             while (!job.advance(L.m, 0.0)) ++steps;
-            if (sat_sub(r.b, r.a) > (l - f) / 2) CHECK(steps > 10);  // saturating: {kTimeMin, kTimeMax}
+            if (sat_sub(r.b, r.a) > (l - f) / 2) {
+                EXPECT_GT(steps, 10);
+            }  // saturating: {kTimeMin, kTimeMax}
             StatsOptions so2;
             so2.clip = clip;
             const auto ref =
                 as_map(L.m.range_statistics(r.a == kTimeMin ? kTimeMin : r.a, r.b == kTimeMax ? kTimeMax : r.b, so2));
             const auto got = as_map(job.results());
-            CHECK(got == ref);
+            EXPECT_EQ(got, ref);
             // The same distributions (percentiles), bucket for bucket.
             std::map<std::string, const DurationHistogram*> ref_hist;
             const auto ref_rows =
@@ -422,80 +436,82 @@ TEST_CASE("incremental statistics match the model's range_statistics") {
             for (const auto& row : ref_rows) ref_hist[row.name] = &row.hist;
             for (const StatsRow& row : job.results()) {
                 const auto it = ref_hist.find(row.name == "<unnamed>" ? std::string() : row.name);
-                REQUIRE(it != ref_hist.end());
-                CHECK(row.hist == *it->second);
-                CHECK(row.hist.count() == row.count);
-                CHECK(row.hist.min_value() == row.min_ns);
-                CHECK(row.hist.max_value() == row.max_ns);
+                ASSERT_NE(it, ref_hist.end());
+                EXPECT_EQ(row.hist, *it->second);
+                EXPECT_EQ(row.hist.count(), row.count);
+                EXPECT_EQ(row.hist.min_value(), row.min_ns);
+                EXPECT_EQ(row.hist.max_value(), row.max_ns);
             }
         }
     }
 }
 
-TEST_CASE("duration histogram on a log axis: bins keep the counts, ticks are round") {
+// duration histogram on a log axis: bins keep the counts, ticks are round
+TEST(Viewer, DurationHistogramOnALogAxisBinsKeepTheCountsTicksAreRound) {
     DurationHistogram h;
     LogBins lb = log_bins(h, 50);
-    CHECK(lb.counts.size() == 50);
-    CHECK(lb.max_count() == 0);
+    EXPECT_EQ(lb.counts.size(), 50);
+    EXPECT_EQ(lb.max_count(), 0);
     // Log-uniform from 1 us to 10 ms, plus one outlier at 1 s: spread smoothly, the outlier in the last bin.
     for (int i = 0; i < 40000; ++i) h.add(int64_t(std::pow(10.0, 3.0 + 4.0 * (i + 0.5) / 40000)));
     h.add(1000000000);
     lb = log_bins(h, 100);
     double sum = 0;
     for (double c : lb.counts) {
-        CHECK(c >= 0);
+        EXPECT_GE(c, 0);
         sum += c;
     }
-    CHECK(sum == doctest::Approx(double(h.count())).epsilon(1e-9));
-    CHECK(lb.x0 == doctest::Approx(std::log2(double(h.min_value()))));
-    CHECK(lb.x1 == doctest::Approx(std::log2(1e9 + 1)));
-    CHECK(lb.counts.back() == doctest::Approx(1.0));
+    EXPECT_TRUE(svkt_test::approx_eq(sum, double(h.count()), 1e-9));
+    EXPECT_TRUE(svkt_test::approx_eq(lb.x0, std::log2(double(h.min_value()))));
+    EXPECT_TRUE(svkt_test::approx_eq(lb.x1, std::log2(1e9 + 1)));
+    EXPECT_TRUE(svkt_test::approx_eq(lb.counts.back(), 1.0));
     // No sawtooth from the buckets' uneven widths on a log axis: neighbouring bins of the log-uniform part are
     // within 25 % of each other (one bucket per bin would differ by up to 2x between the ends of a power of two).
     const int b0 = int((std::log2(2e3) - lb.x0) / (lb.x1 - lb.x0) * 100),
               b1 = int((std::log2(5e6) - lb.x0) / (lb.x1 - lb.x0) * 100);
     for (int i = b0; i < b1; ++i)
-        CHECK(lb.counts[size_t(i + 1)] == doctest::Approx(lb.counts[size_t(i)]).epsilon(0.25));
+        EXPECT_TRUE(svkt_test::approx_eq(lb.counts[size_t(i + 1)], lb.counts[size_t(i)], 0.25));
     // A single value: one bar in the middle of an axis one power of two wide, whose bins are no narrower than a
     // bucket (at most 1 / log2(17/16) = 11.4 per power of two).
     for (int n : {6, 7, 200}) {
         DurationHistogram one;
         one.add(1000, 5);
         lb = log_bins(one, n);
-        CHECK(lb.x1 - lb.x0 == doctest::Approx(1.0));
-        CHECK(lb.counts.size() == size_t(std::min(n, 11)));
-        CHECK(lb.counts[lb.counts.size() / 2] == doctest::Approx(5.0));
+        EXPECT_TRUE(svkt_test::approx_eq(lb.x1 - lb.x0, 1.0));
+        EXPECT_EQ(lb.counts.size(), size_t(std::min(n, 11)));
+        EXPECT_TRUE(svkt_test::approx_eq(lb.counts[lb.counts.size() / 2], 5.0));
     }
     // Few zones: one bar per occupied bucket, none split over two bins, none outside the axis.
     DurationHistogram few;
     for (int64_t d : {101000, 104000, 117000, 131000}) few.add(d);
     lb = log_bins(few, 200);
-    CHECK(lb.counts.size() <= 12);
+    EXPECT_LE(lb.counts.size(), 12);
     size_t bars = 0;
     double few_sum = 0;
     for (double c : lb.counts) {
-        CHECK((c == 0 || c == 1 || c == 2));
+        EXPECT_TRUE((c == 0 || c == 1 || c == 2));
         bars += c > 0;
         few_sum += c;
     }
-    CHECK(few_sum == 4);
-    CHECK(bars >= 3);
-    CHECK(bars <= 4);
+    EXPECT_EQ(few_sum, 4);
+    EXPECT_GE(bars, 3);
+    EXPECT_LE(bars, 4);
     // Ticks: powers of ten over wide axes, 1-2-5 over narrow ones.
     const auto wide = log_ticks(std::log2(500.0), std::log2(2e7));
-    REQUIRE(wide.size() == 5);
-    CHECK(wide.front() == doctest::Approx(1e3));
-    CHECK(wide.back() == doctest::Approx(1e7));
+    ASSERT_EQ(wide.size(), 5);
+    EXPECT_TRUE(svkt_test::approx_eq(wide.front(), 1e3));
+    EXPECT_TRUE(svkt_test::approx_eq(wide.back(), 1e7));
     const auto narrow = log_ticks(std::log2(150.0), std::log2(600.0));
-    REQUIRE(narrow.size() == 2);
-    CHECK(narrow[0] == doctest::Approx(200.0));
-    CHECK(narrow[1] == doctest::Approx(500.0));
-    CHECK(format_tick(1e3) == "1 \xC2\xB5s");
-    CHECK(format_tick(2e7) == "20 ms");
-    CHECK(format_tick(500) == "500 ns");
+    ASSERT_EQ(narrow.size(), 2);
+    EXPECT_TRUE(svkt_test::approx_eq(narrow[0], 200.0));
+    EXPECT_TRUE(svkt_test::approx_eq(narrow[1], 500.0));
+    EXPECT_EQ(format_tick(1e3), "1 \xC2\xB5s");
+    EXPECT_EQ(format_tick(2e7), "20 ms");
+    EXPECT_EQ(format_tick(500), "500 ns");
 }
 
-TEST_CASE("find job and message index") {
+// find job and message index
+TEST(Viewer, FindJobAndMessageIndex) {
     Loaded L;
     SynthOptions so;
     so.zones = 80000;
@@ -509,32 +525,32 @@ TEST_CASE("find job and message index") {
     uint64_t expect = 0;
     for (const auto& r : stats)
         if (r.name == "infer") expect = r.count;
-    CHECK(expect > 0);
-    CHECK(fj.total_matches() == expect);
-    CHECK(std::is_sorted(fj.hits().begin(), fj.hits().end(),
-                         [](const FindHit& a, const FindHit& b) { return a.begin_tl < b.begin_tl; }));
+    EXPECT_GT(expect, 0);
+    EXPECT_EQ(fj.total_matches(), expect);
+    EXPECT_TRUE(std::is_sorted(fj.hits().begin(), fj.hits().end(),
+                               [](const FindHit& a, const FindHit& b) { return a.begin_tl < b.begin_tl; }));
     for (size_t i = 0; i < fj.hits().size(); i += 97) {
         const Zone* z = L.m.resolve(fj.hits()[i].ref);
-        REQUIRE(z != nullptr);
-        CHECK(L.m.zone_name(*z) == "infer");
+        ASSERT_NE(z, nullptr);
+        EXPECT_EQ(L.m.zone_name(*z), "infer");
     }
     // Substring, case-insensitive: "TILE_" matches the runtime names.
     fj.start(L.m, "TILE_", false, false);
     while (!fj.advance(L.m, 0.5)) {
     }
-    CHECK(fj.total_matches() > 0);
+    EXPECT_GT(fj.total_matches(), 0);
     const uint64_t gen = fj.generation();
     fj.clear();
-    CHECK(fj.generation() != gen);
+    EXPECT_NE(fj.generation(), gen);
 
     MessageIndex mi;
     uint64_t total = 0;
     for (const auto& s : L.m.streams()) total += s->messages().size();
     int updates = 0;
     for (int i = 0; i < 100000 && (mi.rows().empty() || mi.building()); ++i, ++updates) mi.update(L.m, 0.0, 0);
-    CHECK(mi.rows().size() == total);
-    CHECK(std::is_sorted(mi.rows().begin(), mi.rows().end(),
-                         [](const MessageRow& a, const MessageRow& b) { return a.t_tl < b.t_tl; }));
+    EXPECT_EQ(mi.rows().size(), total);
+    EXPECT_TRUE(std::is_sorted(mi.rows().begin(), mi.rows().end(),
+                               [](const MessageRow& a, const MessageRow& b) { return a.t_tl < b.t_tl; }));
     // The budgeted k-way merge gives exactly the stable order of the concatenated per-stream lists.
     {
         std::vector<MessageRow> expect_rows;
@@ -543,37 +559,38 @@ TEST_CASE("find job and message index") {
                 expect_rows.push_back(MessageRow{s->to_timeline(s->messages()[i].t), s->index, i});
         std::stable_sort(expect_rows.begin(), expect_rows.end(),
                          [](const MessageRow& a, const MessageRow& b) { return a.t_tl < b.t_tl; });
-        REQUIRE(expect_rows.size() == mi.rows().size());
+        ASSERT_EQ(expect_rows.size(), mi.rows().size());
         size_t mismatches = 0;
         for (size_t i = 0; i < expect_rows.size(); ++i)
             if (expect_rows[i].stream != mi.rows()[i].stream || expect_rows[i].index != mi.rows()[i].index)
                 ++mismatches;
-        CHECK(mismatches == 0);
+        EXPECT_EQ(mismatches, 0);
         // With a zero budget every update does a bounded slice: the merge took more than one update.
-        CHECK(updates > int(total / 512));
+        EXPECT_GT(updates, int(total / 512));
     }
     mi.set_filter("00 FRAMES", 0);
     for (int i = 0; i < 1000; ++i) {
         mi.update(L.m, 0.0, 0);
         if (!mi.building()) break;
     }
-    CHECK(mi.rows().size() > 0);
-    CHECK(mi.rows().size() <= total);
+    EXPECT_GT(mi.rows().size(), 0);
+    EXPECT_LE(mi.rows().size(), total);
     mi.set_filter("", 2);  // Important+ only
     for (int i = 0; i < 1000; ++i) {
         mi.update(L.m, 0.0, 0);
         if (!mi.building()) break;
     }
-    for (const auto& r : mi.rows()) CHECK(L.m.stream(r.stream).messages()[r.index].level >= 2);
+    for (const auto& r : mi.rows()) EXPECT_GE(L.m.stream(r.stream).messages()[r.index].level, 2);
 }
 
-TEST_CASE("find job skips the given processes") {
+// find job skips the given processes
+TEST(Viewer, FindJobSkipsTheGivenProcesses) {
     Loaded L;
     SynthOptions so;
     so.zones = 30000;
     so.streams = 3;
     load_synth(L, so);
-    REQUIRE(L.m.streams().size() == 3);
+    ASSERT_EQ(L.m.streams().size(), 3);
     auto run = [&](FindJob& fj, std::vector<uint32_t> skip) {
         fj.start(L.m, "infer", true, false, FindJob::Keep::Earliest, false, std::move(skip));
         while (!fj.advance(L.m, 0.0)) {
@@ -584,23 +601,24 @@ TEST_CASE("find job skips the given processes") {
     run(all, {});
     std::vector<uint64_t> per_stream(3, 0);
     for (const FindHit& h : all.hits()) ++per_stream[L.m.track(h.ref.track).stream];
-    REQUIRE(all.total_matches() == all.hits().size());  // (not truncated: the counts below are complete)
-    for (uint64_t n : per_stream) CHECK(n > 0);
+    ASSERT_EQ(all.total_matches(), all.hits().size());  // (not truncated: the counts below are complete)
+    for (uint64_t n : per_stream) EXPECT_GT(n, 0);
     // Process 1 skipped: only matches of 0 and 2, and all of them.
     FindJob fj;
     run(fj, {1});
-    CHECK(fj.skip_streams() == std::vector<uint32_t>{1});
-    CHECK(fj.total_matches() == per_stream[0] + per_stream[2]);
-    for (const FindHit& h : fj.hits()) CHECK(L.m.track(h.ref.track).stream != 1);
+    EXPECT_EQ(fj.skip_streams(), std::vector<uint32_t>{1});
+    EXPECT_EQ(fj.total_matches(), per_stream[0] + per_stream[2]);
+    for (const FindHit& h : fj.hits()) EXPECT_NE(L.m.track(h.ref.track).stream, 1);
     // Every process skipped: finished at once, no matches.
     fj.start(L.m, "infer", true, false, FindJob::Keep::Earliest, false, {0, 1, 2});
-    CHECK_FALSE(fj.running());
-    CHECK(fj.has_results());
-    CHECK(fj.total_matches() == 0);
-    CHECK(fj.hits().empty());
+    EXPECT_FALSE(fj.running());
+    EXPECT_TRUE(fj.has_results());
+    EXPECT_EQ(fj.total_matches(), 0);
+    EXPECT_TRUE(fj.hits().empty());
 }
 
-TEST_CASE("find job keeps the first matches of the sort order when the list is truncated") {
+// find job keeps the first matches of the sort order when the list is truncated
+TEST(Viewer, FindJobKeepsTheFirstMatchesOfTheSortOrderWhenTheListIsTruncated) {
     Loaded L;
     SynthOptions so;
     so.zones = 300000;
@@ -617,7 +635,7 @@ TEST_CASE("find job keeps the first matches of the sort order when the list is t
             break;
         }
     }
-    REQUIRE_MESSAGE(!query.empty(), "no query matched more than kMaxHits zones");
+    ASSERT_FALSE(query.empty()) << "no query matched more than kMaxHits zones";
     // Reference: begin (timeline) and duration of all matching non-fiber zones.
     std::vector<int64_t> all_begin, all_dur;
     ZoneScan scan;
@@ -629,7 +647,7 @@ TEST_CASE("find job keeps the first matches of the sort order when the list is t
         all_dur.push_back(z.duration());
     })) {
     }
-    REQUIRE(all_dur.size() > FindJob::kMaxHits);
+    ASSERT_GT(all_dur.size(), FindJob::kMaxHits);
     // The kept keys must be exactly the first kMaxHits keys of the keep order.
     auto first_n = [](std::vector<int64_t> v, bool descending) {
         if (descending) std::sort(v.begin(), v.end(), std::greater<>());
@@ -639,27 +657,32 @@ TEST_CASE("find job keeps the first matches of the sort order when the list is t
     };
     using K = FindJob::Keep;
     for (const K keep : {K::Earliest, K::Latest, K::Shortest, K::Longest}) {
-        CAPTURE(int(keep));
+        SCOPED_TRACE(::testing::Message() << "int(keep) = " << int(keep));
         fj.start(L.m, query, false, false, keep);
         while (!fj.advance(L.m, 0.0)) {
         }
-        CHECK(fj.keep() == keep);
-        CHECK(fj.total_matches() == all_dur.size());
-        REQUIRE(fj.hits().size() == FindJob::kMaxHits);
-        CHECK(std::is_sorted(fj.hits().begin(), fj.hits().end(),
-                             [](const FindHit& a, const FindHit& b) { return a.begin_tl < b.begin_tl; }));
+        EXPECT_EQ(fj.keep(), keep);
+        EXPECT_EQ(fj.total_matches(), all_dur.size());
+        ASSERT_EQ(fj.hits().size(), FindJob::kMaxHits);
+        EXPECT_TRUE(std::is_sorted(fj.hits().begin(), fj.hits().end(),
+                                   [](const FindHit& a, const FindHit& b) { return a.begin_tl < b.begin_tl; }));
         const bool by_dur = keep == K::Shortest || keep == K::Longest;
         const bool desc = keep == K::Latest || keep == K::Longest;
         std::vector<int64_t> kept;
         for (const FindHit& h : fj.hits()) kept.push_back(by_dur ? h.duration : h.begin_tl);
         kept = first_n(std::move(kept), desc);
-        CHECK(kept == first_n(by_dur ? all_dur : all_begin, desc));
-        if (keep == K::Longest) CHECK(kept.front() == fj.max_ns());
-        if (keep == K::Shortest) CHECK(kept.front() == fj.min_ns());
+        EXPECT_EQ(kept, first_n(by_dur ? all_dur : all_begin, desc));
+        if (keep == K::Longest) {
+            EXPECT_EQ(kept.front(), fj.max_ns());
+        }
+        if (keep == K::Shortest) {
+            EXPECT_EQ(kept.front(), fj.min_ns());
+        }
     }
 }
 
-TEST_CASE("find job by name: exactly that name, whole and case-sensitive, no arguments; the unnamed zones") {
+// find job by name: exactly that name, whole and case-sensitive, no arguments; the unnamed zones
+TEST(Viewer, FindJobByNameExactlyThatNameWholeAndCaseSensitiveNoArgumentsTheUnnamedZones) {
     namespace P = svkt::proto;
     using svkt::test::Builder;
     using svkt::test::TestArg;
@@ -695,7 +718,7 @@ TEST_CASE("find job by name: exactly that name, whole and case-sensitive, no arg
     m.feed(src, 0, b.out.data(), b.out.size());
     m.end_manual_source(src);
     m.ingest_all();
-    REQUIRE(m.total_zones() == 8);
+    ASSERT_EQ(m.total_zones(), 8);
 
     FindJob fj;
     using V = std::vector<int>;
@@ -704,33 +727,33 @@ TEST_CASE("find job by name: exactly that name, whole and case-sensitive, no arg
         }
         V out;
         for (const FindHit& h : fj.hits()) out.push_back(int(h.duration - 1000));
-        CHECK(fj.total_matches() == out.size());
+        EXPECT_EQ(fj.total_matches(), out.size());
         return out;
     };
     auto by_name = [&](const std::string& name) {
         fj.start_name(m, name, false);
-        CHECK(fj.by_name());
-        CHECK(fj.active());
+        EXPECT_TRUE(fj.by_name());
+        EXPECT_TRUE(fj.active());
         return ids();
     };
-    CHECK(by_name("decode") == V{0, 7});
-    CHECK(by_name("Decode") == V{2});
-    CHECK(by_name(long_a) == V{4});
-    CHECK(by_name(long_b) == V{5});
-    CHECK(by_name("") == V{6});  // (the Statistics row "<unnamed>")
-    CHECK(by_name("<unnamed>").empty());
+    EXPECT_EQ(by_name("decode"), (V{0, 7}));
+    EXPECT_EQ(by_name("Decode"), V{2});
+    EXPECT_EQ(by_name(long_a), V{4});
+    EXPECT_EQ(by_name(long_b), V{5});
+    EXPECT_EQ(by_name(""), V{6});  // (the Statistics row "<unnamed>")
+    EXPECT_TRUE(by_name("<unnamed>").empty());
     // Another keep order or other skipped processes: still by name.
     fj.start_name(m, "decode", false);
     ids();
     fj.restart(m, FindJob::Keep::Longest, {});
-    CHECK(fj.by_name());
-    CHECK(ids() == V{0, 7});
+    EXPECT_TRUE(fj.by_name());
+    EXPECT_EQ(ids(), (V{0, 7}));
     // A text search is still by part of the name and by argument, case-insensitive.
     fj.start(m, "decode", false, false, FindJob::Keep::Earliest, true);
-    CHECK_FALSE(fj.by_name());
-    CHECK(ids() == V{0, 1, 2, 3, 7});
+    EXPECT_FALSE(fj.by_name());
+    EXPECT_EQ(ids(), (V{0, 1, 2, 3, 7}));
     fj.start(m, common.substr(0, 255), false, false, FindJob::Keep::Earliest, false);
-    CHECK(ids() == V{4, 5});
+    EXPECT_EQ(ids(), (V{4, 5}));
 
     // Statistics marks the unnamed row (a zone really named "<unnamed>" would have a row of its own).
     StatsJob sj;
@@ -744,13 +767,14 @@ TEST_CASE("find job by name: exactly that name, whole and case-sensitive, no arg
     for (const StatsRow& r : sj.results())
         if (r.unnamed) {
             ++unnamed;
-            CHECK(r.name == "<unnamed>");
-            CHECK(r.count == 1);
+            EXPECT_EQ(r.name, "<unnamed>");
+            EXPECT_EQ(r.count, 1);
         }
-    CHECK(unnamed == 1);
+    EXPECT_EQ(unnamed, 1);
 }
 
-TEST_CASE("find job matches zone arguments: key, value and key=value") {
+// find job matches zone arguments: key, value and key=value
+TEST(Viewer, FindJobMatchesZoneArgumentsKeyValueAndKeyValue) {
     namespace P = svkt::proto;
     using svkt::test::Builder;
     using svkt::test::TestArg;
@@ -779,7 +803,7 @@ TEST_CASE("find job matches zone arguments: key, value and key=value") {
     m.feed(src, 0, b.out.data(), b.out.size());
     m.end_manual_source(src);
     m.ingest_all();
-    REQUIRE(m.total_zones() == 5);
+    ASSERT_EQ(m.total_zones(), 5);
 
     FindJob fj;
     // The zones found (by index), in time order; `by_arg` receives those found through an argument.
@@ -796,52 +820,52 @@ TEST_CASE("find job matches zone arguments: key, value and key=value") {
                 if (by_arg) by_arg->push_back(int(h.duration - 1000));
             }
         }
-        CHECK(fj.total_matches() == out.size());
-        CHECK(fj.matches_by_arg() == n_by_arg);
-        CHECK(fj.args() == args);
+        EXPECT_EQ(fj.total_matches(), out.size());
+        EXPECT_EQ(fj.matches_by_arg(), n_by_arg);
+        EXPECT_EQ(fj.args(), args);
         return out;
     };
     using V = std::vector<int>;
     // Names only: as before.
-    CHECK(find("left", false, false) == V{4});
-    CHECK(find("grab", false, false) == V{0, 1, 2, 3});
+    EXPECT_EQ(find("left", false, false), V{4});
+    EXPECT_EQ(find("grab", false, false), (V{0, 1, 2, 3}));
     // With arguments: the value of a string-id argument; a zone found by its name is not "by argument".
     V by_arg;
-    CHECK(find("left", false, true, &by_arg) == V{0, 4});
-    CHECK(by_arg == V{0});
+    EXPECT_EQ(find("left", false, true, &by_arg), (V{0, 4}));
+    EXPECT_EQ(by_arg, V{0});
     by_arg.clear();
-    CHECK(find("grab", false, true, &by_arg) == V{0, 1, 2, 3});
-    CHECK(by_arg.empty());
+    EXPECT_EQ(find("grab", false, true, &by_arg), (V{0, 1, 2, 3}));
+    EXPECT_TRUE(by_arg.empty());
     // Keys, inline strings, numbers and booleans as the panels show them; case-insensitive.
-    CHECK(find("camera", false, true) == V{0, 1, 2});
-    CHECK(find("RIGHT", false, true) == V{1});
-    CHECK(find("1500", false, true) == V{0});
-    CHECK(find("-20", false, true) == V{1});
-    CHECK(find("0.25", false, true) == V{2});
-    CHECK(find("true", false, true) == V{2});
+    EXPECT_EQ(find("camera", false, true), (V{0, 1, 2}));
+    EXPECT_EQ(find("RIGHT", false, true), V{1});
+    EXPECT_EQ(find("1500", false, true), V{0});
+    EXPECT_EQ(find("-20", false, true), V{1});
+    EXPECT_EQ(find("0.25", false, true), V{2});
+    EXPECT_EQ(find("true", false, true), V{2});
     // key=value: the query spans the '='.
-    CHECK(find("camera=ri", false, true) == V{1});
-    CHECK(find("a=l", false, true) == V{0});
-    CHECK(find("exposure_us=-20", false, true) == V{1});
-    CHECK(find("camera=left_join", false, true).empty());
+    EXPECT_EQ(find("camera=ri", false, true), V{1});
+    EXPECT_EQ(find("a=l", false, true), V{0});
+    EXPECT_EQ(find("exposure_us=-20", false, true), V{1});
+    EXPECT_TRUE(find("camera=left_join", false, true).empty());
     // Exact: the whole key, value or key=value.
-    CHECK(find("LEFT", true, true) == V{0});
-    CHECK(find("camera=right", true, true) == V{1});
-    CHECK(find("score=0.25", true, true) == V{2});
-    CHECK(find("camera=ri", true, true).empty());
-    CHECK(find("exposure", true, true).empty());
-    CHECK(find("exposure_us", true, true) == V{0, 1});
+    EXPECT_EQ(find("LEFT", true, true), V{0});
+    EXPECT_EQ(find("camera=right", true, true), V{1});
+    EXPECT_EQ(find("score=0.25", true, true), V{2});
+    EXPECT_TRUE(find("camera=ri", true, true).empty());
+    EXPECT_TRUE(find("exposure", true, true).empty());
+    EXPECT_EQ(find("exposure_us", true, true), (V{0, 1}));
 
     // arg_matches on its own: keys and values holding a '='.
     Arg a;
     a.key = "k=v";
     a.type = P::ArgType::StrInline;
     a.s = "x=y";
-    CHECK(arg_matches(a, "k=v=x=y", true));
-    CHECK_FALSE(arg_matches(a, "k=v=x", true));
-    CHECK(arg_matches(a, "v=x", false));
-    CHECK(arg_matches(a, "=", false));
-    CHECK_FALSE(arg_matches(a, "y=x", false));
+    EXPECT_TRUE(arg_matches(a, "k=v=x=y", true));
+    EXPECT_FALSE(arg_matches(a, "k=v=x", true));
+    EXPECT_TRUE(arg_matches(a, "v=x", false));
+    EXPECT_TRUE(arg_matches(a, "=", false));
+    EXPECT_FALSE(arg_matches(a, "y=x", false));
 
     // for_each_arg: recorded order, stops when asked, nothing for a payload without arguments.
     const Track& t = m.track(0);
@@ -860,12 +884,13 @@ TEST_CASE("find job matches zone arguments: key, value and key=value") {
             });
         }
     }
-    CHECK(seen == std::vector<std::string>{"Camera=left", "exposure_us=1500", "Camera=Right", "exposure_us=-20",
-                                           "score=0.25", "Camera=true"});
-    CHECK(calls == 3);
+    EXPECT_EQ(seen, (std::vector<std::string>{"Camera=left", "exposure_us=1500", "Camera=Right", "exposure_us=-20",
+                                              "score=0.25", "Camera=true"}));
+    EXPECT_EQ(calls, 3);
 }
 
-TEST_CASE("timeline flow cache follows live flow points incrementally") {
+// timeline flow cache follows live flow points incrementally
+TEST(Viewer, TimelineFlowCacheFollowsLiveFlowPointsIncrementally) {
     namespace P = svkt::proto;
     using svkt::test::Builder;
     TraceModel m;
@@ -889,21 +914,22 @@ TEST_CASE("timeline flow cache follows live flow points incrementally") {
     feed(b);
     const ZoneRef ref{m.find_track(0, 1)->index, 0, 1000};
     Timeline tl(m);
-    CHECK(tl.flows_of(ref) == std::vector<uint64_t>{0x101});
+    EXPECT_EQ(tl.flows_of(ref), std::vector<uint64_t>{0x101});
     Builder c;
     c.begin_events(1);
     c.flow(1, 0x102, 6000);           // inside the zone: picked up without a full rescan
     c.flow(1, 0x103, 3500000000ull);  // outside
     c.end_events();
     feed(c);
-    CHECK(tl.flows_of(ref) == std::vector<uint64_t>{0x101, 0x102});
-    CHECK(tl.flows_of(ref) == m.zone_flows(ref));
+    EXPECT_EQ(tl.flows_of(ref), (std::vector<uint64_t>{0x101, 0x102}));
+    EXPECT_EQ(tl.flows_of(ref), m.zone_flows(ref));
     // clear() drops all flow points: the cache starts over.
     m.clear();
-    CHECK(tl.flows_of(ref).empty());
+    EXPECT_TRUE(tl.flows_of(ref).empty());
 }
 
-TEST_CASE("timeline flow cache keeps the selection's entry while the mouse moves over other zones") {
+// timeline flow cache keeps the selection's entry while the mouse moves over other zones
+TEST(Viewer, TimelineFlowCacheKeepsTheSelectionsEntryWhileTheMouseMovesOverOtherZones) {
     namespace P = svkt::proto;
     using svkt::test::Builder;
     TraceModel m;
@@ -928,18 +954,19 @@ TEST_CASE("timeline flow cache keeps the selection's entry while the mouse moves
     const ZoneRef s{m.find_track(0, 1)->index, 0, 1000};
     const uint32_t other = m.find_track(0, 2)->index;
     Timeline tl(m);
-    CHECK(tl.flows_of(s) == m.zone_flows(s));
+    EXPECT_EQ(tl.flows_of(s), m.zone_flows(s));
     const uint64_t scans0 = tl.flow_cache_full_scans();
     // A frame: the hovered zone (a new one each time), then the Selection panel's query of the selection.
     for (uint64_t i = 0; i < 8; ++i) {
         const ZoneRef hz{other, 0, int64_t(2000 + i * 1000)};
-        CHECK(tl.flows_of(hz) == std::vector<uint64_t>{0x600 + i});
-        CHECK(tl.flows_of(s) == m.zone_flows(s));
+        EXPECT_EQ(tl.flows_of(hz), std::vector<uint64_t>{0x600 + i});
+        EXPECT_EQ(tl.flows_of(s), m.zone_flows(s));
     }
-    CHECK(tl.flow_cache_full_scans() == scans0 + 8);  // one per hovered zone; the selection's never again
+    EXPECT_EQ(tl.flow_cache_full_scans(), scans0 + 8);  // one per hovered zone; the selection's never again
 }
 
-TEST_CASE("selection history skips an item whose fiber slot was retired or reused for another fiber") {
+// selection history skips an item whose fiber slot was retired or reused for another fiber
+TEST(Viewer, SelectionHistorySkipsAnItemWhoseFiberSlotWasRetiredOrReusedForAnotherFiber) {
     namespace P = svkt::proto;
     using svkt::test::Builder;
     TraceModel m;
@@ -968,69 +995,72 @@ TEST_CASE("selection history skips an item whose fiber slot was retired or reuse
     const uint32_t main = m.find_track(0, 1)->index, slot = m.find_track(0, 0x300)->index;
     Timeline tl(m);
     tl.set_view(m.stream(0).to_timeline(0), 1.0);
-    REQUIRE(tl.goto_problem(true));
-    REQUIRE(tl.current_problem().kind == ItemKind::Instant);
-    REQUIRE(tl.current_problem().track == slot);
+    ASSERT_TRUE(tl.goto_problem(true));
+    ASSERT_EQ(tl.current_problem().kind, ItemKind::Instant);
+    ASSERT_EQ(tl.current_problem().track, slot);
     tl.select(ZoneRef{main, 0, 5000}, false);
     // While the fiber is there: back to its instant and forward again.
-    REQUIRE(tl.can_go_back());
-    REQUIRE(tl.go_back());
-    CHECK(tl.current_problem().kind == ItemKind::Instant);
-    REQUIRE(tl.go_forward());
-    CHECK(tl.selected() == ZoneRef{main, 0, 5000});
+    ASSERT_TRUE(tl.can_go_back());
+    ASSERT_TRUE(tl.go_back());
+    EXPECT_EQ(tl.current_problem().kind, ItemKind::Instant);
+    ASSERT_TRUE(tl.go_forward());
+    EXPECT_EQ(tl.selected(), (ZoneRef{main, 0, 5000}));
     // Evicted: the fiber retires (its slot waits for reuse), then another fiber takes the slot.
     m.evict_to(0);
-    REQUIRE(m.track(slot).retired());
-    CHECK_FALSE(tl.can_go_back());
+    ASSERT_TRUE(m.track(slot).retired());
+    EXPECT_FALSE(tl.can_go_back());
     Builder c;
     c.track(0x400, P::TrackKind::Fiber, "other", 0, 1, 7000);
     c.begin_events(0x400);
     c.instant(1, 1, 0, 7500);
     c.end_events();
     feed(c);
-    REQUIRE(m.find_track(0, 0x400));
-    REQUIRE(m.find_track(0, 0x400)->index == slot);
-    CHECK_FALSE(tl.can_go_back());
-    CHECK_FALSE(tl.go_back());
+    ASSERT_TRUE(m.find_track(0, 0x400));
+    ASSERT_EQ(m.find_track(0, 0x400)->index, slot);
+    EXPECT_FALSE(tl.can_go_back());
+    EXPECT_FALSE(tl.go_back());
 }
 
-TEST_CASE("one_line: single-line text stops at the first control character") {
-    CHECK(one_line("plain name") == "plain name");
-    CHECK(one_line("ab\ncd") == "ab");
-    CHECK(one_line("tab\there") == "tab");
-    CHECK(one_line("esc\x1b[31m") == "esc");
-    CHECK(one_line("del\x7f!") == "del");
-    CHECK(one_line("\nfirst") == "");
-    CHECK(one_line("caf\xc3\xa9 \xe2\x86\x92 ok") == "caf\xc3\xa9 \xe2\x86\x92 ok");  // UTF-8 passes unchanged
-    CHECK(one_line("") == "");
+// one_line: single-line text stops at the first control character
+TEST(Viewer, OneLineSingleLineTextStopsAtTheFirstControlCharacter) {
+    EXPECT_EQ(one_line("plain name"), "plain name");
+    EXPECT_EQ(one_line("ab\ncd"), "ab");
+    EXPECT_EQ(one_line("tab\there"), "tab");
+    EXPECT_EQ(one_line("esc\x1b[31m"), "esc");
+    EXPECT_EQ(one_line("del\x7f!"), "del");
+    EXPECT_EQ(one_line("\nfirst"), "");
+    EXPECT_EQ(one_line("caf\xc3\xa9 \xe2\x86\x92 ok"), "caf\xc3\xa9 \xe2\x86\x92 ok");  // UTF-8 passes unchanged
+    EXPECT_EQ(one_line(""), "");
 }
 
 // ---------------------------------------------------------------------------------------------------------------
 // Round 3 regressions
 // ---------------------------------------------------------------------------------------------------------------
-TEST_CASE("overflow-safe time helpers") {
-    CHECK(sat_llround(1e30) == INT64_MAX);
-    CHECK(sat_llround(-1e30) == INT64_MIN);
-    CHECK(sat_llround(std::nan("")) == 0);
-    CHECK(sat_llround(-2.5) == -3);
-    CHECK(mid_point(INT64_MIN, INT64_MAX) == -1);
-    CHECK(mid_point(INT64_MAX, INT64_MAX) == INT64_MAX);
-    CHECK(mid_point(-7, 4) == -2);
-    CHECK(sat_mul(4611686018427387904ll, 2) == INT64_MAX);
-    CHECK(sat_mul(-4611686018427387904ll, 3) == INT64_MIN);
-    CHECK(sat_mul(-12345, 1000) == -12345000);
+// overflow-safe time helpers
+TEST(Viewer, OverflowSafeTimeHelpers) {
+    EXPECT_EQ(sat_llround(1e30), INT64_MAX);
+    EXPECT_EQ(sat_llround(-1e30), INT64_MIN);
+    EXPECT_EQ(sat_llround(std::nan("")), 0);
+    EXPECT_EQ(sat_llround(-2.5), -3);
+    EXPECT_EQ(mid_point(INT64_MIN, INT64_MAX), -1);
+    EXPECT_EQ(mid_point(INT64_MAX, INT64_MAX), INT64_MAX);
+    EXPECT_EQ(mid_point(-7, 4), -2);
+    EXPECT_EQ(sat_mul(4611686018427387904ll, 2), INT64_MAX);
+    EXPECT_EQ(sat_mul(-4611686018427387904ll, 3), INT64_MIN);
+    EXPECT_EQ(sat_mul(-12345, 1000), -12345000);
     // UTF-8 prefixes never split a character.
     const std::string s = "a\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80z";  // a, e-acute, euro, emoji, z
-    CHECK(utf8_prefix_bytes(s, 0) == 0);
-    CHECK(utf8_prefix_bytes(s, 1) == 1);
-    CHECK(utf8_prefix_bytes(s, 2) == 3);
-    CHECK(utf8_prefix_bytes(s, 3) == 6);
-    CHECK(utf8_prefix_bytes(s, 4) == 10);
-    CHECK(utf8_prefix_bytes(s, 99) == s.size());
-    CHECK(name_hash(std::string(70000, 'x')) != name_hash(std::string(70001, 'x')));
+    EXPECT_EQ(utf8_prefix_bytes(s, 0), 0);
+    EXPECT_EQ(utf8_prefix_bytes(s, 1), 1);
+    EXPECT_EQ(utf8_prefix_bytes(s, 2), 3);
+    EXPECT_EQ(utf8_prefix_bytes(s, 3), 6);
+    EXPECT_EQ(utf8_prefix_bytes(s, 4), 10);
+    EXPECT_EQ(utf8_prefix_bytes(s, 99), s.size());
+    EXPECT_NE(name_hash(std::string(70000, 'x')), name_hash(std::string(70001, 'x')));
 }
 
-TEST_CASE("message rows resolve to their own message after late messages shift positions") {
+// message rows resolve to their own message after late messages shift positions
+TEST(Viewer, MessageRowsResolveToTheirOwnMessageAfterLateMessagesShiftPositions) {
     namespace P = svkt::proto;
     using svkt::test::Builder;
     TraceModel m;
@@ -1048,7 +1078,7 @@ TEST_CASE("message rows resolve to their own message after late messages shift p
     m.ingest_all();
     MessageIndex mi;
     for (int i = 0; i < 100000 && (mi.rows().empty() || mi.building()); ++i) mi.update(m, 1000.0, 0);
-    REQUIRE(mi.rows().size() == 2000);
+    ASSERT_EQ(mi.rows().size(), 2000);
     // The second thread's batch arrives later (normal per-thread batching), interleaved in time: positions shift.
     Builder c;
     c.begin_events(2);
@@ -1057,78 +1087,82 @@ TEST_CASE("message rows resolve to their own message after late messages shift p
     m.feed(src, 0, c.out.data(), c.out.size());
     m.ingest_all();
     const Stream& st = m.stream(0);
-    REQUIRE(st.messages().size() == 4000);
+    ASSERT_EQ(st.messages().size(), 4000);
     size_t moved = 0;
     for (size_t i = 0; i < mi.rows().size(); ++i) {
         const MessageRow& r = mi.rows()[i];
         if (r.index < st.messages().size() && st.messages()[r.index].t != r.t_local) ++moved;
         const LogMessage* lm = MessageIndex::resolve(m, r);
-        REQUIRE(lm != nullptr);
-        CHECK(lm->t == r.t_local);
-        CHECK(lm->track == r.track);
-        CHECK(m.message_text(0, *lm) == "camera " + std::to_string(i));
+        ASSERT_NE(lm, nullptr);
+        EXPECT_EQ(lm->t, r.t_local);
+        EXPECT_EQ(lm->track, r.track);
+        EXPECT_EQ(m.message_text(0, *lm), "camera " + std::to_string(i));
     }
-    CHECK(moved > 1000);  // the stale positions really point at other messages
+    EXPECT_GT(moved, 1000);  // the stale positions really point at other messages
     // The next rebuild picks the new messages up.
     for (int i = 0; i < 100000 && (mi.building() || mi.rows().size() != 4000); ++i) mi.update(m, 1000.0, 0);
-    CHECK(mi.rows().size() == 4000);
+    EXPECT_EQ(mi.rows().size(), 4000);
 }
 
-TEST_CASE("process metrics: every sys.* counter the library records has a tooltip help text") {
+// process metrics: every sys.* counter the library records has a tooltip help text
+TEST(Viewer, ProcessMetricsEverySysCounterTheLibraryRecordsHasATooltipHelpText) {
     // The Windows and Linux sets of src/client/metrics.cpp.
     for (const char* name :
          {"sys.mem.working_set MiB", "sys.mem.private MiB", "sys.mem.rss MiB", "sys.mem.anon MiB", "sys.cpu %",
           "sys.cpu.kernel %", "sys.machine.cpu %", "sys.machine.mem.used MiB", "sys.page_faults /s",
           "sys.page_faults.major /s", "sys.ctx_switches.voluntary /s", "sys.ctx_switches.involuntary /s", "sys.threads",
           "sys.handles", "sys.io.read MiB/s", "sys.io.write MiB/s"}) {
-        INFO(name);
-        CHECK(Timeline::is_system_counter(name));
-        CHECK(Timeline::system_counter_help(name) != nullptr);
+        SCOPED_TRACE(name);
+        EXPECT_TRUE(Timeline::is_system_counter(name));
+        EXPECT_NE(Timeline::system_counter_help(name), nullptr);
     }
-    CHECK(Timeline::system_counter_help("sys.unknown") == nullptr);
-    CHECK(Timeline::system_counter_help("queue depth") == nullptr);
+    EXPECT_EQ(Timeline::system_counter_help("sys.unknown"), nullptr);
+    EXPECT_EQ(Timeline::system_counter_help("queue depth"), nullptr);
 }
 
-TEST_CASE("SystemInfo: whole-machine plots scale to the machine's capacity; the summary names the machine") {
+// SystemInfo: whole-machine plots scale to the machine's capacity; the summary names the machine
+TEST(Viewer, SystemInfoWholeMachinePlotsScaleToTheMachinesCapacityTheSummaryNamesTheMachine) {
     StreamInfo none;
-    CHECK(Timeline::system_counter_ceiling("sys.machine.mem.used MiB", none) == 0);
-    CHECK(Timeline::system_summary(none).empty());
+    EXPECT_EQ(Timeline::system_counter_ceiling("sys.machine.mem.used MiB", none), 0);
+    EXPECT_TRUE(Timeline::system_summary(none).empty());
     StreamInfo info;
     info.system = {{"os", "TestOS 2"},           {"arch", "x86_64"},    {"cpu", "Test CPU"}, {"logical_cpus", "12"},
                    {"ram_bytes", "34359738368"}, {"page_size", "4096"}, {"gpu", "none"}};
-    CHECK(Timeline::system_counter_ceiling("sys.machine.mem.used MiB", info) == 32768.0);
-    CHECK(Timeline::system_counter_ceiling("sys.machine.cpu %", info) == 1200.0);
+    EXPECT_EQ(Timeline::system_counter_ceiling("sys.machine.mem.used MiB", info), 32768.0);
+    EXPECT_EQ(Timeline::system_counter_ceiling("sys.machine.cpu %", info), 1200.0);
     // Process metrics keep their own scale (a busy thread must not look flat against all cores).
-    CHECK(Timeline::system_counter_ceiling("sys.cpu %", info) == 0);
-    CHECK(Timeline::system_counter_ceiling("sys.mem.working_set MiB", info) == 0);
-    CHECK(Timeline::system_summary(info) == "TestOS 2, x86_64\nTest CPU, 12 logical CPUs\n32.0 GiB RAM\ngpu: none");
+    EXPECT_EQ(Timeline::system_counter_ceiling("sys.cpu %", info), 0);
+    EXPECT_EQ(Timeline::system_counter_ceiling("sys.mem.working_set MiB", info), 0);
+    EXPECT_EQ(Timeline::system_summary(info), "TestOS 2, x86_64\nTest CPU, 12 logical CPUs\n32.0 GiB RAM\ngpu: none");
     // A value that is not a number counts as absent (PROTOCOL 4).
     info.system = {{"ram_bytes", "lots"}, {"logical_cpus", "-1"}};
-    CHECK(Timeline::system_counter_ceiling("sys.machine.mem.used MiB", info) == 0);
-    CHECK(Timeline::system_counter_ceiling("sys.machine.cpu %", info) == 0);
+    EXPECT_EQ(Timeline::system_counter_ceiling("sys.machine.mem.used MiB", info), 0);
+    EXPECT_EQ(Timeline::system_counter_ceiling("sys.machine.cpu %", info), 0);
 }
 
-TEST_CASE("statistics data version follows process time offsets") {
+// statistics data version follows process time offsets
+TEST(Viewer, StatisticsDataVersionFollowsProcessTimeOffsets) {
     Loaded L;
     SynthOptions so;
     so.zones = 5000;
     so.streams = 2;
     load_synth(L, so);
     const uint64_t v0 = stats_data_version(L.m);
-    CHECK(stats_data_version(L.m) == v0);
+    EXPECT_EQ(stats_data_version(L.m), v0);
     L.m.set_user_offset(0, 3600000000000ll);
-    CHECK(stats_data_version(L.m) != v0);
+    EXPECT_NE(stats_data_version(L.m), v0);
     L.m.set_user_offset(0, 0);
-    CHECK(stats_data_version(L.m) == v0);
+    EXPECT_EQ(stats_data_version(L.m), v0);
     StatsJob job;
     StatsJob::Params params;
     params.t0 = L.m.timeline_first();
     params.t1 = L.m.timeline_last();
     job.start(L.m, params);
-    CHECK(job.data_version() == v0);
+    EXPECT_EQ(job.data_version(), v0);
 }
 
-TEST_CASE("settings file: format, parse, malformed lines, unknown keys") {
+// settings file: format, parse, malformed lines, unknown keys
+TEST(Viewer, SettingsFileFormatParseMalformedLinesUnknownKeys) {
     TimelineSettings s;
     s.flow_labels = true;
     s.hide_idle_tracks = false;
@@ -1147,31 +1181,32 @@ TEST_CASE("settings file: format, parse, malformed lines, unknown keys") {
     s.ingest_budget_ms = 12.5f;
     s.memory_budget_mib = 2048.5f;
     TimelineSettings r;
-    CHECK(parse_prefs(format_prefs(s), r) == 21);  // every field
-    CHECK(r == s);
-    CHECK(format_prefs(s).find("remote_hosts=ssh://op@line3,ssh://cell-7\n") != std::string::npos);
-    CHECK(format_prefs(s).find("pinned=counter:sys.cpu,thread:a%2Cb,fibers:100%25,counter:%20queue%20depth%20,"
-                               "thread:tab%09here,") != std::string::npos);
-    CHECK(format_prefs(s).find("pinned_counters") == std::string::npos);  // (read only)
+    EXPECT_EQ(parse_prefs(format_prefs(s), r), 21);  // every field
+    EXPECT_EQ(r, s);
+    EXPECT_NE(format_prefs(s).find("remote_hosts=ssh://op@line3,ssh://cell-7\n"), std::string::npos);
+    EXPECT_NE(format_prefs(s).find("pinned=counter:sys.cpu,thread:a%2Cb,fibers:100%25,counter:%20queue%20depth%20,"
+                                   "thread:tab%09here,"),
+              std::string::npos);
+    EXPECT_EQ(format_prefs(s).find("pinned_counters"), std::string::npos);  // (read only)
     // Lists: empty value = empty list; empty names and duplicates dropped; a bad escape keeps the list as it was.
     TimelineSettings l;
-    CHECK(parse_prefs("pinned=x,,y,x,%41\nhidden_counters=", l) == 2);
-    CHECK(l.pinned == std::vector<std::string>{"x", "y", "A"});
-    CHECK(l.hidden_counters.empty());
-    CHECK(parse_prefs("pinned=a%4\nhidden_counters=b%zz", l) == 0);
-    CHECK(l.pinned == std::vector<std::string>{"x", "y", "A"});
+    EXPECT_EQ(parse_prefs("pinned=x,,y,x,%41\nhidden_counters=", l), 2);
+    EXPECT_EQ(l.pinned, (std::vector<std::string>{"x", "y", "A"}));
+    EXPECT_TRUE(l.hidden_counters.empty());
+    EXPECT_EQ(parse_prefs("pinned=a%4\nhidden_counters=b%zz", l), 0);
+    EXPECT_EQ(l.pinned, (std::vector<std::string>{"x", "y", "A"}));
     // The older key of counter plots pinned in all processes: taken over into "pinned", after what it holds.
     TimelineSettings o;
     o.pinned = {"thread:main", "counter:queue"};
-    CHECK(parse_prefs("pinned_counters=load,queue,%41", o) == 1);
-    CHECK(o.pinned == std::vector<std::string>{"thread:main", "counter:queue", "counter:load", "counter:A"});
+    EXPECT_EQ(parse_prefs("pinned_counters=load,queue,%41", o), 1);
+    EXPECT_EQ(o.pinned, (std::vector<std::string>{"thread:main", "counter:queue", "counter:load", "counter:A"}));
     // Pin texts: kind and name (a name may hold ':'); anything else is not a pin.
     Timeline::PinKind kind = Timeline::PinKind::Counter;
     std::string name;
-    CHECK(Timeline::parse_pin_text("fibers:ns::run(#)", kind, name));
-    CHECK((kind == Timeline::PinKind::Fibers && name == "ns::run(#)"));
-    CHECK(Timeline::pin_text(Timeline::PinKind::Thread, "main") == "thread:main");
-    for (const char* bad : {"thread:", "main", "zone:x", ""}) CHECK(!Timeline::parse_pin_text(bad, kind, name));
+    EXPECT_TRUE(Timeline::parse_pin_text("fibers:ns::run(#)", kind, name));
+    EXPECT_TRUE((kind == Timeline::PinKind::Fibers && name == "ns::run(#)"));
+    EXPECT_EQ(Timeline::pin_text(Timeline::PinKind::Thread, "main"), "thread:main");
+    for (const char* bad : {"thread:", "main", "zone:x", ""}) EXPECT_FALSE(Timeline::parse_pin_text(bad, kind, name));
 
     // CRLF, blanks, comments, spaces around '=': read. Malformed values keep the default; numbers are clamped.
     TimelineSettings d;
@@ -1187,31 +1222,32 @@ TEST_CASE("settings file: format, parse, malformed lines, unknown keys") {
         "no equals sign\n"
         "future_key=42\n",
         d, &unknown);
-    CHECK(n == 3);
-    CHECK(d.flow_labels);
-    CHECK(d.animate_highlights == TimelineSettings{}.animate_highlights);
-    CHECK(d.time_axis == TimeAxis::Relative);
-    CHECK(d.max_depth_shown == 0);
-    CHECK(d.max_flows_in_view == 1000000);
-    CHECK(d.lod_px == TimelineSettings{}.lod_px);
-    CHECK(d.fiber_group_auto_open == 2);
-    CHECK(unknown == "future_key=42\n");
+    EXPECT_EQ(n, 3);
+    EXPECT_TRUE(d.flow_labels);
+    EXPECT_EQ(d.animate_highlights, TimelineSettings{}.animate_highlights);
+    EXPECT_EQ(d.time_axis, TimeAxis::Relative);
+    EXPECT_EQ(d.max_depth_shown, 0);
+    EXPECT_EQ(d.max_flows_in_view, 1000000);
+    EXPECT_EQ(d.lod_px, TimelineSettings{}.lod_px);
+    EXPECT_EQ(d.fiber_group_auto_open, 2);
+    EXPECT_EQ(unknown, "future_key=42\n");
     TimelineSettings big;
-    CHECK(parse_prefs("merge_zones_below_px=100", big) == 1);
-    CHECK(big.lod_px == 6.0f);
+    EXPECT_EQ(parse_prefs("merge_zones_below_px=100", big), 1);
+    EXPECT_EQ(big.lod_px, 6.0f);
     // The budgets: clamped as the command line's; a non-finite value keeps the default.
     TimelineSettings b;
-    CHECK(parse_prefs("ingest_budget_ms=0\nmemory_budget_mib=-5", b) == 2);
-    CHECK(b.ingest_budget_ms == 0.5f);
-    CHECK(b.memory_budget_mib == 0.0f);
-    CHECK(parse_prefs("ingest_budget_ms=1e9\nmemory_budget_mib=1e30", b) == 2);
-    CHECK(b.ingest_budget_ms == 100.0f);
-    CHECK(b.memory_budget_mib == float(SIZE_MAX >> 20));
-    CHECK(parse_prefs("ingest_budget_ms=inf\nmemory_budget_mib=nan", b) == 0);
-    CHECK(b.memory_budget_mib == float(SIZE_MAX >> 20));
+    EXPECT_EQ(parse_prefs("ingest_budget_ms=0\nmemory_budget_mib=-5", b), 2);
+    EXPECT_EQ(b.ingest_budget_ms, 0.5f);
+    EXPECT_EQ(b.memory_budget_mib, 0.0f);
+    EXPECT_EQ(parse_prefs("ingest_budget_ms=1e9\nmemory_budget_mib=1e30", b), 2);
+    EXPECT_EQ(b.ingest_budget_ms, 100.0f);
+    EXPECT_EQ(b.memory_budget_mib, float(SIZE_MAX >> 20));
+    EXPECT_EQ(parse_prefs("ingest_budget_ms=inf\nmemory_budget_mib=nan", b), 0);
+    EXPECT_EQ(b.memory_budget_mib, float(SIZE_MAX >> 20));
 }
 
-TEST_CASE("settings file: saves what the user changes, not the command line's values; keeps unknown keys") {
+// settings file: saves what the user changes, not the command line's values; keeps unknown keys
+TEST(Viewer, SettingsFileSavesWhatTheUserChangesNotTheCommandLinesValuesKeepsUnknownKeys) {
     namespace fs = std::filesystem;
     const fs::path dir = fs::temp_directory_path() / ("svkt_viewer_prefs_" + std::to_string(current_pid()));
     std::error_code ec;
@@ -1225,35 +1261,35 @@ TEST_CASE("settings file: saves what the user changes, not the command line's va
         // No file: the defaults; nothing written until something changes.
         PrefsFile p(path);
         TimelineSettings s;
-        CHECK(p.load(s));
-        CHECK(s == TimelineSettings{});
+        EXPECT_TRUE(p.load(s));
+        EXPECT_EQ(s, TimelineSettings{});
         p.start(s);
         p.update(s, 5000000000ull);
         p.flush();
-        CHECK_FALSE(fs::exists(path));
+        EXPECT_FALSE(fs::exists(path));
         // A change is written (at most once a second; flush writes the rest).
         s.flow_labels = true;
         p.update(s, 6000000000ull);
-        CHECK(fs::exists(path));
-        CHECK(p.take_error().empty());
+        EXPECT_TRUE(fs::exists(path));
+        EXPECT_TRUE(p.take_error().empty());
         s.lod_px = 4.0f;
         p.update(s, 6100000000ull);
         TimelineSettings f;
         parse_prefs(read_all(), f);
-        CHECK(f.flow_labels);
-        CHECK(f.lod_px == TimelineSettings{}.lod_px);  // not yet
+        EXPECT_TRUE(f.flow_labels);
+        EXPECT_EQ(f.lod_px, TimelineSettings{}.lod_px);  // not yet
         p.flush();
         parse_prefs(read_all(), f);
-        CHECK(f.lod_px == 4.0f);
+        EXPECT_EQ(f.lod_px, 4.0f);
     }
     {
         std::ofstream(path, std::ios::binary | std::ios::app) << "future_key=42\n";
         // Next run: loaded; a command-line override (max depth 3) is not saved, a change in the UI is.
         PrefsFile p(path);
         TimelineSettings s;
-        CHECK(p.load(s));
-        CHECK(s.flow_labels);
-        CHECK(s.lod_px == 4.0f);
+        EXPECT_TRUE(p.load(s));
+        EXPECT_TRUE(s.flow_labels);
+        EXPECT_EQ(s.lod_px, 4.0f);
         s.max_depth_shown = 3;  // --max-depth 3
         p.start(s);
         s.animate_highlights = false;
@@ -1262,17 +1298,17 @@ TEST_CASE("settings file: saves what the user changes, not the command line's va
         TimelineSettings f;
         std::string unknown;
         parse_prefs(read_all(), f, &unknown);
-        CHECK(f.flow_labels);
-        CHECK_FALSE(f.animate_highlights);
-        CHECK(f.max_depth_shown == 0);
-        CHECK(unknown == "future_key=42\n");
+        EXPECT_TRUE(f.flow_labels);
+        EXPECT_FALSE(f.animate_highlights);
+        EXPECT_EQ(f.max_depth_shown, 0);
+        EXPECT_EQ(unknown, "future_key=42\n");
         // Changed in the UI after all: saved.
         s.max_depth_shown = 5;
         p.update(s, 3000000000ull);
         parse_prefs(read_all(), f);
-        CHECK(f.max_depth_shown == 5);
+        EXPECT_EQ(f.max_depth_shown, 5);
     }
-    for (const auto& e : fs::directory_iterator(path.parent_path())) CHECK(e.path().extension() != ".tmp");
+    for (const auto& e : fs::directory_iterator(path.parent_path())) EXPECT_NE(e.path().extension(), ".tmp");
     fs::remove_all(dir, ec);
 }
 
@@ -1308,40 +1344,42 @@ struct PrefsDir {
 
 }  // namespace
 
-TEST_CASE("settings file: command-line values set before load() are not saved (no file, a file without the key)") {
+// settings file: command-line values set before load() are not saved (no file, a file without the key)
+TEST(Viewer, SettingsFileCommandLineValuesSetBeforeLoadAreNotSavedNoFileAFileWithoutTheKey) {
     // The App sets the budgets of --memory-budget-mb / --ingest-budget-ms before main reads the file.
     for (const bool file : {false, true}) {
-        CAPTURE(file);
+        SCOPED_TRACE(::testing::Message() << "file = " << file);
         PrefsDir d("cli");
         if (file) d.put("flow_names=1\n");  // (an older file: no budget keys)
         PrefsFile p(d.path);
         TimelineSettings s;
         s.memory_budget_mib = 256;
         s.ingest_budget_ms = 20;
-        CHECK(p.load(s));
-        CHECK(s.memory_budget_mib == 256);  // (the run keeps them)
-        CHECK(s.flow_labels == file);
+        EXPECT_TRUE(p.load(s));
+        EXPECT_EQ(s.memory_budget_mib, 256);  // (the run keeps them)
+        EXPECT_EQ(s.flow_labels, file);
         p.start(s);
         s.hide_idle_tracks = !s.hide_idle_tracks;  // any change
         p.update(s, 5000000000ull);
         p.flush();
         TimelineSettings f;
         parse_prefs(d.text(), f);
-        CHECK(f.memory_budget_mib == TimelineSettings{}.memory_budget_mib);
-        CHECK(f.ingest_budget_ms == TimelineSettings{}.ingest_budget_ms);
-        CHECK(f.hide_idle_tracks == s.hide_idle_tracks);
-        CHECK(f.flow_labels == file);
+        EXPECT_EQ(f.memory_budget_mib, TimelineSettings{}.memory_budget_mib);
+        EXPECT_EQ(f.ingest_budget_ms, TimelineSettings{}.ingest_budget_ms);
+        EXPECT_EQ(f.hide_idle_tracks, s.hide_idle_tracks);
+        EXPECT_EQ(f.flow_labels, file);
         // Changed in the UI: saved.
         s.memory_budget_mib = 512;
         p.update(s, 7000000000ull);
         p.flush();
         parse_prefs(d.text(), f);
-        CHECK(f.memory_budget_mib == 512);
-        CHECK(f.ingest_budget_ms == TimelineSettings{}.ingest_budget_ms);
+        EXPECT_EQ(f.memory_budget_mib, 512);
+        EXPECT_EQ(f.ingest_budget_ms, TimelineSettings{}.ingest_budget_ms);
     }
 }
 
-TEST_CASE("settings file: one that cannot be read whole is never rewritten") {
+// settings file: one that cannot be read whole is never rewritten
+TEST(Viewer, SettingsFileOneThatCannotBeReadWholeIsNeverRewritten) {
     PrefsDir d("unreadable");
     // Longer than kMaxBytes: a key before the cut, then a key and an unknown key after it.
     std::string big = "max_depth_shown=7\n";
@@ -1351,18 +1389,18 @@ TEST_CASE("settings file: one that cannot be read whole is never rewritten") {
     {
         PrefsFile p(d.path);
         TimelineSettings s;
-        CHECK_FALSE(p.load(s));
-        CHECK(s == TimelineSettings{});  // the defaults
+        EXPECT_FALSE(p.load(s));
+        EXPECT_EQ(s, TimelineSettings{});  // the defaults
         p.start(s);
         s.animate_highlights = !s.animate_highlights;
         p.update(s, 5000000000ull);
-        CHECK(p.take_error().find("not saved") != std::string::npos);  // said once
+        EXPECT_NE(p.take_error().find("not saved"), std::string::npos);  // said once
         s.lod_px = 4.0f;
         p.update(s, 7000000000ull);
         p.flush();
-        CHECK(p.take_error().empty());
-        CHECK(d.text() == big);
-        CHECK(d.no_tmp());
+        EXPECT_TRUE(p.take_error().empty());
+        EXPECT_EQ(d.text(), big);
+        EXPECT_TRUE(d.no_tmp());
     }
     // A directory in its place: not read, and no temporary file is written next to it.
     std::filesystem::remove(d.path);
@@ -1370,23 +1408,24 @@ TEST_CASE("settings file: one that cannot be read whole is never rewritten") {
     {
         PrefsFile p(d.path);
         TimelineSettings s;
-        CHECK_FALSE(p.load(s));
+        EXPECT_FALSE(p.load(s));
         p.start(s);
         s.flow_labels = true;
         p.update(s, 5000000000ull);
         p.flush();
-        CHECK(std::filesystem::is_directory(d.path));
-        CHECK(d.no_tmp());
+        EXPECT_TRUE(std::filesystem::is_directory(d.path));
+        EXPECT_TRUE(d.no_tmp());
     }
 }
 
-TEST_CASE("settings file: two viewers keep each other's changes") {
+// settings file: two viewers keep each other's changes
+TEST(Viewer, SettingsFileTwoViewersKeepEachOthersChanges) {
     PrefsDir d("two");
     d.put("time_axis=seconds\n");
     PrefsFile a(d.path), b(d.path);
     TimelineSettings sa, sb;
-    CHECK(a.load(sa));
-    CHECK(b.load(sb));
+    EXPECT_TRUE(a.load(sa));
+    EXPECT_TRUE(b.load(sb));
     a.start(sa);
     b.start(sb);
     // A changes the time axis and adds a remote host.
@@ -1403,18 +1442,18 @@ TEST_CASE("settings file: two viewers keep each other's changes") {
     TimelineSettings f;
     std::string unknown;
     parse_prefs(d.text(), f, &unknown);
-    CHECK(f.time_axis == TimeAxis::LocalTime);
-    CHECK(f.remote_hosts == std::vector<std::string>{"ssh://cell-7"});
-    CHECK(f.hide_idle_tracks == sb.hide_idle_tracks);
-    CHECK(unknown == "future_key=42\n");
+    EXPECT_EQ(f.time_axis, TimeAxis::LocalTime);
+    EXPECT_EQ(f.remote_hosts, std::vector<std::string>{"ssh://cell-7"});
+    EXPECT_EQ(f.hide_idle_tracks, sb.hide_idle_tracks);
+    EXPECT_EQ(unknown, "future_key=42\n");
     // A changes its own key again: B's change stays.
     sa.time_axis = TimeAxis::Utc;
     a.update(sa, 7000000000ull);
     a.flush();
     parse_prefs(d.text(), f);
-    CHECK(f.time_axis == TimeAxis::Utc);
-    CHECK(f.hide_idle_tracks == sb.hide_idle_tracks);
-    CHECK(d.no_tmp());
+    EXPECT_EQ(f.time_axis, TimeAxis::Utc);
+    EXPECT_EQ(f.hide_idle_tracks, sb.hide_idle_tracks);
+    EXPECT_TRUE(d.no_tmp());
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1482,111 +1521,116 @@ std::vector<SeverityItem> walk(const TraceModel& m, bool forward, svkt::proto::S
 
 }  // namespace
 
-TEST_CASE("severity: next / previous problem visits every item once, in order, also at shared times") {
+// severity: next / previous problem visits every item once, in order, also at shared times
+TEST(Viewer, SeverityNextPreviousProblemVisitsEveryItemOnceInOrderAlsoAtSharedTimes) {
     namespace P = svkt::proto;
     ProblemTrace pt;
     const TraceModel& m = pt.m;
-    REQUIRE(m.total_warnings() == 4);
-    REQUIRE(m.total_errors() == 4);
+    ASSERT_EQ(m.total_warnings(), 4);
+    ASSERT_EQ(m.total_errors(), 4);
     const auto fwd = walk(m, true, P::Severity::Warning);
-    REQUIRE(fwd.size() == 8);
+    ASSERT_EQ(fwd.size(), 8);
     for (size_t i = 1; i < fwd.size(); ++i) {
-        CHECK(fwd[i - 1].t_timeline <= fwd[i].t_timeline);
-        if (fwd[i - 1].t_timeline == fwd[i].t_timeline) CHECK(fwd[i - 1].track <= fwd[i].track);
+        EXPECT_LE(fwd[i - 1].t_timeline, fwd[i].t_timeline);
+        if (fwd[i - 1].t_timeline == fwd[i].t_timeline) {
+            EXPECT_LE(fwd[i - 1].track, fwd[i].track);
+        }
     }
     // The three items at 1000 (A and B on main, D on worker), then the instant and the message at 3000.
-    CHECK(fwd[0].t_local == 1000);
-    CHECK(fwd[1].t_local == 1000);
-    CHECK(fwd[2].t_local == 1000);
-    CHECK(fwd[2].track == pt.worker);
-    CHECK(fwd[3].kind == ItemKind::Instant);
-    CHECK(fwd[4].kind == ItemKind::Message);
-    CHECK(fwd[5].kind == ItemKind::Zone);
-    CHECK(fwd[6].kind == ItemKind::Counter);
-    CHECK(fwd[7].kind == ItemKind::Frame);
+    EXPECT_EQ(fwd[0].t_local, 1000);
+    EXPECT_EQ(fwd[1].t_local, 1000);
+    EXPECT_EQ(fwd[2].t_local, 1000);
+    EXPECT_EQ(fwd[2].track, pt.worker);
+    EXPECT_EQ(fwd[3].kind, ItemKind::Instant);
+    EXPECT_EQ(fwd[4].kind, ItemKind::Message);
+    EXPECT_EQ(fwd[5].kind, ItemKind::Zone);
+    EXPECT_EQ(fwd[6].kind, ItemKind::Counter);
+    EXPECT_EQ(fwd[7].kind, ItemKind::Frame);
     // Backward: the same items in reverse.
     auto bwd = walk(m, false, P::Severity::Warning);
     std::reverse(bwd.begin(), bwd.end());
-    REQUIRE(bwd.size() == fwd.size());
+    ASSERT_EQ(bwd.size(), fwd.size());
     for (size_t i = 0; i < fwd.size(); ++i) {
-        CAPTURE(i);
-        CHECK(bwd[i].kind == fwd[i].kind);
-        CHECK(bwd[i].track == fwd[i].track);
-        CHECK(bwd[i].t_timeline == fwd[i].t_timeline);
-        CHECK(bwd[i].zone == fwd[i].zone);
+        SCOPED_TRACE(::testing::Message() << "i = " << i);
+        EXPECT_EQ(bwd[i].kind, fwd[i].kind);
+        EXPECT_EQ(bwd[i].track, fwd[i].track);
+        EXPECT_EQ(bwd[i].t_timeline, fwd[i].t_timeline);
+        EXPECT_EQ(bwd[i].zone, fwd[i].zone);
     }
     // Errors only; one track only.
     const auto errors = walk(m, true, P::Severity::Error);
-    CHECK(errors.size() == 4);
-    for (const SeverityItem& it : errors) CHECK(it.severity == P::Severity::Error);
+    EXPECT_EQ(errors.size(), 4);
+    for (const SeverityItem& it : errors) EXPECT_EQ(it.severity, P::Severity::Error);
     const auto on_worker = walk(m, true, P::Severity::Warning, pt.worker);
-    CHECK(on_worker.size() == 4);
-    for (const SeverityItem& it : on_worker) CHECK(it.track == pt.worker);
+    EXPECT_EQ(on_worker.size(), 4);
+    for (const SeverityItem& it : on_worker) EXPECT_EQ(it.track, pt.worker);
     // From a zone that is no problem (C at 6000): the next one is E, the previous one the message.
     const SeverityItem c = severity_item_of(m, ZoneRef{pt.main, 0, 6000});
-    REQUIRE(c.valid());
-    CHECK(c.severity == P::Severity::Info);
-    CHECK(step_severity(m, c, true, P::Severity::Warning).t_local == 8000);
-    CHECK(step_severity(m, c, false, P::Severity::Warning).kind == ItemKind::Message);
+    ASSERT_TRUE(c.valid());
+    EXPECT_EQ(c.severity, P::Severity::Info);
+    EXPECT_EQ(step_severity(m, c, true, P::Severity::Warning).t_local, 8000);
+    EXPECT_EQ(step_severity(m, c, false, P::Severity::Warning).kind, ItemKind::Message);
     // A time cursor counts the items at that very time.
     const int64_t t3000 = m.stream(0).to_timeline(3000);
-    CHECK(step_severity(m, severity_time_cursor(t3000), true, P::Severity::Warning).kind == ItemKind::Instant);
-    CHECK(step_severity(m, severity_time_cursor(t3000), false, P::Severity::Warning).kind == ItemKind::Message);
+    EXPECT_EQ(step_severity(m, severity_time_cursor(t3000), true, P::Severity::Warning).kind, ItemKind::Instant);
+    EXPECT_EQ(step_severity(m, severity_time_cursor(t3000), false, P::Severity::Warning).kind, ItemKind::Message);
 }
 
-TEST_CASE("severity: Timeline::goto_problem selects zones, keeps other items current, counts problems") {
+// severity: Timeline::goto_problem selects zones, keeps other items current, counts problems
+TEST(Viewer, SeverityTimelineGotoProblemSelectsZonesKeepsOtherItemsCurrentCountsProblems) {
     namespace P = svkt::proto;
     ProblemTrace pt;
     TraceModel& m = pt.m;
     Timeline tl(m);
     tl.set_view(m.stream(0).to_timeline(0), 10.0);  // (the view's start: where the first search begins)
-    CHECK(tl.problem_counts().warnings == 4);
-    CHECK(tl.problem_counts().errors == 4);
-    CHECK(tl.problem_counts(0).total() == 8);
-    CHECK(tl.problem_counts(5).total() == 0);
+    EXPECT_EQ(tl.problem_counts().warnings, 4);
+    EXPECT_EQ(tl.problem_counts().errors, 4);
+    EXPECT_EQ(tl.problem_counts(0).total(), 8);
+    EXPECT_EQ(tl.problem_counts(5).total(), 0);
     // Zones are selected.
-    REQUIRE(tl.goto_problem(true));
-    CHECK(tl.selected().valid());
-    CHECK(tl.selected().track == pt.main);
-    CHECK(tl.current_problem().kind == ItemKind::Zone);
-    REQUIRE(tl.goto_problem(true));
-    REQUIRE(tl.goto_problem(true));
-    CHECK(tl.selected() == ZoneRef{pt.worker, 0, 1000});
+    ASSERT_TRUE(tl.goto_problem(true));
+    EXPECT_TRUE(tl.selected().valid());
+    EXPECT_EQ(tl.selected().track, pt.main);
+    EXPECT_EQ(tl.current_problem().kind, ItemKind::Zone);
+    ASSERT_TRUE(tl.goto_problem(true));
+    ASSERT_TRUE(tl.goto_problem(true));
+    EXPECT_EQ(tl.selected(), (ZoneRef{pt.worker, 0, 1000}));
     // Another kind: no zone selected, the item is current.
-    REQUIRE(tl.goto_problem(true));
-    CHECK_FALSE(tl.selected().valid());
-    CHECK(tl.current_problem().kind == ItemKind::Instant);
-    REQUIRE(tl.goto_problem(true));
-    CHECK(tl.current_problem().kind == ItemKind::Message);
+    ASSERT_TRUE(tl.goto_problem(true));
+    EXPECT_FALSE(tl.selected().valid());
+    EXPECT_EQ(tl.current_problem().kind, ItemKind::Instant);
+    ASSERT_TRUE(tl.goto_problem(true));
+    EXPECT_EQ(tl.current_problem().kind, ItemKind::Message);
     // Errors only: from the message to E, then the frame, then nothing more (the current item stays).
     tl.settings.problems_errors_only = true;
-    REQUIRE(tl.goto_problem(true));
-    CHECK(tl.selected() == ZoneRef{pt.worker, 0, 8000});
-    REQUIRE(tl.goto_problem(true));
-    CHECK(tl.current_problem().kind == ItemKind::Frame);
-    CHECK_FALSE(tl.goto_problem(true));
-    CHECK(tl.current_problem().kind == ItemKind::Frame);
+    ASSERT_TRUE(tl.goto_problem(true));
+    EXPECT_EQ(tl.selected(), (ZoneRef{pt.worker, 0, 8000}));
+    ASSERT_TRUE(tl.goto_problem(true));
+    EXPECT_EQ(tl.current_problem().kind, ItemKind::Frame);
+    EXPECT_FALSE(tl.goto_problem(true));
+    EXPECT_EQ(tl.current_problem().kind, ItemKind::Frame);
     // This track only (the frame's: worker): back to E, then D, skipping main's message and zones.
     tl.settings.problems_errors_only = false;
     tl.settings.problems_this_track = true;
-    REQUIRE(tl.goto_problem(false));
-    CHECK(tl.current_problem().kind == ItemKind::Counter);
-    REQUIRE(tl.goto_problem(false));
-    CHECK(tl.selected() == ZoneRef{pt.worker, 0, 8000});
-    REQUIRE(tl.goto_problem(false));
-    CHECK(tl.selected() == ZoneRef{pt.worker, 0, 1000});
-    CHECK_FALSE(tl.goto_problem(false));
+    ASSERT_TRUE(tl.goto_problem(false));
+    EXPECT_EQ(tl.current_problem().kind, ItemKind::Counter);
+    ASSERT_TRUE(tl.goto_problem(false));
+    EXPECT_EQ(tl.selected(), (ZoneRef{pt.worker, 0, 8000}));
+    ASSERT_TRUE(tl.goto_problem(false));
+    EXPECT_EQ(tl.selected(), (ZoneRef{pt.worker, 0, 1000}));
+    EXPECT_FALSE(tl.goto_problem(false));
     // A zone selected some other way is the starting point; clearing the selection forgets the problem item.
     tl.settings.problems_this_track = false;
     tl.select(ZoneRef{pt.main, 0, 6000}, false);
-    CHECK_FALSE(tl.current_problem().valid());
-    REQUIRE(tl.goto_problem(true));
-    CHECK(tl.selected() == ZoneRef{pt.worker, 0, 8000});
+    EXPECT_FALSE(tl.current_problem().valid());
+    ASSERT_TRUE(tl.goto_problem(true));
+    EXPECT_EQ(tl.selected(), (ZoneRef{pt.worker, 0, 8000}));
     tl.clear_selection();
-    CHECK_FALSE(tl.current_problem().valid());
+    EXPECT_FALSE(tl.current_problem().valid());
 }
 
-TEST_CASE("severity: find job and message index filter by severity") {
+// severity: find job and message index filter by severity
+TEST(Viewer, SeverityFindJobAndMessageIndexFilterBySeverity) {
     namespace P = svkt::proto;
     ProblemTrace pt;
     FindJob fj;
@@ -1596,20 +1640,20 @@ TEST_CASE("severity: find job and message index filter by severity") {
         }
     };
     run("", P::Severity::Info);  // nothing asked
-    CHECK_FALSE(fj.active());
-    CHECK(fj.total_matches() == 0);
+    EXPECT_FALSE(fj.active());
+    EXPECT_EQ(fj.total_matches(), 0);
     run("", P::Severity::Warning);  // the severity filter alone: every such zone
-    CHECK(fj.active());
-    CHECK(fj.total_matches() == 4);
-    for (const FindHit& h : fj.hits()) CHECK(is_problem(h.severity));
+    EXPECT_TRUE(fj.active());
+    EXPECT_EQ(fj.total_matches(), 4);
+    for (const FindHit& h : fj.hits()) EXPECT_TRUE(is_problem(h.severity));
     run("", P::Severity::Error);
-    CHECK(fj.total_matches() == 2);
+    EXPECT_EQ(fj.total_matches(), 2);
     run("work", P::Severity::Info);  // all five zones are named "work"
-    CHECK(fj.total_matches() == 5);
+    EXPECT_EQ(fj.total_matches(), 5);
     run("work", P::Severity::Error);
-    CHECK(fj.total_matches() == 2);
+    EXPECT_EQ(fj.total_matches(), 2);
     run("nothing", P::Severity::Warning);
-    CHECK(fj.total_matches() == 0);
+    EXPECT_EQ(fj.total_matches(), 0);
 
     MessageIndex mi;
     auto rows = [&](P::Severity min) {
@@ -1620,23 +1664,24 @@ TEST_CASE("severity: find job and message index filter by severity") {
         }
         return mi.rows().size();
     };
-    CHECK(rows(P::Severity::Info) == 2);
-    CHECK(rows(P::Severity::Warning) == 1);
-    CHECK(rows(P::Severity::Error) == 1);
-    CHECK(rows(P::Severity::Info) == 2);
+    EXPECT_EQ(rows(P::Severity::Info), 2);
+    EXPECT_EQ(rows(P::Severity::Warning), 1);
+    EXPECT_EQ(rows(P::Severity::Error), 1);
+    EXPECT_EQ(rows(P::Severity::Info), 2);
 }
 
-TEST_CASE("severity: synthetic data has deterministic warnings and errors of every kind") {
+// severity: synthetic data has deterministic warnings and errors of every kind
+TEST(Viewer, SeveritySyntheticDataHasDeterministicWarningsAndErrorsOfEveryKind) {
     namespace P = svkt::proto;
     SynthOptions so;
     so.zones = 120000;
     Loaded a, b;
     load_synth(a, so);
     load_synth(b, so);
-    CHECK(a.m.total_warnings() > 0);
-    CHECK(a.m.total_errors() > 0);
-    CHECK(a.m.total_warnings() == b.m.total_warnings());  // deterministic
-    CHECK(a.m.total_errors() == b.m.total_errors());
+    EXPECT_GT(a.m.total_warnings(), 0);
+    EXPECT_GT(a.m.total_errors(), 0);
+    EXPECT_EQ(a.m.total_warnings(), b.m.total_warnings());  // deterministic
+    EXPECT_EQ(a.m.total_errors(), b.m.total_errors());
     // Every kind the generator marks.
     std::set<int> kinds;
     for (const SeverityItem& it : a.m.severity_items(kTimeMin, kTimeMax, P::Severity::Warning, kNone, 1000000))
@@ -1646,40 +1691,41 @@ TEST_CASE("severity: synthetic data has deterministic warnings and errors of eve
           std::pair(ItemKind::Instant, P::Severity::Warning), std::pair(ItemKind::Message, P::Severity::Warning),
           std::pair(ItemKind::Message, P::Severity::Error), std::pair(ItemKind::Counter, P::Severity::Warning),
           std::pair(ItemKind::Frame, P::Severity::Error)}) {
-        CAPTURE(int(kind));
-        CAPTURE(int(sev));
-        CHECK(kinds.count(int(kind) * 4 + int(sev)) == 1);
+        SCOPED_TRACE(::testing::Message() << "int(kind) = " << int(kind));
+        SCOPED_TRACE(::testing::Message() << "int(sev) = " << int(sev));
+        EXPECT_EQ(kinds.count(int(kind) * 4 + int(sev)), 1);
     }
     // Fibers have warnings too.
     bool fiber_warning = false;
     for (const auto& t : a.m.tracks())
         if (t->is_fiber() && t->warning_count() > 0) fiber_warning = true;
-    CHECK(fiber_warning);
+    EXPECT_TRUE(fiber_warning);
     // The warnings and errors are extra flags only: the data is otherwise the generator's usual (the same zones).
-    CHECK(a.zones == b.zones);
-    CHECK(a.m.total_zones() == a.zones + a.slices);
+    EXPECT_EQ(a.zones, b.zones);
+    EXPECT_EQ(a.m.total_zones(), a.zones + a.slices);
 }
 
-TEST_CASE("severity: overview columns and cluster scans find every problem") {
+// severity: overview columns and cluster scans find every problem
+TEST(Viewer, SeverityOverviewColumnsAndClusterScansFindEveryProblem) {
     namespace P = svkt::proto;
     ProblemTrace pt;
     const TraceModel& m = pt.m;
     // 10 columns over local [0, 9999]: 1000 ns each (at a timeline time near 1.7e18: the widths must be exact there).
     const int64_t o = m.stream(0).to_timeline(0);
     const auto cols = severity_columns(m, o, o + 9999, 10);
-    REQUIRE(cols.size() == 10);
+    ASSERT_EQ(cols.size(), 10);
     const P::Severity I = P::Severity::Info, W = P::Severity::Warning, E = P::Severity::Error;
     const std::vector<P::Severity> expect{I, E, I, E, I, I, I, I, E, E};
-    CHECK(cols == expect);
+    EXPECT_EQ(cols, expect);
     // A single column holds the worst of all.
-    CHECK(severity_columns(m, o, o + 9999, 1) == std::vector<P::Severity>{E});
-    CHECK(severity_columns(m, o, o + 999, 4) == std::vector<P::Severity>{I, I, I, I});
+    EXPECT_EQ(severity_columns(m, o, o + 9999, 1), std::vector<P::Severity>{E});
+    EXPECT_EQ(severity_columns(m, o, o + 999, 4), (std::vector<P::Severity>{I, I, I, I}));
     // Cluster scans: the instant at 3000 is a warning; the budget bounds the scan.
     uint64_t budget = 100;
     const Track& main = m.track(pt.main);
-    CHECK(series_max_severity(main.instants(), 0, 10000, budget) == W);
-    CHECK(series_max_severity(main.instants(), 3001, 10000, budget) == I);
+    EXPECT_EQ(series_max_severity(main.instants(), 0, 10000, budget), W);
+    EXPECT_EQ(series_max_severity(main.instants(), 3001, 10000, budget), I);
     uint64_t none = 0;
-    CHECK(series_max_severity(main.instants(), 0, 10000, none) == I);
-    CHECK(series_max_severity(m.stream(0).messages(), 0, 10000, budget) == E);
+    EXPECT_EQ(series_max_severity(main.instants(), 0, 10000, none), I);
+    EXPECT_EQ(series_max_severity(m.stream(0).messages(), 0, 10000, budget), E);
 }

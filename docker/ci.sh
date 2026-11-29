@@ -103,7 +103,7 @@ fi
 
 section "ctest"
 # Parallel: every test server binds 127.0.0.1 port 0 and each process has private registry / temp dirs. The
-# wall-clock performance gates (label perf, SVKT_PERF_CHECK) are not enforced here; PERF=1 runs them below,
+# wall-clock performance gates (label perf, SVKT_PERF_EXPECT_*) are not enforced here; PERF=1 runs them below,
 # serially. Without a DISPLAY the viewer tests use xvfb-run themselves.
 env -u DISPLAY ctest --test-dir "$BUILD" --output-on-failure --timeout 600 -j"$CTEST_JOBS" -LE perf ${CTEST_ARGS:-}
 

@@ -1,8 +1,7 @@
 // Coroutine support (DESIGN 1.8, include/svkt/coro.hpp): TracedPromise with a thread-hopping
 // scheduler (resumption on other threads, symmetric transfer, inline resumption, await_suspend
 // returning false / throwing, frames destroyed while suspended), FiberScope, waker flows.
-#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
-#include <doctest/doctest.h>
+#include "svkt_gtest.hpp"
 
 #include <svkt/coro.hpp>
 
@@ -41,7 +40,7 @@ void ensure_init() {
         c.max_fibers = 1024;
         return svkt::init(c);
     }();
-    REQUIRE(ok);
+    SVKT_THROW_ON_FAILURE(EXPECT_TRUE(ok));
 }
 
 // ---------------------------------------------------------------------------------------
@@ -329,7 +328,8 @@ Task special_awaiters(uint64_t* fiber_track, int* sum, bool* caught) {
 
 }  // namespace
 
-TEST_CASE("traced coroutines hop threads: zones on fiber tracks, slices, waker flows") {
+// traced coroutines hop threads: zones on fiber tracks, slices, waker flows
+TEST(Coro, TracedCoroutinesHopThreadsZonesOnFiberTracksSlicesWakerFlows) {
     ensure_init();
     constexpr int kTasks = 48, kHops = 8;
     g_done = 0;
@@ -341,61 +341,61 @@ TEST_CASE("traced coroutines hop threads: zones on fiber tracks, slices, waker f
         }
         for (int i = 0; i < 2000 && g_done.load() < kTasks; ++i)
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        REQUIRE(g_done.load() == kTasks);
+        ASSERT_EQ(g_done.load(), kTasks);
     }
     // the main thread's context is its own again
-    CHECK_FALSE(svkt::detail::is_fiber_track(svkt::detail::current_track()));
+    EXPECT_FALSE(svkt::detail::is_fiber_track(svkt::detail::current_track()));
 
     File f = save_and_load("coro_hop.svkt");
-    for (const auto& e : f.errors) FAIL_CHECK(e);
-    CHECK(f.undefined_refs == 0);
+    for (const auto& e : f.errors) ADD_FAILURE() << e;
+    EXPECT_EQ(f.undefined_refs, 0);
 
     std::map<uint64_t, std::string> hopper_tracks;
     for (const auto& kv : f.tracks)
         if (kv.second.kind == static_cast<uint8_t>(proto::TrackKind::Fiber) && kv.second.name.rfind("hopper ", 0) == 0)
             hopper_tracks[kv.first] = kv.second.name;
-    CHECK(hopper_tracks.size() == kTasks);
+    EXPECT_EQ(hopper_tracks.size(), kTasks);
 
     auto hop = zones_named(f, "hop_work");
-    CHECK(hop.size() == static_cast<size_t>(kTasks * kHops));
+    EXPECT_EQ(hop.size(), static_cast<size_t>(kTasks * kHops));
     for (const Zone* z : hop) {
-        CHECK(hopper_tracks.count(z->track) == 1);
-        CHECK(z->depth == 1);  // under the lifetime zone
-        CHECK((z->flags & proto::flags::CrossContext) == 0);
+        EXPECT_EQ(hopper_tracks.count(z->track), 1);
+        EXPECT_EQ(z->depth, 1);  // under the lifetime zone
+        EXPECT_EQ((z->flags & proto::flags::CrossContext), 0);
     }
     auto span = zones_named(f, "span_zone");
-    CHECK(span.size() == static_cast<size_t>(kTasks));
+    EXPECT_EQ(span.size(), static_cast<size_t>(kTasks));
     for (const Zone* z : span) {
-        CHECK(hopper_tracks.count(z->track) == 1);
-        CHECK(z->depth == 1);
-        CHECK((z->flags & proto::flags::CrossContext) == 0);
+        EXPECT_EQ(hopper_tracks.count(z->track), 1);
+        EXPECT_EQ(z->depth, 1);
+        EXPECT_EQ((z->flags & proto::flags::CrossContext), 0);
     }
     // children: own fiber track, parent = the hopper's fiber
     auto cw = zones_named(f, "child_work");
-    CHECK(cw.size() == static_cast<size_t>(kTasks));
+    EXPECT_EQ(cw.size(), static_cast<size_t>(kTasks));
     for (const Zone* z : cw) {
-        REQUIRE(is_fiber(f, z->track));
-        CHECK(f.tracks.at(z->track).name == "task");
-        CHECK(hopper_tracks.count(f.tracks.at(z->track).parent) == 1);
-        CHECK(z->depth == 1);
+        ASSERT_TRUE(is_fiber(f, z->track));
+        EXPECT_EQ(f.tracks.at(z->track).name, "task");
+        EXPECT_EQ(hopper_tracks.count(f.tracks.at(z->track).parent), 1);
+        EXPECT_EQ(z->depth, 1);
     }
     // lifetime zones: depth 0, named after the fiber, enclosing the fiber's zones
     std::map<uint64_t, const Zone*> life;
     for (const auto& z : f.zones)
         if (hopper_tracks.count(z.track) && z.depth == 0) life[z.track] = &z;
-    CHECK(life.size() == static_cast<size_t>(kTasks));
-    for (const auto& kv : life) CHECK(f.name_of(*kv.second) == hopper_tracks[kv.first]);
+    EXPECT_EQ(life.size(), static_cast<size_t>(kTasks));
+    for (const auto& kv : life) EXPECT_EQ(f.name_of(*kv.second), hopper_tracks[kv.first]);
     for (const Zone* z : hop) {
         auto it = life.find(z->track);
-        REQUIRE(it != life.end());
-        CHECK(z->t0 >= it->second->t0);
-        CHECK(z->t1 <= it->second->t1);
+        ASSERT_NE(it, life.end());
+        EXPECT_GE(z->t0, it->second->t0);
+        EXPECT_LE(z->t1, it->second->t1);
     }
     // FiberSlices: each hopper ran on several OS threads, slices of one fiber never overlap
     std::map<uint64_t, std::set<uint64_t>> threads_of;
     std::map<uint64_t, std::vector<std::pair<uint64_t, uint64_t>>> slices_of;
     for (const auto& s : f.slices) {
-        CHECK_FALSE(is_fiber(f, s.track));
+        EXPECT_FALSE(is_fiber(f, s.track));
         threads_of[s.fiber].insert(s.track);
         slices_of[s.fiber].push_back({s.t0, s.t1});
     }
@@ -404,22 +404,22 @@ TEST_CASE("traced coroutines hop threads: zones on fiber tracks, slices, waker f
         multi += threads_of[kv.first].size() >= 2;
         auto v = slices_of[kv.first];
         std::sort(v.begin(), v.end());
-        for (size_t i = 1; i < v.size(); ++i) CHECK(v[i].first >= v[i - 1].second);
-        CHECK(v.size() >= static_cast<size_t>(kHops));
+        for (size_t i = 1; i < v.size(); ++i) EXPECT_GE(v[i].first, v[i - 1].second);
+        EXPECT_GE(v.size(), static_cast<size_t>(kHops));
     }
-    CHECK(multi >= static_cast<size_t>(kTasks) / 2);
+    EXPECT_GE(multi, static_cast<size_t>(kTasks) / 2);
     // worker zones stay on thread tracks; slices on workers nest inside them (depth 1)
     for (const Zone* z : zones_named(f, "worker_run")) {
-        CHECK_FALSE(is_fiber(f, z->track));
-        CHECK(z->depth == 0);
+        EXPECT_FALSE(is_fiber(f, z->track));
+        EXPECT_EQ(z->depth, 0);
     }
     size_t worker_slices = 0;
     for (const auto& s : f.slices)
         if (f.track_name(s.track).rfind("pool worker", 0) == 0) {
             ++worker_slices;
-            CHECK(s.depth == 1);
+            EXPECT_EQ(s.depth, 1);
         }
-    CHECK(worker_slices > 0);
+    EXPECT_GT(worker_slices, 0);
     // Flows. Every flow ends on a fiber (at an entry). Begun on a thread: the waker flows (poster -> resumed
     // fiber, one per hop of a hopper and one for its child) and the creation flows of the hoppers (main thread ->
     // first slice). Begun on a hopper's fiber: the creation flow of its child and its await flow, which has a
@@ -428,34 +428,37 @@ TEST_CASE("traced coroutines hop threads: zones on fiber tracks, slices, waker f
     size_t from_thread = 0, child_created = 0, awaited = 0;
     for (const auto& kv : chains) {
         const FlowChain& c = kv.second;
-        if (c.begin) CHECK(c.end);  // everything completed: no arrow without an end
+        if (c.begin) {
+            EXPECT_TRUE(c.end);
+        }  // everything completed: no arrow without an end
         if (!c.begin || !c.end) continue;
-        CHECK(is_fiber(f, c.end->track));
+        EXPECT_TRUE(is_fiber(f, c.end->track));
         if (!is_fiber(f, c.begin->track)) {
             ++from_thread;
-            CHECK(c.steps.empty());
+            EXPECT_TRUE(c.steps.empty());
         } else if (c.steps.empty()) {
             // child created inside the hopper
-            CHECK(hopper_tracks.count(c.begin->track) == 1);
-            CHECK(f.tracks.at(c.end->track).parent == c.begin->track);
+            EXPECT_EQ(hopper_tracks.count(c.begin->track), 1);
+            EXPECT_EQ(f.tracks.at(c.end->track).parent, c.begin->track);
             ++child_created;
         } else {
             // hopper awaits its child: co_await -> child's completion -> hopper's resumption
-            REQUIRE(c.steps.size() == 1);
-            CHECK(hopper_tracks.count(c.begin->track) == 1);
-            CHECK(c.end->track == c.begin->track);
-            CHECK(f.tracks.at(c.steps[0]->track).parent == c.begin->track);
-            CHECK(c.begin->t <= c.steps[0]->t);
-            CHECK(c.steps[0]->t <= c.end->t);
+            ASSERT_EQ(c.steps.size(), 1);
+            EXPECT_EQ(hopper_tracks.count(c.begin->track), 1);
+            EXPECT_EQ(c.end->track, c.begin->track);
+            EXPECT_EQ(f.tracks.at(c.steps[0]->track).parent, c.begin->track);
+            EXPECT_LE(c.begin->t, c.steps[0]->t);
+            EXPECT_LE(c.steps[0]->t, c.end->t);
             ++awaited;
         }
     }
-    CHECK(from_thread == static_cast<size_t>(kTasks * (kHops + 1) + kTasks + kTasks));
-    CHECK(child_created == static_cast<size_t>(kTasks));
-    CHECK(awaited == static_cast<size_t>(kTasks));
+    EXPECT_EQ(from_thread, static_cast<size_t>(kTasks * (kHops + 1) + kTasks + kTasks));
+    EXPECT_EQ(child_created, static_cast<size_t>(kTasks));
+    EXPECT_EQ(awaited, static_cast<size_t>(kTasks));
 }
 
-TEST_CASE("inline resumption, await_suspend returning false or throwing, ready and lvalue awaiters") {
+// inline resumption, await_suspend returning false or throwing, ready and lvalue awaiters
+TEST(Coro, InlineResumptionAwaitSuspendReturningFalseOrThrowingReadyAndLvalueAwaiters) {
     ensure_init();
     const uint64_t main_track = svkt::detail::current_track();
     uint64_t fiber_track = 0;
@@ -465,28 +468,29 @@ TEST_CASE("inline resumption, await_suspend returning false or throwing, ready a
     {
         Task t = special_awaiters(&fiber_track, &sum, &caught);
         t.start();
-        REQUIRE(t.get().done());
+        ASSERT_TRUE(t.get().done());
     }
-    CHECK(sum == 1 + 2 + 3 + 3 + 3);
-    CHECK(caught);
-    CHECK(svkt::detail::is_fiber_track(fiber_track));
-    for (uint64_t tr : g_observed) CHECK(tr == fiber_track);
-    CHECK(svkt::detail::current_track() == main_track);
+    EXPECT_EQ(sum, 1 + 2 + 3 + 3 + 3);
+    EXPECT_TRUE(caught);
+    EXPECT_TRUE(svkt::detail::is_fiber_track(fiber_track));
+    for (uint64_t tr : g_observed) EXPECT_EQ(tr, fiber_track);
+    EXPECT_EQ(svkt::detail::current_track(), main_track);
     {
         SVKT_ZONE("after_special");
     }
     File f = save_and_load("coro_special.svkt");
-    for (const auto& e : f.errors) FAIL_CHECK(e);
+    for (const auto& e : f.errors) ADD_FAILURE() << e;
     auto z = zones_named(f, "sa_zone");
-    REQUIRE(z.size() == 1);
-    CHECK(z[0]->track == fiber_track);
-    CHECK((z[0]->flags & proto::flags::CrossContext) == 0);
+    ASSERT_EQ(z.size(), 1);
+    EXPECT_EQ(z[0]->track, fiber_track);
+    EXPECT_EQ((z[0]->flags & proto::flags::CrossContext), 0);
     auto a = zones_named(f, "after_special");
-    REQUIRE(a.size() == 1);
-    CHECK(a[0]->track == main_track);
+    ASSERT_EQ(a.size(), 1);
+    EXPECT_EQ(a[0]->track, main_track);
 }
 
-TEST_CASE("frames destroyed while suspended, traced detached coroutines, destruction on another thread") {
+// frames destroyed while suspended, traced detached coroutines, destruction on another thread
+TEST(Coro, FramesDestroyedWhileSuspendedTracedDetachedCoroutinesDestructionOnAnotherThread) {
     ensure_init();
     const uint64_t main_track = svkt::detail::current_track();
     Event ev;
@@ -500,13 +504,13 @@ TEST_CASE("frames destroyed while suspended, traced detached coroutines, destruc
         };
         Task t = waiter(ev, &suspended_track);
         t.start();
-        CHECK(ev.waiter);
-        CHECK_FALSE(t.get().done());
-        CHECK(svkt::detail::current_track() == main_track);
+        EXPECT_TRUE(ev.waiter);
+        EXPECT_FALSE(t.get().done());
+        EXPECT_EQ(svkt::detail::current_track(), main_track);
         // destroy the suspended frame on another thread
         std::thread([tt = std::move(t)]() mutable { Task dead = std::move(tt); }).join();
     }
-    CHECK(svkt::detail::is_fiber_track(suspended_track));
+    EXPECT_TRUE(svkt::detail::is_fiber_track(suspended_track));
 
     // initial/final suspend_never: runs immediately on this thread, self-destroys at the end
     std::atomic<bool> finished{false};
@@ -519,36 +523,37 @@ TEST_CASE("frames destroyed while suspended, traced detached coroutines, destruc
             fin = true;
         };
         td(pool, finished);
-        CHECK(svkt::detail::current_track() == main_track);
+        EXPECT_EQ(svkt::detail::current_track(), main_track);
         for (int i = 0; i < 1000 && !finished; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(2));
-        REQUIRE(finished.load());
+        ASSERT_TRUE(finished.load());
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     File f = save_and_load("coro_destroy.svkt");
-    for (const auto& e : f.errors) FAIL_CHECK(e);
-    CHECK(zones_named(f, "never_reached").empty());
+    for (const auto& e : f.errors) ADD_FAILURE() << e;
+    EXPECT_TRUE(zones_named(f, "never_reached").empty());
     auto bw = zones_named(f, "before_wait");
-    REQUIRE(bw.size() == 1);
-    CHECK(bw[0]->track == suspended_track);
-    CHECK(f.track_end.count(suspended_track) == 1);  // fiber ended with its frame
+    ASSERT_EQ(bw.size(), 1);
+    EXPECT_EQ(bw[0]->track, suspended_track);
+    EXPECT_EQ(f.track_end.count(suspended_track), 1);  // fiber ended with its frame
     auto first = zones_named(f, "td_first");
     auto second = zones_named(f, "td_second");
-    REQUIRE(first.size() == 1);
-    REQUIRE(second.size() == 1);
-    CHECK(first[0]->track == second[0]->track);
-    CHECK(is_fiber(f, first[0]->track));
-    CHECK(f.tracks.at(first[0]->track).name == "traced detached");
+    ASSERT_EQ(first.size(), 1);
+    ASSERT_EQ(second.size(), 1);
+    EXPECT_EQ(first[0]->track, second[0]->track);
+    EXPECT_TRUE(is_fiber(f, first[0]->track));
+    EXPECT_EQ(f.tracks.at(first[0]->track).name, "traced detached");
     // its lifetime zone ended at final_suspend (suspend_never path)
     bool life = false;
     for (const auto& z : f.zones)
         life = life || (z.track == first[0]->track && z.depth == 0 && f.name_of(z) == "traced detached");
-    CHECK(life);
+    EXPECT_TRUE(life);
 }
 
-TEST_CASE("FiberScope, explicit fiber zones, concurrent entrant, note_wake") {
+// FiberScope, explicit fiber zones, concurrent entrant, note_wake
+TEST(Coro, FiberScopeExplicitFiberZonesConcurrentEntrantNoteWake) {
     ensure_init();
     svkt::Fiber fiber("manual fiber");
-    REQUIRE(fiber.track_id() != 0);
+    ASSERT_NE(fiber.track_id(), 0);
     {
         SVKT_ZONE("poster_zone");
         SVKT_NOTE_WAKE(fiber, "hand over");  // (the Fiber& overload; plain note_wake(): the TracedPromise tests)
@@ -560,8 +565,8 @@ TEST_CASE("FiberScope, explicit fiber zones, concurrent entrant, note_wake") {
         svkt::register_thread("scope thread A");
         a_track = svkt::detail::current_track();
         svkt::FiberScope s(fiber);
-        CHECK(s.entered());
-        CHECK(svkt::detail::current_track() == fiber.track_id());
+        EXPECT_TRUE(s.entered());
+        EXPECT_EQ(svkt::detail::current_track(), fiber.track_id());
         {
             SVKT_ZONE("in_scope_a");
         }
@@ -574,7 +579,7 @@ TEST_CASE("FiberScope, explicit fiber zones, concurrent entrant, note_wake") {
         b_track = svkt::detail::current_track();
         {
             svkt::FiberScope s(fiber);  // held by A: not entered, records on B's own track
-            CHECK_FALSE(s.entered());
+            EXPECT_FALSE(s.entered());
             SVKT_ZONE("in_scope_b");
         }
         {
@@ -586,19 +591,19 @@ TEST_CASE("FiberScope, explicit fiber zones, concurrent entrant, note_wake") {
     release.open();
     a.join();
     File f = save_and_load("coro_scope.svkt");
-    for (const auto& e : f.errors) FAIL_CHECK(e);
+    for (const auto& e : f.errors) ADD_FAILURE() << e;
     auto za = zones_named(f, "in_scope_a");
     auto zb = zones_named(f, "in_scope_b");
     auto ze = zones_named(f, "explicit_fiber_zone");
-    REQUIRE(za.size() == 1);
-    REQUIRE(zb.size() == 1);
-    REQUIRE(ze.size() == 1);
-    CHECK(za[0]->track == fiber.track_id());
-    CHECK(zb[0]->track == b_track);
-    CHECK(ze[0]->track == fiber.track_id());
+    ASSERT_EQ(za.size(), 1);
+    ASSERT_EQ(zb.size(), 1);
+    ASSERT_EQ(ze.size(), 1);
+    EXPECT_EQ(za[0]->track, fiber.track_id());
+    EXPECT_EQ(zb[0]->track, b_track);
+    EXPECT_EQ(ze[0]->track, fiber.track_id());
     bool slice_a = false;
     for (const auto& s : f.slices) slice_a = slice_a || (s.track == a_track && s.fiber == fiber.track_id());
-    CHECK(slice_a);
+    EXPECT_TRUE(slice_a);
     // note_wake: begin bound to the poster's zone (main thread), end on the fiber at its next
     // entry (thread A)
     const uint64_t main_track = svkt::detail::current_track();
@@ -609,10 +614,10 @@ TEST_CASE("FiberScope, explicit fiber zones, concurrent entrant, note_wake") {
     }
     bool pair = false;
     for (const auto& kv : ends) pair = pair || (kv.second.first == main_track && kv.second.second == fiber.track_id());
-    CHECK(pair);
+    EXPECT_TRUE(pair);
     bool named = false;  // SVKT_NOTE_WAKE: the begin carries the name given there
     for (const auto& fl : f.flows) named = named || (fl.phase == 1 && f.str(fl.name_id) == "hand over");
-    CHECK(named);
+    EXPECT_TRUE(named);
 }
 
 namespace {
@@ -653,38 +658,39 @@ Gen counter_gen(int n) {
 }
 }  // namespace
 
-TEST_CASE("co_yield: generator resumed from different threads") {
+// co_yield: generator resumed from different threads
+TEST(Coro, CoYieldGeneratorResumedFromDifferentThreads) {
     ensure_init();
     Gen g = counter_gen(6);
     std::vector<int> got;
     for (int i = 0; i < 3; ++i) {
-        REQUIRE(g.next());
+        ASSERT_TRUE(g.next());
         got.push_back(g.value());
-        CHECK_FALSE(svkt::detail::is_fiber_track(svkt::detail::current_track()));
+        EXPECT_FALSE(svkt::detail::is_fiber_track(svkt::detail::current_track()));
     }
     std::thread t([&] {
         while (g.next()) got.push_back(g.value());
     });
     t.join();
-    CHECK(got == std::vector<int>{0, 10, 20, 30, 40, 50});
+    EXPECT_EQ(got, (std::vector<int>{0, 10, 20, 30, 40, 50}));
     File f = save_and_load("coro_gen.svkt");
-    for (const auto& e : f.errors) FAIL_CHECK(e);
+    for (const auto& e : f.errors) ADD_FAILURE() << e;
     auto steps = zones_named(f, "gen_step");
-    REQUIRE(steps.size() == 6);
+    ASSERT_EQ(steps.size(), 6);
     std::set<uint64_t> tracks;
     for (const Zone* z : steps) {
         tracks.insert(z->track);
-        CHECK(z->depth == 1);
-        CHECK((z->flags & proto::flags::CrossContext) == 0);
+        EXPECT_EQ(z->depth, 1);
+        EXPECT_EQ((z->flags & proto::flags::CrossContext), 0);
     }
-    REQUIRE(tracks.size() == 1);
+    ASSERT_EQ(tracks.size(), 1);
     const uint64_t ft = *tracks.begin();
-    CHECK(is_fiber(f, ft));
-    CHECK(f.tracks.at(ft).name == "generator");
+    EXPECT_TRUE(is_fiber(f, ft));
+    EXPECT_EQ(f.tracks.at(ft).name, "generator");
     std::set<uint64_t> slice_threads;
     for (const auto& s : f.slices)
         if (s.fiber == ft) slice_threads.insert(s.track);
-    CHECK(slice_threads.size() == 2);  // main thread and t
+    EXPECT_EQ(slice_threads.size(), 2);  // main thread and t
 }
 
 namespace {
@@ -724,11 +730,12 @@ RethrowTask rethrower(uint64_t* track, bool hop, Pool*) {
 }
 }  // namespace
 
-TEST_CASE("exception escaping through a rethrowing unhandled_exception(): the thread leaves the fiber") {
+// exception escaping through a rethrowing unhandled_exception(): the thread leaves the fiber
+TEST(Coro, ExceptionEscapingThroughARethrowingUnhandledExceptionTheThreadLeavesTheFiber) {
     ensure_init();
     svkt::register_thread("rethrow main");
     const uint64_t main_track = svkt::detail::current_track();
-    REQUIRE_FALSE(svkt::detail::is_fiber_track(main_track));
+    ASSERT_FALSE(svkt::detail::is_fiber_track(main_track));
     uint64_t fiber_track = 0;
     bool caught = false;
     {
@@ -738,29 +745,29 @@ TEST_CASE("exception escaping through a rethrowing unhandled_exception(): the th
         } catch (const std::runtime_error&) {
             caught = true;
         }
-        CHECK(t.h.done());  // suspended at the final point
+        EXPECT_TRUE(t.h.done());  // suspended at the final point
     }  // frame destroyed on the thread the exception escaped on
-    CHECK(caught);
-    CHECK(svkt::detail::is_fiber_track(fiber_track));
-    CHECK(svkt::detail::current_track() == main_track);
+    EXPECT_TRUE(caught);
+    EXPECT_TRUE(svkt::detail::is_fiber_track(fiber_track));
+    EXPECT_EQ(svkt::detail::current_track(), main_track);
     // with a live fiber entered on top while the dead one is still entered below it
     uint64_t fiber_track2 = 0;
     {
         svkt::Fiber outer("outer while rethrowing");
         svkt::FiberScope fs(outer);
-        REQUIRE(fs.entered());
+        ASSERT_TRUE(fs.entered());
         RethrowTask t = rethrower(&fiber_track2, false, nullptr);
-        CHECK_THROWS_AS(t.h.resume(), std::runtime_error);
-        CHECK(svkt::detail::current_track() == fiber_track2);  // still entered (no final_suspend)
+        EXPECT_THROW(t.h.resume(), std::runtime_error);
+        EXPECT_EQ(svkt::detail::current_track(), fiber_track2);  // still entered (no final_suspend)
     }  // ~t (inner fiber left), then ~fs (outer left)
-    CHECK(svkt::detail::current_track() == main_track);
+    EXPECT_EQ(svkt::detail::current_track(), main_track);
     // started on this thread, resumed (and failing) on another thread, destroyed there
     uint64_t fiber_track3 = 0;
     bool other_ok = false;
     {
         RethrowTask t = rethrower(&fiber_track3, true, nullptr);
         t.h.resume();  // runs to the co_await of the hop (suspends)
-        CHECK(svkt::detail::current_track() == main_track);
+        EXPECT_EQ(svkt::detail::current_track(), main_track);
         std::thread([&] {
             svkt::register_thread("rethrow other");
             const uint64_t mine = svkt::detail::current_track();
@@ -773,23 +780,23 @@ TEST_CASE("exception escaping through a rethrowing unhandled_exception(): the th
             other_ok = svkt::detail::current_track() == mine;
         }).join();
     }
-    CHECK(other_ok);
+    EXPECT_TRUE(other_ok);
     {
         SVKT_ZONE("after_rethrow");
     }
     File f = save_and_load("coro_rethrow.svkt");
-    for (const auto& e : f.errors) FAIL_CHECK(e);
+    for (const auto& e : f.errors) ADD_FAILURE() << e;
     auto after = zones_named(f, "after_rethrow");
-    REQUIRE(after.size() == 1);
-    CHECK(after[0]->track == main_track);
-    CHECK(after[0]->depth == 0);
+    ASSERT_EQ(after.size(), 1);
+    EXPECT_EQ(after[0]->track, main_track);
+    EXPECT_EQ(after[0]->depth, 0);
     for (uint64_t ft : {fiber_track, fiber_track2, fiber_track3}) {
         // the lifetime zone ended (at destruction) and the slice was recorded on the main thread
         bool life = false, slice = false;
         for (const auto& z : f.zones) life = life || (z.track == ft && z.depth == 0 && f.name_of(z) == "rethrower");
         for (const auto& s : f.slices) slice = slice || s.fiber == ft;
-        CHECK(life);
-        CHECK(slice);
+        EXPECT_TRUE(life);
+        EXPECT_TRUE(slice);
     }
 }
 
@@ -833,11 +840,12 @@ OuterTask outer_of_rethrower(OuterState* st, RethrowTask* inner) {
 }
 }  // namespace
 
-TEST_CASE("a fiber left entered by a rethrown exception is left with the enclosing coroutine or FiberScope") {
+// a fiber left entered by a rethrown exception is left with the enclosing coroutine or FiberScope
+TEST(Coro, AFiberLeftEnteredByARethrownExceptionIsLeftWithTheEnclosingCoroutineOrFiberScope) {
     ensure_init();
     svkt::register_thread("rethrow leave main");
     const uint64_t main_track = svkt::detail::current_track();
-    REQUIRE_FALSE(svkt::detail::is_fiber_track(main_track));
+    ASSERT_FALSE(svkt::detail::is_fiber_track(main_track));
     OuterState st;
     uint64_t other_track = 0, other_after = 1;
     bool outer_done = false;
@@ -845,12 +853,12 @@ TEST_CASE("a fiber left entered by a rethrown exception is left with the enclosi
         RethrowTask inner = rethrower(&st.inner, false, nullptr);
         OuterTask outer = outer_of_rethrower(&st, &inner);
         outer.h.resume();  // runs to the co_await, with the rethrown task's frame still alive
-        CHECK(st.caught);
-        REQUIRE(svkt::detail::is_fiber_track(st.outer));
-        REQUIRE(svkt::detail::is_fiber_track(st.inner));
-        CHECK(st.after_catch == st.inner);  // documented: until the outer coroutine suspends
+        EXPECT_TRUE(st.caught);
+        ASSERT_TRUE(svkt::detail::is_fiber_track(st.outer));
+        ASSERT_TRUE(svkt::detail::is_fiber_track(st.inner));
+        EXPECT_EQ(st.after_catch, st.inner);  // documented: until the outer coroutine suspends
         // Its suspension left both fibers: this thread no longer records on either of them ...
-        CHECK(svkt::detail::current_track() == main_track);
+        EXPECT_EQ(svkt::detail::current_track(), main_track);
         std::thread([&] {
             svkt::register_thread("rethrow leave other");
             other_track = svkt::detail::current_track();
@@ -860,12 +868,12 @@ TEST_CASE("a fiber left entered by a rethrown exception is left with the enclosi
             outer.h = {};
             other_after = svkt::detail::current_track();
         }).join();
-        CHECK(outer_done);
-        CHECK(st.resumed == st.outer);
-        CHECK(other_after == other_track);
-        CHECK(svkt::detail::current_track() == main_track);
+        EXPECT_TRUE(outer_done);
+        EXPECT_EQ(st.resumed, st.outer);
+        EXPECT_EQ(other_after, other_track);
+        EXPECT_EQ(svkt::detail::current_track(), main_track);
     }  // the rethrown task's frame destroyed here: its fiber was left already
-    CHECK(svkt::detail::current_track() == main_track);
+    EXPECT_EQ(svkt::detail::current_track(), main_track);
 
     // FiberScope: a rethrown task resumed inside the scope is left when the scope ends
     svkt::Fiber scoped("scope over a rethrower");
@@ -874,30 +882,30 @@ TEST_CASE("a fiber left entered by a rethrown exception is left with the enclosi
         RethrowTask t = rethrower(&in_scope, false, nullptr);
         {
             svkt::FiberScope fs(scoped);
-            REQUIRE(fs.entered());
-            CHECK_THROWS_AS(t.h.resume(), std::runtime_error);
-            CHECK(svkt::detail::current_track() == in_scope);
+            ASSERT_TRUE(fs.entered());
+            EXPECT_THROW(t.h.resume(), std::runtime_error);
+            EXPECT_EQ(svkt::detail::current_track(), in_scope);
         }
-        CHECK(svkt::detail::current_track() == main_track);
+        EXPECT_EQ(svkt::detail::current_track(), main_track);
     }
-    CHECK(svkt::detail::current_track() == main_track);
+    EXPECT_EQ(svkt::detail::current_track(), main_track);
     bool other_entered = false;
     std::thread([&] {
         svkt::FiberScope fs(scoped);  // released by this thread: enterable elsewhere
         other_entered = fs.entered() && svkt::detail::current_track() == scoped.track_id();
     }).join();
-    CHECK(other_entered);
+    EXPECT_TRUE(other_entered);
     {
         svkt::FiberScope again(scoped);
-        CHECK(again.entered());
+        EXPECT_TRUE(again.entered());
     }
-    CHECK(svkt::detail::current_track() == main_track);
+    EXPECT_EQ(svkt::detail::current_track(), main_track);
 
     File f = save_and_load("coro_rethrow_leave.svkt");
-    for (const auto& e : f.errors) FAIL_CHECK(e);
+    for (const auto& e : f.errors) ADD_FAILURE() << e;
     auto after = zones_named(f, "outer_after_hop");
-    REQUIRE(after.size() == 1);
-    CHECK(after[0]->track == st.outer);
+    ASSERT_EQ(after.size(), 1);
+    EXPECT_EQ(after[0]->track, st.outer);
     // On the main thread the rethrown task's slice nests in the outer coroutine's
     const Slice* s_outer = nullptr;
     const Slice* s_inner = nullptr;
@@ -906,11 +914,11 @@ TEST_CASE("a fiber left entered by a rethrown exception is left with the enclosi
         if (s.fiber == st.outer) s_outer = &s;
         if (s.fiber == st.inner) s_inner = &s;
     }
-    REQUIRE(s_outer);
-    REQUIRE(s_inner);
-    CHECK(s_inner->depth == s_outer->depth + 1);
-    CHECK(s_outer->t0 <= s_inner->t0);
-    CHECK(s_inner->t1 <= s_outer->t1);
+    ASSERT_TRUE(s_outer);
+    ASSERT_TRUE(s_inner);
+    EXPECT_EQ(s_inner->depth, s_outer->depth + 1);
+    EXPECT_LE(s_outer->t0, s_inner->t0);
+    EXPECT_LE(s_inner->t1, s_outer->t1);
 }
 
 namespace {
@@ -958,7 +966,8 @@ OffGen off_gen(int n, uint64_t* track) {
 struct OnProbe : TracedPromise<OnProbe> {};
 }  // namespace
 
-TEST_CASE("TracedPromise compiled out (SVKT_ENABLED=0 / SVKT_MIN_COMPILE_LEVEL > 1): no fiber, nothing recorded") {
+// TracedPromise compiled out (SVKT_ENABLED=0 / SVKT_MIN_COMPILE_LEVEL > 1): no fiber, nothing recorded
+TEST(Coro, TracedPromiseCompiledOutSVKTENABLED0SVKTMINCOMPILELEVEL1NoFiberNothingRecorded) {
     ensure_init();
     // This translation unit is built with the defaults: TracedPromise instruments.
     static_assert(std::is_same_v<TracedPromise<OnProbe>, svkt::coro::BasicTracedPromise<OnProbe, true>>);
@@ -977,17 +986,17 @@ TEST_CASE("TracedPromise compiled out (SVKT_ENABLED=0 / SVKT_MIN_COMPILE_LEVEL >
         g.h.promise().svkt_set_site(std::source_location::current());  // no-op
         while (g.next()) {
             got.push_back(g.h.promise().value);
-            CHECK(svkt::stats().fibers == s0.fibers);
+            EXPECT_EQ(svkt::stats().fibers, s0.fibers);
         }
-        CHECK(g.h.promise().transformed == 1);  // suspend_never went through svkt_await_transform
-        CHECK_FALSE(g.h.promise().svkt_entered());
+        EXPECT_EQ(g.h.promise().transformed, 1);  // suspend_never went through svkt_await_transform
+        EXPECT_FALSE(g.h.promise().svkt_entered());
     }
     const svkt::Stats s1 = svkt::stats();
-    CHECK(got == std::vector<int>{0, 10, 20});
-    CHECK(track == thread_track);                                   // the body ran on the thread's own track
-    CHECK(svkt::detail::current_slot()->fiber_next == fiber_ids0);  // no fiber id taken
-    CHECK(s1.fibers == s0.fibers);
-    CHECK(s1.events_written - s0.events_written == 3);  // only the 3 ordinary zones
+    EXPECT_EQ(got, (std::vector<int>{0, 10, 20}));
+    EXPECT_EQ(track, thread_track);                                   // the body ran on the thread's own track
+    EXPECT_EQ(svkt::detail::current_slot()->fiber_next, fiber_ids0);  // no fiber id taken
+    EXPECT_EQ(s1.fibers, s0.fibers);
+    EXPECT_EQ(s1.events_written - s0.events_written, 3);  // only the 3 ordinary zones
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1194,29 +1203,31 @@ bool ends_with(const std::string& s, const std::string& tail) {
 svkt::coro::Site site_of_caller(svkt::coro::Site site = {}) { return site; }
 }  // namespace
 
-TEST_CASE("svkt::coro::Site: the caller's location, like std::source_location::current()") {
+// svkt::coro::Site: the caller's location, like std::source_location::current()
+TEST(Coro, SvktCoroSiteTheCallersLocationLikeStdSourceLocationCurrent) {
     static_assert(std::is_nothrow_convertible_v<std::source_location, svkt::coro::Site>);
     // explicit std::source_location: the same strings (addresses) and line
     const std::source_location loc = std::source_location::current();
     const svkt::coro::Site from_loc = loc;
-    CHECK(from_loc.function_name() == loc.function_name());
-    CHECK(from_loc.file_name() == loc.file_name());
-    CHECK(from_loc.line() == loc.line());
+    EXPECT_EQ(from_loc.function_name(), loc.function_name());
+    EXPECT_EQ(from_loc.file_name(), loc.file_name());
+    EXPECT_EQ(from_loc.line(), loc.line());
     // defaulted argument (g++ 13+: __builtin_source_location): the same text as current() at the call
     // clang-format off
     const svkt::coro::Site s = site_of_caller(); const std::source_location here = std::source_location::current();
     // clang-format on
-    CHECK(std::string(s.function_name()) == here.function_name());
-    CHECK(std::string(s.file_name()) == here.file_name());
-    CHECK(s.line() == here.line());
+    EXPECT_EQ(std::string(s.function_name()), here.function_name());
+    EXPECT_EQ(std::string(s.file_name()), here.file_name());
+    EXPECT_EQ(s.line(), here.line());
 }
 
-TEST_CASE("coroutine sites: fiber and lifetime zone named after the coroutine function") {
+// coroutine sites: fiber and lifetime zone named after the coroutine function
+TEST(Coro, CoroutineSitesFiberAndLifetimeZoneNamedAfterTheCoroutineFunction) {
     ensure_init();
     const bool sites = sitetest::sites_supported();
-    MESSAGE("svkt::coro::Site in get_return_object() names the coroutine: " << sites);
+    SVKT_NOTE("svkt::coro::Site in get_return_object() names the coroutine: " << sites);
 #if defined(_MSC_VER) || (defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && __clang_major__ >= 18)
-    CHECK(sites);  // MSVC 19.3x / 19.5x, g++ 11+ and clang 18 do (clang 15 does not; 16 and 17 not measured)
+    EXPECT_TRUE(sites);  // MSVC 19.3x / 19.5x, g++ 11+ and clang 18 do (clang 15 does not; 16 and 17 not measured)
 #endif
     uint64_t ta = 0, ta2 = 0, tm = 0, tr = 0, tp = 0, tc = 0, te = 0, tl1 = 0, tl2 = 0;
     {
@@ -1239,110 +1250,111 @@ TEST_CASE("coroutine sites: fiber and lifetime zone named after the coroutine fu
         r.start();
         auto p = sitetest::plain(&tp);
         p.start();
-        CHECK(a.get().done());
-        CHECK(p.get().done());
+        EXPECT_TRUE(a.get().done());
+        EXPECT_TRUE(p.get().done());
     }
     File f = save_and_load("coro_site.svkt");
-    for (const auto& e : f.errors) FAIL_CHECK(e);
-    CHECK(f.undefined_refs == 0);
-    for (uint64_t t : {ta, ta2, tm, tr, tp, tc, te, tl1, tl2}) REQUIRE(is_fiber(f, t));
+    for (const auto& e : f.errors) ADD_FAILURE() << e;
+    EXPECT_EQ(f.undefined_refs, 0);
+    for (uint64_t t : {ta, ta2, tm, tr, tp, tc, te, tl1, tl2}) ASSERT_TRUE(is_fiber(f, t));
     const Zone* za = lifetime_zone(f, ta);
     const Zone* za2 = lifetime_zone(f, ta2);
     const Zone* zm = lifetime_zone(f, tm);
     const Zone* zr = lifetime_zone(f, tr);
     const Zone* zp = lifetime_zone(f, tp);
-    REQUIRE(za);
-    REQUIRE(za2);
-    REQUIRE(zm);
-    REQUIRE(zr);
-    REQUIRE(zp);
+    ASSERT_TRUE(za);
+    ASSERT_TRUE(za2);
+    ASSERT_TRUE(zm);
+    ASSERT_TRUE(zr);
+    ASSERT_TRUE(zp);
     // without a site: the promise type's name, the shared location
-    CHECK(f.tracks.at(tp).name == "ftask");
-    CHECK(f.name_of(*zp) == "ftask");
-    CHECK(f.loc_name(zp->loc) == "coroutine");
+    EXPECT_EQ(f.tracks.at(tp).name, "ftask");
+    EXPECT_EQ(f.name_of(*zp), "ftask");
+    EXPECT_EQ(f.loc_name(zp->loc), "coroutine");
     if (!sites) {
         // svkt_set_site() changed nothing
-        CHECK(f.tracks.at(ta).name == "ftask");
-        CHECK(za->loc == zp->loc);
+        EXPECT_EQ(f.tracks.at(ta).name, "ftask");
+        EXPECT_EQ(za->loc, zp->loc);
         return;
     }
     // track and lifetime zone: the short function name; the zone's location: the signature
-    CHECK(f.tracks.at(ta).name == "sitetest::alpha");
-    CHECK(f.tracks.at(ta2).name == "sitetest::alpha");
-    CHECK(f.tracks.at(tm).name == "sitetest::Owner::member");
-    CHECK(f.name_of(*za) == "sitetest::alpha");
-    CHECK(za->name_id == 0);  // from the location, no runtime name
-    CHECK(f.name_of(*zm) == "sitetest::Owner::member");
-    REQUIRE(f.locs.count(za->loc) == 1);
-    REQUIRE(f.locs.count(zm->loc) == 1);
+    EXPECT_EQ(f.tracks.at(ta).name, "sitetest::alpha");
+    EXPECT_EQ(f.tracks.at(ta2).name, "sitetest::alpha");
+    EXPECT_EQ(f.tracks.at(tm).name, "sitetest::Owner::member");
+    EXPECT_EQ(f.name_of(*za), "sitetest::alpha");
+    EXPECT_EQ(za->name_id, 0);  // from the location, no runtime name
+    EXPECT_EQ(f.name_of(*zm), "sitetest::Owner::member");
+    ASSERT_EQ(f.locs.count(za->loc), 1);
+    ASSERT_EQ(f.locs.count(zm->loc), 1);
     const LocDef& la = f.locs.at(za->loc);
     const LocDef& lm = f.locs.at(zm->loc);
-    CHECK(f.str(la.function).find("sitetest::alpha(") != std::string::npos);
+    EXPECT_NE(f.str(la.function).find("sitetest::alpha("), std::string::npos);
     // the whole signature: a return type comes first (g++ spells it with the alias, "sitetest::T")
-    CHECK(f.str(la.function).rfind("sitetest::alpha", 0) != 0);
-    CHECK(f.str(lm.function).find("sitetest::Owner::member(") != std::string::npos);
-    CHECK(la.level == static_cast<uint8_t>(svkt::Level::Normal));
+    EXPECT_NE(f.str(la.function).rfind("sitetest::alpha", 0), 0);
+    EXPECT_NE(f.str(lm.function).find("sitetest::Owner::member("), std::string::npos);
+    EXPECT_EQ(la.level, static_cast<uint8_t>(svkt::Level::Normal));
     // one location per coroutine function
-    CHECK(za2->loc == za->loc);
-    CHECK(zm->loc != za->loc);
-    CHECK(zp->loc != za->loc);
+    EXPECT_EQ(za2->loc, za->loc);
+    EXPECT_NE(zm->loc, za->loc);
+    EXPECT_NE(zp->loc, za->loc);
     // file and line where the compiler reports them
     const std::string file = f.str(la.file);
-    MESSAGE("site of sitetest::alpha: '" << file << "' line " << la.line);
+    SVKT_NOTE("site of sitetest::alpha: '" << file << "' line " << la.line);
 #if (defined(__GNUC__) && !defined(__clang__)) || (defined(_MSC_VER) && _MSC_VER >= 1952) || \
     (defined(__clang__) && __clang_major__ >= 18)
-    CHECK_FALSE(file.empty());
+    EXPECT_FALSE(file.empty());
 #endif
     if (!file.empty()) {
-        CHECK(ends_with(file, "test_coro.cpp"));
-        CHECK(la.line > 0);
-        CHECK(lm.line > la.line);  // Owner::member is defined below alpha
+        EXPECT_TRUE(ends_with(file, "test_coro.cpp"));
+        EXPECT_GT(la.line, 0);
+        EXPECT_GT(lm.line, la.line);  // Owner::member is defined below alpha
     }
     // a runtime rename wins for the names; the location stays the function's
-    CHECK(f.tracks.at(tr).name == "renamed 7");
-    CHECK(f.name_of(*zr) == "renamed 7");
-    CHECK(f.str(f.locs.at(zr->loc).function).find("sitetest::renamed(") != std::string::npos);
+    EXPECT_EQ(f.tracks.at(tr).name, "renamed 7");
+    EXPECT_EQ(f.name_of(*zr), "renamed 7");
+    EXPECT_NE(f.str(f.locs.at(zr->loc).function).find("sitetest::renamed("), std::string::npos);
 
     // A name longer than a fiber name: the lifetime zone has all of it, the fiber its first 47 bytes. Two functions
     // that share those bytes are told apart by their zones (the viewer names and groups fibers by them).
     const Zone* zc = lifetime_zone(f, tc);
     const Zone* ze = lifetime_zone(f, te);
-    REQUIRE(zc);
-    REQUIRE(ze);
+    ASSERT_TRUE(zc);
+    ASSERT_TRUE(ze);
     const std::string in_channels = "sitetest::PreviewLibrarySource::loadFramesWithImagesInChannels";
     const std::string for_export = "sitetest::PreviewLibrarySource::loadFramesWithImagesForExport";
-    CHECK(f.name_of(*zc) == in_channels);
-    CHECK(f.name_of(*ze) == for_export);
-    CHECK(zc->name_id == 0);
-    CHECK(zc->loc != ze->loc);
-    CHECK(f.tracks.at(tc).name == in_channels.substr(0, 47));
-    CHECK(f.tracks.at(te).name == f.tracks.at(tc).name);
+    EXPECT_EQ(f.name_of(*zc), in_channels);
+    EXPECT_EQ(f.name_of(*ze), for_export);
+    EXPECT_EQ(zc->name_id, 0);
+    EXPECT_NE(zc->loc, ze->loc);
+    EXPECT_EQ(f.tracks.at(tc).name, in_channels.substr(0, 47));
+    EXPECT_EQ(f.tracks.at(te).name, f.tracks.at(tc).name);
 
     // Lambdas. g++ and clang: named after the function around them and their line, without its parameter list
     // (svkt::coroutine_name); MSVC numbers them itself.
     const Zone* zl1 = lifetime_zone(f, tl1);
     const Zone* zl2 = lifetime_zone(f, tl2);
-    REQUIRE(zl1);
-    REQUIRE(zl2);
+    ASSERT_TRUE(zl1);
+    ASSERT_TRUE(zl2);
     const std::string n1 = f.name_of(*zl1), n2 = f.name_of(*zl2);
     const uint32_t line1 = f.locs.at(zl1->loc).line, line2 = f.locs.at(zl2->loc).line;
-    MESSAGE("lambda coroutines: '" << n1 << "' line " << line1 << ", '" << n2 << "' line " << line2);
-    MESSAGE("  reported as: " << f.str(f.locs.at(zl1->loc).function));
-    CHECK(f.tracks.at(tl1).name == n1);
-    CHECK(f.tracks.at(tl2).name == n2);
+    SVKT_NOTE("lambda coroutines: '" << n1 << "' line " << line1 << ", '" << n2 << "' line " << line2);
+    SVKT_NOTE("  reported as: " << f.str(f.locs.at(zl1->loc).function));
+    EXPECT_EQ(f.tracks.at(tl1).name, n1);
+    EXPECT_EQ(f.tracks.at(tl2).name, n2);
 #if defined(_MSC_VER) && !defined(__clang__)
-    CHECK(n1 == "sitetest::lambdas::<lambda_1>::operator ()");
-    CHECK(n2 == "sitetest::lambdas::<lambda_2>::operator ()");
+    EXPECT_EQ(n1, "sitetest::lambdas::<lambda_1>::operator ()");
+    EXPECT_EQ(n2, "sitetest::lambdas::<lambda_2>::operator ()");
 #else
     if (line1 > 0) {
-        CHECK(line1 != line2);
-        CHECK(n1 == "sitetest::lambdas::<lambda:" + std::to_string(line1) + ">");
-        CHECK(n2 == "sitetest::lambdas::<lambda:" + std::to_string(line2) + ">");
+        EXPECT_NE(line1, line2);
+        EXPECT_EQ(n1, "sitetest::lambdas::<lambda:" + std::to_string(line1) + ">");
+        EXPECT_EQ(n2, "sitetest::lambdas::<lambda:" + std::to_string(line2) + ">");
     }
 #endif
 }
 
-TEST_CASE("TracedPromise flows: creation, await through the awaited coroutine's completion") {
+// TracedPromise flows: creation, await through the awaited coroutine's completion
+TEST(Coro, TracedPromiseFlowsCreationAwaitThroughTheAwaitedCoroutinesCompletion) {
     ensure_init();
     svkt::register_thread("flow main");
     const uint64_t main_track = svkt::detail::current_track();
@@ -1360,7 +1372,7 @@ TEST_CASE("TracedPromise flows: creation, await through the awaited coroutine's 
             parent->start();  // runs until the child hops to the pool
         }
         for (int i = 0; i < 2000 && !done; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(2));
-        REQUIRE(done.load());
+        ASSERT_TRUE(done.load());
     }  // pool threads joined: the parent is at its final suspend point
     parent.reset();
     // creator -> waker -> first slice: a lazy coroutine created here, noted by another thread, started here
@@ -1380,11 +1392,11 @@ TEST_CASE("TracedPromise flows: creation, await through the awaited coroutine's 
         lazy->start();
     }
     File f = save_and_load("coro_flows.svkt");
-    for (const auto& e : f.errors) FAIL_CHECK(e);
-    REQUIRE(is_fiber(f, parent_track));
-    REQUIRE(is_fiber(f, child_track));
-    REQUIRE(is_fiber(f, lazy_track));
-    CHECK(f.tracks.at(child_track).parent == parent_track);
+    for (const auto& e : f.errors) ADD_FAILURE() << e;
+    ASSERT_TRUE(is_fiber(f, parent_track));
+    ASSERT_TRUE(is_fiber(f, child_track));
+    ASSERT_TRUE(is_fiber(f, lazy_track));
+    EXPECT_EQ(f.tracks.at(child_track).parent, parent_track);
 
     const FlowChain* parent_created = nullptr;
     const FlowChain* child_created = nullptr;
@@ -1395,8 +1407,8 @@ TEST_CASE("TracedPromise flows: creation, await through the awaited coroutine's 
     for (const auto& kv : chains) {
         const FlowChain& c = kv.second;
         if (!c.begin || !c.end) continue;
-        CHECK(c.begins == 1);
-        CHECK(c.ends == 1);
+        EXPECT_EQ(c.begins, 1);
+        EXPECT_EQ(c.ends, 1);
         if (c.end->track == parent_track && c.begin->track == main_track) parent_created = &c;
         else if (c.end->track == parent_track && c.begin->track == parent_track) awaited = &c;
         else if (c.end->track == child_track && c.begin->track == parent_track) child_created = &c;
@@ -1404,55 +1416,56 @@ TEST_CASE("TracedPromise flows: creation, await through the awaited coroutine's 
         else if (c.end->track == lazy_track) lazy_created = &c;
     }
     // the parent: created in "flow_spawn" on the main thread, first slice in its lifetime zone
-    REQUIRE(parent_created);
-    CHECK(parent_created->steps.empty());
-    CHECK(bound_zone(f, parent_created->begin) == "flow_spawn");
-    CHECK(parent_created->end->depth == 0);
-    CHECK(zone_at(f, parent_track, 0, parent_created->end->t) == lifetime_zone(f, parent_track));
+    ASSERT_TRUE(parent_created);
+    EXPECT_TRUE(parent_created->steps.empty());
+    EXPECT_EQ(bound_zone(f, parent_created->begin), "flow_spawn");
+    EXPECT_EQ(parent_created->end->depth, 0);
+    EXPECT_EQ(zone_at(f, parent_track, 0, parent_created->end->t), lifetime_zone(f, parent_track));
     // the child: created by the parent in "fp_create"
-    REQUIRE(child_created);
-    CHECK(child_created->steps.empty());
-    CHECK(bound_zone(f, child_created->begin) == "fp_create");
-    CHECK(child_created->end->depth == 0);
+    ASSERT_TRUE(child_created);
+    EXPECT_TRUE(child_created->steps.empty());
+    EXPECT_EQ(bound_zone(f, child_created->begin), "fp_create");
+    EXPECT_EQ(child_created->end->depth, 0);
     // the await: co_await in "fp_await" -> the child's completion (in its lifetime zone) -> the resumption, in
     // "fp_await" again
-    REQUIRE(awaited);
-    REQUIRE(awaited->steps.size() == 1);
-    CHECK(bound_zone(f, awaited->begin) == "fp_await");
-    CHECK(awaited->steps[0]->track == child_track);
-    CHECK(awaited->steps[0]->depth == 0);
-    CHECK(zone_at(f, child_track, 0, awaited->steps[0]->t) == lifetime_zone(f, child_track));
-    CHECK(bound_zone(f, awaited->end) == "fp_await");
-    CHECK(awaited->begin->t <= awaited->steps[0]->t);
-    CHECK(awaited->steps[0]->t <= awaited->end->t);
+    ASSERT_TRUE(awaited);
+    ASSERT_EQ(awaited->steps.size(), 1);
+    EXPECT_EQ(bound_zone(f, awaited->begin), "fp_await");
+    EXPECT_EQ(awaited->steps[0]->track, child_track);
+    EXPECT_EQ(awaited->steps[0]->depth, 0);
+    EXPECT_EQ(zone_at(f, child_track, 0, awaited->steps[0]->t), lifetime_zone(f, child_track));
+    EXPECT_EQ(bound_zone(f, awaited->end), "fp_await");
+    EXPECT_LE(awaited->begin->t, awaited->steps[0]->t);
+    EXPECT_LE(awaited->steps[0]->t, awaited->end->t);
     // the child's hop: an arrow of its own from the posting thread (no flow was pending in the child)
-    REQUIRE(child_woken);
-    CHECK_FALSE(is_fiber(f, child_woken->begin->track));
-    CHECK(child_woken->steps.empty());
+    ASSERT_TRUE(child_woken);
+    EXPECT_FALSE(is_fiber(f, child_woken->begin->track));
+    EXPECT_TRUE(child_woken->steps.empty());
     // creator -> waker -> first slice
-    REQUIRE(lazy_created);
-    CHECK(lazy_created->begin->track == main_track);
-    CHECK(bound_zone(f, lazy_created->begin) == "cw_create");
-    REQUIRE(lazy_created->steps.size() == 1);
-    CHECK(lazy_created->steps[0]->track == waker_track);
-    CHECK(bound_zone(f, lazy_created->steps[0]) == "cw_wake");
-    CHECK(lazy_created->end->depth == 0);
+    ASSERT_TRUE(lazy_created);
+    EXPECT_EQ(lazy_created->begin->track, main_track);
+    EXPECT_EQ(bound_zone(f, lazy_created->begin), "cw_create");
+    ASSERT_EQ(lazy_created->steps.size(), 1);
+    EXPECT_EQ(lazy_created->steps[0]->track, waker_track);
+    EXPECT_EQ(bound_zone(f, lazy_created->steps[0]), "cw_wake");
+    EXPECT_EQ(lazy_created->end->depth, 0);
     // Every point says what it is: the Flow record's name is the name of its source location (PROTOCOL 5.1).
     auto name = [&](const FlowRec* r) { return f.str(r->name_id); };
-    CHECK(name(parent_created->begin) == "create");
-    CHECK(name(parent_created->end) == "resume");
-    CHECK(name(child_created->begin) == "create");
-    CHECK(name(awaited->begin) == "await");
-    CHECK(name(awaited->steps[0]) == "done");
-    CHECK(name(awaited->end) == "resume");
-    CHECK(name(child_woken->begin) == "wake");
-    CHECK(name(child_woken->end) == "resume");
-    CHECK(name(lazy_created->begin) == "create");
-    CHECK(name(lazy_created->steps[0]) == "post");          // SVKT_NOTE_WAKE
-    for (const auto& fl : f.flows) CHECK(fl.name_id != 0);  // (only the coroutine support records flows here)
+    EXPECT_EQ(name(parent_created->begin), "create");
+    EXPECT_EQ(name(parent_created->end), "resume");
+    EXPECT_EQ(name(child_created->begin), "create");
+    EXPECT_EQ(name(awaited->begin), "await");
+    EXPECT_EQ(name(awaited->steps[0]), "done");
+    EXPECT_EQ(name(awaited->end), "resume");
+    EXPECT_EQ(name(child_woken->begin), "wake");
+    EXPECT_EQ(name(child_woken->end), "resume");
+    EXPECT_EQ(name(lazy_created->begin), "create");
+    EXPECT_EQ(name(lazy_created->steps[0]), "post");          // SVKT_NOTE_WAKE
+    for (const auto& fl : f.flows) EXPECT_NE(fl.name_id, 0);  // (only the coroutine support records flows here)
 }
 
-TEST_CASE("TracedPromise flows: suspension flows (opt-in) and the switches") {
+// TracedPromise flows: suspension flows (opt-in) and the switches
+TEST(Coro, TracedPromiseFlowsSuspensionFlowsOptInAndTheSwitches) {
     ensure_init();
     svkt::register_thread("flow main 2");
     const uint64_t main_track = svkt::detail::current_track();
@@ -1461,21 +1474,21 @@ TEST_CASE("TracedPromise flows: suspension flows (opt-in) and the switches") {
     {
         auto w = sitetest::waits_twice(ev, &waits_track);
         w.start();  // suspends at the first co_await
-        REQUIRE(ev.waiter);
+        ASSERT_TRUE(ev.waiter);
         std::exchange(ev.waiter, {}).resume();  // resumed without a note: the arrow stays on the fiber
-        REQUIRE(ev.waiter);
+        ASSERT_TRUE(ev.waiter);
         {
             SVKT_ZONE("sw_wake");
             svkt::coro::note_wake(w.get());  // the waker becomes a step
         }
         std::exchange(ev.waiter, {}).resume();
-        CHECK(w.get().done());
+        EXPECT_TRUE(w.get().done());
     }
     {
         SVKT_ZONE("quiet_all");
         auto q = sitetest::quiet_parent(&quiet_track);
         q.start();
-        CHECK(q.get().done());
+        EXPECT_TRUE(q.get().done());
     }
     // a wake-up noted before the coroutine suspends: the suspension joins that flow instead of beginning one
     uint64_t early_track = 0;
@@ -1485,9 +1498,9 @@ TEST_CASE("TracedPromise flows: suspension flows (opt-in) and the switches") {
         auto n = sitetest::noted_early(ev2, &early_track, &self);
         self = n.get();
         n.start();
-        REQUIRE(ev2.waiter);
+        ASSERT_TRUE(ev2.waiter);
         std::exchange(ev2.waiter, {}).resume();
-        CHECK(n.get().done());
+        EXPECT_TRUE(n.get().done());
     }
     // a wait that is over before the awaited coroutine completes: its completion is no step of the flow
     uint64_t peeker_track = 0, peeked_track = 0;
@@ -1495,68 +1508,68 @@ TEST_CASE("TracedPromise flows: suspension flows (opt-in) and the switches") {
         auto other = sitetest::alpha(&peeked_track);
         auto p = sitetest::peeker(other.get(), &peeker_track);
         p.start();  // co_await Peek: begins the await flow, does not suspend
-        CHECK(p.get().done());
+        EXPECT_TRUE(p.get().done());
         other.start();  // completes afterwards
-        CHECK(other.get().done());
+        EXPECT_TRUE(other.get().done());
     }
     File f = save_and_load("coro_flows2.svkt");
-    for (const auto& e : f.errors) FAIL_CHECK(e);
-    REQUIRE(is_fiber(f, waits_track));
-    REQUIRE(is_fiber(f, quiet_track));
-    REQUIRE(is_fiber(f, early_track));
-    REQUIRE(is_fiber(f, peeker_track));
-    REQUIRE(is_fiber(f, peeked_track));
+    for (const auto& e : f.errors) ADD_FAILURE() << e;
+    ASSERT_TRUE(is_fiber(f, waits_track));
+    ASSERT_TRUE(is_fiber(f, quiet_track));
+    ASSERT_TRUE(is_fiber(f, early_track));
+    ASSERT_TRUE(is_fiber(f, peeker_track));
+    ASSERT_TRUE(is_fiber(f, peeked_track));
     size_t early = 0, peeks = 0;
     for (const auto& kv : flow_chains(f)) {
         const FlowChain& c = kv.second;
-        for (const FlowRec* s : c.steps) CHECK(s->track != peeked_track);  // no "done" step of the peeked coroutine
+        for (const FlowRec* s : c.steps) EXPECT_NE(s->track, peeked_track);  // no "done" step of the peeked coroutine
         if (!c.begin) continue;
         if (c.begin->track == early_track) {
             // begun by the note inside the coroutine, a step at the suspension point, ended by the resumption
             ++early;
-            CHECK(c.begins == 1);
-            REQUIRE(c.steps.size() == 1);
-            CHECK(c.steps[0]->track == early_track);
-            CHECK(bound_zone(f, c.steps[0]) == "ne_zone");
-            REQUIRE(c.end);
-            CHECK(c.end->track == early_track);
+            EXPECT_EQ(c.begins, 1);
+            ASSERT_EQ(c.steps.size(), 1);
+            EXPECT_EQ(c.steps[0]->track, early_track);
+            EXPECT_EQ(bound_zone(f, c.steps[0]), "ne_zone");
+            ASSERT_TRUE(c.end);
+            EXPECT_EQ(c.end->track, early_track);
         } else if (c.begin->track == peeker_track) {
             ++peeks;
-            CHECK(bound_zone(f, c.begin) == "pk_zone");
-            CHECK(c.steps.empty());
-            REQUIRE(c.end);
-            CHECK(bound_zone(f, c.end) == "pk_zone");
+            EXPECT_EQ(bound_zone(f, c.begin), "pk_zone");
+            EXPECT_TRUE(c.steps.empty());
+            ASSERT_TRUE(c.end);
+            EXPECT_EQ(bound_zone(f, c.end), "pk_zone");
         }
     }
-    CHECK(early == 1);
-    CHECK(peeks == 1);
+    EXPECT_EQ(early, 1);
+    EXPECT_EQ(peeks, 1);
     size_t plain = 0, with_waker = 0;
     for (const auto& kv : flow_chains(f)) {
         const FlowChain& c = kv.second;
         if (!c.begin || c.begin->track != waits_track) continue;
-        REQUIRE(c.end);
-        CHECK(c.end->track == waits_track);
-        CHECK(bound_zone(f, c.begin) == "sw_zone");
-        CHECK(bound_zone(f, c.end) == "sw_zone");
-        CHECK(f.str(c.begin->name_id) == "suspend");
-        CHECK(f.str(c.end->name_id) == "resume");
-        CHECK(c.begin->t <= c.end->t);
+        ASSERT_TRUE(c.end);
+        EXPECT_EQ(c.end->track, waits_track);
+        EXPECT_EQ(bound_zone(f, c.begin), "sw_zone");
+        EXPECT_EQ(bound_zone(f, c.end), "sw_zone");
+        EXPECT_EQ(f.str(c.begin->name_id), "suspend");
+        EXPECT_EQ(f.str(c.end->name_id), "resume");
+        EXPECT_LE(c.begin->t, c.end->t);
         if (c.steps.empty()) {
             ++plain;
         } else {
-            REQUIRE(c.steps.size() == 1);
-            CHECK(c.steps[0]->track == main_track);
-            CHECK(bound_zone(f, c.steps[0]) == "sw_wake");
+            ASSERT_EQ(c.steps.size(), 1);
+            EXPECT_EQ(c.steps[0]->track, main_track);
+            EXPECT_EQ(bound_zone(f, c.steps[0]), "sw_wake");
             ++with_waker;
         }
     }
-    CHECK(plain == 1);
-    CHECK(with_waker == 1);
+    EXPECT_EQ(plain, 1);
+    EXPECT_EQ(with_waker, 1);
     // svkt_flow_create = false, svkt_flow_await = false: a parent awaiting its child records no flow at all
     const Zone* all = nullptr;
     for (const auto& z : f.zones)
         if (f.name_of(z) == "quiet_all") all = &z;
-    REQUIRE(all);
-    REQUIRE(zones_named(f, "quiet_zone").size() == 1);
-    for (const auto& fl : f.flows) CHECK_FALSE((fl.t >= all->t0 && fl.t <= all->t1));
+    ASSERT_TRUE(all);
+    ASSERT_EQ(zones_named(f, "quiet_zone").size(), 1);
+    for (const auto& fl : f.flows) EXPECT_FALSE((fl.t >= all->t0 && fl.t <= all->t1));
 }

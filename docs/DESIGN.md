@@ -38,14 +38,14 @@ tools/cli/                  `svkt` CLI: discover / capture / convert / info / ge
 viewer/                     Dear ImGui + GLFW + OpenGL3 viewer (svkt_viewer)
 python/svkt/                pure-Python producer client (+ python/tests, python/examples)
 examples/                   C++ example apps (CV pipeline sim, coroutines, multi-process)
-tests/{client,reader}/      doctest-based unit/system tests registered with ctest
+tests/{client,reader}/      GoogleTest unit/system tests registered with ctest (tests/common: shared helpers)
 tests/integration/          end-to-end scenarios (run_integration.py + svkt_integration_check)
 bench/                      overhead micro-benchmarks
 docker/                     Linux build/test container + CI script
 ```
 
 C++20 everywhere. Third-party via FetchContent, release archives pinned by SHA-256:
-doctest 2.5.3, imgui v1.91.5, glfw 3.4. The instrumentation library has **no** dependencies
+GoogleTest 1.18.0 (gtest and gtest_main, no gMock), imgui v1.91.5, glfw 3.4. The instrumentation library has **no** dependencies
 beyond the OS (ws2_32 on Windows, pthread on Linux) and is built as a **static**
 library by default (avoids general-dynamic TLS costs).
 

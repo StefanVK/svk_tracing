@@ -1,7 +1,7 @@
 // Related zones (related.hpp): preceding / following / connected over nesting and flow arrows.
 #include "builder.hpp"
 
-#include <doctest/doctest.h>
+#include "svkt_gtest.hpp"
 #include <svkt/reader/model.hpp>
 #include <svkt/reader/platform.hpp>
 #include <svkt/reader/related.hpp>
@@ -40,7 +40,7 @@ void ingest(TraceModel& m, const Builder& b) {
 
 uint32_t T(const TraceModel& m, uint64_t id) {
     const Track* t = m.find_track(0, id);
-    REQUIRE(t != nullptr);
+    SVKT_THROW_ON_FAILURE(EXPECT_NE(t, nullptr));
     return t->index;
 }
 
@@ -95,60 +95,62 @@ Builder pipeline() {
 
 }  // namespace
 
-TEST_CASE("related: preceding / following follow nesting one way and flows transitively") {
+// related: preceding / following follow nesting one way and flows transitively
+TEST(Related, PrecedingFollowingFollowNestingOneWayAndFlowsTransitively) {
     TraceModel m;
     ingest(m, pipeline());
     const uint32_t main = T(m, 100), worker = T(m, 200);
     const ZoneRef A{main, 0, 1000}, B{main, 1, 1100}, E{main, 0, 5000}, G{main, 1, 5100};
-    REQUIRE(m.resolve(B));
-    REQUIRE(m.resolve(G));
+    ASSERT_TRUE(m.resolve(B));
+    ASSERT_TRUE(m.resolve(G));
 
     // B -> (F1) D -> (F2) E > G. Not C (D's parent) and not S (D's sibling).
     RelatedSearch s;
     s.reset(m, B, RelatedDirection::Following);
-    CHECK(s.run(m));
-    CHECK(names(m, s.zones()) == S({"200:3100", "100:5000", "100:5100"}));
-    CHECK(s.flows() == std::vector<uint64_t>{F1, F2});
-    CHECK_FALSE(s.truncated());
+    EXPECT_TRUE(s.run(m));
+    EXPECT_EQ(names(m, s.zones()), S({"200:3100", "100:5000", "100:5100"}));
+    EXPECT_EQ(s.flows(), (std::vector<uint64_t>{F1, F2}));
+    EXPECT_FALSE(s.truncated());
 
     // A's descendants lead into the same chain.
-    CHECK(names(m, related_zones(m, A, RelatedDirection::Following)) ==
-          S({"100:1100", "200:3100", "100:5000", "100:5100"}));
+    EXPECT_TRUE(names(m, related_zones(m, A, RelatedDirection::Following)) ==
+                S({"100:1100", "200:3100", "100:5000", "100:5100"}));
 
     // G <- E (parent) <- (F2) D <- C (parent), D <- (F1) B <- A (parent). Not S, not E's other descendants.
-    CHECK(names(m, related_zones(m, G, RelatedDirection::Preceding)) ==
-          S({"100:5000", "200:3100", "200:3000", "100:1100", "100:1000"}));
-    CHECK(names(m, related_zones(m, E, RelatedDirection::Preceding)) ==
-          S({"200:3100", "200:3000", "100:1100", "100:1000"}));
+    EXPECT_TRUE(names(m, related_zones(m, G, RelatedDirection::Preceding)) ==
+                S({"100:5000", "200:3100", "200:3000", "100:1100", "100:1000"}));
+    EXPECT_TRUE(names(m, related_zones(m, E, RelatedDirection::Preceding)) ==
+                S({"200:3100", "200:3000", "100:1100", "100:1000"}));
 
     // Connected from G adds S (a descendant of C) but nothing unrelated (H, P, ...).
-    CHECK(names(m, related_zones(m, G, RelatedDirection::Connected)) ==
-          S({"100:5000", "200:3100", "200:3000", "200:3600", "100:1100", "100:1000"}));
+    EXPECT_TRUE(names(m, related_zones(m, G, RelatedDirection::Connected)) ==
+                S({"100:5000", "200:3100", "200:3000", "200:3600", "100:1100", "100:1000"}));
 
     // An unrelated zone has no related zones.
-    CHECK(related_zones(m, ZoneRef{worker, 0, 7000}, RelatedDirection::Connected).empty());
+    EXPECT_TRUE(related_zones(m, ZoneRef{worker, 0, 7000}, RelatedDirection::Connected).empty());
     // A stale reference yields nothing (and does not crash).
-    CHECK(related_zones(m, ZoneRef{worker, 0, 7001}, RelatedDirection::Connected).empty());
-    CHECK(related_zones(m, ZoneRef{}, RelatedDirection::Following).empty());
+    EXPECT_TRUE(related_zones(m, ZoneRef{worker, 0, 7001}, RelatedDirection::Connected).empty());
+    EXPECT_TRUE(related_zones(m, ZoneRef{}, RelatedDirection::Following).empty());
 }
 
-TEST_CASE("related: unbound points are skipped, fibers take part, cycles terminate") {
+// related: unbound points are skipped, fibers take part, cycles terminate
+TEST(Related, UnboundPointsAreSkippedFibersTakePartCyclesTerminate) {
     TraceModel m;
     ingest(m, pipeline());
     const uint32_t main = T(m, 100), worker = T(m, 200), fiber = T(m, 900);
     // F3: begin in P, step outside any zone, end in Q: P and Q stay connected.
-    CHECK(names(m, related_zones(m, ZoneRef{main, 0, 9000}, RelatedDirection::Following)) == S({"200:9600"}));
-    CHECK(names(m, related_zones(m, ZoneRef{worker, 0, 9600}, RelatedDirection::Preceding)) == S({"100:9000"}));
+    EXPECT_EQ(names(m, related_zones(m, ZoneRef{main, 0, 9000}, RelatedDirection::Following)), S({"200:9600"}));
+    EXPECT_EQ(names(m, related_zones(m, ZoneRef{worker, 0, 9600}, RelatedDirection::Preceding)), S({"100:9000"}));
     // F4: the waker flow into a coroutine on its fiber track.
-    CHECK(names(m, related_zones(m, ZoneRef{main, 0, 9800}, RelatedDirection::Following)) == S({"900:10000"}));
-    CHECK(names(m, related_zones(m, ZoneRef{fiber, 0, 10000}, RelatedDirection::Preceding)) == S({"100:9800"}));
+    EXPECT_EQ(names(m, related_zones(m, ZoneRef{main, 0, 9800}, RelatedDirection::Following)), S({"900:10000"}));
+    EXPECT_EQ(names(m, related_zones(m, ZoneRef{fiber, 0, 10000}, RelatedDirection::Preceding)), S({"100:9800"}));
     // F5 / F6 form a cycle X -> Y -> X.
     for (RelatedDirection d : {RelatedDirection::Preceding, RelatedDirection::Following, RelatedDirection::Connected}) {
         RelatedSearch s;
         s.reset(m, ZoneRef{main, 0, 20000}, d);
-        CHECK(s.run(m));
-        CHECK(names(m, s.zones()) == S({"200:21000"}));
-        CHECK(s.flows().size() == 2);
+        EXPECT_TRUE(s.run(m));
+        EXPECT_EQ(names(m, s.zones()), S({"200:21000"}));
+        EXPECT_EQ(s.flows().size(), 2);
     }
 }
 
@@ -185,21 +187,22 @@ Builder fibers() {
 
 }  // namespace
 
-TEST_CASE("related: a fiber's slice index finds the slice running it at a time") {
+// related: a fiber's slice index finds the slice running it at a time
+TEST(Related, AFibersSliceIndexFindsTheSliceRunningItAtATime) {
     TraceModel m;
     ingest(m, fibers());
     const uint32_t main = T(m, 100), worker = T(m, 200), coro = T(m, 900), other = T(m, 901);
-    CHECK(m.track(coro).fiber_slices().size() == 2);
-    CHECK(m.track(other).fiber_slices().size() == 1);
-    CHECK(m.track(worker).fiber_slices().empty());
-    CHECK(m.fiber_slice_at(coro, 1100) == ZoneRef{worker, 1, 1100});
-    CHECK(m.fiber_slice_at(coro, 1300) == ZoneRef{worker, 1, 1100});
-    CHECK(m.fiber_slice_at(coro, 3200) == ZoneRef{main, 1, 3100});
-    CHECK_FALSE(m.fiber_slice_at(coro, 2000).valid());  // suspended
-    CHECK_FALSE(m.fiber_slice_at(coro, 1050).valid());
-    CHECK_FALSE(m.fiber_slice_at(other, 1200).valid());  // another fiber's slice
-    CHECK_FALSE(m.fiber_slice_at(worker, 1200).valid());
-    CHECK_FALSE(m.fiber_slice_at(12345, 1200).valid());
+    EXPECT_EQ(m.track(coro).fiber_slices().size(), 2);
+    EXPECT_EQ(m.track(other).fiber_slices().size(), 1);
+    EXPECT_TRUE(m.track(worker).fiber_slices().empty());
+    EXPECT_EQ(m.fiber_slice_at(coro, 1100), (ZoneRef{worker, 1, 1100}));
+    EXPECT_EQ(m.fiber_slice_at(coro, 1300), (ZoneRef{worker, 1, 1100}));
+    EXPECT_EQ(m.fiber_slice_at(coro, 3200), (ZoneRef{main, 1, 3100}));
+    EXPECT_FALSE(m.fiber_slice_at(coro, 2000).valid());  // suspended
+    EXPECT_FALSE(m.fiber_slice_at(coro, 1050).valid());
+    EXPECT_FALSE(m.fiber_slice_at(other, 1200).valid());  // another fiber's slice
+    EXPECT_FALSE(m.fiber_slice_at(worker, 1200).valid());
+    EXPECT_FALSE(m.fiber_slice_at(12345, 1200).valid());
 
     // Slices arriving out of order (a late chunk) are merged into the index.
     Builder late = rel_preamble();  // (same producer instance: the same stream)
@@ -212,8 +215,8 @@ TEST_CASE("related: a fiber's slice index finds the slice running it at a time")
         m.end_manual_source(s);
         m.ingest_all();
     }
-    CHECK(m.track(coro).fiber_slices().size() == 3);
-    CHECK(m.fiber_slice_at(coro, 550) == ZoneRef{worker, 0, 500});
+    EXPECT_EQ(m.track(coro).fiber_slices().size(), 3);
+    EXPECT_EQ(m.fiber_slice_at(coro, 550), (ZoneRef{worker, 0, 500}));
 
     // Evicting the threads' data leaves index entries that no longer resolve: pruned, never resolved.
     Builder end = rel_preamble();
@@ -226,49 +229,51 @@ TEST_CASE("related: a fiber's slice index finds the slice running it at a time")
         m.ingest_all();
     }
     m.evict_to(0);
-    CHECK_FALSE(m.resolve(ZoneRef{worker, 1, 1100}));
-    CHECK_FALSE(m.fiber_slice_at(coro, 1200).valid());
-    CHECK(m.track(coro).fiber_slices().empty());
-    CHECK(m.track(other).fiber_slices().empty());
+    EXPECT_FALSE(m.resolve(ZoneRef{worker, 1, 1100}));
+    EXPECT_FALSE(m.fiber_slice_at(coro, 1200).valid());
+    EXPECT_TRUE(m.track(coro).fiber_slices().empty());
+    EXPECT_TRUE(m.track(other).fiber_slices().empty());
 }
 
-TEST_CASE("related: fiber slices nest the fiber's zones across tracks") {
+// related: fiber slices nest the fiber's zones across tracks
+TEST(Related, FiberSlicesNestTheFibersZonesAcrossTracks) {
     TraceModel m;
     ingest(m, fibers());
     const uint32_t main = T(m, 100), worker = T(m, 200), coro = T(m, 900);
     const ZoneRef R1{worker, 0, 1000}, slice2{main, 1, 3100}, q{coro, 1, 3150};
-    REQUIRE(m.resolve(R1));
-    REQUIRE(m.resolve(slice2));
-    REQUIRE(m.resolve(q));
+    ASSERT_TRUE(m.resolve(R1));
+    ASSERT_TRUE(m.resolve(slice2));
+    ASSERT_TRUE(m.resolve(q));
 
     // q began in the second slice (on main, in L); its fiber parent, the lifetime zone, in the first (on worker,
     // in R1).
-    CHECK(names(m, related_zones(m, q, RelatedDirection::Preceding)) ==
-          S({"900:1100", "100:3100", "100:3000", "200:1100", "200:1000"}));
+    EXPECT_TRUE(names(m, related_zones(m, q, RelatedDirection::Preceding)) ==
+                S({"900:1100", "100:3100", "100:3000", "200:1100", "200:1000"}));
     // What R1 ran: both slices and the zones beginning in them, and the lifetime zone's later child q.
-    CHECK(names(m, related_zones(m, R1, RelatedDirection::Following)) ==
-          S({"200:1100", "200:1400", "900:1100", "900:1150", "900:3150", "901:1400"}));
+    EXPECT_TRUE(names(m, related_zones(m, R1, RelatedDirection::Following)) ==
+                S({"200:1100", "200:1400", "900:1100", "900:1150", "900:3150", "901:1400"}));
     // A slice is followed by the zones that begin in it only (not the lifetime zone that began earlier).
-    CHECK(names(m, related_zones(m, slice2, RelatedDirection::Following)) == S({"900:3150"}));
+    EXPECT_EQ(names(m, related_zones(m, slice2, RelatedDirection::Following)), S({"900:3150"}));
 
     // Connected from q: the coroutine, where it ran and in which work items, but not what else those ran (the
     // other fiber's slice in R1).
-    CHECK(names(m, related_zones(m, q, RelatedDirection::Connected)) ==
-          S({"900:1100", "900:1150", "100:3100", "100:3000", "200:1100", "200:1000"}));
+    EXPECT_TRUE(names(m, related_zones(m, q, RelatedDirection::Connected)) ==
+                S({"900:1100", "900:1150", "100:3100", "100:3000", "200:1100", "200:1000"}));
     // Connected from R1 itself expands its contents as before, the other fiber included.
-    CHECK(names(m, related_zones(m, R1, RelatedDirection::Connected)) ==
-          S({"200:1100", "200:1400", "900:1100", "900:1150", "900:3150", "901:1400", "100:3100", "100:3000"}));
+    EXPECT_TRUE(names(m, related_zones(m, R1, RelatedDirection::Connected)) ==
+                S({"200:1100", "200:1400", "900:1100", "900:1150", "900:3150", "901:1400", "100:3100", "100:3000"}));
 
     // Resumable in single steps with the same result.
     RelatedSearch s;
     s.reset(m, q, RelatedDirection::Connected);
     int calls = 0;
     while (!s.run(m, 1)) ++calls;
-    CHECK(calls > 6);
-    CHECK(names(m, s.zones()) == names(m, related_zones(m, q, RelatedDirection::Connected)));
+    EXPECT_GT(calls, 6);
+    EXPECT_EQ(names(m, s.zones()), names(m, related_zones(m, q, RelatedDirection::Connected)));
 }
 
-TEST_CASE("related: points without a zone are reported on the side searched") {
+// related: points without a zone are reported on the side searched
+TEST(Related, PointsWithoutAZoneAreReportedOnTheSideSearched) {
     // worker: Z [1000,2000] (end F1; begin F2, end F2), Y [5000,6000] (end F3; begin F4)
     // main:   F1 begin at 900 outside any zone (what started Z); F2 step at 1500 (Z passes main and comes back);
     //         an instant at 3000 (begin F3: bound to the instant, not to a zone); F4 steps at 7000 and 7100, no end
@@ -291,17 +296,17 @@ TEST_CASE("related: points without a zone are reported on the side searched") {
     ingest(m, b);
     const uint32_t main = T(m, 100), worker = T(m, 200);
     const ZoneRef Z{worker, 0, 1000}, Y{worker, 0, 5000};
-    REQUIRE(m.resolve(Z));
-    REQUIRE(m.resolve(Y));
+    ASSERT_TRUE(m.resolve(Z));
+    ASSERT_TRUE(m.resolve(Y));
     auto points = [&](const ZoneRef& start, RelatedDirection d, size_t max_zones = RelatedSearch::kDefaultMaxZones) {
         RelatedSearch s;
         s.reset(m, start, d, max_zones);
         while (!s.run(m, 1)) {
         }
-        CHECK(s.zones().empty());
+        EXPECT_TRUE(s.zones().empty());
         std::vector<std::string> v;
         for (const RelatedPoint& p : s.points()) {
-            CHECK(p.track == main);
+            EXPECT_EQ(p.track, main);
             v.push_back(std::to_string(p.flow_id == F1   ? 1
                                        : p.flow_id == F2 ? 2
                                        : p.flow_id == F3 ? 3
@@ -315,23 +320,23 @@ TEST_CASE("related: points without a zone are reported on the side searched") {
     };
     using Ids = std::vector<uint64_t>;
     // Z: F1's begin precedes it; F2's step both follows (after its begin) and precedes (before its end) it.
-    CHECK(points(Z, RelatedDirection::Preceding) == std::make_pair(S({"1@900", "2@1500"}), Ids{F1, F2}));
-    CHECK(points(Z, RelatedDirection::Following) == std::make_pair(S({"2@1500"}), Ids{F2}));
-    CHECK(points(Z, RelatedDirection::Connected) == std::make_pair(S({"1@900", "2@1500"}), Ids{F1, F2}));  // once
+    EXPECT_EQ(points(Z, RelatedDirection::Preceding), std::make_pair(S({"1@900", "2@1500"}), Ids{F1, F2}));
+    EXPECT_EQ(points(Z, RelatedDirection::Following), std::make_pair(S({"2@1500"}), Ids{F2}));
+    EXPECT_EQ(points(Z, RelatedDirection::Connected), std::make_pair(S({"1@900", "2@1500"}), Ids{F1, F2}));  // once
     // Y: the instant precedes it; both trailing steps follow it (to the chain's end).
-    CHECK(points(Y, RelatedDirection::Preceding) == std::make_pair(S({"3@3000"}), Ids{F3}));
-    CHECK(points(Y, RelatedDirection::Following) == std::make_pair(S({"4@7000", "4@7100"}), Ids{F4}));
+    EXPECT_EQ(points(Y, RelatedDirection::Preceding), std::make_pair(S({"3@3000"}), Ids{F3}));
+    EXPECT_EQ(points(Y, RelatedDirection::Following), std::make_pair(S({"4@7000", "4@7100"}), Ids{F4}));
     // More points than the limit: the rest is dropped and the result says so.
     {
         RelatedSearch s;
         s.reset(m, Y, RelatedDirection::Following, 1);
-        CHECK(s.run(m));
-        CHECK(s.points().size() == 1);
-        CHECK(s.truncated());
+        EXPECT_TRUE(s.run(m));
+        EXPECT_EQ(s.points().size(), 1);
+        EXPECT_TRUE(s.truncated());
         s.reset(m, Y, RelatedDirection::Following, 2);
-        CHECK(s.run(m));
-        CHECK(s.points().size() == 2);
-        CHECK_FALSE(s.truncated());
+        EXPECT_TRUE(s.run(m));
+        EXPECT_EQ(s.points().size(), 2);
+        EXPECT_FALSE(s.truncated());
     }
     // A zone holding many points of a chain, with points outside any zone between them, reports each once.
     Builder b2 = rel_preamble();
@@ -347,15 +352,16 @@ TEST_CASE("related: points without a zone are reported on the side searched") {
     for (RelatedDirection d : {RelatedDirection::Preceding, RelatedDirection::Following, RelatedDirection::Connected}) {
         RelatedSearch s;
         s.reset(m2, ZoneRef{T(m2, 200), 0, 1000}, d);
-        CHECK(s.run(m2));
-        CHECK(s.zones().empty());
+        EXPECT_TRUE(s.run(m2));
+        EXPECT_TRUE(s.zones().empty());
         // (Preceding: the last point on main comes after every point of the zone.)
-        CHECK(s.points().size() == (d == RelatedDirection::Preceding ? 199u : 200u));
-        CHECK(s.flows() == Ids{F5});
+        EXPECT_EQ(s.points().size(), (d == RelatedDirection::Preceding ? 199u : 200u));
+        EXPECT_EQ(s.flows(), Ids{F5});
     }
 }
 
-TEST_CASE("related: resumable in small steps, bounded by the zone limit") {
+// related: resumable in small steps, bounded by the zone limit
+TEST(Related, ResumableInSmallStepsBoundedByTheZoneLimit) {
     TraceModel m;
     ingest(m, pipeline());
     const ZoneRef A{T(m, 100), 0, 1000};
@@ -366,9 +372,9 @@ TEST_CASE("related: resumable in small steps, bounded by the zone limit") {
     step.reset(m, A, RelatedDirection::Connected);
     size_t calls = 0;
     while (!step.run(m, 1)) ++calls;
-    CHECK(calls > 2);
-    CHECK(names(m, step.zones()) == names(m, full.zones()));
-    CHECK(step.flows() == full.flows());
+    EXPECT_GT(calls, 2);
+    EXPECT_EQ(names(m, step.zones()), names(m, full.zones()));
+    EXPECT_EQ(step.flows(), full.flows());
 
     // A parent with 50 children: the limit stops the search and reports truncation.
     Builder b = rel_preamble();
@@ -380,15 +386,16 @@ TEST_CASE("related: resumable in small steps, bounded by the zone limit") {
     ingest(m2, b);
     const ZoneRef parent{T(m2, 100), 0, 1000};
     bool truncated = false;
-    CHECK(related_zones(m2, parent, RelatedDirection::Following, 10, &truncated).size() == 10);
-    CHECK(truncated);
-    CHECK(related_zones(m2, parent, RelatedDirection::Following, 1000, &truncated).size() == 50);
-    CHECK_FALSE(truncated);
+    EXPECT_EQ(related_zones(m2, parent, RelatedDirection::Following, 10, &truncated).size(), 10);
+    EXPECT_TRUE(truncated);
+    EXPECT_EQ(related_zones(m2, parent, RelatedDirection::Following, 1000, &truncated).size(), 50);
+    EXPECT_FALSE(truncated);
     // A child's preceding zones: just the parent (siblings are not ancestors).
-    CHECK(related_zones(m2, ZoneRef{T(m2, 100), 1, 1100}, RelatedDirection::Preceding).size() == 1);
+    EXPECT_EQ(related_zones(m2, ZoneRef{T(m2, 100), 1, 1100}, RelatedDirection::Preceding).size(), 1);
 }
 
-TEST_CASE("related: open zones nest like closed ones") {
+// related: open zones nest like closed ones
+TEST(Related, OpenZonesNestLikeClosedOnes) {
     Builder b = rel_preamble();
     const uint64_t F = P::make_flow_id(1, 9);
     b.begin_events(100);
@@ -403,14 +410,15 @@ TEST_CASE("related: open zones nest like closed ones") {
     ingest(m, b);
     const uint32_t worker = T(m, 200);
     const ZoneRef outer{worker, ZoneRef::kOpenLane, 2000}, inner{worker, ZoneRef::kOpenLane, 2100};
-    REQUIRE(m.resolve(outer));
-    REQUIRE(m.resolve(inner));
-    CHECK(names(m, related_zones(m, outer, RelatedDirection::Following)) == S({"200:2100"}));
-    CHECK(names(m, related_zones(m, inner, RelatedDirection::Preceding)) == S({"200:2000", "100:1000"}));
-    CHECK(names(m, related_zones(m, ZoneRef{T(m, 100), 0, 1000}, RelatedDirection::Following)) == S({"200:2100"}));
+    ASSERT_TRUE(m.resolve(outer));
+    ASSERT_TRUE(m.resolve(inner));
+    EXPECT_EQ(names(m, related_zones(m, outer, RelatedDirection::Following)), S({"200:2100"}));
+    EXPECT_EQ(names(m, related_zones(m, inner, RelatedDirection::Preceding)), S({"200:2000", "100:1000"}));
+    EXPECT_EQ(names(m, related_zones(m, ZoneRef{T(m, 100), 0, 1000}, RelatedDirection::Following)), S({"200:2100"}));
 }
 
-TEST_CASE("related: a long outer zone with many children and arrows stays bounded per step") {
+// related: a long outer zone with many children and arrows stays bounded per step
+TEST(Related, ALongOuterZoneWithManyChildrenAndArrowsStaysBoundedPerStep) {
     // 150000 children, each with an arrow to a zone on another thread: Following from the outer zone hits the zone
     // limit. Each run(1024) call must stay short enough for a UI frame budget even though one expansion (the outer
     // zone's descendants) is large.
@@ -430,7 +438,7 @@ TEST_CASE("related: a long outer zone with many children and arrows stays bounde
     TraceModel m;
     ingest(m, b);
     const ZoneRef outer{T(m, 100), 0, 1000};
-    REQUIRE(m.resolve(outer));
+    ASSERT_TRUE(m.resolve(outer));
     for (RelatedDirection d : {RelatedDirection::Following, RelatedDirection::Connected}) {
         RelatedSearch s;
         s.reset(m, outer, d);
@@ -448,18 +456,19 @@ TEST_CASE("related: a long outer zone with many children and arrows stays bounde
         }
         // Deterministic form of "bounded per call": every zone added costs at least one work unit (an arrow visit
         // can add two), so one call adds at most ~2 x 1024; the outer zone's 150000 descendants need many calls.
-        CHECK(max_added <= 2 * 1024 + 2);
-        CHECK(calls >= RelatedSearch::kDefaultMaxZones / (2 * 1024 + 2));
-        CHECK(s.truncated());
-        CHECK(s.zones().size() == RelatedSearch::kDefaultMaxZones);
-        MESSAGE("related: " << (d == RelatedDirection::Following ? "following" : "connected") << " total "
-                            << double(total) / 1e6 << " ms, longest run(1024) " << double(worst) / 1e6 << " ms");
+        EXPECT_LE(max_added, 2 * 1024 + 2);
+        EXPECT_GE(calls, RelatedSearch::kDefaultMaxZones / (2 * 1024 + 2));
+        EXPECT_TRUE(s.truncated());
+        EXPECT_EQ(s.zones().size(), RelatedSearch::kDefaultMaxZones);
+        SVKT_NOTE("related: " << (d == RelatedDirection::Following ? "following" : "connected") << " total "
+                              << double(total) / 1e6 << " ms, longest run(1024) " << double(worst) / 1e6 << " ms");
     }
     // From one child: just its arrow target (and nothing else).
-    CHECK(related_zones(m, ZoneRef{T(m, 100), 1, 1000 + 500 * 10}, RelatedDirection::Following).size() == 1);
+    EXPECT_EQ(related_zones(m, ZoneRef{T(m, 100), 1, 1000 + 500 * 10}, RelatedDirection::Following).size(), 1);
 }
 
-TEST_CASE("related: data ingested between steps, and an open zone that closes mid-search") {
+// related: data ingested between steps, and an open zone that closes mid-search
+TEST(Related, DataIngestedBetweenStepsAndAnOpenZoneThatClosesMidSearch) {
     const uint64_t Fin = P::make_flow_id(1, 50);
     TraceModel m;
     SourceId src = m.add_manual_source("live");
@@ -480,19 +489,19 @@ TEST_CASE("related: data ingested between steps, and an open zone that closes mi
     feed(b1);
     const uint32_t main = T(m, 100);
     const ZoneRef outer_open{main, ZoneRef::kOpenLane, 1000};
-    REQUIRE(m.resolve(outer_open));
+    ASSERT_TRUE(m.resolve(outer_open));
 
     // Following from the open outer zone, one unit per call: the descendant scan is in progress after part 1 ...
     RelatedSearch fol;
     fol.reset(m, outer_open, RelatedDirection::Following);
     for (int i = 0; i < 40; ++i) fol.run(m, 1);
-    CHECK_FALSE(fol.done());
+    EXPECT_FALSE(fol.done());
     // ... and preceding from a child has queued the open outer zone without expanding it yet.
     RelatedSearch prec;
     prec.reset(m, ZoneRef{main, 1, 1100}, RelatedDirection::Preceding);
     prec.run(m, 1);  // starts the child
     prec.run(m, 1);  // its ancestors: the open outer zone is queued
-    CHECK_FALSE(prec.done());
+    EXPECT_FALSE(prec.done());
 
     // Part 2: 100 more children, then the outer zone closes carrying the end of Fin.
     Builder b2;
@@ -501,21 +510,22 @@ TEST_CASE("related: data ingested between steps, and an open zone that closes mi
     b2.zone(1, 0, 1, 0, 1000, 5000, {{3, Fin}});
     b2.end_events();
     feed(b2);
-    CHECK_FALSE(m.resolve(outer_open));  // closed: now in depth lane 0
-    REQUIRE(m.resolve(ZoneRef{main, 0, 1000}));
+    EXPECT_FALSE(m.resolve(outer_open));  // closed: now in depth lane 0
+    ASSERT_TRUE(m.resolve(ZoneRef{main, 0, 1000}));
 
     while (!fol.run(m, 7)) {
     }
     // The scan resumed by time: the children of part 2 lie after the resume point and are found too. (The open
     // start zone keeps its descendant scan bounded by kTimeMax; nothing else is on the track.)
-    CHECK(fol.zones().size() == 200);
+    EXPECT_EQ(fol.zones().size(), 200);
     while (!prec.run(m, 3)) {
     }
     // The queued open ref was found again in its depth lane, so its incoming arrow (Fin) was followed.
-    CHECK(names(m, prec.zones()) == S({"100:1000", "200:500"}));
+    EXPECT_EQ(names(m, prec.zones()), S({"100:1000", "200:500"}));
 }
 
-TEST_CASE("related: equal begins in overflow rows, long chains, truncated chains") {
+// related: equal begins in overflow rows, long chains, truncated chains
+TEST(Related, EqualBeginsInOverflowRowsLongChainsTruncatedChains) {
     Builder b = rel_preamble();
     // A parent with 20 CROSS_CONTEXT children that all begin at the same time (overflow rows; resume_skip). Ends
     // 2 us apart: closer ones would be merged as duplicates (1 us tolerance).
@@ -545,15 +555,15 @@ TEST_CASE("related: equal begins in overflow rows, long chains, truncated chains
     s.reset(m, ZoneRef{main, 0, 1000}, RelatedDirection::Following);
     while (!s.run(m, 1)) {
     }
-    CHECK(s.zones().size() == 20);
-    for (const RelatedZone& z : s.zones()) CHECK(z.ref.lane < 0);  // all in overflow rows
+    EXPECT_EQ(s.zones().size(), 20);
+    for (const RelatedZone& z : s.zones()) EXPECT_LT(z.ref.lane, 0);  // all in overflow rows
 
-    CHECK(names(m, related_zones(m, ZoneRef{worker, 0, 10000}, RelatedDirection::Following)) ==
-          S({"200:11000", "200:14000"}));
-    CHECK(names(m, related_zones(m, ZoneRef{worker, 0, 14000}, RelatedDirection::Preceding)) ==
-          S({"200:11000", "200:10000"}));
+    EXPECT_TRUE(names(m, related_zones(m, ZoneRef{worker, 0, 10000}, RelatedDirection::Following)) ==
+                S({"200:11000", "200:14000"}));
+    EXPECT_TRUE(names(m, related_zones(m, ZoneRef{worker, 0, 14000}, RelatedDirection::Preceding)) ==
+                S({"200:11000", "200:10000"}));
 
     bool truncated = false;
-    CHECK(related_zones(m, ZoneRef{worker, 0, 20000}, RelatedDirection::Following, 1000, &truncated).empty());
-    CHECK(truncated);
+    EXPECT_TRUE(related_zones(m, ZoneRef{worker, 0, 20000}, RelatedDirection::Following, 1000, &truncated).empty());
+    EXPECT_TRUE(truncated);
 }

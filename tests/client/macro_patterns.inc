@@ -200,11 +200,11 @@ void run_and_check(Build build, bool zones_active) {
     const int side_effects = probe(fib, 9);
     coro_probe();
     const bool compiled_in = build == Build::Enabled;
-    CHECK(side_effects == (compiled_in ? kProbeSideEffects : 0));
-    CHECK(g_counts.eager == (compiled_in ? kProbeEager + kCoroEager : 0));
-    CHECK(g_counts.chain == (build == Build::Disabled ? 0 : kProbeChain + kCoroChain));
-    CHECK(g_counts.named == kProbeNamed);
-    CHECK(g_counts.lazy == (compiled_in && zones_active ? kProbeLazy : 0));
+    EXPECT_EQ(side_effects, (compiled_in ? kProbeSideEffects : 0));
+    EXPECT_EQ(g_counts.eager, (compiled_in ? kProbeEager + kCoroEager : 0));
+    EXPECT_EQ(g_counts.chain, (build == Build::Disabled ? 0 : kProbeChain + kCoroChain));
+    EXPECT_EQ(g_counts.named, kProbeNamed);
+    EXPECT_EQ(g_counts.lazy, (compiled_in && zones_active ? kProbeLazy : 0));
 }
 
 }  // namespace patterns

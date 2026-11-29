@@ -4,7 +4,7 @@
 #   svkt_viewer_imgui  - Dear ImGui core (no backend; usable headless in tests)
 #   svkt_viewer_lib    - all viewer logic and UI (timeline, panels, jobs, synthetic data, PNG writer); no GL / GLFW
 #   svkt_viewer        - the executable (GLFW window, OpenGL3 backend, offscreen capture, --selftest/--screenshot)
-#   svkt_viewer_tests  - doctest unit tests + headless UI frames (registered with ctest)
+#   svkt_viewer_tests  - GoogleTest unit tests + headless UI frames (registered with ctest)
 include(FetchContent)
 if(POLICY CMP0135)
   cmake_policy(SET CMP0135 NEW)  # extracted files get the extraction time (CMake >= 3.24)
@@ -101,9 +101,11 @@ set_source_files_properties(
   PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/W0,-w>")
 
 # ---- tests -------------------------------------------------------------------------------------------------------
-if(SVKT_BUILD_TESTS AND TARGET doctest::doctest)
-  add_executable(svkt_viewer_tests tests/test_viewer.cpp tests/test_ui.cpp)
-  target_link_libraries(svkt_viewer_tests PRIVATE svkt_viewer_lib doctest::doctest)
+if(SVKT_BUILD_TESTS AND TARGET GTest::gtest_main)
+  # Name order: the tests run file by file in link order (the order doctest ran them in before).
+  add_executable(svkt_viewer_tests tests/test_ui.cpp tests/test_viewer.cpp)
+  target_link_libraries(svkt_viewer_tests PRIVATE svkt_viewer_lib GTest::gtest_main)
+  target_include_directories(svkt_viewer_tests PRIVATE ${PROJECT_SOURCE_DIR}/tests/common)
   svkt_set_warnings(svkt_viewer_tests)
   add_test(NAME viewer_tests COMMAND svkt_viewer_tests WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
   set_tests_properties(viewer_tests PROPERTIES TIMEOUT 600)

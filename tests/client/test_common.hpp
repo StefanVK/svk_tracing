@@ -1,6 +1,6 @@
 #pragma once
 
-#include "perf_gate.hpp"  // env_long, perf_gates, SVKT_PERF_CHECK
+#include "perf_gate.hpp"  // env_long, perf_gates, SVKT_PERF_EXPECT_*
 #include "svkt_test_decoder.hpp"
 
 #include <svkt/svkt.hpp>

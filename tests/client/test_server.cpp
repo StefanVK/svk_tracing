@@ -2,8 +2,7 @@
 // 127.0.0.1:<ephemeral> and test consumers (svkt_test_consumer.hpp) that decode every message.
 // Timeouts are shortened through server_set_test_hooks(); discovery uses a temporary registry
 // directory and loopback-only multicast.
-#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
-#include <doctest/doctest.h>
+#include "svkt_gtest.hpp"
 
 #include "core.hpp"
 #include "discovery.hpp"
@@ -168,9 +167,9 @@ void wait_disconnected() {
 }
 
 void check_clean(const File& f) {
-    for (const auto& e : f.errors) FAIL_CHECK(e);
-    CHECK(f.undefined_refs == 0);
-    CHECK(f.thread_data_after_end == 0);  // a thread's TrackEnd follows its records (PROTOCOL 4)
+    for (const auto& e : f.errors) ADD_FAILURE() << e;
+    EXPECT_EQ(f.undefined_refs, 0);
+    EXPECT_EQ(f.thread_data_after_end, 0);  // a thread's TrackEnd follows its records (PROTOCOL 4)
 }
 
 std::vector<uint8_t> read_all(const std::string& p) { return read_file(p); }
@@ -230,25 +229,27 @@ private:
 
 }  // namespace
 
-TEST_CASE("save request helpers: tag sanitising and file names") {
-    CHECK(sd::sanitize_save_tag("ok-tag_1") == "ok-tag_1");
-    CHECK(sd::sanitize_save_tag("a b/../c\\d:e") == "a_b____c_d_e");
-    CHECK(sd::sanitize_save_tag(std::string(100, 'x')).size() == 48);
-    CHECK(sd::sanitize_save_tag("") == "");
-    CHECK(sd::sanitize_process_name("..") == "__");
-    CHECK(sd::sanitize_process_name("") == "process");
-    CHECK(sd::sanitize_process_name("my app.exe") == "my_app.exe");
+// save request helpers: tag sanitising and file names
+TEST(Server, SaveRequestHelpersTagSanitisingAndFileNames) {
+    EXPECT_EQ(sd::sanitize_save_tag("ok-tag_1"), "ok-tag_1");
+    EXPECT_EQ(sd::sanitize_save_tag("a b/../c\\d:e"), "a_b____c_d_e");
+    EXPECT_EQ(sd::sanitize_save_tag(std::string(100, 'x')).size(), 48);
+    EXPECT_EQ(sd::sanitize_save_tag(""), "");
+    EXPECT_EQ(sd::sanitize_process_name(".."), "__");
+    EXPECT_EQ(sd::sanitize_process_name(""), "process");
+    EXPECT_EQ(sd::sanitize_process_name("my app.exe"), "my_app.exe");
     // 2024-02-03 04:05:06 UTC
     const uint64_t t = 1706933106ull * 1000000000ull;
-    CHECK(sd::make_save_file_name("cam", 42, t, "", 0) == "cam_42_20240203-040506.svkt");
-    CHECK(sd::make_save_file_name("cam", 42, t, "x/y", 1) == "cam_42_20240203-040506_x_y.json");
+    EXPECT_EQ(sd::make_save_file_name("cam", 42, t, "", 0), "cam_42_20240203-040506.svkt");
+    EXPECT_EQ(sd::make_save_file_name("cam", 42, t, "x/y", 1), "cam_42_20240203-040506_x_y.json");
 }
 
-TEST_CASE("handshake, Hello, clock log, history, live events, definitions, open zones, ping") {
+// handshake, Hello, clock log, history, live events, definitions, open zones, ping
+TEST(Server, HandshakeHelloClockLogHistoryLiveEventsDefinitionsOpenZonesPing) {
     Env& e = env();
-    REQUIRE(e.ok);
-    REQUIRE(e.port != 0);
-    CHECK(svkt::stats().port == e.port);
+    ASSERT_TRUE(e.ok);
+    ASSERT_NE(e.port, 0);
+    EXPECT_EQ(svkt::stats().port, e.port);
 
     {
         SVKT_ZONE("hist_zone").arg("k", 7);
@@ -267,72 +268,72 @@ TEST_CASE("handshake, Hello, clock log, history, live events, definitions, open 
     while (!in_zone) std::this_thread::yield();
 
     Consumer c;
-    REQUIRE(connect_history(c));
+    ASSERT_TRUE(connect_history(c));
     const File& f = c.f;
-    CHECK(c.header_ok);
-    CHECK(c.header_version == proto::kVersion);
-    CHECK(c.header_role == static_cast<uint16_t>(proto::Role::Producer));
-    REQUIRE(!f.msg_types.empty());
-    CHECK(f.msg_types[0] == static_cast<uint8_t>(proto::Msg::Hello));
+    EXPECT_TRUE(c.header_ok);
+    EXPECT_EQ(c.header_version, proto::kVersion);
+    EXPECT_EQ(c.header_role, static_cast<uint16_t>(proto::Role::Producer));
+    ASSERT_FALSE(f.msg_types.empty());
+    EXPECT_EQ(f.msg_types[0], static_cast<uint8_t>(proto::Msg::Hello));
     // Hello, SystemInfo, all retained ClockSync, HistoryBegin
     size_t hb = 0;
     while (hb < f.msg_types.size() && f.msg_types[hb] != static_cast<uint8_t>(proto::Msg::HistoryBegin)) ++hb;
-    REQUIRE(hb < f.msg_types.size());
-    CHECK(hb >= 3);
-    CHECK(f.msg_types[1] == static_cast<uint8_t>(proto::Msg::SystemInfo));
-    for (size_t i = 2; i < hb; ++i) CHECK(f.msg_types[i] == static_cast<uint8_t>(proto::Msg::ClockSync));
-    CHECK(f.hello.minor == proto::kMinorRevision);
+    ASSERT_LT(hb, f.msg_types.size());
+    EXPECT_GE(hb, 3);
+    EXPECT_EQ(f.msg_types[1], static_cast<uint8_t>(proto::Msg::SystemInfo));
+    for (size_t i = 2; i < hb; ++i) EXPECT_EQ(f.msg_types[i], static_cast<uint8_t>(proto::Msg::ClockSync));
+    EXPECT_EQ(f.hello.minor, proto::kMinorRevision);
     // The machine facts every supported OS provides (PROTOCOL 4); cpu may be missing (e.g. some VMs).
     std::map<std::string, std::string> si(f.system_info.begin(), f.system_info.end());
-    CHECK(si.size() == f.system_info.size());  // no repeated keys
-    CHECK(!si["os"].empty());
-    CHECK(!si["arch"].empty());
-    CHECK(std::stoull(si["logical_cpus"]) >= 1);
-    CHECK(std::stoull(si["ram_bytes"]) >= (64ull << 20));
-    CHECK(std::stoull(si["page_size"]) >= 4096);
-    CHECK(f.history_reason == 0);
-    CHECK(f.hello.instance == svkt::instance_id());
-    CHECK(f.hello.process == "svkt_server_test");
-    CHECK(f.hello.pid == sd::os::process_id());
-    CHECK((f.hello.caps & proto::caps::PingPong) != 0);
-    CHECK((f.hello.caps & proto::caps::SaveRequest) != 0);
-    CHECK((f.hello.caps & proto::caps::SetStreamLevel) != 0);
-    CHECK((f.hello.caps & proto::caps::OpenZones) != 0);
-    CHECK(svkt::stats().client_connected);
+    EXPECT_EQ(si.size(), f.system_info.size());  // no repeated keys
+    EXPECT_FALSE(si["os"].empty());
+    EXPECT_FALSE(si["arch"].empty());
+    EXPECT_GE(std::stoull(si["logical_cpus"]), 1);
+    EXPECT_GE(std::stoull(si["ram_bytes"]), (64ull << 20));
+    EXPECT_GE(std::stoull(si["page_size"]), 4096);
+    EXPECT_EQ(f.history_reason, 0);
+    EXPECT_EQ(f.hello.instance, svkt::instance_id());
+    EXPECT_EQ(f.hello.process, "svkt_server_test");
+    EXPECT_EQ(f.hello.pid, sd::os::process_id());
+    EXPECT_NE((f.hello.caps & proto::caps::PingPong), 0);
+    EXPECT_NE((f.hello.caps & proto::caps::SaveRequest), 0);
+    EXPECT_NE((f.hello.caps & proto::caps::SetStreamLevel), 0);
+    EXPECT_NE((f.hello.caps & proto::caps::OpenZones), 0);
+    EXPECT_TRUE(svkt::stats().client_connected);
 
     // history content
-    REQUIRE(count_zones(f, "hist_zone") == 1);
+    ASSERT_EQ(count_zones(f, "hist_zone"), 1);
     for (const auto& z : f.zones)
         if (f.name_of(z) == "hist_zone") {
             const Arg* a = f.arg(z.args, "k");
-            REQUIRE(a);
-            CHECK(a->u == 7);
+            ASSERT_TRUE(a);
+            EXPECT_EQ(a->u, 7);
         }
-    CHECK(count_instants(f, "hist_instant") == 1);
+    EXPECT_EQ(count_instants(f, "hist_instant"), 1);
     bool msg = false;
     for (const auto& m : f.messages) msg = msg || m.text == "hist message";
-    CHECK(msg);
+    EXPECT_TRUE(msg);
     const uint64_t hung_track = track_by_name(f, "hung thread");
-    CHECK(hung_track != 0);
+    EXPECT_NE(hung_track, 0);
     bool hung_open = false;
     for (const auto& oz : f.open_zones)
         hung_open = hung_open || (oz.track == hung_track && f.loc_name(oz.loc) == "hung_zone");
-    CHECK(hung_open);
+    EXPECT_TRUE(hung_open);
     check_clean(f);
 
     // live events with args
     {
         SVKT_ZONE("live_zone").arg("frame", 42).arg("label", "abc");
     }
-    REQUIRE(c.pump_until([](const File& x) { return count_zones(x, "live_zone") > 0; }, 5000));
+    ASSERT_TRUE(c.pump_until([](const File& x) { return count_zones(x, "live_zone") > 0; }, 5000));
     for (const auto& z : f.zones)
         if (f.name_of(z) == "live_zone") {
             const Arg* a = f.arg(z.args, "frame");
             const Arg* b = f.arg(z.args, "label");
-            REQUIRE(a);
-            REQUIRE(b);
-            CHECK(a->u == 42);
-            CHECK(b->s == "abc");
+            ASSERT_TRUE(a);
+            ASSERT_TRUE(b);
+            EXPECT_EQ(a->u, 42);
+            EXPECT_EQ(b->s, "abc");
         }
 
     // live open zone (~10 Hz OpenZone sets)
@@ -343,7 +344,7 @@ TEST_CASE("handshake, Hello, clock log, history, live events, definitions, open 
         release2.wait();
     });
     while (!in_zone2) std::this_thread::yield();
-    CHECK(c.pump_until(
+    EXPECT_TRUE(c.pump_until(
         [](const File& x) {
             for (const auto& oz : x.open_zones)
                 if (x.loc_name(oz.loc) == "live_open_zone") return true;
@@ -367,7 +368,7 @@ TEST_CASE("handshake, Hello, clock log, history, live events, definitions, open 
             exit_thread.wait();
         });
         opened.wait();
-        REQUIRE(c.pump_until(
+        ASSERT_TRUE(c.pump_until(
             [](const File& x) {
                 for (const auto& oz : x.open_zones)
                     if (x.loc_name(oz.loc) == "transient_open_zone") return true;
@@ -375,10 +376,10 @@ TEST_CASE("handshake, Hello, clock log, history, live events, definitions, open 
             },
             5000));
         const uint64_t tt = track_by_name(f, "transient open");
-        CHECK(tt != 0);
+        EXPECT_NE(tt, 0);
         close_zone.open();
         while (!closed) std::this_thread::yield();
-        CHECK(c.pump_until(
+        EXPECT_TRUE(c.pump_until(
             [tt](const File& x) {
                 return std::find(x.empty_open_sets.begin(), x.empty_open_sets.end(), tt) != x.empty_open_sets.end();
             },
@@ -389,7 +390,7 @@ TEST_CASE("handshake, Hello, clock log, history, live events, definitions, open 
 
     // Ping / Pong
     c.ping(0xABCDEF);
-    CHECK(c.pump_until(
+    EXPECT_TRUE(c.pump_until(
         [](const File& x) {
             for (const auto& p : x.pongs)
                 if (p.token == 0xABCDEF) return true;
@@ -398,16 +399,16 @@ TEST_CASE("handshake, Hello, clock log, history, live events, definitions, open 
         3000));
     for (const auto& p : f.pongs)
         if (p.token == 0xABCDEF) {
-            CHECK(p.mono > 0);
-            CHECK(p.real > 0);
-            CHECK(p.ticks > 0);
+            EXPECT_GT(p.mono, 0);
+            EXPECT_GT(p.real, 0);
+            EXPECT_GT(p.ticks, 0);
         }
 
     // ClockSync while streaming: PROTOCOL requires >= 1/s; the producer sends 10/s so consumers' extrapolation
     // beyond the newest sample stays short (slewed CLOCK_MONOTONIC). Generous bound against scheduling noise.
     const size_t clocks0 = f.clocks.size();
     c.pump_for(1300);
-    CHECK(f.clocks.size() >= clocks0 + 5);
+    EXPECT_GE(f.clocks.size(), clocks0 + 5);
 
     // thread rename -> TrackDef re-sent
     Latch renamed, rename_exit;
@@ -421,11 +422,11 @@ TEST_CASE("handshake, Hello, clock log, history, live events, definitions, open 
         rename_exit.wait();
     });
     while (!first_done) std::this_thread::yield();
-    REQUIRE(c.pump_until([](const File& x) { return count_instants(x, "rename_marker") > 0; }, 5000));
+    ASSERT_TRUE(c.pump_until([](const File& x) { return count_instants(x, "rename_marker") > 0; }, 5000));
     const uint64_t rtrack = track_by_name(f, "before rename");
-    CHECK(rtrack != 0);
+    EXPECT_NE(rtrack, 0);
     renamed.open();
-    CHECK(c.pump_until([&](const File& x) { return x.track_name(rtrack) == "after rename"; }, 5000));
+    EXPECT_TRUE(c.pump_until([&](const File& x) { return x.track_name(rtrack) == "after rename"; }, 5000));
 
     // TrackEnd once a thread exited
     release.open();
@@ -434,38 +435,39 @@ TEST_CASE("handshake, Hello, clock log, history, live events, definitions, open 
     hung2.join();
     rename_exit.open();
     renamer.join();
-    CHECK(c.pump_until([&](const File& x) { return x.track_end.count(hung_track) > 0; }, 5000));
+    EXPECT_TRUE(c.pump_until([&](const File& x) { return x.track_end.count(hung_track) > 0; }, 5000));
     // the hung zones ended: their Zone records arrive
-    CHECK(c.pump_until([](const File& x) { return count_zones(x, "live_open_zone") > 0; }, 5000));
+    EXPECT_TRUE(c.pump_until([](const File& x) { return count_zones(x, "live_open_zone") > 0; }, 5000));
     check_clean(f);
 
     // Bye: the producer closes the connection
     c.bye();
     c.pump_until([](const File&) { return false; }, 1000);
-    CHECK(c.closed());
+    EXPECT_TRUE(c.closed());
     wait_disconnected();
-    CHECK_FALSE(svkt::stats().client_connected);
-    CHECK(svkt::stats().events_streamed > 0);
+    EXPECT_FALSE(svkt::stats().client_connected);
+    EXPECT_GT(svkt::stats().events_streamed, 0);
 }
 
-TEST_CASE("max_consumers stream at once; one more gets Busy; the one silent the longest is replaced") {
-    REQUIRE(env().ok);
+// max_consumers stream at once; one more gets Busy; the one silent the longest is replaced
+TEST(Server, MaxConsumersStreamAtOnceOneMoreGetsBusyTheOneSilentTheLongestIsReplaced) {
+    ASSERT_TRUE(env().ok);
     wait_disconnected();
     constexpr size_t kSlots = 4;  // Config::max_consumers default (the test config leaves it)
-    REQUIRE(sd::server_details().max_consumers == kSlots);
+    ASSERT_EQ(sd::server_details().max_consumers, kSlots);
     const uint64_t busy0 = sd::server_details().connections_rejected_busy;
     const uint64_t replaced0 = sd::server_details().connections_replaced;
 
     Consumer cs[kSlots];
     const auto all = {&cs[0], &cs[1], &cs[2], &cs[3]};
-    REQUIRE(connect_history_all(all));
-    CHECK(sd::server_details().consumers == kSlots);
-    CHECK(svkt::stats().client_connected);
+    ASSERT_TRUE(connect_history_all(all));
+    EXPECT_EQ(sd::server_details().consumers, kSlots);
+    EXPECT_TRUE(svkt::stats().client_connected);
 
     // Every consumer receives every live record, exactly once.
     constexpr uint64_t kN = 2000;
     for (uint64_t i = 0; i < kN; ++i) SVKT_INSTANT("multi_live").args("i", i);
-    REQUIRE(pump_all_until(
+    ASSERT_TRUE(pump_all_until(
         all,
         [&] {
             for (auto& c : cs)
@@ -479,19 +481,19 @@ TEST_CASE("max_consumers stream at once; one more gets Busy; the one silent the 
         for (const auto& in : c.f.instants) {
             if (c.f.name_of(in) != "multi_live") continue;
             const Arg* a = c.f.arg(in.args, "i");
-            REQUIRE(a);
+            ASSERT_TRUE(a);
             dup = !idx.insert(a->u).second || dup;
         }
-        CHECK_FALSE(dup);
-        CHECK(idx.size() == kN);
-        CHECK(c.f.dropped.empty());
+        EXPECT_FALSE(dup);
+        EXPECT_EQ(idx.size(), kN);
+        EXPECT_TRUE(c.f.dropped.empty());
         check_clean(c.f);
     }
 
     // One more: Busy right after accept, closed.
     Consumer extra;
     extra.auto_ping = false;
-    REQUIRE(extra.connect(env().port));
+    ASSERT_TRUE(extra.connect(env().port));
     pump_all_until(
         all,
         [&] {
@@ -499,12 +501,12 @@ TEST_CASE("max_consumers stream at once; one more gets Busy; the one silent the 
             return extra.closed();
         },
         5000);
-    CHECK(extra.header_ok);
-    REQUIRE(extra.f.error_msgs.size() == 1);
-    CHECK(extra.f.error_msgs[0].code == static_cast<uint32_t>(proto::ErrorCode::Busy));
-    CHECK_FALSE(extra.f.has_hello);
-    CHECK(extra.closed());
-    CHECK(sd::server_details().connections_rejected_busy == busy0 + 1);
+    EXPECT_TRUE(extra.header_ok);
+    ASSERT_EQ(extra.f.error_msgs.size(), 1);
+    EXPECT_EQ(extra.f.error_msgs[0].code, static_cast<uint32_t>(proto::ErrorCode::Busy));
+    EXPECT_FALSE(extra.f.has_hello);
+    EXPECT_TRUE(extra.closed());
+    EXPECT_EQ(sd::server_details().connections_rejected_busy, busy0 + 1);
 
     // cs[1] stays silent longer than the replace threshold (but below the heartbeat timeout) while the others
     // keep pinging: a newcomer replaces cs[1], nobody else.
@@ -513,18 +515,18 @@ TEST_CASE("max_consumers stream at once; one more gets Busy; the one silent the 
     const auto t0 = Clock::now();
     pump_all_until(others, [&] { return Clock::now() - t0 > std::chrono::milliseconds(1000); }, 5000);
     Consumer late;
-    REQUIRE(connect_history_all({&late}, others));
-    CHECK(late.f.has_hello);
-    CHECK(pump_all_until(
+    ASSERT_TRUE(connect_history_all({&late}, others));
+    EXPECT_TRUE(late.f.has_hello);
+    EXPECT_TRUE(pump_all_until(
         others,
         [&] {
             cs[1].pump_for(10);
             return cs[1].closed();
         },
         2000));
-    for (Consumer* c : others) CHECK_FALSE(c->closed());
-    CHECK(sd::server_details().connections_replaced == replaced0 + 1);
-    CHECK(sd::server_details().consumers == kSlots);
+    for (Consumer* c : others) EXPECT_FALSE(c->closed());
+    EXPECT_EQ(sd::server_details().connections_replaced, replaced0 + 1);
+    EXPECT_EQ(sd::server_details().consumers, kSlots);
 
     for (Consumer* c : others) c->bye();
     late.bye();
@@ -533,37 +535,38 @@ TEST_CASE("max_consumers stream at once; one more gets Busy; the one silent the 
     // (ServerDetails is published at the end of a server pass, client_connected at the close itself)
     for (int i = 0; i < 100 && sd::server_details().consumers != 0; ++i)
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    CHECK(sd::server_details().consumers == 0);
+    EXPECT_EQ(sd::server_details().consumers, 0);
 }
 
-TEST_CASE("a long handshake does not make consumers that kept pinging look silent to the replace rule") {
+// a long handshake does not make consumers that kept pinging look silent to the replace rule
+TEST(Server, ALongHandshakeDoesNotMakeConsumersThatKeptPingingLookSilentToTheReplaceRule) {
     // The replace rule (PROTOCOL 3: silent > 5 s, 700 ms here) must measure silence from the last read of the
     // socket. A handshake snapshot longer than the threshold (large pool, loaded host) leaves every consumer's
     // Pings unread meanwhile: a newcomer pending after it was accepted before those were read and replaced a
     // consumer that never stopped pinging.
-    REQUIRE(env().ok);
+    ASSERT_TRUE(env().ok);
     wait_disconnected();
     constexpr size_t kSlots = 4;
-    REQUIRE(sd::server_details().max_consumers == kSlots);
+    ASSERT_EQ(sd::server_details().max_consumers, kSlots);
     sd::ServerTestHooks h = test_hooks();
     h.heartbeat_timeout_ms = 10000;  // the heartbeat check is not the subject here
     sd::server_set_test_hooks(h);
     Consumer cs[kSlots];
     const auto first = {&cs[0], &cs[1], &cs[2]};
-    REQUIRE(connect_history_all(first));
+    ASSERT_TRUE(connect_history_all(first));
     const auto before = sd::server_details();
 
     h.handshake_delay_ms = 1500;
     sd::server_set_test_hooks(h);
-    REQUIRE(cs[3].connect(env().port));
+    ASSERT_TRUE(cs[3].connect(env().port));
     // While the server thread sleeps in cs[3]'s handshake the others keep pinging (unread until it returns), and
     // one more connection becomes pending.
     const auto t0 = Clock::now();
     pump_all_until(first, [&] { return Clock::now() - t0 > std::chrono::milliseconds(500); }, 5000);
     Consumer extra;
     extra.auto_ping = false;
-    REQUIRE(extra.connect(env().port));
-    REQUIRE(pump_all_until(
+    ASSERT_TRUE(extra.connect(env().port));
+    ASSERT_TRUE(pump_all_until(
         first,
         [&] {
             if (!cs[3].closed()) cs[3].pump_for(10);
@@ -571,13 +574,13 @@ TEST_CASE("a long handshake does not make consumers that kept pinging look silen
             return extra.closed() && (cs[3].f.history_end || cs[3].closed());
         },
         20000));
-    REQUIRE(extra.f.error_msgs.size() == 1);
-    CHECK(extra.f.error_msgs[0].code == static_cast<uint32_t>(proto::ErrorCode::Busy));
-    for (auto& c : cs) CHECK_FALSE(c.closed());
+    ASSERT_EQ(extra.f.error_msgs.size(), 1);
+    EXPECT_EQ(extra.f.error_msgs[0].code, static_cast<uint32_t>(proto::ErrorCode::Busy));
+    for (auto& c : cs) EXPECT_FALSE(c.closed());
     const auto after = sd::server_details();
-    CHECK(after.connections_replaced == before.connections_replaced);
-    CHECK(after.heartbeat_timeouts == before.heartbeat_timeouts);
-    CHECK(after.connections_rejected_busy == before.connections_rejected_busy + 1);
+    EXPECT_EQ(after.connections_replaced, before.connections_replaced);
+    EXPECT_EQ(after.heartbeat_timeouts, before.heartbeat_timeouts);
+    EXPECT_EQ(after.connections_rejected_busy, before.connections_rejected_busy + 1);
 
     sd::server_set_test_hooks(test_hooks());
     for (auto& c : cs) c.bye();
@@ -585,11 +588,12 @@ TEST_CASE("a long handshake does not make consumers that kept pinging look silen
     wait_disconnected();
 }
 
-TEST_CASE("a consumer joining while another streams gets every record once; the first one is undisturbed") {
-    REQUIRE(env().ok);
+// a consumer joining while another streams gets every record once; the first one is undisturbed
+TEST(Server, AConsumerJoiningWhileAnotherStreamsGetsEveryRecordOnceTheFirstOneIsUndisturbed) {
+    ASSERT_TRUE(env().ok);
     wait_disconnected();
     Consumer a;
-    REQUIRE(connect_history(a));
+    ASSERT_TRUE(connect_history(a));
     const auto marks = [](const File& f, std::set<uint64_t>& idx) {
         bool dup = false;
         for (const auto& in : f.instants)
@@ -620,22 +624,22 @@ TEST_CASE("a consumer joining while another streams gets every record once; the 
     const uint64_t at_join = written.load();
     joined.store(true, std::memory_order_release);
     if (!b_ok) w.join();
-    REQUIRE(b_ok);
+    ASSERT_TRUE(b_ok);
     pump_all_until({&a, &b}, [&] { return written.load(std::memory_order_acquire) >= kN; }, 30000);
     w.join();
-    REQUIRE(pump_all_until(
+    ASSERT_TRUE(pump_all_until(
         {&a, &b}, [&] { return count_instants(a.f, "join_mark") >= kN && count_instants(b.f, "join_mark") >= kN; },
         15000));
     pump_round({&a, &b}, 100);
     for (Consumer* c : {&a, &b}) {
         std::set<uint64_t> idx;
-        CHECK(marks(c->f, idx));  // no duplicates (history and live overlap nowhere)
-        CHECK(idx.size() == kN);  // no loss
-        CHECK(c->f.dropped.empty());
+        EXPECT_TRUE(marks(c->f, idx));  // no duplicates (history and live overlap nowhere)
+        EXPECT_EQ(idx.size(), kN);      // no loss
+        EXPECT_TRUE(c->f.dropped.empty());
         check_clean(c->f);
     }
-    INFO("b joined after " << at_join << " of " << kN << " records");
-    CHECK(at_join < kN);  // b's history and live stream both contributed
+    SCOPED_TRACE(::testing::Message() << "b joined after " << at_join << " of " << kN << " records");
+    EXPECT_LT(at_join, kN);  // b's history and live stream both contributed
     a.bye();
     b.bye();
     a.pump_for(100);
@@ -643,11 +647,12 @@ TEST_CASE("a consumer joining while another streams gets every record once; the 
     wait_disconnected();
 }
 
-TEST_CASE("a stalled consumer loses records (Dropped, exact accounting); another one is not held back") {
-    REQUIRE(env().ok);
+// a stalled consumer loses records (Dropped, exact accounting); another one is not held back
+TEST(Server, AStalledConsumerLosesRecordsDroppedExactAccountingAnotherOneIsNotHeldBack) {
+    ASSERT_TRUE(env().ok);
     wait_disconnected();
     Consumer a, b;
-    REQUIRE(connect_history_all({&a, &b}));
+    ASSERT_TRUE(connect_history_all({&a, &b}));
     const size_t b_base = b.f.zones.size();
 
     // Detail zones only (not retained by tier 1, so a's losses cannot be recovered), many times the pool. The
@@ -681,7 +686,7 @@ TEST_CASE("a stalled consumer loses records (Dropped, exact accounting); another
     b_got.store(kN, std::memory_order_release);  // (unblocks the writer if the loop timed out)
     w.join();
     // b gets the end marker while a still reads nothing (a keeps pinging).
-    REQUIRE(pump_all_until(
+    ASSERT_TRUE(pump_all_until(
         {&b},
         [&] {
             if (Clock::now() - last_ping > std::chrono::milliseconds(100)) {
@@ -691,7 +696,7 @@ TEST_CASE("a stalled consumer loses records (Dropped, exact accounting); another
             return count_instants(b.f, "stall_end") == 1;
         },
         15000));
-    CHECK_FALSE(a.closed());
+    EXPECT_FALSE(a.closed());
 
     const auto account = [](const File& f, uint64_t& received, uint64_t& dropped) {
         const uint64_t tr = track_by_name(f, "stall writer");
@@ -703,20 +708,20 @@ TEST_CASE("a stalled consumer loses records (Dropped, exact accounting); another
         return tr != 0;
     };
     uint64_t rb = 0, db = 0;
-    REQUIRE(account(b.f, rb, db));
-    CHECK(db == 0);
-    CHECK(rb == kN + 1);
+    ASSERT_TRUE(account(b.f, rb, db));
+    EXPECT_EQ(db, 0);
+    EXPECT_EQ(rb, kN + 1);
     check_clean(b.f);
 
     // a resumes: everything is either received or reported lost, and it did lose some.
-    REQUIRE(pump_all_until({&a, &b}, [&] { return count_instants(a.f, "stall_end") == 1; }, 30000));
+    ASSERT_TRUE(pump_all_until({&a, &b}, [&] { return count_instants(a.f, "stall_end") == 1; }, 30000));
     const auto t_settle = Clock::now();
     pump_all_until({&a, &b}, [&] { return Clock::now() - t_settle > std::chrono::milliseconds(1500); }, 5000);
     uint64_t ra = 0, da = 0;
-    REQUIRE(account(a.f, ra, da));
-    INFO("a received " << ra << " dropped " << da);
-    CHECK(ra + da == kN + 1);
-    CHECK(da > 0);
+    ASSERT_TRUE(account(a.f, ra, da));
+    SCOPED_TRACE(::testing::Message() << "a received " << ra << " dropped " << da);
+    EXPECT_EQ(ra + da, kN + 1);
+    EXPECT_GT(da, 0);
     check_clean(a.f);
 
     a.bye();
@@ -726,60 +731,61 @@ TEST_CASE("a stalled consumer loses records (Dropped, exact accounting); another
     wait_disconnected();
 }
 
-TEST_CASE("heartbeat timeout and protocol errors close the connection") {
-    REQUIRE(env().ok);
+// heartbeat timeout and protocol errors close the connection
+TEST(Server, HeartbeatTimeoutAndProtocolErrorsCloseTheConnection) {
+    ASSERT_TRUE(env().ok);
     const uint64_t before = sd::server_details().heartbeat_timeouts;
     {
         Consumer a;
         a.auto_ping = false;
-        REQUIRE(a.connect(env().port));
+        ASSERT_TRUE(a.connect(env().port));
         const auto t0 = Clock::now();
         a.pump_until([](const File&) { return false; }, 6000);
-        CHECK(a.closed());
-        CHECK(a.f.history_end);
+        EXPECT_TRUE(a.closed());
+        EXPECT_TRUE(a.f.history_end);
         const auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
-        CHECK(dt >= 1300);
-        CHECK(dt < 5000);
+        EXPECT_GE(dt, 1300);
+        EXPECT_LT(dt, 5000);
     }
     {
         // connected but never sends the stream header
         Consumer a;
         a.auto_ping = false;
-        REQUIRE(a.connect(env().port, false));
+        ASSERT_TRUE(a.connect(env().port, false));
         a.pump_until([](const File&) { return false; }, 6000);
-        CHECK(a.closed());
-        CHECK_FALSE(a.header_seen);
+        EXPECT_TRUE(a.closed());
+        EXPECT_FALSE(a.header_seen);
     }
-    CHECK(sd::server_details().heartbeat_timeouts >= before + 2);
+    EXPECT_GE(sd::server_details().heartbeat_timeouts, before + 2);
     wait_disconnected();
     {
         Consumer a;
         a.auto_ping = false;
-        REQUIRE(a.connect(env().port, true, 2));  // unsupported version
+        ASSERT_TRUE(a.connect(env().port, true, 2));  // unsupported version
         a.pump_until([](const File& x) { return !x.error_msgs.empty(); }, 5000);
-        REQUIRE(a.f.error_msgs.size() == 1);
-        CHECK(a.f.error_msgs[0].code == static_cast<uint32_t>(proto::ErrorCode::VersionMismatch));
-        CHECK_FALSE(a.f.has_hello);
+        ASSERT_EQ(a.f.error_msgs.size(), 1);
+        EXPECT_EQ(a.f.error_msgs[0].code, static_cast<uint32_t>(proto::ErrorCode::VersionMismatch));
+        EXPECT_FALSE(a.f.has_hello);
     }
     wait_disconnected();
     {
         // garbage framing after the handshake
         Consumer a;
-        REQUIRE(connect_history(a));
+        ASSERT_TRUE(connect_history(a));
         std::vector<uint8_t> junk = {0xFF, 0xFF, 0xFF, 0x7F, 0x81};
         a.send(junk);
         a.auto_ping = false;
         a.pump_until([](const File&) { return false; }, 3000);
-        CHECK(a.closed());
-        REQUIRE(a.f.error_msgs.size() == 1);
-        CHECK(a.f.error_msgs[0].code == static_cast<uint32_t>(proto::ErrorCode::Protocol));
+        EXPECT_TRUE(a.closed());
+        ASSERT_EQ(a.f.error_msgs.size(), 1);
+        EXPECT_EQ(a.f.error_msgs[0].code, static_cast<uint32_t>(proto::ErrorCode::Protocol));
     }
     wait_disconnected();
     {
         // random, validly framed messages (truncated / oversized payloads of known and unknown
         // types; no SaveRequest or Bye) must neither crash nor stall the producer
         Consumer a;
-        REQUIRE(connect_history(a));
+        ASSERT_TRUE(connect_history(a));
         uint64_t x = 0x9E3779B97F4A7C15ull;
         auto rnd = [&] {
             x ^= x << 13;
@@ -798,14 +804,14 @@ TEST_CASE("heartbeat timeout and protocol errors close the connection") {
         }
         a.send(junk);
         a.ping(555);
-        CHECK(a.pump_until(
+        EXPECT_TRUE(a.pump_until(
             [](const File& f) {
                 for (const auto& p : f.pongs)
                     if (p.token == 555) return true;
                 return false;
             },
             3000));
-        CHECK_FALSE(a.closed());
+        EXPECT_FALSE(a.closed());
         a.set_stream_level(0);
         a.bye();
         a.pump_for(200);
@@ -814,7 +820,7 @@ TEST_CASE("heartbeat timeout and protocol errors close the connection") {
     {
         // unknown message types are skipped
         Consumer a;
-        REQUIRE(connect_history(a));
+        ASSERT_TRUE(connect_history(a));
         std::vector<uint8_t> unk;
         proto::Writer w(unk);
         size_t t = w.begin_message(static_cast<proto::Msg>(0xEE));
@@ -822,27 +828,28 @@ TEST_CASE("heartbeat timeout and protocol errors close the connection") {
         w.end_message(t);
         a.send(unk);
         a.ping(777);
-        CHECK(a.pump_until(
+        EXPECT_TRUE(a.pump_until(
             [](const File& x) {
                 for (const auto& p : x.pongs)
                     if (p.token == 777) return true;
                 return false;
             },
             3000));
-        CHECK_FALSE(a.closed());
+        EXPECT_FALSE(a.closed());
         a.bye();
         a.pump_for(200);
     }
     wait_disconnected();
 }
 
-TEST_CASE("SetStreamLevel filters this connection only") {
-    REQUIRE(env().ok);
+// SetStreamLevel filters this connection only
+TEST(Server, SetStreamLevelFiltersThisConnectionOnly) {
+    ASSERT_TRUE(env().ok);
     Consumer a;
-    REQUIRE(connect_history(a));
+    ASSERT_TRUE(connect_history(a));
     a.set_stream_level(2);
     a.ping(4242);  // processed in order: once the Pong arrives, the level is in effect
-    REQUIRE(a.pump_until(
+    ASSERT_TRUE(a.pump_until(
         [](const File& x) {
             for (const auto& p : x.pongs)
                 if (p.token == 4242) return true;
@@ -854,72 +861,74 @@ TEST_CASE("SetStreamLevel filters this connection only") {
     SVKT_INSTANT("lvl_normal", svkt::Level::Normal);
     SVKT_INSTANT("lvl_important", svkt::Level::Important);
     SVKT_INSTANT("lvl_critical", svkt::Level::Critical);
-    REQUIRE(a.pump_until([](const File& x) { return count_instants(x, "lvl_critical") > 0; }, 5000));
+    ASSERT_TRUE(a.pump_until([](const File& x) { return count_instants(x, "lvl_critical") > 0; }, 5000));
     a.pump_for(200);
-    CHECK(count_instants(a.f, "lvl_important") == 1);
-    CHECK(count_instants(a.f, "lvl_detail") == 0);
-    CHECK(count_instants(a.f, "lvl_normal") == 0);
+    EXPECT_EQ(count_instants(a.f, "lvl_important"), 1);
+    EXPECT_EQ(count_instants(a.f, "lvl_detail"), 0);
+    EXPECT_EQ(count_instants(a.f, "lvl_normal"), 0);
     a.bye();
     a.pump_for(200);
     wait_disconnected();
 
     // a new connection starts unfiltered (the Detail instant is part of its history)
     Consumer b;
-    REQUIRE(connect_history(b));
-    CHECK(count_instants(b.f, "lvl_detail") == 1);
-    CHECK(count_instants(b.f, "lvl_normal") == 1);
+    ASSERT_TRUE(connect_history(b));
+    EXPECT_EQ(count_instants(b.f, "lvl_detail"), 1);
+    EXPECT_EQ(count_instants(b.f, "lvl_normal"), 1);
     b.bye();
     b.pump_for(200);
     wait_disconnected();
 }
 
-TEST_CASE("set_system_info: application entries follow the machine's; a change while connected is resent") {
-    REQUIRE(env().ok);
+// set_system_info: application entries follow the machine's; a change while connected is resent
+TEST(Server, SetSystemInfoApplicationEntriesFollowTheMachinesAChangeWhileConnectedIsResent) {
+    ASSERT_TRUE(env().ok);
     auto value = [](const File& x, std::string_view key) {
         for (const auto& [k, v] : x.system_info)
             if (k == key) return v;
         return std::string();
     };
-    REQUIRE(svkt::set_system_info("before_connect", "1"));
+    ASSERT_TRUE(svkt::set_system_info("before_connect", "1"));
     Consumer c;
-    REQUIRE(connect_history(c));
-    CHECK(c.f.system_info_count == 1);
-    REQUIRE(!c.f.system_info.empty());
-    CHECK(c.f.system_info.front().first == "os");  // the machine's entries first
-    CHECK(c.f.system_info.back().first == "before_connect");
-    CHECK(value(c.f, "before_connect") == "1");
+    ASSERT_TRUE(connect_history(c));
+    EXPECT_EQ(c.f.system_info_count, 1);
+    ASSERT_FALSE(c.f.system_info.empty());
+    EXPECT_EQ(c.f.system_info.front().first, "os");  // the machine's entries first
+    EXPECT_EQ(c.f.system_info.back().first, "before_connect");
+    EXPECT_EQ(value(c.f, "before_connect"), "1");
 
-    REQUIRE(svkt::set_system_info("version", "2.3.1 \xC3\xA9"));
-    REQUIRE(c.pump_until([&](const File& x) { return value(x, "version") == "2.3.1 \xC3\xA9"; }, 3000));
-    CHECK(c.f.system_info_count == 2);
-    CHECK(value(c.f, "before_connect") == "1");  // complete, not just the change
-    CHECK(c.f.system_info.back().first == "version");
+    ASSERT_TRUE(svkt::set_system_info("version", "2.3.1 \xC3\xA9"));
+    ASSERT_TRUE(c.pump_until([&](const File& x) { return value(x, "version") == "2.3.1 \xC3\xA9"; }, 3000));
+    EXPECT_EQ(c.f.system_info_count, 2);
+    EXPECT_EQ(value(c.f, "before_connect"), "1");  // complete, not just the change
+    EXPECT_EQ(c.f.system_info.back().first, "version");
     // Setting the same value again changes nothing: no resend.
-    CHECK(svkt::set_system_info("version", "2.3.1 \xC3\xA9"));
+    EXPECT_TRUE(svkt::set_system_info("version", "2.3.1 \xC3\xA9"));
     c.pump_for(300);
-    CHECK(c.f.system_info_count == 2);
+    EXPECT_EQ(c.f.system_info_count, 2);
     // Replacing keeps the position; removing (empty value) drops the entry from the next SystemInfo.
-    REQUIRE(svkt::set_system_info("before_connect", "2"));
-    REQUIRE(c.pump_until([&](const File& x) { return value(x, "before_connect") == "2"; }, 3000));
-    CHECK(c.f.system_info.back().first == "version");
-    REQUIRE(svkt::set_system_info("version", ""));
-    REQUIRE(svkt::set_system_info("before_connect", ""));
-    REQUIRE(c.pump_until(
+    ASSERT_TRUE(svkt::set_system_info("before_connect", "2"));
+    ASSERT_TRUE(c.pump_until([&](const File& x) { return value(x, "before_connect") == "2"; }, 3000));
+    EXPECT_EQ(c.f.system_info.back().first, "version");
+    ASSERT_TRUE(svkt::set_system_info("version", ""));
+    ASSERT_TRUE(svkt::set_system_info("before_connect", ""));
+    ASSERT_TRUE(c.pump_until(
         [&](const File& x) { return value(x, "version").empty() && value(x, "before_connect").empty(); }, 3000));
-    CHECK(!value(c.f, "os").empty());
-    CHECK(c.f.errors.empty());
+    EXPECT_FALSE(value(c.f, "os").empty());
+    EXPECT_TRUE(c.f.errors.empty());
     c.bye();
     c.pump_for(200);
     wait_disconnected();
 }
 
-TEST_CASE("severity over the wire: live records keep it, warn / error pass a Critical stream level") {
-    REQUIRE(env().ok);
+// severity over the wire: live records keep it, warn / error pass a Critical stream level
+TEST(Server, SeverityOverTheWireLiveRecordsKeepItWarnErrorPassACriticalStreamLevel) {
+    ASSERT_TRUE(env().ok);
     Consumer a;
-    REQUIRE(connect_history(a));
+    ASSERT_TRUE(connect_history(a));
     a.set_stream_level(3);
     a.ping(4343);
-    REQUIRE(a.pump_until(
+    ASSERT_TRUE(a.pump_until(
         [](const File& x) {
             for (const auto& p : x.pongs)
                 if (p.token == 4343) return true;
@@ -935,48 +944,49 @@ TEST_CASE("severity over the wire: live records keep it, warn / error pass a Cri
         SVKT_ZONE("live_zone_error", svkt::Level::Critical).severity(svkt::Severity::Error);
     }
     SVKT_ERROR("live_error").args("k", 1);
-    REQUIRE(a.pump_until([](const File& x) { return count_instants(x, "live_error") > 0; }, 5000));
+    ASSERT_TRUE(a.pump_until([](const File& x) { return count_instants(x, "live_error") > 0; }, 5000));
     a.pump_for(200);
     auto sev_of_instant = [](const File& x, const std::string& name) -> int {
         for (const auto& i : x.instants)
             if (x.name_of(i) == name) return i.severity;
         return -1;
     };
-    CHECK(sev_of_instant(a.f, "live_warn_normal") == -1);
-    CHECK(sev_of_instant(a.f, "live_info_critical") == 0);
-    CHECK(sev_of_instant(a.f, "live_warn") == 1);
-    CHECK(sev_of_instant(a.f, "live_error") == 2);
+    EXPECT_EQ(sev_of_instant(a.f, "live_warn_normal"), -1);
+    EXPECT_EQ(sev_of_instant(a.f, "live_info_critical"), 0);
+    EXPECT_EQ(sev_of_instant(a.f, "live_warn"), 1);
+    EXPECT_EQ(sev_of_instant(a.f, "live_error"), 2);
     int msg = -1;
     for (const auto& m : a.f.messages)
         if (m.text == "live error 9") msg = m.severity;
-    CHECK(msg == 2);
+    EXPECT_EQ(msg, 2);
     int zone = -1;
     for (const auto& z : a.f.zones)
         if (a.f.name_of(z) == "live_zone_error") zone = z.severity;
-    CHECK(zone == 2);
-    for (const auto& e : a.f.errors) FAIL_CHECK(e);
+    EXPECT_EQ(zone, 2);
+    for (const auto& e : a.f.errors) ADD_FAILURE() << e;
     a.bye();
     a.pump_for(200);
     wait_disconnected();
 
     // in the history of a new (unfiltered) connection, the Normal warning too
     Consumer b;
-    REQUIRE(connect_history(b));
-    CHECK(sev_of_instant(b.f, "live_warn_normal") == 1);
-    CHECK(sev_of_instant(b.f, "live_warn") == 1);
-    CHECK(sev_of_instant(b.f, "live_error") == 2);
+    ASSERT_TRUE(connect_history(b));
+    EXPECT_EQ(sev_of_instant(b.f, "live_warn_normal"), 1);
+    EXPECT_EQ(sev_of_instant(b.f, "live_warn"), 1);
+    EXPECT_EQ(sev_of_instant(b.f, "live_error"), 2);
     b.bye();
     b.pump_for(200);
     wait_disconnected();
 }
 
-TEST_CASE("SaveRequest: producer-chosen names, exclusive files, rate limit, quota, refusal from the network") {
+// SaveRequest: producer-chosen names, exclusive files, rate limit, quota, refusal from the network
+TEST(Server, SaveRequestProducerChosenNamesExclusiveFilesRateLimitQuotaRefusalFromTheNetwork) {
     Env& e = env();
-    REQUIRE(e.ok);
+    ASSERT_TRUE(e.ok);
     std::error_code ec;
     fs::remove_all(e.save_dir, ec);
     Consumer a;
-    REQUIRE(connect_history(a));
+    ASSERT_TRUE(connect_history(a));
     auto response = [&](uint32_t id) -> const ResponseMsg* {
         a.pump_until(
             [&](const File& x) {
@@ -994,38 +1004,41 @@ TEST_CASE("SaveRequest: producer-chosen names, exclusive files, rate limit, quot
     a.save_request(1, 0, "my tag/../x");
     a.save_request(2, 1, "second");  // in flight / rate limited
     const ResponseMsg* r1 = response(1);
-    REQUIRE(r1);
-    CHECK(r1->status == static_cast<uint8_t>(proto::ResponseStatus::Ok));
+    ASSERT_TRUE(r1);
+    EXPECT_EQ(r1->status, static_cast<uint8_t>(proto::ResponseStatus::Ok));
     const ResponseMsg* r2 = response(2);
-    REQUIRE(r2);
-    CHECK(r2->status == static_cast<uint8_t>(proto::ResponseStatus::Refused));
+    ASSERT_TRUE(r2);
+    EXPECT_EQ(r2->status, static_cast<uint8_t>(proto::ResponseStatus::Refused));
     const fs::path p1 = sd::fsu::from_utf8(r1->message);
-    CHECK(fs::exists(p1));
-    CHECK(fs::equivalent(p1.parent_path(), fs::path(e.save_dir), ec));
+    EXPECT_TRUE(fs::exists(p1));
+    EXPECT_TRUE(fs::equivalent(p1.parent_path(), fs::path(e.save_dir), ec));
     const std::string name = sd::fsu::to_utf8(p1.filename());
     const std::string prefix = "svkt_server_test_" + std::to_string(sd::os::process_id()) + "_";
-    CHECK(name.rfind(prefix, 0) == 0);
-    CHECK(name.size() == prefix.size() + 15 + std::string("_my_tag____x.svkt").size());
-    CHECK(name.substr(name.size() - 17) == "_my_tag____x.svkt");
+    EXPECT_EQ(name.rfind(prefix, 0), 0);
+    EXPECT_EQ(name.size(), prefix.size() + 15 + std::string("_my_tag____x.svkt").size());
+    EXPECT_EQ(name.substr(name.size() - 17), "_my_tag____x.svkt");
     const std::string ts = name.substr(prefix.size(), 15);
     for (size_t i = 0; i < ts.size(); ++i) {
-        if (i == 8) CHECK(ts[i] == '-');
-        else CHECK((ts[i] >= '0' && ts[i] <= '9'));
+        if (i == 8) {
+            EXPECT_EQ(ts[i], '-');
+        } else {
+            EXPECT_TRUE((ts[i] >= '0' && ts[i] <= '9'));
+        }
     }
     File saved = load(sd::fsu::to_utf8(p1));
     check_clean(saved);
-    CHECK(saved.has_hello);
-    CHECK(saved.history_reason == 1);
-    CHECK(count_instants(saved, "save_marker") == 1);
+    EXPECT_TRUE(saved.has_hello);
+    EXPECT_EQ(saved.history_reason, 1);
+    EXPECT_EQ(count_instants(saved, "save_marker"), 1);
 
     // Chrome JSON
     a.pump_for(1100);  // (rate limit; pumping keeps the heartbeat, a full pool makes the steps between slow)
     a.save_request(3, 1, "json");
     const ResponseMsg* r3 = response(3);
-    REQUIRE(r3);
-    REQUIRE(r3->status == static_cast<uint8_t>(proto::ResponseStatus::Ok));
-    CHECK(r3->message.size() > 5);
-    CHECK(r3->message.substr(r3->message.size() - 10) == "_json.json");
+    ASSERT_TRUE(r3);
+    ASSERT_EQ(r3->status, static_cast<uint8_t>(proto::ResponseStatus::Ok));
+    EXPECT_GT(r3->message.size(), 5);
+    EXPECT_EQ(r3->message.substr(r3->message.size() - 10), "_json.json");
     {
         // Parsed on another thread while `a` keeps pinging: with a full pool (earlier test cases) the export is
         // large and parsing it can take longer than the test heartbeat timeout.
@@ -1041,7 +1054,7 @@ TEST_CASE("SaveRequest: producer-chosen names, exclusive files, rate limit, quot
         });
         while (!finished.load(std::memory_order_acquire)) a.pump_for(20);
         parser.join();
-        CHECK_MESSAGE(parsed, err);
+        EXPECT_TRUE(parsed) << err;
         // PROTOCOL 9: the absolute origin (> 2^53) is a string
         bool origin = false;
         if (const json::Value* evs = v.get("traceEvents"))
@@ -1050,31 +1063,31 @@ TEST_CASE("SaveRequest: producer-chosen names, exclusive files, rate limit, quot
                 const json::Value* o = args ? args->get("svkt_origin_realtime_ns") : nullptr;
                 if (!o) continue;
                 origin = true;
-                REQUIRE(o->type == json::Value::String);
-                CHECK(std::strtoll(o->str.c_str(), nullptr, 10) > 1500000000000000000ll);
+                ASSERT_EQ(o->type, json::Value::String);
+                EXPECT_GT(std::strtoll(o->str.c_str(), nullptr, 10), 1500000000000000000ll);
             }
-        CHECK(origin);
+        EXPECT_TRUE(origin);
     }
 
     // quota: save_max_files = 3
     a.pump_for(1100);  // (rate limit; pumping keeps the heartbeat, a full pool makes the steps between slow)
     a.save_request(4, 0, "third");
     const ResponseMsg* r4 = response(4);
-    REQUIRE(r4);
-    CHECK(r4->status == static_cast<uint8_t>(proto::ResponseStatus::Ok));
+    ASSERT_TRUE(r4);
+    EXPECT_EQ(r4->status, static_cast<uint8_t>(proto::ResponseStatus::Ok));
     a.pump_for(1100);  // (rate limit; pumping keeps the heartbeat, a full pool makes the steps between slow)
     a.save_request(5, 0, "fourth");
     const ResponseMsg* r5 = response(5);
-    REQUIRE(r5);
-    CHECK(r5->status == static_cast<uint8_t>(proto::ResponseStatus::Refused));
-    CHECK(r5->message.find("quota") != std::string::npos);
-    CHECK(sd::save_directory_usage(e.save_dir).files == 3);
+    ASSERT_TRUE(r5);
+    EXPECT_EQ(r5->status, static_cast<uint8_t>(proto::ResponseStatus::Refused));
+    EXPECT_NE(r5->message.find("quota"), std::string::npos);
+    EXPECT_EQ(sd::save_directory_usage(e.save_dir).files, 3);
 
     // unknown format
     a.save_request(6, 9, "");
     const ResponseMsg* r6 = response(6);
-    REQUIRE(r6);
-    CHECK(r6->status == static_cast<uint8_t>(proto::ResponseStatus::Refused));
+    ASSERT_TRUE(r6);
+    EXPECT_EQ(r6->status, static_cast<uint8_t>(proto::ResponseStatus::Refused));
 
     // non-loopback peers are refused by default (simulated)
     fs::remove_all(e.save_dir, ec);
@@ -1084,22 +1097,23 @@ TEST_CASE("SaveRequest: producer-chosen names, exclusive files, rate limit, quot
     a.pump_for(1100);  // (rate limit; pumping keeps the heartbeat, a full pool makes the steps between slow)
     a.save_request(7, 0, "remote");
     const ResponseMsg* r7 = response(7);
-    REQUIRE(r7);
-    CHECK(r7->status == static_cast<uint8_t>(proto::ResponseStatus::Refused));
-    CHECK(r7->message.find("non-loopback") != std::string::npos);
+    ASSERT_TRUE(r7);
+    EXPECT_EQ(r7->status, static_cast<uint8_t>(proto::ResponseStatus::Refused));
+    EXPECT_NE(r7->message.find("non-loopback"), std::string::npos);
     sd::server_set_test_hooks(test_hooks());
-    CHECK(sd::save_directory_usage(e.save_dir).files == 0);
+    EXPECT_EQ(sd::save_directory_usage(e.save_dir).files, 0);
     a.bye();
     a.pump_for(200);
     wait_disconnected();
 }
 
-TEST_CASE("a save that throws after creating its file returns failure and leaves no file behind") {
+// a save that throws after creating its file returns failure and leaves no file behind
+TEST(Server, ASaveThatThrowsAfterCreatingItsFileReturnsFailureAndLeavesNoFileBehind) {
     // std::bad_alloc from the snapshot copy or the encoder (both up to the whole pool) must neither
     // unwind through svkt::save / the C API into the application nor leave a truncated file (a
     // SaveRequest's file would count against the save quota).
     Env& e = env();
-    REQUIRE(e.ok);
+    ASSERT_TRUE(e.ok);
     wait_disconnected();
     std::error_code ec;
     fs::remove_all(e.save_dir, ec);
@@ -1110,38 +1124,38 @@ TEST_CASE("a save that throws after creating its file returns failure and leaves
     const std::string p_native = (dir / "a.svkt").string(), p_json = (dir / "b.json").string();
     const std::string p_c_native = (dir / "c.svkt").string(), p_c_json = (dir / "d.json").string();
     bool ok_native = true, ok_json = true;
-    CHECK_NOTHROW(ok_native = svkt::save(p_native.c_str()));
-    CHECK_NOTHROW(ok_json = svkt::export_chrome_json(p_json.c_str()));
-    CHECK_FALSE(ok_native);
-    CHECK_FALSE(ok_json);
+    EXPECT_NO_THROW(ok_native = svkt::save(p_native.c_str()));
+    EXPECT_NO_THROW(ok_json = svkt::export_chrome_json(p_json.c_str()));
+    EXPECT_FALSE(ok_native);
+    EXPECT_FALSE(ok_json);
     int c_native = 1, c_json = 1;
-    CHECK_NOTHROW(c_native = svkt_save(p_c_native.c_str()));
-    CHECK_NOTHROW(c_json = svkt_export_chrome_json(p_c_json.c_str()));
-    CHECK(c_native == 0);
-    CHECK(c_json == 0);
+    EXPECT_NO_THROW(c_native = svkt_save(p_c_native.c_str()));
+    EXPECT_NO_THROW(c_json = svkt_export_chrome_json(p_c_json.c_str()));
+    EXPECT_EQ(c_native, 0);
+    EXPECT_EQ(c_json, 0);
     for (const std::string& p : {p_native, p_json, p_c_native, p_c_json}) {
-        INFO(p);
-        CHECK_FALSE(fs::exists(p));
+        SCOPED_TRACE(p);
+        EXPECT_FALSE(fs::exists(p));
     }
     // A path that existed before (a file to overwrite; on POSIX also a device such as /dev/null or
     // a symlink) was not created by the save: it is never removed (CIO-R3).
     const std::string p_pre_native = (dir / "pre.svkt").string(), p_pre_json = (dir / "pre.json").string();
     for (const std::string& p : {p_pre_native, p_pre_json}) {
         std::FILE* f = sd::os::fopen_utf8(p.c_str(), "wb");
-        REQUIRE(f);
+        ASSERT_TRUE(f);
         std::fputs("existing", f);
         std::fclose(f);
     }
-    CHECK_FALSE(svkt::save(p_pre_native.c_str()));
-    CHECK_FALSE(svkt::export_chrome_json(p_pre_json.c_str()));
-    CHECK(fs::is_regular_file(p_pre_native));
-    CHECK(fs::is_regular_file(p_pre_json));
+    EXPECT_FALSE(svkt::save(p_pre_native.c_str()));
+    EXPECT_FALSE(svkt::export_chrome_json(p_pre_json.c_str()));
+    EXPECT_TRUE(fs::is_regular_file(p_pre_native));
+    EXPECT_TRUE(fs::is_regular_file(p_pre_json));
     // SaveRequest (exclusive file in the save directory), both formats.
     sd::ServerTestHooks h = test_hooks();
     h.save_min_interval_ms = 0;
     sd::server_set_test_hooks(h);
     Consumer a;
-    REQUIRE(connect_history(a));
+    ASSERT_TRUE(connect_history(a));
     auto response = [&](uint32_t id) -> const ResponseMsg* {
         a.pump_until(
             [&](const File& x) {
@@ -1157,20 +1171,20 @@ TEST_CASE("a save that throws after creating its file returns failure and leaves
     for (uint32_t id = 21; id <= 22; ++id) {
         a.save_request(id, static_cast<uint8_t>(id - 21), "throws");
         const ResponseMsg* r = response(id);
-        REQUIRE(r);
-        INFO(r->message);
-        CHECK(r->status == static_cast<uint8_t>(proto::ResponseStatus::Failed));
-        CHECK(sd::save_directory_usage(e.save_dir).files == 0);
+        ASSERT_TRUE(r);
+        SCOPED_TRACE(r->message);
+        EXPECT_EQ(r->status, static_cast<uint8_t>(proto::ResponseStatus::Failed));
+        EXPECT_EQ(sd::save_directory_usage(e.save_dir).files, 0);
     }
     sd::g_save_test_hook.store(nullptr);
     // Saves work again.
-    REQUIRE(svkt::save(p_native.c_str()));
-    CHECK(fs::exists(p_native));
+    ASSERT_TRUE(svkt::save(p_native.c_str()));
+    EXPECT_TRUE(fs::exists(p_native));
     sd::server_set_test_hooks(test_hooks());
     a.bye();
     a.pump_for(200);
     wait_disconnected();
-    CHECK_FALSE(svkt::stats().client_connected);
+    EXPECT_FALSE(svkt::stats().client_connected);
     fs::remove_all(dir, ec);
 }
 
@@ -1212,9 +1226,10 @@ void inherit_check_hook() {
 }
 }  // namespace
 
-TEST_CASE("a file being saved is not inherited by a child process the application starts meanwhile") {
+// a file being saved is not inherited by a child process the application starts meanwhile
+TEST(Server, AFileBeingSavedIsNotInheritedByAChildProcessTheApplicationStartsMeanwhile) {
     Env& e = env();
-    REQUIRE(e.ok);
+    ASSERT_TRUE(e.ok);
     const fs::path dir = fs::path(e.dir) / "inherit_saves";
     std::error_code ec;
     fs::create_directories(dir, ec);
@@ -1223,38 +1238,39 @@ TEST_CASE("a file being saved is not inherited by a child process the applicatio
     for (const char* name : {"a.svkt", "b.json"}) {
         g_inherit_path = (dir / name).string();
         g_inherit_state = 0;
-        INFO(g_inherit_path);
+        SCOPED_TRACE(g_inherit_path);
         const bool json = std::string(name).find(".json") != std::string::npos;
         const bool saved = json ? svkt::export_chrome_json(g_inherit_path.c_str()) : svkt::save(g_inherit_path.c_str());
-        CHECK_FALSE(saved);
+        EXPECT_FALSE(saved);
 #if defined(_WIN32)
         if (g_inherit_state == 0) {
-            MESSAGE("child process could not be started; not verified");
+            SVKT_NOTE("child process could not be started; not verified");
             continue;
         }
         // An inherited handle (opened without FILE_SHARE_DELETE) would keep the partial file in place.
         const bool child_alive = WaitForSingleObject(g_inherit_child.hProcess, 0) == WAIT_TIMEOUT;
-        CHECK_FALSE(fs::exists(g_inherit_path));
-        if (!child_alive) MESSAGE("child exited before the check; not conclusive");
+        EXPECT_FALSE(fs::exists(g_inherit_path));
+        if (!child_alive) SVKT_NOTE("child exited before the check; not conclusive");
         TerminateProcess(g_inherit_child.hProcess, 0);
         WaitForSingleObject(g_inherit_child.hProcess, 5000);
         CloseHandle(g_inherit_child.hThread);
         CloseHandle(g_inherit_child.hProcess);
         g_inherit_child = {};
 #else
-        if (g_inherit_state == 0) MESSAGE("no /proc/self/fd entry for the file; not verified");
-        CHECK(g_inherit_state != 2);  // FD_CLOEXEC set
-        CHECK_FALSE(fs::exists(g_inherit_path));
+        if (g_inherit_state == 0) SVKT_NOTE("no /proc/self/fd entry for the file; not verified");
+        EXPECT_NE(g_inherit_state, 2);  // FD_CLOEXEC set
+        EXPECT_FALSE(fs::exists(g_inherit_path));
 #endif
     }
     sd::g_save_test_hook.store(nullptr);
     fs::remove_all(dir, ec);
 }
 
-TEST_CASE("slow consumer: Dropped with exact accounting, demoted records recovered") {
-    REQUIRE(env().ok);
+// slow consumer: Dropped with exact accounting, demoted records recovered
+TEST(Server, SlowConsumerDroppedWithExactAccountingDemotedRecordsRecovered) {
+    ASSERT_TRUE(env().ok);
     Consumer a;
-    REQUIRE(connect_history(a));
+    ASSERT_TRUE(connect_history(a));
 
     constexpr int kWriters = 3;
     constexpr uint64_t kPerWriter = 400000;
@@ -1288,7 +1304,7 @@ TEST_CASE("slow consumer: Dropped with exact accounting, demoted records recover
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
     // Resume: catch up until every writer's end marker arrived and recovery has settled.
-    REQUIRE(a.pump_until([](const File& x) { return count_instants(x, "slow_end") == kWriters; }, 30000));
+    ASSERT_TRUE(a.pump_until([](const File& x) { return count_instants(x, "slow_end") == kWriters; }, 30000));
     a.pump_for(1500);
     check_clean(a.f);
 
@@ -1298,7 +1314,7 @@ TEST_CASE("slow consumer: Dropped with exact accounting, demoted records recover
         char name[32];
         std::snprintf(name, sizeof name, "slow writer %d", w);
         const uint64_t tr = track_by_name(f, name);
-        REQUIRE(tr != 0);
+        ASSERT_NE(tr, 0);
         uint64_t received = 0;
         std::set<uint64_t> idx;
         bool dup = false;
@@ -1308,7 +1324,7 @@ TEST_CASE("slow consumer: Dropped with exact accounting, demoted records recover
             ++received;
             if (f.name_of(in) == "slow_important") {
                 const Arg* ia = f.arg(in.args, "i");
-                REQUIRE(ia);
+                ASSERT_TRUE(ia);
                 dup = dup || !idx.insert(ia->u).second;
             }
         }
@@ -1316,20 +1332,21 @@ TEST_CASE("slow consumer: Dropped with exact accounting, demoted records recover
         for (const auto& d : f.dropped)
             if (d.src == tr) {
                 dropped += d.count;
-                CHECK(d.t_from <= d.t_to);
+                EXPECT_LE(d.t_from, d.t_to);
             }
-        INFO("writer " << w << " received " << received << " dropped " << dropped);
-        CHECK_FALSE(dup);
+        SCOPED_TRACE(::testing::Message() << "writer " << w << " received " << received << " dropped " << dropped);
+        EXPECT_FALSE(dup);
         // every record of the thread is accounted for exactly once: streamed or reported lost
-        CHECK(received + dropped == kPerWriter + 1);
+        EXPECT_EQ(received + dropped, kPerWriter + 1);
         total_dropped += dropped;
     }
-    CHECK(total_dropped > 0);
-    CHECK(f.dropped.size() > 0);
+    EXPECT_GT(total_dropped, 0);
+    EXPECT_GT(f.dropped.size(), 0);
     const sd::ServerDetails d = sd::server_details();
-    INFO("recovered " << d.records_recovered << " lost " << d.records_lost << " scans " << d.recovery_scans);
-    CHECK(d.records_recovered > 0);
-    CHECK(svkt::stats().events_dropped_stream >= total_dropped);
+    SCOPED_TRACE(::testing::Message() << "recovered " << d.records_recovered << " lost " << d.records_lost << " scans "
+                                      << d.recovery_scans);
+    EXPECT_GT(d.records_recovered, 0);
+    EXPECT_GE(svkt::stats().events_dropped_stream, total_dropped);
 
     exit_latch.open();
     for (auto& t : ws) t.join();
@@ -1338,12 +1355,13 @@ TEST_CASE("slow consumer: Dropped with exact accounting, demoted records recover
     wait_disconnected();
 }
 
-TEST_CASE("discovery: registry file announces port, pid, instance and busy state") {
+// discovery: registry file announces port, pid, instance and busy state
+TEST(Server, DiscoveryRegistryFileAnnouncesPortPidInstanceAndBusyState) {
     Env& e = env();
-    REQUIRE(e.ok);
+    ASSERT_TRUE(e.ok);
     wait_disconnected();
     const std::string path = sd::registry_file_path(svkt::instance_id());
-    CHECK(fs::path(path).parent_path() == fs::path(e.reg_dir));
+    EXPECT_EQ(fs::path(path).parent_path(), fs::path(e.reg_dir));
     auto parse = [&](uint8_t& busy, uint16_t& port, uint32_t& pid, uint64_t& inst, std::string& proc) {
         std::vector<uint8_t> b = read_all(path);
         if (b.size() < 8 || std::memcmp(b.data(), proto::kAnnounceMagic, 8) != 0) return false;
@@ -1367,16 +1385,16 @@ TEST_CASE("discovery: registry file announces port, pid, instance and busy state
         if (parse(busy, port, pid, inst, proc) && busy == 0) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-    REQUIRE(parse(busy, port, pid, inst, proc));
-    CHECK(busy == 0);
-    CHECK(port == e.port);
-    CHECK(pid == sd::os::process_id());
-    CHECK(inst == svkt::instance_id());
-    CHECK(proc == "svkt_server_test");
+    ASSERT_TRUE(parse(busy, port, pid, inst, proc));
+    EXPECT_EQ(busy, 0);
+    EXPECT_EQ(port, e.port);
+    EXPECT_EQ(pid, sd::os::process_id());
+    EXPECT_EQ(inst, svkt::instance_id());
+    EXPECT_EQ(proc, "svkt_server_test");
 
     // busy = every consumer slot taken (a new consumer would get Busy), not "a consumer is connected".
     const size_t slots = sd::server_details().max_consumers;
-    REQUIRE(slots >= 1);
+    ASSERT_GE(slots, 1);
     std::vector<Consumer> cs(slots);
     const auto pump_all = [&](int ms) {
         for (auto& c : cs)
@@ -1395,23 +1413,23 @@ TEST_CASE("discovery: registry file announces port, pid, instance and busy state
         return cs[k].f.history_end;
     };
     const auto before = sd::server_details();
-    for (size_t k = 0; k + 1 < slots; ++k) REQUIRE(connect_next(k));
+    for (size_t k = 0; k + 1 < slots; ++k) ASSERT_TRUE(connect_next(k));
     bool got_busy = false;
     for (int i = 0; i < 15 && !got_busy; ++i) {  // > 1 announcement period (the file is rewritten on changes)
         pump_all(20);
         got_busy = parse(busy, port, pid, inst, proc) && busy == 1;
     }
-    CHECK_FALSE(got_busy);
-    REQUIRE(connect_next(slots - 1));
-    for (auto& c : cs) REQUIRE_FALSE(c.closed());
+    EXPECT_FALSE(got_busy);
+    ASSERT_TRUE(connect_next(slots - 1));
+    for (auto& c : cs) ASSERT_FALSE(c.closed());
     // a consumer of this case closed by the server for silence, or replaced, would make it never busy
-    CHECK(sd::server_details().heartbeat_timeouts == before.heartbeat_timeouts);
-    CHECK(sd::server_details().connections_replaced == before.connections_replaced);
+    EXPECT_EQ(sd::server_details().heartbeat_timeouts, before.heartbeat_timeouts);
+    EXPECT_EQ(sd::server_details().connections_replaced, before.connections_replaced);
     for (int i = 0; i < 100 && !got_busy; ++i) {
         pump_all(20);
         got_busy = parse(busy, port, pid, inst, proc) && busy == 1;
     }
-    CHECK(got_busy);
+    EXPECT_TRUE(got_busy);
 
     // Multicast (loopback only in tests). Receiving loopback multicast depends on the host's
     // network configuration (e.g. Linux "lo" has no MULTICAST flag), so a missing datagram is
@@ -1421,7 +1439,7 @@ TEST_CASE("discovery: registry file announces port, pid, instance and busy state
         sd::net::parse_ipv4(proto::kDiscoveryGroup, group);
         sd::net::Socket rx;
         if (!sd::net::open_multicast_receiver(group, proto::kDiscoveryPort, 0x7F000001u, rx)) {
-            MESSAGE("multicast receiver could not be opened on loopback; announcement not verified");
+            SVKT_NOTE("multicast receiver could not be opened on loopback; announcement not verified");
         } else {
             bool received = false;
             std::vector<uint8_t> dg(2048);
@@ -1438,10 +1456,10 @@ TEST_CASE("discovery: registry file announces port, pid, instance and busy state
                 const uint8_t mbusy = r.u8();
                 if (minst != svkt::instance_id()) continue;  // another producer on this host
                 received = true;
-                CHECK(mport == e.port);
-                CHECK(mbusy == 1);
+                EXPECT_EQ(mport, e.port);
+                EXPECT_EQ(mbusy, 1);
             }
-            if (!received) MESSAGE("no loopback multicast announcement received within 3.5 s (host configuration)");
+            if (!received) SVKT_NOTE("no loopback multicast announcement received within 3.5 s (host configuration)");
         }
     }
     for (auto& c : cs) c.bye();
@@ -1449,15 +1467,16 @@ TEST_CASE("discovery: registry file announces port, pid, instance and busy state
     wait_disconnected();
 }
 
-TEST_CASE("discovery: multicast announcements go out only on the interface the server is bound to") {
+// discovery: multicast announcements go out only on the interface the server is bound to
+TEST(Server, DiscoveryMulticastAnnouncementsGoOutOnlyOnTheInterfaceTheServerIsBoundTo) {
     // A producer restricted to loopback (bind_address 127.0.0.1) must not announce itself (host
     // name, process, pid, port, machine id) on the network; one bound to one NIC only there.
-    CHECK(sd::announce_interface_for_bind("0.0.0.0") == 0u);
-    CHECK(sd::announce_interface_for_bind("") == 0x7F000001u);  // (refused by listen_tcp: never the network)
-    CHECK(sd::announce_interface_for_bind("127.0.0.1") == 0x7F000001u);
-    CHECK(sd::announce_interface_for_bind("127.4.5.6") == 0x7F000001u);
-    CHECK(sd::announce_interface_for_bind("192.0.2.17") == 0xC0000211u);
-    REQUIRE(env().ok);
+    EXPECT_EQ(sd::announce_interface_for_bind("0.0.0.0"), 0u);
+    EXPECT_EQ(sd::announce_interface_for_bind(""), 0x7F000001u);  // (refused by listen_tcp: never the network)
+    EXPECT_EQ(sd::announce_interface_for_bind("127.0.0.1"), 0x7F000001u);
+    EXPECT_EQ(sd::announce_interface_for_bind("127.4.5.6"), 0x7F000001u);
+    EXPECT_EQ(sd::announce_interface_for_bind("192.0.2.17"), 0xC0000211u);
+    ASSERT_TRUE(env().ok);
     sd::AnnounceInfo info;
     info.tcp_port = 1;
     info.pid = sd::os::process_id();
@@ -1466,31 +1485,32 @@ TEST_CASE("discovery: multicast announcements go out only on the interface the s
     // 192.0.2.17 (TEST-NET-1) is on no interface: selecting it fails, so nothing is sent at all (in
     // particular not through the default route).
     for (const char* bind : {"127.0.0.1", "192.0.2.17"}) {
-        INFO(bind);
+        SCOPED_TRACE(bind);
         sd::Discovery d;
         d.start(info, true, sd::announce_interface_for_bind(bind), sd::registry_for_bind(bind));
-        REQUIRE(d.running());
+        ASSERT_TRUE(d.running());
         // The registry file only where local consumers connect to it, 127.0.0.1 (PROTOCOL 7.2): a server bound
         // to one interface's address would be listed there and refused.
-        CHECK(fs::exists(sd::registry_file_path(info.instance_id)) == sd::registry_for_bind(bind));
-        CHECK(d.registry_path().empty() == !sd::registry_for_bind(bind));
+        EXPECT_EQ(fs::exists(sd::registry_file_path(info.instance_id)), sd::registry_for_bind(bind));
+        EXPECT_EQ(d.registry_path().empty(), !sd::registry_for_bind(bind));
         d.tick(1);
         d.set_busy(true);  // a state change rewrites an existing file only
-        CHECK(fs::exists(sd::registry_file_path(info.instance_id)) == sd::registry_for_bind(bind));
-        CHECK(d.interfaces() == std::vector<uint32_t>{sd::announce_interface_for_bind(bind)});
+        EXPECT_EQ(fs::exists(sd::registry_file_path(info.instance_id)), sd::registry_for_bind(bind));
+        EXPECT_EQ(d.interfaces(), std::vector<uint32_t>{sd::announce_interface_for_bind(bind)});
         d.stop();
-        CHECK_FALSE(fs::exists(sd::registry_file_path(info.instance_id)));
+        EXPECT_FALSE(fs::exists(sd::registry_file_path(info.instance_id)));
     }
 }
 
-TEST_CASE("discovery: the defaults keep a producer off the network") {
+// discovery: the defaults keep a producer off the network
+TEST(Server, DiscoveryTheDefaultsKeepAProducerOffTheNetwork) {
     // Loopback listener, registry file only: nothing listens on or is announced to the network unless the
     // application asks for it (the stream is neither authenticated nor encrypted).
     const svkt::Config def;
-    CHECK(def.bind_address == "127.0.0.1");
-    CHECK(def.enable_discovery);
-    CHECK_FALSE(def.discovery_multicast);
-    REQUIRE(env().ok);
+    EXPECT_EQ(def.bind_address, "127.0.0.1");
+    EXPECT_TRUE(def.enable_discovery);
+    EXPECT_FALSE(def.discovery_multicast);
+    ASSERT_TRUE(env().ok);
     sd::AnnounceInfo info;
     info.tcp_port = 1;
     info.pid = sd::os::process_id();
@@ -1498,21 +1518,22 @@ TEST_CASE("discovery: the defaults keep a producer off the network") {
     info.process_name = "svkt_server_test_nomc";
     sd::Discovery d;
     d.start(info, def.discovery_multicast, sd::announce_interface_for_bind("0.0.0.0"));
-    REQUIRE(d.running());
-    CHECK_FALSE(d.multicast());
-    CHECK(fs::exists(sd::registry_file_path(info.instance_id)));  // local consumers still find it
+    ASSERT_TRUE(d.running());
+    EXPECT_FALSE(d.multicast());
+    EXPECT_TRUE(fs::exists(sd::registry_file_path(info.instance_id)));  // local consumers still find it
     d.tick(1);
     d.tick(2000000000ull);
-    CHECK(d.interfaces().empty());  // tick() never got as far as choosing interfaces to send on
+    EXPECT_TRUE(d.interfaces().empty());  // tick() never got as far as choosing interfaces to send on
     d.stop();
-    CHECK_FALSE(fs::exists(sd::registry_file_path(info.instance_id)));
+    EXPECT_FALSE(fs::exists(sd::registry_file_path(info.instance_id)));
 }
 
-TEST_CASE("a consumer that floods Pings without reading cannot grow the producer's output buffer") {
-    REQUIRE(env().ok);
+// a consumer that floods Pings without reading cannot grow the producer's output buffer
+TEST(Server, AConsumerThatFloodsPingsWithoutReadingCannotGrowTheProducersOutputBuffer) {
+    ASSERT_TRUE(env().ok);
     wait_disconnected();
     Consumer a;
-    REQUIRE(connect_history(a));
+    ASSERT_TRUE(connect_history(a));
     const uint64_t dropped0 = sd::server_details().control_replies_dropped;
     std::vector<uint8_t> pings;
     {
@@ -1527,16 +1548,17 @@ TEST_CASE("a consumer that floods Pings without reading cannot grow the producer
     // ~48 MB of Pings, never reading: the Pongs alone would be ~100 MB.
     bool sent = true;
     for (int i = 0; i < 560 && sent; ++i) sent = a.send(pings);
-    REQUIRE(sent);
+    ASSERT_TRUE(sent);
     const auto t_end = Clock::now() + std::chrono::seconds(10);
     while (sd::server_details().control_replies_dropped == dropped0 && Clock::now() < t_end)
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
     const sd::ServerDetails d = sd::server_details();
-    INFO("out_buffer_peak " << d.out_buffer_peak << " replies dropped " << d.control_replies_dropped - dropped0);
-    CHECK(d.control_replies_dropped > dropped0);
-    CHECK(d.out_buffer_peak < (28u << 20));
-    CHECK(svkt::stats().client_connected);  // still pinging: kept (PROTOCOL 3 backpressure path)
+    SCOPED_TRACE(::testing::Message() << "out_buffer_peak " << d.out_buffer_peak << " replies dropped "
+                                      << d.control_replies_dropped - dropped0);
+    EXPECT_GT(d.control_replies_dropped, dropped0);
+    EXPECT_LT(d.out_buffer_peak, (28u << 20));
+    EXPECT_TRUE(svkt::stats().client_connected);  // still pinging: kept (PROTOCOL 3 backpressure path)
 
     // Reading, but slower than the Pongs are generated: the backlog stays full while the consumer keeps reading,
     // so the bytes already sent must not accumulate in the buffer either.
@@ -1547,10 +1569,10 @@ TEST_CASE("a consumer that floods Pings without reading cannot grow the producer
         a.receive_some(1, 64 * 1024);
     }
     const sd::ServerDetails d2 = sd::server_details();
-    MESSAGE("read while flooding: " << a.bytes_received - rx0 << " bytes, out_buffer_peak " << d2.out_buffer_peak
-                                    << ", replies dropped " << d2.control_replies_dropped - dropped0);
-    CHECK(a.bytes_received - rx0 >= (16u << 20));
-    CHECK(d2.out_buffer_peak < (28u << 20));
+    SVKT_NOTE("read while flooding: " << a.bytes_received - rx0 << " bytes, out_buffer_peak " << d2.out_buffer_peak
+                                      << ", replies dropped " << d2.control_replies_dropped - dropped0);
+    EXPECT_GE(a.bytes_received - rx0, (16u << 20));
+    EXPECT_LT(d2.out_buffer_peak, (28u << 20));
 
     // Reading again: the stream is intact and replies resume once the backlog has drained (Pings that arrive
     // while it is full get no Pong).
@@ -1565,18 +1587,19 @@ TEST_CASE("a consumer that floods Pings without reading cannot grow the producer
             },
             500);
     }
-    CHECK(pong);
+    EXPECT_TRUE(pong);
     check_clean(a.f);
     a.bye();
     a.pump_for(200);
     wait_disconnected();
 }
 
-TEST_CASE("oversized consumer messages are skipped like unknown types") {
-    REQUIRE(env().ok);
+// oversized consumer messages are skipped like unknown types
+TEST(Server, OversizedConsumerMessagesAreSkippedLikeUnknownTypes) {
+    ASSERT_TRUE(env().ok);
     wait_disconnected();
     Consumer a;
-    REQUIRE(connect_history(a));
+    ASSERT_TRUE(connect_history(a));
     std::vector<uint8_t> big;
     proto::Writer w(big);
     for (size_t n : {size_t(200) * 1024, size_t(3) << 20}) {
@@ -1591,24 +1614,25 @@ TEST_CASE("oversized consumer messages are skipped like unknown types") {
         for (size_t i = 0; i < 300 * 1024; ++i) w.u8(0x5A);
         w.end_message(t);
     }
-    REQUIRE(a.send(big));
+    ASSERT_TRUE(a.send(big));
     a.ping(0x6262);
-    CHECK(a.pump_until(
+    EXPECT_TRUE(a.pump_until(
         [](const File& x) {
             for (const auto& p : x.pongs)
                 if (p.token == 0x6262) return true;
             return false;
         },
         10000));
-    CHECK_FALSE(a.closed());
-    CHECK(a.f.error_msgs.empty());
+    EXPECT_FALSE(a.closed());
+    EXPECT_TRUE(a.f.error_msgs.empty());
     a.bye();
     a.pump_for(200);
     wait_disconnected();
 }
 
-TEST_CASE("an exception on the server thread drops the connection, not the application") {
-    REQUIRE(env().ok);
+// an exception on the server thread drops the connection, not the application
+TEST(Server, AnExceptionOnTheServerThreadDropsTheConnectionNotTheApplication) {
+    ASSERT_TRUE(env().ok);
     wait_disconnected();
     const uint64_t ex0 = sd::server_details().exceptions;
     sd::ServerTestHooks h = test_hooks();
@@ -1617,26 +1641,27 @@ TEST_CASE("an exception on the server thread drops the connection, not the appli
     {
         Consumer a;
         a.auto_ping = false;
-        REQUIRE(a.connect(env().port));
+        ASSERT_TRUE(a.connect(env().port));
         a.pump_until([](const File&) { return false; }, 3000);
-        CHECK(a.closed());
-        CHECK_FALSE(a.f.history_end);
+        EXPECT_TRUE(a.closed());
+        EXPECT_FALSE(a.f.history_end);
     }
     sd::server_set_test_hooks(test_hooks());
-    CHECK(sd::server_details().exceptions == ex0 + 1);
-    CHECK(svkt::stats().port == env().port);
+    EXPECT_EQ(sd::server_details().exceptions, ex0 + 1);
+    EXPECT_EQ(svkt::stats().port, env().port);
     wait_disconnected();
     Consumer b;
-    REQUIRE(connect_history(b));
+    ASSERT_TRUE(connect_history(b));
     check_clean(b.f);
     b.bye();
     b.pump_for(200);
     wait_disconnected();
 }
 
-TEST_CASE("an allocation failure while a save job is built does not block later saves") {
+// an allocation failure while a save job is built does not block later saves
+TEST(Server, AnAllocationFailureWhileASaveJobIsBuiltDoesNotBlockLaterSaves) {
     Env& e = env();
-    REQUIRE(e.ok);
+    ASSERT_TRUE(e.ok);
     wait_disconnected();
     std::error_code ec;
     fs::remove_all(e.save_dir, ec);
@@ -1648,22 +1673,22 @@ TEST_CASE("an allocation failure while a save job is built does not block later 
     sd::server_set_test_hooks(h);
     {
         Consumer a;
-        REQUIRE(connect_history(a));
+        ASSERT_TRUE(connect_history(a));
         a.save_request(1, 0, "doomed");
         a.pump_until([](const File&) { return false; }, 2000);
-        CHECK(a.closed());  // the exception boundary dropped the connection
+        EXPECT_TRUE(a.closed());  // the exception boundary dropped the connection
     }
     sd::server_set_test_hooks(test_hooks());
-    CHECK(sd::server_details().exceptions == ex0 + 1);
+    EXPECT_EQ(sd::server_details().exceptions, ex0 + 1);
     wait_disconnected();
     Consumer b;
-    REQUIRE(connect_history(b));
+    ASSERT_TRUE(connect_history(b));
     b.pump_for(1100);  // (rate limit, in case the failed request counted as a start)
     b.save_request(2, 0, "after");
-    REQUIRE(b.pump_until([](const File& x) { return !x.responses.empty(); }, 20000));
-    REQUIRE(b.f.responses.size() == 1);
-    INFO(b.f.responses[0].message);
-    CHECK(b.f.responses[0].status == static_cast<uint8_t>(proto::ResponseStatus::Ok));
+    ASSERT_TRUE(b.pump_until([](const File& x) { return !x.responses.empty(); }, 20000));
+    ASSERT_EQ(b.f.responses.size(), 1);
+    SCOPED_TRACE(b.f.responses[0].message);
+    EXPECT_EQ(b.f.responses[0].status, static_cast<uint8_t>(proto::ResponseStatus::Ok));
     check_clean(b.f);
     b.bye();
     b.pump_for(200);
@@ -1675,7 +1700,7 @@ namespace {
 // Moves the calling thread's record sequence counter (owner-thread state) close to the 40-bit wrap, and its seq
 // floor with it, as if it had recorded that many records and closed a chunk after the last (a consumer connecting
 // now takes the floor as the thread's cursor; it must not lie 2^40 - 60 below the next seq).
-// (Runs on worker threads: no doctest assertions here.)
+// (Runs on worker threads: no test assertions here.)
 bool set_my_seq(uint64_t seq) {
     sd::Global* g = sd::G();
     const uint64_t track = svkt::detail::current_track();
@@ -1687,8 +1712,9 @@ bool set_my_seq(uint64_t seq) {
 }
 }  // namespace
 
-TEST_CASE("record seq numbers wrapping at 2^40 are streamed without loss") {
-    REQUIRE(env().ok);
+// record seq numbers wrapping at 2^40 are streamed without loss
+TEST(Server, RecordSeqNumbersWrappingAt240AreStreamedWithoutLoss) {
+    ASSERT_TRUE(env().ok);
     wait_disconnected();
     constexpr uint64_t kWrap = 1ull << 40;
     Latch h_done, l_ready, go, exit_latch;
@@ -1722,21 +1748,21 @@ TEST_CASE("record seq numbers wrapping at 2^40 are streamed without loss") {
     });
     h_done.wait();
     l_ready.wait();
-    CHECK(seq_set.load() == 2);
+    EXPECT_EQ(seq_set.load(), 2);
     Consumer c;
-    REQUIRE(connect_history(c));
+    ASSERT_TRUE(connect_history(c));
     go.open();
     while (finished.load() < 2) std::this_thread::yield();
-    CHECK(c.pump_until(
+    EXPECT_TRUE(c.pump_until(
         [](const File& x) { return count_zones(x, "wrap_h2") == 100 && count_zones(x, "wrap_l") == 200; }, 5000));
-    CHECK(count_zones(c.f, "wrap_h") == 100);
-    CHECK(count_zones(c.f, "wrap_h2") == 100);
-    CHECK(count_zones(c.f, "wrap_l") == 200);
+    EXPECT_EQ(count_zones(c.f, "wrap_h"), 100);
+    EXPECT_EQ(count_zones(c.f, "wrap_h2"), 100);
+    EXPECT_EQ(count_zones(c.f, "wrap_l"), 200);
     const uint64_t t1 = track_by_name(c.f, "wrap history");
     const uint64_t t2 = track_by_name(c.f, "wrap live");
     for (const auto& d : c.f.dropped) {
-        CHECK(d.src != t1);
-        CHECK(d.src != t2);
+        EXPECT_NE(d.src, t1);
+        EXPECT_NE(d.src, t2);
     }
     check_clean(c.f);
     exit_latch.open();
@@ -1748,11 +1774,12 @@ TEST_CASE("record seq numbers wrapping at 2^40 are streamed without loss") {
 }
 
 #if !defined(_WIN32)
-TEST_CASE("accept() out of descriptors does not make the server thread spin") {
-    REQUIRE(env().ok);
+// accept() out of descriptors does not make the server thread spin
+TEST(Server, AcceptOutOfDescriptorsDoesNotMakeTheServerThreadSpin) {
+    ASSERT_TRUE(env().ok);
     wait_disconnected();
     rlimit old{};
-    REQUIRE(getrlimit(RLIMIT_NOFILE, &old) == 0);
+    ASSERT_EQ(getrlimit(RLIMIT_NOFILE, &old), 0);
     // Fill the descriptor table up to a lowered limit, then free exactly one descriptor for the client socket.
     size_t open_fds = 0;
     for (const auto& e : fs::directory_iterator("/proc/self/fd")) {
@@ -1761,14 +1788,14 @@ TEST_CASE("accept() out of descriptors does not make the server thread spin") {
     }
     rlimit low = old;
     low.rlim_cur = std::min<rlim_t>(old.rlim_cur, static_cast<rlim_t>(open_fds + 64));
-    REQUIRE(setrlimit(RLIMIT_NOFILE, &low) == 0);
+    ASSERT_EQ(setrlimit(RLIMIT_NOFILE, &low), 0);
     std::vector<int> fillers;
     for (;;) {
         const int fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
         if (fd < 0) break;
         fillers.push_back(fd);
     }
-    REQUIRE(!fillers.empty());
+    ASSERT_FALSE(fillers.empty());
     ::close(fillers.back());
     fillers.pop_back();
     const sd::ServerDetails d0 = sd::server_details();
@@ -1779,29 +1806,30 @@ TEST_CASE("accept() out of descriptors does not make the server thread spin") {
     const sd::ServerDetails d1 = sd::server_details();
     for (int fd : fillers) ::close(fd);
     setrlimit(RLIMIT_NOFILE, &old);
-    REQUIRE(connected);
-    INFO("iterations " << d1.loop_iterations - d0.loop_iterations << " accept errors "
-                       << d1.accept_errors - d0.accept_errors);
-    CHECK(d1.accept_errors > d0.accept_errors);
-    CHECK(d1.loop_iterations - d0.loop_iterations < 200);  // a spinning thread does 100k+ in 600 ms
+    ASSERT_TRUE(connected);
+    SCOPED_TRACE(::testing::Message() << "iterations " << d1.loop_iterations - d0.loop_iterations << " accept errors "
+                                      << d1.accept_errors - d0.accept_errors);
+    EXPECT_GT(d1.accept_errors, d0.accept_errors);
+    EXPECT_LT(d1.loop_iterations - d0.loop_iterations, 200);  // a spinning thread does 100k+ in 600 ms
     // descriptors are available again: the pending connection is accepted
     const auto t_end = Clock::now() + std::chrono::seconds(3);
     while (sd::server_details().connections_accepted == d1.connections_accepted && Clock::now() < t_end)
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    CHECK(sd::server_details().connections_accepted > d1.connections_accepted);
+    EXPECT_GT(sd::server_details().connections_accepted, d1.connections_accepted);
     a.disconnect();
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
     wait_disconnected();
 }
 
-TEST_CASE("registry file is never written through a planted symlink") {
-    REQUIRE(env().ok);
+// registry file is never written through a planted symlink
+TEST(Server, RegistryFileIsNeverWrittenThroughAPlantedSymlink) {
+    ASSERT_TRUE(env().ok);
     const fs::path dir = temp_path("reg_symlink");
     fs::create_directories(dir);
     const fs::path victim = dir / "victim.txt";
     {
         std::FILE* f = std::fopen(victim.c_str(), "wb");
-        REQUIRE(f);
+        ASSERT_TRUE(f);
         std::fputs("precious", f);
         std::fclose(f);
     }
@@ -1810,7 +1838,7 @@ TEST_CASE("registry file is never written through a planted symlink") {
     std::error_code ec;
     fs::remove(reg, ec);
     fs::remove(reg + ".tmp", ec);
-    REQUIRE(::symlink(victim.c_str(), (reg + ".tmp").c_str()) == 0);
+    ASSERT_EQ(::symlink(victim.c_str(), (reg + ".tmp").c_str()), 0);
     sd::Discovery disc;
     sd::AnnounceInfo info;
     info.instance_id = inst;
@@ -1818,48 +1846,50 @@ TEST_CASE("registry file is never written through a planted symlink") {
     info.process_name = "symlink test";
     disc.start(info, false);
     const std::vector<uint8_t> v = read_all(victim.string());
-    CHECK(std::string(v.begin(), v.end()) == "precious");
+    EXPECT_EQ(std::string(v.begin(), v.end()), "precious");
     const std::vector<uint8_t> ann = read_all(reg);
-    CHECK((ann.size() > 8 && std::memcmp(ann.data(), proto::kAnnounceMagic, 8) == 0));
-    CHECK_FALSE(fs::is_symlink(fs::symlink_status(reg, ec)));
+    EXPECT_TRUE((ann.size() > 8 && std::memcmp(ann.data(), proto::kAnnounceMagic, 8) == 0));
+    EXPECT_FALSE(fs::is_symlink(fs::symlink_status(reg, ec)));
     disc.stop();
-    CHECK_FALSE(fs::exists(reg));
+    EXPECT_FALSE(fs::exists(reg));
     fs::remove(reg + ".tmp", ec);
 }
 
-TEST_CASE("default save directory is private to the user") {
+// default save directory is private to the user
+TEST(Server, DefaultSaveDirectoryIsPrivateToTheUser) {
     const std::string def = sd::default_save_directory();
-    CHECK(def.find("svkt-" + std::to_string(::geteuid())) != std::string::npos);
+    EXPECT_NE(def.find("svkt-" + std::to_string(::geteuid())), std::string::npos);
     const fs::path base = temp_path("private_save");
     fs::create_directories(base);
     // created 0700
     const fs::path p1 = base / "new";
     std::string err;
-    REQUIRE(sd::prepare_save_directory(p1.string(), true, &err));
+    ASSERT_TRUE(sd::prepare_save_directory(p1.string(), true, &err));
     struct stat st;
-    REQUIRE(::lstat(p1.c_str(), &st) == 0);
-    CHECK((st.st_mode & 0777) == 0700);
+    ASSERT_EQ(::lstat(p1.c_str(), &st), 0);
+    EXPECT_EQ((st.st_mode & 0777), 0700);
     // an existing permissive directory of ours is made private
     const fs::path p2 = base / "open";
     fs::create_directories(p2);
     ::chmod(p2.c_str(), 0777);
-    REQUIRE(sd::prepare_save_directory(p2.string(), true, &err));
-    REQUIRE(::lstat(p2.c_str(), &st) == 0);
-    CHECK((st.st_mode & 0777) == 0700);
+    ASSERT_TRUE(sd::prepare_save_directory(p2.string(), true, &err));
+    ASSERT_EQ(::lstat(p2.c_str(), &st), 0);
+    EXPECT_EQ((st.st_mode & 0777), 0700);
     // a symlink (to a directory someone else could control) is refused
     const fs::path p3 = base / "link";
     std::error_code ec;
     fs::remove(p3, ec);
-    REQUIRE(::symlink(p2.c_str(), p3.c_str()) == 0);
-    CHECK_FALSE(sd::prepare_save_directory(p3.string(), true, &err));
-    CHECK(err.find("symbolic link") != std::string::npos);
+    ASSERT_EQ(::symlink(p2.c_str(), p3.c_str()), 0);
+    EXPECT_FALSE(sd::prepare_save_directory(p3.string(), true, &err));
+    EXPECT_NE(err.find("symbolic link"), std::string::npos);
     // configured directories are used as they are
-    CHECK(sd::prepare_save_directory(p3.string(), false, &err));
+    EXPECT_TRUE(sd::prepare_save_directory(p3.string(), false, &err));
 }
 #endif
 
-TEST_CASE("Chrome JSON export does not depend on the C locale; thread metadata uses the TrackDef key names") {
-    REQUIRE(env().ok);
+// Chrome JSON export does not depend on the C locale; thread metadata uses the TrackDef key names
+TEST(Server, ChromeJSONExportDoesNotDependOnTheCLocaleThreadMetadataUsesTheTrackDefKeyNames) {
+    ASSERT_TRUE(env().ok);
     {
         SVKT_ZONE("locale_zone").arg("locale_ratio", 0.25);
         SVKT_PLOT("locale_gain", 1.5);
@@ -1873,15 +1903,15 @@ TEST_CASE("Chrome JSON export does not depend on the C locale; thread metadata u
         comma = cl.ok();
         exported = svkt::export_chrome_json(path.c_str());
     }
-    if (!comma) MESSAGE("no comma-decimal locale installed: this run exported in the C locale only");
-    REQUIRE(exported);
+    if (!comma) SVKT_NOTE("no comma-decimal locale installed: this run exported in the C locale only");
+    ASSERT_TRUE(exported);
     const std::vector<uint8_t> bytes = read_all(path);
     const std::string text(bytes.begin(), bytes.end());
     json::Value root;
     std::string err;
-    REQUIRE_MESSAGE(json::parse(text, root, err), err);
+    ASSERT_TRUE(json::parse(text, root, err)) << err;
     const json::Value* evs = root.get("traceEvents");
-    REQUIRE(evs);
+    ASSERT_TRUE(evs);
     bool gain = false, ratio = false, os_thread = false;
     size_t thread_meta = 0;
     for (const json::Value& e : evs->arr) {
@@ -1892,22 +1922,22 @@ TEST_CASE("Chrome JSON export does not depend on the C locale; thread metadata u
             ratio = a->get("locale_ratio")->type == json::Value::Number && a->get("locale_ratio")->num == 0.25;
         if (e.s("ph") == "M" && e.s("name") == "thread_name") {
             ++thread_meta;
-            REQUIRE(a);
+            ASSERT_TRUE(a);
             const std::string kind = a->s("track_kind");
-            CHECK((kind == "thread" || kind == "fiber" || kind == "custom"));
+            EXPECT_TRUE((kind == "thread" || kind == "fiber" || kind == "custom"));
             const json::Value* tid = a->get("os_thread_id");
-            REQUIRE(tid);
-            CHECK(tid->type == json::Value::Number);
+            ASSERT_TRUE(tid);
+            EXPECT_EQ(tid->type, json::Value::Number);
             if (kind == "thread" && tid->num > 0) os_thread = true;
-            CHECK(a->s("track_id").rfind("0x", 0) == 0);
-            CHECK_FALSE(a->get("kind"));
-            CHECK_FALSE(a->get("os_tid"));
+            EXPECT_EQ(a->s("track_id").rfind("0x", 0), 0);
+            EXPECT_FALSE(a->get("kind"));
+            EXPECT_FALSE(a->get("os_tid"));
         }
     }
-    CHECK(gain);
-    CHECK(ratio);
-    CHECK(thread_meta > 0);
-    CHECK(os_thread);
+    EXPECT_TRUE(gain);
+    EXPECT_TRUE(ratio);
+    EXPECT_GT(thread_meta, 0);
+    EXPECT_TRUE(os_thread);
 }
 
 namespace {
@@ -1955,12 +1985,12 @@ void exit_rec_zones(int n) {
 // tier 0 before the streamer gets to the exited thread's last chunk.
 void exited_thread_scenario(int level, int pre, int maint_every = 10) {
     sd::Global* g = sd::G();
-    REQUIRE(g);
+    SVKT_THROW_ON_FAILURE(EXPECT_TRUE(g));
     sd::Streamer st(*g);
     st.start(0);
     File f;
     finish_history(st, f);
-    REQUIRE_FALSE(st.in_history());
+    SVKT_THROW_ON_FAILURE(EXPECT_FALSE(st.in_history()));
     live_passes(st, f, 2);
 
     Latch pre_done, go_rest, filler_go;
@@ -1987,7 +2017,7 @@ void exited_thread_scenario(int level, int pre, int maint_every = 10) {
     });
     pre_done.wait();
     const uint64_t tr = wtrack.load();
-    REQUIRE(tr != 0);
+    SVKT_THROW_ON_FAILURE(EXPECT_NE(tr, 0));
     if (pre) {
         live_passes(st, f, 2);  // the first records are streamed: the source has a cursor
         st.track_maintenance();
@@ -2010,25 +2040,28 @@ void exited_thread_scenario(int level, int pre, int maint_every = 10) {
         if (d.src == tr) {
             dropped += d.count;
             ++dropped_msgs;
-            CHECK(d.t_from <= d.t_to);
+            EXPECT_LE(d.t_from, d.t_to);
         }
-    INFO("level " << level << " pre " << pre << ": received " << received << " dropped " << dropped
-                  << " chunks dropped undemoted during the overrun " << drops << ", records lost mid-demotion "
-                  << lost_demote << ", recovery scans " << st.counters().recovery_scans << " recovered "
-                  << st.counters().records_recovered);
-    CHECK(received + dropped == static_cast<uint64_t>(pre) + 10);
+    SCOPED_TRACE(::testing::Message() << "level " << level << " pre " << pre << ": received " << received << " dropped "
+                                      << dropped << " chunks dropped undemoted during the overrun " << drops
+                                      << ", records lost mid-demotion " << lost_demote << ", recovery scans "
+                                      << st.counters().recovery_scans << " recovered "
+                                      << st.counters().records_recovered);
+    EXPECT_EQ(received + dropped, static_cast<uint64_t>(pre) + 10);
     if (level == static_cast<int>(svkt::Level::Important)) {
         // Retained in tier 1: recovered - unless the producer lost them while demoting them (an application
         // thread's bounded demotion copy gave up under contention). Such records are counted in
         // events_lost_demote, and w is the only writer here whose records qualify for tier 1 (the filler's are
         // Detail), so w's Dropped records are at most that count; chunks dropped without demotion
         // (chunks_dropped) are not in it, so the bound only holds without those.
-        if (drops == 0) CHECK(dropped <= lost_demote);
+        if (drops == 0) {
+            EXPECT_LE(dropped, lost_demote);
+        }
     } else {
-        CHECK(received == static_cast<uint64_t>(pre));  // Detail records do not leave tier 0
-        CHECK(dropped_msgs == 1);
+        EXPECT_EQ(received, static_cast<uint64_t>(pre));  // Detail records do not leave tier 0
+        EXPECT_EQ(dropped_msgs, 1);
     }
-    CHECK(f.track_end_count[tr] == 1);  // once, after its records (check_clean: nothing of it follows)
+    EXPECT_EQ(f.track_end_count[tr], 1);  // once, after its records (check_clean: nothing of it follows)
     st.stop();
 }
 
@@ -2053,7 +2086,7 @@ void account_src(const File& f, uint64_t src, uint64_t& received, uint64_t& drop
         if (d.src == src) {
             dropped += d.count;
             ++dropped_msgs;
-            CHECK(d.t_from <= d.t_to);
+            EXPECT_LE(d.t_from, d.t_to);
         }
 }
 
@@ -2085,10 +2118,11 @@ bool churn_until_reused(uint64_t track) {
 }
 }  // namespace
 
-TEST_CASE("connect history: a dead fiber whose slot was reused is defined from its FiberEnd, ended and forgotten") {
-    REQUIRE(env().ok);
+// connect history: a dead fiber whose slot was reused is defined from its FiberEnd, ended and forgotten
+TEST(Server, ConnectHistoryADeadFiberWhoseSlotWasReusedIsDefinedFromItsFiberEndEndedAndForgotten) {
+    ASSERT_TRUE(env().ok);
     sd::Global* g = sd::G();
-    REQUIRE(g);
+    ASSERT_TRUE(g);
     uint64_t dead = 0, parent = 0;
     {
         svkt::Fiber f("short-lived fiber");
@@ -2096,29 +2130,32 @@ TEST_CASE("connect history: a dead fiber whose slot was reused is defined from i
         parent = sd::current_track();
         SVKT_FIBER_ZONE(f, "dead_fiber_zone");
     }
-    REQUIRE(dead != 0);
-    REQUIRE(churn_until_reused(dead));  // the fiber table has nothing about it any more
+    ASSERT_NE(dead, 0);
+    ASSERT_TRUE(churn_until_reused(dead));  // the fiber table has nothing about it any more
 
     sd::Streamer st(*g);
     st.start(0);
     File f;
     finish_history(st, f);
-    REQUIRE_FALSE(st.in_history());
+    ASSERT_FALSE(st.in_history());
     check_clean(f);
-    REQUIRE(f.tracks.count(dead) == 1);
-    CHECK(f.tracks.at(dead).name == "short-lived fiber");  // from its FiberEnd record
-    CHECK(f.tracks.at(dead).parent == parent);
-    CHECK(f.tracks.at(dead).t_create != 0);
-    REQUIRE(f.track_end.count(dead) == 1);
-    CHECK(f.track_end.at(dead) != 0);  // its destruction tick
+    ASSERT_EQ(f.tracks.count(dead), 1);
+    EXPECT_EQ(f.tracks.at(dead).name, "short-lived fiber");  // from its FiberEnd record
+    EXPECT_EQ(f.tracks.at(dead).parent, parent);
+    EXPECT_NE(f.tracks.at(dead).t_create, 0);
+    ASSERT_EQ(f.track_end.count(dead), 1);
+    EXPECT_NE(f.track_end.at(dead), 0);  // its destruction tick
     for (const auto& z : f.zones)
-        if (z.track == dead) CHECK(z.t1 <= f.track_end.at(dead));
-    CHECK(st.encoder().tracks().count(dead) == 0);  // ended at history end and forgotten
+        if (z.track == dead) {
+            EXPECT_LE(z.t1, f.track_end.at(dead));
+        }
+    EXPECT_EQ(st.encoder().tracks().count(dead), 0);  // ended at history end and forgotten
     st.stop();
 }
 
-TEST_CASE("connect history: a dead fiber without FiberEnd and a reused slot is ended (TrackEnd t = 0)") {
-    REQUIRE(env().ok);
+// connect history: a dead fiber without FiberEnd and a reused slot is ended (TrackEnd t = 0)
+TEST(Server, ConnectHistoryADeadFiberWithoutFiberEndAndAReusedSlotIsEndedTrackEndT0) {
+    ASSERT_TRUE(env().ok);
     sd::Global* g = sd::G();
     uint64_t dead = 0;
     {
@@ -2129,27 +2166,28 @@ TEST_CASE("connect history: a dead fiber without FiberEnd and a reused slot is e
         }
         f.context()->levels_seen.store(0);  // as if its FiberEnd record had been lost
     }
-    REQUIRE(churn_until_reused(dead));
+    ASSERT_TRUE(churn_until_reused(dead));
     sd::Streamer st(*g);
     st.start(0);
     File f;
     finish_history(st, f);
     check_clean(f);
-    REQUIRE(f.tracks.count(dead) == 1);
-    CHECK(f.tracks.at(dead).name.rfind("fiber ", 0) == 0);  // nothing known: fallback name
-    REQUIRE(f.track_end.count(dead) == 1);                  // its slot holds another fiber: provably ended
-    CHECK(f.track_end.at(dead) == 0);                       // at an unknown time
+    ASSERT_EQ(f.tracks.count(dead), 1);
+    EXPECT_EQ(f.tracks.at(dead).name.rfind("fiber ", 0), 0);  // nothing known: fallback name
+    ASSERT_EQ(f.track_end.count(dead), 1);                    // its slot holds another fiber: provably ended
+    EXPECT_EQ(f.track_end.at(dead), 0);                       // at an unknown time
     st.stop();
 }
 
-TEST_CASE("live stream: a fiber destroyed while connected is ended with its time; a late record re-defines it named") {
-    REQUIRE(env().ok);
+// live stream: a fiber destroyed while connected is ended with its time; a late record re-defines it named
+TEST(Server, LiveStreamAFiberDestroyedWhileConnectedIsEndedWithItsTimeALateRecordReDefinesItNamed) {
+    ASSERT_TRUE(env().ok);
     sd::Global* g = sd::G();
     sd::Streamer st(*g);
     st.start(0);
     File f;
     finish_history(st, f);
-    REQUIRE_FALSE(st.in_history());
+    ASSERT_FALSE(st.in_history());
     static constinit svkt::SourceLoc late_loc{"late_fiber_zone", "f", "test_server.cpp", 1, 0, svkt::Level::Normal};
     uint64_t track = 0;
     sd::ZoneState late;
@@ -2165,27 +2203,28 @@ TEST_CASE("live stream: a fiber destroyed while connected is ended with its time
     }
     live_passes(st, f, 10);  // records + FiberEnd streamed, TrackEnd(t_end) at a maintenance
     check_clean(f);
-    REQUIRE(f.tracks.count(track) == 1);
-    CHECK(f.tracks.at(track).name == "live fiber");
-    REQUIRE(f.track_end.count(track) == 1);
+    ASSERT_EQ(f.tracks.count(track), 1);
+    EXPECT_EQ(f.tracks.at(track).name, "live fiber");
+    ASSERT_EQ(f.track_end.count(track), 1);
     const uint64_t t_end = f.track_end.at(track);
-    CHECK(t_end != 0);
-    CHECK(st.encoder().tracks().count(track) == 0);
-    REQUIRE(churn_until_reused(track));
+    EXPECT_NE(t_end, 0);
+    EXPECT_EQ(st.encoder().tracks().count(track), 0);
+    ASSERT_TRUE(churn_until_reused(track));
     const size_t defs = f.trackdefs_received;
     sd::zone_end(late);
     live_passes(st, f, 10);
     check_clean(f);
-    CHECK(f.trackdefs_received > defs);              // defined again ...
-    CHECK(f.tracks.at(track).name == "live fiber");  // ... with its real name (live ended-fiber cache)
-    CHECK(count_zones(f, "late_fiber_zone") == 1);
-    REQUIRE(f.track_end.count(track) == 1);
-    CHECK(f.track_end.at(track) == t_end);
+    EXPECT_GT(f.trackdefs_received, defs);             // defined again ...
+    EXPECT_EQ(f.tracks.at(track).name, "live fiber");  // ... with its real name (live ended-fiber cache)
+    EXPECT_EQ(count_zones(f, "late_fiber_zone"), 1);
+    ASSERT_EQ(f.track_end.count(track), 1);
+    EXPECT_EQ(f.track_end.at(track), t_end);
     st.stop();
 }
 
-TEST_CASE("live stream: SetStreamLevel(Critical) still defines and ends fibers referenced by Critical records") {
-    REQUIRE(env().ok);
+// live stream: SetStreamLevel(Critical) still defines and ends fibers referenced by Critical records
+TEST(Server, LiveStreamSetStreamLevelCriticalStillDefinesAndEndsFibersReferencedByCriticalRecords) {
+    ASSERT_TRUE(env().ok);
     sd::Global* g = sd::G();
     sd::Streamer st(*g);
     st.start(0);
@@ -2204,17 +2243,18 @@ TEST_CASE("live stream: SetStreamLevel(Critical) still defines and ends fibers r
     }
     live_passes(st, f, 10);
     check_clean(f);
-    CHECK(count_instants(f, "critical_in_fiber") == 1);
-    CHECK(count_zones(f, "normal_in_critical_fiber") == 0);
-    REQUIRE(f.tracks.count(track) == 1);
-    CHECK(f.tracks.at(track).name == "critical fiber");
-    REQUIRE(f.track_end.count(track) == 1);
-    CHECK(f.track_end.at(track) != 0);
+    EXPECT_EQ(count_instants(f, "critical_in_fiber"), 1);
+    EXPECT_EQ(count_zones(f, "normal_in_critical_fiber"), 0);
+    ASSERT_EQ(f.tracks.count(track), 1);
+    EXPECT_EQ(f.tracks.at(track).name, "critical fiber");
+    ASSERT_EQ(f.track_end.count(track), 1);
+    EXPECT_NE(f.track_end.at(track), 0);
     st.stop();
 }
 
-TEST_CASE("live stream: an untracked alive fiber (table full) is never ended while alive") {
-    REQUIRE(env().ok);
+// live stream: an untracked alive fiber (table full) is never ended while alive
+TEST(Server, LiveStreamAnUntrackedAliveFiberTableFullIsNeverEndedWhileAlive) {
+    ASSERT_TRUE(env().ok);
     sd::Global* g = sd::G();
     sd::Streamer st(*g);
     st.start(0);
@@ -2227,8 +2267,8 @@ TEST_CASE("live stream: an untracked alive fiber (table full) is never ended whi
         if (sd::fiber_track_slot(fb->track_id()) == sd::kFiberNoSlot) untracked = std::move(fb);
         else fill.push_back(std::move(fb));
     }
-    REQUIRE(untracked);
-    CHECK(g->untracked_fibers.load() >= 1);
+    ASSERT_TRUE(untracked);
+    EXPECT_GE(g->untracked_fibers.load(), 1);
     const uint64_t ut = untracked->track_id();
     for (int round = 0; round < 3; ++round) {
         {
@@ -2237,35 +2277,38 @@ TEST_CASE("live stream: an untracked alive fiber (table full) is never ended whi
         live_passes(st, f, 20);
     }
     check_clean(f);
-    CHECK(count_zones(f, "untracked_zone") == 3);
-    CHECK(f.track_end.count(ut) == 0);  // alive: never ended (no flapping)
+    EXPECT_EQ(count_zones(f, "untracked_zone"), 3);
+    EXPECT_EQ(f.track_end.count(ut), 0);  // alive: never ended (no flapping)
     untracked.reset();
     fill.clear();
     live_passes(st, f, 20);
     check_clean(f);
-    REQUIRE(f.track_end.count(ut) == 1);  // from its FiberEnd record
-    CHECK(f.track_end.at(ut) != 0);
-    CHECK(f.tracks.at(ut).name.rfind("fiber ", 0) == 0);
+    ASSERT_EQ(f.track_end.count(ut), 1);  // from its FiberEnd record
+    EXPECT_NE(f.track_end.at(ut), 0);
+    EXPECT_EQ(f.tracks.at(ut).name.rfind("fiber ", 0), 0);
     st.stop();
 }
 
-TEST_CASE("an exited thread's records recycled out of tier 0 before streaming are recovered or reported") {
-    REQUIRE(env().ok);
+// an exited thread's records recycled out of tier 0 before streaming are recovered or reported
+TEST(Server, AnExitedThreadsRecordsRecycledOutOfTier0BeforeStreamingAreRecoveredOrReported) {
+    ASSERT_TRUE(env().ok);
     wait_disconnected();
     for (int level : {static_cast<int>(svkt::Level::Important), static_cast<int>(svkt::Level::Detail)})
         for (int pre : {0, 5}) exited_thread_scenario(level, pre);
 }
 
-TEST_CASE("an exited thread's TrackEnd waits until the gap at its end is recovered") {
-    REQUIRE(env().ok);
+// an exited thread's TrackEnd waits until the gap at its end is recovered
+TEST(Server, AnExitedThreadsTrackEndWaitsUntilTheGapAtItsEndIsRecovered) {
+    ASSERT_TRUE(env().ok);
     wait_disconnected();
     // Track maintenance after every pass: it runs between the pass that resolves the exit (and opens the gap) and
     // the pass that recovers it.
     for (int pre : {0, 5}) exited_thread_scenario(static_cast<int>(svkt::Level::Important), pre, 1);
 }
 
-TEST_CASE("connect history: a thread that exits after the snapshot cut is ended after its live records") {
-    REQUIRE(env().ok);
+// connect history: a thread that exits after the snapshot cut is ended after its live records
+TEST(Server, ConnectHistoryAThreadThatExitsAfterTheSnapshotCutIsEndedAfterItsLiveRecords) {
+    ASSERT_TRUE(env().ok);
     wait_disconnected();
     sd::Global* g = sd::G();
     Latch recorded, go;
@@ -2297,31 +2340,32 @@ TEST_CASE("connect history: a thread that exits after the snapshot cut is ended 
         c->t->join();
     };
     st.start(0);
-    REQUIRE_FALSE(t.joinable());
+    ASSERT_FALSE(t.joinable());
     File f;
     finish_history(st, f);
-    REQUIRE_FALSE(st.in_history());
+    ASSERT_FALSE(st.in_history());
     live_passes(st, f, 30);
     check_clean(f);
     const uint64_t tr = track.load();
     size_t before = 0, after = 0;
     for (const auto& z : f.zones)
         if (z.track == tr) (f.name_of(z) == "cut_before" ? before : after) += 1;
-    CHECK(before == 1);
-    CHECK(after == 10);
-    CHECK(f.track_end_count[tr] == 1);
+    EXPECT_EQ(before, 1);
+    EXPECT_EQ(after, 10);
+    EXPECT_EQ(f.track_end_count[tr], 1);
     st.stop();
 }
 
-TEST_CASE("a thread started after connecting and first streamed after its exit is tracked from its first record") {
-    REQUIRE(env().ok);
+// a thread started after connecting and first streamed after its exit is tracked from its first record
+TEST(Server, AThreadStartedAfterConnectingAndFirstStreamedAfterItsExitIsTrackedFromItsFirstRecord) {
+    ASSERT_TRUE(env().ok);
     wait_disconnected();
     sd::Global* g = sd::G();
     sd::Streamer st(*g);
     st.start(0);
     File f;
     finish_history(st, f);
-    REQUIRE_FALSE(st.in_history());
+    ASSERT_FALSE(st.in_history());
     live_passes(st, f, 2);
     constexpr int kFirst = 5000, kRest = 10;  // kFirst: several 32 KiB chunks
     Latch first_done, go_rest;
@@ -2348,9 +2392,9 @@ TEST_CASE("a thread started after connecting and first streamed after its exit i
     check_clean(f);
     uint64_t received = 0, dropped = 0, msgs = 0;
     account_src(f, track.load(), received, dropped, msgs);
-    INFO("received " << received << " dropped " << dropped);
-    CHECK(received + dropped == static_cast<uint64_t>(kFirst + kRest));
-    CHECK(dropped > 0);
+    SCOPED_TRACE(::testing::Message() << "received " << received << " dropped " << dropped);
+    EXPECT_EQ(received + dropped, static_cast<uint64_t>(kFirst + kRest));
+    EXPECT_GT(dropped, 0);
     st.stop();
 }
 
@@ -2391,7 +2435,7 @@ bool has_range(const std::set<uint64_t>& idx, uint64_t lo, uint64_t hi) {
 // during_history: the records and the overrun happen before the history is pumped out.
 void attached_before_scenario(bool important, bool exits, bool during_history) {
     sd::Global* g = sd::G();
-    REQUIRE(g);
+    SVKT_THROW_ON_FAILURE(EXPECT_TRUE(g));
     constexpr int kFirst = 5000, kRest = 10;  // kFirst: several 32 KiB chunks
     Latch attached, go_first, first_done, go_rest, rest_done, go_exit;
     std::atomic<uint64_t> track{0};
@@ -2430,29 +2474,34 @@ void attached_before_scenario(bool important, bool exits, bool during_history) {
     rest_done.wait();
     if (exits) w.join();
     if (during_history) finish_history(st, f);
-    CHECK_FALSE(st.in_history());
+    EXPECT_FALSE(st.in_history());
     live_passes(st, f, 40);
     check_clean(f);
     uint64_t received = 0, dropped = 0, msgs = 0;
     account_src(f, tr, received, dropped, msgs);
-    INFO("important " << important << " exits " << exits << " during_history " << during_history << ": received "
-                      << received << " dropped " << dropped << " (" << msgs << " msgs), chunks dropped undemoted "
-                      << drops << ", records lost mid-demotion " << lost_demote << ", recovered "
-                      << st.counters().records_recovered);
-    CHECK(tr != 0);
-    CHECK(received + dropped == static_cast<uint64_t>(kFirst + kRest));
+    SCOPED_TRACE(::testing::Message() << "important " << important << " exits " << exits << " during_history "
+                                      << during_history << ": received " << received << " dropped " << dropped << " ("
+                                      << msgs << " msgs), chunks dropped undemoted " << drops
+                                      << ", records lost mid-demotion " << lost_demote << ", recovered "
+                                      << st.counters().records_recovered);
+    EXPECT_NE(tr, 0);
+    EXPECT_EQ(received + dropped, static_cast<uint64_t>(kFirst + kRest));
     std::set<uint64_t> idx;
-    CHECK(floor_indices(f, tr, idx));  // none twice
-    CHECK(idx.size() == received);
-    CHECK(has_range(idx, kFirst, kFirst + kRest));  // recorded after the overrun: still in tier 0
+    EXPECT_TRUE(floor_indices(f, tr, idx));  // none twice
+    EXPECT_EQ(idx.size(), received);
+    EXPECT_TRUE(has_range(idx, kFirst, kFirst + kRest));  // recorded after the overrun: still in tier 0
     if (important) {
         // Retained in tier 1: recovered, except records the producer lost while demoting them (see
         // exited_thread_scenario for the bound).
-        if (drops == 0) CHECK(dropped <= lost_demote);
+        if (drops == 0) {
+            EXPECT_LE(dropped, lost_demote);
+        }
     } else {
-        CHECK(dropped > 0);  // Detail records do not leave tier 0
+        EXPECT_GT(dropped, 0);  // Detail records do not leave tier 0
     }
-    if (exits) CHECK(f.track_end_count[tr] == 1);
+    if (exits) {
+        EXPECT_EQ(f.track_end_count[tr], 1);
+    }
     go_exit.open();
     if (w.joinable()) w.join();
     st.stop();
@@ -2463,7 +2512,7 @@ void attached_before_scenario(bool important, bool exits, bool during_history) {
 // first created from its exit (exit_source), not from a record or from a listed chunk found recycled.
 void attached_before_exit_scenario() {
     sd::Global* g = sd::G();
-    REQUIRE(g);
+    SVKT_THROW_ON_FAILURE(EXPECT_TRUE(g));
     constexpr int kFirst = 5000;
     Latch attached, go_first;
     std::atomic<uint64_t> track{0};
@@ -2488,14 +2537,14 @@ void attached_before_exit_scenario() {
     check_clean(f);
     uint64_t received = 0, dropped = 0, msgs = 0;
     account_src(f, tr, received, dropped, msgs);
-    INFO("received " << received << " dropped " << dropped << " (" << msgs << " msgs)");
-    CHECK(tr != 0);
+    SCOPED_TRACE(::testing::Message() << "received " << received << " dropped " << dropped << " (" << msgs << " msgs)");
+    EXPECT_NE(tr, 0);
     // Without the floor in exit_source(): no cursor, the exit is not resolved against the final seq, nothing is
     // reported (dropped 0) and the track is ended silently.
-    CHECK(received + dropped == static_cast<uint64_t>(kFirst));
-    CHECK(dropped > 0);
-    CHECK(msgs == 1);
-    CHECK(f.track_end_count[tr] == 1);
+    EXPECT_EQ(received + dropped, static_cast<uint64_t>(kFirst));
+    EXPECT_GT(dropped, 0);
+    EXPECT_EQ(msgs, 1);
+    EXPECT_EQ(f.track_end_count[tr], 1);
     st.stop();
 }
 
@@ -2523,7 +2572,7 @@ void suspect_hook(void* p) {
 // thread then stays idle, so its source is first created by suspect(): the open gap recovers the records.
 void attached_before_suspect_scenario() {
     sd::Global* g = sd::G();
-    REQUIRE(g);
+    SVKT_THROW_ON_FAILURE(EXPECT_TRUE(g));
     constexpr int kN = 200;
     Latch attached, go_rec, rec_done, go_exit;
     SuspectHook hook;
@@ -2559,17 +2608,22 @@ void attached_before_suspect_scenario() {
     account_src(f, tr, received, dropped, msgs);
     std::set<uint64_t> idx;
     const bool once = floor_indices(f, tr, idx);
-    INFO("received " << received << " dropped " << dropped << " (" << msgs << " msgs), chunks dropped undemoted "
-                     << hook.drops << ", records lost mid-demotion " << hook.lost_demote << ", recovered "
-                     << st.counters().records_recovered);
-    CHECK(tr != 0);
-    CHECK_FALSE(hook.armed.load());  // the hook ran
-    CHECK(once);
+    SCOPED_TRACE(::testing::Message() << "received " << received << " dropped " << dropped << " (" << msgs
+                                      << " msgs), chunks dropped undemoted " << hook.drops
+                                      << ", records lost mid-demotion " << hook.lost_demote << ", recovered "
+                                      << st.counters().records_recovered);
+    EXPECT_NE(tr, 0);
+    EXPECT_FALSE(hook.armed.load());  // the hook ran
+    EXPECT_TRUE(once);
     // Without the floor in suspect(): no source, nothing recovered or reported (received 0). Records the producer
     // lost while demoting them are not recovered (exited_thread_scenario); w is the only writer of Important ones.
-    CHECK(received + dropped <= static_cast<uint64_t>(kN));
-    if (hook.drops == 0) CHECK(received + hook.lost_demote >= static_cast<uint64_t>(kN));
-    if (hook.drops == 0 && hook.lost_demote == 0) CHECK(has_range(idx, 0, kN));
+    EXPECT_LE(received + dropped, static_cast<uint64_t>(kN));
+    if (hook.drops == 0) {
+        EXPECT_GE(received + hook.lost_demote, static_cast<uint64_t>(kN));
+    }
+    if (hook.drops == 0 && hook.lost_demote == 0) {
+        EXPECT_TRUE(has_range(idx, 0, kN));
+    }
     go_exit.open();
     w.join();
     st.stop();
@@ -2655,7 +2709,7 @@ void after_snapshot_hook(void* p) {
 // floor read after it would be kN, the cursor would pass them and they would be neither streamed nor reported.
 void floor_after_snapshot_scenario(std::set<uint64_t>& idx, bool& once, uint64_t& dropped, uint64_t& in_history) {
     sd::Global* g = sd::G();
-    REQUIRE(g);
+    SVKT_THROW_ON_FAILURE(EXPECT_TRUE(g));
     constexpr int kN = 100;
     Latch attached, go_exit;
     AfterSnapshotHook hook;
@@ -2685,102 +2739,113 @@ void floor_after_snapshot_scenario(std::set<uint64_t>& idx, bool& once, uint64_t
     check_clean(f);
     account_src(f, tr, received, dropped, msgs);
     once = floor_indices(f, tr, idx);
-    CHECK(received == idx.size());
+    EXPECT_EQ(received, idx.size());
     go_exit.open();
     w.join();
     st.stop();
 }
 }  // namespace
 
-TEST_CASE("a thread attached before the connect that had recorded nothing: records lost from tier 0 are reported") {
-    REQUIRE(env().ok);
+// a thread attached before the connect that had recorded nothing: records lost from tier 0 are reported
+TEST(Server, AThreadAttachedBeforeTheConnectThatHadRecordedNothingRecordsLostFromTier0AreReported) {
+    ASSERT_TRUE(env().ok);
     wait_disconnected();
     attached_before_scenario(false, false, false);
 }
 
-TEST_CASE("a thread attached before the connect that had recorded nothing and exits: its lost records are reported") {
-    REQUIRE(env().ok);
+// a thread attached before the connect that had recorded nothing and exits: its lost records are reported
+TEST(Server, AThreadAttachedBeforeTheConnectThatHadRecordedNothingAndExitsItsLostRecordsAreReported) {
+    ASSERT_TRUE(env().ok);
     wait_disconnected();
     attached_before_scenario(false, true, false);
 }
 
-TEST_CASE("a thread attached before the connect that had recorded nothing: retained records are recovered") {
-    REQUIRE(env().ok);
+// a thread attached before the connect that had recorded nothing: retained records are recovered
+TEST(Server, AThreadAttachedBeforeTheConnectThatHadRecordedNothingRetainedRecordsAreRecovered) {
+    ASSERT_TRUE(env().ok);
     wait_disconnected();
     attached_before_scenario(true, false, false);
 }
 
-TEST_CASE("a thread attached before the connect: records lost while the history is sent are reported") {
-    REQUIRE(env().ok);
+// a thread attached before the connect: records lost while the history is sent are reported
+TEST(Server, AThreadAttachedBeforeTheConnectRecordsLostWhileTheHistoryIsSentAreReported) {
+    ASSERT_TRUE(env().ok);
     wait_disconnected();
     attached_before_scenario(false, false, true);
 }
 
-TEST_CASE("a thread attached before the connect whose chunks all left tier 0 before its exit was seen: reported") {
-    REQUIRE(env().ok);
+// a thread attached before the connect whose chunks all left tier 0 before its exit was seen: reported
+TEST(Server, AThreadAttachedBeforeTheConnectWhoseChunksAllLeftTier0BeforeItsExitWasSeenReported) {
+    ASSERT_TRUE(env().ok);
     wait_disconnected();
     attached_before_exit_scenario();
 }
 
-TEST_CASE("a thread attached before the connect, idle after its listed chunk was recycled: its records recovered") {
-    REQUIRE(env().ok);
+// a thread attached before the connect, idle after its listed chunk was recycled: its records recovered
+TEST(Server, AThreadAttachedBeforeTheConnectIdleAfterItsListedChunkWasRecycledItsRecordsRecovered) {
+    ASSERT_TRUE(env().ok);
     wait_disconnected();
     attached_before_suspect_scenario();
 }
 
-TEST_CASE("seq floor of an owner parked between push and un-publish: records lost before the cut are not reported") {
-    REQUIRE(env().ok);
+// seq floor of an owner parked between push and un-publish: records lost before the cut are not reported
+TEST(Server, SeqFloorOfAnOwnerParkedBetweenPushAndUnPublishRecordsLostBeforeTheCutAreNotReported) {
+    ASSERT_TRUE(env().ok);
     wait_disconnected();
     uint64_t received = 0, dropped = 0;
     std::set<uint64_t> idx;
     bool once = false;
     floor_window_scenario(true, 5000, 10, received, dropped, idx, once);
-    INFO("received " << received << " dropped " << dropped);
+    SCOPED_TRACE(::testing::Message() << "received " << received << " dropped " << dropped);
     // Exactly the records after the cut: the 300 discarded before it are not over-reported (a floor stored after
     // the push would be 0 here: 5310), and none is silent (no floor: 914 received, nothing dropped).
-    CHECK(received + dropped == 5010);
-    CHECK(dropped > 0);
-    CHECK(once);
-    CHECK(idx.size() == received);
-    CHECK((idx.empty() || *idx.begin() >= static_cast<uint64_t>(kFloorPre)));  // none of the discarded ones
-    CHECK(has_range(idx, kFloorPre + 5000, kFloorPre + 5010));                 // recorded after the overrun
+    EXPECT_EQ(received + dropped, 5010);
+    EXPECT_GT(dropped, 0);
+    EXPECT_TRUE(once);
+    EXPECT_EQ(idx.size(), received);
+    EXPECT_TRUE((idx.empty() || *idx.begin() >= static_cast<uint64_t>(kFloorPre)));  // none of the discarded ones
+    EXPECT_TRUE(has_range(idx, kFloorPre + 5000, kFloorPre + 5010));                 // recorded after the overrun
 }
 
 // A regression guard (it also passes without seq floors, and with a floor stored after the push: the 300 records are
 // in the history, which sets the cursor to 300 either way): the parked chunk reaches the streamer through the
 // history and, still published, as a listed writing chunk; every record arrives once.
-TEST_CASE("seq floor of an owner parked between push and un-publish at the cut: every record streamed once") {
-    REQUIRE(env().ok);
+// seq floor of an owner parked between push and un-publish at the cut: every record streamed once
+TEST(Server, SeqFloorOfAnOwnerParkedBetweenPushAndUnPublishAtTheCutEveryRecordStreamedOnce) {
+    ASSERT_TRUE(env().ok);
     wait_disconnected();
     uint64_t received = 0, dropped = 0;
     std::set<uint64_t> idx;
     bool once = false;
     floor_window_scenario(false, 100, 0, received, dropped, idx, once);
-    INFO("received " << received << " dropped " << dropped);
-    CHECK(received == 400);  // 300 in the history, 100 live
-    CHECK(once);
-    CHECK(idx.size() == 400);
-    CHECK(has_range(idx, 0, 400));
-    CHECK(dropped == 0);
+    SCOPED_TRACE(::testing::Message() << "received " << received << " dropped " << dropped);
+    EXPECT_EQ(received, 400);  // 300 in the history, 100 live
+    EXPECT_TRUE(once);
+    EXPECT_EQ(idx.size(), 400);
+    EXPECT_TRUE(has_range(idx, 0, 400));
+    EXPECT_EQ(dropped, 0);
 }
 
-TEST_CASE("seq floor: records closed after the snapshot are streamed (the floors are read before it)") {
-    REQUIRE(env().ok);
+// seq floor: records closed after the snapshot are streamed (the floors are read before it)
+TEST(Server, SeqFloorRecordsClosedAfterTheSnapshotAreStreamedTheFloorsAreReadBeforeIt) {
+    ASSERT_TRUE(env().ok);
     wait_disconnected();
     std::set<uint64_t> idx;
     bool once = false;
     uint64_t dropped = 0, in_history = 0;
     floor_after_snapshot_scenario(idx, once, dropped, in_history);
-    INFO("received " << idx.size() << " dropped " << dropped << " in the history " << in_history);
-    CHECK(in_history == 0);
-    CHECK(once);
-    CHECK(idx.size() == 100);
-    CHECK(has_range(idx, 0, 100));
-    CHECK(dropped == 0);
+    SCOPED_TRACE(::testing::Message() << "received " << idx.size() << " dropped " << dropped << " in the history "
+                                      << in_history);
+    EXPECT_EQ(in_history, 0);
+    EXPECT_TRUE(once);
+    EXPECT_EQ(idx.size(), 100);
+    EXPECT_TRUE(has_range(idx, 0, 100));
+    EXPECT_EQ(dropped, 0);
 }
 
-TEST_CASE("an exited thread whose slot was reused before its exit was observed: the lost tail is reported") {
-    REQUIRE(env().ok);
+// an exited thread whose slot was reused before its exit was observed: the lost tail is reported
+TEST(Server, AnExitedThreadWhoseSlotWasReusedBeforeItsExitWasObservedTheLostTailIsReported) {
+    ASSERT_TRUE(env().ok);
     wait_disconnected();
     sd::Global* g = sd::G();
     sd::Streamer st(*g);
@@ -2811,20 +2876,21 @@ TEST_CASE("an exited thread whose slot was reused before its exit was observed: 
     // 0 unstreamed and its slot goes to another thread. The thread has a source, so this case needs only the final
     // seq in its graveyard entry (exit_pending's lookup); the graveyard scan is what the next test needs.
     overrun_tier0("reused slot filler");
-    REQUIRE(churn_threads_until_reused(tr));
+    ASSERT_TRUE(churn_threads_until_reused(tr));
     live_passes(st, f, 40);
     check_clean(f);
     uint64_t received = 0, dropped = 0, msgs = 0;
     account_src(f, tr, received, dropped, msgs);
-    INFO("received " << received << " dropped " << dropped);
-    CHECK(received == 5);
-    CHECK(dropped == 10);
-    CHECK(f.track_end_count[tr] == 1);
+    SCOPED_TRACE(::testing::Message() << "received " << received << " dropped " << dropped);
+    EXPECT_EQ(received, 5);
+    EXPECT_EQ(dropped, 10);
+    EXPECT_EQ(f.track_end_count[tr], 1);
     st.stop();
 }
 
-TEST_CASE("a thread never streamed whose slot was reused before its exit was observed is reported lost") {
-    REQUIRE(env().ok);
+// a thread never streamed whose slot was reused before its exit was observed is reported lost
+TEST(Server, AThreadNeverStreamedWhoseSlotWasReusedBeforeItsExitWasObservedIsReportedLost) {
+    ASSERT_TRUE(env().ok);
     wait_disconnected();
     sd::Global* g = sd::G();
     sd::Streamer st(*g);
@@ -2845,21 +2911,22 @@ TEST_CASE("a thread never streamed whose slot was reused before its exit was obs
     const uint64_t tr = track.load();
     overrun_tier0("unseen filler");  // every chunk of it leaves tier 0 unstreamed
     // No source and no defined track: only the exit scan's graveyard step (scan_graveyard) can find it.
-    REQUIRE(churn_threads_until_reused(tr));
+    ASSERT_TRUE(churn_threads_until_reused(tr));
     live_passes(st, f, 40);
     check_clean(f);
     uint64_t received = 0, dropped = 0, msgs = 0;
     account_src(f, tr, received, dropped, msgs);
-    INFO("received " << received << " dropped " << dropped);
-    CHECK(received + dropped == static_cast<uint64_t>(kN));
-    CHECK(received == 0);
-    CHECK(f.tracks.count(tr) == 1);
-    CHECK(f.track_end_count[tr] == 1);
+    SCOPED_TRACE(::testing::Message() << "received " << received << " dropped " << dropped);
+    EXPECT_EQ(received + dropped, static_cast<uint64_t>(kN));
+    EXPECT_EQ(received, 0);
+    EXPECT_EQ(f.tracks.count(tr), 1);
+    EXPECT_EQ(f.track_end_count[tr], 1);
     st.stop();
 }
 
-TEST_CASE("recovery of a large gap is spread over passes: the output per pump stays bounded") {
-    REQUIRE(env().ok);
+// recovery of a large gap is spread over passes: the output per pump stays bounded
+TEST(Server, RecoveryOfALargeGapIsSpreadOverPassesTheOutputPerPumpStaysBounded) {
+    ASSERT_TRUE(env().ok);
     wait_disconnected();
     sd::Global* g = sd::G();
     sd::Streamer st(*g);
@@ -2901,26 +2968,27 @@ TEST_CASE("recovery of a large gap is spread over passes: the output per pump st
     release.open();
     w.join();
     check_clean(f);
-    MESSAGE("received " << received << " dropped " << dropped << " recovered " << st.counters().records_recovered
-                        << " max out " << max_out << " recovering pumps " << recovering_pumps);
-    CHECK(received + dropped == kN);
-    CHECK(st.counters().records_recovered > 0);
-    CHECK(max_out <= kHighWater + (512u << 10));
-    CHECK(recovering_pumps >= 2);
+    SVKT_NOTE("received " << received << " dropped " << dropped << " recovered " << st.counters().records_recovered
+                          << " max out " << max_out << " recovering pumps " << recovering_pumps);
+    EXPECT_EQ(received + dropped, kN);
+    EXPECT_GT(st.counters().records_recovered, 0);
+    EXPECT_LE(max_out, kHighWater + (512u << 10));
+    EXPECT_GE(recovering_pumps, 2);
     std::set<uint64_t> idx;
     bool dup = false;
     for (const auto& in : f.instants)
         if (in.track == tr && f.name_of(in) == "bulk_recovery") {
             const Arg* a = f.arg(in.args, "i");
-            REQUIRE(a);
+            ASSERT_TRUE(a);
             dup = dup || !idx.insert(a->u).second;
         }
-    CHECK_FALSE(dup);
+    EXPECT_FALSE(dup);
     st.stop();
 }
 
-TEST_CASE("a recovery round finishes while new chunks keep entering the tier it scans") {
-    REQUIRE(env().ok);
+// a recovery round finishes while new chunks keep entering the tier it scans
+TEST(Server, ARecoveryRoundFinishesWhileNewChunksKeepEnteringTheTierItScans) {
+    ASSERT_TRUE(env().ok);
     wait_disconnected();
     sd::Global* g = sd::G();
     sd::Streamer st(*g);
@@ -2975,12 +3043,12 @@ TEST_CASE("a recovery round finishes while new chunks keep entering the tier it 
     release.open();
     w.join();
     check_clean(f);
-    MESSAGE("received " << received << " dropped " << dropped << " after " << pumps << " pumps, recovery rounds "
-                        << st.counters().recovery_scans << ", up to " << max_entered
-                        << " chunks entered tier 1 between two pumps");
-    CHECK(max_entered > 2);           // the premise: tier 1 filled faster than a recovery step scans
-    CHECK(received + dropped == kN);  // the round finished: its gap is recovered or reported
-    CHECK(pumps < 3000);
+    SVKT_NOTE("received " << received << " dropped " << dropped << " after " << pumps << " pumps, recovery rounds "
+                          << st.counters().recovery_scans << ", up to " << max_entered
+                          << " chunks entered tier 1 between two pumps");
+    EXPECT_GT(max_entered, 2);          // the premise: tier 1 filled faster than a recovery step scans
+    EXPECT_EQ(received + dropped, kN);  // the round finished: its gap is recovered or reported
+    EXPECT_LT(pumps, 3000);
     st.stop();
 }
 
@@ -3029,8 +3097,9 @@ private:
 };
 }  // namespace
 
-TEST_CASE("records demoted after a recovery round began are recovered when the round's open gap gets bounded") {
-    REQUIRE(env().ok);
+// records demoted after a recovery round began are recovered when the round's open gap gets bounded
+TEST(Server, RecordsDemotedAfterARecoveryRoundBeganAreRecoveredWhenTheRoundsOpenGapGetsBounded) {
+    ASSERT_TRUE(env().ok);
     wait_disconnected();
     sd::Global* g = sd::G();
     sd::Streamer st(*g);
@@ -3081,8 +3150,8 @@ TEST_CASE("records demoted after a recovery round began are recovered when the r
         st.pump(kHighWater);
         feed(f, st.out());
     }
-    REQUIRE(st.counters().recovery_scans == rounds0 + 1);
-    REQUIRE(st.counters().records_recovered > 0);
+    ASSERT_EQ(st.counters().recovery_scans, rounds0 + 1);
+    ASSERT_GT(st.counters().records_recovered, 0);
     // During the round: more records of the thread leave tier 0 unstreamed into tier 1 (after the round scanned that
     // tier's demotion chunk), then a live record bounds the open gap.
     const uint64_t lost0 = g->events_lost_demote.load(), drops0 = g->chunks_dropped.load();
@@ -3105,25 +3174,28 @@ TEST_CASE("records demoted after a recovery round began are recovered when the r
     check_clean(f);
     size_t late = 0;
     for (const auto& in : f.instants) late += in.track == tr && f.name_of(in) == "og_late";
-    INFO("received " << received << " dropped " << dropped << " late received " << late
-                     << " (lost while demoting: " << late_lost << ")");
-    CHECK(received + dropped == total);
-    if (late_lost) MESSAGE("og_late check skipped: records were lost while being demoted");
-    else CHECK(late == kLate);  // retained in tier 1: recovered, not reported lost
+    SCOPED_TRACE(::testing::Message() << "received " << received << " dropped " << dropped << " late received " << late
+                                      << " (lost while demoting: " << late_lost << ")");
+    EXPECT_EQ(received + dropped, total);
+    if (late_lost) SVKT_NOTE("og_late check skipped: records were lost while being demoted");
+    else {
+        EXPECT_EQ(late, kLate);
+    }  // retained in tier 1: recovered, not reported lost
     std::set<uint64_t> idx;
     bool dup = false;
     for (const auto& in : f.instants)
         if (in.track == tr) {
             const Arg* a = f.arg(in.args, "i");
-            REQUIRE(a);
+            ASSERT_TRUE(a);
             dup = dup || !idx.insert(a->u).second;
         }
-    CHECK_FALSE(dup);
+    EXPECT_FALSE(dup);
     st.stop();
 }
 
-TEST_CASE("a thread track defined without a source whose thread is gone from the graveyard is ended after its record") {
-    REQUIRE(env().ok);
+// a thread track defined without a source whose thread is gone from the graveyard is ended after its record
+TEST(Server, AThreadTrackDefinedWithoutASourceWhoseThreadIsGoneFromTheGraveyardIsEndedAfterItsRecord) {
+    ASSERT_TRUE(env().ok);
     wait_disconnected();
     sd::Global* g = sd::G();
     Latch opened, go;
@@ -3141,14 +3213,14 @@ TEST_CASE("a thread track defined without a source whose thread is gone from the
     st.start(0);
     File f;
     finish_history(st, f);
-    REQUIRE(f.tracks.count(tr) == 1);  // defined by its OpenZone set
+    ASSERT_EQ(f.tracks.count(tr), 1);  // defined by its OpenZone set
     go.open();
     t.join();  // the zone's record is written after the cut, then the thread exits
     // Its slot goes to another thread and its graveyard entry is overwritten: unknown, no final seq.
-    REQUIRE(churn_threads_until_reused(tr));
+    ASSERT_TRUE(churn_threads_until_reused(tr));
     for (uint32_t i = 0; i < g->grave_cap + 16; ++i)
         std::thread([] { SVKT_INSTANT("grave_churn", svkt::Level::Detail); }).join();
-    REQUIRE_FALSE(sd::lookup_track(*g, tr).known);
+    ASSERT_FALSE(sd::lookup_track(*g, tr).known);
     st.track_maintenance();  // before the first live pass: exit_pending finds no source for the track
     feed(f, st.out());
     live_passes(st, f, 30);
@@ -3159,14 +3231,15 @@ TEST_CASE("a thread track defined without a source whose thread is gone from the
     // TrackEnd, after anything of the track (check_clean).
     size_t zones = 0;
     for (const auto& z : f.zones) zones += z.track == tr && f.name_of(z) == "evicted_oz";
-    CHECK(zones <= 1);
-    REQUIRE(f.track_end_count[tr] == 1);
-    CHECK(f.track_end.at(tr) == 0);  // ended at an unknown time
+    EXPECT_LE(zones, 1);
+    ASSERT_EQ(f.track_end_count[tr], 1);
+    EXPECT_EQ(f.track_end.at(tr), 0);  // ended at an unknown time
     st.stop();
 }
 
-TEST_CASE("a thread track defined without a source whose thread recorded nothing is ended once, at its exit") {
-    REQUIRE(env().ok);
+// a thread track defined without a source whose thread recorded nothing is ended once, at its exit
+TEST(Server, AThreadTrackDefinedWithoutASourceWhoseThreadRecordedNothingIsEndedOnceAtItsExit) {
+    ASSERT_TRUE(env().ok);
     wait_disconnected();
     sd::Global* g = sd::G();
     static constinit svkt::SourceLoc never_ended{"never_ended_zone", "f", "test_server.cpp", 1, 0, svkt::Level::Normal};
@@ -3186,23 +3259,24 @@ TEST_CASE("a thread track defined without a source whose thread recorded nothing
     st.start(0);
     File f;
     finish_history(st, f);
-    REQUIRE(f.tracks.count(tr) == 1);  // defined by its OpenZone set
+    ASSERT_EQ(f.tracks.count(tr), 1);  // defined by its OpenZone set
     go.open();
     t.join();
     const sd::TrackInfo ti = sd::lookup_track(*g, tr);
-    REQUIRE(ti.final_known);
-    REQUIRE(ti.final_seq == 0);
+    ASSERT_TRUE(ti.final_known);
+    ASSERT_EQ(ti.final_seq, 0);
     st.track_maintenance();  // exit_pending finds no source for the track
     feed(f, st.out());
     live_passes(st, f, 30);
     check_clean(f);
-    REQUIRE(f.track_end_count[tr] == 1);
-    CHECK(f.track_end.at(tr) == ti.t_end);
+    ASSERT_EQ(f.track_end_count[tr], 1);
+    EXPECT_EQ(f.track_end.at(tr), ti.t_end);
     st.stop();
 }
 
-TEST_CASE("connect history: a thread known only from an open zone that ends after the cut is ended after it") {
-    REQUIRE(env().ok);
+// connect history: a thread known only from an open zone that ends after the cut is ended after it
+TEST(Server, ConnectHistoryAThreadKnownOnlyFromAnOpenZoneThatEndsAfterTheCutIsEndedAfterIt) {
+    ASSERT_TRUE(env().ok);
     wait_disconnected();
     sd::Global* g = sd::G();
     Latch opened, go;
@@ -3220,7 +3294,7 @@ TEST_CASE("connect history: a thread known only from an open zone that ends afte
     st.start(0);
     File f;
     finish_history(st, f);
-    REQUIRE(f.tracks.count(tr) == 1);  // defined by its OpenZone set
+    ASSERT_EQ(f.tracks.count(tr), 1);  // defined by its OpenZone set
     go.open();
     t.join();                // the zone's record is written after the cut, then the thread exits
     st.track_maintenance();  // before the first live pass (as after a history that took more than a second)
@@ -3229,13 +3303,14 @@ TEST_CASE("connect history: a thread known only from an open zone that ends afte
     check_clean(f);
     size_t zones = 0;
     for (const auto& z : f.zones) zones += z.track == tr && f.name_of(z) == "oz_only";
-    CHECK(zones == 1);
-    CHECK(f.track_end_count[tr] == 1);
+    EXPECT_EQ(zones, 1);
+    EXPECT_EQ(f.track_end_count[tr], 1);
     st.stop();
 }
 
-TEST_CASE("an exit observed while the history is sent keeps its final seq when the graveyard overflows") {
-    REQUIRE(env().ok);
+// an exit observed while the history is sent keeps its final seq when the graveyard overflows
+TEST(Server, AnExitObservedWhileTheHistoryIsSentKeepsItsFinalSeqWhenTheGraveyardOverflows) {
+    ASSERT_TRUE(env().ok);
     wait_disconnected();
     sd::Global* g = sd::G();
     sd::Streamer st(*g);
@@ -3251,32 +3326,33 @@ TEST_CASE("an exit observed while the history is sent keeps its final seq when t
     });
     w.join();
     const uint64_t tr = track.load();
-    REQUIRE(st.in_history());
+    ASSERT_TRUE(st.in_history());
     st.observe_exits();                    // what the server does while track maintenance waits for the history
     overrun_tier0("history exit filler");  // every chunk of it leaves tier 0 unstreamed
-    REQUIRE(churn_threads_until_reused(tr));
+    ASSERT_TRUE(churn_threads_until_reused(tr));
     // Its graveyard entry is overwritten: neither the graveyard scan nor a lookup knows the thread any more.
     for (uint32_t i = 0; i < g->grave_cap + 16; ++i)
         std::thread([] { SVKT_INSTANT("grave_churn", svkt::Level::Detail); }).join();
-    CHECK_FALSE(sd::lookup_track(*g, tr).known);
+    EXPECT_FALSE(sd::lookup_track(*g, tr).known);
     File f;
     finish_history(st, f);
     live_passes(st, f, 40);
     check_clean(f);
     uint64_t received = 0, dropped = 0, msgs = 0;
     account_src(f, tr, received, dropped, msgs);
-    INFO("received " << received << " dropped " << dropped);
-    CHECK(received == 0);
-    CHECK(dropped == static_cast<uint64_t>(kN));
-    CHECK(f.track_end_count[tr] == 1);
+    SCOPED_TRACE(::testing::Message() << "received " << received << " dropped " << dropped);
+    EXPECT_EQ(received, 0);
+    EXPECT_EQ(dropped, static_cast<uint64_t>(kN));
+    EXPECT_EQ(f.track_end_count[tr], 1);
     st.stop();
 }
 
-TEST_CASE("an inconclusive open-zone read keeps the previous OpenZone set") {
-    REQUIRE(env().ok);
+// an inconclusive open-zone read keeps the previous OpenZone set
+TEST(Server, AnInconclusiveOpenZoneReadKeepsThePreviousOpenZoneSet) {
+    ASSERT_TRUE(env().ok);
     wait_disconnected();
     sd::Global* g = sd::G();
-    REQUIRE(g);
+    ASSERT_TRUE(g);
     Latch ready, release;
     std::atomic<uint64_t> track{0};
     std::thread th([&] {
@@ -3300,7 +3376,7 @@ TEST_CASE("an inconclusive open-zone read keeps the previous OpenZone set") {
         return n;
     };
     auto empties = [&] { return std::count(f.empty_open_sets.begin(), f.empty_open_sets.end(), tr); };
-    REQUIRE(open_on() >= 1);
+    ASSERT_GE(open_on(), 1);
     const auto empties0 = empties();
 
     // A writer that never finishes its seqlock section (or keeps changing the stack): the read fails.
@@ -3310,22 +3386,23 @@ TEST_CASE("an inconclusive open-zone read keeps the previous OpenZone set") {
     st.open_zones();
     feed(f, st.out());
     c.seq.store(s0);
-    CHECK(empties() == empties0);  // no "nothing open any more" for a zone that is still running
-    st.open_zones();               // unchanged set: nothing to send
+    EXPECT_EQ(empties(), empties0);  // no "nothing open any more" for a zone that is still running
+    st.open_zones();                 // unchanged set: nothing to send
     feed(f, st.out());
-    CHECK(empties() == empties0);
+    EXPECT_EQ(empties(), empties0);
 
     release.open();
     th.join();
     st.open_zones();  // now really closed: the empty set follows
     feed(f, st.out());
-    CHECK(empties() == empties0 + 1);
+    EXPECT_EQ(empties(), empties0 + 1);
     check_clean(f);
     st.stop();
 }
 
-TEST_CASE("empty runtime names and arg keys are real strings; Chrome export follows PROTOCOL 9") {
-    REQUIRE(env().ok);
+// empty runtime names and arg keys are real strings; Chrome export follows PROTOCOL 9
+TEST(Server, EmptyRuntimeNamesAndArgKeysAreRealStringsChromeExportFollowsPROTOCOL9) {
+    ASSERT_TRUE(env().ok);
     std::thread th([] {
         svkt::set_thread_name("conformance writer");
         {
@@ -3345,80 +3422,81 @@ TEST_CASE("empty runtime names and arg keys are real strings; Chrome export foll
     std::error_code ec;
     fs::remove(native, ec);
     fs::remove(chrome, ec);
-    REQUIRE(svkt::save(native.c_str()));
-    REQUIRE(svkt::export_chrome_json(chrome.c_str()));
+    ASSERT_TRUE(svkt::save(native.c_str()));
+    ASSERT_TRUE(svkt::export_chrome_json(chrome.c_str()));
 
     const File f = load(native);
     check_clean(f);  // includes: every arg key is a defined string
     const uint64_t tr = track_by_name(f, "conformance writer");
-    REQUIRE(tr != 0);
+    ASSERT_NE(tr, 0);
     bool zone = false, trunc = false;
     for (const auto& z : f.zones) {
         if (z.track != tr) continue;
         if (f.loc_name(z.loc) == "conf_loc") {
             zone = true;
-            CHECK(z.name_id != 0);  // "" is a name, not "use the loc's name"
-            CHECK(f.name_of(z).empty());
+            EXPECT_NE(z.name_id, 0);  // "" is a name, not "use the loc's name"
+            EXPECT_TRUE(f.name_of(z).empty());
             const Arg* a = f.arg(z.args, "");
-            REQUIRE(a);
-            CHECK(a->u == 7);
+            ASSERT_TRUE(a);
+            EXPECT_EQ(a->u, 7);
         }
         if (f.loc_name(z.loc) == "conf_trunc_loc") trunc = (z.flags & svkt::proto::flags::Truncated) != 0;
     }
-    CHECK(zone);
-    CHECK(trunc);
+    EXPECT_TRUE(zone);
+    EXPECT_TRUE(trunc);
 
     const std::vector<uint8_t> bytes = read_all(chrome);
     const std::string text(bytes.begin(), bytes.end());
     json::Value root;
     std::string err;
-    REQUIRE_MESSAGE(json::parse(text, root, err), err);
+    ASSERT_TRUE(json::parse(text, root, err)) << err;
     const json::Value* evs = root.get("traceEvents");
-    REQUIRE(evs);
+    ASSERT_TRUE(evs);
     double tid = -1;
     for (const json::Value& e : evs->arr)
         if (e.s("ph") == "M" && e.s("name") == "thread_name" && e.get("args") &&
             e.get("args")->s("name") == "conformance writer")
             tid = e.get("tid")->num;
-    REQUIRE(tid >= 0);
+    ASSERT_GE(tid, 0);
     int zones = 0, messages = 0, counters = 0;
     for (const json::Value& e : evs->arr) {
         const json::Value* t = e.get("tid");
         if (e.s("ph") == "M" || !t || t->num != tid) continue;
         const json::Value* a = e.get("args");
-        REQUIRE(a);
-        CHECK(e.s("name") != "<unnamed>");
-        CHECK_FALSE(a->get("svkt_cross_context"));
+        ASSERT_TRUE(a);
+        EXPECT_NE(e.s("name"), "<unnamed>");
+        EXPECT_FALSE(a->get("svkt_cross_context"));
         if (e.s("ph") == "X") {
             ++zones;
             if (a->get("")) {  // conf_loc: args 1:1, the application's own svkt_truncated included
-                CHECK(e.s("name").empty());
-                CHECK(a->keys.size() == 2);
-                CHECK(a->get("svkt_truncated"));
+                EXPECT_TRUE(e.s("name").empty());
+                EXPECT_EQ(a->keys.size(), 2);
+                EXPECT_TRUE(a->get("svkt_truncated"));
             } else {
-                CHECK_FALSE(a->get("svkt_truncated"));
+                EXPECT_FALSE(a->get("svkt_truncated"));
             }
         } else if (e.s("cat") == "message") {
             ++messages;
-            CHECK(e.s("name").empty());
-            CHECK(a->keys.size() == 2);  // text, level
+            EXPECT_TRUE(e.s("name").empty());
+            EXPECT_EQ(a->keys.size(), 2);  // text, level
         } else if (e.s("ph") == "C") {
             ++counters;
-            CHECK(e.s("name").empty());
-            REQUIRE(a->get(""));
-            CHECK(a->get("")->num == 2.5);
+            EXPECT_TRUE(e.s("name").empty());
+            ASSERT_TRUE(a->get(""));
+            EXPECT_EQ(a->get("")->num, 2.5);
         }
     }
-    CHECK(zones == 2);
-    CHECK(messages == 1);
-    CHECK(counters == 1);
+    EXPECT_EQ(zones, 2);
+    EXPECT_EQ(messages, 1);
+    EXPECT_EQ(counters, 1);
 }
 
-TEST_CASE("texts the wire cuts at 4096 bytes are flagged TRUNCATED; Chrome export names flow points") {
+// texts the wire cuts at 4096 bytes are flagged TRUNCATED; Chrome export names flow points
+TEST(Server, TextsTheWireCutsAt4096BytesAreFlaggedTRUNCATEDChromeExportNamesFlowPoints) {
     // PROTOCOL 1: a string value is at most 4096 bytes, producers truncate AND flag. The recording side bounds a
     // string only by the call's budget, which may be larger. PROTOCOL 5.4: a flow point is named after its loc in
     // the Chrome export too, as on the wire.
-    REQUIRE(env().ok);
+    ASSERT_TRUE(env().ok);
     constexpr uint64_t kFlowId = 0x5EEDF10Bull;
     std::thread th([] {
         svkt::set_thread_name("cut writer");
@@ -3442,72 +3520,72 @@ TEST_CASE("texts the wire cuts at 4096 bytes are flagged TRUNCATED; Chrome expor
     std::error_code ec;
     fs::remove(native, ec);
     fs::remove(chrome, ec);
-    REQUIRE(svkt::save(native.c_str()));
-    REQUIRE(svkt::export_chrome_json(chrome.c_str()));
+    ASSERT_TRUE(svkt::save(native.c_str()));
+    ASSERT_TRUE(svkt::export_chrome_json(chrome.c_str()));
 
     const File f = load(native);
     check_clean(f);
     const uint64_t tr = track_by_name(f, "cut writer");
-    REQUIRE(tr != 0);
+    ASSERT_NE(tr, 0);
     const auto truncated = [](uint16_t fl) { return (fl & svkt::proto::flags::Truncated) != 0; };
     int seen = 0;
     for (const auto& z : f.zones) {
         if (z.track != tr) continue;
         const std::string loc = f.loc_name(z.loc);
-        INFO(loc);
+        SCOPED_TRACE(loc);
         if (loc == "cut_arg") {
             ++seen;
             const Arg* a = f.arg(z.args, "blob");
-            REQUIRE(a);
-            CHECK(a->s.size() == proto::kMaxTextBytes);
-            CHECK(truncated(z.flags));
+            ASSERT_TRUE(a);
+            EXPECT_EQ(a->s.size(), proto::kMaxTextBytes);
+            EXPECT_TRUE(truncated(z.flags));
         } else if (loc == "cut_name") {
             ++seen;
-            CHECK(f.name_of(z).size() == proto::kMaxTextBytes);
-            CHECK(truncated(z.flags));
+            EXPECT_EQ(f.name_of(z).size(), proto::kMaxTextBytes);
+            EXPECT_TRUE(truncated(z.flags));
         } else if (loc == "fit_arg") {
             ++seen;
             const Arg* a = f.arg(z.args, "blob");
-            REQUIRE(a);
-            CHECK(a->s.size() == proto::kMaxTextBytes);
-            CHECK_FALSE(truncated(z.flags));
+            ASSERT_TRUE(a);
+            EXPECT_EQ(a->s.size(), proto::kMaxTextBytes);
+            EXPECT_FALSE(truncated(z.flags));
         }
     }
     for (const auto& in : f.instants) {
         if (in.track != tr || f.loc_name(in.loc) != "cut_instant") continue;
         ++seen;
-        CHECK(f.name_of(in).size() == proto::kMaxTextBytes);
-        CHECK(truncated(in.flags));
+        EXPECT_EQ(f.name_of(in).size(), proto::kMaxTextBytes);
+        EXPECT_TRUE(truncated(in.flags));
     }
-    CHECK(seen == 4);
+    EXPECT_EQ(seen, 4);
 
     const std::vector<uint8_t> bytes = read_all(chrome);
     json::Value root;
     std::string err;
-    REQUIRE_MESSAGE(json::parse(std::string(bytes.begin(), bytes.end()), root, err), err);
+    ASSERT_TRUE(json::parse(std::string(bytes.begin(), bytes.end()), root, err)) << err;
     const json::Value* evs = root.get("traceEvents");
-    REQUIRE(evs);
+    ASSERT_TRUE(evs);
     double tid = -1;
     for (const json::Value& e : evs->arr)
         if (e.s("ph") == "M" && e.s("name") == "thread_name" && e.get("args") &&
             e.get("args")->s("name") == "cut writer")
             tid = e.get("tid")->num;
-    REQUIRE(tid >= 0);
+    ASSERT_GE(tid, 0);
     int begins = 0, ends = 0;
     for (const json::Value& e : evs->arr) {
         const json::Value* t = e.get("tid");
         if (e.s("cat") != "svkt.flow" || !t || t->num != tid) continue;
         if (e.s("ph") == "s") {
             ++begins;
-            REQUIRE(e.get("args"));
-            CHECK(e.get("args")->s("name") == "post");
+            ASSERT_TRUE(e.get("args"));
+            EXPECT_EQ(e.get("args")->s("name"), "post");
         } else if (e.s("ph") == "f") {
             ++ends;
-            CHECK_FALSE(e.get("args"));  // an unnamed point: no args
+            EXPECT_FALSE(e.get("args"));  // an unnamed point: no args
         }
     }
-    CHECK(begins == 1);
-    CHECK(ends == 1);
+    EXPECT_EQ(begins, 1);
+    EXPECT_EQ(ends, 1);
 }
 
 namespace {
@@ -3524,11 +3602,12 @@ void coverage_tear_hook(uint64_t src, uint32_t tier) {
 }
 }  // namespace
 
-TEST_CASE("tier coverage: a discard range read torn never claims reduced detail until the end of time") {
-    REQUIRE(env().ok);
+// tier coverage: a discard range read torn never claims reduced detail until the end of time
+TEST(Server, TierCoverageADiscardRangeReadTornNeverClaimsReducedDetailUntilTheEndOfTime) {
+    ASSERT_TRUE(env().ok);
     sd::Global* g = sd::G();
-    REQUIRE(g);
-    REQUIRE(g->ntiers >= 2);
+    ASSERT_TRUE(g);
+    ASSERT_GE(g->ntiers, 2);
     // A thread that is attached but holds no record (an idle thread whose only chunk was recycled): nothing in a
     // younger tier bounds its tier-1 range.
     std::mutex mu;
@@ -3567,20 +3646,21 @@ TEST_CASE("tier coverage: a discard range read torn never claims reduced detail 
     }
     cv.notify_all();
     th.join();
-    REQUIRE(ok);
-    CHECK(g_tear_hits.load() >= 1);
+    ASSERT_TRUE(ok);
+    EXPECT_GE(g_tear_hits.load(), 1);
     for (const sd::CoverageInfo& c : snap.coverage) {
         if (c.src != src) continue;
-        INFO("tier " << int(c.tier) << ": " << c.t_first << ".." << c.t_last);
-        CHECK(c.t_last != ~0ull);
-        CHECK(c.t_first <= c.t_last);
+        SCOPED_TRACE(::testing::Message() << "tier " << int(c.tier) << ": " << c.t_first << ".." << c.t_last);
+        EXPECT_NE(c.t_last, ~0ull);
+        EXPECT_LE(c.t_first, c.t_last);
     }
 }
 
 #if !defined(_WIN32)
-TEST_CASE("a fork()ed child never blocks in stats() while parent threads are inside it") {
-    REQUIRE(env().ok);
-    REQUIRE(svkt::stats().port != 0);
+// a fork()ed child never blocks in stats() while parent threads are inside it
+TEST(Server, AForkedChildNeverBlocksInStatsWhileParentThreadsAreInsideIt) {
+    ASSERT_TRUE(env().ok);
+    ASSERT_NE(svkt::stats().port, 0);
     // Parent threads keep entering the server status/details paths, so a fork() regularly lands while one of them
     // (or the server thread) holds a server mutex. The child has no server: it must neither block nor report it.
     std::atomic<bool> stop{false};
@@ -3604,77 +3684,79 @@ TEST_CASE("a fork()ed child never blocks in stats() while parent threads are ins
             const sd::ServerDetails d = sd::server_details();
             ::_exit(s.port == 0 && !s.client_connected && !d.running && d.port == 0 ? 0 : 3);
         }
-        REQUIRE(p > 0);
+        ASSERT_GT(p, 0);
         int st = 0;
-        REQUIRE(::waitpid(p, &st, 0) == p);
+        ASSERT_EQ(::waitpid(p, &st, 0), p);
         if (WIFSIGNALED(st) && WTERMSIG(st) == SIGALRM) ++hung;
         else if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) ++bad;
     }
     stop = true;
     for (auto& t : pollers) t.join();
-    MESSAGE(forks << " forks");
-    CHECK(hung == 0);
-    CHECK(bad == 0);
-    CHECK(svkt::stats().port != 0);  // the parent's server is untouched
+    SVKT_NOTE(forks << " forks");
+    EXPECT_EQ(hung, 0);
+    EXPECT_EQ(bad, 0);
+    EXPECT_NE(svkt::stats().port, 0);  // the parent's server is untouched
 }
 #endif
 
-TEST_CASE("shutdown sends Goodbye and removes the registry file") {
-    REQUIRE(env().ok);
+// shutdown sends Goodbye and removes the registry file
+TEST(Server, ShutdownSendsGoodbyeAndRemovesTheRegistryFile) {
+    ASSERT_TRUE(env().ok);
     const std::string path = sd::registry_file_path(svkt::instance_id());
-    CHECK(fs::exists(path));
+    EXPECT_TRUE(fs::exists(path));
     Consumer a;
-    REQUIRE(connect_history(a));
+    ASSERT_TRUE(connect_history(a));
     svkt::shutdown();
     a.pump_until([](const File& x) { return x.goodbye; }, 3000);
-    CHECK(a.f.goodbye);
+    EXPECT_TRUE(a.f.goodbye);
     a.pump_for(300);
-    CHECK(a.closed());
-    CHECK_FALSE(fs::exists(path));
-    CHECK(svkt::stats().port == 0);
-    CHECK_FALSE(svkt::stats().client_connected);
+    EXPECT_TRUE(a.closed());
+    EXPECT_FALSE(fs::exists(path));
+    EXPECT_EQ(svkt::stats().port, 0);
+    EXPECT_FALSE(svkt::stats().client_connected);
 
     // init() after shutdown() restarts the server (and discovery) with the original config
-    REQUIRE(svkt::init(svkt::Config{}));
+    ASSERT_TRUE(svkt::init(svkt::Config{}));
     const uint16_t port2 = svkt::stats().port;
-    REQUIRE(port2 != 0);
-    CHECK(fs::exists(path));
+    ASSERT_NE(port2, 0);
+    EXPECT_TRUE(fs::exists(path));
     SVKT_INSTANT("after_restart");
     Consumer b;
-    REQUIRE(b.connect(port2));
-    REQUIRE(b.pump_until([](const File& x) { return x.history_end; }, 20000));
-    CHECK(count_instants(b.f, "after_restart") == 1);
+    ASSERT_TRUE(b.connect(port2));
+    ASSERT_TRUE(b.pump_until([](const File& x) { return x.history_end; }, 20000));
+    EXPECT_EQ(count_instants(b.f, "after_restart"), 1);
     check_clean(b.f);
     b.bye();
     b.pump_for(200);
     svkt::shutdown();
-    CHECK_FALSE(fs::exists(path));
+    EXPECT_FALSE(fs::exists(path));
 }
 
-TEST_CASE("init() after a shutdown that timed out on a long save restarts the server") {
-    REQUIRE(env().ok);
+// init() after a shutdown that timed out on a long save restarts the server
+TEST(Server, InitAfterAShutdownThatTimedOutOnALongSaveRestartsTheServer) {
+    ASSERT_TRUE(env().ok);
     sd::ServerTestHooks h = test_hooks();
     h.save_delay_ms = 4500;  // longer than shutdown() waits for the save worker (3 s)
     sd::server_set_test_hooks(h);
-    REQUIRE(svkt::init(svkt::Config{}));
+    ASSERT_TRUE(svkt::init(svkt::Config{}));
     const uint16_t port = svkt::stats().port;
-    REQUIRE(port != 0);
+    ASSERT_NE(port, 0);
     {
         Consumer a;
-        REQUIRE(a.connect(port));
-        REQUIRE(a.pump_until([](const File& x) { return x.history_end; }, 20000));
+        ASSERT_TRUE(a.connect(port));
+        ASSERT_TRUE(a.pump_until([](const File& x) { return x.history_end; }, 20000));
         a.save_request(1, 0, "slow");
         a.pump_for(300);  // the save worker took the job
         svkt::shutdown();
     }
     sd::server_set_test_hooks(test_hooks());
-    REQUIRE(svkt::init(svkt::Config{}));
+    ASSERT_TRUE(svkt::init(svkt::Config{}));
     const uint16_t port2 = svkt::stats().port;
-    CHECK(port2 != 0);
+    EXPECT_NE(port2, 0);
     if (port2 != 0) {
         Consumer b;
-        REQUIRE(b.connect(port2));
-        CHECK(b.pump_until([](const File& x) { return x.history_end; }, 20000));
+        ASSERT_TRUE(b.connect(port2));
+        EXPECT_TRUE(b.pump_until([](const File& x) { return x.history_end; }, 20000));
         check_clean(b.f);
         b.bye();
         b.pump_for(200);

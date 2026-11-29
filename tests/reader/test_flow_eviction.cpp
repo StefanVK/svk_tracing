@@ -3,7 +3,7 @@
 // TraceModel::check_flows() after every round.
 #include "builder.hpp"
 
-#include <doctest/doctest.h>
+#include "svkt_gtest.hpp"
 #include <svkt/reader/model.hpp>
 #include <svkt/reader/platform.hpp>
 
@@ -17,7 +17,8 @@ using namespace svkt::reader;
 using svkt::test::Builder;
 namespace P = svkt::proto;
 
-TEST_CASE("flow id table: inserts and erases agree with std::unordered_map") {
+// flow id table: inserts and erases agree with std::unordered_map
+TEST(FlowEviction, FlowIdTableInsertsAndErasesAgreeWithStdUnorderedMap) {
     FlowChainMap m;
     std::unordered_map<uint64_t, uint32_t> ref;
     std::mt19937_64 rng(7);
@@ -31,29 +32,32 @@ TEST_CASE("flow id table: inserts and erases agree with std::unordered_map") {
             m[id].count += 1;
             ref[id] += 1;
         } else {
-            CHECK(m.erase(id) == (ref.erase(id) == 1));
+            EXPECT_EQ(m.erase(id), (ref.erase(id) == 1));
         }
         if (round % 20000 == 0) {
-            REQUIRE(m.size() == ref.size());
+            ASSERT_EQ(m.size(), ref.size());
             for (uint64_t k = 0; k < 20000; ++k) {
                 const uint64_t q = id_of(k);
                 const FlowChainMap::Chain* c = m.find(q);
                 auto it = ref.find(q);
-                REQUIRE((c != nullptr) == (it != ref.end()));
-                if (c) CHECK(c->count == it->second);
+                ASSERT_EQ((c != nullptr), (it != ref.end()));
+                if (c) {
+                    EXPECT_EQ(c->count, it->second);
+                }
             }
         }
     }
     for (auto& [id, n] : ref) {
         const FlowChainMap::Chain* c = m.find(id);
-        REQUIRE(c);
-        CHECK(c->count == n);
+        ASSERT_TRUE(c);
+        EXPECT_EQ(c->count, n);
     }
-    for (auto& [id, n] : ref) CHECK(m.erase(id));
-    CHECK(m.size() == 0);
+    for (auto& [id, n] : ref) EXPECT_TRUE(m.erase(id));
+    EXPECT_EQ(m.size(), 0);
 }
 
-TEST_CASE("flow point store: handles stay, freed slots are reused, empty blocks are released") {
+// flow point store: handles stay, freed slots are reused, empty blocks are released
+TEST(FlowEviction, FlowPointStoreHandlesStayFreedSlotsAreReusedEmptyBlocksAreReleased) {
     FlowPointStore s;
     constexpr uint32_t B = FlowPointStore::kBlockPoints;
     std::vector<uint32_t> h;
@@ -62,31 +66,31 @@ TEST_CASE("flow point store: handles stay, freed slots are reused, empty blocks 
         p.flow_id = i;
         h.push_back(s.add(p));
     }
-    CHECK(h[0] == 0);
-    CHECK(h[B] == B);  // sequential while nothing was freed: handle order is append order
+    EXPECT_EQ(h[0], 0);
+    EXPECT_EQ(h[B], B);  // sequential while nothing was freed: handle order is append order
     const size_t full = s.memory_bytes();
     // Free the whole first block: released.
     for (uint32_t i = 0; i < B; ++i) s.free(h[i]);
-    CHECK(s.get(h[0]) == nullptr);
-    CHECK(s.memory_bytes() + B * sizeof(FlowPointData) <= full + 64);  // (+ the free lists' bookkeeping)
-    CHECK(s.size() == 2 * B);
+    EXPECT_EQ(s.get(h[0]), nullptr);
+    EXPECT_LE(s.memory_bytes() + B * sizeof(FlowPointData), full + 64);  // (+ the free lists' bookkeeping)
+    EXPECT_EQ(s.size(), 2 * B);
     // Free a few in the second block; new points take those slots before opening a block.
     s.free(h[B + 5]);
     s.free(h[B + 9]);
-    CHECK(s.get(h[B + 5]) == nullptr);
+    EXPECT_EQ(s.get(h[B + 5]), nullptr);
     FlowPointData q;
     q.flow_id = 0xABC;
     const uint32_t a = s.add(q), b = s.add(q);
-    CHECK(((a == h[B + 5] && b == h[B + 9]) || (a == h[B + 9] && b == h[B + 5])));
-    REQUIRE(s.get(a));
-    CHECK(s.get(a)->flow_id == 0xABC);
-    CHECK(s.get(h[B + 6])->flow_id == B + 6);
+    EXPECT_TRUE(((a == h[B + 5] && b == h[B + 9]) || (a == h[B + 9] && b == h[B + 5])));
+    ASSERT_TRUE(s.get(a));
+    EXPECT_EQ(s.get(a)->flow_id, 0xABC);
+    EXPECT_EQ(s.get(h[B + 6])->flow_id, B + 6);
     // Then the released block's number is used again.
     const uint32_t c = s.add(q);
-    CHECK((c >> FlowPointStore::kSlotBits) == 0);
+    EXPECT_EQ((c >> FlowPointStore::kSlotBits), 0);
     size_t n = 0;
     s.for_each([&](uint32_t, const FlowPointData&) { ++n; });
-    CHECK(n == s.size());
+    EXPECT_EQ(n, s.size());
 }
 
 namespace {
@@ -137,7 +141,7 @@ void round_data(Builder& b, uint64_t round, uint64_t t0, uint64_t n, uint64_t dt
 void check_zone_points(const TraceModel& m) {
     for (uint64_t id : {kA, kB}) {
         const Track* t = m.find_track(0, id);
-        REQUIRE(t);
+        SVKT_THROW_ON_FAILURE(EXPECT_TRUE(t));
         if (t->lanes().empty()) continue;
         for (const auto& blk : t->lanes()[0].blocks())
             for (const Zone& zz : blk.z) {
@@ -147,7 +151,7 @@ void check_zone_points(const TraceModel& m) {
                     bool found = false;
                     for (const ResolvedFlowPoint& r : m.flow_chain(f.second))
                         if (r.track == t->index && r.t_local == zz.begin) found = true;
-                    CHECK_MESSAGE(found, "zone at " << zz.begin << " lost its flow point");
+                    EXPECT_TRUE(found) << "zone at " << zz.begin << " lost its flow point";
                 }
             }
     }
@@ -155,7 +159,8 @@ void check_zone_points(const TraceModel& m) {
 
 }  // namespace
 
-TEST_CASE("flow eviction: many rounds keep chains, indices and the retention rule consistent") {
+// flow eviction: many rounds keep chains, indices and the retention rule consistent
+TEST(FlowEviction, ManyRoundsKeepChainsIndicesAndTheRetentionRuleConsistent) {
     TraceModel m;
     const SourceId src = m.add_manual_source("rounds");
     Builder b = defs();
@@ -170,22 +175,22 @@ TEST_CASE("flow eviction: many rounds keep chains, indices and the retention rul
         m.ingest_all();
         // Keep about two rounds: several steps per call, both horizons moving.
         if (round >= 2) m.evict_to(m.memory_usage() * 2 / 3, int64_t(kSpan / 2));
-        INFO("round " << round);
+        SCOPED_TRACE(::testing::Message() << "round " << round);
         std::string why;
-        REQUIRE_MESSAGE(m.check_flows(&why), why);
+        ASSERT_TRUE(m.check_flows(&why)) << why;
         check_zone_points(m);
-        CHECK(m.evicted_flow_points() >= evicted_before);
+        EXPECT_GE(m.evicted_flow_points(), evicted_before);
         evicted_before = m.evicted_flow_points();
     }
-    CHECK(m.evicted_flow_points() > 0);
+    EXPECT_GT(m.evicted_flow_points(), 0);
     // Memory follows the data: the point store does not keep growing with the rounds.
     const size_t points = m.flow_point_count();
-    CHECK(points < 24 * kN);
+    EXPECT_LT(points, 24 * kN);
     // A lower threshold (everything below Critical in the reduced half) re-evicts the reduced range.
     m.set_memory_budget(0, P::kLevelCritical);
     m.evict_to(m.memory_usage() * 2 / 3, int64_t(kSpan / 2));
     std::string why;
-    CHECK_MESSAGE(m.check_flows(&why), why);
+    EXPECT_TRUE(m.check_flows(&why)) << why;
     check_zone_points(m);
     // And lowered again (Normal): zones of either level were evicted before the old low horizon. A small step first,
     // so that the range reduced by the old level is still there when the points are checked.
@@ -196,15 +201,18 @@ TEST_CASE("flow eviction: many rounds keep chains, indices and the retention rul
         m.ingest_all();
         m.set_memory_budget(0, round == 24 ? P::kLevelNormal : P::kLevelImportant);
         m.evict_to(round == 24 ? m.memory_usage() - 1 : m.memory_usage() * 2 / 3, int64_t(kSpan / 2));
-        INFO("round " << round);
-        if (round == 24) CHECK(m.find_track(0, kA)->evicted_low_level() == P::kLevelNormal);
-        CHECK_MESSAGE(m.check_flows(&why), why);
+        SCOPED_TRACE(::testing::Message() << "round " << round);
+        if (round == 24) {
+            EXPECT_EQ(m.find_track(0, kA)->evicted_low_level(), P::kLevelNormal);
+        }
+        EXPECT_TRUE(m.check_flows(&why)) << why;
         check_zone_points(m);
     }
     m.end_manual_source(src);
 }
 
-TEST_CASE("flow eviction: ingest() holds the budget in slices, chains stay consistent") {
+// flow eviction: ingest() holds the budget in slices, chains stay consistent
+TEST(FlowEviction, IngestHoldsTheBudgetInSlicesChainsStayConsistent) {
     ModelOptions o;
     o.budget_without_live = true;  // (the budget is enforced while live; a manual source stands in here)
     TraceModel m(o);
@@ -225,16 +233,16 @@ TEST_CASE("flow eviction: ingest() holds the budget in slices, chains stay consi
             m.set_memory_budget(budget);
         }
         if (round < 2) continue;
-        INFO("round " << round);
+        SCOPED_TRACE(::testing::Message() << "round " << round);
         // ingest() checks the budget at most every 200 ms unless a pass is in progress: keep calling it.
         const uint64_t deadline = monotonic_ns() + 5'000'000'000ull;
         while (m.memory_usage() > budget && monotonic_ns() < deadline) m.ingest(IngestBudget{8.0, ~0ull});
-        CHECK(m.memory_usage() <= budget);
+        EXPECT_LE(m.memory_usage(), budget);
         std::string why;
-        REQUIRE_MESSAGE(m.check_flows(&why), why);
+        ASSERT_TRUE(m.check_flows(&why)) << why;
         check_zone_points(m);
     }
-    CHECK(m.budget_stats().calls > 0);
-    CHECK(m.evicted_flow_points() > 0);
+    EXPECT_GT(m.budget_stats().calls, 0);
+    EXPECT_GT(m.evicted_flow_points(), 0);
     m.end_manual_source(src);
 }

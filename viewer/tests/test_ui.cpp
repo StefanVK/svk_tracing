@@ -1,6 +1,6 @@
 // Headless UI tests: the complete App (timeline, panels, jobs) runs inside a Dear ImGui context without any
 // renderer, driven like the real main loop, with injected mouse input.
-#include <doctest/doctest.h>
+#include "svkt_gtest.hpp"
 
 #include "app.hpp"
 #include "format.hpp"
@@ -76,12 +76,13 @@ void load(App& app) {
             if (!si.done) done = false;
         if (done) return;
     }
-    FAIL("loading did not finish");
+    SVKT_THROW_ON_FAILURE(ADD_FAILURE() << "loading did not finish");
 }
 
 }  // namespace
 
-TEST_CASE("headless UI: remote hosts are kept in the settings and shown in the Sources panel") {
+// headless UI: remote hosts are kept in the settings and shown in the Sources panel
+TEST(ViewerUi, HeadlessUIRemoteHostsAreKeptInTheSettingsAndShownInTheSourcesPanel) {
     Headless h;
     AppOptions ao;
     ao.discovery = false;
@@ -89,18 +90,18 @@ TEST_CASE("headless UI: remote hosts are kept in the settings and shown in the S
     App app(ao);
     std::vector<std::string>& hosts = app.timeline().settings.remote_hosts;
     // The address field: an ssh:// address without a producer port adds the host and connects to nothing.
-    CHECK(app.connect_or_add("ssh://op@line3"));
-    CHECK(app.connect_or_add(" ssh://op@line3 "));  // the same host again: once in the list
-    CHECK(app.add_remote_host("ssh://cell-7"));
-    CHECK(hosts == std::vector<std::string>{"ssh://op@line3", "ssh://cell-7"});
-    CHECK(app.model().sources().empty());
+    EXPECT_TRUE(app.connect_or_add("ssh://op@line3"));
+    EXPECT_TRUE(app.connect_or_add(" ssh://op@line3 "));  // the same host again: once in the list
+    EXPECT_TRUE(app.add_remote_host("ssh://cell-7"));
+    EXPECT_EQ(hosts, (std::vector<std::string>{"ssh://op@line3", "ssh://cell-7"}));
+    EXPECT_TRUE(app.model().sources().empty());
     for (int i = 0; i < 3; ++i) frame(app);
     // Nothing that ssh could take for an option.
-    CHECK_FALSE(app.add_remote_host("ssh://-oProxyCommand=x"));
-    CHECK_FALSE(app.add_remote_host("line3"));
-    CHECK_FALSE(app.connect_or_add("ssh://bad host:47474"));
-    CHECK(app.add_remote_host("ssh://line9:47474"));  // (a producer's port is dropped: the entry is the machine)
-    CHECK(hosts.back() == "ssh://line9");
+    EXPECT_FALSE(app.add_remote_host("ssh://-oProxyCommand=x"));
+    EXPECT_FALSE(app.add_remote_host("line3"));
+    EXPECT_FALSE(app.connect_or_add("ssh://bad host:47474"));
+    EXPECT_TRUE(app.add_remote_host("ssh://line9:47474"));  // (a producer's port is dropped: the entry is the machine)
+    EXPECT_EQ(hosts.back(), "ssh://line9");
     // A hand-edited settings file may hold anything: an entry with a port becomes its host (once), what does not
     // parse is shown, drawn and never run.
     hosts.push_back("ssh://-oProxyCommand=x");
@@ -108,16 +109,18 @@ TEST_CASE("headless UI: remote hosts are kept in the settings and shown in the S
     hosts.push_back("ssh://line9:47475");
     hosts.push_back("ssh://line12:47474");
     for (int i = 0; i < 3; ++i) frame(app);
-    CHECK(hosts == std::vector<std::string>{"ssh://op@line3", "ssh://cell-7", "ssh://line9", "ssh://-oProxyCommand=x",
-                                            "not a host", "ssh://line12"});
+    EXPECT_EQ(hosts, (std::vector<std::string>{"ssh://op@line3", "ssh://cell-7", "ssh://line9",
+                                               "ssh://-oProxyCommand=x", "not a host", "ssh://line12"}));
     app.remove_remote_host("ssh://op@line3");
     app.remove_remote_host("not a host");
-    CHECK(hosts == std::vector<std::string>{"ssh://cell-7", "ssh://line9", "ssh://-oProxyCommand=x", "ssh://line12"});
+    EXPECT_EQ(hosts,
+              (std::vector<std::string>{"ssh://cell-7", "ssh://line9", "ssh://-oProxyCommand=x", "ssh://line12"}));
     for (int i = 0; i < 3; ++i) frame(app);
-    CHECK(app.model().sources().empty());
+    EXPECT_TRUE(app.model().sources().empty());
 }
 
-TEST_CASE("headless UI: load, sweep, hover, select, panels") {
+// headless UI: load, sweep, hover, select, panels
+TEST(ViewerUi, HeadlessUILoadSweepHoverSelectPanels) {
     Headless h;
     AppOptions ao;
     ao.discovery = false;
@@ -130,16 +133,16 @@ TEST_CASE("headless UI: load, sweep, hover, select, panels") {
     app.add_synthetic(so);
     load(app);
     TraceModel& m = app.model();
-    REQUIRE(m.streams().size() == 3);
-    CHECK(m.total_zones() > 200000);
+    ASSERT_EQ(m.streams().size(), 3);
+    EXPECT_GT(m.total_zones(), 200000);
     Timeline& tl = app.timeline();
-    CHECK(tl.view_begin() < tl.view_end());
+    EXPECT_LT(tl.view_begin(), tl.view_end());
     // Auto-fit shows everything.
-    CHECK(tl.view_begin() <= m.timeline_first());
-    CHECK(tl.view_end() >= m.timeline_last());
+    EXPECT_LE(tl.view_begin(), m.timeline_first());
+    EXPECT_GE(tl.view_end(), m.timeline_last());
     frame(app);
-    CHECK(tl.stats().rows_drawn > 5);
-    CHECK(tl.stats().items > 50);
+    EXPECT_GT(tl.stats().rows_drawn, 5);
+    EXPECT_GT(tl.stats().items, 50);
 
     // Sweep zoom levels; hover the middle of the timeline area.
     tl.set_auto_fit(false);
@@ -152,9 +155,9 @@ TEST_CASE("headless UI: load, sweep, hover, select, panels") {
         const ImVec2 mouse(900, 140 + float((i * 13) % 300));
         frame(app, &mouse);
         if (tl.hover().kind == Hover::Kind::Zone) ++zone_hovers;
-        CHECK(tl.stats().ms < 1000.0);
+        EXPECT_LT(tl.stats().ms, 1000.0);
     }
-    CHECK(zone_hovers > 0);
+    EXPECT_GT(zone_hovers, 0);
 
     // Zoom keeps the time under the cursor fixed.
     {
@@ -162,7 +165,7 @@ TEST_CASE("headless UI: load, sweep, hover, select, panels") {
         const int64_t before = tl.view_begin() + int64_t(double(x) * tl.ns_per_px());
         tl.zoom_at(0.5, x);
         const int64_t after = tl.view_begin() + int64_t(double(x) * tl.ns_per_px());
-        CHECK(std::llabs(after - before) <= int64_t(tl.ns_per_px()) + 1);
+        EXPECT_LE(std::llabs(after - before), int64_t(tl.ns_per_px()) + 1);
     }
     // Wheel zoom animates, keeps the time under the cursor fixed throughout, and compounds notches that arrive
     // during the animation.
@@ -171,17 +174,17 @@ TEST_CASE("headless UI: load, sweep, hover, select, panels") {
         const double npp0 = tl.ns_per_px();
         const int64_t anchor = tl.view_begin() + int64_t(double(x) * npp0);
         tl.wheel_zoom(1.0f, x);
-        CHECK(tl.animating());
+        EXPECT_TRUE(tl.animating());
         frame(app);
         tl.wheel_zoom(1.0f, x);
         int frames = 0;
         for (; tl.animating() && frames < 300; ++frames) {
             frame(app);
-            CHECK(std::llabs(tl.view_begin() + int64_t(double(x) * tl.ns_per_px()) - anchor) <= int64_t(npp0) + 2);
+            EXPECT_LE(std::llabs(tl.view_begin() + int64_t(double(x) * tl.ns_per_px()) - anchor), int64_t(npp0) + 2);
         }
-        CHECK_FALSE(tl.animating());
-        CHECK(frames < 60);
-        CHECK(tl.ns_per_px() == doctest::Approx(npp0 * 0.85 * 0.85).epsilon(1e-3));  // (edges are whole ns)
+        EXPECT_FALSE(tl.animating());
+        EXPECT_LT(frames, 60);
+        EXPECT_TRUE(svkt_test::approx_eq(tl.ns_per_px(), npp0 * 0.85 * 0.85, 1e-3));  // (edges are whole ns)
     }
 
     // Click on a hovered zone selects it (mouse down + up without movement).
@@ -197,49 +200,49 @@ TEST_CASE("headless UI: load, sweep, hover, select, panels") {
         frame(app, &mouse, 0, false);
         frame(app, &mouse, 0, true);
         frame(app, &mouse);
-        CHECK(tl.selected() == want);
+        EXPECT_EQ(tl.selected(), want);
         selected = tl.selected().valid();
     }
-    CHECK(selected);
+    EXPECT_TRUE(selected);
     // Flows of the selection are drawn without crashing; "all flows in view" too.
     tl.settings.all_flows_in_view = true;
     tl.fit_all(false);
     frame(app);
     tl.set_view(f + (l - f) / 2, 2000.0);
     frame(app);
-    CHECK(tl.stats().flows > 0);
+    EXPECT_GT(tl.stats().flows, 0);
 
     // Panels: statistics over the visible range, find, messages.
     tl.fit_all(false);
     app.show_tab(App::Tab::Statistics);
     for (int i = 0; i < 400 && !app.stats_job().has_results(); ++i) frame(app);
-    CHECK(app.stats_job().has_results());
-    CHECK(!app.stats_job().results().empty());
+    EXPECT_TRUE(app.stats_job().has_results());
+    EXPECT_FALSE(app.stats_job().results().empty());
     app.find("decode");
     for (int i = 0; i < 400 && app.find_job().running(); ++i) frame(app);
-    CHECK(app.find_job().total_matches() > 0);
+    EXPECT_GT(app.find_job().total_matches(), 0);
     // Whole-trace statistics of a name (the Find / Selection name tooltips): computed on request, then served.
-    CHECK(app.whole_trace_stats("decode") == nullptr);
+    EXPECT_EQ(app.whole_trace_stats("decode"), nullptr);
     for (int i = 0; i < 400 && app.whole_trace_stats("decode") == nullptr; ++i) frame(app);
     {
         const StatsRow* r = app.whole_trace_stats("decode");
-        REQUIRE(r != nullptr);
+        ASSERT_NE(r, nullptr);
         uint64_t expect = 0;
         for (const auto& s : app.model().range_statistics(kTimeMin, kTimeMax))
             if (s.name == "decode") expect = s.count;
-        CHECK(r->count == expect);
-        CHECK(r->hist.count() == expect);
-        CHECK(app.whole_trace_stats("no such name") == nullptr);
-        CHECK_FALSE(app.name_stats_job().running());
+        EXPECT_EQ(r->count, expect);
+        EXPECT_EQ(r->hist.count(), expect);
+        EXPECT_EQ(app.whole_trace_stats("no such name"), nullptr);
+        EXPECT_FALSE(app.name_stats_job().running());
         // "Find all with this name" / a Statistics row: as many zones as the row counts.
         app.find_name("decode");
         for (int i = 0; i < 400 && app.find_job().running(); ++i) frame(app);
-        CHECK(app.find_job().by_name());
-        CHECK(app.find_job().total_matches() == expect);
+        EXPECT_TRUE(app.find_job().by_name());
+        EXPECT_EQ(app.find_job().total_matches(), expect);
     }
     app.show_tab(App::Tab::Messages);
     for (int i = 0; i < 100; ++i) frame(app);
-    CHECK(app.message_index().rows().size() > 0);
+    EXPECT_GT(app.message_index().rows().size(), 0);
     app.show_tab(App::Tab::Selection);
     frame(app);
 
@@ -255,15 +258,15 @@ TEST_CASE("headless UI: load, sweep, hover, select, panels") {
         }
         frame(app, &b, 1, true);
         frame(app, &b);
-        CHECK(tl.has_range());
-        CHECK(tl.range_end() > tl.range_begin());
+        EXPECT_TRUE(tl.has_range());
+        EXPECT_GT(tl.range_end(), tl.range_begin());
     }
 
     // Per-process offset is applied at render time only.
     const int64_t before = m.stream(0).to_timeline(m.stream(0).first_ns());
     m.set_user_offset(0, 5000000);
     frame(app);
-    CHECK(m.stream(0).to_timeline(m.stream(0).first_ns()) == before + 5000000);
+    EXPECT_EQ(m.stream(0).to_timeline(m.stream(0).first_ns()), before + 5000000);
     m.set_user_offset(0, 0);
 
     // Collapse a process group and hide one: layout still renders.
@@ -271,11 +274,12 @@ TEST_CASE("headless UI: load, sweep, hover, select, panels") {
     frame(app);
     tl.set_stream_visible(1, true);
     tl.move_stream(2, -2);
-    CHECK(tl.stream_order().front() == 2);
+    EXPECT_EQ(tl.stream_order().front(), 2);
     frame(app);
 }
 
-TEST_CASE("headless UI: open a saved session file and a realtime demo source") {
+// headless UI: open a saved session file and a realtime demo source
+TEST(ViewerUi, HeadlessUIOpenASavedSessionFileAndARealtimeDemoSource) {
     Headless h;
     const std::filesystem::path dir =
         std::filesystem::temp_directory_path() / ("svkt_viewer_test_" + std::to_string(current_pid()));
@@ -294,18 +298,18 @@ TEST_CASE("headless UI: open a saved session file and a realtime demo source") {
         m.end_manual_source(src);
         m.ingest_all();
         std::string err;
-        REQUIRE(save_svkt(m, path, &err));
+        ASSERT_TRUE(save_svkt(m, path, &err));
     }
     AppOptions ao;
     ao.discovery = false;
     App app(ao);
-    CHECK(app.open_file(path));
-    CHECK_FALSE(app.open_file((dir / "does_not_exist.svkt").string()));
+    EXPECT_TRUE(app.open_file(path));
+    EXPECT_FALSE(app.open_file((dir / "does_not_exist.svkt").string()));
     load(app);
-    CHECK(app.model().streams().size() == 3);
-    CHECK(app.model().total_zones() > 30000);
+    EXPECT_EQ(app.model().streams().size(), 3);
+    EXPECT_GT(app.model().total_zones(), 30000);
     frame(app);
-    CHECK(app.timeline().stats().items > 0);
+    EXPECT_GT(app.timeline().stats().items, 0);
 
     // Realtime demo source with follow-live.
     SynthOptions rt;
@@ -314,9 +318,9 @@ TEST_CASE("headless UI: open a saved session file and a realtime demo source") {
     rt.threads = 2;
     rt.gap_scale = 4;
     app.add_synthetic(rt);
-    CHECK(app.timeline().follow_live);
+    EXPECT_TRUE(app.timeline().follow_live);
     for (int i = 0; i < 30; ++i) frame(app);
-    CHECK(app.model().streams().size() == 4);
+    EXPECT_EQ(app.model().streams().size(), 4);
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
 }
@@ -330,7 +334,8 @@ std::string read_file(const std::filesystem::path& p) {
 
 }  // namespace
 
-TEST_CASE("headless UI: no save over a file that is still loading") {
+// headless UI: no save over a file that is still loading
+TEST(ViewerUi, HeadlessUINoSaveOverAFileThatIsStillLoading) {
     Headless h;
     namespace fs = std::filesystem;
     const fs::path dir = fs::temp_directory_path() / ("svkt_viewer_save_" + std::to_string(current_pid()));
@@ -350,54 +355,55 @@ TEST_CASE("headless UI: no save over a file that is still loading") {
         m.end_manual_source(src);
         m.ingest_all();
         std::string err;
-        REQUIRE(save_svkt(m, path, &err));
+        ASSERT_TRUE(save_svkt(m, path, &err));
     }
     const std::string original = read_file(path);
-    REQUIRE(!original.empty());
+    ASSERT_FALSE(original.empty());
     AppOptions ao;
     ao.discovery = false;
     App app(ao);
     app.set_ingest_paused(true);  // (the file stays open, not read to its end)
-    REQUIRE(app.open_file(path));
+    ASSERT_TRUE(app.open_file(path));
     frame(app);
-    REQUIRE_FALSE(app.model().sources()[0].done);
+    ASSERT_FALSE(app.model().sources()[0].done);
     // Refused, also under another spelling of the same file, and as a Chrome JSON export.
     std::string why;
-    CHECK_FALSE(app.request_save(path, false, &why));
-    CHECK(why.find("still being loaded") != std::string::npos);
-    CHECK_FALSE(app.request_save((dir / "." / "session.svkt").string(), false));
-    CHECK_FALSE(app.request_save(path, true));
+    EXPECT_FALSE(app.request_save(path, false, &why));
+    EXPECT_NE(why.find("still being loaded"), std::string::npos);
+    EXPECT_FALSE(app.request_save((dir / "." / "session.svkt").string(), false));
+    EXPECT_FALSE(app.request_save(path, true));
     for (int i = 0; i < 4; ++i) frame(app);
-    CHECK(read_file(path) == original);
+    EXPECT_EQ(read_file(path), original);
     // Saved to another file while this one is still loading: the rest is read first, nothing is cut off.
-    REQUIRE_FALSE(app.model().sources()[0].done);
+    ASSERT_FALSE(app.model().sources()[0].done);
     const std::string early = (dir / "early.svkt").string();
-    CHECK(app.request_save(early, false));
+    EXPECT_TRUE(app.request_save(early, false));
     for (int i = 0; i < 4; ++i) frame(app);
-    CHECK(app.model().sources()[0].done);
+    EXPECT_TRUE(app.model().sources()[0].done);
     {
         TraceModel full, saved;
-        REQUIRE(full.load_file(path));
-        REQUIRE(saved.load_file(early));
-        CHECK(full.total_zones() > 30000);
-        CHECK(saved.total_zones() == full.total_zones());
+        ASSERT_TRUE(full.load_file(path));
+        ASSERT_TRUE(saved.load_file(early));
+        EXPECT_GT(full.total_zones(), 30000);
+        EXPECT_EQ(saved.total_zones(), full.total_zones());
     }
     // Loaded completely: nothing lost.
     app.set_ingest_paused(false);
     load(app);
-    CHECK(app.model().sources()[0].error.empty());
-    CHECK(app.model().total_zones() > 30000);
+    EXPECT_TRUE(app.model().sources()[0].error.empty());
+    EXPECT_GT(app.model().total_zones(), 30000);
     // Another file, or the same one once loaded: saved.
     const std::string other = (dir / "other.svkt").string();
-    CHECK(app.request_save(other, false));
+    EXPECT_TRUE(app.request_save(other, false));
     for (int i = 0; i < 4; ++i) frame(app);
-    CHECK(fs::file_size(other, ec) > 0);
-    CHECK(app.request_save(path, false));
+    EXPECT_GT(fs::file_size(other, ec), 0);
+    EXPECT_TRUE(app.request_save(path, false));
     for (int i = 0; i < 4; ++i) frame(app);
     fs::remove_all(dir, ec);
 }
 
-TEST_CASE("headless UI: the save dialog asks before it replaces a file") {
+// headless UI: the save dialog asks before it replaces a file
+TEST(ViewerUi, HeadlessUITheSaveDialogAsksBeforeItReplacesAFile) {
     namespace fs = std::filesystem;
     const fs::path dir = fs::temp_directory_path() / ("svkt_viewer_dialog_" + std::to_string(current_pid()));
     std::error_code ec;
@@ -407,42 +413,43 @@ TEST_CASE("headless UI: the save dialog asks before it replaces a file") {
     FileDialog d;
     // An existing file (as a click on it fills in): the first press asks, the second replaces.
     d.open(FileDialog::Mode::Save, "Save session", ".svkt", FileDialog::to_utf8(dir / "existing.svkt"));
-    CHECK_FALSE(d.submit());
-    CHECK(d.replace_asked());
-    CHECK(d.paths().empty());
-    CHECK(d.submit());
-    REQUIRE(d.paths().size() == 1);
-    CHECK(fs::equivalent(FileDialog::from_utf8(d.paths()[0]), dir / "existing.svkt"));
-    CHECK_FALSE(d.replace_asked());
+    EXPECT_FALSE(d.submit());
+    EXPECT_TRUE(d.replace_asked());
+    EXPECT_TRUE(d.paths().empty());
+    EXPECT_TRUE(d.submit());
+    ASSERT_EQ(d.paths().size(), 1);
+    EXPECT_TRUE(fs::equivalent(FileDialog::from_utf8(d.paths()[0]), dir / "existing.svkt"));
+    EXPECT_FALSE(d.replace_asked());
     // A new name (the extension added): at once.
     d.open(FileDialog::Mode::Save, "Save session", ".svkt", FileDialog::to_utf8(dir / "new"));
-    CHECK(d.submit());
-    REQUIRE(d.paths().size() == 1);
-    CHECK(FileDialog::from_utf8(d.paths()[0]).filename() == "new.svkt");
+    EXPECT_TRUE(d.submit());
+    ASSERT_EQ(d.paths().size(), 1);
+    EXPECT_EQ(FileDialog::from_utf8(d.paths()[0]).filename(), "new.svkt");
     // Asked again after reopening; a rejected result shows the dialog again.
     d.open(FileDialog::Mode::Save, "Save session", ".svkt", FileDialog::to_utf8(dir / "existing.svkt"));
-    CHECK_FALSE(d.submit());
+    EXPECT_FALSE(d.submit());
     d.reject("busy");
-    CHECK(d.is_open());
-    CHECK_FALSE(d.replace_asked());
-    CHECK_FALSE(d.submit());  // (asks again)
+    EXPECT_TRUE(d.is_open());
+    EXPECT_FALSE(d.replace_asked());
+    EXPECT_FALSE(d.submit());  // (asks again)
     fs::remove_all(dir, ec);
 }
 
-TEST_CASE("file dialog: names that are not valid UTF-16 and names cut in the name field do not throw") {
+// file dialog: names that are not valid UTF-16 and names cut in the name field do not throw
+TEST(ViewerUi, FileDialogNamesThatAreNotValidUTF16AndNamesCutInTheNameFieldDoNotThrow) {
     namespace fs = std::filesystem;
     // A selected name longer than the field is cut at a code point (NTFS allows 255 UTF-16 units: 3 bytes each).
     std::string cjk;
     for (int i = 0; i < 200; ++i) cjk += "\xE4\xB8\xAD";
     char buf[512];
     FileDialog::copy_utf8(buf, sizeof(buf), cjk);
-    CHECK(std::string(buf) == cjk.substr(0, 510));
+    EXPECT_EQ(std::string(buf), cjk.substr(0, 510));
     char tiny[3];
     FileDialog::copy_utf8(tiny, sizeof(tiny), cjk);
-    CHECK(tiny[0] == 0);
+    EXPECT_EQ(tiny[0], 0);
     FileDialog::copy_utf8(buf, sizeof(buf), "a.svkt");
-    CHECK(std::string(buf) == "a.svkt");
-    CHECK_NOTHROW((void)FileDialog::from_utf8("ab\xE4\xB8"));  // half a character (MSVC threw std::system_error)
+    EXPECT_EQ(std::string(buf), "a.svkt");
+    EXPECT_NO_THROW((void)FileDialog::from_utf8("ab\xE4\xB8"));  // half a character (MSVC threw std::system_error)
 #ifdef _WIN32
     // An unpaired surrogate in a file or directory name (Win32 accepts it): the listing shows U+FFFD in its place.
     const fs::path dir = fs::temp_directory_path() / ("svkt_viewer_badname_" + std::to_string(current_pid()));
@@ -453,23 +460,23 @@ TEST_CASE("file dialog: names that are not valid UTF-16 and names cut in the nam
     file += wchar_t(0xDC00);
     file += L".svkt";
     std::ofstream(dir / fs::path(file), std::ios::binary) << "x";
-    REQUIRE(fs::exists(dir / fs::path(file), ec));
+    ASSERT_TRUE(fs::exists(dir / fs::path(file), ec));
     std::string shown;
-    CHECK_NOTHROW(shown = FileDialog::to_utf8(fs::path(file)));
-    CHECK(shown == "x\xEF\xBF\xBD.svkt");
+    EXPECT_NO_THROW(shown = FileDialog::to_utf8(fs::path(file)));
+    EXPECT_EQ(shown, "x\xEF\xBF\xBD.svkt");
     FileDialog d;
     d.set_directory(dir);
-    CHECK_NOTHROW(d.open(FileDialog::Mode::Open, "Open", ".svkt"));
-    REQUIRE(d.entry_count() == 1);
-    CHECK(d.entry_name(0) == shown);
+    EXPECT_NO_THROW(d.open(FileDialog::Mode::Open, "Open", ".svkt"));
+    ASSERT_EQ(d.entry_count(), 1);
+    EXPECT_EQ(d.entry_name(0), shown);
     std::wstring sub = L"d";
     sub += wchar_t(0xD800);
     fs::create_directory(dir / fs::path(sub), ec);
-    REQUIRE(fs::is_directory(dir / fs::path(sub), ec));
+    ASSERT_TRUE(fs::is_directory(dir / fs::path(sub), ec));
     d.set_directory(dir / fs::path(sub));
-    CHECK_NOTHROW(d.open(FileDialog::Mode::Save, "Save", ".svkt", cjk));
-    CHECK(d.entry_count() == 0);
-    CHECK_NOTHROW((void)d.submit());
+    EXPECT_NO_THROW(d.open(FileDialog::Mode::Save, "Save", ".svkt", cjk));
+    EXPECT_EQ(d.entry_count(), 0);
+    EXPECT_NO_THROW((void)d.submit());
     fs::remove_all(dir, ec);
 #endif
 }
@@ -486,7 +493,8 @@ void key(App& app, ImGuiKey k, bool ctrl = false) {
 }
 }  // namespace
 
-TEST_CASE("headless UI: shortcuts, dialogs, menus and context menus") {
+// headless UI: shortcuts, dialogs, menus and context menus
+TEST(ViewerUi, HeadlessUIShortcutsDialogsMenusAndContextMenus) {
     Headless h;
     AppOptions ao;
     ao.discovery = false;
@@ -505,50 +513,50 @@ TEST_CASE("headless UI: shortcuts, dialogs, menus and context menus") {
     for (int i = 0; i < 10; ++i) frame(app);
     io.AddKeyEvent(ImGuiKey_W, false);
     frame(app);
-    CHECK(tl.ns_per_px() < npp0);
+    EXPECT_LT(tl.ns_per_px(), npp0);
     // With the mouse over the tracks, W zooms around it (as chrome://tracing does), not around the center.
     {
         const ImVec2 mouse(1450, 300);
         frame(app, &mouse);
         const float ax = tl.zoom_anchor_x();
-        CHECK(ax > tl.area_width() * 0.6f);
+        EXPECT_GT(ax, tl.area_width() * 0.6f);
         const double npp1 = tl.ns_per_px();
         const int64_t before = tl.view_begin() + int64_t(double(ax) * npp1);
         io.AddKeyEvent(ImGuiKey_W, true);
         for (int i = 0; i < 10; ++i) frame(app);
         io.AddKeyEvent(ImGuiKey_W, false);
         frame(app);
-        CHECK(tl.ns_per_px() < npp1);
+        EXPECT_LT(tl.ns_per_px(), npp1);
         const int64_t after = tl.view_begin() + int64_t(double(ax) * tl.ns_per_px());
-        CHECK(std::llabs(after - before) <= int64_t(npp1) + 2);
+        EXPECT_LE(std::llabs(after - before), int64_t(npp1) + 2);
         io.AddMousePosEvent(-std::numeric_limits<float>::max(), -std::numeric_limits<float>::max());
         frame(app);
     }
     key(app, ImGuiKey_F);
     for (int i = 0; i < 120 && tl.animating(); ++i) frame(app);
-    CHECK(tl.view_begin() <= m.timeline_first());
+    EXPECT_LE(tl.view_begin(), m.timeline_first());
     const bool follow = tl.follow_live;
     key(app, ImGuiKey_L);
-    CHECK(tl.follow_live != follow);
+    EXPECT_NE(tl.follow_live, follow);
     key(app, ImGuiKey_L);
     const bool flows = tl.settings.all_flows_in_view;
     key(app, ImGuiKey_G);
-    CHECK(tl.settings.all_flows_in_view != flows);
+    EXPECT_NE(tl.settings.all_flows_in_view, flows);
 
     // Ctrl+O opens the file dialog (listing the working directory); Escape closes it.
     key(app, ImGuiKey_O, true);
     for (int i = 0; i < 3; ++i) frame(app);
-    CHECK(app.dialog_open());
+    EXPECT_TRUE(app.dialog_open());
     key(app, ImGuiKey_Escape);
     frame(app);
-    CHECK_FALSE(app.dialog_open());
+    EXPECT_FALSE(app.dialog_open());
     // Ctrl+S opens the save dialog.
     key(app, ImGuiKey_S, true);
     frame(app);
-    CHECK(app.dialog_open());
+    EXPECT_TRUE(app.dialog_open());
     key(app, ImGuiKey_Escape);
     frame(app);
-    CHECK_FALSE(app.dialog_open());
+    EXPECT_FALSE(app.dialog_open());
 
     // Settings / help windows render.
     app.show_settings(true);
@@ -575,23 +583,23 @@ TEST_CASE("headless UI: shortcuts, dialogs, menus and context menus") {
         opened = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
         key(app, ImGuiKey_Escape);
     }
-    CHECK(opened);
+    EXPECT_TRUE(opened);
     // Process label: left part of the first process header row.
     const ImVec2 label(500, 105);
     frame(app, &label);
     frame(app, &label, 1, false);
     frame(app, &label, 1, true);
     for (int i = 0; i < 3; ++i) frame(app, &label);
-    CHECK(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel));
+    EXPECT_TRUE(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel));
     key(app, ImGuiKey_Escape);
-    CHECK_FALSE(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel));
+    EXPECT_FALSE(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel));
     // Clicking the process label collapses the group; clicking again expands it.
     const uint32_t rows_before = tl.stats().rows_drawn;
     frame(app, &label, 0, false);
     frame(app, &label, 0, true);
     frame(app, &label);
     frame(app, &label);
-    CHECK(tl.stats().rows_drawn != rows_before);
+    EXPECT_NE(tl.stats().rows_drawn, rows_before);
     frame(app, &label, 0, false);
     frame(app, &label, 0, true);
     frame(app, &label);
@@ -644,7 +652,8 @@ bool draw_data_finite() {
 
 }  // namespace
 
-TEST_CASE("headless UI: the zone menu's Find all with this name lists the unnamed zones for an unnamed zone") {
+// headless UI: the zone menu's Find all with this name lists the unnamed zones for an unnamed zone
+TEST(ViewerUi, HeadlessUITheZoneMenusFindAllWithThisNameListsTheUnnamedZonesForAnUnnamedZone) {
     Headless h;
     AppOptions ao;
     ao.discovery = false;
@@ -659,16 +668,16 @@ TEST_CASE("headless UI: the zone menu's Find all with this name lists the unname
     b.end_events();
     r3_feed(app, b);
     const Track* t = app.model().find_track(0, 1);
-    REQUIRE(t != nullptr);
+    ASSERT_NE(t, nullptr);
     const ZoneRef unnamed{t->index, 0, 4000};
-    REQUIRE(app.model().resolve(unnamed) != nullptr);
-    REQUIRE(app.model().zone_name(*app.model().resolve(unnamed)).empty());
+    ASSERT_NE(app.model().resolve(unnamed), nullptr);
+    ASSERT_TRUE(app.model().zone_name(*app.model().resolve(unnamed)).empty());
     app.timeline().open_zone_menu(unnamed);
     for (int i = 0; i < 2; ++i) frame(app);
     const ImGuiContext& g = *ImGui::GetCurrentContext();
-    REQUIRE(g.OpenPopupStack.Size == 1);
+    ASSERT_EQ(g.OpenPopupStack.Size, 1);
     const ImGuiWindow* popup = g.OpenPopupStack[0].Window;
-    REQUIRE(popup != nullptr);
+    ASSERT_NE(popup, nullptr);
     // Find the item by moving the mouse down the menu until it is hovered, then click it.
     const ImGuiID item = ImHashStr("Find all with this name", 0, popup->ID);
     ImVec2 mouse(popup->Pos.x + popup->Size.x * 0.5f, popup->Pos.y + 1);
@@ -677,19 +686,20 @@ TEST_CASE("headless UI: the zone menu's Find all with this name lists the unname
         frame(app, &mouse);
         found = g.HoveredId == item;
     }
-    REQUIRE(found);
+    ASSERT_TRUE(found);
     mouse.y -= 2;
     frame(app, &mouse, 0, false);
     frame(app, &mouse, 0, true);
     for (int i = 0; i < 3; ++i) frame(app, &mouse);  // (the App takes the request at the next frame's start)
-    CHECK(g.OpenPopupStack.Size == 0);
+    EXPECT_EQ(g.OpenPopupStack.Size, 0);
     for (int i = 0; i < 400 && app.find_job().running(); ++i) frame(app, &mouse);
-    CHECK(app.find_job().by_name());
-    CHECK(app.find_job().query().empty());
-    CHECK(app.find_job().total_matches() == 2);
+    EXPECT_TRUE(app.find_job().by_name());
+    EXPECT_TRUE(app.find_job().query().empty());
+    EXPECT_EQ(app.find_job().total_matches(), 2);
 }
 
-TEST_CASE("headless UI: zoom animations end exactly on small targets at any time magnitude") {
+// headless UI: zoom animations end exactly on small targets at any time magnitude
+TEST(ViewerUi, HeadlessUIZoomAnimationsEndExactlyOnSmallTargetsAtAnyTimeMagnitude) {
     Headless h;
     AppOptions ao;
     ao.discovery = false;
@@ -707,17 +717,18 @@ TEST_CASE("headless UI: zoom animations end exactly on small targets at any time
                 frame(app);
                 ++frames;
             }
-            CAPTURE(base);
-            CAPTURE(span);
-            CHECK_FALSE(tl.animating());  // the viewer can go idle again
-            CHECK(frames < 300);          // converged on its own, not by the frame-count safety net
-            CHECK(tl.view_begin() == t0);
-            CHECK(std::llabs(tl.view_end() - (t0 + span)) <= 1);
+            SCOPED_TRACE(::testing::Message() << "base = " << base);
+            SCOPED_TRACE(::testing::Message() << "span = " << span);
+            EXPECT_FALSE(tl.animating());  // the viewer can go idle again
+            EXPECT_LT(frames, 300);        // converged on its own, not by the frame-count safety net
+            EXPECT_EQ(tl.view_begin(), t0);
+            EXPECT_LE(std::llabs(tl.view_end() - (t0 + span)), 1);
         }
     }
 }
 
-TEST_CASE("headless UI: fit all shows a timeline that spans the whole int64 range") {
+// headless UI: fit all shows a timeline that spans the whole int64 range
+TEST(ViewerUi, HeadlessUIFitAllShowsATimelineThatSpansTheWholeInt64Range) {
     Headless h;
     AppOptions ao;
     ao.discovery = false;
@@ -732,19 +743,20 @@ TEST_CASE("headless UI: fit all shows a timeline that spans the whole int64 rang
     frame(app);
     const TraceModel& m = app.model();
     Timeline& tl = app.timeline();
-    REQUIRE(m.timeline_first() <= m.timeline_last());
-    CHECK(tl.view_begin() <= m.timeline_first());
-    CHECK(tl.view_end() >= m.timeline_last());
-    CHECK(tl.stats().items > 0);
+    ASSERT_LE(m.timeline_first(), m.timeline_last());
+    EXPECT_LE(tl.view_begin(), m.timeline_first());
+    EXPECT_GE(tl.view_end(), m.timeline_last());
+    EXPECT_GT(tl.stats().items, 0);
     tl.fit_all(true);
     for (int i = 0; i < 700 && tl.animating(); ++i) frame(app);
-    CHECK_FALSE(tl.animating());
-    CHECK(tl.view_begin() <= m.timeline_first());
-    CHECK(tl.view_end() >= m.timeline_last());
-    CHECK(draw_data_finite());
+    EXPECT_FALSE(tl.animating());
+    EXPECT_LE(tl.view_begin(), m.timeline_first());
+    EXPECT_GE(tl.view_end(), m.timeline_last());
+    EXPECT_TRUE(draw_data_finite());
 }
 
-TEST_CASE("headless UI: an open zone at depth 65535 does not add 65536 rows") {
+// headless UI: an open zone at depth 65535 does not add 65536 rows
+TEST(ViewerUi, HeadlessUIAnOpenZoneAtDepth65535DoesNotAdd65536Rows) {
     Headless h;
     AppOptions ao;
     ao.discovery = false;
@@ -759,13 +771,14 @@ TEST_CASE("headless UI: an open zone at depth 65535 does not add 65536 rows") {
     for (int i = 0; i < 3; ++i) frame(app);
     Timeline& tl = app.timeline();
     const float lane_h = std::round(ImGui::GetFontSize() + 6);
-    CHECK(tl.content_height() > lane_h);
-    CHECK(tl.content_height() <= lane_h * float(app.model().options().max_depth + 8));
-    CHECK(tl.stats().rows_drawn < 100);
-    CHECK(tl.stats().items > 0);
+    EXPECT_GT(tl.content_height(), lane_h);
+    EXPECT_LE(tl.content_height(), lane_h * float(app.model().options().max_depth + 8));
+    EXPECT_LT(tl.stats().rows_drawn, 100);
+    EXPECT_GT(tl.stats().items, 0);
 }
 
-TEST_CASE("headless UI: counters with non-finite or extreme samples still plot") {
+// headless UI: counters with non-finite or extreme samples still plot
+TEST(ViewerUi, HeadlessUICountersWithNonFiniteOrExtremeSamplesStillPlot) {
     Headless h;
     AppOptions ao;
     ao.discovery = false;
@@ -786,17 +799,18 @@ TEST_CASE("headless UI: counters with non-finite or extreme samples still plot")
     r3_feed(app, b);
     for (int i = 0; i < 3; ++i) frame(app);
     const TraceModel& m = app.model();
-    REQUIRE(m.stream(0).counters().size() == 3);
+    ASSERT_EQ(m.stream(0).counters().size(), 3);
     for (const auto& c : m.stream(0).counters())
         if (m.str(c.name) == "nan_first") {
-            CHECK(c.min_value() == 0.0);
-            CHECK(c.max_value() == 99.0);
+            EXPECT_EQ(c.min_value(), 0.0);
+            EXPECT_EQ(c.max_value(), 99.0);
         }
-    CHECK(app.timeline().stats().items > 0);
-    CHECK(draw_data_finite());
+    EXPECT_GT(app.timeline().stats().items, 0);
+    EXPECT_TRUE(draw_data_finite());
 }
 
-TEST_CASE("headless UI: pinned counters sit in a band at the top, hidden ones are left out") {
+// headless UI: pinned counters sit in a band at the top, hidden ones are left out
+TEST(ViewerUi, HeadlessUIPinnedCountersSitInABandAtTheTopHiddenOnesAreLeftOut) {
     Headless h;
     AppOptions ao;
     ao.discovery = false;
@@ -812,59 +826,60 @@ TEST_CASE("headless UI: pinned counters sit in a band at the top, hidden ones ar
     r3_feed(app, b);
     for (int i = 0; i < 3; ++i) frame(app);
     Timeline& tl = app.timeline();
-    REQUIRE(app.model().stream(0).counters().size() == 3);
+    ASSERT_EQ(app.model().stream(0).counters().size(), 3);
     const float h0 = tl.content_height();
     const float counter_h = std::round(ImGui::GetFontSize() * 3.2f);
-    CHECK(tl.pinned_height() == 0);
+    EXPECT_EQ(tl.pinned_height(), 0);
     tl.set_counter_pinned("pinned_one", true);
     tl.set_counter_hidden("hidden_one", true);
     for (int i = 0; i < 2; ++i) frame(app);
     // Both leave the process's counters; the pinned one is drawn in the band.
-    CHECK(tl.pinned_height() > 0);
-    CHECK(tl.pinned_height() <= counter_h + Timeline::kBandEdge);
-    CHECK(tl.content_height() == doctest::Approx(h0 - 2 * counter_h));
-    CHECK(tl.stats().items > 0);
+    EXPECT_GT(tl.pinned_height(), 0);
+    EXPECT_LE(tl.pinned_height(), counter_h + Timeline::kBandEdge);
+    EXPECT_TRUE(svkt_test::approx_eq(tl.content_height(), h0 - 2 * counter_h));
+    EXPECT_GT(tl.stats().items, 0);
     // Pinning a hidden name shows it, hiding a pinned one unpins it.
     tl.set_counter_pinned("hidden_one", true);
-    CHECK(tl.counter_pinned("hidden_one"));
-    CHECK(!tl.counter_hidden("hidden_one"));
+    EXPECT_TRUE(tl.counter_pinned("hidden_one"));
+    EXPECT_FALSE(tl.counter_hidden("hidden_one"));
     tl.set_counter_hidden("pinned_one", true);
-    CHECK(!tl.counter_pinned("pinned_one"));
-    CHECK(tl.settings.pinned == std::vector<std::string>{"counter:hidden_one"});
+    EXPECT_FALSE(tl.counter_pinned("pinned_one"));
+    EXPECT_EQ(tl.settings.pinned, std::vector<std::string>{"counter:hidden_one"});
     for (int i = 0; i < 2; ++i) frame(app);
-    CHECK(tl.pinned_height() > 0);
-    CHECK(tl.content_height() == doctest::Approx(h0 - 2 * counter_h));
+    EXPECT_GT(tl.pinned_height(), 0);
+    EXPECT_TRUE(svkt_test::approx_eq(tl.content_height(), h0 - 2 * counter_h));
     // Nothing pinned in a shown process: no band.
     tl.set_counter_pinned("hidden_one", false);
     tl.set_counter_hidden("pinned_one", false);
     for (int i = 0; i < 2; ++i) frame(app);
-    CHECK(tl.pinned_height() == 0);
-    CHECK(tl.content_height() == doctest::Approx(h0));
-    CHECK(draw_data_finite());
+    EXPECT_EQ(tl.pinned_height(), 0);
+    EXPECT_TRUE(svkt_test::approx_eq(tl.content_height(), h0));
+    EXPECT_TRUE(draw_data_finite());
 
     // Right-click on one plot's label opens that plot's menu only (each row's menu has an ID of its own: they once
     // shared one per process, and a right-click opened all of them stacked in one popup).
     for (const char* n : {"pinned_one", "hidden_one", "plain"}) tl.set_counter_pinned(n, true);
     for (int i = 0; i < 2; ++i) frame(app);
-    REQUIRE(tl.pinned_height() > 0);
+    ASSERT_GT(tl.pinned_height(), 0);
     const ImVec2 mouse(tl.area_left() - 40, tl.tracks_view_top() - tl.pinned_height() + 8);  // first band row
     frame(app, &mouse);
     frame(app, &mouse, 1, false);
     frame(app, &mouse, 1, true);
     for (int i = 0; i < 2; ++i) frame(app, &mouse);
     const ImGuiContext& g = *ImGui::GetCurrentContext();
-    REQUIRE(g.OpenPopupStack.Size == 1);
+    ASSERT_EQ(g.OpenPopupStack.Size, 1);
     const ImGuiWindow* popup = g.OpenPopupStack[0].Window;
-    REQUIRE(popup != nullptr);
+    ASSERT_NE(popup, nullptr);
     // Title, Pin / Unpin, the four move entries and a note, Hide: well under 16 lines (three plots' items stacked
     // were ~3x that).
-    CHECK(popup->ContentSize.y < ImGui::GetFontSize() * 16);
+    EXPECT_LT(popup->ContentSize.y, ImGui::GetFontSize() * 16);
     key(app, ImGuiKey_Escape);
     frame(app);
-    CHECK(!ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel));
+    EXPECT_FALSE(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel));
 }
 
-TEST_CASE("headless UI: a counter pinned in one process or in all of them") {
+// headless UI: a counter pinned in one process or in all of them
+TEST(ViewerUi, HeadlessUIACounterPinnedInOneProcessOrInAllOfThem) {
     Headless h;
     AppOptions ao;
     ao.discovery = false;
@@ -881,7 +896,7 @@ TEST_CASE("headless UI: a counter pinned in one process or in all of them") {
     }
     for (int i = 0; i < 3; ++i) frame(app);
     Timeline& tl = app.timeline();
-    REQUIRE(app.model().streams().size() == 3);
+    ASSERT_EQ(app.model().streams().size(), 3);
     const float h0 = tl.content_height();
     const float counter_h = std::round(ImGui::GetFontSize() * 3.2f);
     auto settle = [&] {
@@ -899,61 +914,62 @@ TEST_CASE("headless UI: a counter pinned in one process or in all of them") {
     // In one process: only its plot moves to the band; nothing is kept for the next start.
     tl.set_counter_pinned_in(0, "load", true);
     settle();
-    CHECK(pinned_in({true, false, false}));
-    CHECK(tl.settings.pinned.empty());
-    CHECK(tl.pinned_height() > 0);
-    CHECK(tl.content_height() == doctest::Approx(h0 - counter_h));
+    EXPECT_TRUE(pinned_in({true, false, false}));
+    EXPECT_TRUE(tl.settings.pinned.empty());
+    EXPECT_GT(tl.pinned_height(), 0);
+    EXPECT_TRUE(svkt_test::approx_eq(tl.content_height(), h0 - counter_h));
     const float band1 = tl.pinned_height();
 
     // In all processes: replaces the one-process pin, and is kept.
     tl.set_counter_pinned("load", true);
     settle();
-    CHECK(pinned_in({true, true, true}));
-    CHECK(tl.settings.pinned == std::vector<std::string>{"counter:load"});
-    CHECK(tl.pinned_height() > band1);
-    CHECK(tl.content_height() == doctest::Approx(h0 - 3 * counter_h));
+    EXPECT_TRUE(pinned_in({true, true, true}));
+    EXPECT_EQ(tl.settings.pinned, std::vector<std::string>{"counter:load"});
+    EXPECT_GT(tl.pinned_height(), band1);
+    EXPECT_TRUE(svkt_test::approx_eq(tl.content_height(), h0 - 3 * counter_h));
 
     // Unpinned in one process: the others stay pinned, each on its own.
     tl.set_counter_pinned_in(1, "load", false);
     settle();
-    CHECK(pinned_in({true, false, true}));
-    CHECK(tl.settings.pinned.empty());
-    CHECK(tl.content_height() == doctest::Approx(h0 - 2 * counter_h));
+    EXPECT_TRUE(pinned_in({true, false, true}));
+    EXPECT_TRUE(tl.settings.pinned.empty());
+    EXPECT_TRUE(svkt_test::approx_eq(tl.content_height(), h0 - 2 * counter_h));
 
     // Kept pinned in one process only.
     tl.set_counter_pinned("load", true);
     tl.set_counter_pinned_in(2, "load", true);
     settle();
-    CHECK(pinned_in({false, false, true}));
-    CHECK(tl.settings.pinned.empty());
-    CHECK(tl.content_height() == doctest::Approx(h0 - counter_h));
-    CHECK(tl.pinned_height() == doctest::Approx(band1));
+    EXPECT_TRUE(pinned_in({false, false, true}));
+    EXPECT_TRUE(tl.settings.pinned.empty());
+    EXPECT_TRUE(svkt_test::approx_eq(tl.content_height(), h0 - counter_h));
+    EXPECT_TRUE(svkt_test::approx_eq(tl.pinned_height(), band1));
 
     // A hidden name has no pins left, and pinning it in one process shows it again.
     tl.set_counter_pinned_in(0, "queue", true);
     tl.set_counter_hidden("load", true);
     settle();
-    CHECK(pinned_in({false, false, false}));
-    CHECK(tl.counter_pinned_in(0, "queue"));
-    CHECK(tl.content_height() == doctest::Approx(h0 - 4 * counter_h));
+    EXPECT_TRUE(pinned_in({false, false, false}));
+    EXPECT_TRUE(tl.counter_pinned_in(0, "queue"));
+    EXPECT_TRUE(svkt_test::approx_eq(tl.content_height(), h0 - 4 * counter_h));
     tl.set_counter_pinned_in(1, "load", true);
     settle();
-    CHECK(!tl.counter_hidden("load"));
-    CHECK(pinned_in({false, true, false}));
-    CHECK(tl.content_height() == doctest::Approx(h0 - 2 * counter_h));
+    EXPECT_FALSE(tl.counter_hidden("load"));
+    EXPECT_TRUE(pinned_in({false, true, false}));
+    EXPECT_TRUE(svkt_test::approx_eq(tl.content_height(), h0 - 2 * counter_h));
 
     // Unpinned in all processes: also its one-process pins.
     tl.set_counter_pinned("load", false);
     tl.set_counter_pinned("queue", false);
     settle();
-    CHECK(pinned_in({false, false, false}));
-    CHECK(!tl.counter_pinned_in(0, "queue"));
-    CHECK(tl.pinned_height() == 0);
-    CHECK(tl.content_height() == doctest::Approx(h0));
-    CHECK(draw_data_finite());
+    EXPECT_TRUE(pinned_in({false, false, false}));
+    EXPECT_FALSE(tl.counter_pinned_in(0, "queue"));
+    EXPECT_EQ(tl.pinned_height(), 0);
+    EXPECT_TRUE(svkt_test::approx_eq(tl.content_height(), h0));
+    EXPECT_TRUE(draw_data_finite());
 }
 
-TEST_CASE("headless UI: threads and fiber groups pinned to the band, in the order the user sorts them") {
+// headless UI: threads and fiber groups pinned to the band, in the order the user sorts them
+TEST(ViewerUi, HeadlessUIThreadsAndFiberGroupsPinnedToTheBandInTheOrderTheUserSortsThem) {
     Headless h;
     AppOptions ao;
     ao.discovery = false;
@@ -990,9 +1006,9 @@ TEST_CASE("headless UI: threads and fiber groups pinned to the band, in the orde
     settle();
     auto ref_on = [&](uint64_t id, int64_t t) {
         const Track* tr = m.find_track(0, id);
-        REQUIRE(tr);
+        SVKT_THROW_ON_FAILURE(EXPECT_TRUE(tr));
         const ZoneRef r = m.zone_at(tr->index, t, 0);
-        REQUIRE(r.valid());
+        SVKT_THROW_ON_FAILURE(EXPECT_TRUE(r.valid()));
         return r;
     };
     const ZoneRef zio = ref_on(5, 200), zw2 = ref_on(2, 1500), zw3 = ref_on(3, 1500), zw4 = ref_on(4, 1500),
@@ -1006,8 +1022,8 @@ TEST_CASE("headless UI: threads and fiber groups pinned to the band, in the orde
         return p.y >= tl.tracks_view_top() - tl.pinned_height() ? 2 : 0;
     };
     const float h0 = tl.content_height();
-    for (const ZoneRef& r : {zio, zw2, zw3, zup}) CHECK(where(r) == 1);
-    CHECK(tl.pinned_height() == 0);
+    for (const ZoneRef& r : {zio, zw2, zw3, zup}) EXPECT_EQ(where(r), 1);
+    EXPECT_EQ(tl.pinned_height(), 0);
 
     // A thread by its name and a fiber group, in all processes: both leave their process for the band, in pin
     // order, and are kept for the next start.
@@ -1015,40 +1031,40 @@ TEST_CASE("headless UI: threads and fiber groups pinned to the band, in the orde
     tl.set_fibers_pinned("upload", true);
     settle();
     float y_io = 0, y_up = 0;
-    CHECK(where(zio, &y_io) == 2);
-    CHECK(where(zup, &y_up) == 2);
-    CHECK(y_io < y_up);
-    CHECK(where(zw2) == 1);
-    CHECK(tl.content_height() < h0);
-    CHECK(tl.settings.pinned == std::vector<std::string>{"thread:io", "fibers:upload"});
-    CHECK(tl.track_in_band(zio.track));
-    CHECK(tl.track_in_band(zup.track));
-    CHECK(!tl.track_in_band(zw2.track));
+    EXPECT_EQ(where(zio, &y_io), 2);
+    EXPECT_EQ(where(zup, &y_up), 2);
+    EXPECT_LT(y_io, y_up);
+    EXPECT_EQ(where(zw2), 1);
+    EXPECT_LT(tl.content_height(), h0);
+    EXPECT_EQ(tl.settings.pinned, (std::vector<std::string>{"thread:io", "fibers:upload"}));
+    EXPECT_TRUE(tl.track_in_band(zio.track));
+    EXPECT_TRUE(tl.track_in_band(zup.track));
+    EXPECT_FALSE(tl.track_in_band(zw2.track));
     // The flow from the band (io) to the scrolled rows (worker): both ends drawn where their zones are.
     tl.select(zio, false);
     settle();
     const auto anchors = tl.flow_anchors(F);
-    REQUIRE(anchors.size() == 2);
-    CHECK(anchors[0].pos.y == doctest::Approx(y_io));
-    CHECK(anchors[1].pos.y >= tl.tracks_view_top());
+    ASSERT_EQ(anchors.size(), 2);
+    EXPECT_TRUE(svkt_test::approx_eq(anchors[0].pos.y, y_io));
+    EXPECT_GE(anchors[1].pos.y, tl.tracks_view_top());
     tl.clear_selection();
     // A zone in the band takes the mouse there.
     {
         ImVec2 p;
-        REQUIRE(tl.screen_pos_of(zio, p));
+        ASSERT_TRUE(tl.screen_pos_of(zio, p));
         frame(app, &p);
         frame(app, &p);
-        CHECK(tl.hover().kind == Hover::Kind::Zone);
-        CHECK(tl.hover().ref == zio);
+        EXPECT_EQ(tl.hover().kind, Hover::Kind::Zone);
+        EXPECT_EQ(tl.hover().ref, zio);
     }
 
     // Sorted: the fiber group to the top (with all it stands for); the order is kept.
     tl.move_pin(1, 0);
     settle();
-    CHECK(where(zio, &y_io) == 2);
-    CHECK(where(zup, &y_up) == 2);
-    CHECK(y_up < y_io);
-    CHECK(tl.settings.pinned == std::vector<std::string>{"fibers:upload", "thread:io"});
+    EXPECT_EQ(where(zio, &y_io), 2);
+    EXPECT_EQ(where(zup, &y_up), 2);
+    EXPECT_LT(y_up, y_io);
+    EXPECT_EQ(tl.settings.pinned, (std::vector<std::string>{"fibers:upload", "thread:io"}));
 
     // Dragging a label in the band onto another moves its pin there: io's header (now second) onto the group's
     // header (first).
@@ -1065,87 +1081,87 @@ TEST_CASE("headless UI: threads and fiber groups pinned to the band, in the orde
         }
         frame(app, &to, 0, true);
         settle();
-        CHECK(tl.settings.pinned == std::vector<std::string>{"thread:io", "fibers:upload"});
+        EXPECT_EQ(tl.settings.pinned, (std::vector<std::string>{"thread:io", "fibers:upload"}));
     }
 
     // One thread, then its name: the name's pin replaces the thread's, in its place; keeping one thread of the
     // name, and unpinning one, go back to pins of single threads (not kept).
     tl.set_thread_pinned(zw2.track, true);
     settle();
-    CHECK(where(zw2) == 2);
-    CHECK(where(zw3) == 1);
-    CHECK(tl.pins().size() == 3);
-    CHECK(tl.settings.pinned == std::vector<std::string>{"thread:io", "fibers:upload"});
+    EXPECT_EQ(where(zw2), 2);
+    EXPECT_EQ(where(zw3), 1);
+    EXPECT_EQ(tl.pins().size(), 3);
+    EXPECT_EQ(tl.settings.pinned, (std::vector<std::string>{"thread:io", "fibers:upload"}));
     tl.move_pin(2, 0);
     tl.set_thread_name_pinned("worker", true);
     settle();
-    CHECK(where(zw2) == 2);
-    CHECK(where(zw3) == 2);
-    CHECK(tl.settings.pinned == std::vector<std::string>{"thread:worker", "thread:io", "fibers:upload"});
+    EXPECT_EQ(where(zw2), 2);
+    EXPECT_EQ(where(zw3), 2);
+    EXPECT_EQ(tl.settings.pinned, (std::vector<std::string>{"thread:worker", "thread:io", "fibers:upload"}));
     tl.set_thread_pinned(zw3.track, false);
     settle();
-    CHECK(where(zw2) == 2);
-    CHECK(where(zw3) == 1);
-    CHECK(tl.thread_pinned(zw2.track));
-    CHECK(!tl.thread_pinned(zw3.track));
-    CHECK(tl.settings.pinned == std::vector<std::string>{"thread:io", "fibers:upload"});
-    REQUIRE(tl.pins().size() == 4);  // worker 2, worker 4, io, upload
-    CHECK(tl.pins()[0].track == zw2.track);
-    CHECK(tl.pins()[1].track == zw4.track);
-    CHECK(where(zw4) == 2);
+    EXPECT_EQ(where(zw2), 2);
+    EXPECT_EQ(where(zw3), 1);
+    EXPECT_TRUE(tl.thread_pinned(zw2.track));
+    EXPECT_FALSE(tl.thread_pinned(zw3.track));
+    EXPECT_EQ(tl.settings.pinned, (std::vector<std::string>{"thread:io", "fibers:upload"}));
+    ASSERT_EQ(tl.pins().size(), 4);  // worker 2, worker 4, io, upload
+    EXPECT_EQ(tl.pins()[0].track, zw2.track);
+    EXPECT_EQ(tl.pins()[1].track, zw4.track);
+    EXPECT_EQ(where(zw4), 2);
     tl.set_thread_pinned(zw4.track, false);
     settle();
-    CHECK(where(zw4) == 1);
-    REQUIRE(tl.pins().size() == 3);
-    CHECK(tl.pins()[0].track == zw2.track);
+    EXPECT_EQ(where(zw4), 1);
+    ASSERT_EQ(tl.pins().size(), 3);
+    EXPECT_EQ(tl.pins()[0].track, zw2.track);
     // Keeping one thread of a pinned name: only it stays, in the name's place.
     tl.set_thread_name_pinned("worker", true);
     tl.set_thread_pinned(zw4.track, true);
     settle();
-    CHECK(where(zw2) == 1);
-    CHECK(where(zw4) == 2);
-    REQUIRE(tl.pins().size() == 3);
-    CHECK(tl.pins()[0].track == zw4.track);
+    EXPECT_EQ(where(zw2), 1);
+    EXPECT_EQ(where(zw4), 2);
+    ASSERT_EQ(tl.pins().size(), 3);
+    EXPECT_EQ(tl.pins()[0].track, zw4.track);
     tl.set_thread_pinned(zw4.track, false);
     tl.set_thread_pinned(zw2.track, true);
     tl.move_pin(2, 0);
     settle();
-    REQUIRE(tl.pins().size() == 3);
-    CHECK(tl.pins()[0].track == zw2.track);
+    ASSERT_EQ(tl.pins().size(), 3);
+    EXPECT_EQ(tl.pins()[0].track, zw2.track);
 
     // Counter plots share the band and its order.
     tl.set_counter_pinned("load", true);
     tl.move_pin(3, 0);
     settle();
-    CHECK(tl.settings.pinned == std::vector<std::string>{"counter:load", "thread:io", "fibers:upload"});
+    EXPECT_EQ(tl.settings.pinned, (std::vector<std::string>{"counter:load", "thread:io", "fibers:upload"}));
     float y_w2 = 0;
-    CHECK(where(zw2, &y_w2) == 2);
-    CHECK(where(zio, &y_io) == 2);
-    CHECK(y_w2 < y_io);
+    EXPECT_EQ(where(zw2, &y_w2), 2);
+    EXPECT_EQ(where(zio, &y_io), 2);
+    EXPECT_LT(y_w2, y_io);
 
     // A hidden name stays hidden (pinned or not); pinning it again shows it.
     tl.set_name_hidden(false, "io", true);
     settle();
-    CHECK(where(zio) == -1);
+    EXPECT_EQ(where(zio), -1);
     tl.set_thread_name_pinned("io", true);
-    CHECK(!tl.name_hidden(false, "io"));
+    EXPECT_FALSE(tl.name_hidden(false, "io"));
     settle();
-    CHECK(where(zio) == 2);
+    EXPECT_EQ(where(zio), 2);
 
     // Right-click on a thread's label in the band: its menu only (with the move entries).
     {
         float y = 0;
-        REQUIRE(where(zw2, &y) == 2);
+        ASSERT_EQ(where(zw2, &y), 2);
         const ImVec2 mouse(tl.area_left() - 40, y - ImGui::GetFontSize() * 0.5f - 8);
         frame(app, &mouse);
         frame(app, &mouse, 1, false);
         frame(app, &mouse, 1, true);
         for (int i = 0; i < 2; ++i) frame(app, &mouse);
         const ImGuiContext& g = *ImGui::GetCurrentContext();
-        REQUIRE(g.OpenPopupStack.Size == 1);
+        ASSERT_EQ(g.OpenPopupStack.Size, 1);
         const ImGuiWindow* popup = g.OpenPopupStack[0].Window;
-        REQUIRE(popup != nullptr);
-        CHECK(popup->ContentSize.y < ImGui::GetFontSize() * 20);
+        ASSERT_NE(popup, nullptr);
+        EXPECT_LT(popup->ContentSize.y, ImGui::GetFontSize() * 20);
         key(app, ImGuiKey_Escape);
         frame(app);
     }
@@ -1159,22 +1175,22 @@ TEST_CASE("headless UI: threads and fiber groups pinned to the band, in the orde
             io.DisplaySize = ImVec2(full.x, hgt);
             settle();
         }
-        REQUIRE(tl.pinned_height() > 0);
-        REQUIRE(tl.pinned_left_out() > 0);
-        REQUIRE(tl.pinned_content_height() > tl.pinned_height());
+        ASSERT_GT(tl.pinned_height(), 0);
+        ASSERT_GT(tl.pinned_left_out(), 0);
+        ASSERT_GT(tl.pinned_content_height(), tl.pinned_height());
         // The band scrolls on its own: the wheel over its labels.
-        CHECK(tl.pinned_scroll() == 0);
+        EXPECT_EQ(tl.pinned_scroll(), 0);
         {
             const ImVec2 over(tl.area_left() - 60, tl.tracks_view_top() - tl.pinned_height() + 10);
             frame(app, &over);
             io.AddMouseWheelEvent(0, -1);
             frame(app, &over);
             settle();
-            CHECK(tl.pinned_scroll() > 0);
+            EXPECT_GT(tl.pinned_scroll(), 0);
             io.AddMouseWheelEvent(0, 5);
             frame(app, &over);
             settle();
-            CHECK(tl.pinned_scroll() == 0);
+            EXPECT_EQ(tl.pinned_scroll(), 0);
         }
         // Or with its scrollbar, beside the band in the scrollbar column right of the tracks (the rows' scrollbar
         // starts below the band): the wheel over it, and dragging it.
@@ -1186,11 +1202,11 @@ TEST_CASE("headless UI: threads and fiber groups pinned to the band, in the orde
             io.AddMouseWheelEvent(0, -1);
             frame(app, &over);
             settle();
-            CHECK(tl.pinned_scroll() > 0);
+            EXPECT_GT(tl.pinned_scroll(), 0);
             io.AddMouseWheelEvent(0, 5);
             frame(app, &over);
             settle();
-            CHECK(tl.pinned_scroll() == 0);
+            EXPECT_EQ(tl.pinned_scroll(), 0);
             // Pressed near its top (on the thumb) and dragged to the band's bottom: the band is scrolled to its end.
             const ImVec2 grab(bar_x, band_top + 5);
             frame(app, &grab);
@@ -1203,13 +1219,13 @@ TEST_CASE("headless UI: threads and fiber groups pinned to the band, in the orde
             frame(app, &end, 0, true);
             settle();
             const float range = tl.pinned_content_height() - (tl.pinned_height() - Timeline::kBandEdge);
-            CHECK(tl.pinned_scroll() > range - 1);  // (the scrollbar keeps whole pixels)
-            CHECK(tl.pinned_scroll() <= range);
+            EXPECT_GT(tl.pinned_scroll(), range - 1);  // (the scrollbar keeps whole pixels)
+            EXPECT_LE(tl.pinned_scroll(), range);
             frame(app, &over);
             io.AddMouseWheelEvent(0, 100);
             frame(app, &over);
             settle();
-            CHECK(tl.pinned_scroll() == 0);
+            EXPECT_EQ(tl.pinned_scroll(), 0);
         }
         // Its bottom edge is a splitter: dragged down, the band gets higher (kept as a share of the height);
         // double-clicked, back to the default.
@@ -1225,8 +1241,8 @@ TEST_CASE("headless UI: threads and fiber groups pinned to the band, in the orde
             const ImVec2 end(edge.x, edge.y + 40);
             frame(app, &end, 0, true);
             settle();
-            CHECK(tl.pinned_height() > h1 + 30);
-            CHECK(tl.settings.pinned_band_share > Timeline::kDefaultBandShare);
+            EXPECT_GT(tl.pinned_height(), h1 + 30);
+            EXPECT_GT(tl.settings.pinned_band_share, Timeline::kDefaultBandShare);
             const ImVec2 edge2(edge.x, tl.tracks_view_top() - Timeline::kBandEdge * 0.5f);
             frame(app, &edge2);
             for (int k = 0; k < 2; ++k) {
@@ -1234,8 +1250,8 @@ TEST_CASE("headless UI: threads and fiber groups pinned to the band, in the orde
                 frame(app, &edge2, 0, true);
             }
             settle();
-            CHECK(tl.settings.pinned_band_share == Timeline::kDefaultBandShare);
-            CHECK(tl.pinned_height() == doctest::Approx(h1));
+            EXPECT_EQ(tl.settings.pinned_band_share, Timeline::kDefaultBandShare);
+            EXPECT_TRUE(svkt_test::approx_eq(tl.pinned_height(), h1));
         }
         const ImVec2 badge(tl.area_left() - 10, tl.tracks_view_top() - Timeline::kBandEdge - 4);
         frame(app, &badge);
@@ -1243,15 +1259,15 @@ TEST_CASE("headless UI: threads and fiber groups pinned to the band, in the orde
         frame(app, &badge, 0, true);
         for (int i = 0; i < 2; ++i) frame(app, &badge);
         const ImGuiContext& g = *ImGui::GetCurrentContext();
-        REQUIRE(g.OpenPopupStack.Size == 1);
+        ASSERT_EQ(g.OpenPopupStack.Size, 1);
         const ImGuiWindow* list = g.OpenPopupStack[0].Window;
-        REQUIRE(list != nullptr);
-        CHECK(list->ContentSize.y > ImGui::GetFontSize() * float(tl.pins().size() + 2));  // a row per pin
+        ASSERT_NE(list, nullptr);
+        EXPECT_GT(list->ContentSize.y, ImGui::GetFontSize() * float(tl.pins().size() + 2));  // a row per pin
         key(app, ImGuiKey_Escape);
         frame(app);
         io.DisplaySize = full;
         settle();
-        CHECK(tl.pinned_left_out() == 0);
+        EXPECT_EQ(tl.pinned_left_out(), 0);
     }
 
     // Preferences loaded from outside: the pins in all processes follow settings.pinned; pins in one process
@@ -1259,14 +1275,14 @@ TEST_CASE("headless UI: threads and fiber groups pinned to the band, in the orde
     tl.settings.pinned = {"fibers:upload", "thread:main"};
     settle();
     const ZoneRef zmain = ref_on(1, 1000);
-    CHECK(where(zmain) == 2);
-    CHECK(where(zio) == 1);
-    CHECK(where(zup) == 2);
+    EXPECT_EQ(where(zmain), 2);
+    EXPECT_EQ(where(zio), 1);
+    EXPECT_EQ(where(zup), 2);
     // (Before: load, worker 2, io, upload; the first and third were in all processes.)
-    REQUIRE(tl.pins().size() == 3);
-    CHECK(tl.pins()[0].name == "upload");
-    CHECK(tl.pins()[1].track == zw2.track);
-    CHECK(tl.pins()[2].name == "main");
+    ASSERT_EQ(tl.pins().size(), 3);
+    EXPECT_EQ(tl.pins()[0].name, "upload");
+    EXPECT_EQ(tl.pins()[1].track, zw2.track);
+    EXPECT_EQ(tl.pins()[2].name, "main");
 
     // Unpinned: everything back in its process, no band.
     tl.set_fibers_pinned("upload", false);
@@ -1274,14 +1290,15 @@ TEST_CASE("headless UI: threads and fiber groups pinned to the band, in the orde
     tl.set_thread_pinned(zw2.track, false);
     tl.set_counter_pinned("load", false);
     settle();
-    CHECK(tl.pins().empty());
-    CHECK(tl.pinned_height() == 0);
-    CHECK(tl.content_height() == doctest::Approx(h0));
-    for (const ZoneRef& r : {zio, zw2, zw3, zup, zmain}) CHECK(where(r) == 1);
-    CHECK(draw_data_finite());
+    EXPECT_TRUE(tl.pins().empty());
+    EXPECT_EQ(tl.pinned_height(), 0);
+    EXPECT_TRUE(svkt_test::approx_eq(tl.content_height(), h0));
+    for (const ZoneRef& r : {zio, zw2, zw3, zup, zmain}) EXPECT_EQ(where(r), 1);
+    EXPECT_TRUE(draw_data_finite());
 }
 
-TEST_CASE("headless UI: a band row cut off at the band's bottom does not take the mouse from the rows below it") {
+// headless UI: a band row cut off at the band's bottom does not take the mouse from the rows below it
+TEST(ViewerUi, HeadlessUIABandRowCutOffAtTheBandsBottomDoesNotTakeTheMouseFromTheRowsBelowIt) {
     Headless h;
     AppOptions ao;
     ao.discovery = false;
@@ -1305,33 +1322,34 @@ TEST_CASE("headless UI: a band row cut off at the band's bottom does not take th
     for (int i = 0; i < 3; ++i) frame(app);
     const ZoneRef zmain = m.zone_at(m.find_track(0, 1)->index, 5000, 0);
     const ZoneRef zdeep = m.zone_at(m.find_track(0, 0x200)->index, 5000, 0);
-    REQUIRE(zmain.valid());
-    REQUIRE(zdeep.valid());
-    REQUIRE(tl.pinned_height() > 0);
-    REQUIRE(tl.pinned_content_height() > tl.pinned_height() + 100);  // the band is cut off
+    ASSERT_TRUE(zmain.valid());
+    ASSERT_TRUE(zdeep.valid());
+    ASSERT_GT(tl.pinned_height(), 0);
+    ASSERT_GT(tl.pinned_content_height(), tl.pinned_height() + 100);  // the band is cut off
     ImVec2 pm, pd;
-    REQUIRE(tl.screen_pos_of(zmain, pm));
-    REQUIRE(pm.y > tl.tracks_view_top() + 8);  // in the scrolled rows, below the band's edge
+    ASSERT_TRUE(tl.screen_pos_of(zmain, pm));
+    ASSERT_GT(pm.y, tl.tracks_view_top() + 8);  // in the scrolled rows, below the band's edge
     const float band_top = tl.tracks_view_top() - tl.pinned_height();
-    REQUIRE(pm.y < band_top + tl.pinned_content_height() - 100);  // under the deep row's hidden lanes
+    ASSERT_LT(pm.y, band_top + tl.pinned_content_height() - 100);  // under the deep row's hidden lanes
     frame(app, &pm);
     frame(app, &pm);
-    CHECK(tl.hover().kind == Hover::Kind::Zone);
-    CHECK(tl.hover().ref == zmain);
+    EXPECT_EQ(tl.hover().kind, Hover::Kind::Zone);
+    EXPECT_EQ(tl.hover().ref, zmain);
     frame(app, &pm, 0, false);
     frame(app, &pm, 0, true);
     frame(app, &pm);
-    CHECK(tl.selected() == zmain);
+    EXPECT_EQ(tl.selected(), zmain);
     // Over the band, its zones still take the mouse.
-    REQUIRE(tl.screen_pos_of(zdeep, pd));
-    REQUIRE(pd.y < tl.tracks_view_top() - Timeline::kBandEdge);
+    ASSERT_TRUE(tl.screen_pos_of(zdeep, pd));
+    ASSERT_LT(pd.y, tl.tracks_view_top() - Timeline::kBandEdge);
     frame(app, &pd);
     frame(app, &pd);
-    CHECK(tl.hover().kind == Hover::Kind::Zone);
-    CHECK(tl.hover().ref == zdeep);
+    EXPECT_EQ(tl.hover().kind, Hover::Kind::Zone);
+    EXPECT_EQ(tl.hover().ref, zdeep);
 }
 
-TEST_CASE("headless UI: a thread renamed after it was pinned keeps its pin, under its new name") {
+// headless UI: a thread renamed after it was pinned keeps its pin, under its new name
+TEST(ViewerUi, HeadlessUIAThreadRenamedAfterItWasPinnedKeepsItsPinUnderItsNewName) {
     Headless h;
     AppOptions ao;
     ao.discovery = false;
@@ -1350,41 +1368,42 @@ TEST_CASE("headless UI: a thread renamed after it was pinned keeps its pin, unde
     b.end_events();
     feed(b);
     const Track* tw = m.find_track(0, 2);
-    REQUIRE(tw);
+    ASSERT_TRUE(tw);
     const uint32_t w = tw->index;
     tl.set_thread_pinned(w, true);
     for (int i = 0; i < 3; ++i) frame(app);
-    CHECK(tl.track_in_band(w));
+    EXPECT_TRUE(tl.track_in_band(w));
     // set_thread_name: the producer sends the track again under its new name.
     Builder c;
     c.track(2, P::TrackKind::Thread, "renamed", 2);
     feed(c);
-    REQUIRE(m.track(w).name == "renamed");
-    CHECK(tl.track_in_band(w));
-    CHECK(tl.thread_pinned(w));
-    REQUIRE(tl.pins().size() == 1);
-    CHECK(tl.pins()[0].name == "renamed");
+    ASSERT_EQ(m.track(w).name, "renamed");
+    EXPECT_TRUE(tl.track_in_band(w));
+    EXPECT_TRUE(tl.thread_pinned(w));
+    ASSERT_EQ(tl.pins().size(), 1);
+    EXPECT_EQ(tl.pins()[0].name, "renamed");
     // Unpinned from its label menu (set_thread_pinned): the pin goes.
     tl.set_thread_pinned(w, false);
     for (int i = 0; i < 3; ++i) frame(app);
-    CHECK(tl.pins().empty());
-    CHECK_FALSE(tl.thread_pinned(w));
-    CHECK_FALSE(tl.track_in_band(w));
+    EXPECT_TRUE(tl.pins().empty());
+    EXPECT_FALSE(tl.thread_pinned(w));
+    EXPECT_FALSE(tl.track_in_band(w));
     // Pinned again, then renamed to a name pinned in all processes: the name's pin stands for it (shown once).
     tl.set_thread_pinned(w, true);
     tl.set_thread_name_pinned("other", true);
     for (int i = 0; i < 3; ++i) frame(app);
-    REQUIRE(tl.pins().size() == 2);
+    ASSERT_EQ(tl.pins().size(), 2);
     Builder d;
     d.track(2, P::TrackKind::Thread, "other", 2);
     feed(d);
-    REQUIRE(tl.pins().size() == 1);
-    CHECK(tl.pins()[0].stream == kNone);
-    CHECK(tl.thread_pinned(w));
-    CHECK(tl.track_in_band(w));
+    ASSERT_EQ(tl.pins().size(), 1);
+    EXPECT_EQ(tl.pins()[0].stream, kNone);
+    EXPECT_TRUE(tl.thread_pinned(w));
+    EXPECT_TRUE(tl.track_in_band(w));
 }
 
-TEST_CASE("headless UI: an arranged fiber whose slot is reused for another fiber leaves the arrangement") {
+// headless UI: an arranged fiber whose slot is reused for another fiber leaves the arrangement
+TEST(ViewerUi, HeadlessUIAnArrangedFiberWhoseSlotIsReusedForAnotherFiberLeavesTheArrangement) {
     Headless h;
     AppOptions ao;
     ao.discovery = false;
@@ -1413,41 +1432,42 @@ TEST_CASE("headless UI: an arranged fiber whose slot is reused for another fiber
     b.track_end(0x100, 3500);
     feed(b);
     const ZoneRef z2 = m.zone_at(m.find_track(0, 2)->index, 1500, 0);
-    REQUIRE(z2.valid());
-    REQUIRE(m.find_track(0, 0x100));
+    ASSERT_TRUE(z2.valid());
+    ASSERT_TRUE(m.find_track(0, 0x100));
     const uint32_t slot = m.find_track(0, 0x100)->index;
     tl.select(z2, false);
     tl.arrange_related();
     settle();
-    REQUIRE(tl.arranged_tracks() == std::vector<uint32_t>{z2.track, slot});
+    ASSERT_EQ(tl.arranged_tracks(), (std::vector<uint32_t>{z2.track, slot}));
     // The fiber's data is evicted, it retires, and a new unrelated fiber gets its slot.
     m.evict_to(0);
     settle();
-    REQUIRE(m.track(slot).retired());
+    ASSERT_TRUE(m.track(slot).retired());
     Builder c;
     c.track(0x200, P::TrackKind::Fiber, "other", 0, 1, 5000);
     c.begin_events(0x200);
     c.zone(1, 0, 1, 0, 5000, 6000);
     c.end_events();
     feed(c);
-    REQUIRE(m.find_track(0, 0x200));
-    REQUIRE(m.find_track(0, 0x200)->index == slot);
+    ASSERT_TRUE(m.find_track(0, 0x200));
+    ASSERT_EQ(m.find_track(0, 0x200)->index, slot);
     settle();
-    CHECK(tl.arranged_tracks() == std::vector<uint32_t>{z2.track});
+    EXPECT_EQ(tl.arranged_tracks(), std::vector<uint32_t>{z2.track});
     const ZoneRef zo = m.zone_at(slot, 5500, 0);
-    REQUIRE(zo.valid());
+    ASSERT_TRUE(zo.valid());
     ImVec2 p;
     // Only the arranged tracks: the new fiber is not among them; otherwise in its own group.
     tl.set_arrange_focus(true);
     settle();
-    CHECK_FALSE(tl.screen_pos_of(zo, p));
+    EXPECT_FALSE(tl.screen_pos_of(zo, p));
     tl.set_arrange_focus(false);
     tl.fit_all(false);
     settle();
-    CHECK(tl.screen_pos_of(zo, p));
+    EXPECT_TRUE(tl.screen_pos_of(zo, p));
 }
 
-TEST_CASE("headless UI: going to a problem on a fiber that is not laid out does not re-pack the fibers per frame") {
+// headless UI: going to a problem on a fiber that is not laid out does not re-pack the fibers per frame
+TEST(ViewerUi, HeadlessUIGoingToAProblemOnAFiberThatIsNotLaidOutDoesNotRePackTheFibersPerFrame) {
     Headless h;
     AppOptions ao;
     ao.discovery = false;
@@ -1474,19 +1494,20 @@ TEST_CASE("headless UI: going to a problem on a fiber that is not laid out does 
     // The view far before the message: going there animates.
     tl.set_view(m.stream(0).to_timeline(0), 1.0);
     frame(app);
-    REQUIRE(tl.goto_problem(true));
-    REQUIRE(tl.current_problem().kind == ItemKind::Message);
+    ASSERT_TRUE(tl.goto_problem(true));
+    ASSERT_EQ(tl.current_problem().kind, ItemKind::Message);
     // (frame_throttled: frame() asks for a re-pack every frame.)
     const uint64_t packs0 = tl.fiber_packs();
     int frames = 0;
     for (; frames < 600 && tl.animating(); ++frames) frame_throttled(app);
-    CAPTURE(frames);
-    CHECK_FALSE(tl.animating());
-    CHECK(frames >= 3);
-    CHECK(tl.fiber_packs() - packs0 <= 2);
+    SCOPED_TRACE(::testing::Message() << "frames = " << frames);
+    EXPECT_FALSE(tl.animating());
+    EXPECT_GE(frames, 3);
+    EXPECT_LE(tl.fiber_packs() - packs0, 2);
 }
 
-TEST_CASE("headless UI: ruler readouts wider than a narrow timeline area") {
+// headless UI: ruler readouts wider than a narrow timeline area
+TEST(ViewerUi, HeadlessUIRulerReadoutsWiderThanANarrowTimelineArea) {
     Headless h;
     AppOptions ao;
     ao.discovery = false;
@@ -1507,15 +1528,16 @@ TEST_CASE("headless UI: ruler readouts wider than a narrow timeline area") {
     tl.set_view(t, 0.002);
     tl.set_range(t - 123456789000ll, t + 98765432100ll);
     frame(app);
-    REQUIRE(tl.area_width() < 200);
+    ASSERT_LT(tl.area_width(), 200);
     const ImVec2 mp(tl.area_left() + tl.area_width() * 0.5f, tl.tracks_view_top() + 5);
     for (int i = 0; i < 3; ++i) frame(app, &mp);
-    CHECK(draw_data_finite());
+    EXPECT_TRUE(draw_data_finite());
     io.DisplaySize = full;
     frame(app);
 }
 
-TEST_CASE("headless UI: very long names render with bounded work") {
+// headless UI: very long names render with bounded work
+TEST(ViewerUi, HeadlessUIVeryLongNamesRenderWithBoundedWork) {
     Headless h;
     AppOptions ao;
     ao.discovery = false;
@@ -1543,15 +1565,16 @@ TEST_CASE("headless UI: very long names render with bounded work") {
     frame(app);
     tl.set_view(app.model().timeline_first(), 250000.0 / double(tl.area_width()));  // ~3 zones: room for labels
     for (int i = 0; i < 5; ++i) frame(app);
-    CHECK(tl.stats().labels > 0);
-    CHECK(app.timeline().track_label(app.model().find_track(0, 1)->index).size() <= Timeline::kMaxLabelBytes + 3);
-    CHECK(draw_data_finite());
+    EXPECT_GT(tl.stats().labels, 0);
+    EXPECT_LE(app.timeline().track_label(app.model().find_track(0, 1)->index).size(), Timeline::kMaxLabelBytes + 3);
+    EXPECT_TRUE(draw_data_finite());
 }
 
 // ---------------------------------------------------------------------------------------------------------------
 // Round 4 regressions
 // ---------------------------------------------------------------------------------------------------------------
-TEST_CASE("headless UI: drawn flow chains pick up zones that arrive later; overflow-row zones anchor in their row") {
+// headless UI: drawn flow chains pick up zones that arrive later; overflow-row zones anchor in their row
+TEST(ViewerUi, HeadlessUIDrawnFlowChainsPickUpZonesThatArriveLaterOverflowRowZonesAnchorInTheirRow) {
     Headless h;
     AppOptions ao;
     ao.discovery = false;
@@ -1571,9 +1594,9 @@ TEST_CASE("headless UI: drawn flow chains pick up zones that arrive later; overf
     tl.settings.all_flows_in_view = true;
     for (int i = 0; i < 3; ++i) frame(app);
     std::vector<Timeline::FlowAnchor> a = tl.flow_anchors(F);
-    REQUIRE(a.size() == 2);
-    CHECK(a[0].bound);
-    CHECK_FALSE(a[1].bound);  // cached while unbound
+    ASSERT_EQ(a.size(), 2);
+    EXPECT_TRUE(a[0].bound);
+    EXPECT_FALSE(a[1].bound);  // cached while unbound
 
     // The zone arrives (like the outer zone of a thread, recorded at its end: a later frame of a file load). After
     // that nothing changes that the cache keyed on before: no new flow points, same offsets, no live stream.
@@ -1584,8 +1607,8 @@ TEST_CASE("headless UI: drawn flow chains pick up zones that arrive later; overf
     m.feed(src, 0, c.out.data(), c.out.size());
     m.end_manual_source(src);
     load(app);
-    REQUIRE(m.flow_chain(F).size() == 2);
-    CHECK(m.flow_chain(F)[1].bound);
+    ASSERT_EQ(m.flow_chain(F).size(), 2);
+    EXPECT_TRUE(m.flow_chain(F)[1].bound);
     const uint64_t t0 = monotonic_ns();
     bool bound = false;
     while (!bound && monotonic_ns() - t0 < 5000000000ull) {
@@ -1594,26 +1617,27 @@ TEST_CASE("headless UI: drawn flow chains pick up zones that arrive later; overf
         bound = a.size() == 2 && a[1].bound;
         if (!bound) std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
-    CHECK(bound);
+    EXPECT_TRUE(bound);
 
     // A flow bound to a zone in an overflow row is anchored in that row, not in the depth lane of its depth.
     const std::vector<ResolvedFlowPoint> ch = m.flow_chain(H);
-    REQUIRE(ch.size() == 2);
-    REQUIRE(ch[0].bound);
-    CHECK(ch[0].zone.lane == -1);
-    CHECK(ch[1].zone.lane == 0);
+    ASSERT_EQ(ch.size(), 2);
+    ASSERT_TRUE(ch[0].bound);
+    EXPECT_EQ(ch[0].zone.lane, -1);
+    EXPECT_EQ(ch[1].zone.lane, 0);
     const std::vector<Timeline::FlowAnchor> ah = tl.flow_anchors(H);
-    REQUIRE(ah.size() == 2);
+    ASSERT_EQ(ah.size(), 2);
     ImVec2 over, lane0;
-    REQUIRE(tl.screen_pos_of(ch[0].zone, over));
-    REQUIRE(tl.screen_pos_of(ch[1].zone, lane0));
-    CHECK(over.y > lane0.y);
-    CHECK(ah[0].pos.y == doctest::Approx(over.y));
-    CHECK(ah[1].pos.y == doctest::Approx(lane0.y));
-    CHECK(draw_data_finite());
+    ASSERT_TRUE(tl.screen_pos_of(ch[0].zone, over));
+    ASSERT_TRUE(tl.screen_pos_of(ch[1].zone, lane0));
+    EXPECT_GT(over.y, lane0.y);
+    EXPECT_TRUE(svkt_test::approx_eq(ah[0].pos.y, over.y));
+    EXPECT_TRUE(svkt_test::approx_eq(ah[1].pos.y, lane0.y));
+    EXPECT_TRUE(draw_data_finite());
 }
 
-TEST_CASE("headless UI: related-zone highlights stay on across selections, several directions at once") {
+// headless UI: related-zone highlights stay on across selections, several directions at once
+TEST(ViewerUi, HeadlessUIRelatedZoneHighlightsStayOnAcrossSelectionsSeveralDirectionsAtOnce) {
     Headless h;
     AppOptions ao;
     ao.discovery = false;
@@ -1631,46 +1655,47 @@ TEST_CASE("headless UI: related-zone highlights stay on across selections, sever
     m.feed(src, 0, b.out.data(), b.out.size());
     m.end_manual_source(src);
     load(app);
-    REQUIRE(m.tracks().size() == 1);
+    ASSERT_EQ(m.tracks().size(), 1);
     Timeline& tl = app.timeline();
     auto settle = [&] {
         for (int i = 0; i < 5; ++i) frame(app);
     };
     const ZoneRef A{0, 0, 100}, B{0, 0, 1000}, C{0, 0, 3000}, D{0, 0, 5000};
-    REQUIRE(m.resolve(A));
+    ASSERT_TRUE(m.resolve(A));
     tl.set_related_mask(1u << int(RelatedDirection::Preceding) | 1u << int(RelatedDirection::Following));
     tl.select(B, false);
     settle();
     const auto& prec = tl.related(RelatedDirection::Preceding);
     const auto& fol = tl.related(RelatedDirection::Following);
-    REQUIRE(prec.active);
-    REQUIRE(fol.active);
-    CHECK(prec.cur.zones().size() == 1);  // A
-    CHECK(prec.cur.zones()[0].ref == A);
-    CHECK(fol.cur.zones().empty());
+    ASSERT_TRUE(prec.active);
+    ASSERT_TRUE(fol.active);
+    EXPECT_EQ(prec.cur.zones().size(), 1);  // A
+    EXPECT_EQ(prec.cur.zones()[0].ref, A);
+    EXPECT_TRUE(fol.cur.zones().empty());
 
     // A new selection keeps the highlighted directions and re-runs them for it (also with the panel hidden).
     app.show_bottom_panel(false);
     tl.select(C, false);
     settle();
-    CHECK(tl.related_mask() == 3u);
-    REQUIRE(fol.active);
-    CHECK(fol.cur.start() == C);
-    REQUIRE(fol.cur.zones().size() == 1);
-    CHECK(fol.cur.zones()[0].ref == D);
-    CHECK_FALSE(tl.related(RelatedDirection::Connected).active);  // not highlighted: not searched
+    EXPECT_EQ(tl.related_mask(), 3u);
+    ASSERT_TRUE(fol.active);
+    EXPECT_EQ(fol.cur.start(), C);
+    ASSERT_EQ(fol.cur.zones().size(), 1);
+    EXPECT_EQ(fol.cur.zones()[0].ref, D);
+    EXPECT_FALSE(tl.related(RelatedDirection::Connected).active);  // not highlighted: not searched
 
     // Turning a direction off stops it from starting for the next selection.
     tl.set_related_mask(1u << int(RelatedDirection::Following));
     tl.select(A, false);
     settle();
-    CHECK_FALSE(prec.active);
-    REQUIRE(fol.active);
-    CHECK(fol.cur.zones().size() == 1);  // B
-    CHECK(draw_data_finite());
+    EXPECT_FALSE(prec.active);
+    ASSERT_TRUE(fol.active);
+    EXPECT_EQ(fol.cur.zones().size(), 1);  // B
+    EXPECT_TRUE(draw_data_finite());
 }
 
-TEST_CASE("headless UI: related counts are capped until a direction is highlighted") {
+// headless UI: related counts are capped until a direction is highlighted
+TEST(ViewerUi, HeadlessUIRelatedCountsAreCappedUntilADirectionIsHighlighted) {
     Headless h;
     AppOptions ao;
     ao.discovery = false;
@@ -1688,13 +1713,13 @@ TEST_CASE("headless UI: related counts are capped until a direction is highlight
     m.feed(src, 0, b.out.data(), b.out.size());
     m.end_manual_source(src);
     load(app);
-    REQUIRE(m.tracks().size() == 1);
+    ASSERT_EQ(m.tracks().size(), 1);
     Timeline& tl = app.timeline();
     auto settle = [&] {
         for (int i = 0; i < 5; ++i) frame(app);
     };
     const ZoneRef A{0, 0, 100}, B{0, 0, 1000};
-    REQUIRE(m.resolve(A));
+    ASSERT_TRUE(m.resolve(A));
     const auto& prec = tl.related(RelatedDirection::Preceding);
     const auto& fol = tl.related(RelatedDirection::Following);
     const auto& conn = tl.related(RelatedDirection::Connected);
@@ -1704,32 +1729,33 @@ TEST_CASE("headless UI: related counts are capped until a direction is highlight
     tl.select(B, false);
     settle();
     for (const Timeline::RelatedState* s : {&prec, &fol, &conn}) {
-        REQUIRE(s->active);
-        CHECK(s->max_zones == Timeline::kRelatedCountLimit);
-        CHECK(s->cur.done());
-        CHECK_FALSE(s->at_limit());
+        ASSERT_TRUE(s->active);
+        EXPECT_EQ(s->max_zones, Timeline::kRelatedCountLimit);
+        EXPECT_TRUE(s->cur.done());
+        EXPECT_FALSE(s->at_limit());
     }
-    CHECK(conn.cur.zones().size() == 3);  // A, C, D
+    EXPECT_EQ(conn.cur.zones().size(), 3);  // A, C, D
 
     // A search that stops at its limit says so; highlighting the direction restarts it with the full limit.
     app.show_bottom_panel(false);
     tl.select(A, false);
     tl.request_related(RelatedDirection::Following, 2);
     settle();
-    CHECK(fol.max_zones == 2);
-    CHECK(fol.cur.zones().size() == 2);
-    CHECK(fol.at_limit());
+    EXPECT_EQ(fol.max_zones, 2);
+    EXPECT_EQ(fol.cur.zones().size(), 2);
+    EXPECT_TRUE(fol.at_limit());
     tl.request_related(RelatedDirection::Following, 1);  // a smaller limit keeps the search
-    CHECK(fol.max_zones == 2);
+    EXPECT_EQ(fol.max_zones, 2);
     tl.set_related_mask(1u << int(RelatedDirection::Following));
     settle();
-    CHECK(fol.max_zones == RelatedSearch::kDefaultMaxZones);
-    CHECK(fol.cur.zones().size() == 3);  // B, C, D
-    CHECK_FALSE(fol.at_limit());
-    CHECK(draw_data_finite());
+    EXPECT_EQ(fol.max_zones, RelatedSearch::kDefaultMaxZones);
+    EXPECT_EQ(fol.cur.zones().size(), 3);  // B, C, D
+    EXPECT_FALSE(fol.at_limit());
+    EXPECT_TRUE(draw_data_finite());
 }
 
-TEST_CASE("headless UI: arranging related tracks puts them on top in flow order") {
+// headless UI: arranging related tracks puts them on top in flow order
+TEST(ViewerUi, HeadlessUIArrangingRelatedTracksPutsThemOnTopInFlowOrder) {
     Headless h;
     AppOptions ao;
     ao.discovery = false;
@@ -1759,16 +1785,16 @@ TEST_CASE("headless UI: arranging related tracks puts them on top in flow order"
     Timeline& tl = app.timeline();
     auto ref_on = [&](uint64_t id, int64_t t) {
         const Track* tr = m.find_track(0, id);
-        REQUIRE(tr);
+        SVKT_THROW_ON_FAILURE(EXPECT_TRUE(tr));
         const ZoneRef r = m.zone_at(tr->index, t, 0);
-        REQUIRE(r.valid());
+        SVKT_THROW_ON_FAILURE(EXPECT_TRUE(r.valid()));
         return r;
     };
     const ZoneRef zmain = ref_on(1, 60), z4 = ref_on(4, 70), z5 = ref_on(5, 200), z2 = ref_on(2, 1500),
                   z6 = ref_on(6, 3500), z3 = ref_on(3, 5500), zf = ref_on(0x100, 7500);
     auto y_of = [&](const ZoneRef& r) {
         ImVec2 p;
-        REQUIRE(tl.screen_pos_of(r, p));
+        SVKT_THROW_ON_FAILURE(EXPECT_TRUE(tl.screen_pos_of(r, p)));
         return p.y;
     };
     auto settle = [&] {
@@ -1776,69 +1802,70 @@ TEST_CASE("headless UI: arranging related tracks puts them on top in flow order"
     };
     tl.fit_all(false);
     settle();
-    CHECK(y_of(zmain) < y_of(z2));
-    CHECK(y_of(z2) < y_of(z5));
+    EXPECT_LT(y_of(zmain), y_of(z2));
+    EXPECT_LT(y_of(z2), y_of(z5));
 
     // No highlight on: arranging turns on preceding + following and waits for both searches.
     tl.select(z2, false);
     tl.arrange_related();
-    CHECK(tl.arrange_pending());
-    CHECK(tl.related_busy());
+    EXPECT_TRUE(tl.arrange_pending());
+    EXPECT_TRUE(tl.related_busy());
     settle();
-    CHECK_FALSE(tl.arrange_pending());
-    CHECK(tl.related_mask() == 3u);
+    EXPECT_FALSE(tl.arrange_pending());
+    EXPECT_EQ(tl.related_mask(), 3u);
     const std::vector<uint32_t> want = {z5.track, z2.track, z6.track, z3.track, zf.track};
-    CHECK(tl.arranged_tracks() == want);
-    CHECK(tl.arranged_from() == z2);
+    EXPECT_EQ(tl.arranged_tracks(), want);
+    EXPECT_EQ(tl.arranged_from(), z2);
     const float y5 = y_of(z5), y2 = y_of(z2), y6 = y_of(z6), y3 = y_of(z3), yf = y_of(zf);
-    CHECK(y5 < y2);
-    CHECK(y2 < y6);
-    CHECK(y6 < y3);
-    CHECK(y3 < yf);
-    CHECK(yf < y_of(zmain));  // unrelated tracks follow, in their process
-    CHECK(y_of(zmain) < y_of(z4));
+    EXPECT_LT(y5, y2);
+    EXPECT_LT(y2, y6);
+    EXPECT_LT(y6, y3);
+    EXPECT_LT(y3, yf);
+    EXPECT_LT(yf, y_of(zmain));  // unrelated tracks follow, in their process
+    EXPECT_LT(y_of(zmain), y_of(z4));
     // Flow arrows anchor at the arranged rows.
     const auto anchors = tl.flow_anchors(G);
-    REQUIRE(anchors.size() == 2);
-    CHECK(anchors[0].pos.y == doctest::Approx(y2));
-    CHECK(anchors[1].pos.y == doctest::Approx(y6));
+    ASSERT_EQ(anchors.size(), 2);
+    EXPECT_TRUE(svkt_test::approx_eq(anchors[0].pos.y, y2));
+    EXPECT_TRUE(svkt_test::approx_eq(anchors[1].pos.y, y6));
 
     // A snapshot: another selection keeps it.
     tl.select(zmain, false);
     settle();
-    CHECK(tl.arranged_tracks() == want);
+    EXPECT_EQ(tl.arranged_tracks(), want);
     // A selection change before the searches finish cancels the request.
     tl.select(z6, false);
     tl.arrange_related();
     tl.select(z4, false);
     settle();
-    CHECK_FALSE(tl.arrange_pending());
-    CHECK(tl.arranged_tracks() == want);
+    EXPECT_FALSE(tl.arrange_pending());
+    EXPECT_EQ(tl.arranged_tracks(), want);
     // Arranging again replaces it.
     tl.select(z6, false);
     tl.arrange_related();
     settle();
     const std::vector<uint32_t> want6 = {z5.track, z2.track, z6.track, z3.track, zf.track};
-    CHECK(tl.arranged_tracks() == want6);  // the same chain, now anchored at w6
-    CHECK(tl.arranged_from() == z6);
+    EXPECT_EQ(tl.arranged_tracks(), want6);  // the same chain, now anchored at w6
+    EXPECT_EQ(tl.arranged_from(), z6);
     tl.set_related_mask(1u << int(RelatedDirection::Following));
     tl.arrange_related();
     settle();
     const std::vector<uint32_t> fol6 = {z6.track, z3.track, zf.track};
-    CHECK(tl.arranged_tracks() == fol6);
-    CHECK(y_of(z6) < y_of(zmain));
-    CHECK(y_of(zmain) < y_of(z2));  // back in its process
+    EXPECT_EQ(tl.arranged_tracks(), fol6);
+    EXPECT_LT(y_of(z6), y_of(zmain));
+    EXPECT_LT(y_of(zmain), y_of(z2));  // back in its process
 
     tl.clear_arrangement();
     settle();
-    CHECK(tl.arranged_tracks().empty());
-    CHECK(y_of(zmain) < y_of(z2));
-    CHECK(y_of(z2) < y_of(z3));
-    CHECK(y_of(z3) < y_of(z6));
-    CHECK(draw_data_finite());
+    EXPECT_TRUE(tl.arranged_tracks().empty());
+    EXPECT_LT(y_of(zmain), y_of(z2));
+    EXPECT_LT(y_of(z2), y_of(z3));
+    EXPECT_LT(y_of(z3), y_of(z6));
+    EXPECT_TRUE(draw_data_finite());
 }
 
-TEST_CASE("headless UI: concurrent fibers are grouped by function and never share a row") {
+// headless UI: concurrent fibers are grouped by function and never share a row
+TEST(ViewerUi, HeadlessUIConcurrentFibersAreGroupedByFunctionAndNeverShareARow) {
     Headless h;
     AppOptions ao;
     ao.discovery = false;
@@ -1873,47 +1900,48 @@ TEST_CASE("headless UI: concurrent fibers are grouped by function and never shar
     std::vector<ZoneRef> refs;
     for (uint64_t i = 0; i < 2 * kPerGroup; ++i) {
         const Track* t = m.find_track(0, 0x1000 + i);
-        REQUIRE(t);
-        REQUIRE(!t->lanes().empty());
+        ASSERT_TRUE(t);
+        ASSERT_FALSE(t->lanes().empty());
         const Zone& z = t->lanes()[0].at(ZoneLane::Pos{0, 0});
         refs.push_back(m.zone_at(t->index, z.begin + 1, 0));
-        REQUIRE(refs.back().valid());
+        ASSERT_TRUE(refs.back().valid());
     }
     // Labels use the full name, not the cut-off track name.
-    CHECK(tl.track_label(refs.front().track) == fa);
-    CHECK(tl.track_label(refs.back().track) == fb);
+    EXPECT_EQ(tl.track_label(refs.front().track), fa);
+    EXPECT_EQ(tl.track_label(refs.back().track), fb);
 
     // 150 alive at once: both groups start collapsed (one header row each), so nothing of them is laid out.
     const float lane_h = std::round(ImGui::GetFontSize() + 6);
-    CHECK(tl.content_height() < lane_h * 20);
+    EXPECT_LT(tl.content_height(), lane_h * 20);
     ImVec2 p;
-    CHECK_FALSE(tl.screen_pos_of(refs.front(), p));
+    EXPECT_FALSE(tl.screen_pos_of(refs.front(), p));
 
     // Revealing a zone of a fiber expands its group: a row per fiber, no two concurrent fibers in the same row.
     tl.select(refs.front(), true);
     for (int i = 0; i < 3; ++i) frame(app);
     std::set<float> ys;
     for (uint64_t i = 0; i < kPerGroup; ++i) {
-        REQUIRE(tl.screen_pos_of(refs[i], p));
+        ASSERT_TRUE(tl.screen_pos_of(refs[i], p));
         ys.insert(p.y);
     }
-    CHECK(ys.size() == kPerGroup);
-    CHECK_FALSE(tl.screen_pos_of(refs.back(), p));  // the other group stays collapsed
-    CHECK(tl.content_height() > lane_h * float(kPerGroup));
+    EXPECT_EQ(ys.size(), kPerGroup);
+    EXPECT_FALSE(tl.screen_pos_of(refs.back(), p));  // the other group stays collapsed
+    EXPECT_GT(tl.content_height(), lane_h * float(kPerGroup));
 
     // Expanding every group (auto-open threshold above the peak): all 300 fibers in rows of their own.
     tl.settings.fiber_group_auto_open = 1000;
     for (int i = 0; i < 3; ++i) frame(app);
     ys.clear();
     for (const ZoneRef& r : refs) {
-        REQUIRE(tl.screen_pos_of(r, p));
+        ASSERT_TRUE(tl.screen_pos_of(r, p));
         ys.insert(p.y);
     }
-    CHECK(ys.size() == 2 * kPerGroup);
-    CHECK(draw_data_finite());
+    EXPECT_EQ(ys.size(), 2 * kPerGroup);
+    EXPECT_TRUE(draw_data_finite());
 }
 
-TEST_CASE("headless UI: a fiber slice and its fiber's zones mark each other") {
+// headless UI: a fiber slice and its fiber's zones mark each other
+TEST(ViewerUi, HeadlessUIAFiberSliceAndItsFibersZonesMarkEachOther) {
     Headless h;
     AppOptions ao;
     ao.discovery = false;
@@ -1940,17 +1968,17 @@ TEST_CASE("headless UI: a fiber slice and its fiber's zones mark each other") {
     tl.zoom_to(s.to_timeline(0), s.to_timeline(110000), false);
     const Track* th = m.find_track(0, 1);
     const Track* fb = m.find_track(0, 0x1000);
-    REQUIRE(th);
-    REQUIRE(fb);
+    ASSERT_TRUE(th);
+    ASSERT_TRUE(fb);
     const ZoneRef work = m.zone_at(th->index, 30000, 0), slice1 = m.zone_at(th->index, 15000, 1);
     const ZoneRef slice2 = m.zone_at(th->index, 55000, 1);
     const ZoneRef outer = m.zone_at(fb->index, 30000, 0), inner = m.zone_at(fb->index, 13000, 1);
-    REQUIRE(work.valid());
-    REQUIRE(slice1.valid());
-    REQUIRE(slice2.valid());
-    REQUIRE(outer.valid());
-    REQUIRE(inner.valid());
-    REQUIRE((m.resolve(slice1)->flags & zflags::FiberSlice) != 0);
+    ASSERT_TRUE(work.valid());
+    ASSERT_TRUE(slice1.valid());
+    ASSERT_TRUE(slice2.valid());
+    ASSERT_TRUE(outer.valid());
+    ASSERT_TRUE(inner.valid());
+    ASSERT_NE((m.resolve(slice1)->flags & zflags::FiberSlice), 0);
     const ImVec2 away(5, 5);
     auto marks_for = [&](const ZoneRef& sel) {
         tl.select(sel, false);
@@ -1959,48 +1987,49 @@ TEST_CASE("headless UI: a fiber slice and its fiber's zones mark each other") {
         return std::pair<uint32_t, uint32_t>(tl.stats().fiber_marks, tl.stats().fiber_links);
     };
     // A slice: one band on the fiber's rows, joined to the slice.
-    CHECK(marks_for(slice1) == std::pair<uint32_t, uint32_t>(1, 1));
+    EXPECT_EQ(marks_for(slice1), (std::pair<uint32_t, uint32_t>(1, 1)));
     // The fiber zone open across the suspension: both slices; the inner zone: only the slice it ran in.
-    CHECK(marks_for(outer) == std::pair<uint32_t, uint32_t>(2, 2));
-    CHECK(marks_for(inner) == std::pair<uint32_t, uint32_t>(1, 1));
+    EXPECT_EQ(marks_for(outer), (std::pair<uint32_t, uint32_t>(2, 2)));
+    EXPECT_EQ(marks_for(inner), (std::pair<uint32_t, uint32_t>(1, 1)));
     // A thread zone that is no slice: nothing.
-    CHECK(marks_for(work) == std::pair<uint32_t, uint32_t>(0, 0));
+    EXPECT_EQ(marks_for(work), (std::pair<uint32_t, uint32_t>(0, 0)));
     // Hovering a slice marks its fiber as well (the selection stays on "work").
     ImVec2 p;
-    REQUIRE(tl.screen_pos_of(slice2, p));
+    ASSERT_TRUE(tl.screen_pos_of(slice2, p));
     frame(app, &p);
     frame(app, &p);
-    CHECK(tl.stats().fiber_marks == 1);
-    CHECK(tl.highlight_animating());
+    EXPECT_EQ(tl.stats().fiber_marks, 1);
+    EXPECT_TRUE(tl.highlight_animating());
     // ... and its fiber's row label (from the next frame on: labels are drawn before the hover is known).
-    CHECK(tl.linked_fiber() == fb->index);
+    EXPECT_EQ(tl.linked_fiber(), fb->index);
     // Nothing hovered: the selection decides; a thread zone links no fiber, a selected slice its fiber.
     frame(app, &away);
     frame(app, &away);
-    CHECK(tl.linked_fiber() == kNone);
+    EXPECT_EQ(tl.linked_fiber(), kNone);
     marks_for(slice1);
-    CHECK(tl.linked_fiber() == fb->index);
+    EXPECT_EQ(tl.linked_fiber(), fb->index);
     // Go to fiber / Go to thread slice (the zone menu, the Selection panel): from a slice to the fiber's outermost
     // zone in it, from a fiber zone to the slice it began in (the inner zone in the first one, the outer zone,
     // open across the suspension, also in the first).
-    CHECK(tl.select_fiber_of_slice(slice2));
-    CHECK(tl.selected() == outer);
-    CHECK_FALSE(tl.select_fiber_of_slice(work));
-    CHECK(m.fiber_slice_at(fb->index, m.resolve(inner)->begin) == slice1);
-    CHECK(m.fiber_slice_at(fb->index, m.resolve(outer)->begin) == slice1);
+    EXPECT_TRUE(tl.select_fiber_of_slice(slice2));
+    EXPECT_EQ(tl.selected(), outer);
+    EXPECT_FALSE(tl.select_fiber_of_slice(work));
+    EXPECT_EQ(m.fiber_slice_at(fb->index, m.resolve(inner)->begin), slice1);
+    EXPECT_EQ(m.fiber_slice_at(fb->index, m.resolve(outer)->begin), slice1);
     // The Selection panel of a fiber zone names the thread that ran it ("ran on").
     tl.select(inner, false);
     frame(app, &away);
     frame(app, &away);
-    CHECK(draw_data_finite());
+    EXPECT_TRUE(draw_data_finite());
     // Slices hidden on the threads: a fiber zone has nothing drawn to mark.
     tl.settings.show_fiber_slices = false;
-    CHECK(marks_for(outer) == std::pair<uint32_t, uint32_t>(0, 0));
+    EXPECT_EQ(marks_for(outer), (std::pair<uint32_t, uint32_t>(0, 0)));
     tl.settings.show_fiber_slices = true;
-    CHECK(draw_data_finite());
+    EXPECT_TRUE(draw_data_finite());
 }
 
-TEST_CASE("headless UI: hiding thread names and fiber groups") {
+// headless UI: hiding thread names and fiber groups
+TEST(ViewerUi, HeadlessUIHidingThreadNamesAndFiberGroups) {
     Headless h;
     AppOptions ao;
     ao.discovery = false;
@@ -2034,9 +2063,9 @@ TEST_CASE("headless UI: hiding thread names and fiber groups") {
     for (int i = 0; i < 3; ++i) frame(app);
     auto ref_on = [&](uint32_t stream, uint64_t id, int64_t t) {
         const Track* tr = m.find_track(stream, id);
-        REQUIRE(tr);
+        SVKT_THROW_ON_FAILURE(EXPECT_TRUE(tr));
         const ZoneRef r = m.zone_at(tr->index, t, 0);
-        REQUIRE(r.valid());
+        SVKT_THROW_ON_FAILURE(EXPECT_TRUE(r.valid()));
         return r;
     };
     const ZoneRef zio = ref_on(0, 5, 200), zw2 = ref_on(0, 2, 1500), zw3 = ref_on(0, 3, 1500),
@@ -2050,43 +2079,43 @@ TEST_CASE("headless UI: hiding thread names and fiber groups") {
             if (e.fiber == fiber && e.name == name) return &e;
         return nullptr;
     };
-    for (const ZoneRef& r : {zio, zw2, zw3, zconn, zup}) CHECK(shown(r));
+    for (const ZoneRef& r : {zio, zw2, zw3, zconn, zup}) EXPECT_TRUE(shown(r));
     const float full_h = tl.content_height();
 
     // Known names: thread names (one entry per name) before fiber groups, each sorted by name.
     {
         const auto& es = tl.filter_entries();
-        REQUIRE(es.size() == 5);
-        CHECK((!es[0].fiber && es[0].name == "io"));
-        CHECK((!es[1].fiber && es[1].name == "main"));
-        CHECK((!es[2].fiber && es[2].name == "worker" && es[2].tracks == 3 && es[2].processes == 1));
-        CHECK((es[3].fiber && es[3].name == "conn #" && es[3].tracks == 6));
-        CHECK((es[4].fiber && es[4].name == "upload" && es[4].tracks == 3));
-        for (const auto& e : es) CHECK_FALSE(e.hidden);
+        ASSERT_EQ(es.size(), 5);
+        EXPECT_TRUE((!es[0].fiber && es[0].name == "io"));
+        EXPECT_TRUE((!es[1].fiber && es[1].name == "main"));
+        EXPECT_TRUE((!es[2].fiber && es[2].name == "worker" && es[2].tracks == 3 && es[2].processes == 1));
+        EXPECT_TRUE((es[3].fiber && es[3].name == "conn #" && es[3].tracks == 6));
+        EXPECT_TRUE((es[4].fiber && es[4].name == "upload" && es[4].tracks == 3));
+        for (const auto& e : es) EXPECT_FALSE(e.hidden);
     }
 
     // Hiding a thread name hides every thread of that name (and the flow end on it); the rest stays.
     tl.set_name_hidden(false, "worker", true);
     for (int i = 0; i < 2; ++i) frame(app);
-    CHECK_FALSE(shown(zw2));
-    CHECK_FALSE(shown(zw3));
-    CHECK(shown(zio));
-    CHECK(shown(zconn));
-    CHECK(tl.track_filtered(zw2.track));
-    CHECK(tl.content_height() < full_h);
-    REQUIRE(entry(false, "worker"));
-    CHECK(entry(false, "worker")->hidden);
-    CHECK(tl.hidden_name_count() == 1);
+    EXPECT_FALSE(shown(zw2));
+    EXPECT_FALSE(shown(zw3));
+    EXPECT_TRUE(shown(zio));
+    EXPECT_TRUE(shown(zconn));
+    EXPECT_TRUE(tl.track_filtered(zw2.track));
+    EXPECT_LT(tl.content_height(), full_h);
+    ASSERT_TRUE(entry(false, "worker"));
+    EXPECT_TRUE(entry(false, "worker")->hidden);
+    EXPECT_EQ(tl.hidden_name_count(), 1);
 
     // Hiding a fiber group: its fibers are gone, the other group stays; all groups hidden: no fibers section.
     tl.set_name_hidden(true, "conn #", true);
     for (int i = 0; i < 2; ++i) frame(app);
-    CHECK_FALSE(shown(zconn));
-    CHECK(shown(zup));
+    EXPECT_FALSE(shown(zconn));
+    EXPECT_TRUE(shown(zup));
     tl.set_name_hidden(true, "upload", true);
     for (int i = 0; i < 2; ++i) frame(app);
-    CHECK_FALSE(shown(zup));
-    CHECK(tl.hidden_name_count() == 3);
+    EXPECT_FALSE(shown(zup));
+    EXPECT_EQ(tl.hidden_name_count(), 3);
     const float hidden_h = tl.content_height();
 
     // A second process with another "worker" thread: hidden as it arrives; the entry counts both processes.
@@ -2099,41 +2128,42 @@ TEST_CASE("headless UI: hiding thread names and fiber groups") {
         r3_feed(app, b2);
     }
     for (int i = 0; i < 3; ++i) frame(app);
-    REQUIRE(m.streams().size() == 2);
+    ASSERT_EQ(m.streams().size(), 2);
     const ZoneRef zw_other = ref_on(1, 2, 3500);
-    CHECK_FALSE(shown(zw_other));
-    REQUIRE(entry(false, "worker"));
-    CHECK(entry(false, "worker")->tracks == 4);
-    CHECK(entry(false, "worker")->processes == 2);
+    EXPECT_FALSE(shown(zw_other));
+    ASSERT_TRUE(entry(false, "worker"));
+    EXPECT_EQ(entry(false, "worker")->tracks, 4);
+    EXPECT_EQ(entry(false, "worker")->processes, 2);
 
     // Arranging related tracks leaves hidden ones out: io -> worker 2, worker hidden.
     tl.select(zio, false);
     tl.arrange_related();
     for (int i = 0; i < 100 && tl.related_busy(); ++i) frame(app);
     for (int i = 0; i < 2; ++i) frame(app);
-    CHECK(tl.arranged_tracks().size() == 2);  // (both are arranged; the hidden one is not laid out)
-    CHECK(shown(zio));
-    CHECK_FALSE(shown(zw2));
+    EXPECT_EQ(tl.arranged_tracks().size(), 2);  // (both are arranged; the hidden one is not laid out)
+    EXPECT_TRUE(shown(zio));
+    EXPECT_FALSE(shown(zw2));
     tl.clear_arrangement();
 
     // Revealing a zone on a hidden track (Find, related list) shows its name again.
     tl.select(zw2, true);
     for (int i = 0; i < 3; ++i) frame(app);
-    CHECK(shown(zw2));
-    CHECK(shown(zw_other));
-    CHECK_FALSE(tl.name_hidden(false, "worker"));
-    CHECK(tl.hidden_name_count() == 2);
+    EXPECT_TRUE(shown(zw2));
+    EXPECT_TRUE(shown(zw_other));
+    EXPECT_FALSE(tl.name_hidden(false, "worker"));
+    EXPECT_EQ(tl.hidden_name_count(), 2);
 
     // Show all: everything is back.
     tl.show_all_names();
     for (int i = 0; i < 2; ++i) frame(app);
-    for (const ZoneRef& r : {zio, zw2, zw3, zconn, zup, zw_other}) CHECK(shown(r));
-    CHECK(tl.content_height() > hidden_h);
-    CHECK(tl.hidden_name_count() == 0);
-    CHECK(draw_data_finite());
+    for (const ZoneRef& r : {zio, zw2, zw3, zconn, zup, zw_other}) EXPECT_TRUE(shown(r));
+    EXPECT_GT(tl.content_height(), hidden_h);
+    EXPECT_EQ(tl.hidden_name_count(), 0);
+    EXPECT_TRUE(draw_data_finite());
 }
 
-TEST_CASE("headless UI: hide idle tracks lays out only what is in view, keeping the scroll anchored") {
+// headless UI: hide idle tracks lays out only what is in view, keeping the scroll anchored
+TEST(ViewerUi, HeadlessUIHideIdleTracksLaysOutOnlyWhatIsInViewKeepingTheScrollAnchored) {
     Headless h;
     AppOptions ao;
     ao.discovery = false;
@@ -2178,12 +2208,12 @@ TEST_CASE("headless UI: hide idle tracks lays out only what is in view, keeping 
     Timeline& tl = app.timeline();
     tl.set_auto_fit(false);
     tl.settings.fiber_group_auto_open = 100;
-    REQUIRE(tl.settings.hide_idle_tracks);  // the default
+    ASSERT_TRUE(tl.settings.hide_idle_tracks);  // the default
     auto ref_on = [&](uint64_t id, int64_t t, int depth = 0) {
         const Track* tr = m.find_track(0, id);
-        REQUIRE(tr);
+        SVKT_THROW_ON_FAILURE(EXPECT_TRUE(tr));
         const ZoneRef r = m.zone_at(tr->index, t, static_cast<uint16_t>(depth));
-        REQUIRE(r.valid());
+        SVKT_THROW_ON_FAILURE(EXPECT_TRUE(r.valid()));
         return r;
     };
     auto shown = [&](const ZoneRef& r) {
@@ -2201,72 +2231,72 @@ TEST_CASE("headless UI: hide idle tracks lays out only what is in view, keeping 
 
     // [900, 1600]: w1, the deep track with all three rows, both conn rows; w5 and the "late" group are idle.
     view(900, 1600);
-    CHECK(shown(w1));
-    CHECK_FALSE(shown(w5));
-    CHECK(shown(deep0));
-    CHECK(shown(deep2));
-    CHECK(shown(conn1));
-    CHECK(shown(conn3));
-    CHECK(shown(conn2));  // (its row is laid out for conn 1 or conn 3)
-    CHECK_FALSE(shown(late));
+    EXPECT_TRUE(shown(w1));
+    EXPECT_FALSE(shown(w5));
+    EXPECT_TRUE(shown(deep0));
+    EXPECT_TRUE(shown(deep2));
+    EXPECT_TRUE(shown(conn1));
+    EXPECT_TRUE(shown(conn3));
+    EXPECT_TRUE(shown(conn2));  // (its row is laid out for conn 1 or conn 3)
+    EXPECT_FALSE(shown(late));
     const float h_early = tl.content_height();
 
     // [4900, 6100]: w5 and the deep track with one row (its nested zones are out of view).
     view(4900, 6100);
-    CHECK_FALSE(shown(w1));
-    CHECK(shown(w5));
-    CHECK(shown(deep_late));
-    CHECK_FALSE(shown(deep2));
-    CHECK_FALSE(shown(conn1));
+    EXPECT_FALSE(shown(w1));
+    EXPECT_TRUE(shown(w5));
+    EXPECT_TRUE(shown(deep_late));
+    EXPECT_FALSE(shown(deep2));
+    EXPECT_FALSE(shown(conn1));
     // The selection's track stays when idle, with the selected zone's row.
     tl.select(w1, false);
     for (int i = 0; i < 2; ++i) frame(app);
-    CHECK(shown(w1));
+    EXPECT_TRUE(shown(w1));
     tl.clear_selection();
     for (int i = 0; i < 2; ++i) frame(app);
-    CHECK_FALSE(shown(w1));
+    EXPECT_FALSE(shown(w1));
     // The selection's track is compacted to the view like the others (no block of empty depth rows under it), but
     // keeps the row of the selected zone (and the rows above it): a depth row, or the overflow rows.
     {
         const float lane_h = std::round(ImGui::GetFontSize() + 6);
         const float h_none = tl.content_height();
         const Track* deep = m.find_track(0, 100);
-        REQUIRE(deep);
+        ASSERT_TRUE(deep);
         const ZoneRef deep_over{deep->index, -1, 3000};
-        REQUIRE(m.resolve(deep_over));
-        CHECK_FALSE(shown(deep_over));
+        ASSERT_TRUE(m.resolve(deep_over));
+        EXPECT_FALSE(shown(deep_over));
         tl.select(deep_late, false);
         for (int i = 0; i < 2; ++i) frame(app);
-        CHECK(shown(deep_late));
-        CHECK_FALSE(shown(deep2));
-        CHECK_FALSE(shown(deep_over));
-        CHECK(tl.content_height() == h_none);
+        EXPECT_TRUE(shown(deep_late));
+        EXPECT_FALSE(shown(deep2));
+        EXPECT_FALSE(shown(deep_over));
+        EXPECT_EQ(tl.content_height(), h_none);
         tl.select(deep2, false);  // out of view, at depth 2
         for (int i = 0; i < 2; ++i) frame(app);
-        CHECK(shown(deep2));
-        CHECK(shown(deep_late));
-        CHECK(tl.content_height() == h_none + 2 * lane_h);
+        EXPECT_TRUE(shown(deep2));
+        EXPECT_TRUE(shown(deep_late));
+        EXPECT_EQ(tl.content_height(), h_none + 2 * lane_h);
         tl.select(deep_over, false);  // out of view, in an overflow row
         for (int i = 0; i < 2; ++i) frame(app);
-        CHECK(shown(deep_over));
-        CHECK_FALSE(shown(deep2));
-        CHECK(tl.content_height() == h_none + lane_h);
+        EXPECT_TRUE(shown(deep_over));
+        EXPECT_FALSE(shown(deep2));
+        EXPECT_EQ(tl.content_height(), h_none + lane_h);
         tl.clear_selection();
         for (int i = 0; i < 2; ++i) frame(app);
-        CHECK(tl.content_height() == h_none);
+        EXPECT_EQ(tl.content_height(), h_none);
     }
 
     // [7900, 9100]: conn 2's row and the "late" group; the other conn row is gone.
     view(7900, 9100);
-    CHECK(shown(conn2));
-    CHECK(shown(late));
-    CHECK(shown(conn1) != shown(conn3));
+    EXPECT_TRUE(shown(conn2));
+    EXPECT_TRUE(shown(late));
+    EXPECT_NE(shown(conn1), shown(conn3));
 
     // Off: everything is laid out again.
     tl.settings.hide_idle_tracks = false;
     for (int i = 0; i < 3; ++i) frame(app);
-    for (const ZoneRef& r : {w1, w5, deep0, deep2, conn1, conn2, conn3, late}) CHECK(shown(r));
-    CHECK(tl.content_height() > h_early);
+    for (const ZoneRef& r : {w1, w5, deep0, deep2, conn1, conn2, conn3, late}) EXPECT_TRUE(shown(r));
+    EXPECT_GT(tl.content_height(), h_early);
     tl.settings.hide_idle_tracks = true;
 
     // Scroll anchoring: with all 60 threads in view, scroll w40 into view, then narrow the view so that the 30
@@ -2278,16 +2308,17 @@ TEST_CASE("headless UI: hide idle tracks lays out only what is in view, keeping 
     tl.clear_selection();
     for (int i = 0; i < 2; ++i) frame(app);
     ImVec2 before, after;
-    REQUIRE(tl.screen_pos_of(b40, before));
+    ASSERT_TRUE(tl.screen_pos_of(b40, before));
     const float h_all = tl.content_height();
     view(99000, 101000);
-    CHECK(tl.content_height() < h_all);
-    REQUIRE(tl.screen_pos_of(b40, after));
-    CHECK(std::fabs(after.y - before.y) < 0.5f);
-    CHECK(draw_data_finite());
+    EXPECT_LT(tl.content_height(), h_all);
+    ASSERT_TRUE(tl.screen_pos_of(b40, after));
+    EXPECT_LT(std::fabs(after.y - before.y), 0.5f);
+    EXPECT_TRUE(draw_data_finite());
 }
 
-TEST_CASE("headless UI: hide idle tracks keeps the rows on screen still when the anchor track goes idle") {
+// headless UI: hide idle tracks keeps the rows on screen still when the anchor track goes idle
+TEST(ViewerUi, HeadlessUIHideIdleTracksKeepsTheRowsOnScreenStillWhenTheAnchorTrackGoesIdle) {
     Headless h;
     AppOptions ao;
     ao.discovery = false;
@@ -2309,12 +2340,12 @@ TEST_CASE("headless UI: hide idle tracks keeps the rows on screen still when the
     TraceModel& m = app.model();
     Timeline& tl = app.timeline();
     tl.set_auto_fit(false);
-    REQUIRE(tl.settings.hide_idle_tracks);
+    ASSERT_TRUE(tl.settings.hide_idle_tracks);
     auto ref_on = [&](uint64_t i, int64_t t) {
         const Track* tr = m.find_track(0, 2 + i);
-        REQUIRE(tr);
+        SVKT_THROW_ON_FAILURE(EXPECT_TRUE(tr));
         const ZoneRef r = m.zone_at(tr->index, t, 0);
-        REQUIRE(r.valid());
+        SVKT_THROW_ON_FAILURE(EXPECT_TRUE(r.valid()));
         return r;
     };
     auto view = [&](int64_t a, int64_t e) {
@@ -2324,7 +2355,7 @@ TEST_CASE("headless UI: hide idle tracks keeps the rows on screen still when the
     };
     auto screen_y = [&](const ZoneRef& r) {
         ImVec2 p(0, -1e9f);
-        REQUIRE(tl.screen_pos_of(r, p));
+        SVKT_THROW_ON_FAILURE(EXPECT_TRUE(tl.screen_pos_of(r, p)));
         return p.y;
     };
 
@@ -2339,7 +2370,7 @@ TEST_CASE("headless UI: hide idle tracks keeps the rows on screen still when the
     const float y_a = screen_y(w50a);
     view(150000, 300000);
     const float y_b = screen_y(w50b);
-    CHECK(std::fabs(y_b - y_a) < 0.5f);
+    EXPECT_LT(std::fabs(y_b - y_a), 0.5f);
 
     // B: scrolled to the bottom, tracks below the ones in view go idle: the rows in view stay where they are
     // (instead of the scroll being clamped to the shorter content, which moves everything down).
@@ -2349,11 +2380,12 @@ TEST_CASE("headless UI: hide idle tracks keeps the rows on screen still when the
     const float y_c = screen_y(ref_on(105, 100000));
     view(150000, 300000);
     const float y_d = screen_y(ref_on(105, 200000));
-    CHECK(std::fabs(y_d - y_c) < 0.5f);
-    CHECK(draw_data_finite());
+    EXPECT_LT(std::fabs(y_d - y_c), 0.5f);
+    EXPECT_TRUE(draw_data_finite());
 }
 
-TEST_CASE("headless UI: hide idle tracks: the rows under the mouse stay under it while dragging the view") {
+// headless UI: hide idle tracks: the rows under the mouse stay under it while dragging the view
+TEST(ViewerUi, HeadlessUIHideIdleTracksTheRowsUnderTheMouseStayUnderItWhileDraggingTheView) {
     Headless h;
     AppOptions ao;
     ao.discovery = false;
@@ -2376,14 +2408,14 @@ TEST_CASE("headless UI: hide idle tracks: the rows under the mouse stay under it
     tl.set_auto_fit(false);
     auto ref_on = [&](uint64_t i, int64_t t) {
         const Track* tr = m.find_track(0, 2 + i);
-        REQUIRE(tr);
+        SVKT_THROW_ON_FAILURE(EXPECT_TRUE(tr));
         const ZoneRef r = m.zone_at(tr->index, t, 0);
-        REQUIRE(r.valid());
+        SVKT_THROW_ON_FAILURE(EXPECT_TRUE(r.valid()));
         return r;
     };
     auto pos = [&](const ZoneRef& r) {
         ImVec2 p(0, -1e9f);
-        REQUIRE(tl.screen_pos_of(r, p));
+        SVKT_THROW_ON_FAILURE(EXPECT_TRUE(tl.screen_pos_of(r, p)));
         return p;
     };
     const Stream& s = m.stream(0);
@@ -2399,7 +2431,7 @@ TEST_CASE("headless UI: hide idle tracks: the rows under the mouse stay under it
     const ImVec2 p0 = pos(w45);
     ImVec2 p = p0;
     frame(app, &p);
-    REQUIRE(tl.hover().kind == Hover::Kind::Zone);  // (on screen)
+    ASSERT_EQ(tl.hover().kind, Hover::Kind::Zone);  // (on screen)
     frame(app, &p, 0);
     const float dx = pos(ref_on(45, 100000)).x - p0.x - 200;  // (the zone at 100000 ends 200 px left of the view)
     // (Each frame lays out the rows anew, as it does on a fast machine: with the rebuild throttled while the view
@@ -2410,14 +2442,15 @@ TEST_CASE("headless UI: hide idle tracks: the rows under the mouse stay under it
     }
     frame(app, &p, 0, true);
     for (int i = 0; i < 2; ++i) frame(app, &p);
-    CHECK_FALSE(tl.screen_pos_of(ref_on(43, 100000), p));  // (gone)
+    EXPECT_FALSE(tl.screen_pos_of(ref_on(43, 100000), p));  // (gone)
     const ImVec2 p1 = pos(w45);
-    CHECK(std::fabs(p1.x - (p0.x + dx)) < 2.0f);
-    CHECK(std::fabs(p1.y - p0.y) < 0.5f);
-    CHECK(draw_data_finite());
+    EXPECT_LT(std::fabs(p1.x - (p0.x + dx)), 2.0f);
+    EXPECT_LT(std::fabs(p1.y - p0.y), 0.5f);
+    EXPECT_TRUE(draw_data_finite());
 }
 
-TEST_CASE("headless UI: hide idle tracks: rows going idle while panning linger; a jump lays out the view at once") {
+// headless UI: hide idle tracks: rows going idle while panning linger; a jump lays out the view at once
+TEST(ViewerUi, HeadlessUIHideIdleTracksRowsGoingIdleWhilePanningLingerAJumpLaysOutTheViewAtOnce) {
     Headless h;
     AppOptions ao;
     ao.discovery = false;
@@ -2454,9 +2487,9 @@ TEST_CASE("headless UI: hide idle tracks: rows going idle while panning linger; 
     const Stream& s = m.stream(0);
     auto ref_on = [&](uint64_t id, int64_t t, int depth = 0) {
         const Track* tr = m.find_track(0, id);
-        REQUIRE(tr);
+        SVKT_THROW_ON_FAILURE(EXPECT_TRUE(tr));
         const ZoneRef r = m.zone_at(tr->index, t + 250, static_cast<uint16_t>(depth));
-        REQUIRE(r.valid());
+        SVKT_THROW_ON_FAILURE(EXPECT_TRUE(r.valid()));
         return r;
     };
     auto shown = [&](const ZoneRef& r) {
@@ -2478,55 +2511,56 @@ TEST_CASE("headless UI: hide idle tracks: rows going idle while panning linger; 
 
     tl.zoom_to(s.to_timeline(50000), s.to_timeline(150000), false);
     settle();
-    CHECK(shown(w0));
-    CHECK(shown(deep1));
-    CHECK(shown(conn2));
-    CHECK_FALSE(shown(w2));
-    CHECK(shown(conn3) == shown(ref_on(0x200, 100000)));  // (one row for both)
+    EXPECT_TRUE(shown(w0));
+    EXPECT_TRUE(shown(deep1));
+    EXPECT_TRUE(shown(conn2));
+    EXPECT_FALSE(shown(w2));
+    EXPECT_EQ(shown(conn3), shown(ref_on(0x200, 100000)));  // (one row for both)
 
     // Panned to B: w2 is laid out at once; w0, the deep track's second row and conn 2's row stay for now.
     pan_to(150000);
-    CHECK(tl.view_begin() == s.to_timeline(150000));
-    CHECK(shown(w1));
-    CHECK(shown(w2));
-    CHECK(shown(conn3));
-    CHECK(shown(w0));
-    CHECK(shown(deep1));
-    CHECK(shown(conn2));
+    EXPECT_EQ(tl.view_begin(), s.to_timeline(150000));
+    EXPECT_TRUE(shown(w1));
+    EXPECT_TRUE(shown(w2));
+    EXPECT_TRUE(shown(conn3));
+    EXPECT_TRUE(shown(w0));
+    EXPECT_TRUE(shown(deep1));
+    EXPECT_TRUE(shown(conn2));
     // Back and forth: nothing flickers out (w0's time starts over while A is in view).
     pan_to(50000);
-    CHECK(shown(w0));
-    CHECK(shown(w2));
+    EXPECT_TRUE(shown(w0));
+    EXPECT_TRUE(shown(w2));
     pan_to(150000);
-    CHECK(shown(w0));
-    CHECK(shown(deep1));
+    EXPECT_TRUE(shown(w0));
+    EXPECT_TRUE(shown(deep1));
     // Once the linger time has passed (the view standing still), only what is in view is laid out.
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
     settle();
-    CHECK_FALSE(shown(w0));
-    CHECK_FALSE(shown(deep1));
-    CHECK_FALSE(shown(conn2));
-    CHECK(shown(w1));
-    CHECK(shown(w2));
-    CHECK(shown(conn3));
+    EXPECT_FALSE(shown(w0));
+    EXPECT_FALSE(shown(deep1));
+    EXPECT_FALSE(shown(conn2));
+    EXPECT_TRUE(shown(w1));
+    EXPECT_TRUE(shown(w2));
+    EXPECT_TRUE(shown(conn3));
 
     // A jump (zoom_to: fit, zoom to range or zone) lays out the new view at once.
     pan_to(50000);
-    CHECK(shown(w0));
-    CHECK(shown(w2));  // (lingering)
+    EXPECT_TRUE(shown(w0));
+    EXPECT_TRUE(shown(w2));  // (lingering)
     tl.zoom_to(s.to_timeline(50000), s.to_timeline(150000), false);
     settle();
-    CHECK_FALSE(shown(w2));
+    EXPECT_FALSE(shown(w2));
     // 0: idle rows go at once while panning too.
     tl.settings.idle_linger_s = 0;
     pan_to(150000);
-    CHECK_FALSE(shown(w0));
-    CHECK_FALSE(shown(deep1));
-    CHECK(shown(w2));
-    CHECK(draw_data_finite());
+    EXPECT_FALSE(shown(w0));
+    EXPECT_FALSE(shown(deep1));
+    EXPECT_TRUE(shown(w2));
+    EXPECT_TRUE(draw_data_finite());
 }
 
-TEST_CASE("headless UI: zoom to zone scrolls the zone's row into view") {
+// headless UI: zoom to zone scrolls the zone's row into view
+TEST(ViewerUi, HeadlessUIZoomToZoneScrollsTheZonesRowIntoView) {
     Headless h;
     AppOptions ao;
     ao.discovery = false;
@@ -2553,9 +2587,9 @@ TEST_CASE("headless UI: zoom to zone scrolls the zone's row into view") {
     tl.settings.hide_idle_tracks = false;  // (a fixed layout: every row of every track)
     auto ref_on = [&](uint64_t id, int64_t t, int depth = 0) {
         const Track* tr = m.find_track(0, id);
-        REQUIRE(tr);
+        SVKT_THROW_ON_FAILURE(EXPECT_TRUE(tr));
         const ZoneRef r = m.zone_at(tr->index, t, static_cast<uint16_t>(depth));
-        REQUIRE(r.valid());
+        SVKT_THROW_ON_FAILURE(EXPECT_TRUE(r.valid()));
         return r;
     };
     auto on_screen = [&](const ZoneRef& r) {
@@ -2564,16 +2598,16 @@ TEST_CASE("headless UI: zoom to zone scrolls the zone's row into view") {
     };
     auto settle = [&] {
         for (int i = 0; i < 3 || (tl.animating() && i < 400); ++i) frame(app);
-        CHECK_FALSE(tl.animating());
+        EXPECT_FALSE(tl.animating());
     };
     const Stream& s = m.stream(0);
     tl.zoom_to(s.to_timeline(0), s.to_timeline(4100), false);
     settle();
     const ZoneRef top = ref_on(1, 1500, 0), bottom = ref_on(1, 1500, int(kDepth) - 1), last = ref_on(2 + 39, 3925);
-    REQUIRE(tl.content_height() > 2 * (tl.tracks_view_bottom() - tl.tracks_view_top()));
-    CHECK(on_screen(top));
-    CHECK_FALSE(on_screen(bottom));  // the track header is on screen, its deepest row is not
-    CHECK_FALSE(on_screen(last));
+    ASSERT_GT(tl.content_height(), 2 * (tl.tracks_view_bottom() - tl.tracks_view_top()));
+    EXPECT_TRUE(on_screen(top));
+    EXPECT_FALSE(on_screen(bottom));  // the track header is on screen, its deepest row is not
+    EXPECT_FALSE(on_screen(last));
 
     // The rows' scrollbar, in the column right of the tracks: dragged to its bottom it shows the last track, the
     // wheel over it scrolls the rows.
@@ -2588,42 +2622,42 @@ TEST_CASE("headless UI: zoom to zone scrolls the zone's row into view") {
         }
         frame(app, &end, 0, true);
         settle();
-        CHECK(on_screen(last));
-        CHECK_FALSE(on_screen(top));
+        EXPECT_TRUE(on_screen(last));
+        EXPECT_FALSE(on_screen(top));
         frame(app, &grab);
         ImGui::GetIO().AddMouseWheelEvent(0, 1000);
         frame(app, &grab);
         settle();
-        CHECK(on_screen(top));
-        CHECK_FALSE(on_screen(last));
+        EXPECT_TRUE(on_screen(top));
+        EXPECT_FALSE(on_screen(last));
     }
 
     // Deepest row of a track whose header is on screen.
     tl.zoom_to_zone(bottom, true);
     settle();
-    CHECK(on_screen(bottom));
+    EXPECT_TRUE(on_screen(bottom));
     // A zone on the last track, far below.
     tl.zoom_to_zone(last, true);
     settle();
-    CHECK(on_screen(last));
-    CHECK_FALSE(on_screen(top));
+    EXPECT_TRUE(on_screen(last));
+    EXPECT_FALSE(on_screen(top));
     // And back up, without animation.
     tl.zoom_to_zone(top, false);
     settle();
-    CHECK(on_screen(top));
+    EXPECT_TRUE(on_screen(top));
     // A zone already on screen does not scroll.
     ImVec2 before, after;
-    REQUIRE(tl.screen_pos_of(top, before));
+    ASSERT_TRUE(tl.screen_pos_of(top, before));
     tl.zoom_to_zone(ref_on(1, 1500, 3), true);
     settle();
-    REQUIRE(tl.screen_pos_of(top, after));
-    CHECK(after.y == before.y);
+    ASSERT_TRUE(tl.screen_pos_of(top, after));
+    EXPECT_EQ(after.y, before.y);
 
     // Rows at the edges of the view: the first / last fully visible row does not scroll; its neighbour across the
     // edge, when the edge cuts it, moves by less than a row and is then fully visible.
     auto row_y = [&](int d) {
         ImVec2 p;
-        REQUIRE(tl.screen_pos_of(ref_on(1, 1500, d), p));
+        SVKT_THROW_ON_FAILURE(EXPECT_TRUE(tl.screen_pos_of(ref_on(1, 1500, d), p)));
         return p.y;
     };
     const float lane_h = row_y(1) - row_y(0), half = lane_h * 0.5f;
@@ -2635,39 +2669,40 @@ TEST_CASE("headless UI: zoom to zone scrolls the zone's row into view") {
     };
     int cut_rows = 0;
     auto check_edge = [&](int inside, int outside) {
-        REQUIRE(fully_visible(inside));
+        SVKT_THROW_ON_FAILURE(EXPECT_TRUE(fully_visible(inside)));
         float y0 = row_y(inside);
         tl.zoom_to_zone(ref_on(1, 1500, inside), true);
         settle();
-        CHECK(row_y(inside) == y0);
+        EXPECT_EQ(row_y(inside), y0);
         y0 = row_y(outside);
         const bool cut = y0 + half > view_top() + 2 && y0 - half < tl.tracks_view_bottom() - 2;
-        REQUIRE_FALSE(fully_visible(outside));
+        SVKT_THROW_ON_FAILURE(EXPECT_FALSE(fully_visible(outside)));
         tl.zoom_to_zone(ref_on(1, 1500, outside), true);
         settle();
-        CHECK(fully_visible(outside));
+        EXPECT_TRUE(fully_visible(outside));
         if (cut) {
-            CHECK(std::fabs(row_y(outside) - y0) < lane_h);
+            EXPECT_LT(std::fabs(row_y(outside) - y0), lane_h);
             ++cut_rows;
         }
     };
     // Bottom edge: the view is at the top, the rows of "deep" run out of it at the bottom.
     int last_full = 0;
     while (last_full + 1 < int(kDepth) && fully_visible(last_full + 1)) ++last_full;
-    REQUIRE(last_full + 1 < int(kDepth));
+    ASSERT_LT(last_full + 1, int(kDepth));
     check_edge(last_full, last_full + 1);
     // Top edge: with the deepest row in view the header of "deep" is above the view.
     tl.zoom_to_zone(bottom, true);
     settle();
     int first_full = int(kDepth) - 1;
     while (first_full > 0 && fully_visible(first_full - 1)) --first_full;
-    REQUIRE(first_full > 0);
+    ASSERT_GT(first_full, 0);
     check_edge(first_full, first_full - 1);
-    CHECK(cut_rows > 0);  // (at least one of the two edges cuts a row in this window size)
-    CHECK(draw_data_finite());
+    EXPECT_GT(cut_rows, 0);  // (at least one of the two edges cuts a row in this window size)
+    EXPECT_TRUE(draw_data_finite());
 }
 
-TEST_CASE("headless UI: zoom to zone reveals a track that the layout did not show yet") {
+// headless UI: zoom to zone reveals a track that the layout did not show yet
+TEST(ViewerUi, HeadlessUIZoomToZoneRevealsATrackThatTheLayoutDidNotShowYet) {
     // With hide_idle_tracks the rows depend on the view, and a layout costing more than 1 ms is rebuilt at a limited
     // rate (Timeline::build_layout): the reveal must not be spent on the rows of the view before the zoom. (On a
     // machine where this layout takes less than 1 ms the test passes without exercising that.) The frames after the
@@ -2694,25 +2729,26 @@ TEST_CASE("headless UI: zoom to zone reveals a track that the layout did not sho
     TraceModel& m = app.model();
     Timeline& tl = app.timeline();
     tl.set_auto_fit(false);
-    REQUIRE(tl.settings.hide_idle_tracks);  // the default
+    ASSERT_TRUE(tl.settings.hide_idle_tracks);  // the default
     const Stream& s = m.stream(0);
     tl.zoom_to(s.to_timeline(899000), s.to_timeline(901000), false);
     for (int i = 0; i < 3; ++i) frame(app);
     const Track* tr = m.find_track(0, 2 + kThreads - 1);
-    REQUIRE(tr);
+    ASSERT_TRUE(tr);
     const ZoneRef last = m.zone_at(tr->index, 1050, 0);
-    REQUIRE(last.valid());
+    ASSERT_TRUE(last.valid());
     ImVec2 p;
-    CHECK_FALSE(tl.screen_pos_of(last, p));  // idle in this view: not laid out
+    EXPECT_FALSE(tl.screen_pos_of(last, p));  // idle in this view: not laid out
     tl.zoom_to_zone(last, false);
     for (int i = 0; i < 2; ++i) frame_throttled(app);
-    REQUIRE(tl.screen_pos_of(last, p));
-    CHECK(p.y >= tl.tracks_view_top());
-    CHECK(p.y <= tl.tracks_view_bottom());
-    CHECK(draw_data_finite());
+    ASSERT_TRUE(tl.screen_pos_of(last, p));
+    EXPECT_GE(p.y, tl.tracks_view_top());
+    EXPECT_LE(p.y, tl.tracks_view_bottom());
+    EXPECT_TRUE(draw_data_finite());
 }
 
-TEST_CASE("headless UI: focus on the arranged tracks hides everything else") {
+// headless UI: focus on the arranged tracks hides everything else
+TEST(ViewerUi, HeadlessUIFocusOnTheArrangedTracksHidesEverythingElse) {
     Headless h;
     AppOptions ao;
     ao.discovery = false;
@@ -2741,9 +2777,9 @@ TEST_CASE("headless UI: focus on the arranged tracks hides everything else") {
     Timeline& tl = app.timeline();
     auto ref_on = [&](uint64_t id, int64_t t) {
         const Track* tr = m.find_track(0, id);
-        REQUIRE(tr);
+        SVKT_THROW_ON_FAILURE(EXPECT_TRUE(tr));
         const ZoneRef r = m.zone_at(tr->index, t, 0);
-        REQUIRE(r.valid());
+        SVKT_THROW_ON_FAILURE(EXPECT_TRUE(r.valid()));
         return r;
     };
     auto shown = [&](const ZoneRef& r) {
@@ -2761,55 +2797,56 @@ TEST_CASE("headless UI: focus on the arranged tracks hides everything else") {
     // Focus without an arrangement changes nothing.
     tl.set_arrange_focus(true);
     settle();
-    CHECK_FALSE(tl.focus_active());
-    CHECK(shown(zmain));
+    EXPECT_FALSE(tl.focus_active());
+    EXPECT_TRUE(shown(zmain));
     const float h_all = tl.content_height();
 
     // Arranging with focus on: only the chain's five tracks are laid out, the flow arrows between them still drawn.
     tl.select(z2, false);
     tl.arrange_related();
     settle();
-    REQUIRE(tl.arranged_tracks().size() == chain.size());
-    CHECK(tl.focus_active());
-    for (const ZoneRef& r : chain) CHECK(shown(r));
-    CHECK_FALSE(shown(zmain));
-    CHECK_FALSE(shown(z4));
-    CHECK(tl.content_height() < h_all);
-    CHECK(tl.flow_anchors(F).size() == 2);
+    ASSERT_EQ(tl.arranged_tracks().size(), chain.size());
+    EXPECT_TRUE(tl.focus_active());
+    for (const ZoneRef& r : chain) EXPECT_TRUE(shown(r));
+    EXPECT_FALSE(shown(zmain));
+    EXPECT_FALSE(shown(z4));
+    EXPECT_LT(tl.content_height(), h_all);
+    EXPECT_EQ(tl.flow_anchors(F).size(), 2);
 
     // Off and on again.
     tl.set_arrange_focus(false);
     settle();
-    CHECK(shown(zmain));
-    CHECK(shown(z2));
+    EXPECT_TRUE(shown(zmain));
+    EXPECT_TRUE(shown(z2));
     tl.set_arrange_focus(true);
     settle();
-    CHECK_FALSE(shown(zmain));
+    EXPECT_FALSE(shown(zmain));
 
     // Revealing a zone outside the arrangement (Find, related list) leaves the focus.
     tl.select(z4, true);
     settle();
-    CHECK_FALSE(tl.arrange_focus());
-    CHECK(shown(z4));
-    CHECK(shown(zmain));
+    EXPECT_FALSE(tl.arrange_focus());
+    EXPECT_TRUE(shown(z4));
+    EXPECT_TRUE(shown(zmain));
 
     // Sticky: clearing keeps the choice, the next arrangement is focused at once.
     tl.set_arrange_focus(true);
     tl.clear_arrangement();
     settle();
-    CHECK(tl.arrange_focus());
-    CHECK_FALSE(tl.focus_active());
-    CHECK(shown(zmain));
+    EXPECT_TRUE(tl.arrange_focus());
+    EXPECT_FALSE(tl.focus_active());
+    EXPECT_TRUE(shown(zmain));
     tl.select(z6, false);
     tl.arrange_related();
     settle();
-    CHECK(tl.focus_active());
-    CHECK_FALSE(shown(zmain));
-    CHECK(shown(z6));
-    CHECK(draw_data_finite());
+    EXPECT_TRUE(tl.focus_active());
+    EXPECT_FALSE(shown(zmain));
+    EXPECT_TRUE(shown(z6));
+    EXPECT_TRUE(draw_data_finite());
 }
 
-TEST_CASE("headless UI: arranging keeps the tracks a flow passes outside any zone") {
+// headless UI: arranging keeps the tracks a flow passes outside any zone
+TEST(ViewerUi, HeadlessUIArrangingKeepsTheTracksAFlowPassesOutsideAnyZone) {
     // A coroutine started from an event loop: the flow begins on a thread that has no zone open at that moment, and
     // a later hop passes another thread the same way. Those tracks hold no related zone, but the arrows end there.
     Headless h;
@@ -2841,12 +2878,12 @@ TEST_CASE("headless UI: arranging keeps the tracks a flow passes outside any zon
     Timeline& tl = app.timeline();
     auto track = [&](uint64_t id) {
         const Track* tr = m.find_track(0, id);
-        REQUIRE(tr);
+        SVKT_THROW_ON_FAILURE(EXPECT_TRUE(tr));
         return tr->index;
     };
     const uint32_t tmain = track(1), t2 = track(2), t5 = track(5);
     const ZoneRef z2 = m.zone_at(t2, 1500, 0);
-    REQUIRE(z2.valid());
+    ASSERT_TRUE(z2.valid());
     auto settle = [&] {
         for (int i = 0; i < 100 && tl.related_busy(); ++i) frame(app);
         for (int i = 0; i < 5; ++i) frame(app);
@@ -2861,19 +2898,20 @@ TEST_CASE("headless UI: arranging keeps the tracks a flow passes outside any zon
     tl.select(z2, false);
     tl.set_arrange_focus(true);
     // In flow order: the point on w5 before the selection, the one on main after its begin.
-    CHECK(arranged(0) == std::vector<uint32_t>{t5, t2, tmain});
-    REQUIRE(tl.focus_active());
+    EXPECT_EQ(arranged(0), (std::vector<uint32_t>{t5, t2, tmain}));
+    ASSERT_TRUE(tl.focus_active());
     // Only these: both arrows are still drawn, each with both ends laid out.
-    CHECK(tl.flow_anchors(F).size() == 2);
-    CHECK(tl.flow_anchors(G).size() == 3);
+    EXPECT_EQ(tl.flow_anchors(F).size(), 2);
+    EXPECT_EQ(tl.flow_anchors(G).size(), 3);
     // One direction: only the points on that side of the selection.
-    CHECK(arranged(1u << int(RelatedDirection::Preceding)) == std::vector<uint32_t>{t5, t2, tmain});
-    CHECK(arranged(1u << int(RelatedDirection::Following)) == std::vector<uint32_t>{t2, tmain});
-    CHECK(tl.flow_anchors(F).size() == 1);  // (w5 is not laid out now)
-    CHECK(draw_data_finite());
+    EXPECT_EQ(arranged(1u << int(RelatedDirection::Preceding)), (std::vector<uint32_t>{t5, t2, tmain}));
+    EXPECT_EQ(arranged(1u << int(RelatedDirection::Following)), (std::vector<uint32_t>{t2, tmain}));
+    EXPECT_EQ(tl.flow_anchors(F).size(), 1);  // (w5 is not laid out now)
+    EXPECT_TRUE(draw_data_finite());
 }
 
-TEST_CASE("headless UI: flow point names next to the points (N) and in the Flows list") {
+// headless UI: flow point names next to the points (N) and in the Flows list
+TEST(ViewerUi, HeadlessUIFlowPointNamesNextToThePointsNAndInTheFlowsList) {
     Headless h;
     AppOptions ao;
     ao.discovery = false;
@@ -2903,42 +2941,43 @@ TEST_CASE("headless UI: flow point names next to the points (N) and in the Flows
     TraceModel& m = app.model();
     Timeline& tl = app.timeline();
     const std::vector<ResolvedFlowPoint> chain = m.flow_chain(F);
-    REQUIRE(chain.size() == 3);
-    CHECK(chain[0].name == 0);
-    CHECK(m.str(chain[1].name) == "wake");
-    CHECK_FALSE(chain[1].bound);
-    CHECK(m.str(chain[2].name) == "resume");
+    ASSERT_EQ(chain.size(), 3);
+    EXPECT_EQ(chain[0].name, 0);
+    EXPECT_EQ(m.str(chain[1].name), "wake");
+    EXPECT_FALSE(chain[1].bound);
+    EXPECT_EQ(m.str(chain[2].name), "resume");
     const Track* tm = m.find_track(0, 1);
-    REQUIRE(tm);
+    ASSERT_TRUE(tm);
     const ZoneRef zmain = m.zone_at(tm->index, 1500, 0);
-    REQUIRE(zmain.valid());
+    ASSERT_TRUE(zmain.valid());
     tl.fit_all(false);
     tl.select(zmain, false);
     app.show_tab(App::Tab::Selection);  // the Flows list draws the names too
     for (int i = 0; i < 5; ++i) frame(app);
-    REQUIRE(tl.stats().flows == 2);  // the selection's flow
-    CHECK(tl.stats().flow_labels == 0);
+    ASSERT_EQ(tl.stats().flows, 2);  // the selection's flow
+    EXPECT_EQ(tl.stats().flow_labels, 0);
     // Off, but a flow hovered (here in a panel): its names are drawn, the selection's flow still has none.
     tl.hover_flow(G);
     frame(app);
-    CHECK(tl.stats().flow_labels == 2);
+    EXPECT_EQ(tl.stats().flow_labels, 2);
     frame(app);
-    CHECK(tl.stats().flow_labels == 0);
+    EXPECT_EQ(tl.stats().flow_labels, 0);
     // On: the two named points of the selection's flow; with all flows in view, G's two as well.
     key(app, ImGuiKey_N);
     for (int i = 0; i < 3; ++i) frame(app);
-    CHECK(tl.settings.flow_labels);
-    CHECK(tl.stats().flow_labels == 2);
+    EXPECT_TRUE(tl.settings.flow_labels);
+    EXPECT_EQ(tl.stats().flow_labels, 2);
     tl.settings.all_flows_in_view = true;
     for (int i = 0; i < 3; ++i) frame(app);
-    CHECK(tl.stats().flow_labels == 4);
+    EXPECT_EQ(tl.stats().flow_labels, 4);
     key(app, ImGuiKey_N);
     for (int i = 0; i < 3; ++i) frame(app);
-    CHECK(tl.stats().flow_labels == 0);
-    CHECK(draw_data_finite());
+    EXPECT_EQ(tl.stats().flow_labels, 0);
+    EXPECT_TRUE(draw_data_finite());
 }
 
-TEST_CASE("headless UI: the names that change the timeline when toggled (filter_relevance)") {
+// headless UI: the names that change the timeline when toggled (filter_relevance)
+TEST(ViewerUi, HeadlessUITheNamesThatChangeTheTimelineWhenToggledFilterRelevance) {
     Headless h;
     AppOptions ao;
     ao.discovery = false;
@@ -2971,8 +3010,8 @@ TEST_CASE("headless UI: the names that change the timeline when toggled (filter_
     TraceModel& m = app.model();
     Timeline& tl = app.timeline();
     tl.set_auto_fit(false);
-    REQUIRE(m.streams().size() == 2);
-    REQUIRE(tl.settings.hide_idle_tracks);  // the default
+    ASSERT_EQ(m.streams().size(), 2);
+    ASSERT_TRUE(tl.settings.hide_idle_tracks);  // the default
     auto settle = [&] {
         for (int i = 0; i < 100 && tl.related_busy(); ++i) frame(app);
         for (int i = 0; i < 3; ++i) frame(app);
@@ -2986,70 +3025,71 @@ TEST_CASE("headless UI: the names that change the timeline when toggled (filter_
     auto relevant = [&] {
         const std::vector<uint8_t> rel = tl.filter_relevance();
         const auto& es = tl.filter_entries();
-        REQUIRE(rel.size() == es.size());
+        SVKT_THROW_ON_FAILURE(EXPECT_EQ(rel.size(), es.size()));
         std::string out;
         for (size_t i = 0; i < es.size(); ++i)
             if (rel[i]) out += (out.empty() ? "" : " ") + std::string(es[i].fiber ? "fiber:" : "") + es[i].name;
         return out;
     };
     settle();
-    REQUIRE(tl.filter_entries().size() == 7);
+    ASSERT_EQ(tl.filter_entries().size(), 7);
 
     // Hide idle tracks: the names with something in the view.
     view(900, 1600);
-    CHECK(relevant() == "a c d main fiber:early");
+    EXPECT_EQ(relevant(), "a c d main fiber:early");
     // Hidden names count by their tracks' use of the view (showing them would add a row).
     tl.set_name_hidden(false, "a", true);
     tl.set_name_hidden(false, "b", true);
     tl.set_name_hidden(true, "early", true);
     settle();
-    CHECK(relevant() == "a c d main fiber:early");
+    EXPECT_EQ(relevant(), "a c d main fiber:early");
     tl.show_all_names();
     const uint64_t v = tl.filter_relevance_version();
     view(4900, 5600);
-    CHECK(relevant() == "b main");
-    CHECK(tl.filter_relevance_version() != v);
+    EXPECT_EQ(relevant(), "b main");
+    EXPECT_NE(tl.filter_relevance_version(), v);
     view(7900, 9100);
-    CHECK(relevant() == "main fiber:late");
+    EXPECT_EQ(relevant(), "main fiber:late");
 
     // A hidden process: its names change nothing.
     view(900, 1600);
     tl.set_stream_visible(1, false);
     settle();
-    CHECK(relevant() == "a c main fiber:early");
+    EXPECT_EQ(relevant(), "a c main fiber:early");
     tl.set_stream_visible(1, true);
     settle();
 
     // Without hide idle tracks every name counts.
     tl.settings.hide_idle_tracks = false;
     settle();
-    CHECK(relevant() == "a b c d main fiber:early fiber:late");
+    EXPECT_EQ(relevant(), "a b c d main fiber:early fiber:late");
 
     // Only these: the arranged tracks (a, c), also when idle in the view.
     const Track* ta = m.find_track(0, 2);
-    REQUIRE(ta);
+    ASSERT_TRUE(ta);
     const ZoneRef za = m.zone_at(ta->index, 1200, 0);
-    REQUIRE(za.valid());
+    ASSERT_TRUE(za.valid());
     tl.select(za, false);
     tl.arrange_related();
     tl.set_arrange_focus(true);
     settle();
-    REQUIRE(tl.focus_active());
-    CHECK(relevant() == "a c");
+    ASSERT_TRUE(tl.focus_active());
+    EXPECT_EQ(relevant(), "a c");
     tl.settings.hide_idle_tracks = true;
     view(4900, 5600);
-    CHECK(relevant() == "a c");
+    EXPECT_EQ(relevant(), "a c");
     tl.set_name_hidden(false, "c", true);  // a hidden arranged name still counts
     settle();
-    CHECK(relevant() == "a c");
+    EXPECT_EQ(relevant(), "a c");
     // Focus off: the arranged tracks stay (also when idle), the rest follows the view.
     tl.set_arrange_focus(false);
     settle();
-    CHECK(relevant() == "a b c main");
-    CHECK(draw_data_finite());
+    EXPECT_EQ(relevant(), "a b c main");
+    EXPECT_TRUE(draw_data_finite());
 }
 
-TEST_CASE("headless UI: zoom to range stays with auto-fit and follow-live on") {
+// headless UI: zoom to range stays with auto-fit and follow-live on
+TEST(ViewerUi, HeadlessUIZoomToRangeStaysWithAutoFitAndFollowLiveOn) {
     // Auto-fit is on in interactive use (the other tests turn it off): a zoom the user asked for must not be undone
     // by it, nor by follow-live, once the animation ends.
     Headless h;
@@ -3064,9 +3104,9 @@ TEST_CASE("headless UI: zoom to range stays with auto-fit and follow-live on") {
     for (int i = 0; i < 3; ++i) frame(app);
     const TraceModel& m = app.model();
     Timeline& tl = app.timeline();
-    REQUIRE_FALSE(tl.user_navigated());
-    CHECK(tl.view_begin() <= m.timeline_first());  // auto-fit
-    CHECK(tl.view_end() >= m.timeline_last());
+    ASSERT_FALSE(tl.user_navigated());
+    EXPECT_LE(tl.view_begin(), m.timeline_first());  // auto-fit
+    EXPECT_GE(tl.view_end(), m.timeline_last());
     const Stream& s = m.stream(0);
     auto zoom_and_check = [&](int64_t a, int64_t e) {
         const int64_t t0 = s.to_timeline(a), t1 = s.to_timeline(e);
@@ -3074,10 +3114,10 @@ TEST_CASE("headless UI: zoom to range stays with auto-fit and follow-live on") {
         key(app, ImGuiKey_Z);
         for (int i = 0; i < 400 && tl.animating(); ++i) frame(app);
         for (int i = 0; i < 5; ++i) frame(app);  // frames after the animation ended
-        CHECK_FALSE(tl.animating());
-        CHECK_FALSE(tl.follow_live);
-        CHECK(tl.view_begin() == t0);
-        CHECK(std::llabs(tl.view_end() - t1) <= 1);
+        EXPECT_FALSE(tl.animating());
+        EXPECT_FALSE(tl.follow_live);
+        EXPECT_EQ(tl.view_begin(), t0);
+        EXPECT_LE(std::llabs(tl.view_end() - t1), 1);
     };
     zoom_and_check(200000, 300000);
     // Follow live on: the zoom stops following (as zoom to zone does).
@@ -3091,11 +3131,12 @@ TEST_CASE("headless UI: zoom to range stays with auto-fit and follow-live on") {
     tl.zoom_to_range();
     for (int i = 0; i < 400 && tl.animating(); ++i) frame(app);
     for (int i = 0; i < 5; ++i) frame(app);
-    CHECK(tl.view_begin() == s.to_timeline(600000));
-    CHECK(draw_data_finite());
+    EXPECT_EQ(tl.view_begin(), s.to_timeline(600000));
+    EXPECT_TRUE(draw_data_finite());
 }
 
-TEST_CASE("headless UI: revealing a zone shows its hidden process; reveal without selecting") {
+// headless UI: revealing a zone shows its hidden process; reveal without selecting
+TEST(ViewerUi, HeadlessUIRevealingAZoneShowsItsHiddenProcessRevealWithoutSelecting) {
     Headless h;
     AppOptions ao;
     ao.discovery = false;
@@ -3128,15 +3169,15 @@ TEST_CASE("headless UI: revealing a zone shows its hidden process; reveal withou
         r3_feed(app, b);
     }
     TraceModel& m = app.model();
-    REQUIRE(m.streams().size() == 2);
+    ASSERT_EQ(m.streams().size(), 2);
     Timeline& tl = app.timeline();
     tl.set_auto_fit(false);
     tl.settings.fiber_group_auto_open = 4;
     auto ref_on = [&](uint32_t stream, uint64_t id, int64_t t) {
         const Track* tr = m.find_track(stream, id);
-        REQUIRE(tr);
+        SVKT_THROW_ON_FAILURE(EXPECT_TRUE(tr));
         const ZoneRef r = m.zone_at(tr->index, t, 0);
-        REQUIRE(r.valid());
+        SVKT_THROW_ON_FAILURE(EXPECT_TRUE(r.valid()));
         return r;
     };
     auto on_screen = [&](const ZoneRef& r) {
@@ -3150,16 +3191,16 @@ TEST_CASE("headless UI: revealing a zone shows its hidden process; reveal withou
     const Stream& sa = m.stream(0);
     tl.zoom_to(sa.to_timeline(900), sa.to_timeline(2100), false);
     settle();
-    CHECK(on_screen(za));
+    EXPECT_TRUE(on_screen(za));
 
     // Find / related list "select" on a zone of a hidden process: the process is shown again.
     tl.set_stream_visible(1, false);
     settle();
-    CHECK_FALSE(on_screen(zb));
+    EXPECT_FALSE(on_screen(zb));
     tl.select(zb, true);
     settle();
-    CHECK(tl.stream_visible(1));
-    CHECK(on_screen(zb));
+    EXPECT_TRUE(tl.stream_visible(1));
+    EXPECT_TRUE(on_screen(zb));
 
     // Related list name click: reveal without selecting (the selection and its list stay), here in a hidden process
     // and a collapsed fiber group, below the 40 tracks of process A.
@@ -3167,16 +3208,17 @@ TEST_CASE("headless UI: revealing a zone shows its hidden process; reveal withou
     tl.set_stream_visible(1, false);
     tl.zoom_to(sa.to_timeline(900), sa.to_timeline(2100), false);
     settle();
-    CHECK_FALSE(on_screen(zfib));
+    EXPECT_FALSE(on_screen(zfib));
     tl.reveal(zfib);
     settle();
-    CHECK(tl.selected() == za);
-    CHECK(tl.stream_visible(1));
-    CHECK(on_screen(zfib));
-    CHECK(draw_data_finite());
+    EXPECT_EQ(tl.selected(), za);
+    EXPECT_TRUE(tl.stream_visible(1));
+    EXPECT_TRUE(on_screen(zfib));
+    EXPECT_TRUE(draw_data_finite());
 }
 
-TEST_CASE("headless UI: back / forward through the selection history") {
+// headless UI: back / forward through the selection history
+TEST(ViewerUi, HeadlessUIBackForwardThroughTheSelectionHistory) {
     Headless h;
     AppOptions ao;
     ao.discovery = false;
@@ -3200,9 +3242,9 @@ TEST_CASE("headless UI: back / forward through the selection history") {
     ZoneRef z[4];
     for (uint32_t i = 0; i < 4; ++i) {
         const Track* tr = m.find_track(0, 2 + i);
-        REQUIRE(tr);
+        ASSERT_TRUE(tr);
         z[i] = m.zone_at(tr->index, int64_t(1000000 * (i + 1) + 500), 0);
-        REQUIRE(z[i].valid());
+        ASSERT_TRUE(z[i].valid());
     }
     auto settle = [&] {
         for (int i = 0; i < 3 || (tl.animating() && i < 400); ++i) frame(app);
@@ -3225,67 +3267,68 @@ TEST_CASE("headless UI: back / forward through the selection history") {
     };
     tl.zoom_to(s.to_timeline(900000), s.to_timeline(4100000), false);
     settle();
-    CHECK_FALSE(tl.can_go_back());
-    CHECK_FALSE(tl.can_go_forward());
+    EXPECT_FALSE(tl.can_go_back());
+    EXPECT_FALSE(tl.can_go_forward());
     tl.select(z[0], false);
     tl.select(z[0], false);  // the same zone again: no new entry
     tl.select(z[1], false);
     tl.select(z[2], false);
-    CHECK(tl.history_size() == 3);
-    CHECK(tl.can_go_back());
-    CHECK_FALSE(tl.can_go_forward());
+    EXPECT_EQ(tl.history_size(), 3);
+    EXPECT_TRUE(tl.can_go_back());
+    EXPECT_FALSE(tl.can_go_forward());
 
     // Back (the mouse's back button, then Alt+Left) selects the previous zones again and brings them into view.
     tl.zoom_to(s.to_timeline(3900000), s.to_timeline(4100000), false);
     settle();
-    CHECK_FALSE(in_view(1));
+    EXPECT_FALSE(in_view(1));
     mouse_button(3);
-    CHECK(tl.selected() == z[1]);
-    CHECK(in_view(1));
+    EXPECT_EQ(tl.selected(), z[1]);
+    EXPECT_TRUE(in_view(1));
     alt_arrow(false);
-    CHECK(tl.selected() == z[0]);
-    CHECK(in_view(0));
-    CHECK_FALSE(tl.can_go_back());
-    CHECK(tl.can_go_forward());
+    EXPECT_EQ(tl.selected(), z[0]);
+    EXPECT_TRUE(in_view(0));
+    EXPECT_FALSE(tl.can_go_back());
+    EXPECT_TRUE(tl.can_go_forward());
     // Forward (Alt+Right, the mouse's forward button) again.
     alt_arrow(true);
-    CHECK(tl.selected() == z[1]);
+    EXPECT_EQ(tl.selected(), z[1]);
     mouse_button(4);
-    CHECK(tl.selected() == z[2]);
-    CHECK(in_view(2));
-    CHECK_FALSE(tl.can_go_forward());
-    CHECK(tl.history_size() == 3);  // going back and forward records nothing
+    EXPECT_EQ(tl.selected(), z[2]);
+    EXPECT_TRUE(in_view(2));
+    EXPECT_FALSE(tl.can_go_forward());
+    EXPECT_EQ(tl.history_size(), 3);  // going back and forward records nothing
 
     // Clearing the selection is not a step: back returns to the zone that was selected.
     key(app, ImGuiKey_Escape);
-    CHECK_FALSE(tl.selected().valid());
+    EXPECT_FALSE(tl.selected().valid());
     alt_arrow(false);
-    CHECK(tl.selected() == z[2]);
+    EXPECT_EQ(tl.selected(), z[2]);
     alt_arrow(false);
-    CHECK(tl.selected() == z[1]);
+    EXPECT_EQ(tl.selected(), z[1]);
 
     // A new selection after going back drops the entries ahead.
     tl.select(z[3], false);
-    CHECK_FALSE(tl.can_go_forward());
-    CHECK(tl.history_size() == 3);
+    EXPECT_FALSE(tl.can_go_forward());
+    EXPECT_EQ(tl.history_size(), 3);
     alt_arrow(false);
-    CHECK(tl.selected() == z[1]);
+    EXPECT_EQ(tl.selected(), z[1]);
 
     // The arrow keys alone pan and do not navigate; without anything to go back to, back does nothing.
     key(app, ImGuiKey_LeftArrow);
-    CHECK(tl.selected() == z[1]);
+    EXPECT_EQ(tl.selected(), z[1]);
     alt_arrow(false);
-    CHECK(tl.selected() == z[0]);
-    CHECK_FALSE(app.go_back_forward(false));
-    CHECK(tl.selected() == z[0]);
+    EXPECT_EQ(tl.selected(), z[0]);
+    EXPECT_FALSE(app.go_back_forward(false));
+    EXPECT_EQ(tl.selected(), z[0]);
 
     // A bounded history.
     for (size_t k = 0; k < Timeline::kHistoryMax + 10; ++k) tl.select(z[k % 2 ? 3 : 2], false);
-    CHECK(tl.history_size() == Timeline::kHistoryMax);
-    CHECK(draw_data_finite());
+    EXPECT_EQ(tl.history_size(), Timeline::kHistoryMax);
+    EXPECT_TRUE(draw_data_finite());
 }
 
-TEST_CASE("headless UI: going to a thread name or fiber group scrolls to each of its places in turn") {
+// headless UI: going to a thread name or fiber group scrolls to each of its places in turn
+TEST(ViewerUi, HeadlessUIGoingToAThreadNameOrFiberGroupScrollsToEachOfItsPlacesInTurn) {
     Headless h;
     AppOptions ao;
     ao.discovery = false;
@@ -3315,16 +3358,16 @@ TEST_CASE("headless UI: going to a thread name or fiber group scrolls to each of
         r3_feed(app, b);
     }
     TraceModel& m = app.model();
-    REQUIRE(m.streams().size() == 2);
+    ASSERT_EQ(m.streams().size(), 2);
     Timeline& tl = app.timeline();
     tl.set_auto_fit(false);
     tl.settings.hide_idle_tracks = false;
     tl.settings.fiber_group_auto_open = 100;  // (fiber rows laid out)
     auto ref_on = [&](uint32_t stream, uint64_t id) {
         const Track* tr = m.find_track(stream, id);
-        REQUIRE(tr);
+        SVKT_THROW_ON_FAILURE(EXPECT_TRUE(tr));
         const ZoneRef r = m.zone_at(tr->index, 1500, 0);
-        REQUIRE(r.valid());
+        SVKT_THROW_ON_FAILURE(EXPECT_TRUE(r.valid()));
         return r;
     };
     auto on_screen = [&](const ZoneRef& r) {
@@ -3339,51 +3382,51 @@ TEST_CASE("headless UI: going to a thread name or fiber group scrolls to each of
     const Stream& sa = m.stream(0);
     tl.zoom_to(sa.to_timeline(900), sa.to_timeline(2100), false);
     settle();
-    REQUIRE(on_screen(a0));
-    REQUIRE_FALSE(on_screen(ta));
-    REQUIRE_FALSE(on_screen(tb));
+    ASSERT_TRUE(on_screen(a0));
+    ASSERT_FALSE(on_screen(ta));
+    ASSERT_FALSE(on_screen(tb));
     const int64_t v0 = tl.view_begin(), v1 = tl.view_end();
 
     // The first "target" from the top (process A), then the next one (process B), then the first again.
     tl.go_to_name(false, "target");
     settle();
-    CHECK(on_screen(ta));
-    CHECK_FALSE(on_screen(a0));
-    CHECK(tl.view_begin() == v0);  // (the time range stays)
-    CHECK(tl.view_end() == v1);
-    CHECK(tl.flashing());  // (its label is marked)
+    EXPECT_TRUE(on_screen(ta));
+    EXPECT_FALSE(on_screen(a0));
+    EXPECT_EQ(tl.view_begin(), v0);  // (the time range stays)
+    EXPECT_EQ(tl.view_end(), v1);
+    EXPECT_TRUE(tl.flashing());  // (its label is marked)
     tl.go_to_name(false, "target");
     settle();
-    CHECK(on_screen(tb));
+    EXPECT_TRUE(on_screen(tb));
     tl.go_to_name(false, "target");
     settle();
-    CHECK(on_screen(ta));
+    EXPECT_TRUE(on_screen(ta));
     // Back at the top: a place already well in view does not scroll.
     tl.scroll_tracks_to(0);
     settle();
-    REQUIRE(on_screen(a0));
+    ASSERT_TRUE(on_screen(a0));
     ImVec2 before, after;
-    REQUIRE(tl.screen_pos_of(a0, before));
+    ASSERT_TRUE(tl.screen_pos_of(a0, before));
     tl.go_to_name(false, "a1");
     settle();
-    REQUIRE(tl.screen_pos_of(a0, after));
-    CHECK(after.y == before.y);
+    ASSERT_TRUE(tl.screen_pos_of(a0, after));
+    EXPECT_EQ(after.y, before.y);
 
     // A fiber group: its header goes to the upper third, its rows below it.
     tl.go_to_name(true, "job");
     settle();
-    CHECK(on_screen(job));
-    CHECK_FALSE(on_screen(a0));
+    EXPECT_TRUE(on_screen(job));
+    EXPECT_FALSE(on_screen(a0));
 
     // A hidden name is shown again.
     tl.scroll_tracks_to(0);
     tl.set_name_hidden(false, "target", true);
     settle();
-    CHECK_FALSE(tl.screen_pos_of(ta, before));
+    EXPECT_FALSE(tl.screen_pos_of(ta, before));
     tl.go_to_name(false, "target");
     settle();
-    CHECK_FALSE(tl.name_hidden(false, "target"));
-    CHECK(on_screen(ta));
+    EXPECT_FALSE(tl.name_hidden(false, "target"));
+    EXPECT_TRUE(on_screen(ta));
 
     // A hidden process holding the only one: shown again.
     tl.scroll_tracks_to(0);
@@ -3391,8 +3434,8 @@ TEST_CASE("headless UI: going to a thread name or fiber group scrolls to each of
     settle();
     tl.go_to_name(true, "job");
     settle();
-    CHECK(tl.stream_visible(1));
-    CHECK(on_screen(job));
+    EXPECT_TRUE(tl.stream_visible(1));
+    EXPECT_TRUE(on_screen(job));
 
     // Idle in the view (hide_idle_tracks): no row to go to; nothing moves.
     tl.settings.hide_idle_tracks = true;
@@ -3401,15 +3444,16 @@ TEST_CASE("headless UI: going to a thread name or fiber group scrolls to each of
     const int64_t idle_v0 = tl.view_begin();
     tl.go_to_name(false, "target");
     settle();
-    CHECK_FALSE(tl.screen_pos_of(ta, before));
-    CHECK(tl.view_begin() == idle_v0);
+    EXPECT_FALSE(tl.screen_pos_of(ta, before));
+    EXPECT_EQ(tl.view_begin(), idle_v0);
     // Unknown names do nothing either.
     tl.go_to_name(false, "no such thread");
     settle();
-    CHECK(draw_data_finite());
+    EXPECT_TRUE(draw_data_finite());
 }
 
-TEST_CASE("headless UI: showing a flow brings both its ends into view without selecting") {
+// headless UI: showing a flow brings both its ends into view without selecting
+TEST(ViewerUi, HeadlessUIShowingAFlowBringsBothItsEndsIntoViewWithoutSelecting) {
     Headless h;
     AppOptions ao;
     ao.discovery = false;
@@ -3443,9 +3487,9 @@ TEST_CASE("headless UI: showing a flow brings both its ends into view without se
     tl.settings.hide_idle_tracks = false;
     auto ref_on = [&](uint64_t id, int64_t t) {
         const Track* tr = m.find_track(0, id);
-        REQUIRE(tr);
+        SVKT_THROW_ON_FAILURE(EXPECT_TRUE(tr));
         const ZoneRef r = m.zone_at(tr->index, t, 0);
-        REQUIRE(r.valid());
+        SVKT_THROW_ON_FAILURE(EXPECT_TRUE(r.valid()));
         return r;
     };
     auto on_screen = [&](const ZoneRef& r) {
@@ -3460,70 +3504,71 @@ TEST_CASE("headless UI: showing a flow brings both its ends into view without se
     tl.select(z0, false);
     tl.zoom_to(s.to_timeline(900), s.to_timeline(2100), false);
     settle();
-    REQUIRE(on_screen(z0));
-    REQUIRE_FALSE(on_screen(zb));  // (the tracks do not fit: the flows' rows are below the view)
+    ASSERT_TRUE(on_screen(z0));
+    ASSERT_FALSE(on_screen(zb));  // (the tracks do not fit: the flows' rows are below the view)
     // The selection on screen keeps the highlight animation going (the window redraws at a modest rate), unless it
     // is turned off.
-    CHECK(tl.highlight_animating());
+    EXPECT_TRUE(tl.highlight_animating());
     tl.settings.animate_highlights = false;
     frame(app);
-    CHECK_FALSE(tl.highlight_animating());
+    EXPECT_FALSE(tl.highlight_animating());
     tl.settings.animate_highlights = true;
     frame(app);
     // Row pitch and view height (laid-out rows have a position also when scrolled out of view).
     ImVec2 p0, p1;
-    REQUIRE(tl.screen_pos_of(zb, p0));
-    REQUIRE(tl.screen_pos_of(ref_on(3 + kFrom, 1500), p1));
+    ASSERT_TRUE(tl.screen_pos_of(zb, p0));
+    ASSERT_TRUE(tl.screen_pos_of(ref_on(3 + kFrom, 1500), p1));
     const float pitch = p1.y - p0.y, view_h = tl.tracks_view_bottom() - tl.tracks_view_top();
-    REQUIRE(pitch > 0);
+    ASSERT_GT(pitch, 0);
     const uint64_t k = uint64_t(0.85f * view_h / pitch);
-    INFO("pitch " << pitch << ", view " << view_h << ", flow " << k);
-    REQUIRE(k >= 2);
-    REQUIRE(k <= kFlows);
+    SCOPED_TRACE(::testing::Message() << "pitch " << pitch << ", view " << view_h << ", flow " << k);
+    ASSERT_GE(k, 2);
+    ASSERT_LE(k, kFlows);
     const ZoneRef ze = ref_on(2 + kFrom + k, 50500);
-    REQUIRE_FALSE(on_screen(ze));
+    ASSERT_FALSE(on_screen(ze));
 
     tl.reveal_flow(flow_id(k));
     settle();
-    CHECK(tl.selected() == z0);
-    CHECK(tl.view_begin() <= s.to_timeline(1000));
-    CHECK(tl.view_end() >= s.to_timeline(50000));
-    CHECK(on_screen(zb));
-    CHECK(on_screen(ze));
-    CHECK(tl.flashing());  // the flow is shown emphasized for a moment
+    EXPECT_EQ(tl.selected(), z0);
+    EXPECT_LE(tl.view_begin(), s.to_timeline(1000));
+    EXPECT_GE(tl.view_end(), s.to_timeline(50000));
+    EXPECT_TRUE(on_screen(zb));
+    EXPECT_TRUE(on_screen(ze));
+    EXPECT_TRUE(tl.flashing());  // the flow is shown emphasized for a moment
 
     // Ends too far apart for one view: the revealed zone's row goes near the edge away from the other end, so that
     // the view shows more of the flow's direction (down from the begin, up from the end).
     const ZoneRef zfar = ref_on(2 + kFrom + kFlows, 50500);
     auto view_share = [&](const ZoneRef& r) {  // 0 = top of the view, 1 = bottom
         ImVec2 p;
-        REQUIRE(tl.screen_pos_of(r, p));
+        SVKT_THROW_ON_FAILURE(EXPECT_TRUE(tl.screen_pos_of(r, p)));
         return (p.y - tl.tracks_view_top()) / (tl.tracks_view_bottom() - tl.tracks_view_top());
     };
     tl.reveal(zb, zfar);
     settle();
-    REQUIRE(on_screen(zb));
-    CHECK(view_share(zb) < 0.3f);
+    ASSERT_TRUE(on_screen(zb));
+    EXPECT_LT(view_share(zb), 0.3f);
     tl.reveal(zfar, zb);
     settle();
-    REQUIRE(on_screen(zfar));
-    CHECK(view_share(zfar) > 0.7f);
+    ASSERT_TRUE(on_screen(zfar));
+    EXPECT_GT(view_share(zfar), 0.7f);
     tl.reveal_flow(flow_id(kFlows));
     settle();
-    REQUIRE(on_screen(zb));
-    CHECK(view_share(zb) < 0.3f);
-    CHECK(tl.selected() == z0);
-    CHECK(draw_data_finite());
+    ASSERT_TRUE(on_screen(zb));
+    EXPECT_LT(view_share(zb), 0.3f);
+    EXPECT_EQ(tl.selected(), z0);
+    EXPECT_TRUE(draw_data_finite());
 }
 
-TEST_CASE("headless UI: wall-clock tooltip text of a time (Timeline::wall_clock_tip)") {
+// headless UI: wall-clock tooltip text of a time (Timeline::wall_clock_tip)
+TEST(ViewerUi, HeadlessUIWallClockTooltipTextOfATimeTimelineWallClockTip) {
     Headless h;
     AppOptions ao;
     ao.discovery = false;
     App app(ao);
     const Timeline& tl = app.timeline();
     // Nothing loaded: the viewer's own clock, and it says so.
-    CHECK(tl.wall_clock_tip(0, 0, 3).find("(this viewer's clock: no clock samples loaded)") != std::string::npos);
+    EXPECT_NE(tl.wall_clock_tip(0, 0, 3).find("(this viewer's clock: no clock samples loaded)"), std::string::npos);
 
     SynthOptions so;
     so.zones = 2000;
@@ -3532,39 +3577,40 @@ TEST_CASE("headless UI: wall-clock tooltip text of a time (Timeline::wall_clock_
     app.add_synthetic(so);
     load(app);
     const TraceModel& m = app.model();
-    REQUIRE(m.streams().size() == 3);
+    ASSERT_EQ(m.streams().size(), 3);
     const Stream& s = m.stream(2);  // the synthetic stream on host "edge-box"
     const int64_t local = s.first_ns() + 1234567;
     int64_t wall = 0;
-    REQUIRE(s.wall_clock_ns(local, wall));
+    ASSERT_TRUE(s.wall_clock_ns(local, wall));
     // The stream's own clock: local time (unless the viewer's zone is UTC), then UTC, then whose clock.
     const int32_t tz = local_utc_offset_s(wall);
     std::string want = "wall clock (approx.)\n  ";
     if (tz != 0) want += format_wall_clock(wall, tz, 6) + "\n  ";
     want += format_wall_clock(wall, 0, 6) + "\n(clock of edge-box)";
-    CHECK(tl.wall_clock_tip(2, s.to_timeline(local), 6) == want);
+    EXPECT_EQ(tl.wall_clock_tip(2, s.to_timeline(local), 6), want);
     // Not a stream: the first stream with clock samples, named.
     const std::string other = tl.wall_clock_tip(UINT32_MAX, s.to_timeline(local), 3);
-    CHECK(other.find("(clock of " + m.stream(0).display_name() + ": ") != std::string::npos);
-    CHECK(other.find(" UTC\n") != std::string::npos);
+    EXPECT_NE(other.find("(clock of " + m.stream(0).display_name() + ": "), std::string::npos);
+    EXPECT_NE(other.find(" UTC\n"), std::string::npos);
 
     // Times as the time axis shows them (Messages table, message tooltips): seconds from the origin, or the wall
     // clock's time of day in the axis's zone, with the other forms in the tooltip.
     Timeline& tw = app.timeline();
     const int64_t t_tl = s.to_timeline(local);
-    CHECK(tw.wall_clock_at(2, t_tl) == wall);
-    REQUIRE(tw.settings.time_axis == TimeAxis::Relative);
-    CHECK(tw.time_label(2, t_tl) == format_timestamp(t_tl - tw.origin()));
-    CHECK(tw.time_label_tip(2, t_tl) == want);
+    EXPECT_EQ(tw.wall_clock_at(2, t_tl), wall);
+    ASSERT_EQ(tw.settings.time_axis, TimeAxis::Relative);
+    EXPECT_EQ(tw.time_label(2, t_tl), format_timestamp(t_tl - tw.origin()));
+    EXPECT_EQ(tw.time_label_tip(2, t_tl), want);
     tw.settings.time_axis = TimeAxis::Utc;
-    CHECK(tw.time_label(2, t_tl) == format_wall_clock(wall, 0, 6, kWallTime));
-    CHECK(tw.time_label(2, t_tl, 3) == format_wall_clock(wall, 0, 3, kWallTime));
-    CHECK(tw.time_label_tip(2, t_tl) == format_timestamp(t_tl - tw.origin()) + " from the origin\n" + want);
+    EXPECT_EQ(tw.time_label(2, t_tl), format_wall_clock(wall, 0, 6, kWallTime));
+    EXPECT_EQ(tw.time_label(2, t_tl, 3), format_wall_clock(wall, 0, 3, kWallTime));
+    EXPECT_EQ(tw.time_label_tip(2, t_tl), format_timestamp(t_tl - tw.origin()) + " from the origin\n" + want);
     tw.settings.time_axis = TimeAxis::LocalTime;
-    CHECK(tw.time_label(2, t_tl) == format_wall_clock(wall, tz, 6, kWallTime));
+    EXPECT_EQ(tw.time_label(2, t_tl), format_wall_clock(wall, tz, 6, kWallTime));
 }
 
-TEST_CASE("headless UI: the warnings / errors behind a chip (Timeline::problem_list)") {
+// headless UI: the warnings / errors behind a chip (Timeline::problem_list)
+TEST(ViewerUi, HeadlessUITheWarningsErrorsBehindAChipTimelineProblemList) {
     Headless h;
     AppOptions ao;
     ao.discovery = false;
@@ -3588,53 +3634,58 @@ TEST_CASE("headless UI: the warnings / errors behind a chip (Timeline::problem_l
         for (const auto& [sev, count] :
              {std::pair(P::Severity::Warning, t.warning_count()), std::pair(P::Severity::Error, t.error_count())}) {
             if (count == 0) {
-                CHECK(tl.problem_list(t.stream, ti, sev, 10).empty());
+                EXPECT_TRUE(tl.problem_list(t.stream, ti, sev, 10).empty());
                 continue;
             }
             // Warnings step over the errors among them: all of them listed while there are few errors.
             const auto all = tl.problem_list(t.stream, ti, sev, 100000);
-            if (sev == P::Severity::Error || t.error_count() <= 256) CHECK(all.size() == count);
-            CHECK(sorted(all));
+            if (sev == P::Severity::Error || t.error_count() <= 256) {
+                EXPECT_EQ(all.size(), count);
+            }
+            EXPECT_TRUE(sorted(all));
             for (const SeverityItem& it : all) {
-                CHECK(it.severity == sev);
-                CHECK(it.track == ti);
+                EXPECT_EQ(it.severity, sev);
+                EXPECT_EQ(it.track, ti);
                 kinds.insert(it.kind);
             }
             // The first few: the beginning of the whole list.
             const auto few = tl.problem_list(t.stream, ti, sev, 3);
-            REQUIRE(few.size() == std::min<size_t>(3, all.size()));
-            for (size_t i = 0; i < few.size(); ++i) CHECK(few[i].t_timeline == all[i].t_timeline);
+            ASSERT_EQ(few.size(), std::min<size_t>(3, all.size()));
+            for (size_t i = 0; i < few.size(); ++i) EXPECT_EQ(few[i].t_timeline, all[i].t_timeline);
             for (const SeverityItem& it : few) {
                 const std::string text = tl.problem_item_text(it);
-                CHECK(!text.empty());
-                CHECK(text != "(no longer available)");
-                CHECK(text.find('\n') == std::string::npos);
+                EXPECT_FALSE(text.empty());
+                EXPECT_NE(text, "(no longer available)");
+                EXPECT_EQ(text.find('\n'), std::string::npos);
             }
             ++tracks_checked;
         }
     }
-    CHECK(tracks_checked > 2);
-    CHECK(kinds.count(ItemKind::Zone));
-    CHECK(kinds.count(ItemKind::Message));
-    CHECK(kinds.count(ItemKind::Counter));
+    EXPECT_GT(tracks_checked, 2);
+    EXPECT_TRUE(kinds.count(ItemKind::Zone));
+    EXPECT_TRUE(kinds.count(ItemKind::Message));
+    EXPECT_TRUE(kinds.count(ItemKind::Counter));
     // A process: the earliest of its tracks' items; all processes: the earliest of everything.
     for (uint32_t si = 0; si < m.streams().size(); ++si) {
         const auto proc = tl.problem_list(si, kNone, P::Severity::Warning, 8);
-        CHECK(proc.size() == std::min<uint64_t>(8, tl.problem_counts(si).warnings));
-        CHECK(sorted(proc));
-        for (const SeverityItem& it : proc) CHECK(it.stream == si);
+        EXPECT_EQ(proc.size(), std::min<uint64_t>(8, tl.problem_counts(si).warnings));
+        EXPECT_TRUE(sorted(proc));
+        for (const SeverityItem& it : proc) EXPECT_EQ(it.stream, si);
         for (uint32_t ti : m.stream(si).tracks())
             for (const SeverityItem& it : tl.problem_list(si, ti, P::Severity::Warning, 1))
-                if (!proc.empty()) CHECK(it.t_timeline >= proc.front().t_timeline);
+                if (!proc.empty()) {
+                    EXPECT_GE(it.t_timeline, proc.front().t_timeline);
+                }
     }
     const auto everything = tl.problem_list(kNone, kNone, P::Severity::Error, 5);
-    CHECK(everything.size() == std::min<uint64_t>(5, tl.problem_counts().errors));
-    CHECK(sorted(everything));
+    EXPECT_EQ(everything.size(), std::min<uint64_t>(5, tl.problem_counts().errors));
+    EXPECT_TRUE(sorted(everything));
     // Drawn as a tooltip without trouble (the chips' tooltips and the toolbar's).
     for (int i = 0; i < 3; ++i) frame(app);
 }
 
-TEST_CASE("headless UI: sticky process headers; the messages window (M)") {
+// headless UI: sticky process headers; the messages window (M)
+TEST(ViewerUi, HeadlessUIStickyProcessHeadersTheMessagesWindowM) {
     Headless h;
     AppOptions ao;
     ao.discovery = false;
@@ -3650,7 +3701,7 @@ TEST_CASE("headless UI: sticky process headers; the messages window (M)") {
     TraceModel& m = app.model();
     Timeline& tl = app.timeline();
     tl.settings.hide_idle_tracks = false;  // (all 30 threads laid out: the first process is much higher than the view)
-    REQUIRE(tl.settings.sticky_process_headers);  // the default
+    ASSERT_TRUE(tl.settings.sticky_process_headers);  // the default
     // A zone on the last thread of the first process: showing it scrolls that process's header out above the view.
     const uint32_t si = tl.stream_order().front();
     ZoneRef ref;
@@ -3658,12 +3709,12 @@ TEST_CASE("headless UI: sticky process headers; the messages window (M)") {
         const Track& tr = m.track(*it);
         if (!tr.lanes().empty() && !tr.lanes()[0].empty()) ref = m.zone_at(*it, tr.lanes()[0].first_begin(), 0);
     }
-    REQUIRE(ref.valid());
+    ASSERT_TRUE(ref.valid());
     tl.zoom_to_zone(ref, false);
     for (int i = 0; i < 200 && tl.animating(); ++i) frame(app);
     for (int i = 0; i < 5; ++i) frame(app);
     ImVec2 p;
-    REQUIRE(tl.screen_pos_of(ref, p));
+    ASSERT_TRUE(tl.screen_pos_of(ref, p));
     // The top of the tracks: the process's header (its bar, or a message marker on it), drawn over the rows; without
     // sticky headers a row of the process is there.
     const ImVec2 top(1000, tl.tracks_view_top() + 4);
@@ -3674,40 +3725,43 @@ TEST_CASE("headless UI: sticky process headers; the messages window (M)") {
         return hv.stream == si && (hv.kind == Hover::Kind::ProcessHeader || hv.kind == Hover::Kind::Message ||
                                    hv.kind == Hover::Kind::Messages);
     };
-    CHECK(header_hovered());
-    CHECK(tl.sticky_header_height() > 0);
+    EXPECT_TRUE(header_hovered());
+    EXPECT_GT(tl.sticky_header_height(), 0);
     tl.settings.sticky_process_headers = false;
-    CHECK_FALSE(header_hovered());
-    CHECK(tl.sticky_header_height() == 0);
+    EXPECT_FALSE(header_hovered());
+    EXPECT_EQ(tl.sticky_header_height(), 0);
     tl.settings.sticky_process_headers = true;
-    CHECK(header_hovered());
+    EXPECT_TRUE(header_hovered());
     // The rows below it are still hovered as before.
     const ImVec2 at_zone(p.x, p.y);
     frame(app, &at_zone);
     frame(app, &at_zone);
-    if (p.y > tl.tracks_view_top() + 60) CHECK(tl.hover().kind == Hover::Kind::Zone);
+    if (p.y > tl.tracks_view_top() + 60) {
+        EXPECT_EQ(tl.hover().kind, Hover::Kind::Zone);
+    }
 
     // The messages window: M toggles it; it lists the messages of the view (or of the selected range).
-    CHECK_FALSE(app.message_window_shown());
+    EXPECT_FALSE(app.message_window_shown());
     key(app, ImGuiKey_M);
-    CHECK(app.message_window_shown());
+    EXPECT_TRUE(app.message_window_shown());
     tl.fit_all(false);
     for (int i = 0; i < 30; ++i) frame(app);
     const ImGuiWindow* w = ImGui::FindWindowByName("###msg_window");
-    REQUIRE(w);
-    CHECK(w->Active);
-    REQUIRE(m.stream(si).messages().size() > 0);
-    CHECK(app.message_index().total_messages() > 0);  // (indexed while the window is open, even with the tab hidden)
-    CHECK(app.message_index().rows().size() > 0);
+    ASSERT_TRUE(w);
+    EXPECT_TRUE(w->Active);
+    ASSERT_GT(m.stream(si).messages().size(), 0);
+    EXPECT_GT(app.message_index().total_messages(), 0);  // (indexed while the window is open, even with the tab hidden)
+    EXPECT_GT(app.message_index().rows().size(), 0);
     tl.set_range(tl.view_begin(), tl.view_begin() + (tl.view_end() - tl.view_begin()) / 10);
     for (int i = 0; i < 5; ++i) frame(app);
     tl.settings.time_axis = TimeAxis::Utc;  // (the table under another ID: the time column's width)
     for (int i = 0; i < 5; ++i) frame(app);
     key(app, ImGuiKey_M);
-    CHECK_FALSE(app.message_window_shown());
+    EXPECT_FALSE(app.message_window_shown());
 }
 
-TEST_CASE("headless UI: the label column's splitter resizes the track names") {
+// headless UI: the label column's splitter resizes the track names
+TEST(ViewerUi, HeadlessUITheLabelColumnsSplitterResizesTheTrackNames) {
     Headless h;
     AppOptions ao;
     ao.discovery = false;
@@ -3720,7 +3774,7 @@ TEST_CASE("headless UI: the label column's splitter resizes the track names") {
     for (int i = 0; i < 3; ++i) frame(app);
     tl.set_auto_fit(false);
     const float w0 = tl.label_width();
-    CHECK(w0 == Timeline::kDefaultLabelWidth);
+    EXPECT_EQ(w0, Timeline::kDefaultLabelWidth);
     const float left = tl.area_left() - w0;  // left edge of the label column
     const int64_t view0 = tl.view_begin();
     const double npp0 = tl.ns_per_px();
@@ -3741,32 +3795,32 @@ TEST_CASE("headless UI: the label column's splitter resizes the track names") {
     // In the tracks: the column follows the mouse, although the label buttons of the rows lie under the divider.
     const float y_tracks = tl.tracks_view_top() + 60;
     drag(y_tracks, 100);
-    CHECK(tl.label_width() == doctest::Approx(w0 + 100));
-    CHECK(tl.area_left() == doctest::Approx(left + w0 + 100));
+    EXPECT_TRUE(svkt_test::approx_eq(tl.label_width(), w0 + 100));
+    EXPECT_TRUE(svkt_test::approx_eq(tl.area_left(), left + w0 + 100));
     // Nothing else reacted: no pan (the drag ended over the timeline area), no selection, no collapsed process.
-    CHECK(tl.view_begin() == view0);
-    CHECK(tl.ns_per_px() == npp0);
-    CHECK_FALSE(tl.selected().valid());
+    EXPECT_EQ(tl.view_begin(), view0);
+    EXPECT_EQ(tl.ns_per_px(), npp0);
+    EXPECT_FALSE(tl.selected().valid());
     // Over the ruler corner (above the tracks) too.
     drag(tl.tracks_view_top() - 12, -40);
-    CHECK(tl.label_width() == doctest::Approx(w0 + 60));
+    EXPECT_TRUE(svkt_test::approx_eq(tl.label_width(), w0 + 60));
     // Limits: 8 font sizes, half of the timeline. The width follows the mouse back from beyond a limit without
     // an offset.
     const float fs = ImGui::GetFontSize();
     drag(y_tracks, -2000);
-    CHECK(tl.label_width() == doctest::Approx(fs * 8));
+    EXPECT_TRUE(svkt_test::approx_eq(tl.label_width(), fs * 8));
     {
         const ImVec2 a(tl.area_left() - 2, y_tracks), beyond(a.x + 3000, y_tracks), back(a.x + 50, y_tracks);
         frame(app, &a);
         frame(app, &a, 0, false);
         frame(app, &beyond);
         frame(app, &beyond);
-        CHECK(tl.label_width() > fs * 8 + 200);
-        CHECK(tl.area_width() >= 50);
+        EXPECT_GT(tl.label_width(), fs * 8 + 200);
+        EXPECT_GE(tl.area_width(), 50);
         frame(app, &back);
         frame(app, &back, 0, true);
         frame(app, &back);
-        CHECK(tl.label_width() == doctest::Approx(fs * 8 + 50));
+        EXPECT_TRUE(svkt_test::approx_eq(tl.label_width(), fs * 8 + 50));
     }
     // A double-click on the divider restores the default width, and the button held after it does not drag.
     {
@@ -3778,12 +3832,13 @@ TEST_CASE("headless UI: the label column's splitter resizes the track names") {
         frame(app, &moved);
         frame(app, &moved, 0, true);
         frame(app, &moved);
-        CHECK(tl.label_width() == Timeline::kDefaultLabelWidth);
+        EXPECT_EQ(tl.label_width(), Timeline::kDefaultLabelWidth);
     }
-    CHECK(tl.view_begin() == view0);
+    EXPECT_EQ(tl.view_begin(), view0);
 }
 
-TEST_CASE("headless UI: next / previous problem (E / Shift+E) selects and centres warnings and errors") {
+// headless UI: next / previous problem (E / Shift+E) selects and centres warnings and errors
+TEST(ViewerUi, HeadlessUINextPreviousProblemEShiftESelectsAndCentresWarningsAndErrors) {
     namespace P = svkt::proto;
     Headless h;
     AppOptions ao;
@@ -3798,9 +3853,9 @@ TEST_CASE("headless UI: next / previous problem (E / Shift+E) selects and centre
     tl.set_auto_fit(false);
     tl.fit_all(false);
     frame(app);
-    REQUIRE(tl.problem_counts().total() > 0);
-    CHECK(tl.problem_counts().warnings == m.total_warnings());
-    CHECK(tl.problem_counts().errors == m.total_errors());
+    ASSERT_GT(tl.problem_counts().total(), 0);
+    EXPECT_EQ(tl.problem_counts().warnings, m.total_warnings());
+    EXPECT_EQ(tl.problem_counts().errors, m.total_errors());
     ImGuiIO& io = ImGui::GetIO();
     auto press_e = [&](bool shift) {
         if (shift) io.AddKeyEvent(ImGuiMod_Shift, true);
@@ -3815,18 +3870,23 @@ TEST_CASE("headless UI: next / previous problem (E / Shift+E) selects and centre
     for (int k = 0; k < 40; ++k) {
         press_e(false);
         const SeverityItem cp = tl.current_problem();
-        REQUIRE(cp.valid());
-        CHECK(is_problem(cp.severity));
-        if (cp.kind == ItemKind::Zone) CHECK(tl.selected() == cp.zone);
-        else CHECK_FALSE(tl.selected().valid());
-        CHECK(cp.t_timeline >= tl.view_begin());
-        CHECK(cp.t_timeline <= tl.view_end());
-        if (!seen.empty()) CHECK(cp.t_timeline >= seen.back().t_timeline);
+        ASSERT_TRUE(cp.valid());
+        EXPECT_TRUE(is_problem(cp.severity));
+        if (cp.kind == ItemKind::Zone) {
+            EXPECT_EQ(tl.selected(), cp.zone);
+        } else {
+            EXPECT_FALSE(tl.selected().valid());
+        }
+        EXPECT_GE(cp.t_timeline, tl.view_begin());
+        EXPECT_LE(cp.t_timeline, tl.view_end());
+        if (!seen.empty()) {
+            EXPECT_GE(cp.t_timeline, seen.back().t_timeline);
+        }
         seen.push_back(cp);
     }
     std::set<int> kinds;
     for (const SeverityItem& it : seen) kinds.insert(int(it.kind));
-    CHECK(kinds.size() >= 2);
+    EXPECT_GE(kinds.size(), 2);
     // Each one is a step in the selection history (Back / Forward), the items that are not zones too.
     auto is_at = [&](const SeverityItem& it) {
         if (it.kind == ItemKind::Zone) return tl.selected() == it.zone;
@@ -3834,38 +3894,41 @@ TEST_CASE("headless UI: next / previous problem (E / Shift+E) selects and centre
         return !tl.selected().valid() && cp.valid() && cp.kind == it.kind && cp.t_timeline == it.t_timeline;
     };
     for (size_t k = 1; k <= 8; ++k) {
-        REQUIRE(app.go_back_forward(false));
-        CHECK(is_at(seen[seen.size() - 1 - k]));
+        ASSERT_TRUE(app.go_back_forward(false));
+        EXPECT_TRUE(is_at(seen[seen.size() - 1 - k]));
     }
     for (size_t k = 8; k-- > 0;) {
-        REQUIRE(app.go_back_forward(true));
-        CHECK(is_at(seen[seen.size() - 1 - k]));
+        ASSERT_TRUE(app.go_back_forward(true));
+        EXPECT_TRUE(is_at(seen[seen.size() - 1 - k]));
     }
-    CHECK_FALSE(tl.can_go_forward());
+    EXPECT_FALSE(tl.can_go_forward());
     for (int i = 0; i < 300 && tl.animating(); ++i) frame(app);
     // Shift+E goes back to the previous one.
     press_e(true);
-    CHECK(tl.current_problem().t_timeline == seen[seen.size() - 2].t_timeline);
-    CHECK(tl.current_problem().kind == seen[seen.size() - 2].kind);
+    EXPECT_EQ(tl.current_problem().t_timeline, seen[seen.size() - 2].t_timeline);
+    EXPECT_EQ(tl.current_problem().kind, seen[seen.size() - 2].kind);
     // Errors only (the toolbar checkbox / View menu setting).
     tl.settings.problems_errors_only = true;
     for (int k = 0; k < 5; ++k) {
         press_e(false);
-        if (tl.current_problem().valid()) CHECK(tl.current_problem().severity == P::Severity::Error);
+        if (tl.current_problem().valid()) {
+            EXPECT_EQ(tl.current_problem().severity, P::Severity::Error);
+        }
     }
     // Escape clears the selection and the problem item: the next search starts from the view.
     key(app, ImGuiKey_Escape);
-    CHECK_FALSE(tl.current_problem().valid());
+    EXPECT_FALSE(tl.current_problem().valid());
     // Every tab draws with severity filters set.
     app.find("", P::Severity::Error);
     for (int i = 0; i < 400 && app.find_job().running(); ++i) frame(app);
-    CHECK(app.find_job().total_matches() > 0);
-    for (const FindHit& hit : app.find_job().hits()) CHECK(hit.severity == P::Severity::Error);
+    EXPECT_GT(app.find_job().total_matches(), 0);
+    for (const FindHit& hit : app.find_job().hits()) EXPECT_EQ(hit.severity, P::Severity::Error);
     app.show_tab(App::Tab::Messages);
     for (int i = 0; i < 50; ++i) frame(app);
 }
 
-TEST_CASE("headless UI: a typed memory budget applies when the field is left, not per keystroke") {
+// headless UI: a typed memory budget applies when the field is left, not per keystroke
+TEST(ViewerUi, HeadlessUIATypedMemoryBudgetAppliesWhenTheFieldIsLeftNotPerKeystroke) {
     Headless h;
     AppOptions ao;
     ao.discovery = false;
@@ -3873,7 +3936,7 @@ TEST_CASE("headless UI: a typed memory budget applies when the field is left, no
     app.show_settings(true);
     for (int i = 0; i < 3; ++i) frame(app);
     const ImGuiWindow* w = ImGui::FindWindowByName("Settings");
-    REQUIRE(w);
+    ASSERT_TRUE(w);
     // InputFloat with step buttons: the text field is InputText("") under PushID(label).
     const ImGuiID field = ImHashStr("", 0, ImHashStr("memory budget (MiB, 0 = none)", 0, w->ID));
     ImGuiIO& io = ImGui::GetIO();
@@ -3884,59 +3947,60 @@ TEST_CASE("headless UI: a typed memory budget applies when the field is left, no
         ImGui::ActivateItemByID(field);
         frame(app);
         frame(app);
-        REQUIRE(ImGui::GetActiveID() == field);
+        SVKT_THROW_ON_FAILURE(EXPECT_EQ(ImGui::GetActiveID(), field));
         key(app, ImGuiKey_A, true);  // select all: the typed text replaces the value
         for (const char* c = text; *c; ++c) {
             io.AddInputCharacter(static_cast<unsigned>(*c));
             frame(app);
-            CHECK(budget() == before);
+            EXPECT_EQ(budget(), before);
         }
     };
     const uint64_t MiB = 1048576;
 
     // Typing 2048 over 0 passes 2, 20 and 204: none of them is applied before Enter.
-    CHECK(budget() == 0);
+    EXPECT_EQ(budget(), 0);
     edit("2048");
     key(app, ImGuiKey_Enter);
-    CHECK(ImGui::GetActiveID() == 0);
-    CHECK(budget() == 2048 * MiB);
+    EXPECT_EQ(ImGui::GetActiveID(), 0);
+    EXPECT_EQ(budget(), 2048 * MiB);
 
     // Escape restores the old value: nothing is applied.
     edit("5");
-    CHECK(budget() == 2048 * MiB);
+    EXPECT_EQ(budget(), 2048 * MiB);
     key(app, ImGuiKey_Escape);
     for (int i = 0; i < 3; ++i) frame(app);
-    CHECK(budget() == 2048 * MiB);
+    EXPECT_EQ(budget(), 2048 * MiB);
 
     // A click elsewhere (focus lost) applies.
     edit("1024");
-    CHECK(budget() == 2048 * MiB);
+    EXPECT_EQ(budget(), 2048 * MiB);
     const ImVec2 away(io.DisplaySize.x - 5, io.DisplaySize.y - 5);
     frame(app, &away, 0);
     frame(app, &away, 0, true);
-    CHECK(ImGui::GetActiveID() != field);
-    CHECK(budget() == 1024 * MiB);
+    EXPECT_NE(ImGui::GetActiveID(), field);
+    EXPECT_EQ(budget(), 1024 * MiB);
 
     // Closing the settings window mid-edit applies what was typed.
     edit("512");
-    CHECK(budget() == 1024 * MiB);
+    EXPECT_EQ(budget(), 1024 * MiB);
     app.show_settings(false);
     for (int i = 0; i < 3; ++i) frame(app);
-    CHECK(budget() == 512 * MiB);
-    CHECK(app.timeline().settings.memory_budget_mib == 512.0f);  // (what the settings file saves)
+    EXPECT_EQ(budget(), 512 * MiB);
+    EXPECT_EQ(app.timeline().settings.memory_budget_mib, 512.0f);  // (what the settings file saves)
 
     // A budget from the settings (the file is read after the App is made) is applied and shown in the field.
     app.timeline().settings.memory_budget_mib = 256.0f;
     frame(app);
-    CHECK(budget() == 256 * MiB);
+    EXPECT_EQ(budget(), 256 * MiB);
     app.show_settings(true);
     for (int i = 0; i < 3; ++i) frame(app);
     edit("");  // (focus the field without typing: Enter keeps the value it shows)
     key(app, ImGuiKey_Enter);
-    CHECK(budget() == 256 * MiB);
+    EXPECT_EQ(budget(), 256 * MiB);
 }
 
-TEST_CASE("headless UI: threads of one name are grouped under a header that collapses them all") {
+// headless UI: threads of one name are grouped under a header that collapses them all
+TEST(ViewerUi, HeadlessUIThreadsOfOneNameAreGroupedUnderAHeaderThatCollapsesThemAll) {
     Headless h;
     AppOptions ao;
     ao.discovery = false;
@@ -3965,16 +4029,16 @@ TEST_CASE("headless UI: threads of one name are grouped under a header that coll
     settle();
     auto ref_on = [&](uint64_t id, int64_t t) {
         const Track* tr = m.find_track(0, id);
-        REQUIRE(tr);
+        SVKT_THROW_ON_FAILURE(EXPECT_TRUE(tr));
         const ZoneRef r = m.zone_at(tr->index, t, 0);
-        REQUIRE(r.valid());
+        SVKT_THROW_ON_FAILURE(EXPECT_TRUE(r.valid()));
         return r;
     };
     const ZoneRef zmain = ref_on(1, 1500), zio = ref_on(5, 200), zw2 = ref_on(2, 1500), zw3 = ref_on(3, 1500),
                   zw4 = ref_on(4, 1500);
     auto group = [&] {
         const auto gs = tl.thread_groups(0);
-        REQUIRE(gs.size() == 1);  // ("main" and "io" are one thread each: no group)
+        SVKT_THROW_ON_FAILURE(EXPECT_EQ(gs.size(), 1));  // ("main" and "io" are one thread each: no group)
         return gs[0];
     };
     auto shown = [&](const ZoneRef& r) {
@@ -3983,29 +4047,29 @@ TEST_CASE("headless UI: threads of one name are grouped under a header that coll
     };
     // Expanded at first: the header at the place of the first worker (below main, above io), its threads below it.
     Timeline::ThreadGroupInfo gi = group();
-    CHECK(gi.name == "worker");
-    CHECK(gi.threads == 3);
-    CHECK(gi.shown == 3);
-    CHECK(gi.open);
-    CHECK(gi.laid_out);
+    EXPECT_EQ(gi.name, "worker");
+    EXPECT_EQ(gi.threads, 3);
+    EXPECT_EQ(gi.shown, 3);
+    EXPECT_TRUE(gi.open);
+    EXPECT_TRUE(gi.laid_out);
     ImVec2 pm, p2, pio;
-    REQUIRE(tl.screen_pos_of(zmain, pm));
-    REQUIRE(tl.screen_pos_of(zw2, p2));
-    REQUIRE(tl.screen_pos_of(zio, pio));
+    ASSERT_TRUE(tl.screen_pos_of(zmain, pm));
+    ASSERT_TRUE(tl.screen_pos_of(zw2, p2));
+    ASSERT_TRUE(tl.screen_pos_of(zio, pio));
     const float gy = tl.tracks_view_top() + gi.y;  // (not scrolled)
-    CHECK(pm.y < gy);
-    CHECK(gy < p2.y);
-    CHECK(p2.y < pio.y);
-    for (const ZoneRef& r : {zw2, zw3, zw4}) CHECK(shown(r));
+    EXPECT_LT(pm.y, gy);
+    EXPECT_LT(gy, p2.y);
+    EXPECT_LT(p2.y, pio.y);
+    for (const ZoneRef& r : {zw2, zw3, zw4}) EXPECT_TRUE(shown(r));
     const float h_open = tl.content_height();
 
     // Its strip: how many workers are busy under the mouse (all three at 1500), the error zone's colour there.
     const ImVec2 strip(p2.x, gy + 4);
     frame(app, &strip);
     frame(app, &strip);
-    CHECK(tl.hover().kind == Hover::Kind::ThreadGroup);
-    CHECK(tl.hover().count == 3);
-    CHECK(tl.hover().severity == P::Severity::Error);
+    EXPECT_EQ(tl.hover().kind, Hover::Kind::ThreadGroup);
+    EXPECT_EQ(tl.hover().count, 3);
+    EXPECT_EQ(tl.hover().severity, P::Severity::Error);
 
     // A click on its label collapses it: one row for all three; flows to them end on it.
     const ImVec2 label(tl.area_left() - tl.label_width() * 0.5f, gy + 4);
@@ -4014,38 +4078,38 @@ TEST_CASE("headless UI: threads of one name are grouped under a header that coll
     frame(app, &label, 0, true);
     settle();
     gi = group();
-    CHECK_FALSE(gi.open);
-    CHECK(gi.laid_out);
-    for (const ZoneRef& r : {zw2, zw3, zw4}) CHECK_FALSE(shown(r));
-    CHECK(tl.content_height() < h_open);
+    EXPECT_FALSE(gi.open);
+    EXPECT_TRUE(gi.laid_out);
+    for (const ZoneRef& r : {zw2, zw3, zw4}) EXPECT_FALSE(shown(r));
+    EXPECT_LT(tl.content_height(), h_open);
     tl.select(zio, false);
     settle();
     {
         const auto anchors = tl.flow_anchors(F);
-        REQUIRE(anchors.size() == 2);
-        CHECK(anchors[1].pos.y > gy);  // (the header row's middle)
-        CHECK(anchors[1].pos.y < gy + ImGui::GetFontSize() * 1.5f);
+        ASSERT_EQ(anchors.size(), 2);
+        EXPECT_GT(anchors[1].pos.y, gy);  // (the header row's middle)
+        EXPECT_LT(anchors[1].pos.y, gy + ImGui::GetFontSize() * 1.5f);
     }
     // A click on the strip expands it again, as does revealing one of its zones.
     frame(app, &strip);
     frame(app, &strip, 0, false);
     frame(app, &strip, 0, true);
     settle();
-    CHECK(group().open);
+    EXPECT_TRUE(group().open);
     tl.set_thread_group_open(0, "worker", false);
     settle();
-    CHECK_FALSE(shown(zw3));
+    EXPECT_FALSE(shown(zw3));
     tl.reveal(zw3);
     for (int i = 0; i < 60; ++i) frame(app);
-    CHECK(group().open);
-    CHECK(shown(zw3));
+    EXPECT_TRUE(group().open);
+    EXPECT_TRUE(shown(zw3));
     // All groups of the process at once (the process menu).
     tl.set_thread_groups_open(0, false);
     settle();
-    CHECK_FALSE(group().open);
+    EXPECT_FALSE(group().open);
     tl.set_thread_groups_open(0, true);
     settle();
-    CHECK(group().open);
+    EXPECT_TRUE(group().open);
 
     // Hide idle tracks: the group stays while one of its threads has something in view; idle ones are left out.
     tl.clear_selection();
@@ -4054,26 +4118,26 @@ TEST_CASE("headless UI: threads of one name are grouped under a header that coll
     tl.set_view(off + 1010, 40.0 / tl.area_width());  // [1010, 1050]: only the first worker (and main) busy
     settle();
     gi = group();
-    CHECK(gi.laid_out);
-    CHECK(gi.shown == 1);
-    CHECK(shown(zw2));
+    EXPECT_TRUE(gi.laid_out);
+    EXPECT_EQ(gi.shown, 1);
+    EXPECT_TRUE(shown(zw2));
     tl.set_view(off + 150, 100.0 / tl.area_width());  // [150, 250]: no worker busy
     settle();
-    CHECK_FALSE(group().laid_out);
+    EXPECT_FALSE(group().laid_out);
     tl.fit_all(false);
     settle();
-    CHECK(group().laid_out);
+    EXPECT_TRUE(group().laid_out);
 
     // Hiding the name hides the group; pinning the name takes its threads to the band (no group left).
     tl.set_name_hidden(false, "worker", true);
     settle();
-    CHECK_FALSE(group().laid_out);
+    EXPECT_FALSE(group().laid_out);
     tl.set_name_hidden(false, "worker", false);
     tl.set_thread_name_pinned("worker", true);
     settle();
-    CHECK(tl.thread_groups(0).empty());
-    CHECK(tl.track_in_band(zw2.track));
+    EXPECT_TRUE(tl.thread_groups(0).empty());
+    EXPECT_TRUE(tl.track_in_band(zw2.track));
     tl.set_thread_name_pinned("worker", false);
     settle();
-    CHECK(group().laid_out);
+    EXPECT_TRUE(group().laid_out);
 }

@@ -5,7 +5,7 @@
 // warning (the warning-clean build is the check). Zones filtered at run time evaluate their chained calls
 // but do not call an invocable name. macro_patterns.inc: chaining, co_await / co_yield and side effects in
 // arguments, fiber zones, all stripped here.
-#include <doctest/doctest.h>
+#include "svkt_gtest.hpp"
 
 #include <svkt/svkt.hpp>
 
@@ -66,7 +66,8 @@ int level_counted_value() {
 
 }  // namespace
 
-TEST_CASE("SVKT_MIN_COMPILE_LEVEL: stripped statement macros evaluate none of their arguments or chained calls") {
+// SVKT_MIN_COMPILE_LEVEL: stripped statement macros evaluate none of their arguments or chained calls
+TEST(CompileLevels, SVKTMINCOMPILELEVELStrippedStatementMacrosEvaluateNoneOfTheirArgumentsOrChainedCalls) {
     g_level_evals = 0;
     ::svkt::Fiber fib("fib");
     ::svkt::AsyncZone az;
@@ -96,13 +97,14 @@ TEST_CASE("SVKT_MIN_COMPILE_LEVEL: stripped statement macros evaluate none of th
         if (i == 1) SVKT_INSTANT("i_if").arg("k", level_counted_value());
         else SVKT_ASYNC_BEGIN(az, "else_group").arg("k", level_counted_value());
     }
-    CHECK(g_level_evals == 0);
-    CHECK(!az.active());
-    CHECK(level_counted_value() == 7);  // the counter itself works
-    CHECK(g_level_evals == 1);
+    EXPECT_EQ(g_level_evals, 0);
+    EXPECT_FALSE(az.active());
+    EXPECT_EQ(level_counted_value(), 7);  // the counter itself works
+    EXPECT_EQ(g_level_evals, 1);
 }
 
-TEST_CASE("SVKT_MIN_COMPILE_LEVEL: the chained calls of a stripped zone are evaluated, nothing is recorded") {
+// SVKT_MIN_COMPILE_LEVEL: the chained calls of a stripped zone are evaluated, nothing is recorded
+TEST(CompileLevels, SVKTMINCOMPILELEVELTheChainedCallsOfAStrippedZoneAreEvaluatedNothingIsRecorded) {
     g_level_evals = 0;
     ::svkt::Fiber fib("fib");
     {
@@ -112,12 +114,13 @@ TEST_CASE("SVKT_MIN_COMPILE_LEVEL: the chained calls of a stripped zone are eval
         SVKT_FIBER_ZONE(fib, "fz").arg("k", level_counted_value());                     // 1 (the fiber is not)
         SVKT_ZONE_NAMED(z, "named");
         z.arg("k", level_counted_value());  // calls on a named zone: ordinary calls (on a NullZone here), 1
-        CHECK(!z.active());
+        EXPECT_FALSE(z.active());
     }
-    CHECK(g_level_evals == 6);
+    EXPECT_EQ(g_level_evals, 6);
 }
 
-TEST_CASE("SVKT_MIN_COMPILE_LEVEL: warn / error macros are Critical by default (kept), an explicit level is stripped") {
+// SVKT_MIN_COMPILE_LEVEL: warn / error macros are Critical by default (kept), an explicit level is stripped
+TEST(CompileLevels, SVKTMINCOMPILELEVELWarnErrorMacrosAreCriticalByDefaultKeptAnExplicitLevelIsStripped) {
     g_level_evals = 0;
     SVKT_WARN("w_stripped", ::svkt::Level::Normal).args("k", level_counted_value());
     SVKT_ERROR("e_stripped", ::svkt::Level::Detail).args("k", level_counted_value());
@@ -125,7 +128,7 @@ TEST_CASE("SVKT_MIN_COMPILE_LEVEL: warn / error macros are Critical by default (
     SVKT_MESSAGE(::svkt::Level::Normal | ::svkt::Severity::Error, level_counted_name());
     SVKT_MESSAGEF(::svkt::Severity::Warning | ::svkt::Level::Detail, "%d", level_counted_value());
     SVKT_WARN("w_stripped_static", ::svkt::Level::Normal);
-    CHECK(g_level_evals == 0);
+    EXPECT_EQ(g_level_evals, 0);
     SVKT_WARN("w_kept");
     SVKT_ERROR("e_kept");
     SVKT_WARN("w_kept_args").args("k", level_counted_value());                               // Critical: kept
@@ -133,10 +136,11 @@ TEST_CASE("SVKT_MIN_COMPILE_LEVEL: warn / error macros are Critical by default (
     SVKT_INSTANT("i_kept_args", ::svkt::Severity::Warning).arg("k", level_counted_value());  // Critical: kept
     SVKT_MESSAGE(::svkt::Severity::Warning, level_counted_name());
     SVKT_MESSAGEF(::svkt::Severity::Error, "%d", level_counted_value());
-    CHECK(g_level_evals == 5);  // compiled-in arguments are evaluated (the runtime filter is applied inside)
+    EXPECT_EQ(g_level_evals, 5);  // compiled-in arguments are evaluated (the runtime filter is applied inside)
 }
 
-TEST_CASE("SVKT_MIN_COMPILE_LEVEL: locals used only in stripped macros are used (warning-clean build)") {
+// SVKT_MIN_COMPILE_LEVEL: locals used only in stripped macros are used (warning-clean build)
+TEST(CompileLevels, SVKTMINCOMPILELEVELLocalsUsedOnlyInStrippedMacrosAreUsedWarningCleanBuild) {
     volatile int seed = 3;
     const double fps = seed * 0.5;
     const uint64_t fid = static_cast<uint64_t>(seed) + 1;
@@ -162,10 +166,11 @@ TEST_CASE("SVKT_MIN_COMPILE_LEVEL: locals used only in stripped macros are used 
     SVKT_MESSAGEF(lvl, "%d", frame);
     SVKT_FIBER_ZONE(fib_ref, "fz");
     SVKT_ASYNC_BEGIN(*az, "group");
-    CHECK(seed == 3);
+    EXPECT_EQ(seed, 3);
 }
 
-TEST_CASE("zones filtered at run time evaluate their chained calls but do not call an invocable name") {
+// zones filtered at run time evaluate their chained calls but do not call an invocable name
+TEST(CompileLevels, ZonesFilteredAtRunTimeEvaluateTheirChainedCallsButDoNotCallAnInvocableName) {
     // Important / Critical survive SVKT_MIN_COMPILE_LEVEL=2; the runtime filter decides. Whether the library
     // was initialized by an earlier test does not matter: a zone that is not active (filtered, or before
     // init()) must not call the invocable, an active one calls it exactly once.
@@ -177,13 +182,13 @@ TEST_CASE("zones filtered at run time evaluate their chained calls but do not ca
         // clang-format off
         SVKT_ZONE("filtered", ::svkt::Level::Important).name([] { return level_counted_name(); }); const bool act = SVKT_UNIQ_(svkt_zone_).active();
         // clang-format on
-        CHECK_FALSE(act);
-        CHECK(g_level_evals == 0);
+        EXPECT_FALSE(act);
+        EXPECT_EQ(g_level_evals, 0);
         SVKT_ZONE("filtered_args", ::svkt::Level::Important).arg("k", level_counted_value());
-        CHECK(g_level_evals == 1);  // a plain chained argument is evaluated anyway
+        EXPECT_EQ(g_level_evals, 1);  // a plain chained argument is evaluated anyway
         SVKT_ZONE_NAMED(z, "filtered_named", ::svkt::Level::Important);
         z.name([] { return level_counted_name(); });
-        CHECK(g_level_evals == 1);
+        EXPECT_EQ(g_level_evals, 1);
     }
     ::svkt::set_min_level(::svkt::Level::Detail);
     g_level_evals = 0;
@@ -191,12 +196,13 @@ TEST_CASE("zones filtered at run time evaluate their chained calls but do not ca
         // clang-format off
         SVKT_ZONE("kept", ::svkt::Level::Critical).name([] { return level_counted_name(); }); const bool act = SVKT_UNIQ_(svkt_zone_).active();
         // clang-format on
-        CHECK(g_level_evals == (act ? 1 : 0));
-        CHECK(act == ::svkt::is_active());
+        EXPECT_EQ(g_level_evals, (act ? 1 : 0));
+        EXPECT_EQ(act, ::svkt::is_active());
     }
     ::svkt::set_min_level(prev);
 }
 
-TEST_CASE("SVKT_MIN_COMPILE_LEVEL: macro patterns compile stripped and evaluate nothing but zone chains") {
+// SVKT_MIN_COMPILE_LEVEL: macro patterns compile stripped and evaluate nothing but zone chains
+TEST(CompileLevels, SVKTMINCOMPILELEVELMacroPatternsCompileStrippedAndEvaluateNothingButZoneChains) {
     patterns::run_and_check(patterns::Build::Stripped, false);
 }

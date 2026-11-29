@@ -1,21 +1,21 @@
-# Tests of the instrumentation library (doctest). Each executable initializes the library at
+# Tests of the instrumentation library (GoogleTest). Each executable initializes the library at
 # most once with its own configuration (the library state is process-global).
 
 function(svkt_client_test name)
   add_executable(${name} ${ARGN})
-  target_link_libraries(${name} PRIVATE svkt::internal doctest::doctest)
-  target_include_directories(${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(${name} PRIVATE svkt::internal GTest::gtest_main)
+  target_include_directories(${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/tests/common)
   svkt_set_warnings(${name})
   add_test(NAME ${name} COMMAND ${name})
   set_tests_properties(${name} PROPERTIES TIMEOUT 300)
 endfunction()
 
-# Wall-clock performance gates (SVKT_PERF_CHECK in test_common.hpp) only fail with SVKT_PERF_GATES=1.
-# <name>_perf reruns the binary's test cases in the doctest suite "perf" with the gates on: label perf,
-# never alongside another test (RUN_SERIAL), so `ctest -j N -LE perf` is the fast parallel run and
-# `ctest -L perf` the opt-in performance check (after a change to hot-path or timing code).
+# Wall-clock performance gates (SVKT_PERF_EXPECT_* in perf_gate.hpp) only fail with SVKT_PERF_GATES=1.
+# <name>_perf reruns the binary's tests in the suites named *Perf (TEST(PoolPerf, ...)) with the gates on:
+# label perf, never alongside another test (RUN_SERIAL), so `ctest -j N -LE perf` is the fast parallel run
+# and `ctest -L perf` the opt-in performance check (after a change to hot-path or timing code).
 function(svkt_client_perf_test name)
-  add_test(NAME ${name}_perf COMMAND ${name} --test-suite=perf)
+  add_test(NAME ${name}_perf COMMAND ${name} --gtest_filter=*Perf.*)
   set_tests_properties(${name}_perf PROPERTIES TIMEOUT 300 LABELS perf RUN_SERIAL TRUE ENVIRONMENT "SVKT_PERF_GATES=1")
 endfunction()
 

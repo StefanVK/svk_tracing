@@ -25,6 +25,10 @@ here and keeps its number, and its closing note goes into the HISTORY change log
   not run on hosted runners yet.
 * Each change of 2026-11-28 / 29, the review fixes included, was built and tested on Windows (MSVC
   19.52, Release) on its own; what each one did not run is listed in its HISTORY entry.
+* The C++ tests use GoogleTest 1.18.0 since 2026-11-29 (doctest before; HISTORY 6 "tests: GoogleTest
+  instead of doctest"). Verified on that tree: Windows MSVC 19.52 warning-clean, ctest 33/33, perf
+  gates 5/5; Docker g++ 13, g++ 14, clang 18 warning-clean, ctest 32/32. **Not run** with it: MSVC
+  19.38, Debug, ASan + UBSan, `svkt_stress`, hosted CI.
 
 * Checks of the 2026-11-29 tree (9141be5, branch `oss-prep`, verified): Windows MSVC 19.52 full
   build warning-clean outside `_deps`, ctest 33/33 and perf gates 5/5 (serial; the machine had the
@@ -212,8 +216,8 @@ here and keeps its number, and its closing note goes into the HISTORY change log
     directories alone (2026-11-29), a standalone `cmake -S tests/soak` (which adds the repo as a
     subproject) puts the `svkt` CLI under `build/soak/svkt/tools/cli/<cfg>/`, not
     `build/soak/bin/<cfg>/`. The in-tree soak build that `tests/soak/README.md` describes is
-    unchanged. Neither standalone harness was built after the change (nor after `SVKT_PERF_CHECK`
-    moved to `tests/client/perf_gate.hpp`). Next: build both; set `CMAKE_RUNTIME_OUTPUT_DIRECTORY`
+    unchanged. Neither standalone harness was built after the change (nor after the perf gate
+    macros moved to `tests/client/perf_gate.hpp`, nor after the switch to GoogleTest). Next: build both; set `CMAKE_RUNTIME_OUTPUT_DIRECTORY`
     in `tests/soak/CMakeLists.txt` before `add_subdirectory`, or document the path.
 29. **Discovery limits (pre-release review, 2026-11-29, HISTORY).** (a) A producer bound to one
     interface's address writes no registry file and is found by multicast only; one bound to

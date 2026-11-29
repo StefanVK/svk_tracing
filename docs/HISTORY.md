@@ -559,6 +559,42 @@ pre-release review (section 1). Each fix commit was built and tested on Windows 
 Linux compilers, g++ 13 Debug, ASan + UBSan and the perf gates on the merged tree are the verification of the final
 tree (STATUS "State").
 
+### 2026-11-29: tests: GoogleTest instead of doctest
+
+- GoogleTest 1.18.0 replaces doctest 2.5.3 in the client, reader and viewer tests (the maintainer's choice: the framework
+  they use elsewhere, and the most used one). Release archive pinned by SHA-256; only gtest and gtest_main
+  (`BUILD_GMOCK OFF`), `INSTALL_GTEST OFF`, `gtest_force_shared_crt ON`. Its include directories are system include
+  directories for the tests (copied into `INTERFACE_SYSTEM_INCLUDE_DIRECTORIES`; FetchContent's `SYSTEM` needs CMake
+  3.25), so a signed/unsigned comparison inside its templates (`EXPECT_EQ(v.size(), 1)`) is not a warning of ours.
+- Converted by script, then by hand: `TEST_CASE("sentence")` -> `TEST(<suite named after the file>, <CamelCase
+  name>)`, the sentence kept as a comment above where it says more than the name; `CHECK` / `REQUIRE` ->
+  `EXPECT_*` / `ASSERT_*`, as `_EQ` / `_NE` / `_LT` / `_LE` / `_GT` / `_GE` where the expression is one comparison;
+  `INFO` / `CAPTURE` -> `SCOPED_TRACE` (formatted at once where doctest's were lazy; none is in a timed loop);
+  `MESSAGE` -> `SVKT_NOTE`; `doctest::Approx` -> `svkt_test::approx_eq` (doctest's formula and default epsilon); the
+  31 `SUBCASE`s -> tests of their own (fixtures `RecordDecode`, `SshListing`); unbraced `if (c) EXPECT_...;` bodies
+  got braces (g++ `-Wdangling-else` on GoogleTest's if/else expansion). `tests/common/svkt_gtest.hpp` holds the
+  helpers.
+- Fatal checks outside a test body (103: value-returning helpers such as `T(m, id)`, lambdas): `ASSERT_*` only
+  returns from the helper, and does not compile in one that returns a value. They are
+  `SVKT_THROW_ON_FAILURE(EXPECT_...)`, which throws when the check failed and so ends the test as doctest's `REQUIRE`
+  did. A probe (MSVC 19.52): a failed check in a value-returning helper and in a lambda ended the test before the
+  next line; a passing one after an earlier non-fatal failure did not.
+- Perf gates: `* doctest::test_suite("perf")` -> suites named `*Perf`, run by the `_perf` ctest entries with
+  `--gtest_filter=*Perf.*` (the same 10 tests). `SVKT_PERF_CHECK(a < b)` -> `SVKT_PERF_EXPECT_LT(a, b)` (and
+  `_LE` / `_GT` / `_GE`): with the gates on it is `EXPECT_LT`; off, a miss is reported with both values (integers of
+  different signedness compared with `std::cmp_less`).
+- Order: GoogleTest runs a binary's tests in registration order, file by file in link order; doctest sorted by file
+  name. The reader and viewer source lists are now in name order, so every binary runs its tests in the same order as
+  before (`test_pool.cpp` relies on its first test running first).
+- `__FUNCTION__` in a test body names `TestBody` (test_chain.cpp checked for doctest's `DOCTEST_ANON_FUNC`).
+- Counts: 495 tests on Windows (470 before; the split subcases add 25), plus 8 Linux-only ones. Every test in the
+  sources that Windows compiles is registered (checked against `--gtest_list_tests`).
+- Checks: Windows MSVC 19.52 Release build warning-clean (every test object recompiled), ctest `-LE perf` 33/33
+  (twice, once next to the Docker runs), perf gates 5/5 (serial, idle machine). Docker g++ 13, g++ 14 and clang 18
+  (concurrently): warning-clean, ctest 32/32, Python 165 tests each. Their first round failed the warning check on
+  28 `-Wdangling-else` and 5 `-Wsign-compare` warnings (the perf gate macro), fixed before the second. Not run: MSVC
+  19.38, Debug, ASan + UBSan, `svkt_stress` (includes `perf_gate.hpp` but none of its macros), hosted CI.
+
 ### 2026-11-29: Python client: an empty `bind_address` starts no streaming server
 
 `bind_listener` passed `""` to `socket.bind`, which listens on every interface: the stream (no authentication, no

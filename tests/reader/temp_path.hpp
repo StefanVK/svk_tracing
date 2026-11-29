@@ -1,6 +1,7 @@
 // Test helper: a scratch file or directory path in the system temp directory, unique per process, removed when the
-// scope ends. doctest's REQUIRE unwinds with an exception, so a failing test does not leave its files behind, and a
-// manual run from the repo root does not write into the working directory.
+// scope ends. A failed ASSERT_* returns from the test (SVKT_THROW_ON_FAILURE in a helper unwinds with an exception),
+// so a failing test does not leave its files behind, and a manual run from the repo root does not write into the
+// working directory.
 //
 // The name always contains non-ASCII characters, so every machine exercises what a %TEMP% under a user profile with a
 // non-ASCII name does: str() is UTF-8 and goes only to APIs that take UTF-8 (the reader, the CLI through run_utf8());

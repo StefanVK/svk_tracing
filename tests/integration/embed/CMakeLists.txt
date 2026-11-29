@@ -22,7 +22,7 @@ foreach(t svkt::svkt svkt::reader svkt_cli)
   endif()
 endforeach()
 foreach(t svkt_viewer svkt_viewer_imgui svkt_bench svkt_example_cv_pipeline svkt_reader_tests
-          svkt_integration_check svkt_stream_bench doctest doctest::doctest glfw)
+          svkt_integration_check svkt_stream_bench gtest gtest_main GTest::gtest GTest::gtest_main glfw)
   if(TARGET ${t})
     list(APPEND _errors "target ${t} built although only the libraries were asked for")
   endif()

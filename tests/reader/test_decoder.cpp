@@ -2,7 +2,7 @@
 #include "builder.hpp"
 #include "temp_path.hpp"
 
-#include <doctest/doctest.h>
+#include "svkt_gtest.hpp"
 #include <svkt/reader/decoder.hpp>
 #include <svkt/reader/file.hpp>
 #include <svkt/reader/model.hpp>
@@ -223,20 +223,22 @@ const std::vector<std::string> kExpected = {
 
 }  // namespace
 
-TEST_CASE("decoder: every message and record kind round-trips") {
+// decoder: every message and record kind round-trips
+TEST(Decoder, EveryMessageAndRecordKindRoundTrips) {
     Builder b = full_sample();
     Recorder r;
     StreamDecoder d(false);
-    CHECK(d.feed(b.out.data(), b.out.size(), r));
-    CHECK(d.finish());
-    CHECK(r.malformed == 0);
-    REQUIRE(r.log.size() == kExpected.size());
-    for (size_t i = 0; i < kExpected.size(); ++i) CHECK(r.log[i] == kExpected[i]);
+    EXPECT_TRUE(d.feed(b.out.data(), b.out.size(), r));
+    EXPECT_TRUE(d.finish());
+    EXPECT_EQ(r.malformed, 0);
+    ASSERT_EQ(r.log.size(), kExpected.size());
+    for (size_t i = 0; i < kExpected.size(); ++i) EXPECT_EQ(r.log[i], kExpected[i]);
 }
 
-TEST_CASE("decoder: a SystemInfo whose entries run past the message is malformed, not delivered") {
+// decoder: a SystemInfo whose entries run past the message is malformed, not delivered
+TEST(Decoder, ASystemInfoWhoseEntriesRunPastTheMessageIsMalformedNotDelivered) {
     for (size_t cut = 0; cut < 12; ++cut) {
-        CAPTURE(cut);
+        SCOPED_TRACE(::testing::Message() << "cut = " << cut);
         std::vector<uint8_t> m;
         P::Writer w(m);
         size_t tok = w.begin_message(P::Msg::SystemInfo);
@@ -254,30 +256,32 @@ TEST_CASE("decoder: a SystemInfo whose entries run past the message is malformed
         StreamDecoder d(false);
         d.feed(m.data(), m.size(), r);
         if (cut == 0) {
-            CHECK(r.malformed == 0);
-            REQUIRE(r.log.size() == 1);
-            CHECK(r.log[0] == "sysinfo os=TestOS arch=x");
+            EXPECT_EQ(r.malformed, 0);
+            ASSERT_EQ(r.log.size(), 1);
+            EXPECT_EQ(r.log[0], "sysinfo os=TestOS arch=x");
         } else {
-            CHECK(r.malformed == 1);
-            CHECK(r.log.empty());
+            EXPECT_EQ(r.malformed, 1);
+            EXPECT_TRUE(r.log.empty());
         }
     }
 }
 
-TEST_CASE("decoder: byte-at-a-time feeding gives identical results") {
+// decoder: byte-at-a-time feeding gives identical results
+TEST(Decoder, ByteAtATimeFeedingGivesIdenticalResults) {
     Builder b = full_sample();
     std::vector<uint8_t> stream;
     P::write_stream_header(stream, P::Role::Producer);
     stream.insert(stream.end(), b.out.begin(), b.out.end());
     Recorder r;
     StreamDecoder d(true);
-    for (uint8_t byte : stream) CHECK(d.feed(&byte, 1, r));
-    CHECK(d.finish());
-    CHECK(d.framer().peer_role() == 0);
-    CHECK(r.log == kExpected);
+    for (uint8_t byte : stream) EXPECT_TRUE(d.feed(&byte, 1, r));
+    EXPECT_TRUE(d.finish());
+    EXPECT_EQ(d.framer().peer_role(), 0);
+    EXPECT_EQ(r.log, kExpected);
 }
 
-TEST_CASE("decoder: unknown message types, record kinds, arg types and trailing bytes are skipped") {
+// decoder: unknown message types, record kinds, arg types and trailing bytes are skipped
+TEST(Decoder, UnknownMessageTypesRecordKindsArgTypesAndTrailingBytesAreSkipped) {
     Builder b;
     b.unknown_message(0x55, {1, 2, 3});
     b.begin_events(1);
@@ -337,10 +341,10 @@ TEST_CASE("decoder: unknown message types, record kinds, arg types and trailing 
     }
     Recorder r;
     StreamDecoder d;
-    CHECK(d.feed(extra.data(), extra.size(), r));
-    CHECK(r.unknown_msgs == 1);
-    CHECK(r.unknown_recs == 2);
-    CHECK(r.malformed == 0);
+    EXPECT_TRUE(d.feed(extra.data(), extra.size(), r));
+    EXPECT_EQ(r.unknown_msgs, 1);
+    EXPECT_EQ(r.unknown_recs, 2);
+    EXPECT_EQ(r.malformed, 0);
     bool saw_zone = false, saw_args = false;
     int hellos = 0;
     for (auto& l : r.log) {
@@ -348,19 +352,20 @@ TEST_CASE("decoder: unknown message types, record kinds, arg types and trailing 
         if (l.find("a=[1:1:11:0:0:][3:4:0:1:0:]") != std::string::npos) saw_args = true;
         if (l.rfind("hello", 0) == 0) ++hellos;
     }
-    CHECK(saw_zone);
-    CHECK(saw_args);
-    CHECK(hellos == 2);
+    EXPECT_TRUE(saw_zone);
+    EXPECT_TRUE(saw_args);
+    EXPECT_EQ(hellos, 2);
 }
 
-TEST_CASE("decoder: truncated messages and records are reported, not crashed on") {
+// decoder: truncated messages and records are reported, not crashed on
+TEST(Decoder, TruncatedMessagesAndRecordsAreReportedNotCrashedOn) {
     Builder b = full_sample();
     // Every prefix of the stream: decoding must stop cleanly with pending bytes.
     for (size_t cut = 0; cut < b.out.size(); cut += 7) {
         Recorder r;
         StreamDecoder d;
         d.feed(b.out.data(), cut, r);
-        CHECK(d.ok());
+        EXPECT_TRUE(d.ok());
     }
     // A message whose record body_size exceeds the message: malformed, decoding continues with the next message.
     std::vector<uint8_t> m;
@@ -376,31 +381,33 @@ TEST_CASE("decoder: truncated messages and records are reported, not crashed on"
     m.insert(m.end(), after.out.begin(), after.out.end());
     Recorder r;
     StreamDecoder d;
-    CHECK(d.feed(m.data(), m.size(), r));
-    CHECK(r.malformed >= 1);
-    CHECK(r.log.back() == "str 1 still decoded");
+    EXPECT_TRUE(d.feed(m.data(), m.size(), r));
+    EXPECT_GE(r.malformed, 1);
+    EXPECT_EQ(r.log.back(), "str 1 still decoded");
 }
 
-TEST_CASE("decoder: framing errors are sticky and bad headers detected") {
+// decoder: framing errors are sticky and bad headers detected
+TEST(Decoder, FramingErrorsAreStickyAndBadHeadersDetected) {
     std::vector<uint8_t> bad = {0, 0, 0, 0, 1};  // size 0
     Recorder r;
     StreamDecoder d;
-    CHECK_FALSE(d.feed(bad.data(), bad.size(), r));
-    CHECK(d.framer().state() == MessageFramer::State::BadFrame);
+    EXPECT_FALSE(d.feed(bad.data(), bad.size(), r));
+    EXPECT_EQ(d.framer().state(), MessageFramer::State::BadFrame);
     std::vector<uint8_t> big = {0xFF, 0xFF, 0xFF, 0x7F, 1};
     StreamDecoder d2;
-    CHECK_FALSE(d2.feed(big.data(), big.size(), r));
+    EXPECT_FALSE(d2.feed(big.data(), big.size(), r));
     std::vector<uint8_t> hdr = {'N', 'O', 'P', 'E', 1, 0, 0, 0};
     StreamDecoder d3(true);
-    CHECK_FALSE(d3.feed(hdr.data(), hdr.size(), r));
-    CHECK(d3.framer().state() == MessageFramer::State::BadHeader);
+    EXPECT_FALSE(d3.feed(hdr.data(), hdr.size(), r));
+    EXPECT_EQ(d3.framer().state(), MessageFramer::State::BadHeader);
     std::vector<uint8_t> v2 = {'S', 'V', 'K', 'T', 2, 0, 0, 0};
     StreamDecoder d4(true);
-    CHECK_FALSE(d4.feed(v2.data(), v2.size(), r));
-    CHECK(d4.framer().state() == MessageFramer::State::VersionMismatch);
+    EXPECT_FALSE(d4.feed(v2.data(), v2.size(), r));
+    EXPECT_EQ(d4.framer().state(), MessageFramer::State::VersionMismatch);
 }
 
-TEST_CASE("decoder + model: random mutation fuzzing never crashes or hangs") {
+// decoder + model: random mutation fuzzing never crashes or hangs
+TEST(Decoder, DecoderModelRandomMutationFuzzingNeverCrashesOrHangs) {
     Builder base = full_sample();
     // Add more varied content so mutations hit interesting structures.
     base.begin_events(9);
@@ -449,11 +456,12 @@ TEST_CASE("decoder + model: random mutation fuzzing never crashes or hangs") {
         m.range_statistics(kTimeMin, kTimeMax);
         m.for_each_flow_point([&](uint32_t, const FlowPointData& fp) { m.flow_chain(fp.flow_id); });
     }
-    MESSAGE("fuzz iterations: " << iterations);
-    CHECK(iterations > 100);
+    SVKT_NOTE("fuzz iterations: " << iterations);
+    EXPECT_GT(iterations, 100);
 }
 
-TEST_CASE("file reader: multi-stream, truncated tail and corrupt frames") {
+// file reader: multi-stream, truncated tail and corrupt frames
+TEST(Decoder, FileReaderMultiStreamTruncatedTailAndCorruptFrames) {
     Builder a, b;
     a.hello(1);
     a.str(1, "a");
@@ -464,31 +472,32 @@ TEST_CASE("file reader: multi-stream, truncated tail and corrupt frames") {
     a.append_to_file(f, 0);
     b.append_to_file(f, 7);
     FileReader r;
-    REQUIRE(r.open_memory(f));
+    ASSERT_TRUE(r.open_memory(f));
     FileMessage m;
     std::vector<std::pair<uint32_t, uint8_t>> seen;
     while (r.next(m)) seen.emplace_back(m.stream_id, m.type);
-    CHECK(!r.truncated());
-    CHECK(r.error().empty());
-    REQUIRE(seen.size() == 4);
-    CHECK(seen[2].first == 7);
+    EXPECT_FALSE(r.truncated());
+    EXPECT_TRUE(r.error().empty());
+    ASSERT_EQ(seen.size(), 4);
+    EXPECT_EQ(seen[2].first, 7);
     // Truncated last record.
     std::vector<uint8_t> t(f.begin(), f.end() - 3);
-    REQUIRE(r.open_memory(t));
+    ASSERT_TRUE(r.open_memory(t));
     int n = 0;
     while (r.next(m)) ++n;
-    CHECK(n == 3);
-    CHECK(r.truncated());
+    EXPECT_EQ(n, 3);
+    EXPECT_TRUE(r.truncated());
     // Bad magic / version.
     std::vector<uint8_t> bad = f;
     bad[0] = 'X';
-    CHECK_FALSE(r.open_memory(bad));
+    EXPECT_FALSE(r.open_memory(bad));
     bad = f;
     bad[8] = 9;
-    CHECK_FALSE(r.open_memory(bad));
+    EXPECT_FALSE(r.open_memory(bad));
 }
 
-TEST_CASE("file writer/reader: on-disk round trip of framed sequences") {
+// file writer/reader: on-disk round trip of framed sequences
+TEST(Decoder, FileWriterReaderOnDiskRoundTripOfFramedSequences) {
     Builder a;
     a.hello(1);
     for (int i = 0; i < 1000; ++i) a.str(uint32_t(i + 1), "string number " + std::to_string(i));
@@ -496,18 +505,18 @@ TEST_CASE("file writer/reader: on-disk round trip of framed sequences") {
     const std::string& path = tmp_path.str();
     {
         FileWriter w;
-        REQUIRE(w.open(path));
-        CHECK(w.write_framed_sequence(3, a.out));
-        CHECK(w.close());
+        ASSERT_TRUE(w.open(path));
+        EXPECT_TRUE(w.write_framed_sequence(3, a.out));
+        EXPECT_TRUE(w.close());
     }
     FileReader r;
-    REQUIRE(r.open(path));
+    ASSERT_TRUE(r.open(path));
     FileMessage m;
     int n = 0;
     while (r.next(m)) {
-        CHECK(m.stream_id == 3);
+        EXPECT_EQ(m.stream_id, 3);
         ++n;
     }
-    CHECK(n == 1001);
-    CHECK(r.bytes_read() == r.file_size());
+    EXPECT_EQ(n, 1001);
+    EXPECT_EQ(r.bytes_read(), r.file_size());
 }

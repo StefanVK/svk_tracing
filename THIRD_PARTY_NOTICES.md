@@ -14,11 +14,11 @@ repository.
 | `svkt_reader` library (`svkt::reader`) | none |
 | `svkt` CLI | none |
 | `svkt_viewer` | Dear ImGui (with the parts listed under it below), GLFW, Roboto Medium font |
-| test executables | doctest (plus, for `svkt_viewer_tests`, Dear ImGui and Roboto as in the viewer) |
+| test executables | GoogleTest (plus, for `svkt_viewer_tests`, Dear ImGui and Roboto as in the viewer) |
 | Python package `svkt` | none |
 
 The viewer links the system's OpenGL, X11 (Linux) and Win32 (Windows) libraries dynamically; they
-are not part of the binary. doctest is used only by the tests: it is fetched only when
+are not part of the binary. GoogleTest is used only by the tests: it is fetched only when
 `SVKT_BUILD_TESTS` is on and is not linked into the libraries, the CLI or the viewer.
 
 ## Summary
@@ -28,7 +28,7 @@ are not part of the binary. doctest is used only by the tests: it is fetched onl
 | Dear ImGui | 1.91.5 | https://github.com/ocornut/imgui | MIT | `svkt_viewer` |
 | GLFW | 3.4 | https://github.com/glfw/glfw | zlib/libpng | `svkt_viewer` |
 | Roboto Medium (font) | 2.001152 (2014), as shipped with Dear ImGui 1.91.5 | `misc/fonts` in the Dear ImGui 1.91.5 archive | Apache-2.0 | `svkt_viewer` |
-| doctest | 2.5.3 | https://github.com/doctest/doctest | MIT | tests only |
+| GoogleTest (gtest, gtest_main) | 1.18.0 | https://github.com/google/googletest | BSD-3-Clause | tests only |
 
 ## Dear ImGui
 
@@ -341,32 +341,40 @@ licence terms, while this 2014 file is under the Apache License 2.0 below.
    limitations under the License.
 ```
 
-## doctest
+## GoogleTest
 
-Version 2.5.3, from https://github.com/doctest/doctest (release archive
-`archive/refs/tags/v2.5.3.tar.gz`). Used only by the test executables; it is not part of the
-libraries, the CLI or the viewer, and `cmake --install` does not install it.
+Version 1.18.0, from https://github.com/google/googletest (release archive
+`releases/download/v1.18.0/googletest-1.18.0.tar.gz`; the gtest and gtest_main libraries, without gMock).
+Used only by the test executables; it is not part of the libraries, the CLI or the viewer, and
+`cmake --install` does not install it.
 
 ```
-The MIT License (MIT)
+Copyright 2008, Google Inc.
+All rights reserved.
 
-Copyright (c) 2016-2023 Viktor Kirilov
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+    * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+    * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+    * Neither the name of Google Inc. nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```

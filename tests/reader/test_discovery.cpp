@@ -3,7 +3,7 @@
 #include "temp_path.hpp"
 
 #include <ostream>
-#include <doctest/doctest.h>
+#include "svkt_gtest.hpp"
 #include <svkt/reader/discovery.hpp>
 #include <svkt/reader/platform.hpp>
 
@@ -53,37 +53,39 @@ std::string hex16(uint64_t v) {
 void set_age(const fs::path& p, std::chrono::seconds age) {
     std::error_code ec;
     fs::last_write_time(p, fs::file_time_type::clock::now() - age, ec);
-    REQUIRE_FALSE(ec);
+    SVKT_THROW_ON_FAILURE(EXPECT_FALSE(ec));
 }
 
 }  // namespace
 
-TEST_CASE("discovery: announcement encode/parse and malformed input") {
+// discovery: announcement encode/parse and malformed input
+TEST(Discovery, AnnouncementEncodeParseAndMalformedInput) {
     Announcement a = ann(0x1234, 77, 47474, "camera");
     a.busy = true;
     auto bytes = encode_announcement(a);
     Announcement b;
-    REQUIRE(parse_announcement(bytes, b));
-    CHECK(b.instance_id == 0x1234);
-    CHECK(b.pid == 77);
-    CHECK(b.tcp_port == 47474);
-    CHECK(b.busy);
-    CHECK(b.process_name == "camera");
-    CHECK(b.clock_domain_id == "d");
+    ASSERT_TRUE(parse_announcement(bytes, b));
+    EXPECT_EQ(b.instance_id, 0x1234);
+    EXPECT_EQ(b.pid, 77);
+    EXPECT_EQ(b.tcp_port, 47474);
+    EXPECT_TRUE(b.busy);
+    EXPECT_EQ(b.process_name, "camera");
+    EXPECT_EQ(b.clock_domain_id, "d");
     // trailing bytes are fine
     auto longer = bytes;
     longer.push_back(1);
-    CHECK(parse_announcement(longer, b));
+    EXPECT_TRUE(parse_announcement(longer, b));
     // truncated / bad magic / zero port / zero instance
-    for (size_t n = 0; n < bytes.size(); ++n) CHECK_FALSE(parse_announcement(std::span(bytes.data(), n), b));
+    for (size_t n = 0; n < bytes.size(); ++n) EXPECT_FALSE(parse_announcement(std::span(bytes.data(), n), b));
     auto bad = bytes;
     bad[0] = 'X';
-    CHECK_FALSE(parse_announcement(bad, b));
-    CHECK_FALSE(parse_announcement(encode_announcement(ann(0x1, 1, 0)), b));
-    CHECK_FALSE(parse_announcement(encode_announcement(ann(0x0, 1, 5)), b));
+    EXPECT_FALSE(parse_announcement(bad, b));
+    EXPECT_FALSE(parse_announcement(encode_announcement(ann(0x1, 1, 0)), b));
+    EXPECT_FALSE(parse_announcement(encode_announcement(ann(0x0, 1, 5)), b));
 }
 
-TEST_CASE("discovery: datagrams dedupe by instance id and prefer loopback") {
+// discovery: datagrams dedupe by instance id and prefer loopback
+TEST(Discovery, DatagramsDedupeByInstanceIdAndPreferLoopback) {
     DiscoveryOptions o;
     o.multicast = false;
     o.registry = false;
@@ -95,15 +97,16 @@ TEST_CASE("discovery: datagrams dedupe by instance id and prefer loopback") {
     std::vector<uint8_t> junk = {1, 2, 3};
     d.ingest_datagram(junk, "1.2.3.4");
     auto list = d.producers();
-    REQUIRE(list.size() == 2);
+    ASSERT_EQ(list.size(), 2);
     const ProducerInfo* aa = list[0].ann.instance_id == 0xAA ? &list[0] : &list[1];
-    CHECK(aa->local);
-    CHECK(aa->address == "127.0.0.1");
-    CHECK(aa->endpoint() == "127.0.0.1:5000");
-    CHECK(aa->via_multicast);
+    EXPECT_TRUE(aa->local);
+    EXPECT_EQ(aa->address, "127.0.0.1");
+    EXPECT_EQ(aa->endpoint(), "127.0.0.1:5000");
+    EXPECT_TRUE(aa->via_multicast);
 }
 
-TEST_CASE("discovery: registry scan, dead pid pruning, unrelated files untouched") {
+// discovery: registry scan, dead pid pruning, unrelated files untouched
+TEST(Discovery, RegistryScanDeadPidPruningUnrelatedFilesUntouched) {
     const svkt::test::TempPath tmp_dir("test_registry");
     const fs::path& dir = tmp_dir.path();
     fs::create_directories(dir);
@@ -121,25 +124,26 @@ TEST_CASE("discovery: registry scan, dead pid pruning, unrelated files untouched
     Discovery d(o);
     d.scan_registry_now();
     auto list = d.producers();
-    REQUIRE(list.size() == 1);
-    CHECK(list[0].ann.process_name == "me");
-    CHECK(list[0].via_registry);
-    CHECK(list[0].local);
-    CHECK(list[0].address == "127.0.0.1");
-    CHECK_FALSE(fs::exists(dir / (hex16(dead) + ".ann")));  // pruned
-    CHECK(fs::exists(dir / (hex16(0x999) + ".ann")));       // mismatched name: ignored, kept
-    CHECK(fs::exists(dir / "notes.ann"));
-    CHECK(fs::exists(dir / (hex16(0x555) + ".ann")));
+    ASSERT_EQ(list.size(), 1);
+    EXPECT_EQ(list[0].ann.process_name, "me");
+    EXPECT_TRUE(list[0].via_registry);
+    EXPECT_TRUE(list[0].local);
+    EXPECT_EQ(list[0].address, "127.0.0.1");
+    EXPECT_FALSE(fs::exists(dir / (hex16(dead) + ".ann")));  // pruned
+    EXPECT_TRUE(fs::exists(dir / (hex16(0x999) + ".ann")));  // mismatched name: ignored, kept
+    EXPECT_TRUE(fs::exists(dir / "notes.ann"));
+    EXPECT_TRUE(fs::exists(dir / (hex16(0x555) + ".ann")));
     // Producer exits: its file disappears and so does the entry (with the background thread running).
-    REQUIRE(d.start());
+    ASSERT_TRUE(d.start());
     fs::remove(dir / (hex16(alive) + ".ann"));
     d.scan_registry_now();
-    CHECK(d.producers().empty());
+    EXPECT_TRUE(d.producers().empty());
     d.stop();
     fs::remove_all(dir);
 }
 
-TEST_CASE("discovery: registry files with non-ASCII names are ignored without throwing") {
+// discovery: registry files with non-ASCII names are ignored without throwing
+TEST(Discovery, RegistryFilesWithNonASCIINamesAreIgnoredWithoutThrowing) {
     const svkt::test::TempPath tmp_dir("test_registry_u8");
     const fs::path& dir = tmp_dir.path();
     fs::create_directories(dir);
@@ -153,36 +157,38 @@ TEST_CASE("discovery: registry files with non-ASCII names are ignored without th
     o.multicast = false;
     o.registry_dir = tmp_dir.str();
     Discovery d(o);
-    CHECK_NOTHROW(d.scan_registry_now());
+    EXPECT_NO_THROW(d.scan_registry_now());
     auto list = d.producers();
-    REQUIRE(list.size() == 1);
-    CHECK(list[0].ann.instance_id == alive);
+    ASSERT_EQ(list.size(), 1);
+    EXPECT_EQ(list[0].ann.instance_id, alive);
     // The background thread survives the same directory.
-    REQUIRE(d.start());
+    ASSERT_TRUE(d.start());
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     d.stop();
-    CHECK(d.producers().size() == 1);
+    EXPECT_EQ(d.producers().size(), 1);
     fs::remove_all(dir);
 }
 
-TEST_CASE("discovery: an announcement flood is bounded") {
+// discovery: an announcement flood is bounded
+TEST(Discovery, AnAnnouncementFloodIsBounded) {
     DiscoveryOptions o;
     o.multicast = false;
     o.registry = false;
     Discovery d(o);
     for (uint64_t i = 1; i <= Discovery::kMaxProducers + 500; ++i)
         d.ingest_datagram(encode_announcement(ann(i, 1, 5000)), "10.1.2.3");
-    CHECK(d.producers().size() == Discovery::kMaxProducers);
-    CHECK(d.flood_dropped() == 500);
+    EXPECT_EQ(d.producers().size(), Discovery::kMaxProducers);
+    EXPECT_EQ(d.flood_dropped(), 500);
     // Known instances keep being refreshed.
     d.ingest_datagram(encode_announcement(ann(7, 1, 5007)), "10.1.2.3");
     bool found = false;
     for (const ProducerInfo& p : d.producers())
         if (p.ann.instance_id == 7) found = p.ann.tcp_port == 5007;
-    CHECK(found);
+    EXPECT_TRUE(found);
 }
 
-TEST_CASE("discovery: a local producer not seen on loopback keeps the address it announces from") {
+// discovery: a local producer not seen on loopback keeps the address it announces from
+TEST(Discovery, ALocalProducerNotSeenOnLoopbackKeepsTheAddressItAnnouncesFrom) {
     // This machine's clock domain from a non-loopback source: a producer in a container on a bridge network (Linux's
     // boot_id is not namespaced), or one bound to one interface's address. 127.0.0.1 need not reach it.
     DiscoveryOptions o;
@@ -192,26 +198,27 @@ TEST_CASE("discovery: a local producer not seen on loopback keeps the address it
     Announcement a = ann(0xCC, 3, 5100);
     a.clock_domain_id = local_clock_domain_id();
     if (a.clock_domain_id.empty()) {
-        MESSAGE("no clock domain id on this machine: skipped");
+        SVKT_NOTE("no clock domain id on this machine: skipped");
         return;
     }
     d.ingest_datagram(encode_announcement(a), "172.17.0.5");
     auto list = d.producers();
-    REQUIRE(list.size() == 1);
-    CHECK(list[0].local);
-    CHECK(list[0].address == "172.17.0.5");
+    ASSERT_EQ(list.size(), 1);
+    EXPECT_TRUE(list[0].local);
+    EXPECT_EQ(list[0].address, "172.17.0.5");
     // A datagram from elsewhere with the same clock domain does not redirect a local entry.
     d.ingest_datagram(encode_announcement(a), "10.9.8.7");
-    CHECK(d.producers()[0].address == "172.17.0.5");
+    EXPECT_EQ(d.producers()[0].address, "172.17.0.5");
     // Seen on loopback: loopback is preferred from then on.
     d.ingest_datagram(encode_announcement(a), "127.0.0.1");
-    CHECK(d.producers()[0].address == "127.0.0.1");
+    EXPECT_EQ(d.producers()[0].address, "127.0.0.1");
     d.ingest_datagram(encode_announcement(a), "172.17.0.5");
-    CHECK(d.producers()[0].address == "127.0.0.1");
-    CHECK(d.producers()[0].local);
+    EXPECT_EQ(d.producers()[0].address, "127.0.0.1");
+    EXPECT_TRUE(d.producers()[0].local);
 }
 
-TEST_CASE("discovery: a registry entry switches a local producer to loopback") {
+// discovery: a registry entry switches a local producer to loopback
+TEST(Discovery, ARegistryEntrySwitchesALocalProducerToLoopback) {
     const svkt::test::TempPath tmp_dir("test_registry_lo");
     fs::create_directories(tmp_dir.path());
     const uint64_t id = 0x00000000000C0C0Cull;
@@ -221,15 +228,16 @@ TEST_CASE("discovery: a registry entry switches a local producer to loopback") {
     o.registry_dir = tmp_dir.str();
     Discovery d(o);
     d.ingest_datagram(encode_announcement(ann(id, current_pid(), 40021, "me")), "192.168.77.5");
-    CHECK(d.producers()[0].address == "192.168.77.5");
+    EXPECT_EQ(d.producers()[0].address, "192.168.77.5");
     d.scan_registry_now();
-    REQUIRE(d.producers().size() == 1);
-    CHECK(d.producers()[0].address == "127.0.0.1");
-    CHECK(d.producers()[0].local);
+    ASSERT_EQ(d.producers().size(), 1);
+    EXPECT_EQ(d.producers()[0].address, "127.0.0.1");
+    EXPECT_TRUE(d.producers()[0].local);
     fs::remove_all(tmp_dir.path());
 }
 
-TEST_CASE("discovery: a fresh registry file of a pid not seen here is hidden, not deleted") {
+// discovery: a fresh registry file of a pid not seen here is hidden, not deleted
+TEST(Discovery, AFreshRegistryFileOfAPidNotSeenHereIsHiddenNotDeleted) {
     // The pid is the producer's in its own PID namespace: a consumer in another one sees it as dead. Only this
     // user's files, and not before they are a minute old, are deleted.
     const svkt::test::TempPath tmp_dir("test_registry_grace");
@@ -243,27 +251,28 @@ TEST_CASE("discovery: a fresh registry file of a pid not seen here is hidden, no
     o.registry_dir = tmp_dir.str();
     Discovery d(o);
     d.scan_registry_now();
-    CHECK(d.producers().empty());
-    CHECK(fs::exists(file));
+    EXPECT_TRUE(d.producers().empty());
+    EXPECT_TRUE(fs::exists(file));
     set_age(file, std::chrono::seconds(30));
     d.scan_registry_now();
-    CHECK(fs::exists(file));
+    EXPECT_TRUE(fs::exists(file));
     set_age(file, std::chrono::seconds(120));
     d.scan_registry_now();
-    CHECK_FALSE(fs::exists(file));
+    EXPECT_FALSE(fs::exists(file));
     // With pruning off nothing is deleted at any age.
     write_file(file, encode_announcement(ann(id, 0x7FFFFFF1u, 40031, "elsewhere")));
     set_age(file, std::chrono::hours(1));
     o.prune_dead = false;
     Discovery keep(o);
     keep.scan_registry_now();
-    CHECK(keep.producers().empty());
-    CHECK(fs::exists(file));
+    EXPECT_TRUE(keep.producers().empty());
+    EXPECT_TRUE(fs::exists(file));
     fs::remove_all(dir);
 }
 
 #ifndef _WIN32
-TEST_CASE("discovery: a FIFO or a link in the registry is skipped without blocking the scan") {
+// discovery: a FIFO or a link in the registry is skipped without blocking the scan
+TEST(Discovery, AFIFOOrALinkInTheRegistryIsSkippedWithoutBlockingTheScan) {
     // /tmp/svkt-registry is writable by every user: a FIFO swapped in for a file must not block the open (which
     // would hang the discovery thread and stop()), and a link is not followed.
     const svkt::test::TempPath tmp_dir("test_registry_fifo");
@@ -272,16 +281,16 @@ TEST_CASE("discovery: a FIFO or a link in the registry is skipped without blocki
     const uint64_t alive = 0x00000000000F1F0Aull;
     write_file(dir / (hex16(alive) + ".ann"), encode_announcement(ann(alive, current_pid(), 40041, "me")));
     const fs::path fifo = dir / (hex16(0xF1F0B) + ".ann");
-    REQUIRE(::mkfifo(fifo.c_str(), 0600) == 0);
+    ASSERT_EQ(::mkfifo(fifo.c_str(), 0600), 0);
     const fs::path fifo_target = dir / "pipe";
-    REQUIRE(::mkfifo(fifo_target.c_str(), 0600) == 0);
+    ASSERT_EQ(::mkfifo(fifo_target.c_str(), 0600), 0);
     std::error_code ec;
     fs::create_symlink(fifo_target, dir / (hex16(0xF1F0C) + ".ann"), ec);
-    REQUIRE_FALSE(ec);
+    ASSERT_FALSE(ec);
     const uint64_t linked = 0x00000000000F1F0Dull;
     write_file(dir / "real", encode_announcement(ann(linked, current_pid(), 40042, "linked")));
     fs::create_symlink(dir / "real", dir / (hex16(linked) + ".ann"), ec);
-    REQUIRE_FALSE(ec);
+    ASSERT_FALSE(ec);
     DiscoveryOptions o;
     o.multicast = false;
     o.registry_dir = tmp_dir.str();
@@ -293,7 +302,7 @@ TEST_CASE("discovery: a FIFO or a link in the registry is skipped without blocki
     });
     for (int i = 0; i < 500 && !done; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
     const bool returned = done.load();
-    CHECK(returned);  // (a hang guard)
+    EXPECT_TRUE(returned);  // (a hang guard)
     if (!returned) {
         // Unblock the open so the test can end: a writer on each FIFO.
         const int w1 = ::open(fifo.c_str(), O_WRONLY | O_NONBLOCK);
@@ -305,24 +314,24 @@ TEST_CASE("discovery: a FIFO or a link in the registry is skipped without blocki
         scan.join();
     }
     const auto list = d.producers();
-    REQUIRE(list.size() == 1);
-    CHECK(list[0].ann.instance_id == alive);
-    CHECK(fs::exists(fifo));  // (not ours to delete)
-    REQUIRE(d.start());
+    ASSERT_EQ(list.size(), 1);
+    EXPECT_EQ(list[0].ann.instance_id, alive);
+    EXPECT_TRUE(fs::exists(fifo));  // (not ours to delete)
+    ASSERT_TRUE(d.start());
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     d.stop();
     fs::remove_all(dir);
 }
 #endif
 
-TEST_CASE("platform helpers") {
+TEST(Discovery, PlatformHelpers) {
     uint64_t a = monotonic_ns();
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
     uint64_t b = monotonic_ns();
-    CHECK(b > a);
-    CHECK(realtime_ns() > 1600000000000000000ull);
-    CHECK(process_alive(current_pid()));
-    CHECK_FALSE(process_alive(0));
-    CHECK_FALSE(temp_directory().empty());
-    MESSAGE("clock domain: " << local_clock_domain_id());
+    EXPECT_GT(b, a);
+    EXPECT_GT(realtime_ns(), 1600000000000000000ull);
+    EXPECT_TRUE(process_alive(current_pid()));
+    EXPECT_FALSE(process_alive(0));
+    EXPECT_FALSE(temp_directory().empty());
+    SVKT_NOTE("clock domain: " << local_clock_domain_id());
 }

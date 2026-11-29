@@ -1,7 +1,6 @@
 // Verifies that recording performs no heap allocation after init (all threads, including the
 // background service thread doing demotion), by replacing the global operator new.
-#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
-#include <doctest/doctest.h>
+#include "svkt_gtest.hpp"
 
 #include "test_common.hpp"
 
@@ -125,12 +124,13 @@ void workload(int t, int iterations, svkt::Fiber& fiber, const char* dyn_name) {
 
 }  // namespace
 
-TEST_CASE("no heap allocation on the recording path after init (incl. demotion)") {
+// no heap allocation on the recording path after init (incl. demotion)
+TEST(NoAlloc, NoHeapAllocationOnTheRecordingPathAfterInitInclDemotion) {
     svkt::Config c = svkt_test::test_config();
     c.chunk_size = 4096;
     c.tiers = {{32 * 4096, svkt::Level::Detail}, {16 * 4096, svkt::Level::Normal}, {16 * 4096, svkt::Level::Important}};
     c.reserve_chunks = 4;
-    REQUIRE(svkt::init(c));
+    ASSERT_TRUE(svkt::init(c));
 
     constexpr int kThreads = 4;
     std::vector<svkt::Fiber*> fibers;
@@ -162,14 +162,14 @@ TEST_CASE("no heap allocation on the recording path after init (incl. demotion)"
     done_flag.store(true);
     for (auto& t : ts) t.join();
     const svkt::Stats after = svkt::stats();
-    CHECK(g_allocs.load() == 0);
+    EXPECT_EQ(g_allocs.load(), 0);
     // Events dropped for lack of a chunk (the background demotion falls behind on a loaded machine) took the
     // recording path too: the window covers them.
     const uint64_t written = after.events_written - before.events_written;
     const uint64_t dropped = after.events_dropped_no_chunk - before.events_dropped_no_chunk;
-    CHECK(written + dropped > 1000000);
-    CHECK(after.events_demoted > before.events_demoted);  // demotion ran during the window
-    MESSAGE("allocations during window: " << g_allocs.load() << ", events: " << written << " (+" << dropped
-                                          << " dropped), demoted: " << after.events_demoted - before.events_demoted);
+    EXPECT_GT(written + dropped, 1000000);
+    EXPECT_GT(after.events_demoted, before.events_demoted);  // demotion ran during the window
+    SVKT_NOTE("allocations during window: " << g_allocs.load() << ", events: " << written << " (+" << dropped
+                                            << " dropped), demoted: " << after.events_demoted - before.events_demoted);
     for (auto* f : fibers) delete f;
 }

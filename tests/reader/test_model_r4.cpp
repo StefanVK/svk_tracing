@@ -2,7 +2,7 @@
 // binding), per-track memory of many short-lived tracks.
 #include "builder.hpp"
 
-#include <doctest/doctest.h>
+#include "svkt_gtest.hpp"
 #include <svkt/reader/model.hpp>
 #include <svkt/reader/platform.hpp>
 
@@ -35,13 +35,14 @@ SourceId r4_ingest(TraceModel& m, const Builder& b, SourceId s = kNone) {
 
 const Track& r4_track(const TraceModel& m, uint64_t id) {
     const Track* t = m.find_track(0, id);
-    REQUIRE(t != nullptr);
+    SVKT_THROW_ON_FAILURE(EXPECT_NE(t, nullptr));
     return *t;
 }
 
 }  // namespace
 
-TEST_CASE("r4: distinct late flow steps closer than the tolerance in one ingest are all kept") {
+// r4: distinct late flow steps closer than the tolerance in one ingest are all kept
+TEST(ModelR4, R4DistinctLateFlowStepsCloserThanTheToleranceInOneIngestAreAllKept) {
     const uint64_t F = P::make_flow_id(1, 7), G = P::make_flow_id(1, 8);
     Builder b = r4_preamble();
     b.begin_events(100);
@@ -54,8 +55,8 @@ TEST_CASE("r4: distinct late flow steps closer than the tolerance in one ingest 
     b.end_events();
     TraceModel m;
     const SourceId src = r4_ingest(m, b);
-    CHECK(m.flow_chain_size(F) == 5);
-    CHECK(m.flow_chain(F).size() == 5);
+    EXPECT_EQ(m.flow_chain_size(F), 5);
+    EXPECT_EQ(m.flow_chain(F).size(), 5);
 
     // Re-sent copies of stored points are still dropped: exact, and a late copy within the tolerance. (Re-sent data
     // follows a HistoryBegin, which starts a new ingest epoch; see test_model_r5.cpp.)
@@ -67,7 +68,7 @@ TEST_CASE("r4: distinct late flow steps closer than the tolerance in one ingest 
     r.end_events();
     r.history_end();
     r4_ingest(m, r, src);
-    CHECK(m.flow_chain_size(F) == 5);
+    EXPECT_EQ(m.flow_chain_size(F), 5);
     // An exact copy of a point staged in the same ingest is dropped too (3000: late, but not near a stored step).
     Builder e;
     e.begin_events(100);
@@ -75,10 +76,11 @@ TEST_CASE("r4: distinct late flow steps closer than the tolerance in one ingest 
     e.flow(2, F, 3000);
     e.end_events();
     r4_ingest(m, e, src);
-    CHECK(m.flow_chain_size(F) == 6);
+    EXPECT_EQ(m.flow_chain_size(F), 6);
 }
 
-TEST_CASE("r4: late instants carrying flow steps keep their flow points") {
+// r4: late instants carrying flow steps keep their flow points
+TEST(ModelR4, R4LateInstantsCarryingFlowStepsKeepTheirFlowPoints) {
     const uint64_t F = P::make_flow_id(1, 7), G = P::make_flow_id(1, 8);
     Builder b = r4_preamble();
     b.begin_events(100);
@@ -89,11 +91,12 @@ TEST_CASE("r4: late instants carrying flow steps keep their flow points") {
     b.end_events();
     TraceModel m;
     r4_ingest(m, b);
-    CHECK(r4_track(m, 100).instants().size() == 5);
-    CHECK(m.flow_chain_size(F) == 5);
+    EXPECT_EQ(r4_track(m, 100).instants().size(), 5);
+    EXPECT_EQ(m.flow_chain_size(F), 5);
 }
 
-TEST_CASE("r4: data_generation changes when data that can rebind flows is merged, not when idle") {
+// r4: data_generation changes when data that can rebind flows is merged, not when idle
+TEST(ModelR4, R4DataGenerationChangesWhenDataThatCanRebindFlowsIsMergedNotWhenIdle) {
     const uint64_t F = P::make_flow_id(1, 9);
     Builder b = r4_preamble();
     b.begin_events(100);
@@ -102,12 +105,12 @@ TEST_CASE("r4: data_generation changes when data that can rebind flows is merged
     b.end_events();
     TraceModel m;
     const SourceId src = r4_ingest(m, b);
-    REQUIRE(m.flow_chain(F).size() == 1);
-    CHECK_FALSE(m.flow_chain(F)[0].bound);
+    ASSERT_EQ(m.flow_chain(F).size(), 1);
+    EXPECT_FALSE(m.flow_chain(F)[0].bound);
     const uint64_t g0 = m.data_generation();
     m.ingest();
     m.ingest();
-    CHECK(m.data_generation() == g0);  // nothing new: cached results stay valid
+    EXPECT_EQ(m.data_generation(), g0);  // nothing new: cached results stay valid
 
     Builder c;
     c.begin_events(100);
@@ -115,20 +118,21 @@ TEST_CASE("r4: data_generation changes when data that can rebind flows is merged
     c.end_events();
     const uint32_t size_before = m.flow_chain_size(F);
     r4_ingest(m, c, src);
-    CHECK(m.flow_chain_size(F) == size_before);  // the chain did not grow ...
-    CHECK(m.flow_chain(F)[0].bound);             // ... but its binding changed
-    CHECK(m.data_generation() != g0);
+    EXPECT_EQ(m.flow_chain_size(F), size_before);  // the chain did not grow ...
+    EXPECT_TRUE(m.flow_chain(F)[0].bound);         // ... but its binding changed
+    EXPECT_NE(m.data_generation(), g0);
     const uint64_t g1 = m.data_generation();
     m.ingest();
-    CHECK(m.data_generation() == g1);
+    EXPECT_EQ(m.data_generation(), g1);
     m.flush_pending();
-    CHECK(m.data_generation() != g1);
+    EXPECT_NE(m.data_generation(), g1);
     const uint64_t g2 = m.data_generation();
     m.clear();
-    CHECK(m.data_generation() != g2);
+    EXPECT_NE(m.data_generation(), g2);
 }
 
-TEST_CASE("r4: many short-lived tracks cost little model memory, and eviction releases their storage") {
+// r4: many short-lived tracks cost little model memory, and eviction releases their storage
+TEST(ModelR4, R4ManyShortLivedTracksCostLittleModelMemoryAndEvictionReleasesTheirStorage) {
     // A coroutine IO layer / thread-per-request server: every fiber or thread is its own track with a few zones.
     constexpr uint64_t kTracks = 20000, kZones = 5;
     Builder b = r4_preamble();
@@ -144,27 +148,27 @@ TEST_CASE("r4: many short-lived tracks cost little model memory, and eviction re
     }
     TraceModel m;
     const SourceId src = r4_ingest(m, b);
-    REQUIRE(m.tracks().size() == kTracks + 1);
-    REQUIRE(m.total_zones() == kTracks * kZones);
+    ASSERT_EQ(m.tracks().size(), kTracks + 1);
+    ASSERT_EQ(m.total_zones(), kTracks * kZones);
     const size_t mem = m.memory_usage();
     const double per_track = double(mem) / double(kTracks);
-    MESSAGE("model memory per short-lived track: " << per_track << " bytes (" << kZones << " zones, 1 instant)");
+    SVKT_NOTE("model memory per short-lived track: " << per_track << " bytes (" << kZones << " zones, 1 instant)");
     // 5 zones and an instant are ~200 bytes of data; the first-block reservations used to add ~2.3 KiB per track.
     // (~1500 since the per-track tables - track pointers, cached sizes - are counted too.)
-    CHECK(per_track < 1600.0);
-    CHECK(m.memory_usage() == m.memory_usage_walk());
+    EXPECT_LT(per_track, 1600.0);
+    EXPECT_EQ(m.memory_usage(), m.memory_usage_walk());
 
     // Ended fibers are evicted completely and retired; what is left per track is the Track object until its slot
     // is reused.
     m.evict_to(0);
-    CHECK(m.total_zones() == 0);
-    CHECK(m.tracks_retired() == kTracks);
-    CHECK(m.retired_slots() == kTracks);
+    EXPECT_EQ(m.total_zones(), 0);
+    EXPECT_EQ(m.tracks_retired(), kTracks);
+    EXPECT_EQ(m.retired_slots(), kTracks);
     const double floor_per_track = double(m.memory_usage()) / double(kTracks);
-    MESSAGE("model memory per track after evicting everything: " << floor_per_track << " bytes");
-    CHECK(floor_per_track < 900.0);
-    CHECK(floor_per_track < per_track * 0.75);
-    CHECK(m.memory_usage() == m.memory_usage_walk());
+    SVKT_NOTE("model memory per track after evicting everything: " << floor_per_track << " bytes");
+    EXPECT_LT(floor_per_track, 900.0);
+    EXPECT_LT(floor_per_track, per_track * 0.75);
+    EXPECT_EQ(m.memory_usage(), m.memory_usage_walk());
 
     // The next fibers reuse the retired slots: the track count stays bounded by the tracks that hold data (a
     // coroutine-heavy application creates thousands of fibers per second).
@@ -179,17 +183,18 @@ TEST_CASE("r4: many short-lived tracks cost little model memory, and eviction re
         b2.track_end(id, t0 + (kZones - 1) * 100 + 50);
     }
     r4_ingest(m, b2, src);
-    CHECK(m.tracks().size() == kTracks + 1);
-    CHECK(m.retired_slots() == 0);
-    CHECK(m.total_zones() == kTracks * kZones);
-    REQUIRE(m.find_track(0, 100000) != nullptr);
-    CHECK(m.find_track(0, 100000)->name == "task2");
-    CHECK_FALSE(m.find_track(0, 100000)->retired());
-    CHECK(m.find_track(0, 1000) == nullptr);
-    CHECK(m.memory_usage() == m.memory_usage_walk());
+    EXPECT_EQ(m.tracks().size(), kTracks + 1);
+    EXPECT_EQ(m.retired_slots(), 0);
+    EXPECT_EQ(m.total_zones(), kTracks * kZones);
+    ASSERT_NE(m.find_track(0, 100000), nullptr);
+    EXPECT_EQ(m.find_track(0, 100000)->name, "task2");
+    EXPECT_FALSE(m.find_track(0, 100000)->retired());
+    EXPECT_EQ(m.find_track(0, 1000), nullptr);
+    EXPECT_EQ(m.memory_usage(), m.memory_usage_walk());
 }
 
-TEST_CASE("r4: under a budget, a steady stream of short-lived fibers keeps memory and the track count bounded") {
+// r4: under a budget, a steady stream of short-lived fibers keeps memory and the track count bounded
+TEST(ModelR4, R4UnderABudgetASteadyStreamOfShortLivedFibersKeepsMemoryAndTheTrackCountBounded) {
     // A coroutine-heavy application under load: thousands of fibers per second, each a track of its own with a few
     // Normal zones, run by a thread (FiberSlice zones there, which low eviction steps keep) and ended. Their tracks
     // used to stay forever (~0.9 KB each after eviction): the budget was exceeded by empty tracks alone after a few
@@ -229,19 +234,19 @@ TEST_CASE("r4: under a budget, a steady stream of short-lived fibers keeps memor
             m.set_memory_budget(budget);
         }
         if (round < 2) continue;
-        INFO("round " << round);
+        SCOPED_TRACE(::testing::Message() << "round " << round);
         // ingest() checks the budget at most every 200 ms unless a pass is in progress: keep calling it.
         const uint64_t deadline = monotonic_ns() + 5'000'000'000ull;
         while (m.memory_usage() > budget && monotonic_ns() < deadline) m.ingest(IngestBudget{8.0, ~0ull});
-        CHECK(m.memory_usage() <= budget);
+        EXPECT_LE(m.memory_usage(), budget);
     }
-    MESSAGE("tracks " << m.tracks().size() << ", retired " << m.tracks_retired() << ", free slots " << m.retired_slots()
-                      << ", budget " << (budget >> 10) << " KiB");
+    SVKT_NOTE("tracks " << m.tracks().size() << ", retired " << m.tracks_retired() << ", free slots "
+                        << m.retired_slots() << ", budget " << (budget >> 10) << " KiB");
     // What is held spans a few rounds: the slots of the others were reused.
-    CHECK(m.tracks().size() < kPerRound * 8);
-    CHECK(m.tracks_retired() > kPerRound * (kRounds - 8));
-    CHECK(m.memory_usage() == m.memory_usage_walk());
+    EXPECT_LT(m.tracks().size(), kPerRound * 8);
+    EXPECT_GT(m.tracks_retired(), kPerRound * (kRounds - 8));
+    EXPECT_EQ(m.memory_usage(), m.memory_usage_walk());
     std::string why;
-    CHECK_MESSAGE(m.check_flows(&why), why);
+    EXPECT_TRUE(m.check_flows(&why)) << why;
     m.end_manual_source(src);
 }

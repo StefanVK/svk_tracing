@@ -60,7 +60,7 @@ Contents: [Quick start](#quick-start) ·
 
 Requirements: CMake ≥ 3.21, a C++20 compiler (what is tested: [Platforms and
 toolchains](#platforms-and-toolchains)), Python ≥ 3.8 for the integration tests and the Python
-client. Third-party code (doctest, Dear ImGui, GLFW) is fetched by CMake at pinned versions.
+client. Third-party code (GoogleTest, Dear ImGui, GLFW) is fetched by CMake at pinned versions.
 
 ```bash
 # Windows (Visual Studio 2026; needs CMake 4.x. For VS 2022: -G "Visual Studio 17 2022")
@@ -85,7 +85,7 @@ as a regression).
 
 Binaries land in `build/bin` (`build/bin/Release` with Visual Studio) in a standalone build:
 `svkt_viewer`, `svkt` (CLI), `svkt_example_*`, `svkt_bench`. Options:
-`SVKT_BUILD_{VIEWER,TOOLS,TESTS,EXAMPLES,BENCH}` (the tests fetch doctest, the viewer Dear ImGui and
+`SVKT_BUILD_{VIEWER,TOOLS,TESTS,EXAMPLES,BENCH}` (the tests fetch GoogleTest, the viewer Dear ImGui and
 GLFW from GitHub at configure time); `SVKT_BUILD_SOAK` and `SVKT_BUILD_STRESS` (OFF by default)
 add the opt-in soak and stress harnesses; `-DSVKT_ONLY="src/client;tests/client"` builds only the
 listed component directories (faster for a single component).

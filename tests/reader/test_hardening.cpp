@@ -3,7 +3,7 @@
 #include "builder.hpp"
 #include "temp_path.hpp"
 
-#include <doctest/doctest.h>
+#include "svkt_gtest.hpp"
 #include <svkt/reader/clock.hpp>
 #include <svkt/reader/export.hpp>
 #include <svkt/reader/model.hpp>
@@ -172,49 +172,51 @@ std::vector<Zone> ref_merge(const std::vector<Zone>& old, std::vector<Zone> batc
 // ---------------------------------------------------------------------------------------------------------------
 // ClockMap (R2F-06)
 // ---------------------------------------------------------------------------------------------------------------
-TEST_CASE("hardening: clock samples in any order give the same mapping as sorted ones") {
+// hardening: clock samples in any order give the same mapping as sorted ones
+TEST(Hardening, ClockSamplesInAnyOrderGiveTheSameMappingAsSortedOnes) {
     std::mt19937_64 rng(7);
     std::vector<ClockSample> v;
     for (uint64_t i = 0; i < 3000; ++i)
         v.push_back(ClockSample{100000 + i * 1000 + rng() % 500, 50000 + i * 1003 + rng() % 400, kReal + i});
     ClockMap sorted, shuffled;
-    for (const auto& s : v) CHECK(sorted.add(s));
+    for (const auto& s : v) EXPECT_TRUE(sorted.add(s));
     std::vector<ClockSample> sh = v;
     std::shuffle(sh.begin(), sh.end(), rng);
-    for (const auto& s : sh) CHECK(shuffled.add(s));
+    for (const auto& s : sh) EXPECT_TRUE(shuffled.add(s));
     // Duplicates and samples that would make the mapping non-monotonic are rejected in either order.
-    CHECK_FALSE(shuffled.add(v[17]));
-    CHECK_FALSE(shuffled.add(ClockSample{v[17].ticks + 1, v[17].monotonic_ns, 0}));
-    CHECK_FALSE(shuffled.add(ClockSample{v[17].ticks + 1, v[18].monotonic_ns + 5, 0}));
-    REQUIRE(shuffled.size() == v.size());
-    CHECK(shuffled.back().ticks == v.back().ticks);
-    CHECK(shuffled.realtime_offset_ns() == sorted.realtime_offset_ns());
+    EXPECT_FALSE(shuffled.add(v[17]));
+    EXPECT_FALSE(shuffled.add(ClockSample{v[17].ticks + 1, v[17].monotonic_ns, 0}));
+    EXPECT_FALSE(shuffled.add(ClockSample{v[17].ticks + 1, v[18].monotonic_ns + 5, 0}));
+    ASSERT_EQ(shuffled.size(), v.size());
+    EXPECT_EQ(shuffled.back().ticks, v.back().ticks);
+    EXPECT_EQ(shuffled.realtime_offset_ns(), sorted.realtime_offset_ns());
     std::vector<uint64_t> probes = {0, 1, v.front().ticks, v.back().ticks, v.back().ticks + 123456789, ~0ull};
     for (int k = 0; k < 20000; ++k) probes.push_back(rng() % (v.back().ticks + 200000));
     for (uint64_t t : probes) {
         const int64_t r = ref_to_ns(v, t);
-        CHECK(sorted.to_ns(t) == r);
-        CHECK(shuffled.to_ns(t) == r);
+        EXPECT_EQ(sorted.to_ns(t), r);
+        EXPECT_EQ(shuffled.to_ns(t), r);
     }
     for (int k = 0; k < 2000; ++k) {
         const int64_t ns = int64_t(rng() % 4000000) - 100000;
-        CHECK(sorted.to_ticks(ns) == shuffled.to_ticks(ns));
+        EXPECT_EQ(sorted.to_ticks(ns), shuffled.to_ticks(ns));
     }
     std::vector<ClockSample> walked;
     shuffled.for_each([&](const ClockSample& s) { walked.push_back(s); });
-    REQUIRE(walked.size() == v.size());
-    for (size_t i = 0; i < v.size(); ++i) CHECK(walked[i].ticks == v[i].ticks);
+    ASSERT_EQ(walked.size(), v.size());
+    for (size_t i = 0; i < v.size(); ++i) EXPECT_EQ(walked[i].ticks, v[i].ticks);
 }
 
-TEST_CASE("hardening: reverse-ordered clock samples are not quadratic") {
+// hardening: reverse-ordered clock samples are not quadratic
+TEST(Hardening, ReverseOrderedClockSamplesAreNotQuadratic) {
     // Was O(n) memmove + O(n) slope rebuild per sample: ~10 s for 50k samples.
     const auto t0 = std::chrono::steady_clock::now();
     ClockMap c;
     const uint64_t n = 50000;
     for (uint64_t i = 0; i < n; ++i) c.add(ClockSample{2000000000ull - 1000 * i, 2000000000ull - 1000 * i, kReal});
-    CHECK(c.size() == n);
-    CHECK(c.to_ns(2000000000ull - 500) == 2000000000ll - 500);
-    CHECK(seconds_since(t0) < 2.0);
+    EXPECT_EQ(c.size(), n);
+    EXPECT_EQ(c.to_ns(2000000000ull - 500), 2000000000ll - 500);
+    EXPECT_LT(seconds_since(t0), 2.0);
 
     // The same through the model (ClockSync messages in decreasing order).
     Builder b;
@@ -223,42 +225,44 @@ TEST_CASE("hardening: reverse-ordered clock samples are not quadratic") {
     const auto t1 = std::chrono::steady_clock::now();
     TraceModel m;
     ingest(m, b);
-    CHECK(m.stream(0).clock.size() == n);
-    CHECK(seconds_since(t1) < 2.0);
+    EXPECT_EQ(m.stream(0).clock.size(), n);
+    EXPECT_LT(seconds_since(t1), 2.0);
 }
 
-TEST_CASE("hardening: ping refinement with extreme (wire) offsets") {
+// hardening: ping refinement with extreme (wire) offsets
+TEST(Hardening, PingRefinementWithExtremeWireOffsets) {
     PingEstimator p;
     // Frozen estimate: rtt 100, offset INT64_MAX - 10 (producer_mono - (send + recv) / 2, two's complement).
     const uint64_t big = uint64_t(1) << 63;
     for (size_t i = 0; i < PingEstimator::kFreezeTotal; ++i) p.add(0, 100, big + 39);
-    REQUIRE(p.frozen());
-    CHECK(p.current().offset_ns == kTimeMax - 10);
+    ASSERT_TRUE(p.frozen());
+    EXPECT_EQ(p.current().offset_ns, kTimeMax - 10);
     // A much better sample at the other end of the range (offset INT64_MIN + 5): the offsets differ by ~2^64, not
     // by the 16 ns a wrapping subtraction would give, so a refinement is offered.
     p.add(0, 40, big + 25);
-    CHECK(p.best().offset_ns == kTimeMin + 5);
-    CHECK(p.refinement_available());
-    CHECK(p.apply_refinement().offset_ns == kTimeMin + 5);
+    EXPECT_EQ(p.best().offset_ns, kTimeMin + 5);
+    EXPECT_TRUE(p.refinement_available());
+    EXPECT_EQ(p.apply_refinement().offset_ns, kTimeMin + 5);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
 // Saturating durations (R2F-09)
 // ---------------------------------------------------------------------------------------------------------------
-TEST_CASE("hardening: zone durations and counter buckets saturate on extreme times") {
+// hardening: zone durations and counter buckets saturate on extreme times
+TEST(Hardening, ZoneDurationsAndCounterBucketsSaturateOnExtremeTimes) {
     Zone z;
     z.begin = -2882022283184963584ll;
     z.end = kTimeMax;
-    CHECK(z.duration() == kTimeMax);
+    EXPECT_EQ(z.duration(), kTimeMax);
     z.begin = kTimeMin;
-    CHECK(z.duration() == kTimeMax);
+    EXPECT_EQ(z.duration(), kTimeMax);
     z.end = z.begin;
-    CHECK(z.duration() == 0);
+    EXPECT_EQ(z.duration(), 0);
     ZoneLane lane;
     Zone w{kTimeMin, kTimeMax, 1, 1, 0, 0, 0, 0};
-    CHECK(lane.append(w, 0) == ZoneLane::AddResult::Appended);
-    CHECK(lane.max_duration() == kTimeMax);
-    CHECK(lane.find_containing(0) != nullptr);
+    EXPECT_EQ(lane.append(w, 0), ZoneLane::AddResult::Appended);
+    EXPECT_EQ(lane.max_duration(), kTimeMax);
+    EXPECT_NE(lane.find_containing(0), nullptr);
 
     // Through the model: a huge Hello.ns_per_tick with one clock sample maps ticks far below / above the sample to
     // kTimeMin / kTimeMax (clamped).
@@ -276,51 +280,52 @@ TEST_CASE("hardening: zone durations and counter buckets saturate on extreme tim
     TraceModel m;
     ingest(m, b);
     const Track* t = m.find_track(0, 1);
-    REQUIRE(t != nullptr);
-    REQUIRE(t->lanes().size() == 1);
-    REQUIRE(t->lanes()[0].size() == 1);
+    ASSERT_NE(t, nullptr);
+    ASSERT_EQ(t->lanes().size(), 1);
+    ASSERT_EQ(t->lanes()[0].size(), 1);
     const Zone& mz = t->lanes()[0].blocks()[0].z[0];
-    CHECK(mz.begin == kTimeMin);
-    CHECK(mz.end == kTimeMax);
-    CHECK(mz.duration() == kTimeMax);
+    EXPECT_EQ(mz.begin, kTimeMin);
+    EXPECT_EQ(mz.end, kTimeMax);
+    EXPECT_EQ(mz.duration(), kTimeMax);
     StatsOptions so;
     so.clip = true;
     auto st = m.range_statistics(kTimeMin, kTimeMax, so);
-    REQUIRE(st.size() == 1);
-    CHECK(st[0].total_ns > 0);
-    CHECK(st[0].max_ns > 0);
+    ASSERT_EQ(st.size(), 1);
+    EXPECT_GT(st[0].total_ns, 0);
+    EXPECT_GT(st[0].max_ns, 0);
     const CounterSeries& cs = m.stream(0).counters().at(0);
     uint64_t total = 0;
     cs.for_each_lod(kTimeMin, kTimeMax, 1000000,
                     [&](int64_t, int64_t, double, double, double, double, uint64_t n) { total += n; });
-    CHECK(total == 2);
+    EXPECT_EQ(total, 2);
     // Chrome JSON never gets a negative "dur".
     const svkt::test::TempPath tmp_path("test_hardening_extreme.json");
     const std::string& path = tmp_path.str();
     ChromeJsonExporter ex(m);
-    REQUIRE(ex.write(path));
+    ASSERT_TRUE(ex.write(path));
     const std::string json = svkt::test::read_file(tmp_path.path());
-    CHECK(json.find("\"dur\":-") == std::string::npos);
-    CHECK(json.find("\"dur\":") != std::string::npos);
+    EXPECT_EQ(json.find("\"dur\":-"), std::string::npos);
+    EXPECT_NE(json.find("\"dur\":"), std::string::npos);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
 // BlockSeries duplicate lookup (R2F-05)
 // ---------------------------------------------------------------------------------------------------------------
-TEST_CASE("hardening: many items at one timestamp merge without quadratic duplicate scans") {
+// hardening: many items at one timestamp merge without quadratic duplicate scans
+TEST(Hardening, ManyItemsAtOneTimestampMergeWithoutQuadraticDuplicateScans) {
     const int64_t T = 1000000;
     const uint32_t n = 40000;
     {
         BlockSeries<Instant> s;
-        for (uint32_t i = 0; i < n; ++i) CHECK(s.push(Instant{T, 1 + i, 0, 0, 0, 1, 0}));
+        for (uint32_t i = 0; i < n; ++i) EXPECT_TRUE(s.push(Instant{T, 1 + i, 0, 0, 0, 1, 0}));
         s.push(Instant{T - 1, 999999, 0, 0, 0, 1, 0});  // late: everything after it is staged
         for (uint32_t i = 0; i < n; ++i) s.push(Instant{T, 100000 + i, 0, 0, 0, 1, 0});
         std::vector<Instant> dups;
         const auto t0 = std::chrono::steady_clock::now();
         s.flush(1000, &dups);
-        CHECK(seconds_since(t0) < 1.0);  // was ~4 s
-        CHECK(dups.empty());
-        CHECK(s.size() == 2 * n + 1);
+        EXPECT_LT(seconds_since(t0), 1.0);  // was ~4 s
+        EXPECT_TRUE(dups.empty());
+        EXPECT_EQ(s.size(), 2 * n + 1);
     }
     {
         BlockSeries<CounterSample> s;
@@ -332,13 +337,14 @@ TEST_CASE("hardening: many items at one timestamp merge without quadratic duplic
         std::vector<CounterSample> dups;
         const auto t0 = std::chrono::steady_clock::now();
         s.flush(1000, &dups);
-        CHECK(seconds_since(t0) < 1.0);  // was ~6 s
-        CHECK(dups.size() == 100);
-        CHECK(s.size() == 2 * n + 1);
+        EXPECT_LT(seconds_since(t0), 1.0);  // was ~6 s
+        EXPECT_EQ(dups.size(), 100);
+        EXPECT_EQ(s.size(), 2 * n + 1);
     }
 }
 
-TEST_CASE("hardening: indexed duplicate lookup equals the brute-force rule") {
+// hardening: indexed duplicate lookup equals the brute-force rule
+TEST(Hardening, IndexedDuplicateLookupEqualsTheBruteForceRule) {
     std::mt19937_64 rng(11);
     for (int round = 0; round < 40; ++round) {
         const int64_t span = round % 2 ? 3000 : 200000;  // dense rounds force the indexed path
@@ -373,25 +379,26 @@ TEST_CASE("hardening: indexed duplicate lookup equals the brute-force rule") {
             if (stored_kept.empty() || !(stored_kept.back() == c)) stored_kept.push_back(c);
         auto expect = ref_flush(stored_kept, pending, tol, &ref_dups);
         auto got = items(s);
-        CHECK(dups.size() == ref_dups);
-        REQUIRE(got.size() == expect.size());
+        EXPECT_EQ(dups.size(), ref_dups);
+        ASSERT_EQ(got.size(), expect.size());
         bool same = true;
         for (size_t i = 0; i < got.size(); ++i) same = same && got[i] == expect[i];
-        CHECK(same);
+        EXPECT_TRUE(same);
     }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
 // Counters of several threads (R2NU-1)
 // ---------------------------------------------------------------------------------------------------------------
-TEST_CASE("hardening: counter min / max summaries stay right when blocks are evicted inside a history") {
+// hardening: counter min / max summaries stay right when blocks are evicted inside a history
+TEST(Hardening, CounterMinMaxSummariesStayRightWhenBlocksAreEvictedInsideAHistory) {
     // Summaries are not updated while a stream is inside a history (flush_all skips it). Samples appended to the
     // last block there, then an eviction of the front blocks, must not leave that block's summary stale - also when
     // no later sample lands in that block (variant 0: the history ends right away; variant 1: the block was filled
     // up and the next samples start a new one). Variant 2: more samples go into the same block first.
     constexpr uint64_t kBlock = BlockSeries<CounterSample, 4096>::kBlockItems;
     for (int variant = 0; variant < 3; ++variant) {
-        INFO("variant " << variant);
+        SCOPED_TRACE(::testing::Message() << "variant " << variant);
         TraceModel m;
         const SourceId src = m.add_manual_source("test");
         auto feed = [&](const Builder& b) {
@@ -404,8 +411,8 @@ TEST_CASE("hardening: counter min / max summaries stay right when blocks are evi
         for (uint64_t i = 0; i < 2 * kBlock + 100; ++i, t += 10) b1.counter(4, t, double(i % 7));
         b1.end_events();
         feed(b1);  // live data: summarized
-        REQUIRE(m.stream(0).counters().size() == 1);
-        REQUIRE(m.stream(0).counters()[0].samples().blocks().size() == 3);
+        ASSERT_EQ(m.stream(0).counters().size(), 1);
+        ASSERT_EQ(m.stream(0).counters()[0].samples().blocks().size(), 3);
         Builder b2;
         b2.history_begin();
         b2.begin_events(100);
@@ -413,11 +420,11 @@ TEST_CASE("hardening: counter min / max summaries stay right when blocks are evi
         for (uint64_t i = 0; i < n2; ++i, t += 10) b2.counter(4, t, i == 20 ? 1000.0 : i == 30 ? -1000.0 : 3.0);
         b2.end_events();
         feed(b2);  // into the last block, inside the history: not summarized yet
-        REQUIRE(m.stream(0).counters()[0].samples().size() == 2 * kBlock + 100 + n2);
-        CHECK(m.stream(0).counters()[0].max_value() == 6.0);
+        ASSERT_EQ(m.stream(0).counters()[0].samples().size(), 2 * kBlock + 100 + n2);
+        EXPECT_EQ(m.stream(0).counters()[0].max_value(), 6.0);
         m.evict_to(0);
         const CounterSeries& cs = m.stream(0).counters()[0];
-        REQUIRE(cs.samples().blocks().size() == 1);  // the last block is never evicted
+        ASSERT_EQ(cs.samples().blocks().size(), 1);  // the last block is never evicted
         Builder b3;
         if (variant >= 1) {
             b3.begin_events(100);
@@ -436,10 +443,10 @@ TEST_CASE("hardening: counter min / max summaries stay right when blocks are evi
                 mx = first ? c.v : std::max(mx, c.v);
                 first = false;
             }
-        CHECK(mn == -1000.0);
-        CHECK(mx == 1000.0);
-        CHECK(cs.min_value() == mn);
-        CHECK(cs.max_value() == mx);
+        EXPECT_EQ(mn, -1000.0);
+        EXPECT_EQ(mx, 1000.0);
+        EXPECT_EQ(cs.min_value(), mn);
+        EXPECT_EQ(cs.max_value(), mx);
         // Zoomed out (one bucket over everything) and per block-sized bucket.
         for (int64_t bucket : {int64_t(1) << 40, int64_t(kBlock) * 10, int64_t(kBlock) * 5}) {
             double lmn = 0, lmx = 0;
@@ -452,20 +459,21 @@ TEST_CASE("hardening: counter min / max summaries stay right when blocks are evi
                                 any = true;
                                 n += k;
                             });
-            INFO("bucket " << bucket);
-            CHECK(n == cs.samples().size());
-            CHECK(lmn == mn);
-            CHECK(lmx == mx);
+            SCOPED_TRACE(::testing::Message() << "bucket " << bucket);
+            EXPECT_EQ(n, cs.samples().size());
+            EXPECT_EQ(lmn, mn);
+            EXPECT_EQ(lmx, mx);
         }
     }
 }
 
-TEST_CASE("hardening: counter min / max keep the values of evicted samples") {
+// hardening: counter min / max keep the values of evicted samples
+TEST(Hardening, CounterMinMaxKeepTheValuesOfEvictedSamples) {
     // The viewer scales a counter plot by them: eviction must not shrink the scale. Variant 1: the evicted block is
     // still unsummarized (inside a history) when it goes.
     constexpr uint64_t kBlock = BlockSeries<CounterSample, 4096>::kBlockItems;
     for (int variant = 0; variant < 2; ++variant) {
-        INFO("variant " << variant);
+        SCOPED_TRACE(::testing::Message() << "variant " << variant);
         TraceModel m;
         const SourceId src = m.add_manual_source("test");
         auto feed = [&](const Builder& b) {
@@ -482,8 +490,8 @@ TEST_CASE("hardening: counter min / max keep the values of evicted samples") {
         feed(b1);
         m.evict_to(0);
         const CounterSeries& cs = m.stream(0).counters()[0];
-        REQUIRE(cs.samples().blocks().size() == 1);
-        REQUIRE(cs.samples().blocks().front().front().t > 2000 + 9 * 10);  // the extremes are gone
+        ASSERT_EQ(cs.samples().blocks().size(), 1);
+        ASSERT_GT(cs.samples().blocks().front().front().t, 2000 + 9 * 10);  // the extremes are gone
         Builder b2;
         b2.begin_events(100);
         b2.counter(4, t, 3.0);
@@ -492,12 +500,13 @@ TEST_CASE("hardening: counter min / max keep the values of evicted samples") {
         feed(b2);
         m.end_manual_source(src);
         m.ingest_all();
-        CHECK(cs.min_value() == -20.0);
-        CHECK(cs.max_value() == 500.0);
+        EXPECT_EQ(cs.min_value(), -20.0);
+        EXPECT_EQ(cs.max_value(), 500.0);
     }
 }
 
-TEST_CASE("hardening: equal counter samples of different threads are not duplicates") {
+// hardening: equal counter samples of different threads are not duplicates
+TEST(Hardening, EqualCounterSamplesOfDifferentThreadsAreNotDuplicates) {
     Builder b = preamble();
     // Thread 200 reports first; thread 100's sample 300 ns earlier with the same value arrives late.
     b.begin_events(200);
@@ -516,36 +525,37 @@ TEST_CASE("hardening: equal counter samples of different threads are not duplica
     TraceModel m;
     ingest(m, b);
     const Stream& s = m.stream(0);
-    REQUIRE(s.counters().size() == 1);
-    CHECK(s.counters()[0].samples().size() == 4);
-    CHECK(s.duplicates_dropped() == 0);
+    ASSERT_EQ(s.counters().size(), 1);
+    EXPECT_EQ(s.counters()[0].samples().size(), 4);
+    EXPECT_EQ(s.duplicates_dropped(), 0);
     // A reconnect re-sending the same samples (same threads) is still deduplicated.
     ingest(m, b);
-    CHECK(s.counters()[0].samples().size() == 4);
-    CHECK(s.duplicates_dropped() == 4);
+    EXPECT_EQ(s.counters()[0].samples().size(), 4);
+    EXPECT_EQ(s.duplicates_dropped(), 4);
     // The recording thread survives a save / reload.
     const svkt::test::TempPath tmp_path("test_hardening_counters.svkt");
     const std::string& path = tmp_path.str();
-    REQUIRE(save_svkt(m, path));
+    ASSERT_TRUE(save_svkt(m, path));
     TraceModel r;
-    REQUIRE(r.load_file(path));
+    ASSERT_TRUE(r.load_file(path));
     std::error_code ec;
-    CHECK(std::filesystem::remove(tmp_path.path(), ec));  // the finished file source released its handle
-    REQUIRE(r.streams().size() == 1);
-    REQUIRE(r.stream(0).counters().size() == 1);
+    EXPECT_TRUE(std::filesystem::remove(tmp_path.path(), ec));  // the finished file source released its handle
+    ASSERT_EQ(r.streams().size(), 1);
+    ASSERT_EQ(r.stream(0).counters().size(), 1);
     const auto& rs = r.stream(0).counters()[0].samples();
-    REQUIRE(rs.size() == 4);
-    CHECK(r.stream(0).duplicates_dropped() == 0);
+    ASSERT_EQ(rs.size(), 4);
+    EXPECT_EQ(r.stream(0).duplicates_dropped(), 0);
     std::vector<uint64_t> ids;
     for (const auto& blk : rs.blocks())
         for (const CounterSample& c : blk) ids.push_back(r.track(c.track).id);
-    CHECK(ids == std::vector<uint64_t>{100, 200, 100, 200});
+    EXPECT_EQ(ids, (std::vector<uint64_t>{100, 200, 100, 200}));
 }
 
 // ---------------------------------------------------------------------------------------------------------------
 // Memory amplification (R2F-03, R2F-04)
 // ---------------------------------------------------------------------------------------------------------------
-TEST_CASE("hardening: payload arena pages start small (many streams with one payload each)") {
+// hardening: payload arena pages start small (many streams with one payload each)
+TEST(Hardening, PayloadArenaPagesStartSmallManyStreamsWithOnePayloadEach) {
     Builder b;
     const uint32_t n = 2000;
     for (uint32_t i = 0; i < n; ++i) {
@@ -557,20 +567,21 @@ TEST_CASE("hardening: payload arena pages start small (many streams with one pay
     }
     TraceModel m;
     ingest(m, b);
-    REQUIRE(m.streams().size() == n);
+    ASSERT_EQ(m.streams().size(), n);
     // Was 256 KiB of payload page per stream (512 MB here).
-    CHECK(m.memory_usage() < size_t(n) * 16 * 1024);
+    EXPECT_LT(m.memory_usage(), size_t(n) * 16 * 1024);
     for (uint32_t i = 0; i < n; ++i) {
         const Track* t = m.find_track(i, 1);
-        REQUIRE(t != nullptr);
+        ASSERT_NE(t, nullptr);
         const Zone& z = t->lanes()[0].blocks()[0].z[0];
         Payload p = m.payload(i, z.payload);
-        REQUIRE(p.args.size() == 1);
-        CHECK(p.args[0].i == int64_t(i));
+        ASSERT_EQ(p.args.size(), 1);
+        EXPECT_EQ(p.args[0].i, int64_t(i));
     }
 }
 
-TEST_CASE("hardening: payloads of all sizes survive page growth") {
+// hardening: payloads of all sizes survive page growth
+TEST(Hardening, PayloadsOfAllSizesSurvivePageGrowth) {
     std::mt19937_64 rng(3);
     Builder b = preamble();
     std::vector<std::string> texts;
@@ -588,8 +599,8 @@ TEST_CASE("hardening: payloads of all sizes survive page growth") {
     TraceModel m;
     ingest(m, b);
     const Track* t = m.find_track(0, 100);
-    REQUIRE(t != nullptr);
-    REQUIRE(t->lanes()[0].size() == texts.size());
+    ASSERT_NE(t, nullptr);
+    ASSERT_EQ(t->lanes()[0].size(), texts.size());
     size_t i = 0, ok = 0;
     for (const auto& blk : t->lanes()[0].blocks())
         for (const Zone& z : blk.z) {
@@ -597,31 +608,32 @@ TEST_CASE("hardening: payloads of all sizes survive page growth") {
             if (p.args.size() == 1 && p.args[0].s == texts[i]) ++ok;
             ++i;
         }
-    CHECK(ok == texts.size());
+    EXPECT_EQ(ok, texts.size());
 }
 
-TEST_CASE("hardening: deep zones on fresh tracks cannot allocate unbounded empty lanes") {
+// hardening: deep zones on fresh tracks cannot allocate unbounded empty lanes
+TEST(Hardening, DeepZonesOnFreshTracksCannotAllocateUnboundedEmptyLanes) {
     Builder b = preamble();
     const uint32_t n = 3000;
     for (uint32_t i = 0; i < n; ++i) b.zone_msg(1000 + i, 1023, 0, 1, 5000 + i, 6000 + i);
     TraceModel m;
     ingest(m, b);
-    CHECK(m.total_zones() == n);
+    EXPECT_EQ(m.total_zones(), n);
     // Was ~100 KB of empty lanes per track (~300 MB here).
-    CHECK(m.memory_usage() < 64u * 1024 * 1024);
+    EXPECT_LT(m.memory_usage(), 64u * 1024 * 1024);
     size_t in_lanes = 0, in_overflow = 0;
     for (uint32_t i = 0; i < n; ++i) {
         const Track* t = m.find_track(0, 1000 + i);
-        REQUIRE(t != nullptr);
+        ASSERT_NE(t, nullptr);
         for (const auto& l : t->lanes()) in_lanes += l.size();
         for (const auto& l : t->overflow_lanes()) {
             in_overflow += l.size();
             for (const auto& blk : l.blocks())
-                for (const Zone& z : blk.z) CHECK(z.depth == 1023);  // the recorded depth is kept
+                for (const Zone& z : blk.z) EXPECT_EQ(z.depth, 1023);  // the recorded depth is kept
         }
     }
-    CHECK(in_lanes + in_overflow == n);
-    CHECK(in_lanes > 0);
+    EXPECT_EQ(in_lanes + in_overflow, n);
+    EXPECT_GT(in_lanes, 0);
 
     // Real deep nesting (every depth present) still gets its depth lanes.
     Builder c = preamble(2);
@@ -631,16 +643,17 @@ TEST_CASE("hardening: deep zones on fresh tracks cannot allocate unbounded empty
     TraceModel m2;
     ingest(m2, c);
     const Track* t = m2.find_track(0, 100);
-    REQUIRE(t != nullptr);
-    CHECK(t->lanes().size() == 1024);
-    CHECK(t->overflow_lanes().empty());
-    CHECK(t->zone_count() == 1024);
+    ASSERT_NE(t, nullptr);
+    EXPECT_EQ(t->lanes().size(), 1024);
+    EXPECT_TRUE(t->overflow_lanes().empty());
+    EXPECT_EQ(t->zone_count(), 1024);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
 // Open zone sets (R2F-07)
 // ---------------------------------------------------------------------------------------------------------------
-TEST_CASE("hardening: a huge open zone set does not make every zone record slow") {
+// hardening: a huge open zone set does not make every zone record slow
+TEST(Hardening, AHugeOpenZoneSetDoesNotMakeEveryZoneRecordSlow) {
     Builder b = preamble();
     const uint16_t n_open = 60000;
     b.begin_events(100);
@@ -659,24 +672,25 @@ TEST_CASE("hardening: a huge open zone set does not make every zone record slow"
     const auto t0 = std::chrono::steady_clock::now();
     TraceModel m;
     ingest(m, b);
-    CHECK(seconds_since(t0) < 2.0);  // was O(open x zones): ~4 s
+    EXPECT_LT(seconds_since(t0), 2.0);  // was O(open x zones): ~4 s
     const Track* t = m.find_track(0, 100);
-    REQUIRE(t != nullptr);
-    CHECK(t->open_zones().size() == n_open - 2u);
+    ASSERT_NE(t, nullptr);
+    EXPECT_EQ(t->open_zones().size(), n_open - 2u);
     bool sorted = true, has_removed = false;
     for (size_t i = 0; i < t->open_zones().size(); ++i) {
         const Zone& o = t->open_zones()[i];
         if (o.depth == 30000 || o.depth == 5) has_removed = true;
         if (i && t->open_zones()[i - 1].depth >= o.depth) sorted = false;
     }
-    CHECK(sorted);
-    CHECK_FALSE(has_removed);
+    EXPECT_TRUE(sorted);
+    EXPECT_FALSE(has_removed);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
 // Dropped ranges (R2F-08)
 // ---------------------------------------------------------------------------------------------------------------
-TEST_CASE("hardening: dropped ranges in any order give the same result; reverse order is not quadratic") {
+// hardening: dropped ranges in any order give the same result; reverse order is not quadratic
+TEST(Hardening, DroppedRangesInAnyOrderGiveTheSameResultReverseOrderIsNotQuadratic) {
     std::mt19937_64 rng(5);
     struct R {
         uint64_t from, to, count;
@@ -707,15 +721,15 @@ TEST_CASE("hardening: dropped ranges in any order give the same result; reverse 
     ingest(mb, build(shuffled));
     const auto& da = ma.find_track(0, 100)->dropped();
     const auto& db = mb.find_track(0, 100)->dropped();
-    CHECK(ma.find_track(0, 100)->dropped_count() == mb.find_track(0, 100)->dropped_count());
-    REQUIRE(da.size() == db.size());
+    EXPECT_EQ(ma.find_track(0, 100)->dropped_count(), mb.find_track(0, 100)->dropped_count());
+    ASSERT_EQ(da.size(), db.size());
     bool same = true, ordered = true;
     for (size_t i = 0; i < da.size(); ++i) {
         same = same && da[i].t_from == db[i].t_from && da[i].t_to == db[i].t_to && da[i].count == db[i].count;
         if (i > 1) ordered = ordered && db[i - 1].t_to < db[i].t_from;  // disjoint, sorted (index 0: unknown range)
     }
-    CHECK(same);
-    CHECK(ordered);
+    EXPECT_TRUE(same);
+    EXPECT_TRUE(ordered);
 
     // 99k reverse-ordered, non-touching ranges (each was inserted at the front: ~1e10 element moves).
     Builder b = preamble();
@@ -724,19 +738,20 @@ TEST_CASE("hardening: dropped ranges in any order give the same result; reverse 
     const auto t0 = std::chrono::steady_clock::now();
     TraceModel m;
     ingest(m, b);
-    CHECK(seconds_since(t0) < 3.0);
+    EXPECT_LT(seconds_since(t0), 3.0);
     const Track* t = m.find_track(0, 100);
-    REQUIRE(t != nullptr);
-    CHECK(t->dropped().size() == n);
-    CHECK(t->dropped_count() == n);
-    CHECK(std::is_sorted(t->dropped().begin(), t->dropped().end(),
-                         [](const DroppedRange& x, const DroppedRange& y) { return x.t_from < y.t_from; }));
+    ASSERT_NE(t, nullptr);
+    EXPECT_EQ(t->dropped().size(), n);
+    EXPECT_EQ(t->dropped_count(), n);
+    EXPECT_TRUE(std::is_sorted(t->dropped().begin(), t->dropped().end(),
+                               [](const DroppedRange& x, const DroppedRange& y) { return x.t_from < y.t_from; }));
 }
 
 // ---------------------------------------------------------------------------------------------------------------
 // Producer id maps, streams per source (review round 3)
 // ---------------------------------------------------------------------------------------------------------------
-TEST_CASE("hardening: high producer ids do not commit a dense id table per session") {
+// hardening: high producer ids do not commit a dense id table per session
+TEST(Hardening, HighProducerIdsDoNotCommitADenseIdTablePerSession) {
     // Each file stream id is a session with its own id maps. One record naming id 0xFFFFF grew both dense tables to
     // 2^20 entries (8 MiB per session; a file may hold 4096 sessions: 32 GiB from 200 KB).
     const uint32_t n = 32, hi = 0xFFFFF;
@@ -756,21 +771,21 @@ TEST_CASE("hardening: high producer ids do not commit a dense id table per sessi
     }
     m.end_manual_source(src);
     m.ingest_all();
-    REQUIRE(m.streams().size() == n);
-    CHECK(m.memory_usage() < 4u * 1024 * 1024);  // was 256 MiB of id tables (counted since)
+    ASSERT_EQ(m.streams().size(), n);
+    EXPECT_LT(m.memory_usage(), 4u * 1024 * 1024);  // was 256 MiB of id tables (counted since)
     for (uint32_t i = 0; i < n; ++i) {
         const Track* t = m.find_track(i, 1);
-        REQUIRE(t != nullptr);
-        REQUIRE(t->instants().size() == 2);
+        ASSERT_NE(t, nullptr);
+        ASSERT_EQ(t->instants().size(), 2);
         const Instant& a = t->instants().blocks()[0][0];
-        CHECK(m.str(a.name) == "x");
-        CHECK(m.str(m.loc(a.loc).name) == "x");
+        EXPECT_EQ(m.str(a.name), "x");
+        EXPECT_EQ(m.str(m.loc(a.loc).name), "x");
         Payload p = m.payload(i, a.payload);
-        REQUIRE(p.args.size() == 1);
-        CHECK(p.args[0].key == "<str 1048574>");
-        CHECK(p.args[0].s == "<str 1048573>");
+        ASSERT_EQ(p.args.size(), 1);
+        EXPECT_EQ(p.args[0].key, "<str 1048574>");
+        EXPECT_EQ(p.args[0].s, "<str 1048573>");
         const Instant& b = t->instants().blocks()[0][1];
-        CHECK(m.str(m.loc(b.loc).name) == "<loc 1048572>");
+        EXPECT_EQ(m.str(m.loc(b.loc).name), "<loc 1048572>");
     }
 
     // An id stored in the hash map (far beyond the dense table) still resolves after the table grew over it, and a
@@ -791,14 +806,15 @@ TEST_CASE("hardening: high producer ids do not commit a dense id table per sessi
     TraceModel m2;
     ingest(m2, c);
     const Track* t = m2.find_track(0, 1);
-    REQUIRE(t != nullptr);
-    REQUIRE(t->instants().size() == 3);
-    CHECK(m2.str(t->instants().blocks()[0][0].name) == "far");
-    CHECK(m2.str(t->instants().blocks()[0][1].name) == "redefined");
-    CHECK(m2.str(t->instants().blocks()[0][2].name) == "s4999");
+    ASSERT_NE(t, nullptr);
+    ASSERT_EQ(t->instants().size(), 3);
+    EXPECT_EQ(m2.str(t->instants().blocks()[0][0].name), "far");
+    EXPECT_EQ(m2.str(t->instants().blocks()[0][1].name), "redefined");
+    EXPECT_EQ(m2.str(t->instants().blocks()[0][2].name), "s4999");
 }
 
-TEST_CASE("hardening: Hellos of ever new instances cannot create unbounded streams in one source") {
+// hardening: Hellos of ever new instances cannot create unbounded streams in one source
+TEST(Hardening, HellosOfEverNewInstancesCannotCreateUnboundedStreamsInOneSource) {
     // Every stream with a clock sample scanned all streams for a placed one of its clock domain: O(streams^2),
     // ~20 s for 20000 Hellos of distinct domains.
     const uint32_t n = 20000;
@@ -817,19 +833,20 @@ TEST_CASE("hardening: Hellos of ever new instances cannot create unbounded strea
     const auto t0 = std::chrono::steady_clock::now();
     TraceModel m;
     ingest(m, b);
-    CHECK(seconds_since(t0) < 5.0);
-    REQUIRE(m.streams().size() == 4096);
-    CHECK(m.stream(4095).info.instance_id == 100000 + 4095);
-    CHECK(m.stream(4095).malformed_count() == n - 4096);
-    CHECK(m.stream(4095).zone_count() == 0);
-    CHECK(m.stream(5).zone_count() == 1);
-    CHECK(m.total_zones() == 1);
+    EXPECT_LT(seconds_since(t0), 5.0);
+    ASSERT_EQ(m.streams().size(), 4096);
+    EXPECT_EQ(m.stream(4095).info.instance_id, 100000 + 4095);
+    EXPECT_EQ(m.stream(4095).malformed_count(), n - 4096);
+    EXPECT_EQ(m.stream(4095).zone_count(), 0);
+    EXPECT_EQ(m.stream(5).zone_count(), 1);
+    EXPECT_EQ(m.total_zones(), 1);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
 // Save during a history (review round 3)
 // ---------------------------------------------------------------------------------------------------------------
-TEST_CASE("hardening: flush_pending merges a history still being received, so a save holds it") {
+// hardening: flush_pending merges a history still being received, so a save holds it
+TEST(Hardening, FlushPendingMergesAHistoryStillBeingReceivedSoASaveHoldsIt) {
     std::mt19937_64 rng(13);
     const uint32_t n = 3000;
     Builder b = preamble();
@@ -850,33 +867,33 @@ TEST_CASE("hardening: flush_pending merges a history still being received, so a 
     m.ingest(IngestBudget{1e9, ~0ull});
     m.flush_pending();
     const Track* t = m.find_track(0, 100);
-    REQUIRE(t != nullptr);
-    CHECK(t->zone_count() == n);
-    CHECK(t->instants().size() == 2);
-    CHECK(m.stream(0).messages().size() == 2);
+    ASSERT_NE(t, nullptr);
+    EXPECT_EQ(t->zone_count(), n);
+    EXPECT_EQ(t->instants().size(), 2);
+    EXPECT_EQ(m.stream(0).messages().size(), 2);
 
     const svkt::test::TempPath tmp_path("test_hardening_history_save.svkt");
-    REQUIRE(save_svkt(m, tmp_path.str()));
+    ASSERT_TRUE(save_svkt(m, tmp_path.str()));
     {
         TraceModel r;
-        REQUIRE(r.load_file(tmp_path.str()));
-        REQUIRE(r.streams().size() == 1);
-        CHECK(r.total_zones() == n);
+        ASSERT_TRUE(r.load_file(tmp_path.str()));
+        ASSERT_EQ(r.streams().size(), 1);
+        EXPECT_EQ(r.total_zones(), n);
         const Track* rt = r.find_track(0, 100);
-        REQUIRE(rt != nullptr);
-        CHECK(rt->instants().size() == 2);
-        CHECK(r.stream(0).messages().size() == 2);
+        ASSERT_NE(rt, nullptr);
+        EXPECT_EQ(rt->instants().size(), 2);
+        EXPECT_EQ(r.stream(0).messages().size(), 2);
     }
     const svkt::test::TempPath json_path("test_hardening_history_save.json");
     {
         ChromeJsonExporter ex(m);
-        REQUIRE(ex.write(json_path.str()));
+        ASSERT_TRUE(ex.write(json_path.str()));
     }
     const std::string json = svkt::test::read_file(json_path.path());
     size_t zones_in_json = 0;
     for (size_t p = json.find("\"ph\":\"X\""); p != std::string::npos; p = json.find("\"ph\":\"X\"", p + 1))
         ++zones_in_json;
-    CHECK(zones_in_json == n);
+    EXPECT_EQ(zones_in_json, n);
 
     // The rest of the history (with a re-sent copy) merges into what was merged early.
     Builder c;
@@ -889,23 +906,24 @@ TEST_CASE("hardening: flush_pending merges a history still being received, so a 
     m.feed(src, 0, c.out.data(), c.out.size());
     m.end_manual_source(src);
     m.ingest_all();
-    CHECK(t->zone_count() == n + 100);
-    CHECK(m.stream(0).duplicates_dropped() == 1);
-    REQUIRE(t->lanes().size() == 1);
+    EXPECT_EQ(t->zone_count(), n + 100);
+    EXPECT_EQ(m.stream(0).duplicates_dropped(), 1);
+    ASSERT_EQ(t->lanes().size(), 1);
     const std::vector<Zone> zs = lane_zones(t->lanes()[0]);
-    CHECK(zs.size() == n + 100);
-    CHECK(std::is_sorted(zs.begin(), zs.end(), zone_less_ref));
-    CHECK(t->overflow_lanes().empty());
+    EXPECT_EQ(zs.size(), n + 100);
+    EXPECT_TRUE(std::is_sorted(zs.begin(), zs.end(), zone_less_ref));
+    EXPECT_TRUE(t->overflow_lanes().empty());
 }
 
 // ---------------------------------------------------------------------------------------------------------------
 // Late zones and overflow rows at one timestamp (review round 3)
 // ---------------------------------------------------------------------------------------------------------------
-TEST_CASE("hardening: late zones next to many zones at one timestamp merge without quadratic duplicate scans") {
+// hardening: late zones next to many zones at one timestamp merge without quadratic duplicate scans
+TEST(Hardening, LateZonesNextToManyZonesAtOneTimestampMergeWithoutQuadraticDuplicateScans) {
     const uint64_t T = 10000000;
     const uint32_t n = 80000;
     for (int variant = 0; variant < 2; ++variant) {
-        INFO("variant " << variant);
+        SCOPED_TRACE(::testing::Message() << "variant " << variant);
         // Strings 1..2n: distinct names. In order: n zero-length zones at T; then n late ones: zero-length in
         // [T-900, T-1] (variant 0: each walked all n stored zones) or [T-k, T+500] overlapping the stored ones
         // (variant 1: duplicate candidates the early stop alone does not exclude; they conflict -> overflow rows).
@@ -924,14 +942,17 @@ TEST_CASE("hardening: late zones next to many zones at one timestamp merge witho
         const auto t0 = std::chrono::steady_clock::now();
         TraceModel m;
         ingest(m, b);
-        CHECK(seconds_since(t0) < 3.0);  // variant 0 was ~6 s (quadratic)
-        CHECK(m.total_zones() == 2 * n);
-        CHECK(m.stream(0).duplicates_dropped() == 0);
-        if (variant == 1) CHECK(m.stream(0).overflow_count() == n);
+        EXPECT_LT(seconds_since(t0), 3.0);  // variant 0 was ~6 s (quadratic)
+        EXPECT_EQ(m.total_zones(), 2 * n);
+        EXPECT_EQ(m.stream(0).duplicates_dropped(), 0);
+        if (variant == 1) {
+            EXPECT_EQ(m.stream(0).overflow_count(), n);
+        }
     }
 }
 
-TEST_CASE("hardening: many zones at one timestamp in the overflow rows are not quadratic") {
+// hardening: many zones at one timestamp in the overflow rows are not quadratic
+TEST(Hardening, ManyZonesAtOneTimestampInTheOverflowRowsAreNotQuadratic) {
     // Zero-length CROSS_CONTEXT zones with distinct names never conflict: all land in overflow row 0, each insert
     // scanned (twice) every zone at that time and moved the block (~3.5 s for 20000).
     const uint32_t n = 40000;
@@ -944,16 +965,17 @@ TEST_CASE("hardening: many zones at one timestamp in the overflow rows are not q
     const auto t0 = std::chrono::steady_clock::now();
     TraceModel m;
     ingest(m, b);
-    CHECK(seconds_since(t0) < 3.0);
-    CHECK(m.stream(0).overflow_count() == n);
-    CHECK(m.stream(0).duplicates_dropped() == 1);
+    EXPECT_LT(seconds_since(t0), 3.0);
+    EXPECT_EQ(m.stream(0).overflow_count(), n);
+    EXPECT_EQ(m.stream(0).duplicates_dropped(), 1);
     const Track* t = m.find_track(0, 100);
-    REQUIRE(t != nullptr);
-    REQUIRE(t->overflow_lanes().size() == 1);
-    CHECK(t->overflow_lanes()[0].size() == n);
+    ASSERT_NE(t, nullptr);
+    ASSERT_EQ(t->overflow_lanes().size(), 1);
+    EXPECT_EQ(t->overflow_lanes()[0].size(), n);
 }
 
-TEST_CASE("hardening: overflow inserts are time-sliced and complete over later ingest calls") {
+// hardening: overflow inserts are time-sliced and complete over later ingest calls
+TEST(Hardening, OverflowInsertsAreTimeSlicedAndCompleteOverLaterIngestCalls) {
     // Overlapping CROSS_CONTEXT zones staged by a history; its HistoryEnd is read by an ingest() with a tiny budget:
     // that call inserts only a slice and reports pending; later calls finish it.
     const uint32_t n = 60000;
@@ -969,8 +991,8 @@ TEST_CASE("hardening: overflow inserts are time-sliced and complete over later i
     m.feed(src, 0, b.out.data(), b.out.size());
     m.ingest(IngestBudget{1e9, ~0ull});
     const Track* t = m.find_track(0, 100);
-    REQUIRE(t != nullptr);
-    REQUIRE(t->zone_count() == 0);  // staged
+    ASSERT_NE(t, nullptr);
+    ASSERT_EQ(t->zone_count(), 0);  // staged
     Builder e;
     e.history_end();
     m.feed(src, 0, e.out.data(), e.out.size());
@@ -985,31 +1007,32 @@ TEST_CASE("hardening: overflow inserts are time-sliced and complete over later i
         }
         if (!st.pending) break;
     }
-    CHECK(sliced);
-    CHECK(calls > 1);
-    CHECK(t->zone_count() == n);
-    CHECK(m.stream(0).overflow_count() == n);
+    EXPECT_TRUE(sliced);
+    EXPECT_GT(calls, 1);
+    EXPECT_EQ(t->zone_count(), n);
+    EXPECT_EQ(m.stream(0).overflow_count(), n);
     for (const ZoneLane& l : t->overflow_lanes()) {
         const std::vector<Zone> zs = lane_zones(l);
-        CHECK(std::is_sorted(zs.begin(), zs.end(), zone_less_ref));
+        EXPECT_TRUE(std::is_sorted(zs.begin(), zs.end(), zone_less_ref));
     }
 }
 
-TEST_CASE("hardening: the overlapping catch-all row stays cheap after one long zone") {
+// hardening: the overlapping catch-all row stays cheap after one long zone
+TEST(Hardening, TheOverlappingCatchAllRowStaysCheapAfterOneLongZone) {
     // One long zone widens the row's search window (max_duration): every insert scanned every zone of that window
     // (quadratic: ~6 s for 100k), and every draw / lookup walked them too.
     ZoneLane l;
     for (int i = 0; i < 33; ++i) l.force_insert(Zone{i, 1000000000000ll + i, 1, 1, 0, 0, 0, 0});
-    REQUIRE(l.may_overlap());
-    CHECK(l.max_duration() >= 1000000000000ll);
+    ASSERT_TRUE(l.may_overlap());
+    EXPECT_GE(l.max_duration(), 1000000000000ll);
     const int64_t base = 2000000000000ll;
     const uint32_t n = 100000;
     auto t0 = std::chrono::steady_clock::now();
     for (uint32_t i = 0; i < n; ++i) l.force_insert(Zone{base + int64_t(i) * 100, base + int64_t(i) * 100 + 50, 2, 1});
-    CHECK(seconds_since(t0) < 1.0);
-    REQUIRE(l.size() == n + 33);
+    EXPECT_LT(seconds_since(t0), 1.0);
+    ASSERT_EQ(l.size(), n + 33);
     const std::vector<Zone> zs = lane_zones(l);
-    CHECK(std::is_sorted(zs.begin(), zs.end(), zone_less_ref));
+    EXPECT_TRUE(std::is_sorted(zs.begin(), zs.end(), zone_less_ref));
     t0 = std::chrono::steady_clock::now();
     size_t found = 0, visible = 0, lod = 0;
     for (uint32_t k = 0; k < 2000; ++k) {
@@ -1020,23 +1043,24 @@ TEST_CASE("hardening: the overlapping catch-all row stays cheap after one long z
         l.for_each_visible(mid, mid, [&](const Zone& v) { visible += v.name == 2 ? 1 : 0; });
         l.for_each_lod(mid - 30, mid + 30, 1, [&](const LodItem& it) { lod += it.count; });
     }
-    CHECK(seconds_since(t0) < 1.0);  // was a walk over ~100k zones per call
-    CHECK(found == 2000);
-    CHECK(visible == 2000);
-    CHECK(lod == 2000);
+    EXPECT_LT(seconds_since(t0), 1.0);  // was a walk over ~100k zones per call
+    EXPECT_EQ(found, 2000);
+    EXPECT_EQ(visible, 2000);
+    EXPECT_EQ(lod, 2000);
     // The long zones still show where they are.
     const Zone* lz = l.find_containing(500000000000ll);
-    REQUIRE(lz != nullptr);
-    CHECK(lz->name == 1);
+    ASSERT_NE(lz, nullptr);
+    EXPECT_EQ(lz->name, 1);
     size_t long_visible = 0;
     l.for_each_visible(500000000000ll, 500000000000ll, [&](const Zone&) { ++long_visible; });
-    CHECK(long_visible == 33);
+    EXPECT_EQ(long_visible, 33);
     // Once the long zones are evicted the window shrinks again.
-    CHECK(l.evict_before(base, ZoneLane::kEvictAll) == 33);
-    CHECK(l.max_duration() == 50);
+    EXPECT_EQ(l.evict_before(base, ZoneLane::kEvictAll), 33);
+    EXPECT_EQ(l.max_duration(), 50);
 }
 
-TEST_CASE("hardening: catch-all overflow row through the model: long zone, then many short ones") {
+// hardening: catch-all overflow row through the model: long zone, then many short ones
+TEST(Hardening, CatchAllOverflowRowThroughTheModelLongZoneThenManyShortOnes) {
     const uint32_t n = 60000;
     Builder b = preamble();
     b.begin_events(100);
@@ -1051,23 +1075,24 @@ TEST_CASE("hardening: catch-all overflow row through the model: long zone, then 
     const auto t0 = std::chrono::steady_clock::now();
     TraceModel m;
     ingest(m, b);
-    CHECK(seconds_since(t0) < 3.0);
-    CHECK(m.stream(0).overflow_count() == n + 64);
+    EXPECT_LT(seconds_since(t0), 3.0);
+    EXPECT_EQ(m.stream(0).overflow_count(), n + 64);
     const Track* t = m.find_track(0, 100);
-    REQUIRE(t != nullptr);
-    REQUIRE(t->overflow_lanes().size() == 32);
+    ASSERT_NE(t, nullptr);
+    ASSERT_EQ(t->overflow_lanes().size(), 32);
     const ZoneLane& last = t->overflow_lanes().back();
-    CHECK(last.may_overlap());
+    EXPECT_TRUE(last.may_overlap());
     const int64_t mid = int64_t(2 * L + 1000 + uint64_t(n / 2) * 100 + 25);
     const Zone* z = last.find_containing(mid);
-    REQUIRE(z != nullptr);
-    CHECK(z->begin == mid - 25);
+    ASSERT_NE(z, nullptr);
+    EXPECT_EQ(z->begin, mid - 25);
 }
 
-TEST_CASE("hardening: ZoneLane::merge with the indexed duplicate lookup equals the brute-force rule") {
+// hardening: ZoneLane::merge with the indexed duplicate lookup equals the brute-force rule
+TEST(Hardening, ZoneLaneMergeWithTheIndexedDuplicateLookupEqualsTheBruteForceRule) {
     std::mt19937_64 rng(17);
     for (int round = 0; round < 60; ++round) {
-        INFO("round " << round);
+        SCOPED_TRACE(::testing::Message() << "round " << round);
         const int64_t span = round % 2 ? 3000 : 400000;  // dense rounds force the indexed path
         const int64_t tol = round % 3 == 0 ? 0 : 1000;
         auto rnd_zone = [&](int64_t at, int64_t len) {
@@ -1105,8 +1130,8 @@ TEST_CASE("hardening: ZoneLane::merge with the indexed duplicate lookup equals t
         const std::vector<Zone> expect = ref_merge(old, batch, tol, ref_conflicts, ref_dups);
         std::vector<Zone> conflicts, dups;
         lane.merge(batch, tol, conflicts, dups);
-        CHECK(dups.size() == ref_dups);
-        CHECK(conflicts == ref_conflicts);
-        CHECK(lane_zones(lane) == expect);
+        EXPECT_EQ(dups.size(), ref_dups);
+        EXPECT_EQ(conflicts, ref_conflicts);
+        EXPECT_EQ(lane_zones(lane), expect);
     }
 }
