@@ -54,7 +54,9 @@ cd python && python -m unittest discover -s tests -k <part of a test name>   # o
   `tests/integration` (they return 77 for "skipped", e.g. the viewer scenario when the viewer is not built or there is
   no display and no `xvfb-run`).
 * Tests bind `127.0.0.1` port 0 and use private registry and temporary directories, so ctest runs
-  them in parallel.
+  them in parallel. The one exception is `svkt_example_minimal_smoke`, which runs the README's first
+  example with its defaults (port 47474, probing the next 15, and the user's registry directory):
+  no test may rely on 47474 being free.
 * Each client test executable is a separate process on purpose: the library state is
   process-global and `init()` runs at most once per process. Do not merge them.
 * The C++ tests use plain GoogleTest. `tests/common/svkt_gtest.hpp` adds the two things it lacks,

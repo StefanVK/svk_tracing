@@ -215,6 +215,13 @@ svkt::save("run.svkt");                             // everything retained, any 
 svkt::export_chrome_json("run.json");               // Perfetto / chrome://tracing
 ```
 
+* **`init()` and `shutdown()`**: call `svkt::init()` once, early in `main()`. Before it (or
+  without it) every macro records nothing, `save()` returns false and `stats()` is all zero;
+  `set_thread_name()` and `set_system_info()` may be called before it. `shutdown()` is optional:
+  at process exit the library's `atexit` handler stops its threads. After `shutdown()` the
+  retained data can still be saved, and a later `init()` re-activates recording with the first
+  call's configuration (only `min_level` is taken from the new one). The smallest complete
+  program: [examples/minimal.cpp](../examples/minimal.cpp).
 * **Levels** (`Detail < Normal < Important < Critical`) drive tier retention, the runtime
   filter `svkt::set_min_level()`, the per-connection stream filter, and compile-time
   stripping (`-DSVKT_MIN_COMPILE_LEVEL=2` makes the Detail and Normal macros record nothing; the

@@ -67,19 +67,27 @@ target_link_libraries(app PRIVATE svkt::svkt)
 
 ### First trace
 
+[examples/minimal.cpp](examples/minimal.cpp), built and run by the tests
+(`svkt_example_minimal`):
+
 ```cpp
 #include <svkt/svkt.hpp>
+#include <chrono>
+#include <thread>
 
 int main() {
-    svkt::init();                // start recording; a viewer on this machine can connect live
+    svkt::init();  // start recording; a viewer on this machine can connect live
     {
-        SVKT_ZONE("work");       // a zone: from here to the end of the scope
-        do_work();
+        SVKT_ZONE("work");  // a zone: from here to the end of the scope
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
-    svkt::save("run.svkt");      // then: svkt_viewer --open run.svkt
-    svkt::shutdown();
+    svkt::save("run.svkt");  // then: svkt_viewer --open run.svkt
 }
 ```
+
+Before `init()` (or without it) every macro records nothing and `save()` returns false. When the
+process exits, the library stops its own threads: `svkt::shutdown()` is only needed to stop
+recording earlier. What is not saved by then is gone.
 
 ### Usage
 
