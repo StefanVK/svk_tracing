@@ -178,7 +178,7 @@ void WireEncoder::preload_fibers(const Snapshot& s) {
         all.push_back(SnapFiber{track, parent, t_create, ended ? t_end : 0, static_cast<uint32_t>(snap_names_.size()),
                                 static_cast<uint8_t>(n), static_cast<uint8_t>(ended ? 1 : 0), prio,
                                 static_cast<uint8_t>(busy ? 1 : 0)});
-        snap_names_.append(name.data(), n);
+        snap_names_.append(name.substr(0, n));
     };
     // Alive at the start of the snapshot but not found later: ended meanwhile, end time unknown.
     for (const FiberMetaRead& m : s.fibers_at_start) add(m.track, m.parent, m.t_create, 0, true, m.busy, m.name, 0);

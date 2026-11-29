@@ -925,7 +925,7 @@ private:
     // interaction
     int drag_button_ = -1;
     bool dragging_ = false;
-    ImVec2 drag_start_{};
+    ImVec2 drag_start_;
     int64_t drag_start_view_ = 0;
     float drag_start_scroll_ = 0;
     int64_t sel_anchor_ = 0;

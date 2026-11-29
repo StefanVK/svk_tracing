@@ -244,7 +244,8 @@ struct Payload {
     uint16_t len = 0;
     uint16_t flags = 0;              // wire flags (TRUNCATED, severity)
     uint8_t buf[kZonePayloadBytes];  // intentionally not initialized
-    Payload() noexcept {}
+    // User-provided: with "= default", value-initialization (Payload{}) would zero buf.
+    Payload() noexcept {}  // NOLINT(modernize-use-equals-default)
 };
 
 // Payload TLV encoding (see src/client/record.hpp; values mirror svkt::proto, checked there).
@@ -613,7 +614,7 @@ inline void arg(Sink& s, uint32_t lim, std::string_view key, const T& v) noexcep
     } else if constexpr (std::is_enum_v<V>) {
         arg(s, lim, key, static_cast<std::underlying_type_t<V>>(v));
     } else if constexpr (std::is_integral_v<V> && std::is_signed_v<V>) {
-        const int64_t x = static_cast<int64_t>(v);
+        const int64_t x = static_cast<int64_t>(v);  // NOLINT(bugprone-signed-char-misuse): a signed value stays signed
         if (arg_head(s, lim, key, kPlArgI64, 8)) s.put(&x, 8);
     } else if constexpr (std::is_integral_v<V>) {
         const uint64_t x = static_cast<uint64_t>(v);
@@ -883,7 +884,7 @@ struct Builder {
 private:
     template <class I>
     SVKT_INL_ Builder<chain::Link<C, I>> link(I&& item) noexcept {
-        return Builder<chain::Link<C, I>>{chain::Link<C, I>{std::move(c), std::move(item)}};
+        return Builder<chain::Link<C, I>>{chain::Link<C, I>{std::move(c), std::forward<I>(item)}};
     }
 };
 
@@ -1147,7 +1148,8 @@ class AsyncZone {
     using Zone = detail::ZoneN<detail::kAsyncBytes>;
 
 public:
-    AsyncZone() noexcept {}
+    // User-provided: with "= default", value-initialization (AsyncZone{}) would zero the payload buffer.
+    AsyncZone() noexcept {}  // NOLINT(modernize-use-equals-default)
     ~AsyncZone() { end(); }
     AsyncZone(const AsyncZone&) = delete;
     AsyncZone& operator=(const AsyncZone&) = delete;
@@ -1362,6 +1364,7 @@ struct Once {
 
 // --- zones. The location is declared first: as the body of an unbraced if / for it would then be the
 // whole sub-statement, and the zone variable below fails to compile (see "A zone macro is a declaration").
+// NOLINTBEGIN(bugprone-macro-parentheses): var is the name of the declared variable, it cannot be parenthesized
 #define SVKT_ZONE_IMPL_(var, name, o, fiberp)                                                                        \
     SVKT_LOC_(SVKT_CAT_(var, _loc), name, (o).level, (o).color);                                                     \
     static_assert((o).sev == ::svkt::Severity::Info, "svkt: a zone's severity is set with .severity()");             \
@@ -1380,6 +1383,7 @@ struct Once {
     SVKT_NO_INIT_ [[maybe_unused]] ::svkt::detail::NamedZone<SVKT_LEVEL_ON_((o).level)> var {            \
         SVKT_CAT_(var, _loc), fiberp                                                                     \
     }
+// NOLINTEND(bugprone-macro-parentheses)
 #define SVKT_ZONE_NAMED(var, name, ...) SVKT_ZONE_NAMED_IMPL_(var, name, SVKT_OPTS_(__VA_ARGS__), nullptr)
 #define SVKT_FIBER_ZONE_NAMED(var, fiber, name, ...)          \
     SVKT_ZONE_NAMED_IMPL_(var, name, SVKT_OPTS_(__VA_ARGS__), \

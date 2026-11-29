@@ -1,0 +1,95 @@
+---
+# clang-tidy: checks that find defects or clear inefficiencies; no style-only checks (formatting is
+# .clang-format's, naming and layout are reviewed by people). CI runs it with clang-tidy 18 (Ubuntu 24.04);
+# the tree is also kept clean with clang-tidy 22 (Visual Studio 2026). Run: tools/clang_tidy.py (CONTRIBUTING.md).
+#
+# Cost: about 7 % on top of parsing the sources. Left out for cost: the Clang Static Analyzer (clang-analyzer-*,
+# ~9x the parse time, no finding in this tree), misc-const-correctness, bugprone-unchecked-optional-access
+# (dataflow analysis).
+#
+# Left out because nearly every finding in this tree was intentional (measured 2026-11-29):
+#   bugprone-easily-swappable-parameters      API shapes, not defects
+#   bugprone-implicit-widening-of-multiplication-result, bugprone-misplaced-widening-cast,
+#   bugprone-integer-division                 index and pixel arithmetic in range by construction
+#   bugprone-narrowing-conversions            alias of cppcoreguidelines-narrowing-conversions; the compilers'
+#                                             conversion warnings cover it
+#   bugprone-branch-clone                     parallel branches kept for readability
+#   bugprone-random-generator-seed            fixed seeds in tests and benchmarks are deliberate
+#   bugprone-empty-catch                      exception boundaries of noexcept init / shutdown code
+#   bugprone-unchecked-string-to-number-conversion   atoi in examples / benchmarks
+#   bugprone-throwing-static-initialization   globals of examples and tests
+#   bugprone-float-loop-counter               viewer drawing loops over pixel coordinates
+#   bugprone-derived-method-shadowing-base-method    promise hooks hide BasicTracedPromise's on purpose
+#   bugprone-incorrect-roundings              (x + 0.5) casts of values that are never negative
+#   performance-enum-size, performance-inefficient-vector-operation   micro-optimisations without a measurement
+#   performance-inefficient-string-concatenation   operator+ on a temporary string reuses its buffer (C++11)
+#   modernize-deprecated-headers              POSIX declarations (clock_gettime, sigaction, newlocale) are
+#                                             promised by <time.h> / <signal.h> / <locale.h>, not <ctime> ...
+#   concurrency-mt-unsafe                     strerror / getenv on error and startup paths
+#   misc-const-correctness, misc-include-cleaner, misc-no-recursion, misc-non-private-member-variables-in-classes,
+#   misc-use-internal-linkage, misc-use-anonymous-namespace, misc-multiple-inheritance   style
+#   misc-confusable-identifiers               t1 / tl in short-lived locals
+#   readability-inconsistent-declaration-parameter-name   a header names a parameter for its reader (track,
+#                                             stream), the definition uses the short local name (ti, si)
+#
+# An intentional exception is marked where it occurs: // NOLINT(<check>): <reason>
+Checks: >
+  -*,
+  bugprone-*,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-implicit-widening-of-multiplication-result,
+  -bugprone-misplaced-widening-cast,
+  -bugprone-integer-division,
+  -bugprone-narrowing-conversions,
+  -bugprone-unchecked-optional-access,
+  -bugprone-branch-clone,
+  -bugprone-random-generator-seed,
+  -bugprone-empty-catch,
+  -bugprone-unchecked-string-to-number-conversion,
+  -bugprone-throwing-static-initialization,
+  -bugprone-float-loop-counter,
+  -bugprone-derived-method-shadowing-base-method,
+  -bugprone-incorrect-roundings,
+  performance-*,
+  -performance-enum-size,
+  -performance-inefficient-vector-operation,
+  -performance-inefficient-string-concatenation,
+  misc-*,
+  -misc-const-correctness,
+  -misc-include-cleaner,
+  -misc-no-recursion,
+  -misc-non-private-member-variables-in-classes,
+  -misc-use-internal-linkage,
+  -misc-use-anonymous-namespace,
+  -misc-multiple-inheritance,
+  -misc-confusable-identifiers,
+  modernize-avoid-bind,
+  modernize-make-shared,
+  modernize-make-unique,
+  modernize-redundant-void-arg,
+  modernize-shrink-to-fit,
+  modernize-unary-static-assert,
+  modernize-use-bool-literals,
+  modernize-use-equals-default,
+  modernize-use-equals-delete,
+  modernize-use-nullptr,
+  modernize-use-override,
+  readability-container-data-pointer,
+  readability-container-size-empty,
+  readability-delete-null-pointer,
+  readability-duplicate-include,
+  readability-misleading-indentation,
+  readability-redundant-control-flow,
+  readability-redundant-declaration,
+  readability-redundant-member-init,
+  readability-redundant-smartptr-get,
+  readability-redundant-string-cstr,
+  readability-redundant-string-init,
+  readability-static-accessed-through-instance,
+  readability-string-compare,
+  cppcoreguidelines-slicing,
+  cppcoreguidelines-virtual-class-destructor
+# Headers: tools/clang_tidy.py passes --header-filter for the repository's own directories (never _deps).
+HeaderFilterRegex: ''
+WarningsAsErrors: ''
+...

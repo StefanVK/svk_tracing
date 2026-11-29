@@ -37,6 +37,9 @@ here and keeps its number, and its closing note goes into the HISTORY change log
   165, `CI OK`. In the image all four now run with the PPA's shared libstdc++ (a GCC 16 snapshot)
   and clang 18 builds against libstdc++ 15. **Not run:** the hosted g++ 15 job (needs a push),
   g++ 15 in Debug or with ASan + UBSan, the perf gates.
+* clang-tidy since 2026-11-29 (`.clang-tidy`: defect checks only, `tools/clang_tidy.py`; HISTORY 6,
+  "clang-tidy"): 0 findings with clang-tidy 18 (CI) and 22 (Visual Studio 2026). CI checks only the
+  Linux side; code under `#ifdef _WIN32` is not covered.
 
 * Checks of the 2026-11-29 tree (9141be5, branch `oss-prep`, verified): Windows MSVC 19.52 full
   build warning-clean outside `_deps`, ctest 33/33 and perf gates 5/5 (serial; the machine had the
@@ -431,7 +434,8 @@ Decided, nothing left open: 9 (network exposure: loopback default, multicast opt
 * Hosted CI (`.github/workflows/ci.yml`, 2-core runners, actions pinned by commit SHA): Linux
   g++ 13 / g++ 14 / g++ 15 (PPA) / clang 18 Release and g++ 13 Debug, Windows MSVC, all Ninja +
   ccache, `ctest -LE "integration|perf"` in parallel, a failed test rerun once; Python 3.8 and 3.12 on
-  Linux and Windows; a "Source checks" job (public headers ASCII); `viewer_selftest` excluded on
+  Linux and Windows; a "Source checks" job (public headers ASCII); a "clang-tidy 18" job (configure
+  only); `viewer_selftest` excluded on
   Windows. Warm cache ~2 min, cold ~11 min before the Debug job was added (timing history:
   HISTORY 5).
 

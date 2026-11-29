@@ -140,7 +140,7 @@ private:
     Global& g_;
     std::thread t_;
     std::atomic<bool> held_{false}, stop_{false}, released_{false};
-    Clock::time_point released_at_{};
+    Clock::time_point released_at_;
 };
 
 // Fills the pool (service paused) until the free stack is empty: every further chunk switch must

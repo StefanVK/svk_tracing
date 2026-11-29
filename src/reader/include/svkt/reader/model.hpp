@@ -54,7 +54,8 @@ public:
     // Not copyable: map_ holds views into texts_. Moving keeps the deque's storage (and thus the views) intact.
     StringTable(const StringTable&) = delete;
     StringTable& operator=(const StringTable&) = delete;
-    StringTable(StringTable&&) = default;
+    // Not noexcept: std::deque's move constructor may allocate (MSVC's STL).
+    StringTable(StringTable&&) = default;  // NOLINT(performance-noexcept-move-constructor)
     StringTable& operator=(StringTable&&) = default;
     uint32_t intern(std::string_view s);             // returns existing id for equal text
     uint32_t add_placeholder(std::string_view s);    // always a new id (text may be replaced later)
@@ -1121,11 +1122,12 @@ private:
         Track& t = *tracks_[track];
         if (add) {
             ++t.series_refs_;
-        } else if (t.series_refs_ > 0 && --t.series_refs_ == 0 && t.ended && t.is_fiber() && !t.retired_ &&
-                   t.held_pos_ == Track::kNoHeld) {
+        } else if (t.series_refs_ > 0) {
+            --t.series_refs_;
             // The step that emptied this fiber visited it before evicting the stream's series (messages, frame
             // marks, counter samples): it left the held list unretired. Back to it, so a later step retires it.
-            touch(t);
+            if (t.series_refs_ == 0 && t.ended && t.is_fiber() && !t.retired_ && t.held_pos_ == Track::kNoHeld)
+                touch(t);
         }
     }
     // Drops a fiber's slice index entries whose thread zone is gone (front blocks only).

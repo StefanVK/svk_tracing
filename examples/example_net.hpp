@@ -25,7 +25,8 @@
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
-extern char** environ;
+// POSIX has the application declare it (<unistd.h> does only with _GNU_SOURCE)
+extern char** environ;  // NOLINT(readability-redundant-declaration)
 #endif
 
 namespace example::net {

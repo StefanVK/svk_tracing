@@ -98,7 +98,7 @@ TEST(Discovery, DatagramsDedupeByInstanceIdAndPreferLoopback) {
     d.ingest_datagram(junk, "1.2.3.4");
     auto list = d.producers();
     ASSERT_EQ(list.size(), 2);
-    const ProducerInfo* aa = list[0].ann.instance_id == 0xAA ? &list[0] : &list[1];
+    const ProducerInfo* aa = &list[list[0].ann.instance_id == 0xAA ? 0 : 1];
     EXPECT_TRUE(aa->local);
     EXPECT_EQ(aa->address, "127.0.0.1");
     EXPECT_EQ(aa->endpoint(), "127.0.0.1:5000");

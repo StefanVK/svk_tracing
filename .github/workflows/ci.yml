@@ -4,6 +4,8 @@
 #   - Full tree (libraries, CLI, viewer, examples, bench, tests), Release, warning-clean (outside _deps).
 #   - The same full tree as a Debug build (-O0, asserts on) with the runner's default g++ in one more Linux job.
 #   - The public headers (include/, src/common/) must be ASCII: MSVC on a CJK code page warns C4819 otherwise.
+#   - clang-tidy 18 (Ubuntu 24.04's) with the checks of .clang-tidy over the repository's own sources, in a job of
+#     its own (a configure for compile_commands.json, nothing is built); any finding fails it and is annotated.
 #   - ctest without the "integration" and "perf" labels (client, reader, viewer unit tests, example smoke tests),
 #     in parallel: tests bind 127.0.0.1 port 0 and use private temp dirs. The perf entries enforce wall-time
 #     gates; a shared hosted runner is the wrong place for them (run them locally: ctest -L perf, or Docker
@@ -55,6 +57,30 @@ jobs:
           if LC_ALL=C grep -rnP '[^\x00-\x7F]' include src/common; then
             echo "::error::non-ASCII bytes in include/ or src/common/ (see above)"; exit 1
           fi
+
+  clang-tidy:
+    name: clang-tidy 18
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - name: Install dependencies
+        # The X11 / GL headers only for the configure: GLFW's CMakeLists looks for them.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-18 clang-tidy-18 ninja-build pkg-config \
+            libgl-dev libgl1-mesa-dev libglu1-mesa-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev
+
+      - name: Configure (compile_commands.json)
+        run: |
+          clang-tidy-18 --version
+          echo "cores: $(nproc)"
+          cmake -S . -B build/tidy -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+
+      - name: clang-tidy (fails on any finding)
+        run: python3 tools/clang_tidy.py -p build/tidy --clang-tidy clang-tidy-18 -j "$(nproc)" --github
 
   linux:
     name: Linux (${{ matrix.name }}, Ninja)

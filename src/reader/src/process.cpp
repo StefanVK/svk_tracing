@@ -339,7 +339,7 @@ bool ChildProcess::start(const std::vector<std::string>& argv, std::string* err)
     sigset_t all, old;
     sigfillset(&all);
     pthread_sigmask(SIG_SETMASK, &all, &old);
-    const pid_t pid = ::vfork();
+    const pid_t pid = ::vfork();  // NOLINT(bugprone-unsafe-functions): see above
     if (pid == 0) {
         ::setsid();  // own session: no controlling terminal, not in the terminal's Ctrl+C group
 #ifdef __linux__

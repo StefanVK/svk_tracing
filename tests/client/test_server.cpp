@@ -196,7 +196,7 @@ public:
             }
 #else
         for (const char* n : {"de_DE.UTF-8", "de_DE.utf8", "de_DE", "nl_NL.UTF-8", "fr_FR.UTF-8", "ru_RU.UTF-8"}) {
-            loc_ = newlocale(LC_NUMERIC_MASK, n, static_cast<locale_t>(0));
+            loc_ = newlocale(LC_NUMERIC_MASK, n, nullptr);
             if (loc_) {
                 old_ = uselocale(loc_);
                 ok_ = true;
@@ -230,8 +230,8 @@ private:
 #if defined(_WIN32)
     int prev_ = 0;
 #else
-    locale_t loc_ = static_cast<locale_t>(0);
-    locale_t old_ = static_cast<locale_t>(0);
+    locale_t loc_ = nullptr;
+    locale_t old_ = nullptr;
 #endif
 };
 

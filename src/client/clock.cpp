@@ -239,7 +239,7 @@ int64_t Mapper::to_ns(uint64_t t) const {
 
 int64_t Mapper::mono_to_real(int64_t mono) const {
     if (s_.empty()) return 0;
-    const Sample* best = &s_[0];
+    const Sample* best = s_.data();
     int64_t bd = INT64_MAX;
     for (const Sample& s : s_) {
         int64_t d = static_cast<int64_t>(s.mono_ns) - mono;

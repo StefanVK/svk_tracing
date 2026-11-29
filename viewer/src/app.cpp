@@ -194,7 +194,7 @@ App::~App() {
 void App::log(std::string line) {
     char ts[32];
     std::snprintf(ts, sizeof(ts), "[%8.3f] ", double(monotonic_ns() - start_ns_) / 1e9);
-    log_.push_back(ts + line);
+    log_.push_back(ts + std::move(line));
     while (log_.size() > 5000) log_.pop_front();
 }
 

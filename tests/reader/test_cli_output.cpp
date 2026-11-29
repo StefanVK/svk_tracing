@@ -265,7 +265,7 @@ public:
         std::vector<char*> argv;
         for (std::string& a : owned) argv.push_back(a.data());
         argv.push_back(nullptr);
-        const std::string log_path = log.str();
+        const std::string& log_path = log.str();
         pid_ = ::fork();
         if (pid_ == 0) {  // only async-signal-safe calls until exec
             const int fd = ::open(log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);

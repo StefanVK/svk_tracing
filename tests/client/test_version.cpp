@@ -20,6 +20,8 @@
 
 using namespace svkt_test;
 
+// (the macros expand to the same expression: that is what this checks)
+// NOLINTNEXTLINE(misc-redundant-expression)
 static_assert(SVKT_VERSION == SVKT_VERSION_NUMBER(SVKT_VERSION_MAJOR, SVKT_VERSION_MINOR, SVKT_VERSION_PATCH));
 static_assert(SVKT_VERSION_NUMBER(0, 2, 0) > SVKT_VERSION_NUMBER(0, 1, 999));
 static_assert(SVKT_VERSION_NUMBER(1, 0, 0) > SVKT_VERSION_NUMBER(0, 999, 999));
