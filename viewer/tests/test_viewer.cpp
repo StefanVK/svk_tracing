@@ -903,6 +903,108 @@ TEST_CASE("timeline flow cache follows live flow points incrementally") {
     CHECK(tl.flows_of(ref).empty());
 }
 
+TEST_CASE("timeline flow cache keeps the selection's entry while the mouse moves over other zones") {
+    namespace P = svkt::proto;
+    using svkt::test::Builder;
+    TraceModel m;
+    const SourceId src = m.add_manual_source("lru");
+    Builder b;
+    b.hello(9, 1.0, "flow-domain");
+    b.clock(0, 0, 1700000000000000000ull);
+    b.str(1, "work");
+    b.loc(1, 1);
+    b.track(1, P::TrackKind::Thread, "main", 1);
+    b.track(2, P::TrackKind::Thread, "other", 2);
+    // A long zone S with flows of its own, and short zones on another thread, each with a flow.
+    b.begin_events(1);
+    b.zone(1, 0, 1, 0, 1000, 900000, {{1, 0x500}, {3, 0x501}});
+    b.end_events();
+    b.begin_events(2);
+    for (uint64_t i = 0; i < 8; ++i) b.zone(1, 0, 1, 0, 2000 + i * 1000, 2500 + i * 1000, {{1, 0x600 + i}});
+    b.end_events();
+    m.feed(src, 0, b.out.data(), b.out.size());
+    m.end_manual_source(src);
+    m.ingest_all();
+    const ZoneRef s{m.find_track(0, 1)->index, 0, 1000};
+    const uint32_t other = m.find_track(0, 2)->index;
+    Timeline tl(m);
+    CHECK(tl.flows_of(s) == m.zone_flows(s));
+    const uint64_t scans0 = tl.flow_cache_full_scans();
+    // A frame: the hovered zone (a new one each time), then the Selection panel's query of the selection.
+    for (uint64_t i = 0; i < 8; ++i) {
+        const ZoneRef hz{other, 0, int64_t(2000 + i * 1000)};
+        CHECK(tl.flows_of(hz) == std::vector<uint64_t>{0x600 + i});
+        CHECK(tl.flows_of(s) == m.zone_flows(s));
+    }
+    CHECK(tl.flow_cache_full_scans() == scans0 + 8);  // one per hovered zone; the selection's never again
+}
+
+TEST_CASE("selection history skips an item whose fiber slot was retired or reused for another fiber") {
+    namespace P = svkt::proto;
+    using svkt::test::Builder;
+    TraceModel m;
+    const SourceId src = m.add_manual_source("history");
+    auto feed = [&](const Builder& x) {
+        m.feed(src, 0, x.out.data(), x.out.size());
+        m.ingest();
+        m.flush_pending();
+    };
+    Builder b;
+    b.hello(12, 1.0, "history-domain");
+    b.clock(0, 0, 1700000000000000000ull);
+    b.str(1, "work");
+    b.loc(1, 1);
+    b.track(1, P::TrackKind::Thread, "main", 1);
+    b.track(0x300, P::TrackKind::Fiber, "fetch", 0, 1, 500);
+    b.begin_events(1);
+    b.zone(1, 0, 1, 0, 100, 200);
+    b.zone(1, 0, 1, 0, 5000, 6000);
+    b.end_events();
+    b.begin_events(0x300);
+    b.instant(1, 1, 0, 1000, {}, {}, P::severity_to_flags(P::Severity::Warning));
+    b.end_events();
+    b.track_end(0x300, 1500);
+    feed(b);
+    const uint32_t main = m.find_track(0, 1)->index, slot = m.find_track(0, 0x300)->index;
+    Timeline tl(m);
+    tl.set_view(m.stream(0).to_timeline(0), 1.0);
+    REQUIRE(tl.goto_problem(true));
+    REQUIRE(tl.current_problem().kind == ItemKind::Instant);
+    REQUIRE(tl.current_problem().track == slot);
+    tl.select(ZoneRef{main, 0, 5000}, false);
+    // While the fiber is there: back to its instant and forward again.
+    REQUIRE(tl.can_go_back());
+    REQUIRE(tl.go_back());
+    CHECK(tl.current_problem().kind == ItemKind::Instant);
+    REQUIRE(tl.go_forward());
+    CHECK(tl.selected() == ZoneRef{main, 0, 5000});
+    // Evicted: the fiber retires (its slot waits for reuse), then another fiber takes the slot.
+    m.evict_to(0);
+    REQUIRE(m.track(slot).retired());
+    CHECK_FALSE(tl.can_go_back());
+    Builder c;
+    c.track(0x400, P::TrackKind::Fiber, "other", 0, 1, 7000);
+    c.begin_events(0x400);
+    c.instant(1, 1, 0, 7500);
+    c.end_events();
+    feed(c);
+    REQUIRE(m.find_track(0, 0x400));
+    REQUIRE(m.find_track(0, 0x400)->index == slot);
+    CHECK_FALSE(tl.can_go_back());
+    CHECK_FALSE(tl.go_back());
+}
+
+TEST_CASE("one_line: single-line text stops at the first control character") {
+    CHECK(one_line("plain name") == "plain name");
+    CHECK(one_line("ab\ncd") == "ab");
+    CHECK(one_line("tab\there") == "tab");
+    CHECK(one_line("esc\x1b[31m") == "esc");
+    CHECK(one_line("del\x7f!") == "del");
+    CHECK(one_line("\nfirst") == "");
+    CHECK(one_line("caf\xc3\xa9 \xe2\x86\x92 ok") == "caf\xc3\xa9 \xe2\x86\x92 ok");  // UTF-8 passes unchanged
+    CHECK(one_line("") == "");
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Round 3 regressions
 // ---------------------------------------------------------------------------------------------------------------

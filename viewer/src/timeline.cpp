@@ -40,7 +40,7 @@ int64_t Timeline::t_of(float x) const { return add_ns(start_, double(x - area_x0
 std::string_view Timeline::fit_text(std::string_view s, float max_w) const {
     if (!(max_w > 0)) return s.substr(0, 0);
     const double chars = std::min(1e6, double(max_w) / double(min_glyph_w_)) + 2;
-    return s.substr(0, utf8_prefix_bytes(s, static_cast<size_t>(chars)));
+    return one_line(s.substr(0, utf8_prefix_bytes(s, static_cast<size_t>(chars))));
 }
 
 uint32_t Timeline::stream_color(uint32_t s) const {
@@ -95,8 +95,11 @@ bool Timeline::expand_fiber_group_of(uint32_t ti) {
     GroupState& g = groups_[m_.track(ti).stream];
     auto it = g.fiber_life.find(ti);
     if (it == g.fiber_life.end() || it->second.group >= g.fiber_groups.size()) {
-        // Not packed yet (re-packing is rate-limited while data arrives): re-pack at the next layout.
-        if (!m_.track(ti).is_fiber() || g.pack_sig == ~0ull) return false;
+        // Not packed yet (re-packing is rate-limited while data arrives): re-pack at the next layout. Not for a fiber
+        // that packing leaves out (retired, nothing to show, or no known lifetime: a message on a fiber without
+        // zones): a re-pack would not show it either, and the reveal asks every frame while it animates.
+        Interval life;
+        if (g.pack_sig == ~0ull || !fiber_packable(m_.track(ti), m_.stream(m_.track(ti).stream), life)) return false;
         g.pack_sig = ~0ull;
         layout_dirty_ = true;
         return true;
@@ -248,7 +251,35 @@ size_t Timeline::find_pin(const Pin& p) const {
     return SIZE_MAX;
 }
 
+size_t Timeline::find_thread_pin(uint32_t track) const {
+    for (size_t i = 0; i < pins_.size(); ++i)
+        if (pins_[i].kind == PinKind::Thread && pins_[i].track == track && pins_[i].stream != kNone) return i;
+    return SIZE_MAX;
+}
+
+void Timeline::refresh_thread_pins() {
+    // A pinned thread renamed since (a later TrackDef: set_thread_name, or the placeholder "track 0x..." of a track
+    // seen through its events first) is still that thread (stream, track); its name follows, so that it matches by
+    // name as any pin does. Pinned by its new name in all processes, the name's pin stands for it.
+    bool changed = false;
+    for (Pin& p : pins_) {
+        if (p.kind != PinKind::Thread || p.stream == kNone || p.track >= m_.tracks().size()) continue;
+        std::string label = track_label(p.track);
+        if (label == p.name) continue;
+        p.name = std::move(label);
+        changed = true;
+    }
+    if (changed) {
+        std::erase_if(pins_, [&](const Pin& p) {
+            return p.kind == PinKind::Thread && p.stream != kNone && thread_name_pinned(p.name);
+        });
+        ++pin_serial_;
+        layout_dirty_ = true;
+    }
+}
+
 void Timeline::sync_pins() {
+    refresh_thread_pins();
     if (settings.pinned == pinned_seen_) return;
     // settings.pinned changed from outside (loaded preferences): the pins in all processes follow it, in its order,
     // in the places such pins had among the pins in one process (more of them at the end). Pins in one process of a
@@ -424,8 +455,8 @@ bool Timeline::thread_name_pinned(std::string_view name) const {
 
 bool Timeline::thread_pinned(uint32_t track) const {
     if (track >= m_.tracks().size()) return false;
-    const std::string label = track_label(track);
-    return thread_name_pinned(label) || has_pin(Pin{PinKind::Thread, m_.track(track).stream, track, label});
+    // (A thread's own pin by its track: its name may be older, until refresh_thread_pins.)
+    return thread_name_pinned(track_label(track)) || find_thread_pin(track) != SIZE_MAX;
 }
 
 void Timeline::set_thread_name_pinned(std::string_view name, bool pinned) {
@@ -448,7 +479,7 @@ void Timeline::set_thread_pinned(uint32_t track, bool pinned) {
             }
         }
         changed = true;
-    } else if (at = find_pin(one); pinned && at == SIZE_MAX) {
+    } else if (at = find_thread_pin(track); pinned && at == SIZE_MAX) {
         pins_.push_back(one);
         changed = true;
     } else if (!pinned && at != SIZE_MAX) {
@@ -840,12 +871,15 @@ bool Timeline::same_entry(const HistoryEntry& a, const HistoryEntry& b) {
            a.item.series == b.item.series && a.item.index == b.item.index && a.item.flow_point == b.item.flow_point;
 }
 
-void Timeline::record_history(const HistoryEntry& e) {
+void Timeline::record_history(const HistoryEntry& entry) {
     if (history_replay_) return;
     if (!history_.empty()) {
-        if (same_entry(history_[history_pos_], e)) return;
+        if (same_entry(history_[history_pos_], entry)) return;
         history_.resize(history_pos_ + 1);  // a new selection after going back drops the entries ahead
     }
+    HistoryEntry e = entry;
+    const uint32_t ti = e.zone.valid() ? e.zone.track : e.item.track;
+    if (ti < m_.tracks().size()) e.track_id = m_.track(ti).id;
     history_.push_back(e);
     if (history_.size() > kHistoryMax) history_.erase(history_.begin());
     history_pos_ = history_.size() - 1;
@@ -853,7 +887,11 @@ void Timeline::record_history(const HistoryEntry& e) {
 
 bool Timeline::history_usable(const HistoryEntry& e) const {
     if (e.zone.valid()) return e.zone.track < m_.tracks().size() && m_.resolve(e.zone) != nullptr;
-    return e.item.valid() && e.item.track < m_.tracks().size() && e.item.stream < m_.streams().size();
+    if (!e.item.valid() || e.item.track >= m_.tracks().size() || e.item.stream >= m_.streams().size()) return false;
+    // Not on a retired fiber slot, nor on the other fiber that reuses it (going there would show, expand and
+    // un-hide that fiber).
+    const Track& t = m_.track(e.item.track);
+    return !t.retired() && t.id == e.track_id && t.stream == e.item.stream;
 }
 
 size_t Timeline::history_target(bool forward) const {
@@ -1225,6 +1263,7 @@ void Timeline::clear_arrangement() {
     for (uint32_t ti : arranged_)
         if (ti < track_arranged_.size()) track_arranged_[ti] = 0;
     arranged_.clear();
+    arranged_ids_.clear();
     arranged_from_ = {};
     ++arrange_serial_;
     layout_dirty_ = true;
@@ -1268,16 +1307,50 @@ void Timeline::apply_arrangement() {
     for (uint32_t ti : arranged_)
         if (ti < track_arranged_.size()) track_arranged_[ti] = 0;
     arranged_.clear();
+    arranged_ids_.clear();
     if (track_arranged_.size() < tracks.size()) track_arranged_.resize(tracks.size(), 0);
     for (const auto& [t, ti] : order) {
         arranged_.push_back(ti);
+        arranged_ids_.push_back(m_.track(ti).id);
         track_arranged_[ti] = 1;
     }
     arranged_from_ = sel;
+    arranged_from_id_ = m_.track(sel.track).id;
+    arranged_reuse_gen_ = m_.track_reuse_generation();
     ++arrange_serial_;
     layout_dirty_ = true;
     reveal_also_ = {};
     reveal_ = sel;  // its rows moved: scroll the selection back into view
+}
+
+void Timeline::drop_reused_arranged() {
+    // The arrangement keeps track indices: a retired fiber slot reused for another fiber (TraceModel::
+    // track_reuse_generation) would put that unrelated fiber into the section and take it out of its group. Entries
+    // whose track's producer id changed go (one that is retired and not reused yet stays: the track filter hides it).
+    const uint64_t gen = m_.track_reuse_generation();
+    if (gen == arranged_reuse_gen_) return;
+    arranged_reuse_gen_ = gen;
+    if (arranged_.empty()) return;
+    const size_t ntracks = m_.tracks().size();
+    size_t k = 0;
+    for (size_t i = 0; i < arranged_.size(); ++i) {
+        const uint32_t ti = arranged_[i];
+        if (ti < ntracks && i < arranged_ids_.size() && m_.track(ti).id == arranged_ids_[i]) {
+            arranged_[k] = ti;
+            arranged_ids_[k] = arranged_ids_[i];
+            ++k;
+        } else if (ti < track_arranged_.size()) {
+            track_arranged_[ti] = 0;
+        }
+    }
+    if (arranged_from_.valid() &&
+        (arranged_from_.track >= ntracks || m_.track(arranged_from_.track).id != arranged_from_id_))
+        arranged_from_ = {};
+    if (k == arranged_.size()) return;
+    arranged_.resize(k);
+    arranged_ids_.resize(k);
+    ++arrange_serial_;
+    layout_dirty_ = true;
 }
 
 const std::vector<uint64_t>& Timeline::flows_of(const ZoneRef& ref) {
@@ -1295,10 +1368,25 @@ const std::vector<uint64_t>& Timeline::flows_of(const ZoneRef& ref) {
     FlowCacheEntry* e = nullptr;
     for (FlowCacheEntry& c : flow_cache_)
         if (c.ref == ref && c.built_ns != 0 && c.points_seen <= added) e = &c;
+    if (e) e->used = ++flow_cache_tick_;
     const bool refresh = e && (e->points_seen < added || e->data_gen != m_.data_generation()) &&
                          now - e->built_ns >= std::max<uint64_t>(5000000000ull, e->cost_ns * 100);
     auto rebuild = [&] {
-        if (!e) e = &flow_cache_[flow_cache_next_++ % 4];
+        if (!e) {
+            // An empty entry, else the least recently used one: the selection, which the Selection panel asks for
+            // every frame, stays cached while the mouse moves over other zones (at most two refs per frame: the
+            // hovered zone and the selection).
+            e = &flow_cache_[0];
+            for (FlowCacheEntry& c : flow_cache_) {
+                if (c.built_ns == 0) {
+                    e = &c;
+                    break;
+                }
+                if (c.used < e->used) e = &c;
+            }
+            e->used = ++flow_cache_tick_;
+        }
+        ++flow_full_scans_;
         e->ref = ref;
         e->data_gen = m_.data_generation();
         e->ids = ref.valid() ? m_.zone_flows(ref) : std::vector<uint64_t>{};
@@ -1438,6 +1526,7 @@ void Timeline::ensure_groups() {
         layout_dirty_ = true;
         arrange_ref_ = arranged_from_ = {};
         arranged_.clear();
+        arranged_ids_.clear();
         track_arranged_.clear();
         ++arrange_serial_;
         // Pins in one process go (by stream and track index); the ones by name stay.
@@ -1541,6 +1630,21 @@ bool Timeline::geom_of(uint32_t ti, TrackGeom& out) const {
     return true;
 }
 
+bool Timeline::fiber_packable(const Track& t, const Stream& s, Interval& life) const {
+    if (!t.is_fiber() || t.retired()) return false;  // (a dead fiber's slot waiting for reuse)
+    if (!track_has_data(t) && !settings.show_empty_tracks) return false;
+    int64_t b = t.first_ns(), e = t.last_ns();
+    if (t.t_create != kTimeMin) b = std::min(b, t.t_create);
+    if (t.t_end != kTimeMax) e = std::max(e, t.t_end);
+    if (!t.open_zones().empty()) e = std::max(e, s.last_ns());
+    if (b > e) {
+        if (t.t_create == kTimeMin) return false;  // nothing known about its lifetime
+        e = b;
+    }
+    life = Interval{b, e};
+    return true;
+}
+
 void Timeline::pack_fibers(uint32_t si, GroupState& g) {
     const Stream& s = m_.stream(si);
     // A retired fiber slot reused for a new fiber (TraceModel::track_reuse_generation) counts as a new fiber: the
@@ -1558,6 +1662,7 @@ void Timeline::pack_fibers(uint32_t si, GroupState& g) {
     if (g.pack_sig != ~0ull && now - g.pack_ns < min_gap) return;
     g.pack_sig = sig;
     g.pack_ns = now;
+    ++fiber_packs_;
     struct Fib {
         uint32_t track;
         Interval iv;
@@ -1570,22 +1675,13 @@ void Timeline::pack_fibers(uint32_t si, GroupState& g) {
     std::vector<std::string> keys;
     for (uint32_t ti : g.fiber_tracks) {
         const Track& t = m_.track(ti);
-        if (!t.is_fiber() || t.retired()) continue;  // (a dead fiber's slot waiting for reuse)
-        const bool has = track_has_data(t);
-        if (!has && !settings.show_empty_tracks) continue;
-        int64_t b = t.first_ns(), e = t.last_ns();
-        if (t.t_create != kTimeMin) b = std::min(b, t.t_create);
-        if (t.t_end != kTimeMax) e = std::max(e, t.t_end);
-        if (!t.open_zones().empty()) e = std::max(e, s.last_ns());
-        if (b > e) {
-            if (t.t_create == kTimeMin) continue;  // nothing known about its lifetime
-            e = b;
-        }
+        Interval life;
+        if (!fiber_packable(t, s, life)) continue;
         const std::string_view full = fiber_full_name(t);
         std::string key = full.empty() ? std::string("(unnamed)") : fiber_group_key(full);
         auto [it, added] = key_index.try_emplace(std::move(key), uint32_t(keys.size()));
         if (added) keys.push_back(it->first);
-        fibers.push_back(Fib{ti, Interval{b, e}, it->second, full.empty() ? std::string() : fiber_short_name(full)});
+        fibers.push_back(Fib{ti, life, it->second, full.empty() ? std::string() : fiber_short_name(full)});
     }
     // Groups in key order (stable while live data arrives); members of each group in begin order.
     std::vector<uint32_t> korder(keys.size()), krank(keys.size());
@@ -1945,6 +2041,7 @@ void Timeline::build_layout() {
     // deeper lanes) shows up shortly while idle frames stay cheap.
     const uint64_t now = monotonic_ns();
     sync_pins();
+    drop_reused_arranged();
     const uint64_t sig = layout_signature();
     const bool forced = layout_dirty_ || sig != layout_sig_ || rows_.empty();
     // (Fiber packing and track classification only advance here too, so the rows always match them.)

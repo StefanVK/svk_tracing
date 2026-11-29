@@ -127,11 +127,12 @@ void draw_duration_histogram(const DurationHistogram& h, float width, float plot
     // Marker lines, and their names above the plot (so they need not be told apart by color alone).
     std::vector<std::pair<float, float>> taken;  // label extents drawn so far
     for (const HistogramMarker& m : markers) {
-        const float x = std::round(std::clamp(x_at(double(m.ns) + 0.5), p.x, p.x + width - 1));
+        // (std::clamp needs lo <= hi: in a very narrow plot, lines and labels start at its left edge.)
+        const float x = std::round(std::clamp(x_at(double(m.ns) + 0.5), p.x, std::max(p.x, p.x + width - 1)));
         dl->AddLine(ImVec2(x + 0.5f, p.y - 3), ImVec2(x + 0.5f, bottom), m.color);
         if (!m.label) continue;
         const float tw = ImGui::CalcTextSize(m.label).x;
-        const float lx = std::clamp(x + 0.5f - tw / 2, p.x, p.x + width - tw);
+        const float lx = std::clamp(x + 0.5f - tw / 2, p.x, std::max(p.x, p.x + width - tw));
         const float pad = fs * 0.3f;
         const bool overlaps = std::any_of(taken.begin(), taken.end(), [&](const std::pair<float, float>& t) {
             return lx < t.second + pad && lx + tw + pad > t.first;
@@ -148,7 +149,7 @@ void draw_duration_histogram(const DurationHistogram& h, float width, float plot
         dl->AddLine(ImVec2(x + 0.5f, bottom), ImVec2(x + 0.5f, bottom + 3), tick_col);
         const std::string s = format_tick(v);
         const float tw = ImGui::CalcTextSize(s.c_str()).x;
-        const float lx = std::clamp(x - tw / 2, p.x, p.x + width - tw);
+        const float lx = std::clamp(x - tw / 2, p.x, std::max(p.x, p.x + width - tw));
         if (lx < last_right + fs * 0.5f) continue;
         dl->AddText(ImVec2(lx, bottom + 3), tick_col, s.c_str());
         last_right = lx + tw;

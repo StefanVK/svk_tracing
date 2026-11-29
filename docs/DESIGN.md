@@ -1711,7 +1711,9 @@ Used by the viewer and CLI; no GUI dependency.
       the TrackDef's kind). Slots are never null, so viewer loops over `tracks()`
       stay valid; a retired slot is an ended, empty fiber (`Track::retired()`; the
       track filter and fiber packing skip it), and `track_reuse_generation()` makes
-      the fiber packing re-pack (its per-index rows and labels). Late data for a
+      the fiber packing re-pack (its per-index rows and labels) and drops arranged
+      tracks whose producer id changed (the arrangement keeps the ids it was made
+      with); the selection history skips items on such slots. Late data for a
       retired id (a re-sent snapshot) makes a new track. The track count is bounded
       by the tracks holding data (live, load_gen with ~6k fibers/s at 1 GiB: flat at
       ~455k slots, budget calls 4-9 ms; before: 1.4M tracks after 227 s and 3.8 GiB).
@@ -2378,7 +2380,9 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   back then returns to the zone that was selected. Going back or forward selects the entry again
   with a reveal (the view moves to it at its zoom, zoomed out to a wider zone) and records
   nothing; a new selection after going back drops the entries ahead. Entries whose zone was
-  evicted are skipped; the history holds 200 entries and is cleared with the model. The view
+  evicted are skipped, and so are problem items on a fiber slot that was retired or reused for
+  another fiber since (the entry keeps the track's producer id); the history holds 200 entries
+  and is cleared with the model. The view
   itself is not stored per entry (a choice to try first: an entry could also keep the time range
   and scroll it was left at).
   **Find** has a severity filter (any / warnings and errors / errors only); alone, with an empty

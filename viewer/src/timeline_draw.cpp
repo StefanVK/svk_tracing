@@ -56,7 +56,9 @@ void dashed_vline(ImDrawList* dl, float x, float y0, float y1, ImU32 col, float 
     for (float y = y0; y < y1; y += dash + gap) dl->AddLine(ImVec2(x, y), ImVec2(x, std::min(y + dash, y1)), col);
 }
 
+// One line of text (up to a control character in it: names come from producers, one_line).
 void text_at(ImDrawList* dl, float x, float y, ImU32 col, std::string_view s) {
+    s = one_line(s);
     dl->AddText(ImVec2(x, y), col, s.data(), s.data() + s.size());
 }
 
@@ -715,7 +717,9 @@ void Timeline::draw(const ImVec2& size) {
     // Its rows (before the overlays, which are drawn over the band's rows as over the scrolled ones).
     const float by1 = clip_y0 - kBandEdge;  // (the line at the bottom of the band)
     if (pin_h_ > 0) {
-        mouse_y_ = band_mouse_y;
+        // (Only above its bottom line: a band row cut off there is drawn, and hit-tested, whole; the part below must
+        // not take the mouse from the scrolled rows under it.)
+        mouse_y_ = band_mouse_y < by1 ? band_mouse_y : -1e9f;
         ImGui::PushClipRect(ImVec2(wpos.x, band_y0), ImVec2(wpos.x + size.x, clip_y0), true);
         ImGui::PushID("pinned");  // (its rows' label buttons and menus apart from the same item's in a process)
         // Items out of the band's view: a badge at the bottom right of the label column that opens the list of all
@@ -1035,7 +1039,9 @@ void Timeline::draw_ruler(ImDrawList* dl, const ImVec2& p0, float w, float h) {
         dl->AddRectFilled(ImVec2(xa, p0.y), ImVec2(std::max(xb, xa + 1), p0.y + h), IM_COL32(80, 150, 255, 70));
         const std::string d = format_duration_precise(sat_sub(range_t1_, range_t0_));
         const float tw = ImGui::CalcTextSize(d.c_str()).x;
-        const float tx = std::clamp((xa + xb - tw) * 0.5f, p0.x + 2, x1 - tw - 2);
+        // (Wider than the area: from its left edge, the end cut off. std::clamp needs lo <= hi.)
+        const float lo = p0.x + 2;
+        const float tx = std::clamp((xa + xb - tw) * 0.5f, lo, std::max(lo, x1 - tw - 2));
         dl->AddRectFilled(ImVec2(tx - 3, p0.y + h - fs - 3), ImVec2(tx + tw + 3, p0.y + h - 1),
                           IM_COL32(40, 70, 130, 230), 3);
         text_at(dl, tx, p0.y + h - fs - 2, IM_COL32(255, 255, 255, 255), d);
@@ -1053,7 +1059,7 @@ void Timeline::draw_ruler(ImDrawList* dl, const ImVec2& p0, float w, float h) {
         const std::string t =
             wall ? format_wall(wall_ns, std::max(3, reader::time_decimals_for_step(res)), reader::kWallTime) : rel;
         const float tw = ImGui::CalcTextSize(t.c_str()).x;
-        const float tx = std::clamp(mp.x - tw * 0.5f, p0.x, x1 - tw);
+        const float tx = std::clamp(mp.x - tw * 0.5f, p0.x, std::max(p0.x, x1 - tw));  // (as the range's)
         dl->AddRectFilled(ImVec2(tx - 3, p0.y + h - fs - 3), ImVec2(tx + tw + 3, p0.y + h - 1),
                           IM_COL32(60, 60, 70, 240), 3);
         text_at(dl, tx, p0.y + h - fs - 2, IM_COL32(255, 255, 255, 255), t);
@@ -1547,7 +1553,8 @@ void Timeline::draw_row_label(ImDrawList* dl, const Row& r, float x0, float y, f
                             : t.is_fiber() ? kFiberCol
                                            : kDimText);
             text_at(dl, x0 + name_x, ty, kTextCol, name);
-            float nw = ImGui::CalcTextSize(name.c_str()).x;
+            const std::string_view drawn = one_line(name);  // (what text_at drew)
+            float nw = ImGui::CalcTextSize(drawn.data(), drawn.data() + drawn.size()).x;
             // In a thread group (all of one name): the OS thread id tells them apart.
             if (r.lane == kGroupLane && t.os_thread_id != 0) {
                 char tid[32];
@@ -3246,7 +3253,7 @@ void Timeline::draw_flow_labels(ImDrawList* dl) {
     ImFont* font = ImGui::GetFont();
     const float fs = std::round(ImGui::GetFontSize() * 0.85f);
     for (const FlowLabel& l : flow_labels_) {
-        const std::string_view s = m_.str(l.name);
+        const std::string_view s = one_line(m_.str(l.name));
         if (s.empty()) continue;
         const ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, s.data(), s.data() + s.size());
         const float tx = l.x + 6, ty = l.below ? l.y + 4 : l.y - 4 - ts.y;

@@ -1178,6 +1178,240 @@ TEST_CASE("headless UI: threads and fiber groups pinned to the band, in the orde
     CHECK(draw_data_finite());
 }
 
+TEST_CASE("headless UI: a band row cut off at the band's bottom does not take the mouse from the rows below it") {
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    // A fiber 25 zones deep, pinned: its packed row is higher than the band, which cuts it off at its bottom edge.
+    // main's zone is drawn in the scrolled rows under the hidden part of that row, at the same time.
+    Builder b = r3_stream();
+    b.track(0x200, P::TrackKind::Fiber, "deep", 0, 1, 1000);
+    b.begin_events(0x200);
+    for (uint16_t d = 0; d < 25; ++d) b.zone(1, d, 1, 0, 1000 + d, 9000 - d);
+    b.end_events();
+    b.begin_events(1);
+    b.zone(1, 0, 1, 0, 2000, 8000);
+    b.end_events();
+    r3_feed(app, b);
+    TraceModel& m = app.model();
+    Timeline& tl = app.timeline();
+    tl.settings.fiber_group_auto_open = 100;
+    tl.set_fibers_pinned("deep", true);
+    tl.fit_all(false);
+    for (int i = 0; i < 3; ++i) frame(app);
+    const ZoneRef zmain = m.zone_at(m.find_track(0, 1)->index, 5000, 0);
+    const ZoneRef zdeep = m.zone_at(m.find_track(0, 0x200)->index, 5000, 0);
+    REQUIRE(zmain.valid());
+    REQUIRE(zdeep.valid());
+    REQUIRE(tl.pinned_height() > 0);
+    REQUIRE(tl.pinned_content_height() > tl.pinned_height() + 100);  // the band is cut off
+    ImVec2 pm, pd;
+    REQUIRE(tl.screen_pos_of(zmain, pm));
+    REQUIRE(pm.y > tl.tracks_view_top() + 8);  // in the scrolled rows, below the band's edge
+    const float band_top = tl.tracks_view_top() - tl.pinned_height();
+    REQUIRE(pm.y < band_top + tl.pinned_content_height() - 100);  // under the deep row's hidden lanes
+    frame(app, &pm);
+    frame(app, &pm);
+    CHECK(tl.hover().kind == Hover::Kind::Zone);
+    CHECK(tl.hover().ref == zmain);
+    frame(app, &pm, 0, false);
+    frame(app, &pm, 0, true);
+    frame(app, &pm);
+    CHECK(tl.selected() == zmain);
+    // Over the band, its zones still take the mouse.
+    REQUIRE(tl.screen_pos_of(zdeep, pd));
+    REQUIRE(pd.y < tl.tracks_view_top() - Timeline::kBandEdge);
+    frame(app, &pd);
+    frame(app, &pd);
+    CHECK(tl.hover().kind == Hover::Kind::Zone);
+    CHECK(tl.hover().ref == zdeep);
+}
+
+TEST_CASE("headless UI: a thread renamed after it was pinned keeps its pin, under its new name") {
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    TraceModel& m = app.model();
+    Timeline& tl = app.timeline();
+    const SourceId src = m.add_manual_source("live");
+    auto feed = [&](const Builder& x) {
+        m.feed(src, 0, x.out.data(), x.out.size());
+        for (int i = 0; i < 200 && (i < 5 || app.last_ingest().pending); ++i) frame(app);
+    };
+    Builder b = r3_stream();
+    b.track(2, P::TrackKind::Thread, "worker", 2);
+    b.begin_events(2);
+    b.zone(1, 0, 1, 0, 1000, 2000);
+    b.end_events();
+    feed(b);
+    const Track* tw = m.find_track(0, 2);
+    REQUIRE(tw);
+    const uint32_t w = tw->index;
+    tl.set_thread_pinned(w, true);
+    for (int i = 0; i < 3; ++i) frame(app);
+    CHECK(tl.track_in_band(w));
+    // set_thread_name: the producer sends the track again under its new name.
+    Builder c;
+    c.track(2, P::TrackKind::Thread, "renamed", 2);
+    feed(c);
+    REQUIRE(m.track(w).name == "renamed");
+    CHECK(tl.track_in_band(w));
+    CHECK(tl.thread_pinned(w));
+    REQUIRE(tl.pins().size() == 1);
+    CHECK(tl.pins()[0].name == "renamed");
+    // Unpinned from its label menu (set_thread_pinned): the pin goes.
+    tl.set_thread_pinned(w, false);
+    for (int i = 0; i < 3; ++i) frame(app);
+    CHECK(tl.pins().empty());
+    CHECK_FALSE(tl.thread_pinned(w));
+    CHECK_FALSE(tl.track_in_band(w));
+    // Pinned again, then renamed to a name pinned in all processes: the name's pin stands for it (shown once).
+    tl.set_thread_pinned(w, true);
+    tl.set_thread_name_pinned("other", true);
+    for (int i = 0; i < 3; ++i) frame(app);
+    REQUIRE(tl.pins().size() == 2);
+    Builder d;
+    d.track(2, P::TrackKind::Thread, "other", 2);
+    feed(d);
+    REQUIRE(tl.pins().size() == 1);
+    CHECK(tl.pins()[0].stream == kNone);
+    CHECK(tl.thread_pinned(w));
+    CHECK(tl.track_in_band(w));
+}
+
+TEST_CASE("headless UI: an arranged fiber whose slot is reused for another fiber leaves the arrangement") {
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    TraceModel& m = app.model();
+    Timeline& tl = app.timeline();
+    const SourceId src = m.add_manual_source("live");
+    auto settle = [&] {
+        for (int i = 0; i < 5; ++i) frame(app);
+    };
+    auto feed = [&](const Builder& x) {
+        m.feed(src, 0, x.out.data(), x.out.size());
+        for (int i = 0; i < 200 && (i < 5 || app.last_ingest().pending); ++i) frame(app);
+    };
+    // A flow from w2 to a fiber that ends.
+    const uint64_t F = P::make_flow_id(1, 71);
+    Builder b = r3_stream();
+    b.track(2, P::TrackKind::Thread, "w2", 2);
+    b.track(0x100, P::TrackKind::Fiber, "coro", 0, 1, 3000);
+    b.begin_events(2);
+    b.zone(1, 0, 1, 0, 1000, 2000, {{1, F}});
+    b.end_events();
+    b.begin_events(0x100);
+    b.zone(1, 0, 1, 0, 3000, 3500, {{3, F}});
+    b.end_events();
+    b.track_end(0x100, 3500);
+    feed(b);
+    const ZoneRef z2 = m.zone_at(m.find_track(0, 2)->index, 1500, 0);
+    REQUIRE(z2.valid());
+    REQUIRE(m.find_track(0, 0x100));
+    const uint32_t slot = m.find_track(0, 0x100)->index;
+    tl.select(z2, false);
+    tl.arrange_related();
+    settle();
+    REQUIRE(tl.arranged_tracks() == std::vector<uint32_t>{z2.track, slot});
+    // The fiber's data is evicted, it retires, and a new unrelated fiber gets its slot.
+    m.evict_to(0);
+    settle();
+    REQUIRE(m.track(slot).retired());
+    Builder c;
+    c.track(0x200, P::TrackKind::Fiber, "other", 0, 1, 5000);
+    c.begin_events(0x200);
+    c.zone(1, 0, 1, 0, 5000, 6000);
+    c.end_events();
+    feed(c);
+    REQUIRE(m.find_track(0, 0x200));
+    REQUIRE(m.find_track(0, 0x200)->index == slot);
+    settle();
+    CHECK(tl.arranged_tracks() == std::vector<uint32_t>{z2.track});
+    const ZoneRef zo = m.zone_at(slot, 5500, 0);
+    REQUIRE(zo.valid());
+    ImVec2 p;
+    // Only the arranged tracks: the new fiber is not among them; otherwise in its own group.
+    tl.set_arrange_focus(true);
+    settle();
+    CHECK_FALSE(tl.screen_pos_of(zo, p));
+    tl.set_arrange_focus(false);
+    tl.fit_all(false);
+    settle();
+    CHECK(tl.screen_pos_of(zo, p));
+}
+
+TEST_CASE("headless UI: going to a problem on a fiber that is not laid out does not re-pack the fibers per frame") {
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    // Fibers with zones, and one that has only an error message (no zones: packing leaves it out).
+    Builder b = r3_stream();
+    for (uint64_t i = 0; i < 3; ++i) {
+        b.track(0x200 + i, P::TrackKind::Fiber, "upload", 0, 1, 1000 + i * 1000);
+        b.begin_events(0x200 + i);
+        b.zone(1, 0, 1, 0, 1000 + i * 1000, 1500 + i * 1000);
+        b.end_events();
+    }
+    b.track(0x300, P::TrackKind::Fiber, "quiet", 0, 1, 1000);
+    b.begin_events(0x300);
+    b.message(1000000000ull, "boom", 0, 1, P::severity_to_flags(P::Severity::Error));
+    b.end_events();
+    b.begin_events(1);
+    b.zone(1, 0, 1, 0, 50, 1000000100ull);
+    b.end_events();
+    r3_feed(app, b);
+    TraceModel& m = app.model();
+    Timeline& tl = app.timeline();
+    for (int i = 0; i < 3; ++i) frame(app);
+    // The view far before the message: going there animates.
+    tl.set_view(m.stream(0).to_timeline(0), 1.0);
+    frame(app);
+    REQUIRE(tl.goto_problem(true));
+    REQUIRE(tl.current_problem().kind == ItemKind::Message);
+    // (frame_throttled: frame() asks for a re-pack every frame.)
+    const uint64_t packs0 = tl.fiber_packs();
+    int frames = 0;
+    for (; frames < 600 && tl.animating(); ++frames) frame_throttled(app);
+    CAPTURE(frames);
+    CHECK_FALSE(tl.animating());
+    CHECK(frames >= 3);
+    CHECK(tl.fiber_packs() - packs0 <= 2);
+}
+
+TEST_CASE("headless UI: ruler readouts wider than a narrow timeline area") {
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    Builder b = r3_stream();
+    b.begin_events(1);
+    b.zone(1, 0, 1, 0, 1000, 900000000000ull);
+    b.end_events();
+    r3_feed(app, b);
+    Timeline& tl = app.timeline();
+    ImGuiIO& io = ImGui::GetIO();
+    const ImVec2 full = io.DisplaySize;
+    io.DisplaySize = ImVec2(300, 600);
+    for (int i = 0; i < 3; ++i) frame(app);
+    // At the deepest zoom the cursor readout and a long range's duration are wider than the area: placed from its
+    // left edge (std::clamp with crossed bounds asserts in debug STLs).
+    const int64_t t = app.model().stream(0).to_timeline(123456789012ll);
+    tl.set_view(t, 0.002);
+    tl.set_range(t - 123456789000ll, t + 98765432100ll);
+    frame(app);
+    REQUIRE(tl.area_width() < 200);
+    const ImVec2 mp(tl.area_left() + tl.area_width() * 0.5f, tl.tracks_view_top() + 5);
+    for (int i = 0; i < 3; ++i) frame(app, &mp);
+    CHECK(draw_data_finite());
+    io.DisplaySize = full;
+    frame(app);
+}
+
 TEST_CASE("headless UI: very long names render with bounded work") {
     Headless h;
     AppOptions ao;

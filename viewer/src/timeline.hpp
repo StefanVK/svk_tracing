@@ -310,7 +310,7 @@ public:
     struct Pin {
         PinKind kind = PinKind::Counter;
         uint32_t stream = reader::kNone;  // kNone: in all processes, by name
-        uint32_t track = reader::kNone;   // Thread in one process: that thread track (the name is its label)
+        uint32_t track = reader::kNone;   // Thread in one process: that thread track (the name: its current label)
         std::string name;                 // counter name, thread name (track_label) or fiber group key
         bool operator==(const Pin&) const = default;
     };
@@ -455,6 +455,10 @@ public:
     // flow point inside it, which must not happen every frame. Flow points added later (live data) are checked
     // incrementally; a full rescan happens on eviction / clear and, rarely, to pick up rebinding by late zones.
     const std::vector<uint64_t>& flows_of(const reader::ZoneRef& ref);
+    // Full zone_flows() scans flows_of ran so far (for tests).
+    uint64_t flow_cache_full_scans() const { return flow_full_scans_; }
+    // Full re-packs of a process's fibers into rows (pack_fibers) so far (for tests).
+    uint64_t fiber_packs() const { return fiber_packs_; }
     // Points of a flow chain as drawn in the last frame (screen position, bound to a zone), from the cached chain;
     // empty if the chain was not drawn. For tests and tooling.
     struct FlowAnchor {
@@ -707,6 +711,9 @@ private:
     // The first candidate still laid out: its index (-1: none) and its content y now.
     int resolve_scroll_anchor(const ScrollAnchors& c, float& y) const;
     void pack_fibers(uint32_t stream, GroupState& g);
+    // Whether pack_fibers lays out this fiber (not retired, something to show, a known lifetime), and its lifetime.
+    bool fiber_packable(const reader::Track& t, const reader::Stream& s, Interval& life) const;
+    uint64_t fiber_packs_ = 0;  // fiber_packs()
     bool fiber_group_open(const GroupState& g, const GroupState::FiberGroup& fg) const;
     // Expands the fiber group (and the fibers section) holding fiber track ti, or requests a re-pack if the fiber is
     // not packed yet; true if the layout must be rebuilt (then call it again).
@@ -821,6 +828,8 @@ private:
     void pins_changed();                  // after a change to pins_: settings.pinned, layout
     size_t find_pin(const Pin& p) const;  // index in pins_, or SIZE_MAX
     bool has_pin(const Pin& p) const { return find_pin(p) != SIZE_MAX; }
+    size_t find_thread_pin(uint32_t track) const;  // the pin of this one thread (in its process), or SIZE_MAX
+    void refresh_thread_pins();                    // names of pinned threads renamed since (sync_pins)
     // Generic forms of the counter / fiber group functions (an item of a process found by name).
     bool item_in(PinKind kind, uint32_t stream, std::string_view name) const;
     void set_pinned_all(PinKind kind, std::string_view name, bool pinned);
@@ -928,6 +937,9 @@ private:
     struct HistoryEntry {
         reader::ZoneRef zone;
         reader::SeverityItem item;
+        // An item's track as recorded (Track::id; record_history fills it): a retired fiber slot reused for another
+        // fiber has another id, and the entry is then skipped (history_usable).
+        uint64_t track_id = 0;
     };
     static constexpr size_t kNoEntry = SIZE_MAX;
     std::vector<HistoryEntry> history_;
@@ -1019,11 +1031,13 @@ private:
         uint64_t built_ns = 0;     // last full zone_flows() (0 = empty entry; refreshed rarely)
         uint64_t cost_ns = 0;      // its duration
         uint64_t data_gen = 0;     // TraceModel::data_generation() of the last full scan
+        uint64_t used = 0;         // flow_cache_tick_ of its last use (the least recently used entry is replaced)
         std::vector<uint64_t> ids;
     };
     FlowCacheEntry flow_cache_[4];
     uint64_t flow_gen_ = ~0ull;  // TraceModel::flow_generation() the cache entries were built with
-    uint32_t flow_cache_next_ = 0;
+    uint64_t flow_cache_tick_ = 0;
+    uint64_t flow_full_scans_ = 0;  // flow_cache_full_scans()
     // Drawn flow chains (TraceModel::flow_chain binds every point: milliseconds for a long-lived flow id), cached
     // per id and refreshed at a bounded rate when the chain grows, alignment changes or the model's data changed
     // (zones that arrive after their flow points rebind them: TraceModel::data_generation()).
@@ -1059,9 +1073,14 @@ private:
     unsigned arrange_mask_ = 0;    // its directions
     reader::ZoneRef arranged_from_;
     std::vector<uint32_t> arranged_;       // arranged tracks, top to bottom
+    std::vector<uint64_t> arranged_ids_;   // their Track::id when arranged (drop_reused_arranged)
+    uint64_t arranged_from_id_ = 0;        // arranged_from_'s Track::id
+    uint64_t arranged_reuse_gen_ = 0;      // TraceModel::track_reuse_generation() last checked
     std::vector<uint8_t> track_arranged_;  // per track: in arranged_
     uint64_t arrange_serial_ = 0;          // changes with arranged_ (layout signature)
-    bool arrange_focus_ = false;           // only the arranged section is laid out (while there is one)
+    // Drops arranged tracks whose fiber slot was reused for another fiber since (build_layout).
+    void drop_reused_arranged();
+    bool arrange_focus_ = false;  // only the arranged section is laid out (while there is one)
     // Track filter: hidden thread names and fiber group keys, per-track result of the last layout, known names.
     std::set<std::string, std::less<>> hidden_threads_, hidden_fibers_;
     std::vector<uint8_t> track_hidden_;
