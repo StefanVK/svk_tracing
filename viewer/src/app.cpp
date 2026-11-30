@@ -695,17 +695,20 @@ void App::draw_status_bar() {
     uint64_t live = 0;
     for (const auto& s : model_.streams())
         if (s->live) ++live;
+    char fps[64] = "";
+    if (show_frame_rate_)
+        std::snprintf(fps, sizeof(fps), "%.0f fps (%.1f ms)  |  ", double(io.Framerate),
+                      io.Framerate > 0 ? 1000.0 / double(io.Framerate) : 0.0);
     std::snprintf(
         buf, sizeof(buf),
         "%zu processes (%llu live)  |  %s zones  |  %s events  |  model %s%s  |  ingest %s/s, %.1f ms/frame%s  |  "
-        "%.0f fps (%.1f ms)  |  %u rows, %u items",
+        "%s%u rows, %u items",
         model_.streams().size(), static_cast<unsigned long long>(live), format_count(model_.total_zones()).c_str(),
         format_count(model_.total_events()).c_str(), format_bytes(memory_usage_).c_str(),
         model_.options().memory_budget_bytes > 0 ? (" / " + format_bytes(model_.options().memory_budget_bytes)).c_str()
                                                  : "",
-        format_bytes(uint64_t(ingest_rate_bps_)).c_str(), last_ingest_.ms, last_ingest_.pending ? " (behind)" : "",
-        double(io.Framerate), io.Framerate > 0 ? 1000.0 / double(io.Framerate) : 0.0, timeline_.stats().rows_drawn,
-        timeline_.stats().items);
+        format_bytes(uint64_t(ingest_rate_bps_)).c_str(), last_ingest_.ms, last_ingest_.pending ? " (behind)" : "", fps,
+        timeline_.stats().rows_drawn, timeline_.stats().items);
     ImGui::TextDisabled("%s", buf);
     ImGui::SetItemTooltip(
         "processes: loaded processes (live: still streaming)\n"

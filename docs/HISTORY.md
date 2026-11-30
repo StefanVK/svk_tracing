@@ -571,6 +571,31 @@ pre-release review (section 1). Each fix commit was built and tested on Windows 
 Linux compilers, g++ 13 Debug, ASan + UBSan and the perf gates on the merged tree are the verification of the final
 tree (STATUS "State").
 
+### 2026-11-30: README viewer image, generated and reproducible
+
+- Asked by the maintainer: a viewer image in the README, generated, without making clones much bigger. An earlier
+  attempt (before the history rewrite, not merged) committed five images and GIFs (2.4 MiB, the same again for
+  every regeneration). Now one image, `docs/images/viewer.png`, 71 KiB.
+- Hosting: committed (maintainer's choice at this size). Considered: an asset of a GitHub pre-release, replaced in
+  place so that the history does not grow (works: GitHub serves release assets as `application/octet-stream`
+  without `nosniff` and does not proxy `github.com` image URLs, so browsers sniff and show the PNG; but an upload
+  step outside git, and clicking the image downloads it); an orphan branch (cloned along with `master`); a separate
+  media repository; an image attached in an issue comment (no API).
+- `tools/readme_images.py`: renders it (1280x760, `--synth 200000 --focus --related all --tab selection`, the
+  synthetic data's made-up host and process names; a recorded example trace would carry the machine's host name)
+  with `TZ=UTC0` (the Selection panel's wall clock otherwise shows the machine's UTC offset), reduces it to 256
+  colours (261 KiB as a full-colour optimized PNG, 2.9 MB as the viewer writes it), and rewrites the file only when
+  the bytes change. CONTRIBUTING "README images". `docs/images/` is kept out of the Docker build context.
+- Viewer: screenshot option `--settle`: highlight animation off, no frame rate in the status bar, 2 s of rendering
+  before the capture; and every screenshot of files or `--synth` data re-takes the time origin after loading
+  (`Timeline::reset_origin`). Before, five runs of the same shot differed in the reveal flash of `--focus` (caught
+  at a random point of its fade), the highlight pulse (follows the wall clock), the overview strip (one run had
+  more warning marks: rebuilt at most every 250 ms), the status bar's model memory (refreshed once a second) and
+  frame rate, and in two runs the last digits of every time (the origin had stayed where the time-sliced load left
+  it). Now: six sequential and six concurrent runs, identical bytes. The interactive viewer keeps the origin
+  behaviour (STATUS 5, "Time origin").
+- Verified: Windows (MSVC 19.52) viewer warning-clean, `svkt_viewer_tests` and ctest `-R viewer`.
+
 ### 2026-11-29: decisions 31 and 38 closed before publication
 
 - **Decision 31 (flow interface), closed:** the maintainer keeps the names (`SVKT_FLOW_BEGIN` / `STEP` / `END`

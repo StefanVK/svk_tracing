@@ -75,6 +75,7 @@ struct Options {
     bool errors_only = false;     // --errors-only: --problem goes to errors only
     bool message_window = false;  // --message-window: show the floating "Messages in view" window
     float scroll_px = -1;         // --scroll PX: scroll the track rows down by PX pixels
+    bool settle = false;          // --settle: steady highlights, capture after fades and throttled rebuilds are over
     // Given on the command line: override the saved settings for this run.
     bool have_max_depth = false, have_time_axis = false, have_ingest_budget = false, have_memory_budget = false;
     uint32_t max_depth = 0;
@@ -115,7 +116,11 @@ void usage() {
         "     --tab NAME             bottom panel tab: selection|statistics|messages|find|log\n"
         "     --message-window       show the floating 'Messages in view' window (M)\n"
         "     --scroll PX            scroll the track rows down by PX pixels\n"
-        "     --find TEXT            search for TEXT (zone names and arguments) and show the Find tab\n"
+        "     --settle               capture a settled frame (for images that should look the same every run):\n"
+        "                            highlights steady (no pulse), no frame rate in the status bar, render 2 s\n"
+        "                            first so that flashes have faded and throttled rebuilds (overview, fiber\n"
+        "                            packing) have caught up\n"
+        "     --find TEXT           search for TEXT (zone names and arguments) and show the Find tab\n"
         "     --find-severity warnings|errors  only zones with warnings and errors / errors (also without --find)\n"
         "     --label-width W        width of the track name column in pixels\n"
         "     --mouse X,Y            rest the mouse at this pixel (instead of on the --focus zone), long enough\n"
@@ -295,6 +300,8 @@ bool parse_args(int argc, char** argv, Options& o) {
             o.collapse_groups.push_back(v);
         } else if (a == "--message-window") {
             o.message_window = true;
+        } else if (a == "--settle") {
+            o.settle = true;
         } else if (a == "--scroll") {
             const char* v = next("--scroll");
             if (!v) return false;
@@ -712,9 +719,17 @@ int run_screenshot(GLFWwindow* window, App& app, const Options& o) {
         std::printf("screenshot: memory budget applied: %.1f -> %.1f MiB\n", double(before) / 1048576.0,
                     double(m.memory_usage()) / 1048576.0);
     }
-    if (!live) tl.set_auto_fit(false);
+    if (!live) {
+        tl.set_auto_fit(false);
+        tl.reset_origin();  // (the same times in every run of the same data)
+    }
     tl.settings.all_flows_in_view = o.flows;
     tl.settings.flow_labels = o.flow_labels;
+    // (The pulse follows the wall clock. Off, a new selection still pulses for kSelPulseNs: the capture loop waits.)
+    if (o.settle) {
+        tl.settings.animate_highlights = false;
+        app.show_frame_rate(false);
+    }
     if (o.all_tracks) tl.settings.hide_idle_tracks = false;
     if (!o.hide.empty()) {
         size_t n = 0;
@@ -850,12 +865,15 @@ int run_screenshot(GLFWwindow* window, App& app, const Options& o) {
         return 1;
     }
     // --mouse: the mouse rests at the given pixel, for longer than the tooltip delay (ImGui measures it in real time).
+    // --settle: longer than the selection pulse and the reveal flash (1.6 / 1.5 s) and the throttled rebuilds
+    // (overview strip, fiber packing, track classification: at most every 0.25 to 1 s).
     if (o.have_mouse) {
         mouse = ImVec2(o.mouse_x, o.mouse_y);
         have_mouse = true;
     }
     const uint64_t t_rest = monotonic_ns();
-    auto resting = [&] { return o.have_mouse && monotonic_ns() - t_rest < 800000000ull; };
+    const uint64_t rest_ns = o.settle ? 2000000000ull : o.have_mouse ? 800000000ull : 0;
+    auto resting = [&] { return monotonic_ns() - t_rest < rest_ns; };
     for (int i = 0; i < 40 || resting(); ++i) {
         if (!o.have_mouse && focus.valid() && tl.screen_pos_of(focus, mouse)) have_mouse = true;
         render_frame(window, app, have_mouse ? &mouse : nullptr, &target, o.width, o.height);

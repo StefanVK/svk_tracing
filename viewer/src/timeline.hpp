@@ -427,6 +427,12 @@ public:
 
     // Origin for time labels (first data on the timeline).
     int64_t origin() const { return origin_; }
+    // Takes the origin from the data again. It otherwise only moves earlier, and the first event's timeline time can
+    // move later while a time-sliced load still changes the streams' clock alignment.
+    void reset_origin() {
+        origin_ = reader::kTimeMax;
+        update_origin();
+    }
     // Wall-clock text in the zone chosen by settings.time_axis (UTC for Utc, else the viewer's local time zone),
     // e.g. "2026-11-17 14:03:21.482 +01:00".
     std::string format_wall(int64_t wall_ns, int frac_digits, unsigned fields = reader::kWallAll) const;

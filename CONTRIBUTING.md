@@ -304,6 +304,22 @@ test and review rules, and are worth reading for human contributors too. Coding 
 these instructions in every clone, so a change to them, like one to `.github/` (workflows), needs
 the maintainer's review ([.github/CODEOWNERS](.github/CODEOWNERS)).
 
+## README images
+
+The viewer image in [README.md](README.md), `docs/images/viewer.png`, is generated:
+
+```bash
+python tools/readme_images.py   # newest svkt_viewer under build/, or --viewer PATH
+```
+
+It comes from synthetic data (`--synth`) with the screenshot option `--settle` and `TZ=UTC0`,
+reduced to 256 colours (about 70 KiB), and the same viewer gives the same bytes: the script
+rewrites the file only when they change. Every committed version stays in the history and makes
+clones bigger, so regenerate after a change that alters what the viewer looks like, and commit
+the image only when the change is worth showing. Rendering can differ by a few pixels between
+GPUs and drivers; the committed image was made on Windows. Needs Pillow; Linux without a display:
+`xvfb-run python tools/readme_images.py`.
+
 ## Releasing
 
 A release is a tag `v<major>.<minor>.<patch>` on `master`, made by the maintainer. Pushing the tag

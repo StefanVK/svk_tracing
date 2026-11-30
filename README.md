@@ -6,6 +6,8 @@ records always-on into a fixed shared memory pool, keeps a detailed short-term a
 long-term history, streams live to a viewer from several processes at once, and saves whatever is
 retained on demand.
 
+![The viewer: three processes on one timeline; a selected zone with its tooltip, its arguments and the zones connected to it](docs/images/viewer.png)
+
 Version 0.1 for Windows and Linux on x86-64: the API, the wire protocol and the file format may
 still change before 1.0. SVKT was written with heavy use of an AI coding assistant, under the
 maintainer's direction and review; how it was checked is in [docs/HISTORY.md](docs/HISTORY.md)

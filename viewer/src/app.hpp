@@ -86,6 +86,8 @@ public:
     // The floating "Messages in view" window: the messages of the selected range, else of the visible time (M).
     void show_message_window(bool v) { show_msg_window_ = v; }
     bool message_window_shown() const { return show_msg_window_; }
+    // The frame rate in the status bar (screenshot --settle leaves it out: it differs from run to run).
+    void show_frame_rate(bool v) { show_frame_rate_ = v; }
     // Searches in the Find tab (and shows it); min_severity: its severity filter (Warning: warnings and errors).
     void find(const std::string& query, proto::Severity min_severity = proto::Severity::Info);
     // Lists the zones with exactly this name in the Find tab (FindJob::start_name; empty: the unnamed zones), whatever
@@ -243,6 +245,7 @@ private:
     bool msg_autoscroll_ = true;
     bool msgs_visible_ = false;
     bool show_msg_window_ = false;
+    bool show_frame_rate_ = true;
     // Threads and fibers filter (sources panel): text filter (ImGuiTextFilter syntax), kind (0 all, 1 threads,
     // 2 fibers), only hidden names.
     ImGuiTextFilter track_filter_;

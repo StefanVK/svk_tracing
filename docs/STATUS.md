@@ -424,6 +424,8 @@ Decided, nothing left open: 9 (network exposure: loopback default, multicast opt
   kernel with `vm.mmap_rnd_bits=32` (the WSL2 kernel used so far) every TSan binary must start
   under `setarch x86_64 -R`.
 * Docker Desktop shares the WSL2 VM: never run latency benchmarks in WSL and Docker at once.
+* README image `docs/images/viewer.png`: `python tools/readme_images.py` (CONTRIBUTING "README
+  images"); reproducible, rewritten only when its bytes change.
 * Hosted CI (`.github/workflows/ci.yml`, 2-core runners, actions pinned by commit SHA): Linux
   g++ 13 / g++ 14 / g++ 15 (PPA) / clang 18 Release and g++ 13 Debug, Windows MSVC, all Ninja +
   ccache, `ctest -LE "integration|perf"` in parallel, a failed test rerun once; Python 3.8 and 3.12 on
@@ -459,6 +461,12 @@ Decided, nothing left open: 9 (network exposure: loopback default, multicast opt
   per group is O(n log n) per re-pack (rate-limited).
 * Arrange: hide the unrelated tracks while arranged (partly: "only these"); keep the arrangement
   in sync with the selection (an option); order processes too.
+* Time origin: the same data can show the same zone's begin 50-100 ns apart between two
+  interactive viewer runs (`--synth 200000`: 3 values in 6 screenshot runs, 2026-11-30). The
+  origin only moves earlier, and the first event's timeline time can be later at the end of a
+  time-sliced load than during it. Screenshots re-take it after loading (`Timeline::reset_origin`,
+  identical images since); next step: the same once an interactive file / synthetic load is
+  complete (not after a live session ends: its labels must not shift).
 * Wall clock: wall clock in the timeline's zone hover tooltips; per-tick wall-clock offsets so a
   step inside the view bends the ruler.
 * Find: instants and messages by argument (zones only so far); a name-only search from "Find all

@@ -20,6 +20,7 @@
 **/*.pyc
 **/*.egg-info/
 python/build/
+docs/images/
 **/*.svkt
 # ...except test fixtures (none yet; a fixture .svkt would otherwise be missing in the image)
 !tests/**/fixtures/*.svkt

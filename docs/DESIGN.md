@@ -2600,7 +2600,14 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   the view to them, `--arrange` arranges their tracks, `--time-axis local` labels the
   ruler with the wall clock, `--problem N` presses E N times (negative: Shift+E) with
   `--errors-only`, `--find-severity warnings|errors` sets the Find tab's severity filter,
-  `--message-window` opens the message window, `--scroll PX` scrolls the track rows).
+  `--message-window` opens the message window, `--scroll PX` scrolls the track rows,
+  `--settle` captures a settled frame: highlight animation off, no frame rate in the
+  status bar, and 2 s of rendering first, longer than the selection pulse and reveal flash
+  and the throttled rebuilds of the overview strip, fiber packing and track lists). After
+  loading files or `--synth` data the driver re-takes the time origin from the data (it
+  otherwise only moves earlier and can stay where the time-sliced load left it), so with
+  `--settle` the same data and options give the same image (`tools/readme_images.py`
+  relies on it for the README image).
   The synthetic data has deterministic warnings and errors of every kind but flows, chosen from
   counters without drawing random numbers, so the rest of the data stays as it was.
   `--demo` streams realtime synthetic data. Automated modes never enable discovery.
