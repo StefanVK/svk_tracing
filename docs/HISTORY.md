@@ -572,6 +572,17 @@ pre-release review (section 1). Each fix commit was built and tested on Windows 
 Linux compilers, g++ 13 Debug, ASan + UBSan and the perf gates on the merged tree are the verification of the final
 tree (STATUS "State").
 
+### 2026-12-01: tests of `bench/bench_report.py` (STATUS 9 (e))
+
+- `bench/test_bench_report.py` (stdlib `unittest`, Python >= 3.8; ctest entry `bench_report_tests` when the build
+  has tests and finds Python 3.8+, so it runs in the Docker and hosted CI jobs): the tables of
+  `docs/PERFORMANCE.md` are exactly what `report` renders from `bench/results` (a hand edit or a result file added
+  without regenerating fails it); `--into` keeps the hand-written part and refuses a file without the marker line;
+  `merge` of single `svkt_bench --json` documents (label, note, the cost row's median and range); a label that is
+  not a plain file name and a result file of another schema are refused. `run` is not covered (it needs
+  `svkt_bench` and an idle machine).
+- Verified: Windows Python 3.11 and 3.8, the ctest entry (MSVC 19.52 build).
+
 ### 2026-12-01: reader files never inherited; C1 controls end one-line viewer text
 
 - STATUS 32 (b): `open_file_utf8` (reader) opened files inheritable for every caller: the file reader and writer

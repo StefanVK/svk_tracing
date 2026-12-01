@@ -191,7 +191,8 @@ python bench/bench_report.py report build/bench-results/*.json                  
 * After adding or replacing a result file:
   `python bench/bench_report.py report "bench/results/*.json" --into docs/PERFORMANCE.md`, then
   check the text above the tables (and the few numbers in the README and in
-  docs/USER_GUIDE.md, "What SVKT does") against them.
+  docs/USER_GUIDE.md, "What SVKT does") against them. The ctest entry `bench_report_tests`
+  (`bench/test_bench_report.py`) fails while the tables differ from what the result files give.
 * Tail latencies (p99.99, max, events above 100 µs) measure the operating system and a
   hypervisor as much as the library: compare them with the noise floor of the same result, and
   do not compare a virtual machine with bare metal.

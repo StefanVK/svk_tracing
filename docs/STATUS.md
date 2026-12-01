@@ -135,7 +135,7 @@ here and keeps its number, and its closing note goes into the HISTORY change log
    (P and E cores), Intel without a hypervisor, Windows on a second machine, one machine with
    each compiler (the 9950X row is the only GCC 15 one); (d) the viewer / reader table of
    PERFORMANCE.md, `tests/stress/README.md` and HISTORY 4 are still hand-copied numbers of the
-   development PC; (e) `bench_report.py` has no automated test. Next: (a).
+   development PC. ((e), a test of `bench_report.py`, done 2026-12-01.) Next: (a).
 10. **Stress "silent holes": root-caused and fixed 2026-11-24** (HISTORY): snapshot over-claims at
     tier k >= 1 cuts (staleness now decided from where each copy's source is at the cut, DESIGN
     1.5) and a test accounting gap (`reclaim_drop` losses not reported to the loss hook). Windows
