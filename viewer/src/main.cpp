@@ -32,6 +32,16 @@
 #include <string>
 #include <vector>
 
+// The library's version header (include/svkt), not on this target's include path (it links svkt::reader only).
+#include "../../include/svkt/version.h"
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 using namespace svkt::viewer;
 using svkt::reader::monotonic_ns;
 
@@ -89,6 +99,7 @@ void usage() {
     std::printf(
         "svkt_viewer - SVKT trace viewer\n\n"
         "usage: svkt_viewer [options]\n"
+        "  --version                 print the version and exit\n"
         "  --open FILE.svkt          open a trace file (repeatable; files are also accepted without --open)\n"
         "  --connect HOST[:PORT]     connect to a live producer (repeatable); through an ssh tunnel:\n"
         "                            ssh://[USER@]HOST[:PORT] (PORT: the producer's port there)\n"
@@ -195,6 +206,9 @@ bool parse_args(int argc, char** argv, Options& o) {
         uint64_t u = 0;
         if (a == "--help" || a == "-h") {
             usage();
+            std::exit(0);
+        } else if (a == "--version") {
+            std::printf("svkt_viewer %s\n", SVKT_VERSION_STRING);
             std::exit(0);
         } else if (a == "--open") {
             const char* v = next("--open");
@@ -900,6 +914,34 @@ int run_screenshot(GLFWwindow* window, App& app, const Options& o) {
     return 0;
 }
 
+#ifdef _WIN32
+// The viewer is a console program, so that a shell waits for it and shows its output (--help, --selftest,
+// --screenshot). Started from Explorer, Windows gives a console program a console window of its own: the
+// manifest (svkt_viewer.manifest, console allocation policy "detached") prevents that on Windows 11 24H2 and
+// later, and on older versions the interactive viewer closes that window here. A console the viewer shares with
+// another process (the terminal's shell) stays.
+void release_own_console() {
+    DWORD pids[2];
+    if (GetConsoleWindow() == nullptr || GetConsoleProcessList(pids, 2) != 1) return;
+    // The standard streams go to NUL first: FreeConsole closes their handles, and Windows hands the same values to
+    // the next files and sockets opened, so a later write to stderr (a GLFW error) would land in one of those.
+    if (!std::freopen("NUL", "r", stdin) || !std::freopen("NUL", "w", stdout) || !std::freopen("NUL", "w", stderr))
+        return;
+    FreeConsole();
+}
+#endif
+
+// An error that ends the viewer before its window shows. Started without a console (from Explorer) nothing would
+// show it, so an interactive run on Windows also puts it in a message box.
+void startup_error(const char* text, bool automated) {
+    std::fprintf(stderr, "%s\n", text);
+#ifdef _WIN32
+    if (!automated && GetConsoleWindow() == nullptr) MessageBoxA(nullptr, text, "SVKT viewer", MB_OK | MB_ICONERROR);
+#else
+    (void)automated;
+#endif
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -917,9 +959,12 @@ int main(int argc, char** argv) {
         o.discovery = false;
         o.multicast = false;
     }
+#ifdef _WIN32
+    if (!automated) release_own_console();
+#endif
     glfwSetErrorCallback(glfw_error);
     if (!glfwInit()) {
-        std::fprintf(stderr, "cannot initialise GLFW (no display?)\n");
+        startup_error("cannot initialise GLFW (no display?)", automated);
         if (o.selftest) std::printf("selftest: FAIL: no display\n");
         return 1;
     }
@@ -944,7 +989,8 @@ int main(int argc, char** argv) {
         window = glfwCreateWindow(win_w, win_h, "SVKT viewer", nullptr, nullptr);
     }
     if (!window) {
-        std::fprintf(stderr, "cannot create an OpenGL 3 window\n");
+        startup_error("cannot create an OpenGL 3 window: the viewer needs OpenGL 3.0 or later (graphics driver)",
+                      automated);
         if (o.selftest) std::printf("selftest: FAIL: no OpenGL context\n");
         glfwTerminate();
         return 1;

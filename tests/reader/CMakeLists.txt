@@ -54,6 +54,6 @@ if(TARGET svkt_cli)
   add_dependencies(svkt_reader_tests svkt_cli)
   add_test(NAME reader_cli_smoke
     COMMAND ${CMAKE_COMMAND} -DSVKT=$<TARGET_FILE:svkt_cli> -DWORK=${CMAKE_CURRENT_BINARY_DIR}/cli_smoke
-            -P ${CMAKE_CURRENT_SOURCE_DIR}/cli_smoke.cmake)
+            -DVERSION=${PROJECT_VERSION} -P ${CMAKE_CURRENT_SOURCE_DIR}/cli_smoke.cmake)
   set_tests_properties(reader_cli_smoke PROPERTIES TIMEOUT 300)
 endif()

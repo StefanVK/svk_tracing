@@ -6,7 +6,8 @@ library. The [README](../README.md) is the short version; the design and its rat
 Python client in [python/README.md](../python/README.md), measurements in
 [PERFORMANCE.md](PERFORMANCE.md).
 
-Contents: [What SVKT does](#what-svkt-does) · [Build](#build) ·
+Contents: [What SVKT does](#what-svkt-does) · [Prebuilt viewer and CLI](#prebuilt-viewer-and-cli) ·
+[Build](#build) ·
 [Using SVKT in your project](#using-svkt-in-your-project) ·
 [Instrument a C++ application](#instrument-a-c-application) · [Python](#python) ·
 [Viewer](#viewer) · [Remote access](#remote-access) ·
@@ -42,6 +43,45 @@ Contents: [What SVKT does](#what-svkt-does) · [Build](#build) ·
 * **Interop.** C++ library, C API, pure-Python client (stdlib only), one documented wire
   protocol, `.svkt` files, Chrome Trace Event JSON for Perfetto / `chrome://tracing`.
 * Windows and Linux on x86-64 ([Platforms and toolchains](#platforms-and-toolchains)).
+
+## Prebuilt viewer and CLI
+
+From version 0.1.1 on, each release has the viewer `svkt_viewer` and the CLI `svkt` prebuilt for
+Windows x64 and Linux x86_64 (0.1.0 has none: build it, [Build](#build)):
+
+* `pip install svkt-viewer` ([PyPI](https://pypi.org/project/svkt-viewer/)) puts both
+  executables into the environment's script directory (`Scripts` on Windows, `bin` on Linux), so
+  they run by name in an activated environment or with that directory on `PATH`. Without it on
+  `PATH`: `python -m svkt_viewer [options]`, and `svkt_viewer.executable("svkt")` is the CLI's
+  path from Python. One wheel per platform serves every Python from 3.8 on (it contains no
+  compiled Python code, only that lookup); the tracing client for Python programs is the
+  separate package `svkt`.
+* The archives of the [GitHub release](https://github.com/StefanVK/svk_tracing/releases):
+  `svkt-<version>-windows-x64.zip` and `svkt-<version>-linux-x86_64.tar.gz`, one folder with the
+  two executables, a README and the licences. Unpack anywhere and run; nothing is installed.
+  `SHA256SUMS.txt` in the release lists their checksums.
+
+Requirements:
+
+* Windows 10 or 11 (x64). The C++ runtime is linked in, so no Visual C++ redistributable is
+  needed.
+* Linux x86_64 with glibc 2.28 or later (Ubuntu 20.04, Debian 10, RHEL 8 and newer), built in the
+  `manylinux_2_28` container. The binaries link only glibc and `libstdc++.so.6`; the viewer
+  loads the X11 and OpenGL libraries at run time and needs an X11 or XWayland display with
+  OpenGL 3.0 (Mesa or a GPU driver). `svkt` needs no display.
+* Remote hosts ([Remote access](#remote-access)) need the `ssh` client on `PATH`.
+
+The binaries are not code-signed: Windows SmartScreen may warn about an unknown publisher the
+first time a downloaded `svkt_viewer.exe` is started ("More info", "Run anyway"). Files that pip
+installed carry no download mark and start without that warning.
+
+`svkt_viewer` is a console program, so a shell waits for it and shows what it prints
+(`--help`, `--selftest`). Started from Explorer (a double-click, a shortcut) it shows only its
+window: from Windows 11 24H2 on it gets no console window (console allocation policy in its
+manifest), before that the console window it is given closes as soon as the viewer starts.
+
+`svkt_viewer --version` and `svkt --version` print the version. How the binaries are built and
+released: [CONTRIBUTING.md](../CONTRIBUTING.md#releasing).
 
 ## Build
 
@@ -688,6 +728,7 @@ svkt info session.svkt --severity warning [--limit N] # list warnings and errors
 svkt convert session.svkt -o session.json             # Chrome Trace Event JSON
 svkt convert a.svkt -o out.svkt                       # re-save (one input; to merge files use the viewer)
 svkt gen -o big.svkt --zones 10000000 --streams 3     # synthetic data for viewer testing
+svkt --version
 ```
 
 `capture` buffers received data in a queue of 256 MiB by default (`--queue-mb M`). Ctrl+C,

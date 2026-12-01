@@ -1,5 +1,5 @@
 # CLI smoke test: svkt gen -> info -> convert (JSON and re-saved .svkt) -> info.
-# Invoked as: cmake -DSVKT=<path to svkt> -DWORK=<dir> -P cli_smoke.cmake
+# Invoked as: cmake -DSVKT=<path to svkt> -DWORK=<dir> -DVERSION=<project version> -P cli_smoke.cmake
 file(REMOVE_RECURSE "${WORK}")
 file(MAKE_DIRECTORY "${WORK}")
 
@@ -145,6 +145,14 @@ foreach(args "--help" "help" "info;--help" "capture;-h" "gen;--zones;5;--help" "
   execute_process(COMMAND "${SVKT}" ${args} RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err TIMEOUT 60)
   if(NOT rc EQUAL 0 OR NOT out MATCHES "usage:")
     message(FATAL_ERROR "svkt ${args} exited ${rc}:\n${out}${err}")
+  endif()
+endforeach()
+# Version: "svkt --version" and "svkt version" print the project version (CMake's project(VERSION)).
+foreach(args "--version" "version")
+  execute_process(COMMAND "${SVKT}" ${args} RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err TIMEOUT 60)
+  string(STRIP "${out}" out)  # (\r\n on Windows)
+  if(NOT rc EQUAL 0 OR NOT out STREQUAL "svkt ${VERSION}")
+    message(FATAL_ERROR "svkt ${args} exited ${rc}, expected 'svkt ${VERSION}':\n${out}${err}")
   endif()
 endforeach()
 # Usage errors exit 2.

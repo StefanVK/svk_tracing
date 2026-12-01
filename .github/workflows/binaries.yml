@@ -1,0 +1,158 @@
+# Release binaries: svkt_viewer and the svkt CLI for Windows x64 and Linux x86_64, each as an archive for the
+# GitHub release and as a wheel of the PyPI project svkt-viewer (tools/release/package.py lists their content).
+#   - windows: MSVC with Ninja, static C++ runtime (CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded): the .exe files
+#     need nothing beyond Windows itself, which dumpbin checks. The runner has no OpenGL, so the viewer is run
+#     with --version only (as in ci.yml).
+#   - linux: in the manylinux_2_28 container (AlmaLinux 8, glibc 2.28, gcc-toolset), tools/release/linux_build.sh:
+#     it checks the linked libraries and runs auditwheel on the wheel.
+#   - linux-test: the Linux packages on stock Ubuntu runners rather than the build image (22.04 with the oldest
+#     Python the wheel declares, 24.04): the CLI, the viewer's self test under Xvfb (software GL) and the wheel
+#     installed with pip (tools/release/smoke_test.py; on Windows in the windows job).
+# Every job uploads what it built or checked: artifacts binaries-windows and binaries-linux, the archive and
+# the wheel each. pypi.yml calls this workflow for a release tag and publishes nothing unless it passes. It also
+# runs on master pushes, on pull requests that touch the packaging, and by hand (Actions, "Run workflow"), so a
+# change that breaks the release build (e.g. a function glibc 2.28 lacks) shows before a tag is pushed.
+#
+# Actions are pinned to full commit SHAs and the container image to a digest (its tag beside it), as in ci.yml.
+# A newer manylinux image: https://quay.io/repository/pypa/manylinux_2_28_x86_64?tab=tags (tag and digest).
+name: Binaries
+
+on:
+  workflow_call:
+  workflow_dispatch:
+  push:
+    branches: [master]
+  pull_request:
+    paths:
+      - ".github/workflows/binaries.yml"
+      - ".github/workflows/pypi.yml"
+      - "tools/release/**"
+      - "CMakeLists.txt"
+      - "viewer/CMakeLists.txt"
+      - "tools/cli/CMakeLists.txt"
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows x64
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          arch: x64
+
+      - name: Build
+        # Explicit cl: bash on the runner also has a MinGW gcc on PATH.
+        run: |
+          cmake -S . -B build/release -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded \
+            -DSVKT_BUILD_TESTS=OFF -DSVKT_BUILD_EXAMPLES=OFF -DSVKT_BUILD_BENCH=OFF
+          cmake --build build/release -j"$(nproc)" --target svkt_viewer svkt_cli
+
+      - name: Only Windows system DLLs
+        # An allow-list (as linux_build.sh's): the C++ runtime DLLs (vcruntime, msvcp, ucrtbase) and any new
+        # dependency fail the job.
+        run: |
+          allowed=" advapi32.dll gdi32.dll imm32.dll iphlpapi.dll kernel32.dll shell32.dll user32.dll ws2_32.dll "
+          for f in svkt_viewer svkt; do
+            dumpbin -nologo -dependents "build/release/bin/$f.exe" | tee "build/$f.deps"
+            for dll in $(grep -i -o -E "^ +[a-z0-9_.-]+\.dll" "build/$f.deps" | tr -d ' ' | tr '[:upper:]' '[:lower:]'); do
+              case "$allowed" in
+                *" $dll "*) ;;
+                *) echo "::error::$f.exe needs $dll, which is not part of Windows"; exit 1 ;;
+              esac
+            done
+          done
+
+      - name: Package
+        run: |
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          python tools/release/package.py --bin build/release/bin --platform win_amd64 --out dist
+          python -m pip install --disable-pip-version-check twine==7.0.0
+          python -m twine check --strict dist/*.whl
+
+      - name: Smoke test
+        run: python tools/release/smoke_test.py --dist dist
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binaries-windows
+          path: dist/
+          if-no-files-found: error
+
+  linux:
+    name: Linux x86_64 (manylinux_2_28)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    container: quay.io/pypa/manylinux_2_28_x86_64:2026.11.27-1@sha256:138aa47510791068def4919c447e639cbcf5b40ccd70950015782bfda3f0503f
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Build and package
+        # The container runs as root, the checkout belongs to the runner's user: without safe.directory git refuses
+        # the repository ("dubious ownership"; checkout's own setting is gone after its step).
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          bash tools/release/linux_build.sh
+          /opt/python/cp312-cp312/bin/python -m pip install --disable-pip-version-check twine==7.0.0
+          /opt/python/cp312-cp312/bin/python -m twine check --strict dist/*.whl
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binaries-linux
+          path: dist/
+          if-no-files-found: error
+
+  linux-test:
+    name: Linux packages on ${{ matrix.os }} (Python ${{ matrix.python }})
+    needs: linux
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, python: "3.8" }
+          - { os: ubuntu-24.04, python: "3.12" }
+    env:
+      LIBGL_ALWAYS_SOFTWARE: 1 # software GL (llvmpipe) for the viewer's self test under Xvfb
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: ${{ matrix.python }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: binaries-linux
+          path: dist/
+
+      - name: Install Xvfb and Mesa
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb xauth libgl1-mesa-dri
+
+      - name: Smoke test with the viewer's self test
+        run: xvfb-run -a -s "-screen 0 1920x1080x24" python tools/release/smoke_test.py --dist dist --selftest

@@ -1,17 +1,21 @@
-# Release: a pushed tag v<major>.<minor>.<patch> on master publishes the Python client to PyPI and creates a draft
-# GitHub release. The steps are in CONTRIBUTING.md, "Releasing".
+# Release: a pushed tag v<major>.<minor>.<patch> on master publishes the Python client and the viewer / CLI
+# binaries to PyPI and creates a draft GitHub release. The steps are in CONTRIBUTING.md, "Releasing".
 #   - build: checks the tag (format, equal to python/pyproject.toml's version and CMake's project(VERSION), on
 #     master), builds the sdist and the wheel, runs twine check, installs the wheel in a fresh venv and runs the
 #     Python client tests against it. The tests also keep svkt.__version__ equal to include/svkt/version.h.
-#   - pypi: uploads the two files with PyPI trusted publishing (OIDC, no stored token) and their attestations.
-#     The PyPI project "svkt" accepts uploads only from this file (pypi.yml) in StefanVK/svk_tracing running in
-#     the environment "pypi": renaming either one needs the same change in the project's publisher on pypi.org.
-#     The environment "pypi" (repository settings) requires the maintainer's approval, so a pushed tag alone
-#     publishes nothing.
-#   - github-release: a draft release for the tag with the two files attached and generated notes. GitHub adds
-#     the source archives itself (they are the C++ release); the maintainer edits the notes and publishes it.
+#   - binaries: binaries.yml builds svkt_viewer and svkt for Windows x64 and Linux x86_64 (an archive and a wheel
+#     of the PyPI project svkt-viewer each) and tests them.
+#   - pypi: once build and binaries passed, uploads the binary wheels (svkt-viewer) and then the Python client
+#     (svkt) with PyPI trusted publishing (OIDC, no stored token) and their attestations. Both PyPI projects
+#     accept uploads only from this file (pypi.yml) in StefanVK/svk_tracing running in the environment "pypi":
+#     renaming either one needs the same change in both projects' publishers on pypi.org. The environment
+#     "pypi" (repository settings) requires the maintainer's approval, so a pushed tag alone publishes nothing.
+#   - github-release: a draft release for the tag with generated notes and, attached, the Python client's two
+#     files, the binary archives and wheels, and SHA256SUMS.txt over all of them. GitHub adds the source
+#     archives itself (they are the C++ library's release); the maintainer edits the notes and publishes it.
 # A PyPI version can be uploaded only once, also after it is deleted: a failed upload is fixed with a new patch
-# version, not by moving the tag.
+# version, not by moving the tag. If the upload failed half-way (e.g. the publisher of svkt-viewer missing on
+# pypi.org), fix the cause and "Re-run failed jobs": files already on PyPI are skipped.
 #
 # Actions are pinned to full commit SHAs (the release tag in the comment beside each), as in ci.yml.
 name: Release
@@ -85,11 +89,19 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  binaries:
+    name: Binaries
+    uses: ./.github/workflows/binaries.yml
+    permissions:
+      contents: read
+
   pypi:
-    name: Publish to PyPI
-    needs: build
+    # One job, so one approval: svkt-viewer first (the newer, riskier upload; if it fails, svkt is not published
+    # either), then svkt. skip-existing: "Re-run failed jobs" after a failure half-way skips what is already up.
+    name: Publish to PyPI (svkt-viewer, svkt)
+    needs: [build, binaries]
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     environment:
       name: pypi
       url: https://pypi.org/project/svkt/
@@ -101,7 +113,31 @@ jobs:
           name: dist
           path: dist/
 
-      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: binaries-*
+          path: binaries/
+          merge-multiple: true
+
+      - name: Only the two binary wheels
+        # (The archives go to the GitHub release; PyPI takes only the wheels.)
+        run: |
+          mkdir viewer-dist
+          mv binaries/svkt_viewer-*-py3-none-win_amd64.whl binaries/svkt_viewer-*-py3-none-manylinux_2_28_x86_64.whl viewer-dist/
+          ls -l viewer-dist dist
+          if [ "$(find viewer-dist -type f | wc -l)" -ne 2 ]; then echo "::error::expected two svkt-viewer wheels"; exit 1; fi
+
+      - name: Upload svkt-viewer
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: viewer-dist/
+          skip-existing: true
+
+      - name: Upload svkt
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist/
+          skip-existing: true
 
   github-release:
     name: Draft GitHub release
@@ -115,6 +151,18 @@ jobs:
         with:
           name: dist
           path: dist/
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: binaries-*
+          path: dist/
+          merge-multiple: true
+
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum -- * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: Create the draft release
         env:

@@ -295,6 +295,17 @@ here and keeps its number, and its closing note goes into the HISTORY change log
     2026-12-01: creating a fiber on a full table p99 100 ns, on a nearly full one 3.1-4.1 us,
     Windows, perf case "fiber table claim ... full table is O(1)"). ((d), the Python replace rule,
     fixed 2026-12-01, HISTORY.) Next: measure (c) on an idle machine.
+33. **Prebuilt viewer and CLI (2026-11-30, HISTORY).** `binaries.yml` builds and tests
+    `svkt_viewer` and `svkt` for Windows x64 and Linux x86_64 (archives, wheels of the PyPI
+    project `svkt-viewer`), `pypi.yml` publishes them with the next tag. Verified locally, not
+    yet on hosted runners. ((a), `svkt-viewer` as a pending publisher on pypi.org, done
+    2026-12-01.) Left: (b) a hosted run of "Binaries" (the pull request or by hand) before
+    tagging; (c) not done: code signing (SmartScreen warns
+    on a downloaded `.exe`; SignPath Foundation or Azure Artifact Signing), a winget manifest,
+    Linux aarch64 (`ubuntu-24.04-arm` with `manylinux_2_28_aarch64`), an installer with a
+    `.svkt` file association; (d) not checked: Windows 10 and 11 before 24H2, where the viewer
+    frees the console it was started with (with Windows Terminal as the default terminal the tab
+    may stay open), and a TestPyPI upload. Next: (b), then the next tag.
 
 ## 2. Open decisions
 
@@ -413,6 +424,10 @@ full text of each as of 2026-11-23 is in HISTORY 3.
     thread is inside it can hang in the child on the system-info mutex / register them when the
     system-info state is created (needs one registration shared with `init()`: registering twice
     would lock `init_mutex` twice in the prepare handler).
+44. **`svkt-viewer` holds the viewer and the CLI** (item 33; `pip install svkt-viewer` also puts
+    `svkt` on `PATH`) / the CLI in a PyPI project of its own (a second trusted publisher). The
+    Python client `svkt` defines no `svkt` command, so the two do not collide; a future one must
+    not either.
 
 Decided, nothing left open: 9 (network exposure: loopback default, multicast opt-out since
 2026-11-29 and only where the server listens, ssh tunnels),
