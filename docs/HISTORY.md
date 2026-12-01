@@ -12,7 +12,8 @@ decisions (2026-11-23) / 4 baselines up to 2026-11-23 / 5 hosted CI timing histo
 ## 1. Review rounds
 
 SVKT was written with heavy use of an AI coding assistant, under the maintainer's direction and
-review. How it was checked (what is still open: [STATUS.md](STATUS.md), "State" and item 1):
+review. How it was checked (what is still open: [STATUS.md](STATUS.md), "State"; open item 1, the
+verification leftovers, was closed on 2026-12-01):
 
 * six review rounds (table below); in the last one (58 findings) the fixes were re-reviewed
   adversarially by separate reviewers and fixed again, followed by the pre-release review;
@@ -570,6 +571,19 @@ pre-release review (section 1). Each fix commit was built and tested on Windows 
 (some also had WSL compile checks, named in their entries), none in Docker and none with the perf gates: the three
 Linux compilers, g++ 13 Debug, ASan + UBSan and the perf gates on the merged tree are the verification of the final
 tree (STATUS "State").
+
+### 2026-12-01: Linux contention soak; STATUS 1 (concurrency verification leftovers) closed
+
+- The 30-minute soak (`driver.py`, CPUs 0-3 + 4 busy-loop hogs) on Linux for the first time (WSL2 Ubuntu 22.04,
+  g++ 12, Release), judged by the FIFO validator: no `PROBLEM:`, 37 captures and saves valid, drops 0. Numbers in
+  STATUS "State" and `tests/soak/README.md`. Compared with Windows the same day: more app calls > 1 ms (49 vs 1),
+  all with an involuntary context switch and ~10 us on the CPU, 6 of them in the uninstrumented baseline calls,
+  none with a chunk switch: the Linux scheduler under the hogs, not svkt; the longest chunk switch was 4.0 ms
+  (Windows 945 us; the switch path's own wall time, preemption included).
+- STATUS 1 closed: everything it listed has run on the 2026-12-01 tree (TSan with `svkt_stress`, the Windows soak
+  judged by the FIFO validator, the Linux soak; the adversarial reads were done before, HISTORY 1).
+- `soak_app.cpp`: the cycle calibration variable is Windows-only (g++ 12 warned `-Wunused-variable` on Linux; the
+  soak is not in the Docker CI build).
 
 ### 2026-12-01: verification of the tree after the 2026-12-01 fixes
 

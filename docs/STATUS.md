@@ -61,7 +61,10 @@ here and keeps its number, and its closing note goes into the HISTORY change log
   tree, judged by the FIFO validator: 1975 s, no `PROBLEM:`, 39 captures and saves all valid
   (unexplained flows 0), drops 0, self-recycles 29, max chunk switch 945 us, one app call > 1 ms
   (1.9 ms wall, 5 us on the CPU: preempted, not svkt), handles 112-114 and RSS 114-237 MB after
-  warm-up.
+  warm-up. The same soak on Linux (WSL, g++ 12, CPUs 0-3 + 4 hogs): 1839 s, no `PROBLEM:`, 37
+  captures and saves valid, drops 0, self-recycles 26, max chunk switch 4.0 ms; 49 app calls
+  > 1 ms, all preempted (involuntary switch, ~10 us on the CPU; 6 of them outside svkt), none
+  with a chunk switch; fds 11-13, RSS ~300 MB after warm-up (412 MB during a capture).
 
 * Checks of the 2026-11-29 tree (c21c663, branch `oss-prep`, verified): Windows MSVC 19.52 full
   build warning-clean outside `_deps`, ctest 33/33 and perf gates 5/5 (serial; the machine had the
@@ -77,19 +80,13 @@ here and keeps its number, and its closing note goes into the HISTORY change log
   4/4, tier tests 20x, `svkt_stress --hook` 10 runs 0 holes.
 * Earlier: TSan full ctest and 300 s `svkt_stress` on 5f9f44c, 0 warnings (WSL, 2026-11-23);
   30-minute Windows contention soak on 4dfaeed, drops 0, no stall attributed to svkt (its flows
-  were judged by a validator rule replaced since, item 1); ASan + UBSan (g++ 13, RelWithDebInfo)
+  were judged by a validator rule replaced since; rerun 2026-12-01 above); ASan + UBSan (g++ 13, RelWithDebInfo)
   on 9848553, the tree before the review fixes (2026-11-29): no sanitizer report, 30 of 31 tests
   passed, the failure a wall-time hang guard (scaled for sanitizer builds since).
-* Closed items (notes in HISTORY): 2, 6, 11, 13, 15, 16, 18, 20, 21, 22, 28. Done decisions: 21, 34.
+* Closed items (notes in HISTORY): 1, 2, 6, 11, 13, 15, 16, 18, 20, 21, 22, 28. Done decisions: 21, 34.
 
 ## 1. Open items
 
-1. **Concurrency verification leftovers.** Not done: a contention soak on Linux. Done: round-6
-   adversarial read of the chunk pool, recording path and attach / exit; 2026-11-24 adversarial
-   review of `streamer.cpp` (defects fixed, HISTORY) and of the fiber-metadata code (no defect;
-   two notes in item 7); on the 2026-12-01 tree (which has the 2026-11-24 streamer and snapshot
-   changes and the seq floor) TSan with `svkt_stress` and the 30-minute Windows soak judged by
-   the FIFO validator (State).
 3. **Burst-after-idle self-recycles (R5-HP-2 residual).** Writers never wake the polled service, so
    the first poll can come up to 16 ms after a burst starts. After > 10 s of low rate the headroom
    target is 0 and the free stack sits at the reserve (16 chunks): bursts above about 1 chunk/ms

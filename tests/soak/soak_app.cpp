@@ -116,7 +116,9 @@ struct Span {
         return {wall + o.wall, cpu + o.cpu, nv + o.nv, niv + o.niv, sw || o.sw, on && o.on};
     }
 };
-double g_ns_per_cycle = 0.0;
+#ifdef _WIN32
+double g_ns_per_cycle = 0.0;  // QueryThreadCycleTime calibration
+#endif
 inline uint8_t* slot_data() {
     svkt::detail::ThreadSlot* t = svkt::detail::current_slot();
     return t ? t->data : nullptr;

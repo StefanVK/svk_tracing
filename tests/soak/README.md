@@ -85,13 +85,17 @@ directory: it writes `<prefix>.truth`, `<prefix>.saves`, `<prefix>_s1.svkt`) the
   by the FIFO validator: 1975 s, 14 captures, 39 files valid, unexplained flows 0; drops 0,
   self-recycles 29, max chunk switch 945 us; 1 outlier > 1 ms among the timed app calls (1.9 ms
   wall, 5 us CPU: off-CPU, not svkt); handles 112-114, 26 threads; RSS 114-237 MB after warm-up.
+* 2026-12-01, the same on Linux (WSL2 Ubuntu 22.04, g++ 12, `taskset -c 0-3` + 4 hogs): 1839 s, 37
+  files valid, unexplained flows 0; drops 0, self-recycles 26, max chunk switch 4.0 ms; 49 outliers
+  > 1 ms, all `preempted(niv)` (~10 us CPU; 6 in the uninstrumented baseline calls), none with a
+  chunk switch; fds 11-13, 26 threads; RSS ~300 MB after warm-up, 412 MB at most (a capture).
 
 * 2026-11-23, `driver.py --minutes 30` on 4dfaeed (Windows, CPUs 0-3 + 4 hogs, machine otherwise
   idle): 1838 s, 11 captures; drops 0, self-recycles 29, max chunk switch 366 us; 11 outliers
   > 1 ms among the timed app calls (frame max 18.1 ms), all off-CPU preemption, none attributed
   to svkt; handles 113-114, 26 threads; RSS 102 MB -> 196-220 MB once the pool had filled
   (~10 min), flat after that. Its flows were judged by a validator rule replaced since (f1e5a41,
-  FIFO frontiers): STATUS item 1.
+  FIFO frontiers); the 2026-12-01 run above is judged by that.
 * 2026-11-23, `fm_soak` 60 s, same setup: 2917 fibers/s, named 99.981% (worst file 99.95%),
   mismatched 0, TrackEnd for 100% of 555834 dead fibers, `fiber_meta_lost` 0, dropped 0.
 
