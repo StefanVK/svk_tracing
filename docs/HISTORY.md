@@ -572,6 +572,16 @@ pre-release review (section 1). Each fix commit was built and tested on Windows 
 Linux compilers, g++ 13 Debug, ASan + UBSan and the perf gates on the merged tree are the verification of the final
 tree (STATUS "State").
 
+### 2026-12-01: g++ 13 run of the final tree; doc leftovers of the loopback announcement change
+
+- The Docker g++ 13 run of the final tree (ba9f98d), which the memory reaper had stopped, ran alone: warning-clean,
+  cppcheck 0 findings, ctest 34/34 with `bench_report_tests` (its first run on Linux), Python 166, `CI OK`. The
+  clang 18 run listed for the final tree had 33 tests: it was a tree without the bench test. Also on that tree
+  (Windows): Python 166 tests and the 5 `bench_report.py` tests.
+- Doc leftovers of "no announcement for a producer on another loopback address": the comment of
+  `registry_for_bind` (`src/client/discovery.hpp`) and DESIGN.md's server paragraph still said such a producer is
+  found by multicast / announces on loopback. No code change.
+
 ### 2026-12-01: tests of `bench/bench_report.py` (STATUS 9 (e))
 
 - `bench/test_bench_report.py` (stdlib `unittest`, Python >= 3.8; ctest entry `bench_report_tests` when the build

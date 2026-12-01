@@ -37,7 +37,8 @@ void set_discovery_overrides(const std::string& registry_dir, bool multicast_loo
 uint32_t announce_interface_for_bind(const std::string& bind_address) noexcept;
 // Whether a server bound to bind_address gets a registry file (PROTOCOL 7.2): consumers connect to
 // 127.0.0.1:port for it, so only for 0.0.0.0 and 127.0.0.1 itself. A server bound to one interface's
-// address (or another loopback address) does not listen there: it is found by multicast only.
+// address does not listen there and is found by multicast only; one bound to another loopback address is not
+// discovered at all (multicast_for_bind).
 bool registry_for_bind(const std::string& bind_address) noexcept;
 // Whether a server bound to bind_address may announce itself by multicast (PROTOCOL 7.1): not for a
 // loopback address other than 127.0.0.1, whose announcement goes out on loopback, where consumers

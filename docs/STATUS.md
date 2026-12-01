@@ -46,7 +46,9 @@ here and keeps its number, and its closing note goes into the HISTORY change log
 
 * Checks of the 2026-12-01 tree (branch `loose-ends`, verified). Final tree: Windows MSVC 19.52
   full build warning-clean outside `_deps`, ctest 34/34 plus the new `bench_report_tests`; Docker
-  clang 18 alone: warning-clean, clang-tidy 0 findings, ctest 33/33, Python 166. On dad8aac (before
+  g++ 13 alone (ba9f98d): warning-clean, cppcheck 0 findings, ctest 34/34 (`bench_report_tests`
+  included), Python 166; Docker clang 18 alone, on the tree before the bench test: warning-clean,
+  clang-tidy 0 findings, ctest 33/33, Python 166. On dad8aac (before
   the reader-file / viewer-text fix and the bench test): perf gates 5/5 on Windows (serial, quiet
   machine; fiber table claim on a full table p99 100 ns, item 32 (c)); MSVC 19.38 (VS 2022)
   warning-clean, ctest 34/34; Python 166 tests with 3.11 and 3.8 (Windows); Docker g++ 13 with
@@ -55,10 +57,9 @@ here and keeps its number, and its closing note goes into the HISTORY change log
   Python gap fix: g++ 15; before dad8aac: ASan + UBSan with g++ 13 (no sanitizer report); each
   warning-clean, ctest 33/33, Python 166. The server and bind tests shuffled with 3 seeds. g++ 13
   Debug failed one hang guard (5.5 s of 5 s, under load; the guards are scaled since, dad8aac).
-  **Not run** (stopped by Claude Code's memory reaper at ~4 GB free: three builds at once, later
-  Docker Desktop's image scanner after an image rebuild): the g++ 13 Debug rerun with the scaled
-  guards, a Windows Debug build and ctest (STATUS 17 / 31 (d)), a g++ 13 run of the final tree
-  (cppcheck of the last C++ fix, `bench_report_tests` on Linux). TSan (WSL, g++ 12,
+  **Not run** (stopped by Claude Code's memory reaper at ~4 GB free, three builds at once): the
+  g++ 13 Debug rerun with the scaled guards, a Windows Debug build and ctest (STATUS 17 / 31
+  (d)). TSan (WSL, g++ 12,
   RelWithDebInfo) on dad8aac: ctest 31/31 and 300 s `svkt_stress` on 4 CPUs, 0 TSan warnings, 0
   holes. On dad8aac, the 30-minute Windows contention soak (CPUs 0-3 + 4 hogs, the machine
   otherwise idle), judged by the FIFO validator: 1975 s, no `PROBLEM:`, 39 captures and saves all valid

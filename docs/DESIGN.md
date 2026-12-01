@@ -844,9 +844,10 @@ exports so they never stall streaming.
   `port = 0` → ephemeral for tests; an empty `bind_address` is refused, not taken as
   every interface), registry file (only when it listens on 0.0.0.0 or 127.0.0.1, where
   consumers of the file connect) and, unless `discovery_multicast` is turned off,
-  multicast announcements every 1 s on the interfaces it listens on (a loopback bind
-  announces on loopback only) (PROTOCOL §7), keeps the free-chunk reserve filled
-  (background demotion), records clock samples.
+  multicast announcements every 1 s on the interfaces it listens on (a 127.0.0.1 bind
+  announces on loopback only, another loopback address such as 127.0.0.2 not at all)
+  (PROTOCOL §7), keeps the free-chunk reserve filled (background demotion), records clock
+  samples.
 * Network exposure: the stream has no authentication and no encryption, and a peer
   that can connect gets the whole retained history, holds a consumer slot and
   makes the server thread copy the pool for its handshake. The defaults therefore
