@@ -13,7 +13,7 @@ Run: $ARGUMENTS (default: `tsan tests`). Sanitizer builds run only in WSL2 Ubunt
 - `-DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_FLAGS="-fsanitize=thread -g" -DCMAKE_C_FLAGS="-fsanitize=thread -g"`
 - `TSAN_OPTIONS="halt_on_error=0 second_deadlock_stack=1 history_size=4 report_signal_unsafe=0"`
 - If every TSan binary dies at start with `FATAL: ThreadSanitizer: unexpected memory mapping` (WSL kernel with `vm.mmap_rnd_bits=32`, seen 2026-11-20), start them with `setarch x86_64 -R <binary>` (for ctest: `setarch x86_64 -R ctest ...`); no system setting needs to change.
-- Expect exactly 12 `-Wtsan` compile notes (the existing `atomic_thread_fence` seqlock pattern); more is new.
+- Expect 13 `-Wtsan` compile notes (2026-12-01; 12 before), all while compiling `src/client/core.cpp`: the existing `atomic_thread_fence` seqlock pattern, one note per inlined call site of its helpers, so the count moves when core.cpp's callers change. A note from any other file is new.
 
 ## ASan + UBSan
 

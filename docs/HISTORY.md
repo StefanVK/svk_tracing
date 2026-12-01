@@ -571,6 +571,18 @@ pre-release review (section 1). Each fix commit was built and tested on Windows 
 Linux compilers, g++ 13 Debug, ASan + UBSan and the perf gates on the merged tree are the verification of the final
 tree (STATUS "State").
 
+### 2026-12-01: verification of the tree after the 2026-12-01 fixes
+
+- Results in STATUS "State" ("Checks of the 2026-12-01 tree"): Windows MSVC 19.52 and 19.38, the perf gates on
+  Windows and Linux (first runs with `SVKT_PERF_GATES=1` of the gates added 2026-11-29), four Linux compilers,
+  ASan + UBSan, TSan with `svkt_stress`, the 30-minute Windows soak judged by the FIFO validator (STATUS 1).
+- Hosted CI: all 13 jobs green on 86a50fe and e0b4d8d (STATUS 17: the jobs added 2026-11-29 ran there for the
+  first time; cold 14 min, warm 5 min).
+- Claude Code's memory reaper stopped three jobs running at once (the g++ 13 Debug rerun, a final clang 18 run, a
+  Windows Debug build and its ctest) at ~4 GB free RAM; they were not restarted.
+- The sanitize skill's expected count of `-Wtsan` notes is 13 now (one more inlined call site of the seqlock
+  helpers in `core.cpp`; the fences themselves are unchanged since 2026-11-15).
+
 ### 2026-12-01: MSVC 19.38 builds again; reader hang guards scaled for Debug builds
 
 - The first VS 2022 (MSVC 19.38) build since 2026-11-24 failed: `range_statistics` names a `constexpr` local of

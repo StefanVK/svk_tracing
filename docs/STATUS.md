@@ -1,4 +1,4 @@
-# SVKT status (updated 2026-11-29)
+# SVKT status (updated 2026-12-01)
 
 Current state, known open items and open decisions. Version 0.1.0: the source API may still change
 between 0.x versions (see the decisions below). History (change log, review rounds, old baselines,
@@ -21,25 +21,47 @@ here and keeps its number, and its closing note goes into the HISTORY change log
   20 closed), `<svkt/version.h>` and a forward-compatible C `svkt_stats`, zone macros that reject an
   unbraced `if`, load-sensitive tests made deterministic or moved behind the perf gate, CLI output
   without control bytes, doctest pinned by hash, the build leaving an embedding project's settings
-  alone, and new CI jobs. Hosted CI last ran on 5f9f44c (2026-11-22): green; the new CI jobs have
-  not run on hosted runners yet.
+  alone, and new CI jobs. Hosted CI, all 13 jobs (the new ones included), green on 86a50fe
+  (2026-11-29, cold caches: 14 min) and e0b4d8d (2026-11-30: 5 min).
+* 2026-12-01 (HISTORY 6): a test race and loose ends fixed (STATUS 26 (c), 28, 29 (a), 30 (d), 32
+  (d)), MSVC 19.38 builds again, Debug hang guards scaled. Checks of that tree under "Checks of the
+  2026-12-01 tree" below.
 * Each change of 2026-11-28 / 29, the review fixes included, was built and tested on Windows (MSVC
   19.52, Release) on its own; what each one did not run is listed in its HISTORY entry.
 * The C++ tests use plain GoogleTest 1.18.0 since 2026-11-29 (doctest before) and no longer depend
   on their order (HISTORY 6, "tests: GoogleTest instead of doctest" and "tests independent of their
   order"). Verified on the final tree: Windows MSVC 19.52 warning-clean, ctest 33/33, perf gates 5/5,
   every binary shuffled with 3 seeds; Docker g++ 13, g++ 14, clang 18 warning-clean, ctest 32/32
-  (clang 18: one failure of `Server.MaxConsumersStreamAtOnce...` under three parallel runs, 5/5 solo).
-  **Not run** with it: MSVC 19.38, Debug, ASan + UBSan, `svkt_stress`, hosted CI.
+  (clang 18: one failure of `Server.MaxConsumersStreamAtOnce...` under three parallel runs, a race
+  in the test, fixed 2026-12-01). Debug, ASan + UBSan, MSVC 19.38 and hosted CI: 2026-12-01 below.
 * g++ 15 is a test environment since 2026-11-29 (15.2 from the `ubuntu-toolchain-r/test` PPA;
   HISTORY 6, "g++ 15 in the test environments"). Verified on that tree: the rebuilt Docker image
   with g++ 13, g++ 14, g++ 15 and clang 18 side by side, each warning-clean, ctest 32/32, Python
   165, `CI OK`. In the image all four now run with the PPA's shared libstdc++ (a GCC 16 snapshot)
-  and clang 18 builds against libstdc++ 15. **Not run:** the hosted g++ 15 job (needs a push),
-  g++ 15 in Debug or with ASan + UBSan, the perf gates.
+  and clang 18 builds against libstdc++ 15. The hosted g++ 15 job is green since 2026-11-29.
+  **Not run:** g++ 15 in Debug or with ASan + UBSan, the perf gates.
 * clang-tidy since 2026-11-29 (`.clang-tidy`: defect checks only, `tools/clang_tidy.py`; HISTORY 6,
   "clang-tidy"): 0 findings with clang-tidy 18 (CI) and 22 (Visual Studio 2026). CI checks only the
   Linux side; code under `#ifdef _WIN32` is not covered.
+
+* Checks of the 2026-12-01 tree (branch `loose-ends`, verified): Windows MSVC 19.52 full build
+  warning-clean outside `_deps`, ctest 34/34 (next to Docker runs), perf gates 5/5 (serial, quiet
+  machine; fiber table claim on a full table p99 100 ns, item 32 (c)), the server and bind tests
+  shuffled with 3 seeds; MSVC 19.38 (VS 2022) warning-clean, ctest 34/34; Python 166 tests with
+  3.11 and 3.8 (Windows); Docker g++ 13 with `PERF=1` on the final tree alone: warning-clean, ctest
+  33/33, perf gates 5/5, Python 166, `svkt_bench` static zone 20.4 ns. On earlier states of the
+  branch, each warning-clean with ctest 33/33 and Python 166: g++ 14 and clang 18 (before the
+  reader range fix), g++ 15 (before the Python gap fix), ASan + UBSan with g++ 13 (no sanitizer
+  report; before the MSVC 19.38 / hang guard commit). g++ 13 Debug failed one hang guard there
+  (5.5 s of 5 s, under load; the guards are scaled since); its rerun on the final tree, a final
+  clang 18 run and a Windows Debug build were stopped by Claude Code's memory reaper (three
+  builds at once, ~4 GB free) and are **not run**. TSan (WSL, g++ 12, RelWithDebInfo) on the
+  final tree: ctest 31/31 and 300 s `svkt_stress` on 4 CPUs, 0 TSan warnings, 0 holes. The
+  30-minute Windows contention soak (CPUs 0-3 + 4 hogs, the machine otherwise idle) on the final
+  tree, judged by the FIFO validator: 1975 s, no `PROBLEM:`, 39 captures and saves all valid
+  (unexplained flows 0), drops 0, self-recycles 29, max chunk switch 945 us, one app call > 1 ms
+  (1.9 ms wall, 5 us on the CPU: preempted, not svkt), handles 112-114 and RSS 114-237 MB after
+  warm-up.
 
 * Checks of the 2026-11-29 tree (c21c663, branch `oss-prep`, verified): Windows MSVC 19.52 full
   build warning-clean outside `_deps`, ctest 33/33 and perf gates 5/5 (serial; the machine had the
@@ -47,8 +69,7 @@ here and keeps its number, and its closing note goes into the HISTORY change log
   32/32; g++ 13 Debug (`BUILD_TYPE=Debug`) warning-clean, ctest 32/32; ASan + UBSan with g++ 13
   (`SANITIZE=asan-ubsan`) ctest 32/32 with no sanitizer report; Python 165 tests in each Linux run
   (3.12), 162 on Windows with 3.11 and 3.8 before the last two Python commits. The test-only Python
-  change after the first Linux runs was rerun in the g++ 14, Debug and ASan runs. **Not run:** TSan,
-  the soak (item 1), `svkt_stress`, hosted CI (needs a push), MSVC 19.38, the perf gates on Linux.
+  change after the first Linux runs was rerun in the g++ 14, Debug and ASan runs.
 
 * Last complete check before that, the 2026-11-24 tree (6b7d910 plus the review corrections,
   HISTORY): Windows MSVC full build, changed sources warning-clean, ctest 30/30; Docker g++ 13,
@@ -63,12 +84,12 @@ here and keeps its number, and its closing note goes into the HISTORY change log
 
 ## 1. Open items
 
-1. **Concurrency verification leftovers.** Not done: a contention soak on Linux, a rerun of the
-   30-minute Windows soak judged by the FIFO validator (f1e5a41; the 2026-11-23 run was judged by
-   the lax rule it replaced), and TSan / the soak on the 2026-11-24 streamer and snapshot changes
-   and on the seq floor (item 26; ASan + UBSan ran on them, State). Done: round-6 adversarial read of the chunk pool,
-   recording path and attach / exit; 2026-11-24 adversarial review of `streamer.cpp` (defects fixed, HISTORY) and of the
-   fiber-metadata code (no defect; two notes in item 7); TSan and the Windows soak above.
+1. **Concurrency verification leftovers.** Not done: a contention soak on Linux. Done: round-6
+   adversarial read of the chunk pool, recording path and attach / exit; 2026-11-24 adversarial
+   review of `streamer.cpp` (defects fixed, HISTORY) and of the fiber-metadata code (no defect;
+   two notes in item 7); on the 2026-12-01 tree (which has the 2026-11-24 streamer and snapshot
+   changes and the seq floor) TSan with `svkt_stress` and the 30-minute Windows soak judged by
+   the FIFO validator (State).
 3. **Burst-after-idle self-recycles (R5-HP-2 residual).** Writers never wake the polled service, so
    the first poll can come up to 16 ms after a burst starts. After > 10 s of low rate the headroom
    target is 0 and the free stack sits at the reserve (16 chunks): bursts above about 1 chunk/ms
@@ -149,18 +170,16 @@ here and keeps its number, and its closing note goes into the HISTORY change log
     discarded. Plan (all in `src/reader`): `ConnectionStatus::stream_level`, a level on
     `Stream::live_spans_`, `on_tier_coverage` keeps pieces inside a filtered span with
     `min_level = min(piece.min_level, L)`; test with a manual source. Decision 20.
-17. **CI coverage gaps.** Added 2026-11-29 and not yet run on hosted runners: a Linux g++ 13 Debug
-    job, Python 3.8 next to 3.12 on Linux and Windows, a "Source checks" job (public headers are
-    ASCII), every action pinned to a commit SHA, a cppcheck job (its first run builds cppcheck,
-    estimated 5-6 min on 2 cores, then cached). `docker/ci.sh` gained `BUILD_TYPE` (e.g. `Debug`)
+17. **CI coverage gaps.** The jobs added 2026-11-29 (a Linux g++ 13 Debug job, Python 3.8 next
+    to 3.12 on Linux and Windows, "Source checks", actions pinned by SHA, cppcheck) are green on
+    hosted runners since 2026-11-29: cold caches 14 min in all (Windows the longest; cppcheck 3.5
+    min with its build, Debug 6.5 min), warm 5 min. `docker/ci.sh` gained `BUILD_TYPE` (e.g. `Debug`)
     and `SANITIZE=asan-ubsan`. The sanitizer mode ran with g++ 13 (State; its libstdc++
     `-Warray-bounds` false positives are not fatal there, the plain builds stay the warning check),
-    not with clang 18 (the image may lack the ASan runtime); the Debug mode runs first in the
-    verification of the final tree. Linux-only tests added 2026-11-29 (fork with a churning
-    system-info lock, `capture` stopped by SIGTERM / SIGHUP, `convert` under `ulimit -f`, a FIFO
-    in the registry, `FD_CLOEXEC` of a save file) run in the Docker and hosted
-    Linux jobs only. Unknown: whether 1 GB of ccache and the 45-minute limit suffice for the
-    Debug job.
+    not with clang 18 (the image may lack the ASan runtime). Linux-only tests added 2026-11-29
+    (fork with a churning system-info lock, `capture` stopped by SIGTERM / SIGHUP, `convert`
+    under `ulimit -f`, a FIFO in the registry, `FD_CLOEXEC` of a save file) run in the Docker and
+    hosted Linux jobs only.
     Still not in CI: clang with libc++, clang 14/15, g++ 11/12 (the macro header was checked by hand
     with those), sanitizer builds, a Windows Debug build (MSVC `/RTC`, iterator debugging) or an
     MSVC `/Od` compile of the coroutine sources, `viewer_selftest` on the hosted Windows runner (no
@@ -176,9 +195,9 @@ here and keeps its number, and its closing note goes into the HISTORY change log
     3 / 4). Load-sensitive tests (2026-11-29, HISTORY): the headless viewer tests now lay out and
     re-pack every frame; the reader connection test's rtt and time checks and the metrics test's
     `sys.cpu %` are perf gates, and the metrics sample-count gates are enforced for the first time
-    (`svkt_client_metrics_tests_perf`, new `reader_tests_perf`). None of these gates has run with
-    `SVKT_PERF_GATES=1` yet, and the changed tests have not run on Linux under load (where most of
-    the failures were seen). Seen once under parallel load, not repeated: one
+    (`svkt_client_metrics_tests_perf`, new `reader_tests_perf`). With `SVKT_PERF_GATES=1` they
+    passed on 2026-12-01 (Windows and Docker g++ 13, each alone on a quiet machine); the changed
+    tests ran in parallel Docker runs without a failure. Seen once under parallel load, not repeated: one
     `svkt_client_pool_tests` run in 38, one `svkt_viewer_tests` run in 16 (probably the layout rate
     limits fixed above; not shown).
 23. **Viewer at a 10 GB budget: what is left after sliced eviction (2026-11-25, HISTORY).**
@@ -233,8 +252,9 @@ here and keeps its number, and its closing note goes into the HISTORY change log
     (c) Python, checked 2026-12-01: no such gap (its live queues are filled under the lock that
     fills the tiers, and a lost record is counted when it is lost); a gap that starts before any
     of a thread's records was streamed live is sent with `t_from` 0 ("unknown", PROTOCOL 4), where
-    C++ sends the history start. (d) Not run on it: the Linux compilers, TSan, `ctest -L perf`; the
-    `ThreadSlot` layout (the floor next to `chunk`) was not re-measured.
+    C++ sends the history start. (d) The Linux compilers, TSan and the perf gates ran on it
+    (2026-11-29 / 12-01, State); the `ThreadSlot` layout (the floor next to `chunk`) was not
+    re-measured.
 27. **Fiber packing delay in a live session.** A fiber whose track record arrives before its zones
     stays out of its group's rows for up to 500 ms: `pack_fibers` takes new data of known fibers in
     at most twice per second, and the count signature counts empty fibers, so the first data does
@@ -270,10 +290,11 @@ here and keeps its number, and its closing note goes into the HISTORY change log
     snapshot reads its discard range can credit a small `TierCoverage` over-claim to the exited
     thread (re-reading the slot's track after the loads not done; the harmful torn read is
     fixed); (b) `fopen_utf8` (client) and `open_file_utf8` (reader) still open inheritable files
-    for callers other than the save and registry files; (c) not measured: the side-pool claim on
-    a full fiber table (perf case "fiber table claim ... full table is O(1)", `fm_cost`) and the
-    identity check of `svkt_leave` per suspension. ((d), the Python replace rule, fixed 2026-12-01,
-    HISTORY.) Next: (c) with `ctest -L perf` on an idle machine.
+    for callers other than the save and registry files; (c) not measured: the identity check of
+    `svkt_leave` per suspension (the side-pool claim on a full fiber table was measured on
+    2026-12-01: creating a fiber on a full table p99 100 ns, on a nearly full one 3.1-4.1 us,
+    Windows, perf case "fiber table claim ... full table is O(1)"). ((d), the Python replace rule,
+    fixed 2026-12-01, HISTORY.) Next: measure (c) on an idle machine.
 
 ## 2. Open decisions
 

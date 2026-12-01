@@ -81,6 +81,11 @@ directory: it writes `<prefix>.truth`, `<prefix>.saves`, `<prefix>_s1.svkt`) the
 
 ## Baselines (12-thread desktop; details in the change log of docs/HISTORY.md)
 
+* 2026-12-01, `driver.py --minutes 30` (Windows, CPUs 0-3 + 4 hogs, machine otherwise idle), judged
+  by the FIFO validator: 1975 s, 14 captures, 39 files valid, unexplained flows 0; drops 0,
+  self-recycles 29, max chunk switch 945 us; 1 outlier > 1 ms among the timed app calls (1.9 ms
+  wall, 5 us CPU: off-CPU, not svkt); handles 112-114, 26 threads; RSS 114-237 MB after warm-up.
+
 * 2026-11-23, `driver.py --minutes 30` on 4dfaeed (Windows, CPUs 0-3 + 4 hogs, machine otherwise
   idle): 1838 s, 11 captures; drops 0, self-recycles 29, max chunk switch 366 us; 11 outliers
   > 1 ms among the timed app calls (frame max 18.1 ms), all off-CPU preemption, none attributed
