@@ -41,6 +41,18 @@ inline constexpr bool kSanitized = false;
 inline constexpr bool kSanitized = false;
 #endif
 
+// An unoptimized build (g++ / clang -O0, MSVC Debug): several times slower, so wall-time hang guards that separate
+// fixed code from a quadratic one scale their limits (as for sanitizer builds).
+#if defined(__OPTIMIZE__)
+inline constexpr bool kUnoptimized = false;
+#elif defined(__GNUC__) || defined(__clang__)
+inline constexpr bool kUnoptimized = true;
+#elif defined(_DEBUG)
+inline constexpr bool kUnoptimized = true;
+#else
+inline constexpr bool kUnoptimized = false;
+#endif
+
 inline bool perf_gates() {
     static const bool on = !kSanitized && env_long("SVKT_PERF_GATES") != 0;
     return on;

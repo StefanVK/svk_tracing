@@ -634,15 +634,23 @@ inline void arg(Sink& s, uint32_t lim, std::string_view key, const T& v) noexcep
 template <class T>
 SVKT_INL_FN_ std::string_view lit_view(const T& a) noexcept {
     constexpr size_t n = lit_len<T>();
-    if (n == 0 || a[n - 1] != '\0') return std::string_view(a, n);
-    return std::string_view(a);
+    if constexpr (n == 0) {  // (if constexpr: MSVC 19.38 warns C4127 on a constant condition)
+        return std::string_view(a, n);
+    } else {
+        if (a[n - 1] != '\0') return std::string_view(a, n);
+        return std::string_view(a);
+    }
 }
 template <class T>
 SVKT_INL_FN_ size_t lit_size(const T& a) noexcept {
     constexpr size_t n = lit_len<T>();
-    if (n == 0 || a[n - 1] != '\0') [[likely]]
+    if constexpr (n == 0) {
         return n;
-    return std::char_traits<char>::length(a);
+    } else {
+        if (a[n - 1] != '\0') [[likely]]
+            return n;
+        return std::char_traits<char>::length(a);
+    }
 }
 // Writes a literal's bytes as a constant-size copy of the whole array (inside the room reserved for it: the
 // compiler need not see the text to emit plain stores), then advances by its real length `l` (<= the size).

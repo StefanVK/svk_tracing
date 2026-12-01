@@ -711,7 +711,7 @@ std::vector<NameStats> TraceModel::range_statistics(int64_t t0, int64_t t1, cons
     // Accumulators by the zone's raw name reference: z.name if set, else its source location (1 << 32 | loc) or,
     // for a fiber slice, its fiber track (2 << 32 | loc). The texts are resolved once per key afterwards: per zone
     // only a multiply and (usually) one probe of an open-addressing table, at most half full, of indices into accs.
-    constexpr uint64_t kEmptyKey = ~0ull;
+    static constexpr uint64_t kEmptyKey = ~0ull;  // (static: MSVC 19.38 refuses a plain local in Slot's initializer)
     struct Slot {
         uint64_t key = kEmptyKey;
         uint32_t acc = 0;

@@ -571,6 +571,22 @@ pre-release review (section 1). Each fix commit was built and tested on Windows 
 Linux compilers, g++ 13 Debug, ASan + UBSan and the perf gates on the merged tree are the verification of the final
 tree (STATUS "State").
 
+### 2026-12-01: MSVC 19.38 builds again; reader hang guards scaled for Debug builds
+
+- The first VS 2022 (MSVC 19.38) build since 2026-11-24 failed: `range_statistics` names a `constexpr` local of
+  the function in a local class's default member initializer (`kEmptyKey`), which 19.38 refuses (19.52 accepts
+  it); it is `static constexpr` now. It also warned C4127 (constant condition) in the public header `svkt.hpp`
+  (`lit_view` / `lit_size` with a literal of length 0), which an application building with `/W4` on VS 2022
+  would see: `if constexpr` now. No change in behaviour or generated code.
+- The Docker g++ 13 Debug run (next to an ASan run and the VS 2022 build) failed the hang guard of
+  `Hardening.HellosOfEverNewInstancesCannotCreateUnboundedStreamsInOneSource` (5.5 s against 5 s; 0.67 s in
+  Release on Windows; the quadratic code it guards against took ~20 s). The same guards missed under load in
+  optimized builds before (2026-11-29). `test_hardening.cpp` now measures its guards scaled to an optimized build
+  (wall time / 4 in unoptimized or sanitizer builds, `svkt_test::kUnoptimized` next to `kSanitized` in
+  `tests/client/perf_gate.hpp`); the Release limits are unchanged.
+- Verified: MSVC 19.38 (VS 2022) Release build warning-clean outside `_deps`, ctest 34/34; MSVC 19.52 rebuilt
+  warning-clean; `Hardening.*` 23/23 with both.
+
 ### 2026-12-01: reader range queries at the timeline ends (`Stream::local_range`, STATUS 30 (d))
 
 - The severity queries were fixed on 2026-11-29 for streams mapped beyond an end of the timeline (all their items

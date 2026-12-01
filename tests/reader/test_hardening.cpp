@@ -2,6 +2,7 @@
 // out-of-order paths, memory amplification, saturating time arithmetic and duplicate detection rules.
 #include "builder.hpp"
 #include "temp_path.hpp"
+#include "../client/perf_gate.hpp"  // svkt_test::kUnoptimized, kSanitized
 
 #include <gtest/gtest.h>
 #include <svkt/reader/clock.hpp>
@@ -28,8 +29,12 @@ namespace {
 
 constexpr uint64_t kReal = 1700000000000000000ull;
 
+// Seconds since t0 as an optimized build would take them: the hang guards below separate the fixed code (well
+// below their limits in Release: 0.67 s of 5 s, Windows) from the quadratic code they guard against (several
+// times above). An unoptimized or sanitizer build runs several times slower (g++ 13 Debug under load: 5.5 s).
 double seconds_since(std::chrono::steady_clock::time_point t0) {
-    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    constexpr double kSlowdown = svkt_test::kUnoptimized || svkt_test::kSanitized ? 4.0 : 1.0;
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() / kSlowdown;
 }
 
 Builder preamble(uint64_t instance = 1) {
