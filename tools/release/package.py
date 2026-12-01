@@ -14,7 +14,8 @@ DIR holds the built svkt_viewer and svkt (.exe on Windows). Written into --out:
         svkt_viewer-<version>.data/scripts/   the two binaries: pip installs them as they are into the
                                        environment's script directory (Scripts on Windows, bin on Linux)
         svkt_viewer-<version>.dist-info/      METADATA (README_binaries.md as the description), WHEEL,
-                                       RECORD, licenses/
+                                       entry_points.txt (pip generates the launcher command svkt-viewer,
+                                       the project's name, which runs svkt_viewer), RECORD, licenses/
 
 The version is CMakeLists.txt's project(VERSION); both binaries must print it for --version, so this runs on
 the platform the binaries are for. File times in both packages are SOURCE_DATE_EPOCH when it is set (the
@@ -52,6 +53,9 @@ PLATFORMS = {
     "manylinux_2_28_x86_64": ("linux-x86_64", "tar.gz"),
     "linux_x86_64": ("linux-x86_64", "tar.gz"),  # a local build outside the manylinux container (PyPI refuses it)
 }
+# People type the project's name: pip makes it a command (a small launcher that starts Python, which starts the
+# viewer: python -m svkt_viewer). The binaries keep their own names.
+ENTRY_POINTS = "[console_scripts]\nsvkt-viewer = svkt_viewer.__main__:main\n"
 LICENSE_FILES = ("LICENSE", "THIRD_PARTY_NOTICES.md")
 SUMMARY = "SVKT trace viewer (svkt_viewer) and command-line tool (svkt), prebuilt for Windows and Linux"
 # The wheel contains SVKT (MIT), Dear ImGui (MIT), GLFW (zlib) and the Roboto font (Apache-2.0).
@@ -185,6 +189,7 @@ def wheel_entries(version, platform, binaries, readme):
     e.add(f"{info_dir}/METADATA", metadata(version, readme))
     wheel = f"Wheel-Version: 1.0\nGenerator: svkt tools/release/package.py\nRoot-Is-Purelib: false\nTag: py3-none-{platform}\n"
     e.add(f"{info_dir}/WHEEL", wheel.encode("ascii"))
+    e.add(f"{info_dir}/entry_points.txt", ENTRY_POINTS.encode("ascii"))
     for name in LICENSE_FILES:
         e.add(f"{info_dir}/licenses/{name}", read_bytes(os.path.join(ROOT, name)))
     record = [record_line(arcname, data) for arcname, data, _ in e.items] + [f"{info_dir}/RECORD,,"]

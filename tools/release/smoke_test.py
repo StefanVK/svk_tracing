@@ -5,7 +5,7 @@
 
 Unpacks the archive (svkt-<version>-<os>.zip / .tar.gz) and runs its two binaries; installs the svkt-viewer
 wheel into a new virtual environment and runs the binaries from the environment's script directory, through
-`python -m svkt_viewer` and through svkt_viewer.executable(). Checks the versions against CMakeLists.txt.
+`python -m svkt_viewer`, the launcher svkt-viewer and svkt_viewer.executable(). Checks the versions against CMakeLists.txt.
 --selftest also runs the viewer's self test (svkt_viewer --selftest: needs a display with OpenGL, e.g. under
 xvfb-run). Without it the viewer only prints its version: the Windows runners have no OpenGL.
 The release workflow (.github/workflows/binaries.yml) runs this on Windows and on stock Ubuntu runners.
@@ -93,6 +93,9 @@ def main():
         check_binaries(scripts, version, work, False)
         if run([python, "-m", "svkt_viewer", "--version"]) != f"svkt_viewer {version}":
             sys.exit("python -m svkt_viewer: wrong version")
+        # The launcher pip generated from entry_points.txt (the project's name as a command).
+        if run([os.path.join(scripts, "svkt-viewer" + EXE), "--version"]) != f"svkt_viewer {version}":
+            sys.exit("svkt-viewer (launcher): wrong version")
         got = run([python, "-c", "import svkt_viewer as v; print(v.__version__)"])
         if got != version:
             sys.exit(f"svkt_viewer.__version__ is {got!r}, expected {version!r}")

@@ -51,7 +51,9 @@ Windows x64 and Linux x86_64 (0.1.0 has none: build it, [Build](#build)):
 
 * `pip install svkt-viewer` ([PyPI](https://pypi.org/project/svkt-viewer/)) puts both
   executables into the environment's script directory (`Scripts` on Windows, `bin` on Linux), so
-  they run by name in an activated environment or with that directory on `PATH`. Without it on
+  they run by name in an activated environment or with that directory on `PATH`; from 0.1.2 on
+  the package's name `svkt-viewer` is a command too (a launcher that starts `svkt_viewer`
+  through Python, a moment slower to start). Without it on
   `PATH`: `python -m svkt_viewer [options]`, and `svkt_viewer.executable("svkt")` is the CLI's
   path from Python. One wheel per platform serves every Python from 3.8 on (it contains no
   compiled Python code, only that lookup); the tracing client for Python programs is the
