@@ -59,7 +59,7 @@ here and keeps its number, and its closing note goes into the HISTORY change log
   were judged by a validator rule replaced since, item 1); ASan + UBSan (g++ 13, RelWithDebInfo)
   on 9848553, the tree before the review fixes (2026-11-29): no sanitizer report, 30 of 31 tests
   passed, the failure a wall-time hang guard (scaled for sanitizer builds since).
-* Closed items (notes in HISTORY): 2, 6, 11, 13, 15, 16, 18, 20, 21, 22. Done decisions: 21, 34.
+* Closed items (notes in HISTORY): 2, 6, 11, 13, 15, 16, 18, 20, 21, 22, 28. Done decisions: 21, 34.
 
 ## 1. Open items
 
@@ -238,13 +238,6 @@ here and keeps its number, and its closing note goes into the HISTORY change log
     at most twice per second, and the count signature counts empty fibers, so the first data does
     not count as a new fiber. Seen while fixing the headless tests (2026-11-29); the tests now force
     the re-pack. Keep as designed / count a fiber's first data as a count change.
-28. **Standalone soak / stress builds.** Since the build leaves an embedding project's output
-    directories alone (2026-11-29), a standalone `cmake -S tests/soak` (which adds the repo as a
-    subproject) puts the `svkt` CLI under `build/soak/svkt/tools/cli/<cfg>/`, not
-    `build/soak/bin/<cfg>/`. The in-tree soak build that `tests/soak/README.md` describes is
-    unchanged. Neither standalone harness was built after the change (nor after the perf gate
-    macros moved to `tests/client/perf_gate.hpp`, nor after the switch to GoogleTest). Next: build both; set `CMAKE_RUNTIME_OUTPUT_DIRECTORY`
-    in `tests/soak/CMakeLists.txt` before `add_subdirectory`, or document the path.
 29. **Discovery limits (pre-release review, 2026-11-29, HISTORY).** (a) A producer bound to one
     interface's address writes no registry file and is found by multicast only; one bound to
     another loopback address (127.0.0.2, Python `::1`) writes no registry file (it was listed and

@@ -533,6 +533,12 @@ TEST(Server, MaxConsumersStreamAtOnceOneMoreGetsBusyTheOneSilentTheLongestIsRepl
         },
         2000));
     for (Consumer* c : others) EXPECT_FALSE(c->closed());
+    // ServerDetails is published at the end of the server pass that replaced cs[1], which can be after cs[1]
+    // saw its connection close (failed three times under load reading 3 consumers here).
+    for (int i = 0; i < 200 && (sd::server_details().consumers != kSlots ||
+                                sd::server_details().connections_replaced != replaced0 + 1);
+         ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
     EXPECT_EQ(sd::server_details().connections_replaced, replaced0 + 1);
     EXPECT_EQ(sd::server_details().consumers, kSlots);
 

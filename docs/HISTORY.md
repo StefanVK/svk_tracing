@@ -571,6 +571,22 @@ pre-release review (section 1). Each fix commit was built and tested on Windows 
 Linux compilers, g++ 13 Debug, ASan + UBSan and the perf gates on the merged tree are the verification of the final
 tree (STATUS "State").
 
+### 2026-12-01: server test waits for the published consumer count; standalone soak / stress builds
+
+- `Server.MaxConsumersStreamAtOnceOneMoreGetsBusyTheOneSilentTheLongestIsReplaced` read
+  `server_details().consumers` once, right after the replaced consumer saw its connection close. The server
+  counts a replacement at once but publishes the consumer count at the end of its pass (`Server::publish`), so
+  under load the test could read 3 instead of 4 (three failures on 2026-11-29: clang 18 twice, g++ 13 once, all
+  in parallel Docker runs; every solo run passed). The test now waits up to 2 s for both values. Test only; the
+  library was correct.
+- STATUS 28 closed: the standalone harness builds (`cmake -S tests/soak`, `cmake -S tests/stress`, which add the
+  repo as a subproject) set the runtime / library / archive output directories before `add_subdirectory`, which
+  the repo's build sets only as the top-level project since 2026-11-29: the `svkt` CLI is in `bin/<cfg>/` next to
+  the soak harnesses again, as `tests/soak/README.md` says.
+- Verified (Windows, MSVC 19.52, Release): both standalone builds warning-clean (their first build since the
+  GoogleTest switch and the move of the perf gate macros); `svkt_client_server_tests` and `svkt_client_bind_tests`
+  through ctest with `GTEST_SHUFFLE=1` and seeds 11, 222 and 3333.
+
 ### 2026-11-30: README viewer image, generated and reproducible
 
 - Asked by the maintainer: a viewer image in the README, generated, without making clones much bigger. An earlier
