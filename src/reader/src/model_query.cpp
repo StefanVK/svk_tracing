@@ -237,12 +237,43 @@ std::vector<uint64_t> TraceModel::zone_flows(const ZoneRef& r) const {
     return ids;
 }
 
+// to_timeline is monotone but saturates, and to_local does not invert it there: with an extreme offset a stream's
+// items all sit at INT64_MIN or INT64_MAX on the timeline, and to_local(INT64_MAX) lies before them. So a bound that
+// to_local does not give exactly is searched for (64 steps of to_timeline).
+bool Stream::local_range(int64_t t0, int64_t t1, int64_t& l0, int64_t& l1) const {
+    if (t0 > t1) return false;
+    auto unbias = [](uint64_t u) { return static_cast<int64_t>(u ^ (1ull << 63)); };  // 0 -> INT64_MIN
+    // The first local time whose timeline time is >= t; false when there is none.
+    auto first_at_least = [&](int64_t t, int64_t& out) {
+        const int64_t guess = to_local(t);
+        if (to_timeline(guess) >= t && (guess == kTimeMin || to_timeline(guess - 1) < t)) {
+            out = guess;
+            return true;
+        }
+        if (to_timeline(kTimeMax) < t) return false;
+        uint64_t lo = 0, hi = ~0ull;
+        while (lo < hi) {
+            const uint64_t mid = lo + (hi - lo) / 2;
+            if (to_timeline(unbias(mid)) >= t) hi = mid;
+            else lo = mid + 1;
+        }
+        out = unbias(lo);
+        return true;
+    };
+    if (!first_at_least(t0, l0)) return false;
+    int64_t after = 0;  // the first local time beyond t1
+    if (t1 == kTimeMax || !first_at_least(t1 + 1, after)) l1 = kTimeMax;
+    else if (after == kTimeMin) return false;
+    else l1 = after - 1;
+    return l0 <= l1;
+}
+
 std::vector<uint64_t> TraceModel::flows_in_range(int64_t t0, int64_t t1, const std::vector<uint32_t>& tracks) const {
     std::vector<uint64_t> ids;
     auto visit = [&](const Track& t) {
-        const Stream& s = *streams_[t.stream];
-        t.flow_index_.for_range(s.to_local(t0), s.to_local(t1),
-                                [&](const FlowIndexEntry& e) { ids.push_back(flows_[e.point].flow_id); });
+        int64_t l0 = 0, l1 = 0;
+        if (!streams_[t.stream]->local_range(t0, t1, l0, l1)) return;
+        t.flow_index_.for_range(l0, l1, [&](const FlowIndexEntry& e) { ids.push_back(flows_[e.point].flow_id); });
     };
     if (tracks.empty()) {
         for (const auto& tp : tracks_) visit(*tp);
@@ -337,47 +368,15 @@ bool item_before(const SeverityItem& a, const SeverityItem& b) {
     return a.index < b.index;
 }
 
-// The local times of `s` whose timeline time lies in [t0, t1], as [l0, l1]; false when there are none.
-// Stream::to_timeline is monotone but saturates, and to_local does not invert it there: with an extreme offset a
-// stream's items all sit at INT64_MIN or INT64_MAX on the timeline, and to_local(INT64_MAX) lies before them. So a
-// bound that to_local does not give exactly is searched for (64 steps of to_timeline).
-bool local_range(const Stream& s, int64_t t0, int64_t t1, int64_t& l0, int64_t& l1) {
-    if (t0 > t1) return false;
-    auto unbias = [](uint64_t u) { return static_cast<int64_t>(u ^ (1ull << 63)); };  // 0 -> INT64_MIN
-    // The first local time whose timeline time is >= t; false when there is none.
-    auto first_at_least = [&](int64_t t, int64_t& out) {
-        const int64_t guess = s.to_local(t);
-        if (s.to_timeline(guess) >= t && (guess == kTimeMin || s.to_timeline(guess - 1) < t)) {
-            out = guess;
-            return true;
-        }
-        if (s.to_timeline(kTimeMax) < t) return false;
-        uint64_t lo = 0, hi = ~0ull;
-        while (lo < hi) {
-            const uint64_t mid = lo + (hi - lo) / 2;
-            if (s.to_timeline(unbias(mid)) >= t) hi = mid;
-            else lo = mid + 1;
-        }
-        out = unbias(lo);
-        return true;
-    };
-    if (!first_at_least(t0, l0)) return false;
-    int64_t after = 0;  // the first local time beyond t1
-    if (t1 == kTimeMax || !first_at_least(t1 + 1, after)) l1 = kTimeMax;
-    else if (after == kTimeMin) return false;
-    else l1 = after - 1;
-    return l0 <= l1;
-}
-
 // The local time from which the strict searches (ZoneLane::find_severity, series_nearest) find the items of `s`
 // after (forward) / before timeline time t; false when no local time of `s` lies there (see local_range).
 bool search_from(const Stream& s, int64_t t, bool forward, int64_t& tl) {
     int64_t l0 = 0, l1 = 0;
     if (forward) {
-        if (t == kTimeMax || !local_range(s, t + 1, kTimeMax, l0, l1)) return false;
+        if (t == kTimeMax || !s.local_range(t + 1, kTimeMax, l0, l1)) return false;
         tl = l0 == kTimeMin ? kTimeMin : l0 - 1;
     } else {
-        if (t == kTimeMin || !local_range(s, kTimeMin, t - 1, l0, l1)) return false;
+        if (t == kTimeMin || !s.local_range(kTimeMin, t - 1, l0, l1)) return false;
         tl = l1 == kTimeMax ? kTimeMax : l1 + 1;
     }
     return true;
@@ -582,9 +581,8 @@ void TraceModel::for_each_severity_item(int64_t t0, int64_t t1, proto::Severity 
     };
     auto visit_track = [&](const Track& tr) {
         if (!counted(tr)) return;
-        const Stream& s = *streams_[tr.stream];
         int64_t l0 = 0, l1 = 0;
-        if (!local_range(s, t0, t1, l0, l1)) return;
+        if (!streams_[tr.stream]->local_range(t0, t1, l0, l1)) return;
         auto rows = [&](const std::vector<ZoneLane>& lanes, bool overflow) {
             for (size_t i = 0; i < lanes.size(); ++i) {
                 const ZoneLane& l = lanes[i];
@@ -630,7 +628,7 @@ void TraceModel::for_each_severity_item(int64_t t0, int64_t t1, proto::Severity 
             return only == kNone ? ti < tracks_.size() && counted(*tracks_[ti]) : ti == only;
         };
         int64_t l0 = 0, l1 = 0;
-        if (!local_range(s, t0, t1, l0, l1)) return;
+        if (!s.local_range(t0, t1, l0, l1)) return;
         series_range(s.messages_, l0, l1, want, [&](const LogMessage& x, uint64_t idx) {
             if (!ok(x.severity(), x.track)) return;
             SeverityItem it = make(ItemKind::Message, x.severity(), x.track, x.t);
@@ -739,8 +737,8 @@ std::vector<NameStats> TraceModel::range_statistics(int64_t t0, int64_t t1, cons
         return accs.back();
     };
     auto visit_track = [&](const Track& t) {
-        const Stream& s = *streams_[t.stream];
-        const int64_t l0 = s.to_local(t0), l1 = s.to_local(t1);
+        int64_t l0 = 0, l1 = 0;
+        if (!streams_[t.stream]->local_range(t0, t1, l0, l1)) return;
         auto visit_lane = [&](const ZoneLane& lane) {
             lane.for_each_visible(l0, l1, [&](const Zone& z) {
                 const bool fiber = (z.flags & zflags::FiberSlice) != 0;

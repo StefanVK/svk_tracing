@@ -419,6 +419,10 @@ public:
 
     int64_t to_timeline(int64_t local) const { return sat_add(sat_sub(local, alignment.offset_ns), user_offset_ns); }
     int64_t to_local(int64_t timeline) const { return sat_add(sat_sub(timeline, user_offset_ns), alignment.offset_ns); }
+    // The local times whose timeline time lies in [t0, t1], as [l0, l1]; false when there are none. Use it, not
+    // to_local of both bounds, for a range query: it is exact where to_timeline saturates (a stream with an extreme
+    // offset has all its items at INT64_MIN or INT64_MAX, and to_local(INT64_MAX) lies before them).
+    bool local_range(int64_t t0, int64_t t1, int64_t& l0, int64_t& l1) const;
     // Total offset added to local times: timeline = local + display_offset().
     int64_t display_offset() const { return sat_sub(user_offset_ns, alignment.offset_ns); }
     // Approximate wall clock (Unix-epoch ns) of a local time as this producer's own clock samples report it (the

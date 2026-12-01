@@ -446,6 +446,70 @@ TEST(Viewer, IncrementalStatisticsMatchTheModelsRangeStatistics) {
     }
 }
 
+// incremental statistics match range_statistics for streams saturated to the ends of the timeline
+TEST(Viewer, IncrementalStatisticsMatchRangeStatisticsForStreamsSaturatedToTheEndsOfTheTimeline) {
+    // A stream with an extreme offset has all its zones at INT64_MIN or INT64_MAX on the timeline: the job's scan
+    // and its clip convert the range with Stream::local_range, as range_statistics does.
+    namespace P = svkt::proto;
+    auto stream = [](uint64_t instance, const char* domain, const char* zone_name) {
+        svkt::test::Builder b;
+        b.hello(instance, 1.0, domain);
+        b.clock(1000, 1000, 1700000000000000000ull);
+        b.str(1, "z");
+        b.str(2, zone_name);
+        b.loc(1, 1);
+        b.track(100, P::TrackKind::Thread, "a", 1);
+        return b;
+    };
+    svkt::test::Builder b0 = stream(1, "ends-a", "top");
+    b0.zone_msg(100, 0, 1, 2, 10000, 20000);
+    b0.zone_msg(100, 0, 1, 2, 30000, 45000);
+    b0.stream_alignment(uint8_t(P::AlignMethod::Ping), kTimeMin, 0);  // the top end
+    svkt::test::Builder b1 = stream(2, "ends-b", "bottom");
+    b1.zone_msg(100, 0, 1, 2, 10000, 20000);
+    b1.stream_alignment(uint8_t(P::AlignMethod::Ping), kTimeMax, 0);
+    b1.time_offset(kTimeMin);  // the bottom end
+    svkt::test::Builder b2 = stream(3, "ends-c", "middle");
+    b2.zone_msg(100, 0, 1, 2, 10000, 20000);
+    b2.stream_alignment(uint8_t(P::AlignMethod::Ping), 0, 0);
+    std::vector<uint8_t> image = b0.file_image(0);
+    b1.append_to_file(image, 1);
+    b2.append_to_file(image, 2);
+    TraceModel m;
+    ASSERT_NE(m.add_file_image(image, "ends"), kNone);
+    m.ingest_all();
+    ASSERT_EQ(m.streams().size(), 3);
+    struct R {
+        int64_t a, b;
+        size_t names;
+    };
+    const R ranges[] = {
+        {kTimeMin, kTimeMax, 3}, {kTimeMax, kTimeMax, 1}, {kTimeMin, kTimeMin, 1}, {kTimeMin + 1, kTimeMax - 1, 1}};
+    for (const R& r : ranges) {
+        for (bool clip : {false, true}) {
+            SCOPED_TRACE(testing::Message() << r.a << ".." << r.b << (clip ? " clip" : ""));
+            StatsJob job;
+            StatsJob::Params p;
+            p.t0 = r.a;
+            p.t1 = r.b;
+            p.clip = clip;
+            job.start(m, p);
+            while (!job.advance(m, 0.0)) {
+            }
+            StatsOptions so;
+            so.clip = clip;
+            const auto ref = as_map(m.range_statistics(r.a, r.b, so));
+            EXPECT_EQ(ref.size(), r.names);
+            EXPECT_EQ(as_map(job.results()), ref);
+        }
+    }
+    StatsOptions so;
+    so.clip = true;
+    const auto top = as_map(m.range_statistics(kTimeMax, kTimeMax, so));
+    ASSERT_EQ(top.count("top"), 1);
+    EXPECT_EQ(top.at("top").second, 25000);  // local durations, whole
+}
+
 // duration histogram on a log axis: bins keep the counts, ticks are round
 TEST(Viewer, DurationHistogramOnALogAxisBinsKeepTheCountsTicksAreRound) {
     DurationHistogram h;

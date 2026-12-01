@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -608,6 +609,65 @@ TEST(Severity, ItemsSaturatedToTheEndsOfTheTimelineAreListedAndSteppedThrough) {
     EXPECT_FALSE(m.find_prev_severity(it).valid());
     EXPECT_EQ(m.find_next_severity(kTimeMin).t_timeline, all[1].t_timeline);  // (strictly after INT64_MIN)
     EXPECT_EQ(m.find_prev_severity(kTimeMax).t_timeline, all[1].t_timeline);
+}
+
+// range statistics and flows in range include streams saturated to the ends of the timeline
+TEST(Model, RangeStatisticsAndFlowsInRangeIncludeStreamsSaturatedToTheEndsOfTheTimeline) {
+    // The same three streams as above (top end, bottom end, no offset), each with its own zone name and one
+    // standalone flow point: range queries convert their range with Stream::local_range, not to_local of the bounds.
+    auto stream = [](uint64_t instance, const char* domain, const char* zone_name) {
+        Builder b;
+        b.hello(instance, 1.0, domain);
+        b.clock(1000, 1000, kReal + 1000);
+        b.str(1, "z");
+        b.str(2, zone_name);
+        b.loc(1, 1);
+        b.track(100, P::TrackKind::Thread, "a", 1);
+        b.begin_events(100);
+        b.flow(1, P::make_flow_id(instance, 1), 15000);
+        b.end_events();
+        return b;
+    };
+    Builder b0 = stream(1, "ends-a", "top");
+    b0.zone_msg(100, 0, 1, 2, 10000, 20000);
+    b0.zone_msg(100, 0, 1, 2, 30000, 40000);
+    b0.stream_alignment(uint8_t(P::AlignMethod::Ping), kTimeMin, 0);
+    Builder b1 = stream(2, "ends-b", "bottom");
+    b1.zone_msg(100, 0, 1, 2, 10000, 20000);
+    b1.stream_alignment(uint8_t(P::AlignMethod::Ping), kTimeMax, 0);
+    b1.time_offset(kTimeMin);
+    Builder b2 = stream(3, "ends-c", "middle");
+    b2.zone_msg(100, 0, 1, 2, 10000, 20000);
+    b2.stream_alignment(uint8_t(P::AlignMethod::Ping), 0, 0);
+    std::vector<uint8_t> image = b0.file_image(0);
+    b1.append_to_file(image, 1);
+    b2.append_to_file(image, 2);
+    TraceModel m;
+    ASSERT_NE(m.add_file_image(image, "ends"), kNone);
+    m.ingest_all();
+    ASSERT_EQ(m.streams().size(), 3);
+    auto counts = [&](int64_t t0, int64_t t1, const StatsOptions& opt = {}) {
+        std::map<std::string, uint64_t> out;
+        for (const NameStats& s : m.range_statistics(t0, t1, opt)) out[s.name] = s.count;
+        return out;
+    };
+    using Counts = std::map<std::string, uint64_t>;
+    EXPECT_EQ(counts(kTimeMin, kTimeMax), (Counts{{"top", 2}, {"bottom", 1}, {"middle", 1}}));
+    EXPECT_EQ(counts(kTimeMax, kTimeMax), (Counts{{"top", 2}}));
+    EXPECT_EQ(counts(kTimeMin, kTimeMin), (Counts{{"bottom", 1}}));
+    EXPECT_EQ(counts(kTimeMin + 1, kTimeMax - 1), (Counts{{"middle", 1}}));
+    StatsOptions contained;
+    contained.contained_only = true;
+    EXPECT_EQ(counts(kTimeMin, kTimeMax, contained), (Counts{{"top", 2}, {"bottom", 1}, {"middle", 1}}));
+    StatsOptions clip;
+    clip.clip = true;
+    const std::vector<NameStats> top = m.range_statistics(kTimeMax, kTimeMax, clip);
+    ASSERT_EQ(top.size(), 1);
+    EXPECT_EQ(top[0].total_ns, 20000);  // local durations, whole
+    EXPECT_EQ(m.flows_in_range(kTimeMin, kTimeMax).size(), 3);
+    EXPECT_EQ(m.flows_in_range(kTimeMax, kTimeMax), std::vector<uint64_t>{P::make_flow_id(1, 1)});
+    EXPECT_EQ(m.flows_in_range(kTimeMin, kTimeMin), std::vector<uint64_t>{P::make_flow_id(2, 1)});
+    EXPECT_EQ(m.flows_in_range(kTimeMin + 1, kTimeMax - 1), std::vector<uint64_t>{P::make_flow_id(3, 1)});
 }
 
 // severity: eviction takes evicted items off the counts

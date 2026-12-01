@@ -571,6 +571,25 @@ pre-release review (section 1). Each fix commit was built and tested on Windows 
 Linux compilers, g++ 13 Debug, ASan + UBSan and the perf gates on the merged tree are the verification of the final
 tree (STATUS "State").
 
+### 2026-12-01: reader range queries at the timeline ends (`Stream::local_range`, STATUS 30 (d))
+
+- The severity queries were fixed on 2026-11-29 for streams mapped beyond an end of the timeline (all their items
+  at INT64_MIN or INT64_MAX there; `to_local(INT64_MAX)` lies before them). The other range queries still
+  converted their range with `to_local` of both bounds: `flows_in_range` and `range_statistics` (also its
+  `contained_only` and `clip`) missed such streams' items, so did the viewer's Statistics job (its scan for a
+  partial range, and its clip gave those zones duration 0) and the CLI's `info --bench` window sweep (benchmark
+  output only). The exact conversion is now a public `Stream::local_range` (was a file-local function of the
+  severity code), used by all of them.
+- Found by a read of every range query in `src/reader` (no other one converts timeline ranges; the series
+  primitives take local times; `evict_horizon` needs only a lower bound, which `to_local` gives; the Chrome export
+  saturates explicitly).
+- Tests, each failing before the fix: reader `Model.RangeStatisticsAndFlowsInRangeIncludeStreamsSaturatedToTheEndsOfTheTimeline`
+  (the three-stream file of the severity test, with zone names and flow points: full range, either end alone, the
+  middle, `contained_only`, `clip`); viewer `Viewer.IncrementalStatisticsMatchRangeStatisticsForStreamsSaturatedToTheEndsOfTheTimeline`
+  (the Statistics job against `range_statistics` on that file, with and without clip).
+- Verified: Windows (MSVC 19.52) build warning-clean, ctest of the reader, viewer, CLI and integration tests; Docker
+  g++ 13 warning-clean, ctest 33/33.
+
 ### 2026-12-01: Python server: the replace rule after the consumers' reads; a gap reported with its TrackEnd
 
 - STATUS 32 (d), the C++ replace-rule defect of 2026-11-29, in the Python server: it applies the rule when a

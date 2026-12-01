@@ -570,8 +570,8 @@ void lod_bench(const TraceModel& m) {
             const int64_t b = sat_add(a, win);
             const int64_t ns_per_px = std::max<int64_t>(1, static_cast<int64_t>(double(win) / width_px));
             for (const auto& tp : m.tracks()) {
-                const Stream& s = m.stream(tp->stream);
-                const int64_t la = s.to_local(a), lb = s.to_local(b);
+                int64_t la = 0, lb = 0;
+                if (!m.stream(tp->stream).local_range(a, b, la, lb)) continue;
                 auto visit = [&](const ZoneLane& lane) {
                     lane.for_each_lod(la, lb, ns_per_px, [&](const LodItem& it) {
                         ++items;

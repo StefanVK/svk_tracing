@@ -80,6 +80,8 @@ bool StatsJob::advance(const TraceModel& m, double budget_ms) {
     WorkBudget budget(budget_ms);
     const bool fibers = params_.include_fiber_slices;
     const bool clip = params_.clip;
+    uint32_t clip_track = ~0u;  // the track l0 / l1 were computed for
+    int64_t l0 = 0, l1 = 0;
     auto add = [](Acc& a, int64_t d) {
         ++a.count;
         a.total = sat_add(a.total, d);
@@ -92,8 +94,13 @@ bool StatsJob::advance(const TraceModel& m, double budget_ms) {
         if (fiber && !fibers) return;
         int64_t d = z.duration();
         if (clip) {
-            const Stream& s = m.stream(m.track(ti).stream);
-            const int64_t l0 = s.to_local(params_.t0), l1 = s.to_local(params_.t1);
+            if (ti != clip_track) {  // (the scan visits only zones of streams with local times in the range)
+                clip_track = ti;
+                if (!m.stream(m.track(ti).stream).local_range(params_.t0, params_.t1, l0, l1)) {
+                    l0 = kTimeMax;  // (not reached) clipped to nothing
+                    l1 = kTimeMin;
+                }
+            }
             d = sat_sub(std::min(z.end, l1), std::max(z.begin, l0));
             if (d < 0) d = 0;
         }

@@ -259,9 +259,13 @@ bool ZoneScan::run(const reader::TraceModel& m, WorkBudget& budget, F&& visit) {
             continue;
         }
         const Track& t = m.track(ti);
-        const Stream& s = m.stream(t.stream);
-        const int64_t l0 = range_.t0 == kTimeMin ? kTimeMin : s.to_local(range_.t0);
-        const int64_t l1 = range_.t1 == kTimeMax ? kTimeMax : s.to_local(range_.t1);
+        int64_t l0 = 0, l1 = 0;
+        if (!m.stream(t.stream).local_range(range_.t0, range_.t1, l0, l1)) {  // nothing of this stream in the range
+            ++ti_;
+            li_ = 0;
+            lane_started_ = false;
+            continue;
+        }
         const size_t nl = t.lanes().size(), no = t.overflow_lanes().size();
         while (li_ < nl + no) {
             const ZoneLane& lane = li_ < nl ? t.lanes()[li_] : t.overflow_lanes()[li_ - nl];

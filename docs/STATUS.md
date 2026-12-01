@@ -255,9 +255,7 @@ here and keeps its number, and its closing note goes into the HISTORY change log
     run at one timestamp is kept twice; (b) `try_insert`'s overlap scan of an already overlapping
     row is O(window) for a direct caller (the model no longer reaches it); (c) out-of-order
     overflow inserts into a large block cost a block move each (time-sliced, total work
-    unchanged); (d) not checked: whether `range_statistics` and the zone / instant range walks
-    miss items of a stream mapped beyond a timeline end, as the severity queries did
-    (`local_range` could be reused); (e) `svkt convert x.svkt -o x.svkt` of a file with a corrupt
+    unchanged); ((d), range queries at the timeline ends, fixed 2026-12-01, HISTORY); (e) `svkt convert x.svkt -o x.svkt` of a file with a corrupt
     frame replaces it with the part before the corruption and exits 0: refusing that needs a
     load-error kind that tells a truncated tail (a legitimate re-save) from corruption. Next: (e).
 31. **Viewer residuals (pre-release review, HISTORY).** (a) A file whose name holds an unpaired
