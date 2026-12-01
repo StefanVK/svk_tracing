@@ -29,7 +29,17 @@ int seek64(std::FILE* f, int64_t off, int whence) {
 }
 }  // namespace
 
-std::FILE* open_file_utf8(const std::string& path, const char* mode) {
+std::FILE* open_file_utf8(const std::string& path, const char* mode_in) {
+    // Never inherited by a child process (Windows 'N', POSIX 'e' = O_CLOEXEC): the viewer and the CLI start ssh and
+    // other programs while files are open, and an inherited Windows handle keeps the file locked after it is closed.
+#ifdef _WIN32
+    constexpr char kNoInherit = 'N';
+#else
+    constexpr char kNoInherit = 'e';
+#endif
+    std::string m(mode_in);
+    if (m.find(kNoInherit) == std::string::npos) m += kNoInherit;
+    const char* mode = m.c_str();
 #ifdef _WIN32
     auto widen = [](const std::string& s) {
         std::wstring w;

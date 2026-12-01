@@ -14,6 +14,13 @@
 #include <map>
 #include <sstream>
 
+#ifdef _WIN32
+#include <windows.h>
+#include <io.h>
+#else
+#include <fcntl.h>
+#endif
+
 using namespace svkt::reader;
 using svkt::test::Builder;
 using svkt::test::TestArg;
@@ -526,4 +533,29 @@ TEST(Export, ChromeExportNumbersDoNotDependOnTheCLocaleOfTheEmbeddingProcess) {
     EXPECT_TRUE(j.parse());
     EXPECT_NE(json.find(":1.5}"), std::string::npos);  // counter value
     EXPECT_NE(json.find(":0.25"), std::string::npos);  // F64 arg
+}
+
+// files the reader opens are never inherited by a child process
+TEST(Export, FilesTheReaderOpensAreNeverInheritedByAChildProcess) {
+    // open_file_utf8 serves the file reader and writer, the Chrome export, the CLI and the viewer, which start ssh and
+    // other programs while files are open: every mode gets the no-inherit flag (also when it already has it).
+    const svkt::test::TempPath tmp_path("test_reader_noinherit.bin");
+#ifdef _WIN32
+    const char* modes[] = {"wb", "rb", "ab", "wbN"};
+#else
+    const char* modes[] = {"wb", "rb", "ab", "wbe"};
+#endif
+    for (const char* mode : modes) {
+        SCOPED_TRACE(mode);
+        std::FILE* f = open_file_utf8(tmp_path.str(), mode);
+        ASSERT_NE(f, nullptr);
+#ifdef _WIN32
+        DWORD flags = 0;
+        EXPECT_TRUE(GetHandleInformation(reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(f))), &flags));
+        EXPECT_EQ(flags & HANDLE_FLAG_INHERIT, 0u);
+#else
+        EXPECT_NE(::fcntl(fileno(f), F_GETFD) & FD_CLOEXEC, 0);
+#endif
+        std::fclose(f);
+    }
 }

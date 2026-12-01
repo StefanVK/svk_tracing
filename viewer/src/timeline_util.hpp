@@ -164,14 +164,19 @@ inline void text_colored_tip(const ImVec4& col, const char* tip, const char* fmt
     va_end(args);
 }
 
-// The part of s before its first control character (C0 or DEL): names come from producers and files, and a newline
-// in one would draw the rest of it as further lines over the rows below (ImGui breaks lines at '\n'). For text drawn
-// into a single line of the timeline; tooltips and panels keep the whole text. (A byte below 0x20 or 0x7F is never
-// part of a UTF-8 multi-byte character, so the prefix stays valid UTF-8.)
+// The part of s before its first control character (C0, DEL or a UTF-8 encoded C1 control U+0080..U+009F, as the
+// CLI's output treats them): names come from producers and files, and a newline in one would draw the rest of it as
+// further lines over the rows below (ImGui breaks lines at '\n'). For text drawn into a single line of the timeline;
+// tooltips and panels keep the whole text. (A byte below 0x20 or 0x7F is never part of a UTF-8 multi-byte character,
+// and a C1 control starts at its lead byte 0xC2, so the prefix stays valid UTF-8.)
 inline std::string_view one_line(std::string_view s) {
     for (size_t i = 0; i < s.size(); ++i) {
         const unsigned char c = static_cast<unsigned char>(s[i]);
         if (c < 0x20 || c == 0x7F) return s.substr(0, i);
+        if (c == 0xC2 && i + 1 < s.size()) {
+            const unsigned char d = static_cast<unsigned char>(s[i + 1]);
+            if (d >= 0x80 && d <= 0x9F) return s.substr(0, i);
+        }
     }
     return s;
 }

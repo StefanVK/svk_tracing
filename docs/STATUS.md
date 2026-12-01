@@ -279,15 +279,14 @@ here and keeps its number, and its closing note goes into the HISTORY change log
     surrogate (Windows) is listed but cannot be opened or saved under that name:
     `FileDialog::paths()` and the reader's open functions take UTF-8 (`std::filesystem::path`
     through them is an API change); (b) Statistics and Find counts can differ when Statistics is
-    limited to a range or a process; (c) one-line timeline text stops at C0 controls and DEL
-    only, UTF-8 C1 controls are drawn; (d) the `std::clamp` fix of the ruler and histogram labels
+    limited to a range or a process; ((c), C1 controls in one-line text, fixed 2026-12-01); (d)
+    the `std::clamp` fix of the ruler and histogram labels
     has run in Release only, which cannot detect the old bug (a Debug or `_GLIBCXX_ASSERTIONS`
     build can).
 32. **Client residuals (pre-release review, HISTORY).** (a) A thread slot reused while the
     snapshot reads its discard range can credit a small `TierCoverage` over-claim to the exited
     thread (re-reading the slot's track after the loads not done; the harmful torn read is
-    fixed); (b) `fopen_utf8` (client) and `open_file_utf8` (reader) still open inheritable files
-    for callers other than the save and registry files; (c) not measured: the identity check of
+    fixed); ((b), inheritable files, fixed 2026-12-01); (c) not measured: the identity check of
     `svkt_leave` per suspension (the side-pool claim on a full fiber table was measured on
     2026-12-01: creating a fiber on a full table p99 100 ns, on a nearly full one 3.1-4.1 us,
     Windows, perf case "fiber table claim ... full table is O(1)"). ((d), the Python replace rule,

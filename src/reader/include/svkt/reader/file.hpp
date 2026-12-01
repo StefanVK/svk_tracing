@@ -93,7 +93,8 @@ private:
     std::string error_;
 };
 
-// Opens a file in binary mode with UTF-8 path support on Windows.
+// Opens a file in binary mode with UTF-8 path support on Windows. The file is never inherited by a child process
+// (the mode gets 'N' on Windows, 'e' / O_CLOEXEC on POSIX, unless it has it).
 std::FILE* open_file_utf8(const std::string& path, const char* mode);
 
 }  // namespace svkt::reader

@@ -572,6 +572,23 @@ pre-release review (section 1). Each fix commit was built and tested on Windows 
 Linux compilers, g++ 13 Debug, ASan + UBSan and the perf gates on the merged tree are the verification of the final
 tree (STATUS "State").
 
+### 2026-12-01: reader files never inherited; C1 controls end one-line viewer text
+
+- STATUS 32 (b): `open_file_utf8` (reader) opened files inheritable for every caller: the file reader and writer
+  (also the viewer's saves), the Chrome export, the CLI's capture / convert files and the viewer's PNG writer. The
+  viewer starts ssh and the CLI child programs while such files are open; an inherited Windows handle keeps a file
+  locked after the reader closed it. The helper now adds 'N' (Windows) / 'e' (O_CLOEXEC) to every mode that lacks
+  it. The client's `fopen_utf8` needed no change: its only caller, the save, passes those flags already. Test
+  `Export.FilesTheReaderOpensAreNeverInheritedByAChildProcess` (the handle's / descriptor's flag for "wb", "rb",
+  "ab" and a mode that has the flag already).
+- STATUS 31 (c): the viewer's `one_line` (single-line timeline text) stopped at C0 controls and DEL; it now also
+  stops at UTF-8 encoded C1 controls (U+0080..U+009F), which the CLI already prints as '?'. Cases added to the
+  `one_line` test (NEL, CSI, U+00A0 kept, a lone lead byte at the end kept).
+- Also run on that tree (Windows, quiet machine): `svkt_stress --seconds=10 --hook` 10 runs, 0 with holes (STATUS
+  10); `fm_soak` 60 s on CPUs 0-3: 3146 fibers/s, named 99.991% (worst file 99.97%), mismatched 0, TrackEnd for
+  100% of 540785 dead fibers, `fiber_meta_lost` 0, dropped 0.
+- Verified: Windows (MSVC 19.52) build warning-clean, ctest 34/34.
+
 ### 2026-12-01: Linux contention soak; STATUS 1 (concurrency verification leftovers) closed
 
 - The 30-minute soak (`driver.py`, CPUs 0-3 + 4 busy-loop hogs) on Linux for the first time (WSL2 Ubuntu 22.04,

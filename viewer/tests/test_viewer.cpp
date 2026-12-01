@@ -1096,6 +1096,12 @@ TEST(Viewer, OneLineSingleLineTextStopsAtTheFirstControlCharacter) {
     EXPECT_EQ(one_line("del\x7f!"), "del");
     EXPECT_EQ(one_line("\nfirst"), "");
     EXPECT_EQ(one_line("caf\xc3\xa9 \xe2\x86\x92 ok"), "caf\xc3\xa9 \xe2\x86\x92 ok");  // UTF-8 passes unchanged
+    EXPECT_EQ(one_line("nel\xc2\x85rest"), "nel");                                      // C1 controls: U+0085 (NEL)
+    EXPECT_EQ(one_line("csi\xc2\x9b"
+                       "31m"),
+              "csi");                                             // U+009B (CSI)
+    EXPECT_EQ(one_line("nbsp\xc2\xa0\xc2\x80"), "nbsp\xc2\xa0");  // U+00A0 is text, U+0080 not
+    EXPECT_EQ(one_line("end\xc2"), "end\xc2");  // a lone lead byte at the end is not a control (drawn as invalid)
     EXPECT_EQ(one_line(""), "");
 }
 
