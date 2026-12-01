@@ -7,7 +7,7 @@ executable() finds them also when it is not on PATH:
     import subprocess, svkt_viewer
     subprocess.run([svkt_viewer.executable("svkt"), "info", "run.svkt"])
 
-`python -m svkt_viewer [options]` runs the viewer. The tracing client for Python programs is the separate
+`python -m svkt_viewer [options]` and the command `svkt-viewer` (the project's name) run the viewer too. The tracing client for Python programs is the separate
 package svkt (pip install svkt).
 """
 

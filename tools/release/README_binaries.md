@@ -5,10 +5,13 @@ Prebuilt binaries of the [SVKT](https://github.com/StefanVK/svk_tracing) trace v
 C++ and Python applications; these two programs show and record what it traces: live from
 running processes, from saved `.svkt` files, and from other machines through an SSH tunnel.
 
+![The viewer: three processes on one timeline; a selected zone with its tooltip, its arguments and the zones connected to it](https://raw.githubusercontent.com/StefanVK/svk_tracing/v@VERSION@/docs/images/viewer.png)
+
 ## Install
 
 * **pip**: `pip install svkt-viewer` puts `svkt_viewer` and `svkt` into the environment's script
-  directory (`Scripts` on Windows, `bin` on Linux). Without that directory on `PATH`:
+  directory (`Scripts` on Windows, `bin` on Linux), and the command `svkt-viewer`, which starts
+  `svkt_viewer`. Without that directory on `PATH`:
   `python -m svkt_viewer`, and from Python `svkt_viewer.executable("svkt")` gives the CLI's path.
 * **Archive**: `svkt-@VERSION@-windows-x64.zip` or `svkt-@VERSION@-linux-x86_64.tar.gz` from
   the [GitHub release](https://github.com/StefanVK/svk_tracing/releases/tag/v@VERSION@). Unpack

@@ -572,6 +572,24 @@ pre-release review (section 1). Each fix commit was built and tested on Windows 
 Linux compilers, g++ 13 Debug, ASan + UBSan and the perf gates on the merged tree are the verification of the final
 tree (STATUS "State").
 
+### 2026-12-01: `svkt-viewer` command; the viewer image on the PyPI pages
+
+- After installing 0.1.1 the maintainer typed the package's name, `svkt-viewer`, and got "not recognized": the
+  executable is `svkt_viewer`. The wheel now has an `entry_points.txt` (`svkt-viewer = svkt_viewer.__main__:main`):
+  pip generates a launcher command of that name, which runs the viewer through `python -m svkt_viewer`'s code
+  (Windows: a child process; Linux: `execv`). The binaries keep their names (renaming them would break existing
+  use); the launcher costs a Python start. `tools/release/smoke_test.py` runs it.
+- `tools/release/README_binaries.md` (the `svkt-viewer` page and the archive's README) and `python/README.md` (the
+  `svkt` page) show `docs/images/viewer.png`. PyPI resolves no relative image paths: absolute
+  `raw.githubusercontent.com` URLs (served as `image/png`), the binaries' pinned to the release tag through
+  `@VERSION@`, `svkt`'s to `master` like that README's other links. A page of a released version cannot change:
+  the image shows from the next release on.
+- CHANGELOG: an `## Unreleased` section collects the lines for the next release (CONTRIBUTING "Releasing").
+- Verified: the 0.1.1 binaries installed from PyPI packaged with this `package.py` (Windows), `smoke_test.py`
+  passed including `svkt-viewer.exe --version`; both image URLs give 200 `image/png`; `twine check --strict` passed
+  for the `svkt-viewer` wheel and `svkt`'s wheel and sdist, and `readme_renderer` (PyPI's renderer) puts the `<img>`
+  into both descriptions. **Not run:** the Linux packaging (the "Binaries" run of the pull request covers it).
+
 ### 2026-12-01: version 0.1.1 (first release with binaries; STATUS item 33)
 
 - Version 0.1.1 in `CMakeLists.txt`, `include/svkt/version.h`, `python/pyproject.toml`, `python/svkt/_core.py` and
