@@ -621,7 +621,9 @@ tree (STATUS "State").
 - Hosted CI: all 13 jobs green on 86a50fe and e0b4d8d (STATUS 17: the jobs added 2026-11-29 ran there for the
   first time; cold 14 min, warm 5 min).
 - Claude Code's memory reaper stopped three jobs running at once (the g++ 13 Debug rerun, a final clang 18 run, a
-  Windows Debug build and its ctest) at ~4 GB free RAM; they were not restarted.
+  Windows Debug build and its ctest) at ~4 GB free RAM; they were not restarted. Later a single g++ 13 run of the
+  final tree was stopped too (Docker Desktop's image scanner took 4 GB after the image rebuild); the final tree ran
+  on Windows (MSVC 19.52) and in a clang 18 run (STATUS "State").
 - The sanitize skill's expected count of `-Wtsan` notes is 13 now (one more inlined call site of the seqlock
   helpers in `core.cpp`; the fences themselves are unchanged since 2026-11-15).
 

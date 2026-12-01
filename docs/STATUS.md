@@ -44,21 +44,24 @@ here and keeps its number, and its closing note goes into the HISTORY change log
   "clang-tidy"): 0 findings with clang-tidy 18 (CI) and 22 (Visual Studio 2026). CI checks only the
   Linux side; code under `#ifdef _WIN32` is not covered.
 
-* Checks of the 2026-12-01 tree (branch `loose-ends`, verified): Windows MSVC 19.52 full build
-  warning-clean outside `_deps`, ctest 34/34 (next to Docker runs), perf gates 5/5 (serial, quiet
-  machine; fiber table claim on a full table p99 100 ns, item 32 (c)), the server and bind tests
-  shuffled with 3 seeds; MSVC 19.38 (VS 2022) warning-clean, ctest 34/34; Python 166 tests with
-  3.11 and 3.8 (Windows); Docker g++ 13 with `PERF=1` on the final tree alone: warning-clean, ctest
-  33/33, perf gates 5/5, Python 166, `svkt_bench` static zone 20.4 ns. On earlier states of the
-  branch, each warning-clean with ctest 33/33 and Python 166: g++ 14 and clang 18 (before the
-  reader range fix), g++ 15 (before the Python gap fix), ASan + UBSan with g++ 13 (no sanitizer
-  report; before the MSVC 19.38 / hang guard commit). g++ 13 Debug failed one hang guard there
-  (5.5 s of 5 s, under load; the guards are scaled since); its rerun on the final tree, a final
-  clang 18 run and a Windows Debug build were stopped by Claude Code's memory reaper (three
-  builds at once, ~4 GB free) and are **not run**. TSan (WSL, g++ 12, RelWithDebInfo) on the
-  final tree: ctest 31/31 and 300 s `svkt_stress` on 4 CPUs, 0 TSan warnings, 0 holes. The
-  30-minute Windows contention soak (CPUs 0-3 + 4 hogs, the machine otherwise idle) on the final
-  tree, judged by the FIFO validator: 1975 s, no `PROBLEM:`, 39 captures and saves all valid
+* Checks of the 2026-12-01 tree (branch `loose-ends`, verified). Final tree: Windows MSVC 19.52
+  full build warning-clean outside `_deps`, ctest 34/34 plus the new `bench_report_tests`; Docker
+  clang 18 alone: warning-clean, clang-tidy 0 findings, ctest 33/33, Python 166. On dad8aac (before
+  the reader-file / viewer-text fix and the bench test): perf gates 5/5 on Windows (serial, quiet
+  machine; fiber table claim on a full table p99 100 ns, item 32 (c)); MSVC 19.38 (VS 2022)
+  warning-clean, ctest 34/34; Python 166 tests with 3.11 and 3.8 (Windows); Docker g++ 13 with
+  `PERF=1` alone: warning-clean (cppcheck included), ctest 33/33, perf gates 5/5, Python 166,
+  `svkt_bench` static zone 20.4 ns. Before the reader range fix: g++ 14 (and clang 18); before the
+  Python gap fix: g++ 15; before dad8aac: ASan + UBSan with g++ 13 (no sanitizer report); each
+  warning-clean, ctest 33/33, Python 166. The server and bind tests shuffled with 3 seeds. g++ 13
+  Debug failed one hang guard (5.5 s of 5 s, under load; the guards are scaled since, dad8aac).
+  **Not run** (stopped by Claude Code's memory reaper at ~4 GB free: three builds at once, later
+  Docker Desktop's image scanner after an image rebuild): the g++ 13 Debug rerun with the scaled
+  guards, a Windows Debug build and ctest (STATUS 17 / 31 (d)), a g++ 13 run of the final tree
+  (cppcheck of the last C++ fix, `bench_report_tests` on Linux). TSan (WSL, g++ 12,
+  RelWithDebInfo) on dad8aac: ctest 31/31 and 300 s `svkt_stress` on 4 CPUs, 0 TSan warnings, 0
+  holes. On dad8aac, the 30-minute Windows contention soak (CPUs 0-3 + 4 hogs, the machine
+  otherwise idle), judged by the FIFO validator: 1975 s, no `PROBLEM:`, 39 captures and saves all valid
   (unexplained flows 0), drops 0, self-recycles 29, max chunk switch 945 us, one app call > 1 ms
   (1.9 ms wall, 5 us on the CPU: preempted, not svkt), handles 112-114 and RSS 114-237 MB after
   warm-up. The same soak on Linux (WSL, g++ 12, CPUs 0-3 + 4 hogs): 1839 s, no `PROBLEM:`, 37
