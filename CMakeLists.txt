@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 # The libraries are C++ only; C is enabled below just for the tests that compile the C API as C.
-project(svkt VERSION 0.1.0
+project(svkt VERSION 0.1.1
   DESCRIPTION "Instrumentation tracing for C++ and Python applications, with reader, CLI and viewer"
   HOMEPAGE_URL "https://github.com/StefanVK/svk_tracing"
   LANGUAGES CXX)

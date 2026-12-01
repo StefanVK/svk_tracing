@@ -1,6 +1,6 @@
 # SVKT status (updated 2026-12-01)
 
-Current state, known open items and open decisions. Version 0.1.0: the source API may still change
+Current state, known open items and open decisions. Version 0.1.1: the source API may still change
 between 0.x versions (see the decisions below). History (change log, review rounds, old baselines,
 the evidence behind every item below as of 2026-11-23) is in `docs/HISTORY.md`. Item and decision
 numbers are stable (cited from `coro.hpp`, the soak recipe, HISTORY.md); a closed item is removed
@@ -297,15 +297,15 @@ here and keeps its number, and its closing note goes into the HISTORY change log
     fixed 2026-12-01, HISTORY.) Next: measure (c) on an idle machine.
 33. **Prebuilt viewer and CLI (2026-11-30, HISTORY).** `binaries.yml` builds and tests
     `svkt_viewer` and `svkt` for Windows x64 and Linux x86_64 (archives, wheels of the PyPI
-    project `svkt-viewer`), `pypi.yml` publishes them with the next tag. Verified locally, not
-    yet on hosted runners. ((a), `svkt-viewer` as a pending publisher on pypi.org, done
-    2026-12-01.) Left: (b) a hosted run of "Binaries" (the pull request or by hand) before
-    tagging; (c) not done: code signing (SmartScreen warns
+    project `svkt-viewer`), `pypi.yml` publishes them with the next tag (0.1.1). ((a)
+    `svkt-viewer` as a pending publisher on pypi.org and (b) a hosted run of "Binaries", green
+    on PR #1, done 2026-12-01.) Left: (c) not done: code signing (SmartScreen warns
     on a downloaded `.exe`; SignPath Foundation or Azure Artifact Signing), a winget manifest,
     Linux aarch64 (`ubuntu-24.04-arm` with `manylinux_2_28_aarch64`), an installer with a
     `.svkt` file association; (d) not checked: Windows 10 and 11 before 24H2, where the viewer
     frees the console it was started with (with Windows Terminal as the default terminal the tab
-    may stay open), and a TestPyPI upload. Next: (b), then the next tag.
+    may stay open), and a TestPyPI upload. Next: the 0.1.1 release run, then (d) on a Windows
+    10 machine.
 
 ## 2. Open decisions
 

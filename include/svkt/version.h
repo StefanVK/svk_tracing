@@ -12,7 +12,7 @@
 
 #define SVKT_VERSION_MAJOR 0
 #define SVKT_VERSION_MINOR 1
-#define SVKT_VERSION_PATCH 0
+#define SVKT_VERSION_PATCH 1
 
 /* One comparable number: major * 1000000 + minor * 1000 + patch (minor and patch below 1000). */
 #define SVKT_VERSION_NUMBER(major, minor, patch) ((major) * 1000000 + (minor) * 1000 + (patch))

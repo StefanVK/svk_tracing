@@ -68,7 +68,7 @@ from . import _proto as P
 from ._clock import ClockLog, clock_domain_id, now
 from ._lock import _RLockBase, _Reentrant, _TracerLock, _noop, _undo_acquire  # noqa: F401
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 CLIENT_LIBRARY = "svkt-python " + __version__
 
 DETAIL = P.LEVEL_DETAIL

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "svkt"
-version = "0.1.0"
+version = "0.1.1"
 description = "SVKT tracing: pure-Python producer client (live streaming, multi-tier history, Chrome JSON export)"
 readme = "README.md"
 requires-python = ">=3.8"

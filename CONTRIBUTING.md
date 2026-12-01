@@ -353,18 +353,39 @@ bash tools/release/linux_build.sh` (output in `dist/`); on Windows, configure wi
 the workflow's Build step, then `python tools/release/package.py --bin <build>/bin --platform
 win_amd64` and `python tools/release/smoke_test.py`.
 
-1. Version: the same number in `CMakeLists.txt` (`project(VERSION)`), `include/svkt/version.h`,
-   `python/svkt/_core.py` (`__version__`) and `python/pyproject.toml`; tests check that they
-   agree. In 0.x a change of the source API, the wire protocol or the file format raises the minor
-   version, anything else the patch version. PyPI takes each version only once, also after a
-   release is deleted: a broken release is followed by a new patch version, never by moving a tag.
-2. Commit, push `master` and wait for CI to pass on that commit.
-3. Tag and push the tag: `git tag -a v0.2.0 -m "SVKT 0.2.0"`, `git push origin v0.2.0`.
-4. In the workflow run (Actions), approve the `pypi` deployment ("Review deployments"). The job
-   uploads `svkt-viewer` first and `svkt` second; after a failure "Re-run failed jobs" skips the
-   files already on PyPI.
+Every release needs its own version commit: merging a pull request does not change the version,
+and a tag on a commit whose version numbers are still the old ones fails the workflow's first
+check (nothing is uploaded then). In 0.x a change of the source API, the wire protocol or the
+file format raises the minor version, anything else the patch version.
+
+1. Version commit on `master` (subject "Version 0.2.0"): the new number in four files,
+   * `CMakeLists.txt`: `project(svkt VERSION 0.2.0`
+   * `include/svkt/version.h`: `SVKT_VERSION_MAJOR` / `MINOR` / `PATCH`
+   * `python/pyproject.toml`: `version = "0.2.0"`
+   * `python/svkt/_core.py`: `__version__ = "0.2.0"`
+
+   the version in the first line of `docs/STATUS.md`, and a section `## 0.2.0 (<release date>)`
+   at the top of [CHANGELOG.md](CHANGELOG.md): only the main changes since the previous release
+   (`git log --oneline v0.1.1..` lists them), one line each, and a change of the source API,
+   the wire protocol or the file format if there is one; no minor fixes (they stay in
+   `docs/HISTORY.md`). The tests (`test_version`) check
+   that the four agree with each other, not that they were raised. Check before tagging:
+   `git grep -nE "^project\(svkt VERSION|VERSION_(MAJOR|MINOR|PATCH) |^version =|^__version__" -- CMakeLists.txt include/svkt/version.h python/pyproject.toml python/svkt/_core.py`
+   shows the new number in each of the four files.
+2. Push `master` and wait for CI to pass on that commit.
+3. Tag that commit and push the tag: `git tag -a v0.2.0 -m "SVKT 0.2.0"` (signed when
+   `tag.gpgsign` is set), `git push origin v0.2.0`.
+4. In the workflow run (Actions, "Release"), approve the `pypi` deployment ("Review
+   deployments"). The job uploads `svkt-viewer` first and `svkt` second; after a failure "Re-run
+   failed jobs" skips the files already on PyPI.
 5. Edit the draft release on GitHub (its notes are generated from the commits since the previous
-   tag): summarise the changes a user notices, mention protocol or file-format changes, publish.
+   tag): put the version's CHANGELOG section above them, publish.
+
+A tag whose run failed **before** the upload (the job "Publish to PyPI" was skipped, nothing on
+pypi.org): delete it (`git push origin --delete v0.2.0`, `git tag -d v0.2.0`), fix master and
+tag again with the same version. Once a file of a version is on PyPI, that version is used up
+(PyPI takes each version only once, also after a release is deleted): a broken release is then
+followed by a new patch version, never by moving its tag.
 
 One-time setup: the repository's environment `pypi` (Settings,
 Environments) requires the maintainer as reviewer and allows only tags `v*`; the trusted

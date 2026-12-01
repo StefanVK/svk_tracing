@@ -210,6 +210,7 @@ measured, and the slow paths: [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 
 ## Documentation
 
+* [CHANGELOG.md](CHANGELOG.md): the releases and their main changes.
 * [docs/USER_GUIDE.md](docs/USER_GUIDE.md): build options, embedding, the full instrumentation
   API, viewer, remote access, CLI, what a recording thread can rely on, platforms and platform
   notes, known limitations and roadmap.
@@ -218,7 +219,7 @@ measured, and the slow paths: [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 * [docs/DESIGN.md](docs/DESIGN.md): architecture, design and rationale of every component.
 * [docs/PROTOCOL.md](docs/PROTOCOL.md): the wire and file format (normative).
 * [docs/STATUS.md](docs/STATUS.md): current state, open items and open decisions;
-  [docs/HISTORY.md](docs/HISTORY.md): review rounds and change log.
+  [docs/HISTORY.md](docs/HISTORY.md): review rounds and every change in detail.
 * [CONTRIBUTING.md](CONTRIBUTING.md): building, testing and CI for contributors.
 
 ## Security

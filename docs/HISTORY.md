@@ -572,6 +572,23 @@ pre-release review (section 1). Each fix commit was built and tested on Windows 
 Linux compilers, g++ 13 Debug, ASan + UBSan and the perf gates on the merged tree are the verification of the final
 tree (STATUS "State").
 
+### 2026-12-01: version 0.1.1 (first release with binaries; STATUS item 33)
+
+- Version 0.1.1 in `CMakeLists.txt`, `include/svkt/version.h`, `python/pyproject.toml`, `python/svkt/_core.py` and
+  STATUS. A first tag `v0.1.1` on the merge commit of the prebuilt-binaries pull request (c020b30), whose version
+  numbers were still 0.1.0, failed the release workflow's first check ("tag v0.1.1, but python/pyproject.toml has
+  version 0.1.0"); the binaries jobs passed, nothing was uploaded and no draft release was made. The tag was
+  deleted and set again on this commit.
+- CONTRIBUTING "Releasing": the version commit as its own step with the four files and a `git grep` that shows
+  them before tagging, and what to do with a tag whose run failed before the upload (delete it, tag again with the
+  same version) versus after (a new patch version).
+- `CHANGELOG.md` (new, linked from the README): per release the version, the date and only the main changes, one
+  line each; this file keeps the details. The version commit adds a section, the GitHub release notes start
+  with it (CONTRIBUTING "Releasing").
+- Before: PR #1's hosted runs were green, "Binaries" 4/4 (first run on hosted runners: static Windows build,
+  manylinux_2_28, packages on Ubuntu 22.04 / 24.04) and CI 13/13; CI on master 0ca1f8f 13/13, the first hosted run of
+  the jobs added on 2026-11-29 (clang-tidy 18, cppcheck, g++ 15, g++ Debug).
+
 ### 2026-12-01: g++ 13 run of the final tree; doc leftovers of the loopback announcement change
 
 - The Docker g++ 13 run of the final tree (ba9f98d), which the memory reaper had stopped, ran alone: warning-clean,
