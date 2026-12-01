@@ -1044,9 +1044,17 @@ class Tracer:
                 # (bounded memory under thread churn; an open gap keeps its
                 # t_from in ``drops``). Beyond live_pseudo_max the pseudo-record
                 # is lost: the flag makes the server reconcile (take_live).
+                # An open gap of an ended thread closes at its last lost record:
+                # no record can follow, and take_live reports it with (before)
+                # the TrackEnd instead of after it (as the C++ streamer does).
                 if live is not None:
                     if ended:
                         last_end.pop(rec[2], None)
+                        if drops:
+                            d = drops.get(rec[2])
+                            if d is not None and d[3]:
+                                d[2] = d[4]
+                                d[3] = False
                     if live.n < self.live_pseudo_max:
                         live.append(rec)
                     else:
@@ -1056,6 +1064,10 @@ class Tracer:
                     for ls in lives:
                         if ended:
                             ls.last_end.pop(rec[2], None)
+                            d = ls.drops.get(rec[2]) if ls.drops else None
+                            if d is not None and d[3]:
+                                d[2] = d[4]
+                                d[3] = False
                         if ls.q.n < pmax:
                             ls.q.append(rec)
                         else:

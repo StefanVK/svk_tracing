@@ -230,8 +230,10 @@ here and keeps its number, and its closing note goes into the HISTORY change log
     `TierCoverage`, not silent (DESIGN 1.7). Found by reading the code, not reproduced. Handle it /
     keep it accepted. (b) Behaviour change: records at or below a floor lost between the cut and
     the snapshot's copies are reported only through `TierCoverage`, no longer also as `Dropped`.
-    (c) Not checked: whether the Python client's own streamer has the same gap for a thread with
-    no record in the history. (d) Not run on it: the Linux compilers, TSan, `ctest -L perf`; the
+    (c) Python, checked 2026-12-01: no such gap (its live queues are filled under the lock that
+    fills the tiers, and a lost record is counted when it is lost); a gap that starts before any
+    of a thread's records was streamed live is sent with `t_from` 0 ("unknown", PROTOCOL 4), where
+    C++ sends the history start. (d) Not run on it: the Linux compilers, TSan, `ctest -L perf`; the
     `ThreadSlot` layout (the floor next to `chunk`) was not re-measured.
 27. **Fiber packing delay in a live session.** A fiber whose track record arrives before its zones
     stays out of its group's rows for up to 500 ms: `pack_fibers` takes new data of known fibers in
@@ -272,9 +274,8 @@ here and keeps its number, and its closing note goes into the HISTORY change log
     fixed); (b) `fopen_utf8` (client) and `open_file_utf8` (reader) still open inheritable files
     for callers other than the save and registry files; (c) not measured: the side-pool claim on
     a full fiber table (perf case "fiber table claim ... full table is O(1)", `fm_cost`) and the
-    identity check of `svkt_leave` per suspension; (d) Python, not checked: whether `_server.py`
-    admits a newcomer before the pass read the other connections (the C++ replace-rule defect).
-    Next: (c) with `ctest -L perf` on an idle machine.
+    identity check of `svkt_leave` per suspension. ((d), the Python replace rule, fixed 2026-12-01,
+    HISTORY.) Next: (c) with `ctest -L perf` on an idle machine.
 
 ## 2. Open decisions
 

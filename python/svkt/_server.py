@@ -212,6 +212,13 @@ class Server(threading.Thread):
                 self._stop_evt.wait(min(self.interval, 0.1) if self.listener else 0.25)
                 events = []
             now = time.monotonic()
+            # The established consumers' reads first, then the listener and the
+            # pending connections: the replace rule (_admit) measures silence
+            # from the last read, so a newcomer handled before Pings that are
+            # already waiting (a long handshake snapshot leaves them unread)
+            # would replace a consumer that kept pinging. Same order as the C++
+            # server (accept after the reads).
+            events.sort(key=lambda e: 0 if e[0].data is not None and e[0].data.state == "consumer" else 1)
             for key, mask in events:
                 if key.data is None:
                     self._accept(now)

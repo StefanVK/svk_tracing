@@ -571,6 +571,24 @@ pre-release review (section 1). Each fix commit was built and tested on Windows 
 Linux compilers, g++ 13 Debug, ASan + UBSan and the perf gates on the merged tree are the verification of the final
 tree (STATUS "State").
 
+### 2026-12-01: Python server: the replace rule after the consumers' reads; a gap reported with its TrackEnd
+
+- STATUS 32 (d), the C++ replace-rule defect of 2026-11-29, in the Python server: it applies the rule when a
+  newcomer's stream header is read, and handled a pass's events in the selector's order. After a handshake
+  snapshot longer than `consumer_stale_s`, the other consumers' Pings were still unread; a newcomer handled before
+  them (epoll reports sockets in the order they became ready, so one whose header came early) replaced a consumer
+  that had kept pinging. `_run` now handles the established consumers' events first, then the listener and the
+  pending connections, the C++ order. Test `test_long_handshake_does_not_make_pinging_consumers_look_silent`
+  (slow snapshot through the tracer, the selector's events reversed): the newcomer must get Busy; it replaced the
+  pinging consumer before the fix.
+- From the check of STATUS 26 (c) (does the Python streamer have the C++ seq-floor gap: no, see STATUS): an open
+  live gap of a thread that ended was reported only two takes later, after the thread's TrackEnd, so the encoder
+  re-sent a TrackDef for the ended track before the Dropped (harmless: a later TrackDef does not revive an ended track, PROTOCOL 4; but not what C++ sends).
+  The drain now closes that consumer's gap at the TrackEnd (both the one-consumer and the several-consumer path):
+  the Dropped goes out in the same take, before the TrackEnd. `test_gap_of_an_ended_thread_is_still_reported`
+  checks the order; it failed before.
+- Verified: Python 166 tests on Windows (3.11 and 3.8) and in the Docker runs (3.12).
+
 ### 2026-12-01: no announcement for a producer on another loopback address (STATUS 29 (a))
 
 - A producer bound to a loopback address other than 127.0.0.1 (127.0.0.2; Python also `::1`) wrote no registry

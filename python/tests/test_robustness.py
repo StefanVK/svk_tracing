@@ -1313,12 +1313,16 @@ class TrackChurnTests(TracerTestCase):
         self.assertEqual(list(ls.last_end), [tr.thread_ctx().track])
         reported = {}
         streamed = 0
+        ended = set()
         for _ in range(4):
             recs, drops, _alive = tr.take_live(ls)
             streamed += sum(1 for r in recs if r[0] == P.REC_ZONE)
             for src, d in drops.items():
                 self.assertNotIn(src, reported, "a gap is reported once")
+                self.assertNotIn(src, ended, "a gap is reported with its thread's TrackEnd, not after it")
+                self.assertLessEqual(d[1], d[2])
                 reported[src] = d
+            ended.update(r[2] for r in recs if r[0] == _core.K_TRACK_END)
         lost = sum(d[0] for d in reported.values())
         self.assertGreater(lost, 10)
         self.assertEqual(streamed + lost, 31)

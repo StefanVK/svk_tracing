@@ -466,6 +466,51 @@ class StreamTests(TracerTestCase):
             self.assertTrue(c.wait_for(lambda m: m.pongs))
             self.assertFalse(c.closed)
 
+    def test_long_handshake_does_not_make_pinging_consumers_look_silent(self):
+        # PROTOCOL 3's replace rule measures silence from the last read of the
+        # socket. A handshake snapshot longer than consumer_stale_s leaves the
+        # other consumers' Pings unread meanwhile; a newcomer whose stream
+        # header is handled before those reads in the next pass must not
+        # replace a consumer that never stopped pinging (the C++ server's
+        # defect of 2026-11-29). The selector's events are reversed, newest
+        # connection first, an order epoll can return them in.
+        self.restart(consumer_stale_s=0.5, max_consumers=2)
+        tr = svkt._core.current_tracer()
+        pinging = self.connect()
+        self.assertTrue(pinging.wait_for(history_done))
+        sel = tr.server._sel
+        real_select = sel.select
+        sel.select = lambda timeout=None: list(reversed(real_select(timeout)))
+        self.addCleanup(lambda: setattr(sel, "select", real_select))
+        newcomer = self.connect(send_header=False)   # pending, no stream header yet
+        time.sleep(0.2)                               # accepted (a slot is free)
+        real_snapshot = tr.snapshot
+        slow = threading.Event()
+
+        def slow_snapshot(*a, **kw):
+            slow.set()
+            time.sleep(1.2)                           # > consumer_stale_s
+            return real_snapshot(*a, **kw)
+
+        tr.snapshot = slow_snapshot
+        self.addCleanup(lambda: setattr(tr, "snapshot", real_snapshot))
+        second = self.connect()                       # takes the second slot; its handshake is slow
+        self.assertTrue(slow.wait(5))
+        tr.snapshot = real_snapshot
+        end = time.monotonic() + 0.9                  # both consumers keep pinging, unread
+        while time.monotonic() < end:
+            pinging.ping()
+            second.ping()
+            time.sleep(0.05)
+        newcomer.sock.sendall(b"SVKT" + struct.pack("<HH", P.VERSION, 1))
+        self.assertTrue(second.wait_for(history_done))
+        self.assertTrue(newcomer.wait_for(lambda m: m.errors))
+        self.assertEqual(newcomer.model.errors[0]["code"], P.ERR_BUSY)
+        for c in (pinging, second):
+            c.ping(token=7)
+            self.assertTrue(c.wait_for(lambda m: any(p["token"] == 7 for p in m.pongs)))
+            self.assertFalse(c.closed)
+
     def test_max_consumers_is_clamped(self):
         self.assertEqual(svkt.Config(max_consumers=0).max_consumers, 1)
         self.assertEqual(svkt.Config(max_consumers=-5).max_consumers, 1)
