@@ -240,10 +240,9 @@ here and keeps its number, and its closing note goes into the HISTORY change log
     the re-pack. Keep as designed / count a fiber's first data as a count change.
 29. **Discovery limits (pre-release review, 2026-11-29, HISTORY).** (a) A producer bound to one
     interface's address writes no registry file and is found by multicast only; one bound to
-    another loopback address (127.0.0.2, Python `::1`) writes no registry file (it was listed and
-    refused before), but its multicast announcement (on by default since 2026-11-29) goes out on
-    loopback, and consumers connect to 127.0.0.1 for a loopback source (PROTOCOL 7.1), so it is
-    still listed there and refused (next: send no announcement for such a bind); (b) a consumer of the same uid in another PID namespace (a container run
+    another loopback address (127.0.0.2, Python `::1`) sends no announcement and writes no registry
+    file since 2026-12-01, so it is not discovered (PROTOCOL 7.2; listed and refused before);
+    (b) a consumer of the same uid in another PID namespace (a container run
     with the host's uid, rootless podman) hides a live producer's registry entry and deletes it
     after 60 s; (c) after the ssh listing's silence watchdog ends a login, the remote shell loop
     may stay blocked there (no remote `timeout` wrapper). (a) and (b) need the listen address or

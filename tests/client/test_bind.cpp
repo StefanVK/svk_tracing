@@ -42,6 +42,12 @@ TEST(Bind, RegistryFileOnlyForAServerThatLocalConsumersReachAt127001) {
     EXPECT_TRUE(sd::registry_for_bind("127.0.0.1"));
     EXPECT_FALSE(sd::registry_for_bind("127.0.0.2"));
     EXPECT_FALSE(sd::registry_for_bind("192.0.2.17"));
+    // Multicast: another loopback address would be announced on loopback and refused at 127.0.0.1.
+    EXPECT_TRUE(sd::multicast_for_bind("0.0.0.0"));
+    EXPECT_TRUE(sd::multicast_for_bind("127.0.0.1"));
+    EXPECT_TRUE(sd::multicast_for_bind("192.0.2.17"));
+    EXPECT_FALSE(sd::multicast_for_bind("127.0.0.2"));
+    EXPECT_FALSE(sd::multicast_for_bind("127.4.5.6"));
 
     const std::string dir = temp_path("bind");
     const std::string reg = (fs::path(dir) / "registry").string();
@@ -53,7 +59,7 @@ TEST(Bind, RegistryFileOnlyForAServerThatLocalConsumersReachAt127001) {
     c.process_name = "svkt_bind_test";
     c.enable_server = true;
     c.enable_discovery = true;
-    c.discovery_multicast = false;  // the registry file only (multicast for this bind: STATUS 29)
+    c.discovery_multicast = true;  // the default; not sent for this bind (multicast_for_bind)
     c.bind_address = "127.0.0.2";
     c.port = 0;
     ASSERT_TRUE(svkt::init(c));

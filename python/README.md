@@ -205,7 +205,9 @@ record bodies never exceed 65535 bytes (excess args are dropped, flagged).
   (239.255.47.73:47473) on the interface(s) the server listens on (PROTOCOL
   7.1, as the C++ client): every up IPv4 interface for
   `bind_address="0.0.0.0"` (re-enumerated every 30 s; Linux via ioctls), only
-  127.0.0.1 for a loopback bind (not announced on the network), only that
+  127.0.0.1 for `bind_address="127.0.0.1"` (not announced on the network),
+  nothing for another loopback address (127.0.0.2, "::1": consumers would
+  connect to 127.0.0.1, so such a producer is not discovered), only that
   interface for any other IPv4 address (nothing is sent if it cannot be
   selected; never the default route) and none for a specific IPv6 address.
 * **Network exposure.** As the C++ client: the server listens on 127.0.0.1

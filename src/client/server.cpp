@@ -267,9 +267,9 @@ bool Server::start(Global& g) {
         try {
             // The registry file whenever local consumers reach the server at 127.0.0.1 (PROTOCOL 7.2); multicast
             // only on request, and then only where the server listens (PROTOCOL 7.1): a loopback bind stays off
-            // the network.
-            disc_.start(a, g.cfg.discovery_multicast, announce_interface_for_bind(g.cfg.bind_address),
-                        registry_for_bind(g.cfg.bind_address));
+            // the network, and another loopback address (127.0.0.2) is not announced at all.
+            disc_.start(a, g.cfg.discovery_multicast && multicast_for_bind(g.cfg.bind_address),
+                        announce_interface_for_bind(g.cfg.bind_address), registry_for_bind(g.cfg.bind_address));
         } catch (...) {
         }
     }

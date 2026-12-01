@@ -102,8 +102,11 @@ def announce_interfaces_for_bind(address):
     """Interfaces to announce on for a listener bound to ``address`` (PROTOCOL
     7.1: only where the producer listens; same rule as the C++ client's
     announce_interface_for_bind). None: every up interface (0.0.0.0, "::" or
-    an empty address). ["127.0.0.1"] for any loopback address (127.x.x.x,
-    ::1). [address] for any other IPv4 address, also an IPv4-mapped one: if
+    an empty address). ["127.0.0.1"] for 127.0.0.1 (also IPv4-mapped); []
+    for any other loopback address (127.0.0.2, ::1): announced on loopback,
+    consumers would connect to 127.0.0.1:port and be refused (same rule as
+    the C++ client's multicast_for_bind), so such a producer is not
+    discovered. [address] for any other IPv4 address, also an IPv4-mapped one: if
     it cannot be selected as multicast interface, nothing is sent (never the
     default route). [] for any other IPv6 address: the announcement is IPv4
     only, so it is not sent at all (nor is a registry file written,
@@ -121,7 +124,7 @@ def announce_interfaces_for_bind(address):
     if ip.is_unspecified:
         return None
     if ip.is_loopback:
-        return ["127.0.0.1"]
+        return ["127.0.0.1"] if ip.version == 4 and str(ip) == "127.0.0.1" else []
     if ip.version == 4:
         return [str(ip)]
     return []

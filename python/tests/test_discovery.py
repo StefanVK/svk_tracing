@@ -187,8 +187,12 @@ class AnnounceInterfaceTests(TracerTestCase):
         from svkt._discovery import announce_interfaces_for_bind as f
         for addr in ("", None, "0.0.0.0", "::", "::ffff:0.0.0.0", "not-an-address"):
             self.assertIsNone(f(addr), addr)
-        for addr in ("127.0.0.1", "127.1.2.3", "::1", "::ffff:127.0.0.5"):
+        for addr in ("127.0.0.1", "::ffff:127.0.0.1"):
             self.assertEqual(f(addr), ["127.0.0.1"], addr)
+        # another loopback address: announced on loopback, consumers would
+        # connect to 127.0.0.1:port and be refused, so nothing is sent
+        for addr in ("127.1.2.3", "::1", "::ffff:127.0.0.5"):
+            self.assertEqual(f(addr), [], addr)
         self.assertEqual(f("192.0.2.7"), ["192.0.2.7"])
         self.assertEqual(f("::ffff:192.0.2.7"), ["192.0.2.7"])
         self.assertEqual(f("2001:db8::1"), [])        # IPv4 announcements only
@@ -304,10 +308,11 @@ class AnnounceInterfaceTests(TracerTestCase):
 
     def test_producer_bound_elsewhere_writes_no_registry_file(self):
         reg = os.path.join(self.tmp, "registry_bound")
-        self.restart(enable_discovery=True, discovery_multicast=False, bind_address="127.0.0.2", registry_dir=reg)
+        self.restart(enable_discovery=True, discovery_multicast=True, bind_address="127.0.0.2", registry_dir=reg)
         tr = svkt._core.current_tracer()
         self.assertNotEqual(svkt.port(), 0)
         self.assertFalse(tr.server.announcer.registry)
+        self.assertEqual(tr.server.announcer.interfaces, [])   # no multicast announcement either
         time.sleep(0.3)   # a few server passes (each would write the file)
         self.assertEqual([n for n in os.listdir(reg) if n.endswith(".ann")] if os.path.isdir(reg) else [], [])
         s = socket.create_connection(("127.0.0.2", svkt.port()), timeout=5)   # it does listen there

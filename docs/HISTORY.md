@@ -571,6 +571,20 @@ pre-release review (section 1). Each fix commit was built and tested on Windows 
 Linux compilers, g++ 13 Debug, ASan + UBSan and the perf gates on the merged tree are the verification of the final
 tree (STATUS "State").
 
+### 2026-12-01: no announcement for a producer on another loopback address (STATUS 29 (a))
+
+- A producer bound to a loopback address other than 127.0.0.1 (127.0.0.2; Python also `::1`) wrote no registry
+  file since 2026-11-29, but with multicast on (the default) it announced itself on loopback; consumers connect to
+  127.0.0.1 for a loopback source (PROTOCOL 7.1), so it was listed and every connection was refused. It now sends
+  no announcement either: not discovered, as PROTOCOL 7.2 already said. C++: `multicast_for_bind()` next to
+  `registry_for_bind()`, applied by the server; Python: `announce_interfaces_for_bind` gives `[]` (send nothing)
+  for such an address. No wire change. PROTOCOL 7.1 and `python/README.md` say so.
+- Tests: `svkt_client_bind_tests` checks the rule and now runs its 127.0.0.2 producer with multicast on (it opted
+  out before); Python `test_discovery` checks the interface lists and that the 127.0.0.2 producer, multicast on,
+  has none.
+- Verified: Windows (MSVC 19.52) build warning-clean, ctest 34/34, Python 166 tests (3.11 and 3.8); Docker g++ 13,
+  g++ 14, g++ 15 and clang 18 each warning-clean, ctest 33/33, Python 166.
+
 ### 2026-12-01: server test waits for the published consumer count; standalone soak / stress builds
 
 - `Server.MaxConsumersStreamAtOnceOneMoreGetsBusyTheOneSilentTheLongestIsReplaced` read

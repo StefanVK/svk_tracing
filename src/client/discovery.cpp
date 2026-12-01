@@ -146,6 +146,12 @@ bool registry_for_bind(const std::string& bind_address) noexcept {
     return ip == 0 || ip == 0x7F000001u;
 }
 
+bool multicast_for_bind(const std::string& bind_address) noexcept {
+    uint32_t ip = 0;
+    if (bind_address.empty() || !net::parse_ipv4(bind_address, ip)) return true;  // (refused by listen_tcp)
+    return !net::is_loopback(ip) || ip == 0x7F000001u;
+}
+
 void Discovery::start(const AnnounceInfo& info, bool multicast, uint32_t only_iface, bool registry) {
     stop();
     info_ = info;
