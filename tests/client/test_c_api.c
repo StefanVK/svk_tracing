@@ -5,9 +5,11 @@
 
 /* svkt_config ends without implicit tail padding (versioning rule in svkt_c.h), checked by the C compiler too
  * (C99 has no _Static_assert: a negative array size fails the build). */
-typedef char svkt_config_has_no_tail_padding[sizeof(svkt_config) == offsetof(svkt_config, reserved0) + sizeof(uint32_t)
-                                                 ? 1
-                                                 : -1];
+typedef char svkt_config_has_no_tail_padding
+    [sizeof(svkt_config) == offsetof(svkt_config, auth_allowed_keys_file) + sizeof(const char*) ? 1 : -1];
+/* The C API 5 fields start where the version 4 layout ended (reserved0, no padding). */
+typedef char svkt_config_auth_follows_reserved0
+    [offsetof(svkt_config, auth_required) == offsetof(svkt_config, reserved0) + sizeof(uint32_t) ? 1 : -1];
 
 /* The size of the layout before metrics_interval_ms was appended: a caller built against it. */
 #define SVKT_C_OLDER_CONFIG_SIZE offsetof(svkt_config, metrics_interval_ms)
@@ -16,6 +18,11 @@ int svkt_c_scenario_init(void) {
     svkt_config cfg, older;
     svkt_config_init(&cfg);
     if (cfg.struct_size != sizeof(svkt_config) || cfg.reserved0 != 0) return 0;
+    /* no authentication by default */
+    if (cfg.auth_required != 0 || cfg.reserved1 != 0 || cfg.auth_username != NULL || cfg.auth_password != NULL ||
+        cfg.auth_password_fn != NULL || cfg.auth_token != NULL || cfg.auth_token_fn != NULL ||
+        cfg.auth_user_data != NULL || cfg.auth_allowed_keys != NULL || cfg.auth_allowed_keys_file != NULL)
+        return 0;
     if (cfg.tier_count < 1 || cfg.port != 47474) return 0;
     /* defaults keep a producer off the network: loopback listener (NULL), so multicast (on) stays on loopback */
     if (cfg.bind_address != NULL || !cfg.enable_discovery || cfg.discovery_multicast != 1) return 0;
@@ -84,7 +91,88 @@ static int svkt_c_scenario_stats_sizes(void) {
 #endif
 static int svkt_c_scenario_versions(void) {
     static const char version[] = SVKT_VERSION_STRING;
-    return svkt_c_api_version() == SVKT_C_API_VERSION && SVKT_C_API_VERSION >= 4 && sizeof version >= 6;
+    return svkt_c_api_version() == SVKT_C_API_VERSION && SVKT_C_API_VERSION >= 5 && sizeof version >= 6;
+}
+
+/* ---- authentication through the C struct (C API 5); each case runs in a process of its own ---- */
+
+typedef struct svkt_c_auth_record {
+    int calls;
+    char user[64];
+    char password[64];
+} svkt_c_auth_record;
+
+static void svkt_c_copy(char* out, const char* in) {
+    size_t i = 0;
+    for (; in[i] && i < 63; ++i) out[i] = in[i];
+    out[i] = 0;
+}
+
+static int svkt_c_password_cb(void* user_data, const char* username, const char* password) {
+    svkt_c_auth_record* r = (svkt_c_auth_record*)user_data;
+    r->calls++;
+    svkt_c_copy(r->user, username);
+    svkt_c_copy(r->password, password);
+    return strcmp(username, "c-user") == 0 && strcmp(password, "c-pass") == 0;
+}
+
+/* Initialises the library with a server (port 0) and one of these authentication settings:
+ * 1 auth_required with no method; 2 auth_token = ""; 3 auth_password_fn with user_data = rec; 4 a caller of C API 4
+ * (struct_size ends at reserved0) with garbage behind; 5 auth_allowed_keys without a key line; 6 auth_password_fn
+ * together with auth_username / auth_password; 7 a fixed token and two key lines (CRLF, an empty line).
+ * Returns svkt_init's result. */
+int svkt_c_scenario_auth_init(int which, svkt_c_auth_record* rec, const char* key_lines) {
+    svkt_config cfg;
+    svkt_config_init(&cfg);
+    cfg.process_name = "svkt_c_auth_test";
+    cfg.enable_discovery = 0;
+    cfg.port = 0;
+    cfg.bind_address = "127.0.0.1";
+    cfg.metrics_interval_ms = 0;
+    cfg.tier_count = 1;
+    cfg.tiers[0].bytes = 4u << 20;
+    cfg.tiers[0].min_level = SVKT_LEVEL_DETAIL;
+    cfg.max_threads = 32;
+    cfg.max_fibers = 32;
+    switch (which) {
+        case 1: cfg.auth_required = 1; break;
+        case 2: cfg.auth_token = ""; break;
+        case 3:
+            cfg.auth_required = 1;
+            cfg.auth_password_fn = svkt_c_password_cb;
+            cfg.auth_user_data = rec;
+            break;
+        case 4: {
+            svkt_config older;
+            memset(&older, 0xAB, sizeof older);
+            memcpy(&older, &cfg, offsetof(svkt_config, auth_required));
+            older.struct_size = (uint32_t)offsetof(svkt_config, auth_required);
+            return svkt_init(&older);
+        }
+        case 5: cfg.auth_allowed_keys = "\r\n\n  \n"; break;
+        case 6:
+            cfg.auth_password_fn = svkt_c_password_cb;
+            cfg.auth_user_data = rec;
+            cfg.auth_username = "c-user";
+            cfg.auth_password = "c-pass";
+            break;
+        case 7:
+            cfg.auth_required = 1;
+            cfg.auth_token = "c-token";
+            cfg.auth_allowed_keys = key_lines;
+            break;
+        default: return 0;
+    }
+    return svkt_init(&cfg);
+}
+
+/* svkt_stats.auth_failures (C API 5) */
+uint64_t svkt_c_auth_failures(void) {
+    svkt_stats st;
+    memset(&st, 0, sizeof st);
+    st.struct_size = (uint32_t)sizeof st;
+    svkt_get_stats(&st);
+    return st.auth_failures;
 }
 
 /* Records a known set of events; returns 1 on success. *out_fiber_track and *out_flow receive the

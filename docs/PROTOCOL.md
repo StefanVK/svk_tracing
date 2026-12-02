@@ -137,7 +137,8 @@ positive `TimeOffset` moves the stream later on the timeline.
 ## 3. Transport
 
 * The **producer listens** on TCP; the consumer connects.
-* The stream is **neither authenticated nor encrypted**. Producers SHOULD listen on the
+* The stream is **not encrypted** and, unless the application enables
+  authentication (3.3), **not authenticated**. Producers SHOULD listen on the
   loopback interface unless the application configures another address (the C++ and Python
   clients do: `bind_address`, default `127.0.0.1`). A consumer on another machine SHOULD
   reach the producer through an authenticated, encrypted channel that ends on the producer's
@@ -151,10 +152,13 @@ positive `TimeOffset` moves the stream later on the timeline.
   connection is independent: its own history (taken at its handshake), its own
   live stream, stream level, backpressure, `Dropped` accounting and request
   ids. Connections that have not sent their stream header yet MAY count towards
-  N (the C++ client counts them). A connection beyond N gets a stream header +
+  N (the C++ client counts them when authentication is off). A connection beyond N gets a stream header +
   `Error{Busy}` and is closed — unless one of the current connections has been
   silent > 5 s: then the one silent the longest is closed and the new
-  connection takes its place.
+  connection takes its place. A producer that requires authentication (3.3)
+  decides Busy / replace after the authentication succeeded and sends that
+  `Error{Busy}` without a second stream header; connections that have not
+  authenticated do not count towards N and never replace a consumer.
 * **Liveness**: the consumer MUST send a Ping at least every 2 s (1 s
   recommended). The producer MUST close a connection with no inbound bytes for
   10 s. The producer MUST NOT block indefinitely on a dead peer: it sends
@@ -172,9 +176,9 @@ positive `TimeOffset` moves the stream later on the timeline.
   the consumer was reading as dead and close it (producers send a ClockSync at
   least once per second and answer every Ping). Time during which the consumer
   deliberately stops reading (backpressure) does not count.
-* `Error{Busy}` (preceded by the stream header) is sent right after accept,
-  without waiting for the newcomer's header. Errors after the handshake are
-  sent without a second stream header.
+* Without authentication, `Error{Busy}` (preceded by the stream header) is sent
+  right after accept, without waiting for the newcomer's header. Errors after
+  the producer's stream header was sent are sent without a second one.
 * Application threads never wait on the network: only the producer's server
   thread does socket I/O.
 
@@ -184,10 +188,14 @@ positive `TimeOffset` moves the stream later on the timeline.
    `"SVKT"` · `u16 version = 1` · `u16 role = 1 (consumer)`.
 2. Producer replies `"SVKT"` · `u16 version = 1` · `u16 role = 0 (producer)` and then:
    `Hello` · `SystemInfo` (optional, minor revision 3) · all retained `ClockSync` · `HistoryBegin` · (`TierCoverage`, definitions,
-   `Events`, `OpenZone` records…) · `HistoryEnd` · live data.
+   `Events`, `OpenZone` records…) · `HistoryEnd` · live data. A producer that requires
+   authentication sends `AuthRequest` instead of `Hello` and continues with `Hello` only after
+   the consumer authenticated (section 3.3).
 3. Version mismatch → the detecting side sends `Error{VersionMismatch}` and closes.
    Feature evolution within version 1 uses `Hello.minor_revision` and
    `Hello.capabilities`; consumers send only requests the producer advertises.
+4. A consumer sends no message before it has received the producer's first message
+   (minor revision 4; consumers before it ping as soon as the producer's stream header arrived).
 
 ### 3.2 Message framing
 
@@ -206,6 +214,121 @@ ignore a known consumer message whose payload is shorter than its defined
 fields (including a `str` cut short), like an unknown type: the connection
 stays open.
 
+### 3.3 Authentication (optional, minor revision 4)
+
+A producer may require consumers to authenticate. It then answers a valid consumer stream header
+with its stream header and `AuthRequest`, and sends nothing else until the consumer has sent one
+`AuthResponse` that it accepts; then the stream continues with `Hello` as in 3.1. There is no
+"authentication ok" message: `Hello` is the positive answer. Authentication is not encryption: after
+it the trace travels in clear, and with the password and token methods so does the credential. The
+producer does not authenticate itself to the consumer.
+
+**Messages** (framing as in 3.2):
+
+```
+AuthRequest (0x11), producer -> consumer:
+  u8  nonce[32]               // fresh from the producer's OS CSPRNG for this connection
+  u8  method_count            // 1 .. 255
+  u8  methods[method_count]   // method ids the producer accepts, ascending, no duplicates
+
+AuthResponse (0x85), consumer -> producer:
+  u8  method, then by method:
+  1 Password:  str username · str password      // at most 256 / 1024 bytes
+  2 Token:     str token                         // at most 4096 bytes
+  3 Ed25519:   u8 public_key[32] · u8 consumer_nonce[32] · u8 signature[64]
+```
+
+Example, all three methods offered: `25 00 00 00 11 <32 nonce bytes> 03 01 02 03` (size 0x25 = 37).
+The nonce is always present, also when the key method is not offered. Consumers ignore method ids
+they do not know and trailing bytes of `AuthRequest`; a `method_count` larger than the remaining
+payload makes the message truncated (malformed). The size field of an `AuthResponse` is at most
+8192.
+
+Parsing and checking rules:
+
+* Bytes after the fields of the method are ignored (3.2); for Ed25519 that is everything after the
+  first 128 bytes following the method byte.
+* Username, password and token MUST be valid UTF-8 (no overlong forms, no surrogates, at most
+  U+10FFFF) and contain no U+0000; a producer refuses others. Credentials are compared byte for
+  byte (no Unicode normalisation, no case folding). An empty password or token is refused; an empty
+  username is passed on to the check.
+* `consumer_nonce` comes from the consumer's OS CSPRNG. `signature` is a plain Ed25519 signature
+  (RFC 8032 section 5.1, SHA-512; no prehash, no context variant) over the 84-byte message
+  `M = "SVKT-AUTH-ED25519-1" 0x00 (20 bytes) · nonce (32, from AuthRequest) · consumer_nonce (32)`.
+  The context string is the domain separation (an SSH authentication or `SSHSIG` blob never starts
+  with `"SVKT"`), the producer nonce binds the signature to the connection, the consumer nonce keeps
+  the key from signing a string the producer chose alone. `M` does not contain the producer's
+  address or port: a relay is not prevented. Consumers MUST send signatures as RFC 8032 5.1.6
+  produces them (canonical `R`, `S < L`).
+* **Verification.** A producer accepts an Ed25519 `AuthResponse` iff (1) the 32 public-key bytes
+  equal an entry of its allowed set byte for byte (checked first; a key that is not in the set is
+  never verified), (2) `S` (the second 32 bytes of the signature, little-endian) is `< L`, (3) `R`
+  (the first 32 bytes) decodes to a curve point and (4) `[8][S]B = [8]R + [8][k]A` with
+  `k = SHA-512(R bytes ‖ A bytes ‖ M) mod L` (the cofactored equation, RFC 8032 5.1.7). `R` is
+  decoded as Monocypher 4.0.2 does: `y` = the 32 bytes as an integer with the top bit cleared,
+  reduced mod p (a non-canonical `y >= p` is accepted); `x` from the curve equation, refused if
+  there is no square root; the top bit selects the parity of `x`, and `x = 0` with the top bit set
+  is taken as `x = 0`. The allowed set never contains a key that does not decode, is not canonically
+  encoded (`y >= p`) or has small order (`[8]A` is the identity).
+
+**Producer rules:**
+
+1. The header checks of 3.1 come first and are unchanged.
+2. After a valid consumer header the producer draws a fresh nonce, sends its stream header and one
+   `AuthRequest`. It sends nothing else, takes no snapshot and assigns no consumer slot until the
+   authentication succeeded. If no nonce can be drawn the connection is closed without a message; a
+   zero or reused nonce is never sent.
+3. The first message the consumer sends must be `AuthResponse`. Anything else (any other type, a
+   frame of size 0, or a size above 8192) is answered with `Error{AuthRequired}` (text: which methods
+   are accepted and that the consumer is too old to authenticate) and the connection is closed. No
+   second stream header.
+4. Exactly one `AuthResponse` per connection. It is refused when the method is not offered, the
+   payload is short, a length limit is exceeded, a credential is not valid UTF-8 or contains U+0000,
+   a password or token is empty, the public key is not in the allowed set, the signature does not
+   verify, or the check says no. Every refusal is the same answer, `Error{AuthFailed,
+   "authentication failed"}`, then close; it never says which part was wrong.
+5. A producer SHOULD limit failed checks per method: a budget of 5 that refills by 1 per second
+   (separate for password, token and key; an attempt whose verdict is "ok", and a key that is not in
+   the allowed set, cost nothing). An `AuthResponse` that arrives while its method's budget is empty
+   is not checked and is answered with `Error{AuthUnavailable}`, then close.
+6. A producer SHOULD close a connection that has not authenticated 10 s after accept: without an
+   `AuthResponse` by then with `Error{AuthRequired, "authentication timed out"}`; with one whose
+   verdict is not ready (a slow check) with `Error{AuthUnavailable}`.
+7. On success the connection is admitted like a new connection without authentication (section 3:
+   a free slot, else the slot of the consumer silent the longest if that is silent for more than
+   5 s, else `Error{Busy}` without a second stream header, then close); its last-receive time is the
+   admission time. Then `Hello` and the rest of the stream follow. Bytes the consumer sent after its
+   `AuthResponse` are kept and parsed as normal messages once the stream started. A producer MAY
+   close, without a message, a connection that sends more than 16 KiB before the verdict (the C++
+   and Python clients do).
+8. Before the verdict the producer applies neither the heartbeat rule nor the send deadline of
+   section 3, only the deadline of rule 6.
+9. Connections that have not authenticated SHOULD be bounded: at most 8 at a time (a newcomer that
+   finds the table full makes the producer close the one with the least progress: the oldest that
+   has not sent its header, else the oldest waiting for its `AuthResponse`; never one whose response
+   is being checked); on a bind address that is not loopback, at most 2 from one source address.
+   They do not count towards N, never get `Error{Busy}` and never replace a consumer.
+
+**Consumer rules:**
+
+1. A consumer sends no message before it has received the producer's first message (3.1).
+2. If the first message is `AuthRequest`, the consumer either sends exactly one `AuthResponse` with
+   one of the offered methods, or closes the connection. It then sends nothing until `Hello`; pings
+   start when `Hello` has arrived.
+3. An `AuthRequest` that is not the first message is ignored. `AuthRequest` is not part of the
+   trace: consumers do not store it in files.
+4. A consumer never sends credentials unless asked by an `AuthRequest`. To try another method after
+   `Error{AuthFailed}` (the answer to its `AuthResponse`, before `Hello`) it opens a new connection;
+   an `Error{AuthFailed}` after `Hello` is not such an answer.
+5. A consumer SHOULD NOT send a password or token to a peer that is not a loopback address unless
+   its user allowed it for that connection (the credential travels in clear).
+
+**Compatibility.** A consumer that predates revision 4 skips `AuthRequest` as an unknown type and
+sends its first Ping, which the producer answers with `Error{AuthRequired}` and a close (rule 3);
+codes 5 and 6 never reach it. A consumer of revision 4 needs no revision number to know what to
+send: only a producer of revision 4 or later sends `AuthRequest`, and the consumer answers only that
+message. Against an older producer `Hello` arrives right after the header as before.
+
 ## 4. Producer → consumer messages
 
 | type | name | payload |
@@ -223,9 +346,10 @@ stays open.
 | 0x0B | Pong | `u64 token` · `u64 consumer_ns` (echoed) · `u64 ticks` · `u64 monotonic_ns` · `u64 realtime_ns` |
 | 0x0C | Response | `u32 request_id` · `u8 status` (0 ok, 1 refused, 2 failed) · `str message` (e.g. the saved path) |
 | 0x0D | Goodbye | — producer shutting down |
-| 0x0E | Error | `u32 code` (1 Busy, 2 VersionMismatch, 3 Protocol) · `str message` |
+| 0x0E | Error | `u32 code` (1 Busy, 2 VersionMismatch, 3 Protocol, 4 AuthRequired: the consumer did not authenticate or not in time, 5 AuthFailed: an `AuthResponse` was refused, 6 AuthUnavailable: the `AuthResponse` was not checked (throttled, or no verdict in time); 4 - 6 are minor revision 4, section 3.3) · `str message` |
 | 0x0F | TierCoverage | `u64 source_track` · `u8 tier` · `u8 min_level` · `u64 t_first` · `u64 t_last` · `u64 discarded` — describes retained history: in [t_first, t_last] this thread's data only contains events with level ≥ min_level (`discarded` = running count of this thread's records that were offered to tier `tier` — recorded into tier 0, or demoted out of tier `tier`−1 — and dropped because their level was below its `min_level`; records ageing out of the last tier are not counted). Per thread, a tier-k range starts after the newest record that has already left tier k (retained in an older tier, or discarded on entry to one) and after the thread's records that aged out of the last tier or were otherwise lost: ranges of different tiers of one thread are disjoint, and no range covers time whose data has left the retained history. TierCoverage describes the history of one connection. A consumer that merges several connections of one instance MUST NOT join ranges of different connections across the gap between them, and detail it already received live for a time span supersedes reduced-detail coverage reported for that span by a later connection. |
 | 0x10 | SystemInfo | `u16 count` · `count` × (`str key` · `str value`) — facts about the producer's machine and entries its application added (minor revision 3), see below |
+| 0x11 | AuthRequest | `u8 nonce[32]` · `u8 method_count` · `u8 methods[method_count]` — the producer requires authentication (minor revision 4, section 3.3); sent only before `Hello`, never stored in files |
 
 **SystemInfo** describes the machine the producer runs on (the keys below) and carries entries the
 application adds under keys of its own, such as its version or configuration (C++
@@ -412,6 +536,7 @@ tracks carry `FiberSlice` records for the intervals they executed each fiber.
 | 0x82 | SaveRequest | `u32 request_id` · `u8 format` (0 native, 1 Chrome JSON) · `str tag` — producer saves a snapshot to its save directory. The producer chooses the file name: `<process>_<pid>_<UTC yyyymmdd-hhmmss>[_<tag>].svkt/.json`, `tag` sanitised to `[A-Za-z0-9_-]{0,48}` and `<process>` to a safe file-name subset (disallowed characters replaced by `_` or dropped — implementation-defined; empty → `process`), created exclusively (never overwrites), subject to quota (count and bytes of `*.svkt`/`*.json` in the save directory; over quota → refused, old files are never deleted) and rate limit (1 in flight, starts ≥ 5 s apart). Loopback peers need the producer's `allow_remote_save`, others `allow_remote_save_from_network`. Answered with Response (message = final path). The default save directory is private to the producer's user. |
 | 0x83 | SetStreamLevel | `u8 level` — streaming filter for this connection only: records below `level` are not sent; a `level` above 3 is treated as 3 (Critical). Never changes what is recorded; reset on disconnect. |
 | 0x84 | Bye | consumer disconnecting |
+| 0x85 | AuthResponse | `u8 method` · method fields (1 password: `str username` · `str password`; 2 token: `str token`; 3 Ed25519: `u8 public_key[32]` · `u8 consumer_nonce[32]` · `u8 signature[64]`) — only as the answer to `AuthRequest`, once per connection (minor revision 4, section 3.3) |
 
 ## 7. Discovery
 
@@ -556,4 +681,7 @@ Exporters (C++ library, reader library, Python client) MUST follow this mapping:
   predates a revision shows what it adds as described for unknown values (an async track as a
   custom one). 2 adds the severity bits of the record flags (section 5.1); a consumer that predates
   it ignores them and shows every record as Info. 3 adds the `SystemInfo` message (section 4),
-  which older consumers skip as an unknown type.
+  which older consumers skip as an unknown type. 4 adds authentication (section 3.3): the messages
+  `AuthRequest` and `AuthResponse`, the Error codes 4, 5 and 6, and the rule that a consumer sends
+  nothing before the producer's first message. A producer that requires authentication answers a
+  consumer that predates revision 4 with `Error{AuthRequired}`.

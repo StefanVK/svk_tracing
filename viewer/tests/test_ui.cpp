@@ -4,8 +4,11 @@
 
 #include "app.hpp"
 #include "format.hpp"
+#include "prefs.hpp"
 
-#include "../../tests/reader/builder.hpp"  // wire message builder (header-only)
+#include "../../tests/reader/builder.hpp"        // wire message builder (header-only)
+#include "../../tests/reader/key_files.hpp"      // OpenSSH key files, EnvOverride
+#include "../../tests/reader/mock_producer.hpp"  // a producer that can require authentication
 
 #include <imgui.h>
 #include <imgui_internal.h>  // (the open popup's window)
@@ -16,6 +19,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -4140,4 +4144,724 @@ TEST(ViewerUi, HeadlessUIThreadsOfOneNameAreGroupedUnderAHeaderThatCollapsesThem
     tl.set_thread_name_pinned("worker", false);
     settle();
     EXPECT_TRUE(group().laid_out);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Authentication (PROTOCOL 3.3): the prompt, the stored credentials, the command line's and the environment's
+// ---------------------------------------------------------------------------------------------------------------
+namespace {
+
+namespace proto = svkt::proto;
+using svkt::test::MockProducer;
+using Field = AuthPrompt::Field;
+
+// The environment of an authentication test: no SVKT_AUTH_* credentials, and the configuration directory (where the
+// default key file would be) an empty temporary directory.
+struct AuthEnv {
+    std::filesystem::path dir;
+    svkt::test::EnvOverride user{"SVKT_AUTH_USER", ""}, password{"SVKT_AUTH_PASSWORD", ""},
+        token{"SVKT_AUTH_TOKEN", ""}, key{"SVKT_AUTH_KEY", ""};
+    svkt::test::EnvOverride config;  // APPDATA (Windows) or XDG_CONFIG_HOME
+    explicit AuthEnv(const char* name)
+        : dir(std::filesystem::temp_directory_path() /
+              ("svkt_viewer_auth_" + std::string(name) + "_" + std::to_string(current_pid()))),
+#ifdef _WIN32
+          config("APPDATA", FileDialog::to_utf8(dir))
+#else
+          config("XDG_CONFIG_HOME", FileDialog::to_utf8(dir))
+#endif
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir, ec);
+    }
+    ~AuthEnv() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+    AuthEnv(const AuthEnv&) = delete;
+    AuthEnv& operator=(const AuthEnv&) = delete;
+};
+
+// Frames until pred() holds (a hang guard of 10 s): the connection's network thread works meanwhile.
+template <class Pred>
+bool frames_until(App& app, Pred pred, int timeout_ms = 10000) {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (std::chrono::steady_clock::now() < end) {
+        frame(app);
+        if (pred()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return pred();
+}
+
+// Frames for a while; false as soon as pred() holds.
+template <class Pred>
+bool frames_never(App& app, Pred pred, int ms) {
+    return !frames_until(app, pred, ms);
+}
+
+// The session's state for a failure message.
+std::string describe(App& app, const std::string& ep) {
+    const auto st = app.session_status(ep);
+    if (!st) return "no session for " + ep;
+    return std::string("state ") + conn_state_name(st->state) + ", auth outcome " +
+           std::to_string(int(st->auth.outcome)) + ", used " + std::to_string(st->auth.used) + ", error '" + st->error +
+           "', prompt " + (app.auth_prompt().is_open() ? "open" : "closed");
+}
+
+bool streaming(App& app, const std::string& ep) {
+    const auto st = app.session_status(ep);
+    return st && st->state == ConnState::Streaming && st->auth.outcome == AuthOutcome::Accepted;
+}
+
+bool ended(App& app, const std::string& ep) {
+    const auto st = app.session_status(ep);
+    return st && (st->state == ConnState::Failed || st->state == ConnState::Closed);
+}
+
+// Opens the context menu of the session row number i of Live sessions with a right-click: the left edge of the
+// Sources panel is tried from the top down until that row's menu is open.
+bool open_session_menu(App& app, int i) {
+    ImGuiContext& g = *GImGui;
+    ImGuiWindow* src = nullptr;
+    for (ImGuiWindow* w : g.Windows)
+        if (std::strstr(w->Name, "##sources")) src = w;
+    if (!src) return false;
+    const int row_id = i + 1000;  // (PushID in draw_sources_panel)
+    const ImGuiID menu = ImHashStr("##session_ctx", 0, ImHashData(&row_id, sizeof(row_id), src->ID));
+    for (float y = src->Pos.y + 4; y < src->Pos.y + src->Size.y; y += 4) {
+        const ImVec2 m(src->Pos.x + 14, y);
+        frame(app, &m);
+        frame(app, &m, 1, false);
+        frame(app, &m, 1, true);
+        frame(app, &m);
+        if (ImGui::IsPopupOpen(menu, ImGuiPopupFlags_None)) return true;
+        if (ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) key(app, ImGuiKey_Escape);  // (another item's menu)
+    }
+    return false;
+}
+
+// True when Dear ImGui's own copies of edited text hold s.
+bool imgui_text_state_holds(const std::string& s) {
+    auto holds = [&](const ImVector<char>& v) {
+        return v.Data && std::string_view(v.Data, size_t(v.Capacity)).find(s) != std::string_view::npos;
+    };
+    const ImGuiContext& g = *GImGui;
+    return holds(g.InputTextState.TextA) || holds(g.InputTextState.TextToRevertTo) ||
+           holds(g.InputTextState.CallbackTextBackup) || holds(g.InputTextDeactivatedState.TextA);
+}
+
+}  // namespace
+
+// headless UI: authentication prompt: only the offered fields; a refused token asks again with an empty field; Cancel
+// leaves the session with its error; the row's menu asks again; the right token streams; Reconnect reuses it
+TEST(ViewerUi, HeadlessUIAuthenticationPromptTokenRefusedCancelCredentialsMenuAcceptedReconnect) {
+    AuthEnv env("prompt");
+    MockProducer::Auth au;
+    au.require = true;
+    au.methods = {uint8_t(proto::AuthMethod::Token)};
+    au.token = "right-token";
+    MockProducer mock(MockProducer::Mode::Normal, 0, au);
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    AuthPrompt& p = app.auth_prompt();
+    const std::string ep = "127.0.0.1:" + std::to_string(mock.port);
+    ASSERT_TRUE(app.connect(ep));
+
+    // Nothing to send: the prompt opens, with only the token field; nothing was sent.
+    ASSERT_TRUE(frames_until(app, [&] { return p.is_open(); }));
+    frame(app);
+    EXPECT_EQ(p.request().endpoint, ep);
+    EXPECT_TRUE(p.shows(Field::Token));
+    EXPECT_FALSE(p.shows(Field::User) || p.shows(Field::Password) || p.shows(Field::KeyFile));
+    EXPECT_STREQ(p.reason(), "The producer requires authentication.");
+    EXPECT_EQ(mock.auth_responses.load(), 0);
+    EXPECT_TRUE(ended(app, ep));
+
+    // Typed into the token field (it has the keyboard), confirmed with Enter: refused, so the prompt comes back with
+    // "Authentication failed" and an empty token field.
+    ImGui::GetIO().AddInputCharactersUTF8("wrong-token");
+    frame(app);
+    EXPECT_EQ(p.text(Field::Token), "wrong-token");
+    key(app, ImGuiKey_Enter);
+    EXPECT_FALSE(p.is_open());
+    EXPECT_FALSE(imgui_text_state_holds("wrong-token"));  // (wiped with the prompt's buffers)
+    ASSERT_TRUE(frames_until(app, [&] { return p.is_open(); }));
+    frame(app);
+    EXPECT_STREQ(p.reason(), "Authentication failed.");
+    EXPECT_EQ(p.text(Field::Token), "");
+    ASSERT_EQ(mock.received().size(), 1u);
+    EXPECT_EQ(mock.received()[0].token, "wrong-token");
+    ASSERT_NE(app.stored_auth(ep), nullptr);
+    EXPECT_TRUE(app.stored_auth(ep)->token.empty());  // (a refused token is not kept)
+
+    // Cancel: the prompt does not come back by itself; the session shows its error.
+    p.press_cancel();
+    frame(app);
+    EXPECT_FALSE(p.is_open());
+    EXPECT_TRUE(frames_never(app, [&] { return p.is_open(); }, 300));
+    const auto st = app.session_status(ep);
+    ASSERT_TRUE(st.has_value());
+    EXPECT_EQ(st->state, ConnState::Failed);
+    EXPECT_EQ(st->auth.outcome, AuthOutcome::Refused);
+    EXPECT_FALSE(st->error.empty());
+
+    // The session row's context menu: Credentials... asks again.
+    ASSERT_TRUE(open_session_menu(app, 0));
+    {
+        const ImGuiWindow* menu = GImGui->OpenPopupStack[0].Window;
+        ASSERT_NE(menu, nullptr);
+        const ImVec2 item(menu->ContentRegionRect.Min.x + 10,
+                          menu->ContentRegionRect.Min.y + ImGui::GetFontSize() * 0.5f);
+        frame(app, &item);
+        frame(app, &item, 0, false);
+        frame(app, &item, 0, true);
+        frame(app, &item);
+    }
+    ASSERT_TRUE(p.is_open());
+    EXPECT_STREQ(p.reason(), "Authentication failed.");
+    EXPECT_EQ(p.text(Field::Token), "");
+
+    // The right token (typed: the empty field has the keyboard again): streaming, no prompt; the entry keeps the
+    // method that worked.
+    frame(app);
+    ImGui::GetIO().AddInputCharactersUTF8("right-token");
+    frame(app);
+    EXPECT_EQ(p.text(Field::Token), "right-token");
+    p.press_connect();
+    ASSERT_TRUE(frames_until(app, [&] { return streaming(app, ep); })) << describe(app, ep);
+    EXPECT_FALSE(p.is_open());
+    ASSERT_TRUE(frames_until(app, [&] { return app.stored_auth(ep)->method != 0; }));
+    EXPECT_EQ(app.stored_auth(ep)->method, uint8_t(proto::AuthMethod::Token));
+    EXPECT_EQ(app.session_status(ep)->auth.used, uint8_t(proto::AuthMethod::Token));
+
+    // Reconnect reuses the stored entry: no prompt.
+    ASSERT_TRUE(app.disconnect(ep));
+    ASSERT_TRUE(frames_until(app, [&] { return ended(app, ep); }));
+    ASSERT_TRUE(app.reconnect(ep));
+    ASSERT_TRUE(frames_until(app, [&] { return streaming(app, ep); })) << describe(app, ep);
+    EXPECT_FALSE(p.is_open());
+    const auto got = mock.received();
+    ASSERT_EQ(got.size(), 3u);
+    EXPECT_EQ(got[1].token, "right-token");
+    EXPECT_EQ(got[2].token, "right-token");
+    EXPECT_TRUE(got[2].accepted);
+
+    // Nothing secret in the log or the settings file's text.
+    for (const std::string& line : app.log_lines()) {
+        EXPECT_EQ(line.find("right-token"), std::string::npos) << line;
+        EXPECT_EQ(line.find("wrong-token"), std::string::npos) << line;
+    }
+    const std::string ini = format_prefs(app.timeline().settings);
+    EXPECT_EQ(ini.find("right-token"), std::string::npos);
+    EXPECT_EQ(ini.find("wrong-token"), std::string::npos);
+}
+
+// headless UI: authentication: the environment's token is sent to a command-line endpoint by itself; another endpoint
+// (discovered or typed in) gets a prompt prefilled with it, and nothing is sent before the user confirms
+TEST(ViewerUi, HeadlessUIAuthenticationEnvironmentTokenOnlyForCommandLineEndpointsPrefillsThePromptOtherwise) {
+    AuthEnv env("environment");
+    svkt::test::EnvOverride token("SVKT_AUTH_TOKEN", "env-token");
+    MockProducer::Auth au;
+    au.require = true;
+    au.methods = {uint8_t(proto::AuthMethod::Token)};
+    au.token = "env-token";
+    MockProducer mock(MockProducer::Mode::Normal, 0, au);
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    AuthPrompt& p = app.auth_prompt();
+    const std::string ep = "127.0.0.1:" + std::to_string(mock.port);
+
+    ASSERT_TRUE(app.connect(ep));  // (as a discovery row's connect button, or the address field)
+    ASSERT_TRUE(frames_until(app, [&] { return p.is_open(); }));
+    frame(app);
+    EXPECT_EQ(p.text(Field::Token), "env-token");
+    EXPECT_EQ(mock.auth_responses.load(), 0);
+    EXPECT_EQ(app.session_status(ep)->auth.outcome, AuthOutcome::NoCredentials);
+    p.press_cancel();
+    frame(app);
+
+    ASSERT_TRUE(app.connect(ep, /*command_line=*/true));
+    ASSERT_TRUE(frames_until(app, [&] { return streaming(app, ep); })) << describe(app, ep);
+    EXPECT_FALSE(p.is_open());
+    ASSERT_EQ(mock.received().size(), 1u);
+    EXPECT_EQ(mock.received()[0].token, "env-token");
+    EXPECT_TRUE(frames_never(app, [&] { return p.is_open(); }, 200));  // (the cancelled session does not ask again)
+    EXPECT_EQ(app.stored_auth(ep), nullptr);                           // (only the prompt stores credentials)
+}
+
+// headless UI: authentication: in automated runs (--screenshot, --selftest) no prompt: the session shows its error
+TEST(ViewerUi, HeadlessUIAuthenticationNoPromptInAutomatedRuns) {
+    AuthEnv env("automated");
+    MockProducer::Auth au;
+    au.require = true;
+    au.methods = {uint8_t(proto::AuthMethod::Password)};
+    au.user = "op";
+    au.password = "pw";
+    MockProducer mock(MockProducer::Mode::Normal, 0, au);
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    ao.auth_prompt = false;
+    App app(ao);
+    const std::string ep = "127.0.0.1:" + std::to_string(mock.port);
+    ASSERT_TRUE(app.connect(ep, true));
+    ASSERT_TRUE(frames_until(app, [&] { return ended(app, ep); }));
+    EXPECT_TRUE(frames_never(app, [&] { return app.auth_prompt().is_open(); }, 200));
+    const auto st = app.session_status(ep);
+    EXPECT_EQ(st->auth.outcome, AuthOutcome::NoCredentials);
+    EXPECT_NE(st->error.find("requires authentication"), std::string::npos) << st->error;
+    EXPECT_FALSE(app.prompt_credentials(ep));
+    EXPECT_EQ(mock.auth_responses.load(), 0);
+}
+
+// headless UI: authentication: a key file entered in the prompt logs in and is kept in the settings (the one
+// credential that is); the password fields are shown too, the token field is not
+TEST(ViewerUi, HeadlessUIAuthenticationKeyFileFromThePromptIsKeptInTheSettings) {
+    AuthEnv env("key");
+    const svkt::auth::Key32 seed = svkt::test::test_seed(0x23);
+    svkt::auth::Key32 pub{};
+    svkt::auth::ed25519_public_key(seed, pub);
+    const std::filesystem::path key_path = env.dir / "keys" / "viewer key";
+    std::filesystem::create_directories(key_path.parent_path());
+    std::ofstream(key_path, std::ios::binary) << svkt::test::openssh_key_file(seed);
+    MockProducer::Auth au;
+    au.require = true;
+    au.methods = {uint8_t(proto::AuthMethod::Password), uint8_t(proto::AuthMethod::Ed25519)};
+    au.user = "op";
+    au.password = "pw";
+    au.keys = {pub};
+    MockProducer mock(MockProducer::Mode::Normal, 0, au);
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    AuthPrompt& p = app.auth_prompt();
+    const std::string ep = "127.0.0.1:" + std::to_string(mock.port);
+    ASSERT_TRUE(app.connect(ep));
+    ASSERT_TRUE(frames_until(app, [&] { return p.is_open(); }));
+    frame(app);
+    EXPECT_TRUE(p.shows(Field::User) && p.shows(Field::Password) && p.shows(Field::KeyFile));
+    EXPECT_FALSE(p.shows(Field::Token));
+    EXPECT_EQ(p.text(Field::KeyFile), "");  // (no key file in the settings; the default one does not exist)
+    p.set_text(Field::KeyFile, FileDialog::to_utf8(key_path));
+    p.press_connect();
+    ASSERT_TRUE(frames_until(app, [&] { return streaming(app, ep); })) << describe(app, ep);
+    ASSERT_FALSE(mock.received().empty());
+    EXPECT_EQ(mock.received().back().method, uint8_t(proto::AuthMethod::Ed25519));
+    EXPECT_EQ(mock.received().back().public_key, pub);
+    ASSERT_TRUE(frames_until(app, [&] { return !app.timeline().settings.auth_key_file.empty(); }));
+    EXPECT_EQ(app.timeline().settings.auth_key_file, FileDialog::to_utf8(key_path));
+    EXPECT_EQ(app.stored_auth(ep)->method, uint8_t(proto::AuthMethod::Ed25519));
+    // A later endpoint without an entry uses the settings' key file (any endpoint, not only command-line ones).
+    ASSERT_TRUE(app.disconnect(ep));
+    ASSERT_TRUE(frames_until(app, [&] { return ended(app, ep); }));
+    ASSERT_TRUE(app.connect("localhost:" + std::to_string(mock.port)));
+    ASSERT_TRUE(frames_until(app, [&] { return streaming(app, "localhost:" + std::to_string(mock.port)); }));
+    EXPECT_FALSE(p.is_open());
+    EXPECT_EQ(mock.received().back().method, uint8_t(proto::AuthMethod::Ed25519));
+}
+
+// headless UI: authentication: the settings' key file that does not load (moved, half typed) fails the connection
+// before anything is sent: the prompt says why under its reason line, and with the field cleared the token logs in
+TEST(ViewerUi, HeadlessUIAuthenticationPromptShowsWhyTheKeyFileCouldNotBeUsed) {
+    AuthEnv env("badkey");
+    MockProducer::Auth au;
+    au.require = true;
+    au.methods = {uint8_t(proto::AuthMethod::Token), uint8_t(proto::AuthMethod::Ed25519)};
+    au.token = "tok";
+    MockProducer mock(MockProducer::Mode::Normal, 0, au);
+    Headless h;
+    AppOptions ao;
+    ao.discovery = false;
+    App app(ao);
+    AuthPrompt& p = app.auth_prompt();
+    const std::string missing = FileDialog::to_utf8(env.dir / "moved" / "id_ed25519");
+    app.timeline().settings.auth_key_file = missing;
+    const std::string ep = "127.0.0.1:" + std::to_string(mock.port);
+    ASSERT_TRUE(app.connect(ep));
+    ASSERT_TRUE(frames_until(app, [&] { return p.is_open(); })) << describe(app, ep);
+    frame(app);
+    EXPECT_STREQ(p.reason(), "The producer requires authentication.");
+    EXPECT_EQ(p.request().error, "key file " + missing + " does not exist");
+    EXPECT_EQ(p.text(Field::KeyFile), missing);
+    EXPECT_EQ(mock.auth_responses.load(), 0);
+    // The token field (empty: it has the keyboard) typed, the key file field cleared: the token goes.
+    ImGui::GetIO().AddInputCharactersUTF8("tok");
+    frame(app);
+    p.set_text(Field::KeyFile, "");
+    p.press_connect();
+    ASSERT_TRUE(frames_until(app, [&] { return streaming(app, ep); })) << describe(app, ep);
+    EXPECT_EQ(mock.received().back().method, uint8_t(proto::AuthMethod::Token));
+}
+
+// headless UI: authentication: a stored token goes by itself only to the producer that accepted it, as the endpoint's
+// discovery rows tell: Reconnect to the same instance sends it; when another process has the port, the prompt asks
+// (prefilled, saying so) and nothing is sent before the user confirms
+TEST(ViewerUi, HeadlessUIAuthenticationStoredTokenGoesByItselfOnlyToTheProducerThatAcceptedIt) {
+    AuthEnv env("instance");
+    MockProducer::Auth au;
+    au.require = true;
+    au.methods = {uint8_t(proto::AuthMethod::Token)};
+    au.token = "right-token";
+    MockProducer mock(MockProducer::Mode::Normal, 0, au);
+    const std::filesystem::path registry = env.dir / "registry";
+    std::filesystem::create_directories(registry);
+    // A registry file of a producer on the mock's port (this process's pid: a live process).
+    const auto announce = [&](uint64_t instance) {
+        for (const auto& f : std::filesystem::directory_iterator(registry)) std::filesystem::remove(f.path());
+        Announcement a;
+        a.protocol_version = proto::kVersion;
+        a.tcp_port = mock.port;
+        a.pid = current_pid();
+        a.instance_id = instance;
+        a.process_name = "mock";
+        a.host_name = "here";
+        a.clock_domain_id = "mock-domain";
+        const std::vector<uint8_t> bytes = encode_announcement(a);
+        char name[32];
+        std::snprintf(name, sizeof(name), "%016llx.ann", static_cast<unsigned long long>(instance));
+        std::ofstream(registry / name, std::ios::binary)
+            .write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+    };
+    Headless h;
+    AppOptions ao;
+    ao.multicast = false;
+    ao.registry_dir = FileDialog::to_utf8(registry);
+    App app(ao);
+    AuthPrompt& p = app.auth_prompt();
+    const std::string ep = "127.0.0.1:" + std::to_string(mock.port);
+    const auto shows_instance = [&](uint64_t instance) {
+        for (const ProducerInfo& pi : app.discovery()->producers())
+            if (pi.endpoint() == ep && pi.ann.instance_id == instance) return true;
+        return false;
+    };
+    announce(0x5151);  // (the instance the mock's Hello says)
+    ASSERT_NE(app.discovery(), nullptr);
+    ASSERT_TRUE(frames_until(app, [&] { return shows_instance(0x5151); }));
+
+    // Entered in the prompt and accepted.
+    ASSERT_TRUE(app.connect(ep));
+    ASSERT_TRUE(frames_until(app, [&] { return p.is_open(); }));
+    frame(app);
+    EXPECT_FALSE(p.request().other_process);
+    ImGui::GetIO().AddInputCharactersUTF8("right-token");
+    frame(app);
+    p.press_connect();
+    ASSERT_TRUE(frames_until(app, [&] { return streaming(app, ep); })) << describe(app, ep);
+    ASSERT_TRUE(frames_until(app, [&] { return app.stored_auth(ep)->method != 0; }));
+
+    // Reconnect to the same instance: sent without asking.
+    ASSERT_TRUE(app.disconnect(ep));
+    ASSERT_TRUE(frames_until(app, [&] { return ended(app, ep); }));
+    ASSERT_TRUE(app.reconnect(ep));
+    ASSERT_TRUE(frames_until(app, [&] { return streaming(app, ep); })) << describe(app, ep);
+    EXPECT_FALSE(p.is_open());
+    ASSERT_EQ(mock.received().size(), 2u);
+
+    // Another process on that port now: the token is held back, the prompt asks, prefilled.
+    ASSERT_TRUE(app.disconnect(ep));
+    ASSERT_TRUE(frames_until(app, [&] { return ended(app, ep); }));
+    mock.instance_id = 0x7777;
+    announce(0x7777);
+    ASSERT_TRUE(frames_until(app, [&] { return shows_instance(0x7777) && !shows_instance(0x5151); }));
+    ASSERT_TRUE(app.reconnect(ep));
+    ASSERT_TRUE(frames_until(app, [&] { return p.is_open(); })) << describe(app, ep);
+    frame(app);
+    EXPECT_EQ(mock.received().size(), 2u);
+    EXPECT_EQ(app.session_status(ep)->auth.outcome, AuthOutcome::NoCredentials);
+    EXPECT_TRUE(p.request().other_process);
+    EXPECT_EQ(p.request().accepted_pid, 4242u);  // (the pid the mock's Hello says)
+    EXPECT_EQ(p.text(Field::Token), "right-token");
+    bool logged = false;
+    for (const std::string& line : app.log_lines())
+        logged = logged || line.find("not the producer the stored credentials were given to") != std::string::npos;
+    EXPECT_TRUE(logged);
+    // Confirmed: sent, and bound to the new instance (Reconnect sends it by itself again).
+    p.press_connect();
+    ASSERT_TRUE(frames_until(app, [&] { return streaming(app, ep); })) << describe(app, ep);
+    ASSERT_EQ(mock.received().size(), 3u);
+    EXPECT_EQ(mock.received()[2].token, "right-token");
+    ASSERT_TRUE(frames_until(app, [&] { return app.stored_auth(ep)->method != 0; }));
+    ASSERT_TRUE(app.disconnect(ep));
+    ASSERT_TRUE(frames_until(app, [&] { return ended(app, ep); }));
+    ASSERT_TRUE(app.reconnect(ep));
+    ASSERT_TRUE(frames_until(app, [&] { return streaming(app, ep); })) << describe(app, ep);
+    EXPECT_FALSE(p.is_open());
+    EXPECT_EQ(mock.received().size(), 4u);
+
+    // The producer's row is gone (it exited; what answers there now is not known): asked again.
+    ASSERT_TRUE(app.disconnect(ep));
+    ASSERT_TRUE(frames_until(app, [&] { return ended(app, ep); }));
+    for (const auto& f : std::filesystem::directory_iterator(registry)) std::filesystem::remove(f.path());
+    ASSERT_TRUE(frames_until(app, [&] { return !shows_instance(0x7777); }));
+    ASSERT_TRUE(app.reconnect(ep));
+    ASSERT_TRUE(frames_until(app, [&] { return p.is_open(); })) << describe(app, ep);
+    EXPECT_TRUE(p.request().other_process);
+    EXPECT_EQ(mock.received().size(), 4u);
+    p.press_cancel();
+    frame(app);
+}
+
+namespace {
+// Adds the announcement of a producer on `port` (this process's pid: a live process) to the registry's files.
+void announce_also(const std::filesystem::path& registry, uint16_t port, uint64_t instance) {
+    Announcement a;
+    a.protocol_version = proto::kVersion;
+    a.tcp_port = port;
+    a.pid = current_pid();
+    a.instance_id = instance;
+    a.process_name = "mock";
+    a.host_name = "here";
+    a.clock_domain_id = "mock-domain";
+    const std::vector<uint8_t> bytes = encode_announcement(a);
+    char name[32];
+    std::snprintf(name, sizeof(name), "%016llx.ann", static_cast<unsigned long long>(instance));
+    std::ofstream(registry / name, std::ios::binary)
+        .write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+}
+
+// Replaces the registry's files by that announcement.
+void announce_only(const std::filesystem::path& registry, uint16_t port, uint64_t instance) {
+    for (const auto& f : std::filesystem::directory_iterator(registry)) std::filesystem::remove(f.path());
+    announce_also(registry, port, instance);
+}
+
+bool shows_instance(App& app, const std::string& ep, uint64_t instance) {
+    for (const ProducerInfo& pi : app.discovery()->producers())
+        if (pi.endpoint() == ep && pi.ann.instance_id == instance) return true;
+    return false;
+}
+}  // namespace
+
+// headless UI: authentication: a token confirmed in the prompt is bound to the process the prompt showed also when no
+// Hello accepts it (the producer could not check it, or was busy): Reconnect to that instance sends it, and once
+// another instance has the address the prompt asks and nothing is sent. Confirmed without a discovery row, it goes
+// to the prompt's connection only: after a session that ended without a Hello, Reconnect asks first.
+TEST(ViewerUi, HeadlessUIAuthenticationCredentialsAreBoundWhenConfirmedNotOnlyWhenAccepted) {
+    AuthEnv env("bind");
+    struct Case {
+        const char* name;
+        bool busy, row;
+    };
+    int n = 0;
+    for (const Case c : {Case{"unavailable", false, true}, Case{"busy", true, true},
+                         Case{"unavailable, no row", false, false}, Case{"busy, no row", true, false}}) {
+        SCOPED_TRACE(c.name);
+        MockProducer::Auth au;
+        au.require = true;
+        au.methods = {uint8_t(proto::AuthMethod::Token)};
+        au.token = "tok";
+        if (!c.busy) {
+            au.error_code = uint32_t(proto::ErrorCode::AuthUnavailable);
+            au.error_text = "the check timed out";
+        }
+        MockProducer mock(c.busy ? MockProducer::Mode::Busy : MockProducer::Mode::Normal, 0, au);
+        const std::filesystem::path registry = env.dir / ("registry" + std::to_string(++n));
+        std::filesystem::create_directories(registry);
+        Headless h;
+        AppOptions ao;
+        ao.multicast = false;
+        ao.registry_dir = FileDialog::to_utf8(registry);
+        App app(ao);
+        AuthPrompt& p = app.auth_prompt();
+        const std::string ep = "127.0.0.1:" + std::to_string(mock.port);
+        if (c.row) {
+            announce_only(registry, mock.port, 0x5151);
+            ASSERT_TRUE(frames_until(app, [&] { return shows_instance(app, ep, 0x5151); }));
+        }
+        ASSERT_TRUE(app.connect(ep));
+        ASSERT_TRUE(frames_until(app, [&] { return p.is_open(); })) << describe(app, ep);
+        frame(app);
+        ImGui::GetIO().AddInputCharactersUTF8("tok");
+        frame(app);
+        p.press_connect();
+        ASSERT_TRUE(frames_until(app, [&] { return !p.is_open(); }));
+        ASSERT_TRUE(frames_until(app, [&] { return mock.auth_responses.load() == 1 && ended(app, ep); }))
+            << describe(app, ep);
+        EXPECT_EQ(app.session_status(ep)->auth.outcome, c.busy ? AuthOutcome::Accepted : AuthOutcome::Unavailable);
+        EXPECT_FALSE(app.session_status(ep)->have_hello);
+        if (!c.busy) {  // (the prompt comes back for a session from the prompt that the producer could not check)
+            ASSERT_TRUE(frames_until(app, [&] { return p.is_open(); })) << describe(app, ep);
+            p.press_cancel();
+            frame(app);
+        }
+        if (c.row) {
+            // The same instance: sent by itself.
+            ASSERT_TRUE(app.reconnect(ep));
+            ASSERT_TRUE(frames_until(app, [&] { return mock.auth_responses.load() == 2 && ended(app, ep); }))
+                << describe(app, ep);
+            EXPECT_FALSE(p.is_open());
+            // Another instance has the address now.
+            mock.instance_id = 0x7777;
+            announce_only(registry, mock.port, 0x7777);
+            ASSERT_TRUE(
+                frames_until(app, [&] { return shows_instance(app, ep, 0x7777) && !shows_instance(app, ep, 0x5151); }));
+        }
+        const int sent = mock.auth_responses.load();
+        ASSERT_TRUE(app.reconnect(ep));
+        ASSERT_TRUE(frames_until(app, [&] { return p.is_open(); })) << describe(app, ep);
+        frame(app);
+        EXPECT_EQ(mock.auth_responses.load(), sent);
+        EXPECT_EQ(app.session_status(ep)->auth.outcome, AuthOutcome::NoCredentials);
+        EXPECT_EQ(p.request().other_process, c.row);
+        EXPECT_EQ(p.request().not_accepted, !c.row);  // (its own line: not accepted yet)
+        EXPECT_EQ(p.text(Field::Token), "tok");       // (prefilled: held back, not dropped)
+        EXPECT_TRUE(frames_never(app, [&] { return mock.auth_responses.load() != sent; }, 100));
+        p.press_cancel();
+        frame(app);
+    }
+}
+
+// headless UI: authentication: a discovery row that appears only after the Hello accepted the token (a typed-in
+// address, announced later) binds it to that instance: once the row is gone, Reconnect asks and sends nothing
+TEST(ViewerUi, HeadlessUIAuthenticationARowThatAppearsAfterTheHelloBindsTheToken) {
+    AuthEnv env("latch");
+    MockProducer::Auth au;
+    au.require = true;
+    au.methods = {uint8_t(proto::AuthMethod::Token)};
+    au.token = "tok";
+    MockProducer mock(MockProducer::Mode::Normal, 0, au);
+    const std::filesystem::path registry = env.dir / "registry";
+    std::filesystem::create_directories(registry);
+    Headless h;
+    AppOptions ao;
+    ao.multicast = false;
+    ao.registry_dir = FileDialog::to_utf8(registry);
+    App app(ao);
+    AuthPrompt& p = app.auth_prompt();
+    const std::string ep = "127.0.0.1:" + std::to_string(mock.port);
+    ASSERT_TRUE(app.connect(ep));
+    ASSERT_TRUE(frames_until(app, [&] { return p.is_open(); })) << describe(app, ep);
+    frame(app);
+    ImGui::GetIO().AddInputCharactersUTF8("tok");
+    frame(app);
+    p.press_connect();
+    ASSERT_TRUE(frames_until(app, [&] { return streaming(app, ep); })) << describe(app, ep);
+    ASSERT_TRUE(frames_until(app, [&] { return app.stored_auth(ep)->method != 0; }));
+    // No row yet: Reconnect sends it by itself (nothing to check against).
+    ASSERT_TRUE(app.disconnect(ep));
+    ASSERT_TRUE(frames_until(app, [&] { return ended(app, ep); }));
+    ASSERT_TRUE(app.reconnect(ep));
+    ASSERT_TRUE(frames_until(app, [&] { return streaming(app, ep); })) << describe(app, ep);
+    EXPECT_EQ(mock.auth_responses.load(), 2);
+    // The row of the accepted instance appears, then goes.
+    announce_only(registry, mock.port, 0x5151);
+    ASSERT_TRUE(frames_until(app, [&] { return shows_instance(app, ep, 0x5151); }));
+    frame(app);
+    ASSERT_TRUE(app.disconnect(ep));
+    ASSERT_TRUE(frames_until(app, [&] { return ended(app, ep); }));
+    for (const auto& f : std::filesystem::directory_iterator(registry)) std::filesystem::remove(f.path());
+    ASSERT_TRUE(frames_until(app, [&] { return !shows_instance(app, ep, 0x5151); }));
+    ASSERT_TRUE(app.reconnect(ep));
+    ASSERT_TRUE(frames_until(app, [&] { return p.is_open(); })) << describe(app, ep);
+    EXPECT_TRUE(p.request().other_process);
+    EXPECT_EQ(mock.auth_responses.load(), 2);
+    p.press_cancel();
+    frame(app);
+}
+
+// headless UI: authentication: rows of two instances on the endpoint (a restarted producer's stale row next to the
+// new one, until it expires): a confirm in the prompt sends the token once, on the prompt's connection, and the
+// session streams (bound to the prompt's row, the other row would hold it back and the prompt would come back)
+TEST(ViewerUi, HeadlessUIAuthenticationAConfirmWithRowsOfTwoInstancesSendsOnceAndStreams) {
+    AuthEnv env("tworows");
+    MockProducer::Auth au;
+    au.require = true;
+    au.methods = {uint8_t(proto::AuthMethod::Token)};
+    au.token = "tok";
+    MockProducer mock(MockProducer::Mode::Normal, 0, au);
+    const std::filesystem::path registry = env.dir / "registry";
+    std::filesystem::create_directories(registry);
+    Headless h;
+    AppOptions ao;
+    ao.multicast = false;
+    ao.registry_dir = FileDialog::to_utf8(registry);
+    App app(ao);
+    AuthPrompt& p = app.auth_prompt();
+    const std::string ep = "127.0.0.1:" + std::to_string(mock.port);
+    announce_only(registry, mock.port, 0x1111);  // (stale: the mock's Hello says 0x5151)
+    announce_also(registry, mock.port, 0x5151);
+    ASSERT_TRUE(frames_until(app, [&] { return shows_instance(app, ep, 0x1111) && shows_instance(app, ep, 0x5151); }));
+    ASSERT_TRUE(app.connect(ep));
+    ASSERT_TRUE(frames_until(app, [&] { return p.is_open(); })) << describe(app, ep);
+    frame(app);
+    EXPECT_TRUE(p.request().row);
+    ImGui::GetIO().AddInputCharactersUTF8("tok");
+    frame(app);
+    p.press_connect();
+    ASSERT_TRUE(frames_until(app, [&] { return streaming(app, ep); })) << describe(app, ep);
+    EXPECT_FALSE(p.is_open());
+    EXPECT_EQ(mock.auth_responses.load(), 1);
+    ASSERT_EQ(mock.received().size(), 1u);
+    EXPECT_EQ(mock.received()[0].token, "tok");
+    EXPECT_TRUE(frames_never(app, [&] { return p.is_open(); }, 100));
+    EXPECT_EQ(mock.auth_responses.load(), 1);
+    // The Hello bound it to the instance that accepted it: with the stale row gone, Reconnect sends it by itself.
+    ASSERT_TRUE(frames_until(app, [&] { return app.stored_auth(ep)->method != 0; }));
+    ASSERT_TRUE(app.disconnect(ep));
+    ASSERT_TRUE(frames_until(app, [&] { return ended(app, ep); }));
+    announce_only(registry, mock.port, 0x5151);
+    ASSERT_TRUE(frames_until(app, [&] { return !shows_instance(app, ep, 0x1111) && shows_instance(app, ep, 0x5151); }));
+    ASSERT_TRUE(app.reconnect(ep));
+    ASSERT_TRUE(frames_until(app, [&] { return streaming(app, ep); })) << describe(app, ep);
+    EXPECT_FALSE(p.is_open());
+    EXPECT_EQ(mock.auth_responses.load(), 2);
+}
+
+// authentication prompt: the permission to send in clear is asked for a network peer only, and the buffers are wiped
+// when it closes
+TEST(ViewerUi, AuthPromptCleartextOnlyForANetworkPeerBuffersWipedOnClose) {
+    Headless h;
+    auto run = [](AuthPrompt& p) {
+        AuthPrompt::Result r = AuthPrompt::Result::None;
+        for (int i = 0; i < 3 && r == AuthPrompt::Result::None; ++i) {
+            ImGui::GetIO().DeltaTime = 1.0f / 60.0f;
+            ImGui::NewFrame();
+            ImGui::Begin("##host");
+            ImGui::End();
+            r = p.draw();
+            ImGui::Render();
+        }
+        return r;
+    };
+    for (const bool network : {true, false}) {
+        AuthPrompt p;
+        AuthPrompt::Request r;
+        r.endpoint = network ? "10.0.0.5:47474" : "127.0.0.1:47474";
+        r.offered = 1u << unsigned(proto::AuthMethod::Token);
+        r.network = network;
+        r.values.token = "t0k3n";
+        r.values.key_file = "id";
+        p.open(r);
+        EXPECT_TRUE(p.request().values.token.empty());  // (the request keeps no secret)
+        EXPECT_EQ(p.text(Field::Token), "t0k3n");
+        p.set_cleartext_allowed(true);  // (the checkbox; only shown for a network peer)
+        p.press_connect();
+        EXPECT_EQ(run(p), AuthPrompt::Result::Connect);
+        EXPECT_FALSE(p.is_open());
+        EXPECT_EQ(p.text(Field::Token), "");
+        const AuthOptions v = p.take_values();
+        EXPECT_EQ(v.token, "t0k3n");
+        EXPECT_TRUE(v.username.empty() && v.password.empty());  // (fields not shown are not taken)
+        EXPECT_EQ(v.key_file, "id");
+        EXPECT_TRUE(v.use_default_keys);
+        EXPECT_EQ(v.allow_cleartext_network, network);
+        EXPECT_EQ(v.method, 0);
+    }
+    AuthPrompt p;
+    AuthPrompt::Request r;
+    r.endpoint = "127.0.0.1:1";
+    r.offered = 1u << unsigned(proto::AuthMethod::Password);
+    r.values.password = "secret";
+    p.open(r);
+    p.press_cancel();
+    EXPECT_EQ(run(p), AuthPrompt::Result::Cancel);
+    EXPECT_EQ(p.text(Field::Password), "");
+    EXPECT_TRUE(p.take_values().password.empty());
 }

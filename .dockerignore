@@ -12,6 +12,7 @@
 !python/
 !src/
 !tests/
+!third_party/
 !tools/
 !viewer/
 

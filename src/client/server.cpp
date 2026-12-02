@@ -11,9 +11,12 @@
 #include "server_hook.hpp"
 #include "streamer.hpp"
 
+#include <svkt/auth.hpp>
 #include <svkt/protocol.hpp>
 
 #include <algorithm>
+#include <array>
+#include <cassert>
 #include <atomic>
 #include <cinttypes>
 #include <condition_variable>
@@ -22,6 +25,7 @@
 #include <ctime>
 #include <deque>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -78,20 +82,156 @@ constexpr size_t kNoSlot = ~size_t(0);
 // made 1 s intervals jump by up to ~1.3 ms and reorder causally related events across processes. At 10 Hz the
 // jumps stay in the 10 us range; the cost is 32 bytes per sample.
 constexpr uint64_t kClockSyncIntervalNs = 100000000ull;
+// Authentication (PROTOCOL 3.3, design 2.5 / 2.6 / 5.8)
+constexpr size_t kMaxPending = 8;                // connections that have not authenticated yet
+constexpr size_t kPendingInputCap = 16u * 1024;  // input buffered before the verdict; more closes the connection
+constexpr size_t kAuthKeysFileMax = 64u * 1024;  // allowed_keys_file larger than this gives no keys
+constexpr uint32_t kAuthPerSourceNetwork = 2;    // pending connections per source address on a non-loopback bind
+constexpr const char* kAuthFailedText = "authentication failed";
+constexpr const char* kBusyText = "the producer already serves its maximum number of consumers";
 
 constexpr uint64_t ms_to_ns(uint64_t v) { return v * 1000000ull; }
 uint64_t mono() { return clk::monotonic_ns(); }
 
-std::vector<uint8_t> error_reply(proto::ErrorCode code, std::string_view msg) {
-    std::vector<uint8_t> out;
-    proto::write_stream_header(out, proto::Role::Producer);
+void append_error(std::vector<uint8_t>& out, proto::ErrorCode code, std::string_view msg) {
     proto::Writer w(out);
     size_t tok = w.begin_message(proto::Msg::Error);
     w.u32(static_cast<uint32_t>(code));
     w.str(msg, proto::kMaxTextBytes);
     w.end_message(tok);
+}
+
+std::vector<uint8_t> error_reply(proto::ErrorCode code, std::string_view msg) {
+    std::vector<uint8_t> out;
+    proto::write_stream_header(out, proto::Role::Producer);
+    append_error(out, code, msg);
     return out;
 }
+
+enum class HeaderCheck { Ok, BadMagic, BadVersion, BadRole };
+// The consumer's 8-byte stream header (PROTOCOL 3.1).
+HeaderCheck check_header(const uint8_t* h) {
+    if (std::memcmp(h, proto::kStreamMagic, 4) != 0) return HeaderCheck::BadMagic;
+    uint16_t version, role;
+    std::memcpy(&version, h + 4, 2);
+    std::memcpy(&role, h + 6, 2);
+    if (version != proto::kVersion) return HeaderCheck::BadVersion;
+    if (role != static_cast<uint16_t>(proto::Role::Consumer)) return HeaderCheck::BadRole;
+    return HeaderCheck::Ok;
+}
+
+// The validated authentication configuration, built once from the first server start's Config (only digests of
+// the fixed credentials). Process-global and never freed while a server thread may run (server_release() frees it
+// at the unload of a Windows DLL): a server instance whose stop() timed out may still use it.
+struct AuthSetup {
+    bool password = false, token = false, key = false;  // methods offered
+    bool password_fixed = false, token_fixed = false;
+    auth::Digest64 user_digest{}, password_digest{}, token_digest{};
+    std::function<bool(std::string_view, std::string_view)> password_check;
+    std::function<bool(std::string_view)> token_check;
+    std::vector<auth::Key32> keys;  // from Config::auth::allowed_keys
+    std::string keys_file;          // allowed_keys_file, read at each key attempt
+    bool offers(uint8_t method) const {
+        switch (static_cast<proto::AuthMethod>(method)) {
+            case proto::AuthMethod::Password: return password;
+            case proto::AuthMethod::Token: return token;
+            case proto::AuthMethod::Ed25519: return key;
+        }
+        return false;
+    }
+    // "password, token, key" (the offered ones, ascending method id)
+    std::string methods_text() const {
+        std::string s;
+        auto add = [&](bool on, const char* n) {
+            if (!on) return;
+            if (!s.empty()) s += ", ";
+            s += n;
+        };
+        add(password, "password");
+        add(token, "token");
+        add(key, "key");
+        return s;
+    }
+};
+
+// A check for the auth worker. Owns copies of the credentials; every copy is wiped when the job is destroyed (also
+// a moved-from one: auth::wipe covers the whole buffer of a string, its small-string buffer included) and when
+// another job is assigned over it (std::deque::erase in the middle of the queue move-assigns the neighbours over
+// the erased job, and a std::string move assignment may free the target's buffer without wiping it: MSVC, libc++).
+struct AuthJob {
+    uint64_t conn_id = 0;
+    uint64_t deadline = 0;  // mono(): the worker skips the job after this
+    uint8_t method = 0;
+    std::string user, secret;  // password: user + password; token: secret
+    auth::Key32 key{};
+    std::array<uint8_t, proto::kAuthSignedMessageSize> msg{};
+    auth::Sig64 sig{};
+
+    AuthJob() = default;
+    AuthJob(AuthJob&&) noexcept = default;
+    AuthJob& operator=(AuthJob&& o) noexcept {
+        if (this == &o) return *this;
+        auth::wipe(user);
+        auth::wipe(secret);
+        conn_id = o.conn_id;
+        deadline = o.deadline;
+        method = o.method;
+        user = std::move(o.user);
+        secret = std::move(o.secret);
+        key = o.key;
+        msg = o.msg;
+        sig = o.sig;
+        return *this;
+    }
+    AuthJob(const AuthJob&) = delete;
+    AuthJob& operator=(const AuthJob&) = delete;
+    ~AuthJob() {
+        auth::wipe(user);
+        auth::wipe(secret);
+    }
+};
+enum class Verdict : uint8_t { Ok, Refused, NotMember, Exception, Expired };
+struct AuthDone {
+    uint64_t conn_id = 0;
+    uint8_t method = 0;
+    Verdict verdict = Verdict::Refused;
+};
+
+// Throttle bucket of one method (design 2.6), server thread only.
+struct Bucket {
+    double tokens = 0;
+    uint64_t t_refill = 0;
+};
+
+// A connection that has not authenticated yet (authentication on only).
+struct Pending {
+    enum class St : uint8_t { Header, Response, Queued };
+    net::Socket s;
+    net::Addr4 peer;
+    uint64_t id = 0;
+    uint64_t t_accept = 0;
+    St st = St::Header;
+    uint8_t method = 0;        // of the queued job (its throttle bucket)
+    std::vector<uint8_t> in;   // reserved once (no reallocation leaves a credential in freed memory); wiped
+    std::vector<uint8_t> out;  // stream header + AuthRequest
+    size_t sent = 0;           // bytes of out already sent
+    uint8_t nonce[proto::kAuthNonceSize]{};
+
+    Pending() = default;
+    Pending(Pending&&) noexcept = default;
+    Pending& operator=(Pending&&) noexcept = default;
+    Pending(const Pending&) = delete;
+    Pending& operator=(const Pending&) = delete;
+    ~Pending() {  // NOLINT(bugprone-exception-escape): resize() up to the capacity never allocates
+        // `in` may hold credentials: the whole buffer (resize value-initialises the bytes beyond size()).
+        if (in.capacity() == 0) return;
+        in.resize(in.capacity());
+        auth::wipe(in.data(), in.size());
+    }
+};
+
+// Monotonic over every server instance of the process (Stats::auth_failures).
+std::atomic<uint64_t> g_auth_failures{0};
 
 struct Conn {
     net::Socket s;
@@ -132,15 +272,19 @@ struct SaveDone {
 
 class Server {
 public:
-    bool start(Global& g);
+    // auth: the validated authentication setup, null = authentication off.
+    bool start(Global& g, const AuthSetup* auth_setup);
     void stop();
-    // stop() timed out and a thread of this instance is still busy (a long save or snapshot).
-    bool exiting() const { return !running_.load() && (thread_running_.load() || saver_running_.load()); }
-    // Safe to delete: stopped, and both threads joined or past their last access to this object (the running
+    // stop() timed out and a thread of this instance is still busy (a long save or snapshot, a hung auth callback).
+    bool exiting() const {
+        return !running_.load() && (thread_running_.load() || saver_running_.load() || auth_running_.load());
+    }
+    // Safe to delete: stopped, and every thread joined or past its last access to this object (the running
     // flags are their final stores). A thread that was never joined nor detached would std::terminate().
     bool releasable() const {
         return !running_.load(std::memory_order_acquire) && !thread_running_.load(std::memory_order_acquire) &&
-               !saver_running_.load(std::memory_order_acquire) && !thread_.joinable() && !saver_.joinable();
+               !saver_running_.load(std::memory_order_acquire) && !auth_running_.load(std::memory_order_acquire) &&
+               !thread_.joinable() && !saver_.joinable() && !auth_.joinable();
     }
     Server* retired_next = nullptr;  // list of replaced instances (see g_server_retired); g_server_mu
     ServerStatus status() const {
@@ -150,6 +294,7 @@ public:
         s.port = port_pub_.load(std::memory_order_relaxed);
         s.events_streamed = streamed_.load(std::memory_order_relaxed);
         s.events_dropped_stream = lost_.load(std::memory_order_relaxed);
+        s.auth_failures = g_auth_failures.load(std::memory_order_relaxed);
         return s;
     }
     ServerDetails details() {
@@ -175,8 +320,37 @@ private:
     // Connections are addressed by slot: anything that may close one (the slot's optional is then empty)
     // takes the slot index, and callers check conns_[i] afterwards.
     void accept_all(uint64_t now);
+    // A free slot, else the slot of the consumer silent the longest if that one has been silent beyond the replace
+    // threshold (closed here), else kNoSlot (Busy; counted). The caller emplaces the new Conn.
+    size_t admit(uint64_t now);
     void service_conn(size_t i, uint64_t now, std::vector<uint8_t>& rbuf);
     void handshake(size_t i, uint64_t now);
+    // The second half of a handshake: snapshot, Hello and the rest (Streamer::start); `prefix` (the stream header,
+    // or what an authenticated connection has not sent yet of its AuthRequest) goes first.
+    void begin_stream(size_t i, uint64_t now, const std::vector<uint8_t>& prefix);
+
+    // Authentication (PROTOCOL 3.3): pending connections are addressed by their index in pending_ like slots.
+    void accept_pending(net::Socket&& s, const net::Addr4& peer, uint64_t now);
+    void service_pending(uint64_t now);
+    void service_pending_one(size_t k, uint64_t now);
+    void handle_auth_response(size_t k, uint32_t size, uint64_t now);
+    bool flush_pending(Pending& p);
+    void close_pending(size_t k) noexcept;
+    // The unsent rest of the AuthRequest, then Error (no second stream header), through the linger list.
+    void pending_reply(size_t k, proto::ErrorCode code, std::string_view msg, uint64_t now);
+    void refused(size_t k, uint64_t now);  // Error{AuthFailed}, counted
+    void cancel_job(uint64_t conn_id) noexcept;
+    void deliver_auth_results(uint64_t now);
+    void deliver_auth_result(const AuthDone& d, uint64_t now);
+    Bucket& bucket(uint8_t method, uint64_t now);
+    void refund(uint8_t method, uint64_t now);
+    void auth_main();
+    Verdict check_job(const AuthJob& job) noexcept;
+    template <class F>
+    void count(F&& f) {
+        std::lock_guard<std::mutex> lk(details_mu_);
+        f(details_);
+    }
     void parse_messages(size_t i, uint64_t now);
     void handle_message(size_t i, uint8_t type, proto::Reader& r, uint64_t now);
     void handle_save(size_t i, uint32_t request_id, uint8_t format, std::string_view tag, uint64_t now);
@@ -205,9 +379,22 @@ private:
     ServerTestHooks hooks_;
     uint64_t interval_ns_ = 2000000;
 
-    std::thread thread_, saver_;
+    std::thread thread_, saver_, auth_;
     std::atomic<bool> stop_{false};
-    std::atomic<bool> thread_running_{false}, saver_running_{false};
+    std::atomic<bool> thread_running_{false}, saver_running_{false}, auth_running_{false};
+
+    // authentication (all null / empty when it is off)
+    const AuthSetup* auth_cfg_ = nullptr;
+    std::vector<std::optional<Pending>> pending_;  // kMaxPending entries when authentication is on
+    bool bind_loopback_ = true;
+    Bucket buckets_[3];  // per method (id - 1), server thread only
+    uint32_t bucket_budget_ = 0, bucket_refill_ms_ = 0;
+    // auth worker mailbox
+    std::mutex auth_mu_;
+    std::condition_variable auth_cv_;
+    std::deque<AuthJob> auth_q_;
+    std::vector<AuthDone> auth_done_;
+    bool auth_stop_ = false;
 
     // save worker
     std::mutex save_mu_;
@@ -229,11 +416,23 @@ private:
 // ---------------------------------------------------------------------------------------
 // Lifecycle
 // ---------------------------------------------------------------------------------------
-bool Server::start(Global& g) {
+bool Server::start(Global& g, const AuthSetup* auth_setup) {
     if (running_.load()) return true;
-    if (thread_running_.load() || saver_running_.load()) return false;  // a previous instance is still exiting
+    // a previous run of this instance is still exiting
+    if (thread_running_.load() || saver_running_.load() || auth_running_.load()) return false;
     g_ = &g;
     hooks_ = server_test_hooks();
+    if (auth_setup) {
+        // Fail closed: without a random source no nonce can be drawn, so no server (design section 6).
+        uint8_t probe[proto::kAuthNonceSize];
+        const auth::Rng r = auth::random_bytes(probe, sizeof probe);
+        auth::wipe(probe, sizeof probe);
+        if (r != auth::Rng::Ok) {
+            std::fprintf(stderr, "svkt: streaming server not started: auth: %s\n",
+                         r == auth::Rng::NotReady ? "no random source yet" : "no random source");
+            return false;
+        }
+    }
     std::string err;
     uint16_t port = 0;
     net::Socket l;
@@ -243,6 +442,7 @@ bool Server::start(Global& g) {
     }
     if (thread_.joinable()) thread_.join();
     if (saver_.joinable()) saver_.join();
+    if (auth_.joinable()) auth_.join();
     listen_ = std::move(l);
     port_ = port;
     // (A restart keeps the first init()'s config, so the slot count never changes; every slot is empty here.)
@@ -250,8 +450,19 @@ bool Server::start(Global& g) {
     conns_.clear();
     conns_.resize(slots);
     if (streamers_.size() < slots) streamers_.resize(slots);
+    auth_cfg_ = auth_setup;
+    pending_.clear();
+    pending_.resize(auth_setup ? kMaxPending : 0);
+    uint32_t bind_ip = 0;
+    bind_loopback_ = net::parse_ipv4(g.cfg.bind_address, bind_ip) && net::is_loopback(bind_ip);
+    bucket_budget_ = hooks_.auth_budget;
+    bucket_refill_ms_ = hooks_.auth_refill_ms;
+    for (Bucket& b : buckets_) {
+        b.tokens = bucket_budget_;
+        b.t_refill = mono();
+    }
     items_.clear();
-    items_.reserve(1 + slots + kMaxLingering);
+    items_.reserve(1 + slots + pending_.size() + kMaxLingering);
     caps_ = proto::caps::OpenZones | proto::caps::PingPong | proto::caps::SetStreamLevel;
     if (g.cfg.allow_remote_save || g.cfg.allow_remote_save_from_network) caps_ |= proto::caps::SaveRequest;
     interval_ns_ = ms_to_ns(std::clamp<uint32_t>(g.cfg.stream_interval_ms, 1u, 100u));
@@ -286,16 +497,41 @@ bool Server::start(Global& g) {
         job_.reset();
         done_.clear();
     }
+    {
+        std::lock_guard<std::mutex> lk(auth_mu_);
+        auth_stop_ = false;
+        auth_q_.clear();
+        auth_done_.clear();
+    }
     try {
         thread_running_.store(true);
         thread_ = std::thread(&Server::run, this);
         saver_running_.store(true);
         saver_ = std::thread(&Server::save_main, this);
+        if (auth_setup) {
+            auth_running_.store(true);
+            auth_ = std::thread(&Server::auth_main, this);
+        }
     } catch (...) {
+        // Every thread that did start waits for its stop flag: set them all, then join them all, and only then
+        // clear the running flags (a flag cleared before its thread ended would let a restart race it).
         stop_.store(true);
+        {
+            std::lock_guard<std::mutex> lk(save_mu_);
+            save_stop_ = true;
+        }
+        save_cv_.notify_all();
+        {
+            std::lock_guard<std::mutex> lk(auth_mu_);
+            auth_stop_ = true;
+        }
+        auth_cv_.notify_all();
         if (thread_.joinable()) thread_.join();
+        if (saver_.joinable()) saver_.join();
+        if (auth_.joinable()) auth_.join();
         thread_running_.store(false);
         saver_running_.store(false);
+        auth_running_.store(false);
         disc_.stop();
         listen_.close();
         return false;
@@ -342,9 +578,19 @@ void Server::stop() {
         }
         save_cv_.notify_all();
     }
+    if (!thread_gone(auth_)) {  // (a terminated auth worker may have held auth_mu_)
+        {
+            std::lock_guard<std::mutex> lk(auth_mu_);
+            auth_stop_ = true;
+        }
+        auth_cv_.notify_all();
+    }
     const bool exiting = g_process_exiting.load(std::memory_order_acquire);
     bounded_join(thread_, thread_running_, exiting ? 1000000000ull : 3000000000ull);
     bounded_join(saver_, saver_running_, exiting ? 200000000ull : 3000000000ull);
+    // A callback that hangs must not hang shutdown(): the thread is detached after the bound (the Server object and
+    // the AuthSetup it uses are never destroyed while it runs).
+    bounded_join(auth_, auth_running_, exiting ? 200000000ull : 3000000000ull);
     running_.store(false, std::memory_order_release);
     connected_.store(false);
     port_pub_.store(0);
@@ -410,6 +656,17 @@ void Server::iterate(std::vector<uint8_t>& rbuf) {
         if (c.streaming && c.st->in_history() && c.st->out().size() - c.sent < kLowWater) pump_now = true;
         items_.push_back(it);
     }
+    // Pending connections: also while one waits for a verdict, the timeout is the stream interval (the verdict is
+    // polled for, never signalled).
+    for (const auto& op : pending_) {
+        if (!op) continue;
+        any_conn = true;
+        net::PollItem it;
+        it.fd = op->s.get();
+        it.want_read = true;
+        it.want_write = op->sent < op->out.size();
+        items_.push_back(it);
+    }
     for (auto& l : lingering_) {
         if (items_.size() == items_.capacity()) break;
         net::PollItem it;
@@ -440,6 +697,11 @@ void Server::iterate(std::vector<uint8_t>& rbuf) {
     // (silent > replace_silence_ms) then sees the Pings that arrived while the previous pass was busy (a long
     // handshake snapshot), instead of taking a consumer that kept pinging for a silent one.
     accept_all(now);
+    if (auth_cfg_) {
+        // The same holds for admitting an authenticated connection (after the slots' sockets were read).
+        service_pending(now);
+        deliver_auth_results(now);
+    }
     service_lingering(now, rbuf);
     deliver_save_results();
     if (disc_.running() && !stop_.load(std::memory_order_relaxed)) {
@@ -478,6 +740,7 @@ void Server::drop_conn(size_t i) noexcept {
 
 void Server::drop_all() noexcept {
     for (size_t i = 0; i < conns_.size(); ++i) drop_conn(i);
+    for (size_t k = 0; k < pending_.size(); ++k) close_pending(k);
 }
 
 size_t Server::streaming_count() const {
@@ -502,8 +765,12 @@ void Server::publish() {
     streamed_.store(c.records_sent, std::memory_order_relaxed);
     lost_.store(c.records_lost, std::memory_order_relaxed);
     connected_.store(consumers > 0, std::memory_order_relaxed);
+    uint32_t pending = 0;
+    for (const auto& op : pending_)
+        if (op) ++pending;
     std::lock_guard<std::mutex> lk(details_mu_);
     details_.consumers = static_cast<uint32_t>(consumers);
+    details_.pending = pending;
     details_.records_sent = c.records_sent;
     details_.records_lost = c.records_lost;
     details_.records_recovered = c.records_recovered;
@@ -551,6 +818,7 @@ void Server::goodbye_and_close() {
         if (conns_[i]->streaming) net::shutdown_send(conns_[i]->s.get());
         close_conn(i);
     }
+    for (size_t k = 0; k < pending_.size(); ++k) close_pending(k);  // no Goodbye: they never got Hello
 }
 
 void Server::accept_all(uint64_t now) {
@@ -574,33 +842,21 @@ void Server::accept_all(uint64_t now) {
             std::lock_guard<std::mutex> lk(details_mu_);
             ++details_.connections_accepted;
         }
-        // A free slot, else (PROTOCOL 3) the slot of the connection silent the longest if that one has been silent
-        // beyond the replace threshold, else Busy.
-        size_t slot = kNoSlot;
-        size_t stalest = kNoSlot;
-        for (size_t k = 0; k < conns_.size() && slot == kNoSlot; ++k) {
-            if (!conns_[k]) slot = k;
-            else if (stalest == kNoSlot || conns_[k]->t_last_rx < conns_[stalest]->t_last_rx) stalest = k;
+        if (auth_cfg_) {
+            // Authentication on: no slot, no Busy, no replace before the connection authenticated (design 2.5).
+            // An exception (allocation failure) costs the newcomer only (accept_pending changes nothing before its
+            // allocation; `s` still owns the socket then and closes it), not every consumer (on_exception).
+            try {
+                accept_pending(std::move(s), peer, now);
+            } catch (...) {
+                count([](ServerDetails& d) { ++d.exceptions; });
+            }
+            continue;
         }
+        const size_t slot = admit(now);
         if (slot == kNoSlot) {
-            if (now - conns_[stalest]->t_last_rx <= ms_to_ns(hooks_.replace_silence_ms)) {
-                {
-                    std::lock_guard<std::mutex> lk(details_mu_);
-                    ++details_.connections_rejected_busy;
-                }
-                linger(
-                    std::move(s),
-                    error_reply(proto::ErrorCode::Busy, "the producer already serves its maximum number of consumers"),
-                    now);
-                continue;
-            }
-            // that consumer has been silent too long: the new connection replaces it
-            {
-                std::lock_guard<std::mutex> lk(details_mu_);
-                ++details_.connections_replaced;
-            }
-            close_conn(stalest);
-            slot = stalest;
+            linger(std::move(s), error_reply(proto::ErrorCode::Busy, kBusyText), now);
+            continue;
         }
         Conn& c = conns_[slot].emplace();
         c.s = std::move(s);
@@ -609,6 +865,30 @@ void Server::accept_all(uint64_t now) {
         c.t_last_rx = now;
         c.t_last_progress = now;
     }
+}
+
+size_t Server::admit(uint64_t now) {
+    // A free slot, else (PROTOCOL 3) the slot of the connection silent the longest if that one has been silent
+    // beyond the replace threshold, else Busy.
+    size_t slot = kNoSlot;
+    size_t stalest = kNoSlot;
+    for (size_t k = 0; k < conns_.size() && slot == kNoSlot; ++k) {
+        if (!conns_[k]) slot = k;
+        else if (stalest == kNoSlot || conns_[k]->t_last_rx < conns_[stalest]->t_last_rx) stalest = k;
+    }
+    if (slot != kNoSlot) return slot;
+    if (now - conns_[stalest]->t_last_rx <= ms_to_ns(hooks_.replace_silence_ms)) {
+        std::lock_guard<std::mutex> lk(details_mu_);
+        ++details_.connections_rejected_busy;
+        return kNoSlot;
+    }
+    // that consumer has been silent too long: the new connection replaces it
+    {
+        std::lock_guard<std::mutex> lk(details_mu_);
+        ++details_.connections_replaced;
+    }
+    close_conn(stalest);
+    return stalest;
 }
 
 void Server::close_conn(size_t i) {
@@ -789,34 +1069,40 @@ void Server::flush_conn(size_t i, uint64_t now) {
 
 void Server::handshake(size_t i, uint64_t now) {
     Conn& c = *conns_[i];
-    const uint8_t* h = c.in.data();
-    if (std::memcmp(h, proto::kStreamMagic, 4) != 0) {
+    const HeaderCheck hc = check_header(c.in.data());
+    if (hc == HeaderCheck::BadMagic) {
         close_conn(i);  // not an SVKT consumer
         return;
     }
-    uint16_t version, role;
-    std::memcpy(&version, h + 4, 2);
-    std::memcpy(&role, h + 6, 2);
     c.in.erase(c.in.begin(), c.in.begin() + static_cast<ptrdiff_t>(proto::kStreamHeaderSize));
-    if (version != proto::kVersion) {
+    if (hc == HeaderCheck::BadVersion) {
         reject_conn(i, proto::ErrorCode::VersionMismatch, "unsupported protocol version");
         return;
     }
-    if (role != static_cast<uint16_t>(proto::Role::Consumer)) {
+    if (hc == HeaderCheck::BadRole) {
         reject_conn(i, proto::ErrorCode::Protocol, "expected the consumer role");
         return;
     }
+    std::vector<uint8_t> hdr;
+    proto::write_stream_header(hdr, proto::Role::Producer);
+    begin_stream(i, now, hdr);
+}
+
+void Server::begin_stream(size_t i, uint64_t now, const std::vector<uint8_t>& prefix) {
+    Conn& c = *conns_[i];
     if (!streamers_[i]) streamers_[i] = std::make_unique<Streamer>(*g_);
     c.st = streamers_[i].get();
     c.streaming = true;
     if (streaming_count() == 1) out_peak_ = 0;  // (the peak describes the consumers since one was alone)
     c.st->start(caps_);                         // snapshot + Hello, clock log, HistoryBegin, TierCoverage
+    {
+        std::lock_guard<std::mutex> lk(details_mu_);
+        ++details_.snapshots;
+    }
     if (hooks_.throw_in_handshake) throw std::bad_alloc();
     if (hooks_.handshake_delay_ms) std::this_thread::sleep_for(std::chrono::milliseconds(hooks_.handshake_delay_ms));
-    std::vector<uint8_t> hdr;
-    proto::write_stream_header(hdr, proto::Role::Producer);
     std::vector<uint8_t>& out = c.st->out();
-    out.insert(out.begin(), hdr.begin(), hdr.end());
+    out.insert(out.begin(), prefix.begin(), prefix.end());
     c.sent = 0;
     c.t_last_progress = now;
     c.next_pass = 0;
@@ -969,6 +1255,470 @@ void Server::deliver_save_results() {
 }
 
 // ---------------------------------------------------------------------------------------
+// Authentication (PROTOCOL 3.3): pending connections on the server thread
+// ---------------------------------------------------------------------------------------
+void Server::accept_pending(net::Socket&& s, const net::Addr4& peer, uint64_t now) {
+    // The input buffer first, before anything changes (no eviction for a newcomer that then fails): reserved once,
+    // never reallocated, so no credential is left behind in freed memory.
+    if (hooks_.throw_in_auth_accept) throw std::bad_alloc();
+    std::vector<uint8_t> in;
+    in.reserve(kPendingInputCap + 1);
+    // Per source address (non-loopback bind only, unless the test hook sets a limit): every tunnelled or local peer
+    // is 127.0.0.1, so a limit there would only lock out the legitimate ones.
+    const uint32_t per_source =
+        hooks_.auth_pending_per_source ? hooks_.auth_pending_per_source : (bind_loopback_ ? 0u : kAuthPerSourceNetwork);
+    if (per_source) {
+        uint32_t same = 0;
+        for (const auto& op : pending_)
+            if (op && op->peer.ip == peer.ip) ++same;
+        if (same >= per_source) {
+            count([](ServerDetails& d) { ++d.auth_per_source_refused; });
+            return;  // closes s
+        }
+    }
+    size_t k = kNoSlot;
+    for (size_t j = 0; j < pending_.size() && k == kNoSlot; ++j)
+        if (!pending_[j]) k = j;
+    if (k == kNoSlot) {
+        // Full: drop the entry with the least progress, the oldest in state Header, else the oldest in state
+        // Response. A Queued one (its check runs or waits, it holds a throttle token) is never evicted; if all are
+        // Queued the newcomer is closed instead.
+        size_t victim = kNoSlot;
+        for (const Pending::St st : {Pending::St::Header, Pending::St::Response}) {
+            for (size_t j = 0; j < pending_.size(); ++j) {
+                const Pending& p = *pending_[j];
+                if (p.st == st && (victim == kNoSlot || p.t_accept < pending_[victim]->t_accept)) victim = j;
+            }
+            if (victim != kNoSlot) break;
+        }
+        count([](ServerDetails& d) { ++d.auth_evicted; });
+        if (victim == kNoSlot) return;  // closes s
+        close_pending(victim);
+        k = victim;
+    }
+    // (nothing below throws)
+    Pending& p = pending_[k].emplace();
+    p.in = std::move(in);  // keeps the reserved buffer
+    p.s = std::move(s);
+    p.peer = peer;
+    p.id = next_conn_id_++;
+    p.t_accept = now;
+}
+
+void Server::service_pending(uint64_t now) {
+    for (size_t k = 0; k < pending_.size(); ++k) {
+        if (!pending_[k]) continue;
+        // An exception (allocation failure) costs this connection only.
+        try {
+            service_pending_one(k, now);
+        } catch (...) {
+            count([](ServerDetails& d) { ++d.exceptions; });
+            close_pending(k);
+        }
+    }
+}
+
+bool Server::flush_pending(Pending& p) {
+    while (p.sent < p.out.size()) {
+        const long r = net::send_some(p.s.get(), p.out.data() + p.sent, p.out.size() - p.sent);
+        if (r < 0) return false;
+        if (r == 0) return true;
+        p.sent += static_cast<size_t>(r);
+    }
+    return true;
+}
+
+void Server::service_pending_one(size_t k, uint64_t now) {
+    Pending& p = *pending_[k];
+    if (!flush_pending(p)) {
+        close_pending(k);
+        return;
+    }
+    // ---- receive (straight into `in`, which never reallocates) ----
+    while (p.in.size() <= kPendingInputCap) {
+        const size_t have = p.in.size();
+        const size_t want = kPendingInputCap + 1 - have;
+        p.in.resize(have + want);
+        const long r = net::recv_some(p.s.get(), p.in.data() + have, want);
+        p.in.resize(have + (r > 0 ? static_cast<size_t>(r) : 0u));
+        if (r == 0) break;
+        if (r < 0) {
+            close_pending(k);  // peer closed or connection error (a queued check is cancelled)
+            return;
+        }
+    }
+    if (p.in.size() > kPendingInputCap) {
+        close_pending(k);  // more input than an AuthResponse and what may follow it before the verdict
+        return;
+    }
+    // ---- consumer stream header -> producer stream header + AuthRequest ----
+    if (p.st == Pending::St::Header && p.in.size() >= proto::kStreamHeaderSize) {
+        const HeaderCheck hc = check_header(p.in.data());
+        if (hc == HeaderCheck::BadMagic) {
+            close_pending(k);  // not an SVKT consumer
+            return;
+        }
+        if (hc != HeaderCheck::Ok) {
+            net::Socket s = std::move(p.s);
+            close_pending(k);
+            linger(std::move(s),
+                   hc == HeaderCheck::BadVersion
+                       ? error_reply(proto::ErrorCode::VersionMismatch, "unsupported protocol version")
+                       : error_reply(proto::ErrorCode::Protocol, "expected the consumer role"),
+                   now);
+            return;
+        }
+        p.in.erase(p.in.begin(), p.in.begin() + static_cast<ptrdiff_t>(proto::kStreamHeaderSize));
+        if (auth::random_bytes(p.nonce, sizeof p.nonce) != auth::Rng::Ok) {
+            // never a zero or reused nonce: no AuthRequest at all
+            count([](ServerDetails& d) { ++d.auth_rng_failures; });
+            close_pending(k);
+            return;
+        }
+        proto::write_stream_header(p.out, proto::Role::Producer);
+        proto::Writer w(p.out);
+        const size_t tok = w.begin_message(proto::Msg::AuthRequest);
+        w.bytes(p.nonce, sizeof p.nonce);
+        uint8_t methods[3] = {};
+        uint8_t n = 0;
+        for (uint8_t m = 1; m <= 3; ++m)
+            if (auth_cfg_->offers(m)) methods[n++] = m;
+        w.u8(n);
+        w.bytes(methods, n);
+        w.end_message(tok);
+        p.st = Pending::St::Response;
+        if (!flush_pending(p)) {
+            close_pending(k);
+            return;
+        }
+    }
+    // ---- the one AuthResponse ----
+    if (p.st == Pending::St::Response && p.in.size() >= 4) {
+        uint32_t size;
+        std::memcpy(&size, p.in.data(), 4);
+        // Anything but an AuthResponse first (a consumer before revision 4 pings at once) is decided as soon as its
+        // size or type is known, without buffering its body.
+        const bool bad_size = size == 0 || size > proto::kMaxAuthResponseSize;
+        if (bad_size || (p.in.size() >= 5 && p.in[4] != static_cast<uint8_t>(proto::Msg::AuthResponse))) {
+            count([](ServerDetails& d) { ++d.auth_not_attempted; });
+            pending_reply(k, proto::ErrorCode::AuthRequired,
+                          "authentication required (" + auth_cfg_->methods_text() +
+                              "): this consumer is too old to authenticate (needs protocol revision 4); update svkt "
+                              "/ svkt_viewer",
+                          now);
+            return;
+        }
+        if (p.in.size() - 4 >= size) {
+            handle_auth_response(k, size, now);
+            if (!pending_[k]) return;
+        }
+    }
+    // ---- deadline (from accept; no heartbeat or send deadline before the verdict) ----
+    if (now - p.t_accept < ms_to_ns(hooks_.auth_timeout_ms)) return;
+    count([&](ServerDetails& d) {
+        ++d.auth_timeouts;
+        if (p.st != Pending::St::Queued) ++d.auth_not_attempted;
+    });
+    switch (p.st) {
+        case Pending::St::Header: close_pending(k); break;  // not even a stream header: closed without a message
+        case Pending::St::Response:
+            pending_reply(k, proto::ErrorCode::AuthRequired, "authentication timed out", now);
+            break;
+        case Pending::St::Queued:
+            // no verdict in time (a slow or hung callback): the job is cancelled, a later verdict dropped
+            pending_reply(k, proto::ErrorCode::AuthUnavailable, "the credentials could not be checked in time", now);
+            break;
+    }
+}
+
+void Server::handle_auth_response(size_t k, uint32_t size, uint64_t now) {
+    Pending& p = *pending_[k];
+    // Format checks that need no secret: refused at once, without using the budget (design 2.6).
+    proto::Reader r(p.in.data() + 5, size - 1);
+    const uint8_t method = r.u8();
+    if (!r.ok() || !auth_cfg_->offers(method)) return refused(k, now);
+    AuthJob job;
+    job.conn_id = p.id;
+    job.method = method;
+    job.deadline = p.t_accept + ms_to_ns(hooks_.auth_timeout_ms);
+    switch (static_cast<proto::AuthMethod>(method)) {
+        case proto::AuthMethod::Password: {
+            const std::string_view user = r.str();
+            const std::string_view password = r.str();
+            if (!r.ok() || user.size() > proto::kMaxAuthUserBytes || password.size() > proto::kMaxAuthPasswordBytes ||
+                password.empty() || !auth::valid_utf8(user) || !auth::valid_utf8(password))
+                return refused(k, now);
+            job.user.assign(user);
+            job.secret.assign(password);
+            break;
+        }
+        case proto::AuthMethod::Token: {
+            const std::string_view token = r.str();
+            if (!r.ok() || token.size() > proto::kMaxAuthTokenBytes || token.empty() || !auth::valid_utf8(token))
+                return refused(k, now);
+            job.secret.assign(token);
+            break;
+        }
+        case proto::AuthMethod::Ed25519: {
+            uint8_t consumer_nonce[proto::kAuthNonceSize];
+            if (r.remaining() < job.key.size() + sizeof consumer_nonce + job.sig.size()) return refused(k, now);
+            std::memcpy(job.key.data(), r.data(), job.key.size());
+            r.skip(job.key.size());
+            std::memcpy(consumer_nonce, r.data(), sizeof consumer_nonce);
+            r.skip(sizeof consumer_nonce);
+            std::memcpy(job.sig.data(), r.data(), job.sig.size());
+            r.skip(job.sig.size());
+            job.msg = auth::signed_message(p.nonce, consumer_nonce);
+            break;
+        }
+    }
+    // (bytes after the method's fields are ignored: PROTOCOL 3.2 extension rule)
+    Bucket& b = bucket(method, now);
+    if (b.tokens < 1.0) {
+        count([](ServerDetails& d) { ++d.auth_throttled; });
+        pending_reply(k, proto::ErrorCode::AuthUnavailable,
+                      "too many failed authentication attempts; try again in a few seconds", now);
+        return;
+    }
+    // The message leaves `in` (wiped first); what the consumer sent after it stays for after the verdict.
+    auth::wipe(p.in.data(), 4 + size_t(size));
+    p.in.erase(p.in.begin(), p.in.begin() + 4 + static_cast<ptrdiff_t>(size));
+    size_t queued;
+    {
+        std::lock_guard<std::mutex> lk(auth_mu_);
+        auth_q_.push_back(std::move(job));
+        queued = auth_q_.size();
+    }
+    auth_cv_.notify_one();
+    b.tokens -= 1.0;  // (after the push: an allocation failure above costs no budget)
+    p.st = Pending::St::Queued;
+    p.method = method;
+    // At most one job per pending entry, and a closed entry's job leaves the queue (cancel_job).
+    assert(queued <= kMaxPending);
+    count([&](ServerDetails& d) { d.auth_queue_max = std::max<uint64_t>(d.auth_queue_max, queued); });
+}
+
+Bucket& Server::bucket(uint8_t method, uint64_t now) {
+    // A change of the test hooks refills every bucket to the new budget (design 2.6).
+    if (hooks_.auth_budget != bucket_budget_ || hooks_.auth_refill_ms != bucket_refill_ms_) {
+        bucket_budget_ = hooks_.auth_budget;
+        bucket_refill_ms_ = hooks_.auth_refill_ms;
+        for (Bucket& x : buckets_) {
+            x.tokens = bucket_budget_;
+            x.t_refill = now;
+        }
+    }
+    Bucket& b = buckets_[(method - 1u) % 3u];
+    const double cap = bucket_budget_;
+    if (bucket_refill_ms_ == 0) b.tokens = cap;
+    else if (now > b.t_refill)
+        b.tokens = std::min(cap, b.tokens + double(now - b.t_refill) / double(ms_to_ns(bucket_refill_ms_)));
+    b.t_refill = std::max(b.t_refill, now);
+    return b;
+}
+
+void Server::refund(uint8_t method, uint64_t now) {
+    Bucket& b = bucket(method, now);
+    b.tokens = std::min<double>(bucket_budget_, b.tokens + 1.0);
+}
+
+void Server::close_pending(size_t k) noexcept {
+    if (k >= pending_.size() || !pending_[k]) return;
+    if (pending_[k]->st == Pending::St::Queued) cancel_job(pending_[k]->id);
+    pending_[k].reset();  // closes the socket, wipes `in`
+}
+
+void Server::cancel_job(uint64_t conn_id) noexcept {
+    bool cancelled = false;
+    {
+        std::lock_guard<std::mutex> lk(auth_mu_);
+        for (auto it = auth_q_.begin(); it != auth_q_.end(); ++it) {
+            if (it->conn_id != conn_id) continue;
+            // (the job's credentials are wiped: by its move assignment when a neighbour moves over it, else by its
+            // destructor)
+            auth_q_.erase(it);
+            cancelled = true;
+            break;
+        }
+    }
+    // (not taken yet: the worker has it, or its verdict waits in auth_done_ and is dropped as nobody's)
+    if (!cancelled) return;
+    try {
+        count([](ServerDetails& d) { ++d.auth_jobs_cancelled; });
+    } catch (...) {
+    }
+}
+
+void Server::pending_reply(size_t k, proto::ErrorCode code, std::string_view msg, uint64_t now) {
+    Pending& p = *pending_[k];
+    // Our stream header went out with the AuthRequest: what is left of that, then the Error.
+    std::vector<uint8_t> out(p.out.begin() + static_cast<ptrdiff_t>(p.sent), p.out.end());
+    append_error(out, code, msg);
+    net::Socket s = std::move(p.s);
+    close_pending(k);
+    linger(std::move(s), std::move(out), now);
+}
+
+void Server::refused(size_t k, uint64_t now) {
+    g_auth_failures.fetch_add(1, std::memory_order_relaxed);
+    count([](ServerDetails& d) { ++d.auth_failed; });
+    // One answer for every refusal: it never says which part was wrong.
+    pending_reply(k, proto::ErrorCode::AuthFailed, kAuthFailedText, now);
+}
+
+void Server::deliver_auth_results(uint64_t now) {
+    std::vector<AuthDone> done;
+    {
+        std::lock_guard<std::mutex> lk(auth_mu_);
+        if (auth_done_.empty()) return;
+        done.swap(auth_done_);
+    }
+    for (const AuthDone& d : done) {
+        // Each verdict on its own: an exception (allocation failure in the handshake snapshot) costs that
+        // connection only, every other consumer keeps streaming.
+        try {
+            deliver_auth_result(d, now);
+        } catch (...) {
+            count([](ServerDetails& x) { ++x.exceptions; });
+            if (cur_ < conns_.size()) drop_conn(cur_);
+            cur_ = kNoSlot;
+            for (size_t k = 0; k < pending_.size(); ++k)
+                if (pending_[k] && pending_[k]->id == d.conn_id) close_pending(k);
+        }
+    }
+}
+
+void Server::deliver_auth_result(const AuthDone& d, uint64_t now) {
+    if (d.verdict == Verdict::Exception) count([](ServerDetails& x) { ++x.auth_callback_exceptions; });
+    size_t k = kNoSlot;
+    for (size_t j = 0; j < pending_.size() && k == kNoSlot; ++j)
+        if (pending_[j] && pending_[j]->id == d.conn_id && pending_[j]->st == Pending::St::Queued) k = j;
+    if (k == kNoSlot) return;  // the connection went away (closed, timed out, evicted): the verdict is dropped
+    switch (d.verdict) {
+        case Verdict::Ok: break;
+        case Verdict::NotMember:
+            // Membership is checked before any verification: such an attempt costs one keys file read and a
+            // string compare per line, never a curve operation, and guesses nothing, so it costs no budget
+            // (design 2.6). It is still a refusal like any other.
+            refund(d.method, now);
+            count([](ServerDetails& x) { ++x.auth_not_member; });
+            return refused(k, now);
+        case Verdict::Refused:
+        case Verdict::Exception: return refused(k, now);
+        case Verdict::Expired:
+            count([](ServerDetails& x) { ++x.auth_timeouts; });
+            return pending_reply(k, proto::ErrorCode::AuthUnavailable, "the credentials could not be checked in time",
+                                 now);
+    }
+    // Allowed: correct attempts never use the budget.
+    refund(d.method, now);
+    count([](ServerDetails& x) { ++x.auth_ok; });
+    // Admission as for a new connection without authentication (after every slot's socket was read this pass).
+    const size_t slot = admit(now);
+    if (slot == kNoSlot) return pending_reply(k, proto::ErrorCode::Busy, kBusyText, now);  // no second header
+    Pending& p = *pending_[k];
+    const std::vector<uint8_t> prefix(p.out.begin() + static_cast<ptrdiff_t>(p.sent), p.out.end());
+    // Out of the pending table before the stream starts: a throw in begin_stream must not leave the socket in both.
+    Pending moved = std::move(p);
+    pending_[k].reset();
+    cur_ = slot;
+    Conn& c = conns_[slot].emplace();
+    c.s = std::move(moved.s);
+    c.peer = moved.peer;
+    c.id = moved.id;
+    c.t_last_rx = now;  // a slow verdict must not make it the next replace victim or a heartbeat timeout
+    c.t_last_progress = now;
+    c.in = std::move(moved.in);  // what the consumer sent after its AuthResponse
+    begin_stream(slot, now, prefix);
+    cur_ = kNoSlot;
+}
+
+// ---------------------------------------------------------------------------------------
+// Auth worker
+// ---------------------------------------------------------------------------------------
+void Server::auth_main() {
+    os::set_current_thread_name("svkt-auth");
+    for (;;) {
+        AuthJob job;
+        {
+            std::unique_lock<std::mutex> lk(auth_mu_);
+            auth_cv_.wait(lk, [&] { return !auth_q_.empty() || auth_stop_; });
+            if (auth_stop_) break;
+            job = std::move(auth_q_.front());
+            auth_q_.pop_front();
+        }
+        AuthDone d;
+        d.conn_id = job.conn_id;
+        d.method = job.method;
+        d.verdict = Verdict::Expired;
+        if (mono() < job.deadline) {  // else skipped without a call: nobody waits for it any more
+            if (const uint32_t delay = server_test_hooks().auth_check_delay_ms)
+                std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+            d.verdict = check_job(job);
+        }
+        auth::wipe(job.user);
+        auth::wipe(job.secret);
+        std::lock_guard<std::mutex> lk(auth_mu_);
+        try {
+            auth_done_.push_back(d);
+        } catch (...) {
+            // out of memory: this verdict is lost, the connection times out
+        }
+    }
+    auth_running_.store(false, std::memory_order_release);
+}
+
+Verdict Server::check_job(const AuthJob& job) noexcept {
+    const AuthSetup& a = *auth_cfg_;
+    try {
+        switch (static_cast<proto::AuthMethod>(job.method)) {
+            case proto::AuthMethod::Password:
+                if (a.password_fixed) {
+                    // both digests always compared (& not &&): the time does not tell which one differed
+                    const bool user_ok = auth::equal_digest(auth::digest(job.user), a.user_digest);
+                    const bool password_ok = auth::equal_digest(auth::digest(job.secret), a.password_digest);
+                    return (user_ok & password_ok) ? Verdict::Ok : Verdict::Refused;
+                }
+                try {
+                    return a.password_check(job.user, job.secret) ? Verdict::Ok : Verdict::Refused;
+                } catch (...) {
+                    return Verdict::Exception;
+                }
+            case proto::AuthMethod::Token:
+                if (a.token_fixed)
+                    return auth::equal_digest(auth::digest(job.secret), a.token_digest) ? Verdict::Ok
+                                                                                        : Verdict::Refused;
+                try {
+                    return a.token_check(job.secret) ? Verdict::Ok : Verdict::Refused;
+                } catch (...) {
+                    return Verdict::Exception;
+                }
+            case proto::AuthMethod::Ed25519: {
+                // Membership first (PROTOCOL 3.3): a key that is not allowed is never verified. The keys file is
+                // searched by comparing each line's base64 field with the key's encoding (file_has_key), so a
+                // non-member attempt, which is refunded, costs one file read and a string compare per line, never
+                // a curve operation.
+                bool member = std::find(a.keys.begin(), a.keys.end(), job.key) != a.keys.end();
+                if (!member && !a.keys_file.empty()) {
+                    std::string text;
+                    if (auth::read_small_regular_file(a.keys_file, kAuthKeysFileMax, text, nullptr)) {
+                        member = auth::file_has_key(text, job.key);
+                    } else {
+                        count([](ServerDetails& x) { ++x.auth_keys_file_errors; });
+                    }
+                }
+                if (!member) return Verdict::NotMember;
+                return auth::ed25519_verify(job.key, job.msg.data(), job.msg.size(), job.sig) ? Verdict::Ok
+                                                                                              : Verdict::Refused;
+            }
+        }
+    } catch (...) {
+        // (out of memory while reading the keys file or hashing)
+    }
+    return Verdict::Refused;
+}
+
+// ---------------------------------------------------------------------------------------
 // Save worker
 // ---------------------------------------------------------------------------------------
 void Server::save_main() {
@@ -1064,6 +1814,59 @@ std::atomic<bool> g_server_forked{false};
 // may still use them, and server_status() may still read one it loaded just before the swap), but stay
 // reachable from here: one bounded object per timed-out stop, not an untracked leak. Guarded by g_server_mu.
 Server* g_server_retired = nullptr;
+// The authentication setup (see AuthSetup), built by the first server_prepare() / server_start() from Config::auth.
+// Guarded by g_server_mu. g_auth_error not empty: the configuration is invalid (or its setup could not be built)
+// and no server is ever started. A fixed buffer, not a std::string: global state is never destroyed (DESIGN 1.2),
+// and server_start() may still run during process teardown.
+bool g_auth_built = false;
+char g_auth_error[256] = {};
+AuthSetup* g_auth_setup = nullptr;  // null: authentication off
+
+void set_auth_error(const char* why) noexcept { std::snprintf(g_auth_error, sizeof g_auth_error, "%s", why); }
+
+// Validates g.cfg.auth once, keeps what the server needs (digests instead of the fixed credentials), and wipes the
+// credential strings of the library's Config copy, however it ends. Also on an invalid configuration or an
+// allocation failure (an error is kept: a later start must not find a wiped and therefore different configuration).
+void build_auth_setup(Global& g) noexcept {
+    AuthConfig& a = g.cfg.auth;
+    struct Wipe {
+        AuthConfig& a;
+        ~Wipe() { wipe_fixed_credentials(a); }
+    } wiper{a};
+    g_auth_built = true;
+    try {
+        std::string why;
+        if (!validate_auth(a, &why)) {
+            set_auth_error(why.c_str());
+            return;
+        }
+        if (!auth_enabled(a)) return;
+        auto s = std::make_unique<AuthSetup>();
+        if (server_test_hooks().throw_in_auth_setup) throw std::bad_alloc();
+        s->password_fixed = !a.username.empty();
+        s->password = s->password_fixed || static_cast<bool>(a.password_check);
+        if (s->password_fixed) {
+            s->user_digest = auth::digest(a.username);
+            s->password_digest = auth::digest(a.password);
+        }
+        s->password_check = a.password_check;
+        s->token_fixed = !a.token.empty();
+        s->token = s->token_fixed || static_cast<bool>(a.token_check);
+        if (s->token_fixed) s->token_digest = auth::digest(a.token);
+        s->token_check = a.token_check;
+        for (const std::string& line : a.allowed_keys) {
+            auth::Key32 k{};
+            if (auth::parse_public_key_line(line, k) && std::find(s->keys.begin(), s->keys.end(), k) == s->keys.end())
+                s->keys.push_back(k);
+        }
+        s->keys_file = a.allowed_keys_file;
+        s->key = !a.allowed_keys.empty() || !a.allowed_keys_file.empty();
+        g_auth_setup = s.release();
+    } catch (...) {
+        // Fail closed: the fixed credentials are wiped now, so a retry would see a configuration without them.
+        set_auth_error("the setup could not be built (out of memory)");
+    }
+}
 
 #if !defined(_WIN32)
 void server_atfork_child() noexcept { g_server_forked.store(true, std::memory_order_relaxed); }
@@ -1082,6 +1885,45 @@ void server_set_test_hooks(const ServerTestHooks& h) {
 ServerTestHooks server_test_hooks() {
     std::lock_guard<std::mutex> lk(g_hooks_mu);
     return g_hooks;
+}
+
+bool auth_enabled(const AuthConfig& a) {
+    return a.password_check || !a.username.empty() || !a.password.empty() || a.token_check || !a.token.empty() ||
+           !a.allowed_keys.empty() || !a.allowed_keys_file.empty();
+}
+
+bool validate_auth(const AuthConfig& a, std::string* why) {
+    auto fail = [&](std::string reason) {
+        if (why) *why = std::move(reason);
+        return false;
+    };
+    if (a.required && !auth_enabled(a)) return fail("required but no method is configured");
+    const bool fixed_pair = !a.username.empty() || !a.password.empty();
+    if (a.password_check && fixed_pair) return fail("password_check and a fixed user name / password are both set");
+    if (fixed_pair && (a.username.empty() || a.password.empty()))
+        return fail("the fixed password method needs both a user name and a password");
+    if (a.token_check && !a.token.empty()) return fail("token_check and a fixed token are both set");
+    struct Fixed {
+        const std::string& value;
+        size_t max;
+        const char* what;
+    };
+    for (const Fixed& f : {Fixed{a.username, proto::kMaxAuthUserBytes, "user name"},
+                           Fixed{a.password, proto::kMaxAuthPasswordBytes, "password"},
+                           Fixed{a.token, proto::kMaxAuthTokenBytes, "token"}}) {
+        if (f.value.size() > f.max)
+            return fail(std::string("the fixed ") + f.what + " is longer than " + std::to_string(f.max) + " bytes");
+        if (!auth::valid_utf8(f.value))
+            return fail(std::string("the fixed ") + f.what + " is not valid UTF-8 or contains U+0000");
+    }
+    for (size_t i = 0; i < a.allowed_keys.size(); ++i) {
+        auth::Key32 k{};
+        if (!auth::parse_public_key_line(a.allowed_keys[i], k))
+            return fail("allowed_keys[" + std::to_string(i) +
+                        "] is not a usable \"ssh-ed25519 <base64> [comment]\" line (no options, an Ed25519 key that "
+                        "is not of small order)");
+    }
+    return true;
 }
 
 std::string sanitize_save_tag(std::string_view tag) {
@@ -1215,9 +2057,26 @@ ServerDetails server_details() {
 // ---------------------------------------------------------------------------------------
 // server_hook.hpp
 // ---------------------------------------------------------------------------------------
+void server_prepare(Global& g) noexcept {
+    if (g_server_forked.load(std::memory_order_relaxed)) {
+        // (no server ever starts here; g_server_mu may be held by a thread that does not exist in this process)
+        wipe_fixed_credentials(g.cfg.auth);
+        return;
+    }
+    try {
+        std::lock_guard<std::mutex> lk(g_server_mu);
+        if (!g_auth_built) build_auth_setup(g);
+    } catch (...) {
+        // (the lock failed: server_start() builds the setup)
+    }
+}
+
 bool server_start(Global& g) {
+    if (g_server_forked.load(std::memory_order_relaxed)) {
+        wipe_fixed_credentials(g.cfg.auth);  // (as in server_prepare)
+        return false;
+    }
     std::lock_guard<std::mutex> lk(g_server_mu);
-    if (g_server_forked.load(std::memory_order_relaxed)) return false;
 #if !defined(_WIN32)
     static bool atfork_registered = false;
     if (!atfork_registered) {
@@ -1226,6 +2085,12 @@ bool server_start(Global& g) {
     }
 #endif
     try {
+        if (!g_auth_built) build_auth_setup(g);
+        if (g_auth_error[0] != '\0') {
+            // Fail closed: a misconfigured authentication never opens an unauthenticated port.
+            std::fprintf(stderr, "svkt: streaming server not started: auth: %s\n", g_auth_error);
+            return false;
+        }
         // A previous instance whose stop() timed out (a long save or snapshot still running) cannot be restarted
         // until its threads finish: run a fresh instance instead. The old one is kept (never freed, see
         // g_server_retired); its detached threads still use it, and it exits on its own.
@@ -1239,7 +2104,7 @@ bool server_start(Global& g) {
             }
             g_server.store(s, std::memory_order_release);
         }
-        return s->start(g);
+        return s->start(g, g_auth_setup);
     } catch (...) {
         return false;
     }
@@ -1264,6 +2129,12 @@ bool server_release() noexcept {
         g_server_retired = r->retired_next;
         delete r;
     }
+    // No server thread is left that could use the setup (or call one of its callbacks). The core releases its Global
+    // (and Config) next, so a later init() would bring a new configuration: built again then.
+    delete g_auth_setup;
+    g_auth_setup = nullptr;
+    g_auth_built = false;
+    g_auth_error[0] = '\0';
     return true;
 }
 

@@ -10,7 +10,7 @@ STREAM_MAGIC = b"SVKT"
 FILE_MAGIC = b"SVKTFILE"
 ANNOUNCE_MAGIC = b"SVKTANN1"
 VERSION = 1
-MINOR_REVISION = 3          # 1: TRACK_ASYNC, 2: severity flag bits, 3: SystemInfo (PROTOCOL 10)
+MINOR_REVISION = 4          # 1: TRACK_ASYNC, 2: severity flag bits, 3: SystemInfo, 4: authentication (PROTOCOL 10)
 DEFAULT_PORT = 47474
 PORT_RANGE = 16
 DISCOVERY_PORT = 47473
@@ -43,6 +43,7 @@ MSG_GOODBYE = 0x0D
 MSG_ERROR = 0x0E
 MSG_TIER_COVERAGE = 0x0F
 MSG_SYSTEM_INFO = 0x10       # revision 3
+MSG_AUTH_REQUEST = 0x11      # revision 4 (PROTOCOL 3.3); never stored in files
 # File only
 MSG_TIME_OFFSET = 0x20
 MSG_STREAM_ALIGNMENT = 0x21
@@ -51,6 +52,7 @@ MSG_PING = 0x81
 MSG_SAVE_REQUEST = 0x82
 MSG_SET_STREAM_LEVEL = 0x83
 MSG_BYE = 0x84
+MSG_AUTH_RESPONSE = 0x85     # revision 4 (PROTOCOL 3.3)
 
 # Event record kinds
 REC_ZONE = 1
@@ -84,6 +86,24 @@ SAVE_CHROME_JSON = 1
 ERR_BUSY = 1
 ERR_VERSION_MISMATCH = 2
 ERR_PROTOCOL = 3
+ERR_AUTH_REQUIRED = 4        # the consumer did not authenticate (or not in time); revision 4
+ERR_AUTH_FAILED = 5          # an AuthResponse was refused
+ERR_AUTH_UNAVAILABLE = 6     # the AuthResponse was not checked: throttled, or no verdict in time
+
+# Authentication (revision 4, PROTOCOL 3.3)
+AUTH_PASSWORD = 1            # AuthMethod ids
+AUTH_TOKEN = 2
+AUTH_ED25519 = 3
+AUTH_NONCE_SIZE = 32
+AUTH_PUBLIC_KEY_SIZE = 32
+AUTH_SIGNATURE_SIZE = 64
+MAX_AUTH_USER_BYTES = 256
+MAX_AUTH_PASSWORD_BYTES = 1024
+MAX_AUTH_TOKEN_BYTES = 4096
+MAX_AUTH_RESPONSE_SIZE = 8192    # largest value of the size field of an AuthResponse
+# Domain separation of the signed message M = AUTH_CONTEXT (20 bytes, with the 0x00) + nonce + consumer nonce
+AUTH_CONTEXT = b"SVKT-AUTH-ED25519-1\x00"
+AUTH_SIGNED_MESSAGE_SIZE = len(AUTH_CONTEXT) + 2 * AUTH_NONCE_SIZE   # 84
 
 RESP_OK = 0
 RESP_REFUSED = 1

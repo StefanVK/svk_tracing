@@ -6,8 +6,11 @@
 #include "process.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
+#include <exception>
 #include <memory>
 #include <system_error>
 #include <thread>
@@ -194,9 +197,15 @@ Connection::Connection(ConnectionOptions opt) : opt_(std::move(opt)) {
     if (opt_.ping_interval_ms <= 0 || opt_.ping_interval_ms > 2000) opt_.ping_interval_ms = 1000;
     status_.queue_capacity = opt_.max_queue_bytes;
     socket_ = sock_val(net::kInvalid);
+    const AuthOptions& a = opt_.auth;
+    auth_explicit_ = !a.username.empty() || !a.password.empty() || !a.token.empty() || !a.key_file.empty();
 }
 
-Connection::~Connection() { stop(true); }
+Connection::~Connection() {
+    stop(true);
+    auth::wipe(opt_.auth.password);
+    auth::wipe(opt_.auth.token);
+}
 
 bool Connection::start() {
     bool expected = false;
@@ -378,6 +387,8 @@ bool Connection::do_connect() {
         set_failed("cannot resolve host '" + opt_.host + "'");
         return false;
     }
+    peer_addr_ = addr.s_addr;
+    peer_loopback_ = (ntohl(addr.s_addr) >> 24) == 127;
     std::string err;
     net::socket_t s = connect_once(addr, opt_.port, opt_.connect_timeout_ms, stop_, &err);
     if (s == net::kInvalid) {
@@ -387,6 +398,58 @@ bool Connection::do_connect() {
     net::set_nodelay(s);
     net::set_keepalive(s);
     socket_ = sock_val(s);
+    return true;
+}
+
+bool Connection::reconnect() {
+    {
+        std::lock_guard lk(mu_);
+        status_.state = ConnState::Connecting;
+    }
+    in_addr addr{};
+    uint16_t port = opt_.port;
+    if (opt_.via_ssh) {
+        if (!tunnel_ || !tunnel_->running()) {
+            set_failed("the ssh tunnel ended");
+            return false;
+        }
+        inet_pton(AF_INET, "127.0.0.1", &addr);
+        port = tunnel_local_port_;
+    } else {
+        addr.s_addr = peer_addr_;
+    }
+    std::string err;
+    net::socket_t s = connect_once(addr, port, opt_.connect_timeout_ms, stop_, &err);
+    if (s == net::kInvalid) {
+        if (!err.empty()) set_failed(err);
+        return false;
+    }
+    net::set_nodelay(s);
+    net::set_keepalive(s);
+    tunnel_peer_checked_ = false;
+    socket_ = sock_val(s);
+    return true;
+}
+
+bool Connection::check_tunnel_peer() {
+    // ssh takes the local port only after the login, and the port was free before: until then another user's
+    // process could listen there and would get the password or token meant for the producer. A process of this user
+    // is the tunnel (or could read this process's memory anyway). Checked only before a password or token goes
+    // through the tunnel: a connection that sends neither is not delayed or failed by it.
+    tunnel_peer_checked_ = true;
+    const net::PeerOwner owner = net::local_peer_owner(sock_of(socket_));
+    if (owner == net::PeerOwner::Other) {
+        set_failed("the ssh tunnel's local port " + std::to_string(tunnel_local_port_) +
+                   " is answered by a process of another user, not by ssh");
+        return false;
+    }
+    tunnel_unchecked_ = owner == net::PeerOwner::Unknown;
+    if (tunnel_unchecked_) {
+        std::lock_guard lk(mu_);
+        log(endpoint() +
+            ": which process serves the ssh tunnel's local port cannot be checked: a password or token "
+            "is sent through it only when allowed explicitly");
+    }
     return true;
 }
 
@@ -422,6 +485,9 @@ bool Connection::connect_through_tunnel() {
         if (s != net::kInvalid && running) {
             net::set_nodelay(s);
             net::set_keepalive(s);
+            tunnel_local_port_ = local_port;
+            peer_loopback_ = true;  // (credentials travel inside ssh, once check_tunnel_peer() agrees)
+            tunnel_peer_checked_ = false;
             socket_ = sock_val(s);
             return true;
         }
@@ -463,13 +529,32 @@ void Connection::handle_message(uint8_t type, const uint8_t* p, size_t n) {
         case proto::Msg::Pong:
         case proto::Msg::Response:
         case proto::Msg::Error:
-        case proto::Msg::Goodbye: break;
+        case proto::Msg::Goodbye:
+        case proto::Msg::AuthRequest: break;
         default: return;  // everything else only goes to the queue
     }
     struct H : DecodeHandler {
         Connection& c;
         explicit H(Connection& cc) : c(cc) {}
+        void on_auth_request(const AuthRequestMsg& m) override {
+            // (run() passes an AuthRequest here only when it is the connection's first message)
+            std::memcpy(c.auth_nonce_, m.nonce, sizeof(c.auth_nonce_));
+            c.auth_offered_ = m.offered;
+            c.auth_requested_ = true;
+            c.status_.auth.offered = m.offered;
+        }
+        void on_malformed(uint8_t type, const char*) override {
+            if (type == static_cast<uint8_t>(proto::Msg::AuthRequest)) c.auth_malformed_ = true;
+        }
         void on_hello(const HelloMsg& m) override {
+            c.hello_seen_ = true;
+            AuthStatus& a = c.status_.auth;
+            if (c.auth_sent_ && a.outcome == AuthOutcome::Sent) {  // (sent on this connection)
+                a.outcome = AuthOutcome::Accepted;
+                c.log(c.endpoint() + ": authenticated (" + auth_method_name(a.used) + ")");
+            } else if (!c.auth_requested_ && c.auth_explicit_) {
+                c.log(c.endpoint() + ": the producer did not ask for authentication");
+            }
             HelloInfo h;
             h.protocol_version = m.protocol_version;
             h.minor_revision = m.minor_revision;
@@ -526,10 +611,47 @@ void Connection::handle_message(uint8_t type, const uint8_t* p, size_t n) {
             c.responses_.push_back(std::move(r));
         }
         void on_error(const ErrorMsg& m) override {
-            std::string what = m.code == uint32_t(proto::ErrorCode::Busy)              ? "producer busy"
-                               : m.code == uint32_t(proto::ErrorCode::VersionMismatch) ? "version mismatch"
-                                                                                       : "producer error";
-            c.status_.error = what + (m.message.empty() ? "" : ": " + std::string(m.message));
+            const std::string text(m.message);  // (UIs bound and sanitise it for display)
+            AuthStatus& a = c.status_.auth;
+            const auto code = static_cast<proto::ErrorCode>(m.code);
+            c.error_seen_ = true;
+            // The verdict on our AuthResponse comes before Hello; an authentication error after Hello is only an
+            // error (no fallback in the middle of a stream).
+            const bool verdict = c.auth_sent_ && !c.hello_seen_;
+            if (code == proto::ErrorCode::AuthFailed && verdict) {
+                // Another method left (automatic choice)? Then this connection ends and a new one tries it.
+                uint8_t next = 0;
+                for (const uint8_t cand : c.auth_order_)
+                    if (!(c.auth_tried_ & (1u << cand))) {
+                        next = cand;
+                        break;
+                    }
+                if (next != 0) {
+                    c.auth_retry_ = true;
+                    c.log(c.endpoint() + ": authentication with " + auth_method_name(a.used) + " was refused; trying " +
+                          auth_method_name(next));
+                    return;
+                }
+                a.outcome = AuthOutcome::Refused;
+                c.auth_end_ = true;
+                c.status_.state = ConnState::Failed;
+                c.status_.error = std::string("authentication failed (") + auth_method_name(a.used) + ")";
+            } else if (code == proto::ErrorCode::AuthUnavailable && verdict) {
+                a.outcome = AuthOutcome::Unavailable;
+                c.auth_end_ = true;
+                c.status_.state = ConnState::Failed;
+                c.status_.error = "producer could not check the credentials" + (text.empty() ? "" : ": " + text);
+            } else {
+                const char* what = code == proto::ErrorCode::Busy              ? "producer busy"
+                                   : code == proto::ErrorCode::VersionMismatch ? "version mismatch"
+                                   : code == proto::ErrorCode::AuthRequired    ? "producer requires authentication"
+                                   : code == proto::ErrorCode::AuthFailed      ? "authentication failed"
+                                                                               : "producer error";
+                // Busy is sent only after the credentials were accepted (PROTOCOL 3).
+                if (code == proto::ErrorCode::Busy && verdict && a.outcome == AuthOutcome::Sent)
+                    a.outcome = AuthOutcome::Accepted;
+                c.status_.error = what + (text.empty() ? "" : ": " + text);
+            }
             c.log(c.endpoint() + ": " + c.status_.error);
         }
         void on_goodbye() override {
@@ -542,24 +664,71 @@ void Connection::handle_message(uint8_t type, const uint8_t* p, size_t n) {
 }
 
 void Connection::run() {
-    // The tunnel's ssh ends with this thread, whichever way it ends.
-    struct TunnelEnd {
-        Connection& c;
-        ~TunnelEnd() { c.tunnel_.reset(); }
-    } tunnel_end{*this};
+    try {
+        run_session();
+    } catch (const std::exception& e) {
+        // (A bug or an exhausted resource fails this connection; it must not end the process.)
+        net::close_socket(sock_of(socket_));
+        socket_ = sock_val(net::kInvalid);
+        set_failed(std::string("internal error: ") + e.what());
+    }
+    // The secrets are not needed any more (the Connection may be kept long after: a viewer's ended session), and the
+    // tunnel's ssh ends with this thread, whichever way it ends (stop() and the destructor join it).
+    auth::wipe(opt_.auth.password);
+    auth::wipe(opt_.auth.token);
+    key_.reset();  // (wipes the seed)
+    thread_done_.store(true);
+    cv_.notify_all();
+    tunnel_.reset();
+}
+
+void Connection::run_session() {
     if (!do_connect()) {
-        {
-            // Stopped while connecting (do_connect only reports real errors): do not stay "connecting" forever.
-            std::lock_guard lk(mu_);
-            if (status_.state != ConnState::Failed) status_.state = ConnState::Closed;
-        }
-        thread_done_.store(true);
-        cv_.notify_all();
+        // Stopped while connecting (do_connect only reports real errors): do not stay "connecting" forever.
+        std::lock_guard lk(mu_);
+        if (status_.state != ConnState::Failed) status_.state = ConnState::Closed;
         return;
     }
-    net::socket_t s = sock_of(socket_);
+    uint64_t bytes_total = 0;
+    bool closed_by_peer = false;
+    // One attempt per TCP connection: more only when a refused authentication leaves another method to try.
+    while (run_attempt(bytes_total, closed_by_peer)) {
+        closed_by_peer = false;
+        if (stop_.load() || !reconnect()) break;
+    }
+    // A tunnel that closes before any data came through usually has a reason ssh states (nothing listens on that
+    // port there): give it a moment to say so.
+    const bool ended_itself = closed_by_peer || !stop_.load();
+    const std::string ssh_said = tunnel_ && ended_itself ? tunnel_message(bytes_total == 0 ? 500 : 0) : std::string();
     {
         std::lock_guard lk(mu_);
+        if (status_.state != ConnState::Failed && closed_by_peer && status_.auth.outcome == AuthOutcome::Sent &&
+            status_.error.empty()) {
+            // No Hello and no Error after our AuthResponse (the producer's answer may have been dropped).
+            status_.state = ConnState::Failed;
+            status_.error = "the connection was closed during authentication";
+        }
+        if (status_.state != ConnState::Failed) {
+            status_.state = ConnState::Closed;
+            if (closed_by_peer && !status_.goodbye && status_.error.empty())
+                status_.error = ssh_said.empty() ? "connection closed by producer" : ssh_said;
+        } else if (!ssh_said.empty()) {
+            // Before any data, what ssh says is the cause and the socket error only its effect.
+            if (bytes_total == 0) status_.error = ssh_said;
+            else status_.error += " (" + ssh_said + ")";
+        }
+        log(endpoint() + ": connection " + conn_state_name(status_.state));
+    }
+}
+
+bool Connection::run_attempt(uint64_t& bytes_total, bool& closed_by_peer) {
+    net::socket_t s = sock_of(socket_);
+    first_message_ = true;
+    auth_requested_ = auth_malformed_ = auth_sent_ = auth_retry_ = auth_end_ = hello_seen_ = error_seen_ = false;
+    {
+        std::lock_guard lk(mu_);
+        // Nothing is sent on this connection yet (a fallback's previous response is in `tried`).
+        if (status_.auth.outcome == AuthOutcome::Sent) status_.auth.outcome = AuthOutcome::None;
         status_.state = ConnState::Handshake;
         status_.connected_at_ns = monotonic_ns();
         log("connected to " + endpoint());
@@ -569,22 +738,21 @@ void Connection::run() {
     if (!net::send_all(s, hdr.data(), hdr.size(), opt_.send_timeout_ms)) {
         set_failed("sending stream header failed");
         net::close_socket(s);
-        thread_done_.store(true);
-        cv_.notify_all();
-        return;
+        socket_ = sock_val(net::kInvalid);
+        return false;
     }
 
     MessageFramer framer(true);
     std::vector<uint8_t> rbuf(opt_.recv_chunk);
     int initial_left = std::max(opt_.initial_ping_count, 4);
     uint64_t next_ping = monotonic_ns();
-    bool streaming = false;
-    bool closed_by_peer = false;
+    bool streaming = false;  // Hello arrived: pings and requests may be sent (PROTOCOL 3.3 consumer rule 1)
+    bool role_checked = false;
+    bool retry = false;
     bool waiting_for_space = false;
     uint64_t last_rx_ns = monotonic_ns();  // last inbound bytes (or end of a backpressure pause)
     const uint64_t idle_limit_ns = opt_.idle_timeout_ms > 0 ? uint64_t(opt_.idle_timeout_ms) * 1000000ull : 0;
     uint64_t next_tunnel_read = 0;
-    uint64_t bytes_total = 0;
 
     while (!stop_.load()) {
         uint64_t now = monotonic_ns();
@@ -611,9 +779,9 @@ void Connection::run() {
             next_ping =
                 now + uint64_t(initial_left > 0 ? opt_.initial_ping_spacing_ms : opt_.ping_interval_ms) * 1000000ull;
         }
-        // Flush queued requests.
+        // Flush queued requests (only after Hello: PROTOCOL 3.3 consumer rule 1).
         std::vector<std::vector<uint8_t>> out;
-        {
+        if (streaming) {
             std::lock_guard lk(mu_);
             out.swap(outgoing_);
         }
@@ -688,15 +856,26 @@ void Connection::run() {
         FramedMessage m;
         uint64_t msgs = 0;
         while (framer.next(m)) {
-            handle_message(m.type, m.payload.data(), m.payload.size());
-            batch.insert(batch.end(), m.raw.begin(), m.raw.end());
             ++msgs;
+            const bool first = first_message_;
+            first_message_ = false;
+            if (m.type == static_cast<uint8_t>(proto::Msg::AuthRequest)) {
+                // Only the first message counts (consumer rule 3); never part of the trace.
+                if (first) handle_message(m.type, m.payload.data(), m.payload.size());
+                continue;
+            }
+            handle_message(m.type, m.payload.data(), m.payload.size());
+            if (auth_retry_) break;  // (the refusal is consumed by the fallback; nothing else follows it)
+            batch.insert(batch.end(), m.raw.begin(), m.raw.end());
         }
-        if (framer.header_done() && !streaming && framer.state() == MessageFramer::State::Ok) {
+        if (framer.header_done() && !role_checked && framer.state() == MessageFramer::State::Ok) {
             if (framer.peer_role() != static_cast<uint16_t>(proto::Role::Producer)) {
                 set_failed("peer is not an SVKT producer");
                 break;
             }
+            role_checked = true;
+        }
+        if (hello_seen_ && !streaming) {
             streaming = true;
             std::lock_guard lk(mu_);
             status_.state = ConnState::Streaming;
@@ -707,6 +886,19 @@ void Connection::run() {
             status_.messages_received += msgs;
         }
         if (!batch.empty()) push_batch(std::move(batch));
+        if (auth_retry_) {
+            retry = true;
+            break;
+        }
+        if (auth_end_) break;  // (state and error set by the Error)
+        if (auth_malformed_) {
+            set_failed("malformed authentication request from the producer");
+            break;
+        }
+        // (Not when an Error came with it: e.g. the producer's authentication timeout after a long pause here.)
+        if (auth_requested_ && !auth_sent_ && !hello_seen_ && !error_seen_) {
+            if (!answer_auth_request()) break;
+        }
         if (framer.state() == MessageFramer::State::VersionMismatch) {
             std::vector<uint8_t> em;
             proto::Writer w(em);
@@ -755,25 +947,182 @@ void Connection::run() {
     }
     net::close_socket(s);
     socket_ = sock_val(net::kInvalid);
-    // A tunnel that closes before any data came through usually has a reason ssh states (nothing listens on that
-    // port there): give it a moment to say so.
-    const bool ended_itself = closed_by_peer || !stop_.load();
-    const std::string ssh_said = tunnel_ && ended_itself ? tunnel_message(bytes_total == 0 ? 500 : 0) : std::string();
-    {
-        std::lock_guard lk(mu_);
-        if (status_.state != ConnState::Failed) {
-            status_.state = ConnState::Closed;
-            if (closed_by_peer && !status_.goodbye && status_.error.empty())
-                status_.error = ssh_said.empty() ? "connection closed by producer" : ssh_said;
-        } else if (!ssh_said.empty()) {
-            // Before any data, what ssh says is the cause and the socket error only its effect.
-            if (bytes_total == 0) status_.error = ssh_said;
-            else status_.error += " (" + ssh_said + ")";
+    return retry && !stop_.load();
+}
+
+std::vector<uint8_t> Connection::auth_candidates(uint32_t offered, bool& cleartext_blocked, std::string& fatal_error) {
+    const AuthOptions& a = opt_.auth;
+    const auto pw = static_cast<uint8_t>(proto::AuthMethod::Password);
+    const auto tok = static_cast<uint8_t>(proto::AuthMethod::Token);
+    const auto key = static_cast<uint8_t>(proto::AuthMethod::Ed25519);
+    std::vector<uint8_t> order;
+    if (a.method != 0) order = {a.method};
+    else order = {key, tok, pw};
+    // (An exception from the loader, which does not throw for any path but may run out of memory, fails the
+    // connection instead of ending the process: nothing catches on this thread.)
+    const auto load = [](const std::string& path, KeyPair& k, std::string& err) {
+        try {
+            return load_private_key(path, k, &err);
+        } catch (const std::exception& e) {
+            err = "key file " + path + " cannot be read (" + e.what() + ")";
+            return false;
         }
-        log(endpoint() + ": connection " + conn_state_name(status_.state));
+    };
+    std::vector<uint8_t> out;
+    for (const uint8_t m : order) {
+        if (m >= 32 || !(offered & (1u << m))) continue;
+        if (m == key) {
+            if (!key_looked_up_) {
+                key_looked_up_ = true;
+                KeyPair k;
+                std::string err;
+                if (!a.key_file.empty()) {
+                    if (!load(a.key_file, k, err)) {
+                        fatal_error = err;  // explicit: a file that cannot be loaded is an error
+                        return {};
+                    }
+                    key_ = std::move(k);
+                } else if (a.use_default_keys) {
+                    const std::string path = default_key_path();
+                    if (!path.empty() && load(path, k, err)) {
+                        key_ = std::move(k);
+                        key_automatic_ = true;
+                    } else if (!path.empty()) {
+                        std::lock_guard lk(mu_);
+                        log(endpoint() + ": default key not used: " + err);
+                    }
+                }
+            }
+            if (key_ && !key_unusable_) out.push_back(m);
+        } else if (m == tok || m == pw) {
+            if ((m == tok ? a.token : a.password).empty()) continue;
+            if (!peer_loopback_ && !a.allow_cleartext_network) {
+                cleartext_blocked = true;
+                continue;
+            }
+            out.push_back(m);
+        }
     }
-    thread_done_.store(true);
-    cv_.notify_all();
+    return out;
+}
+
+bool Connection::answer_auth_request() {
+    const AuthOptions& a = opt_.auth;
+    bool cleartext_blocked = false;
+    std::string fatal;
+    auth_order_ = auth_candidates(auth_offered_, cleartext_blocked, fatal);
+    // unusable: a credential that was set cannot be used (AuthStatus::credential_unusable).
+    const auto fail_locally = [&](const std::string& why, bool unusable) {
+        {
+            std::lock_guard lk(mu_);
+            status_.auth.outcome = AuthOutcome::NoCredentials;
+            status_.auth.cleartext_blocked = cleartext_blocked;
+            status_.auth.credential_unusable = unusable;
+        }
+        set_failed(why);
+        return false;
+    };
+    if (!fatal.empty()) return fail_locally(fatal, true);
+    for (;;) {
+        uint8_t m = 0;
+        for (const uint8_t cand : auth_order_)
+            if (!(auth_tried_ & (1u << cand))) {
+                m = cand;
+                break;
+            }
+        if (m == 0) {
+            if (cleartext_blocked) {
+                const bool tok = !a.token.empty() && (auth_offered_ & (1u << uint8_t(proto::AuthMethod::Token)));
+                const std::string what = tok ? "token" : "password";
+                if (tunnel_unchecked_)
+                    return fail_locally("not sending a " + what +
+                                            " through the ssh tunnel: which process serves its local port cannot be "
+                                            "checked on this system (allow it explicitly)",
+                                        false);
+                return fail_locally("not sending a " + what + " unencrypted to " + opt_.host +
+                                        ": use an ssh:// endpoint, or allow it explicitly",
+                                    false);
+            }
+            const std::string offered = auth_methods_text(auth_offered_);
+            return fail_locally("the producer requires authentication (" +
+                                    (offered.empty() ? std::string("no method this consumer knows") : offered) +
+                                    "); no credentials for it are set",
+                                false);
+        }
+        const bool secret = m == static_cast<uint8_t>(proto::AuthMethod::Token) ||
+                            m == static_cast<uint8_t>(proto::AuthMethod::Password);
+        if (secret && opt_.via_ssh && !tunnel_peer_checked_) {
+            if (!check_tunnel_peer()) return false;  // (another user's process: failed)
+            if (tunnel_unchecked_ && !a.allow_cleartext_network) {
+                // Then it counts as a network peer: neither the token nor the password goes there.
+                cleartext_blocked = true;
+                std::erase_if(auth_order_, [](uint8_t c) {
+                    return c == static_cast<uint8_t>(proto::AuthMethod::Token) ||
+                           c == static_cast<uint8_t>(proto::AuthMethod::Password);
+                });
+                continue;
+            }
+        }
+        std::vector<uint8_t> msg;
+        struct WipeMsg {
+            std::vector<uint8_t>& v;
+            ~WipeMsg() { auth::wipe(v.data(), v.size()); }
+        } wipe_msg{msg};
+        msg.reserve(512);
+        proto::Writer w(msg);
+        const size_t tok = w.begin_message(proto::Msg::AuthResponse);
+        w.u8(m);
+        const auto check = [&](const std::string& v, size_t max, const char* what) -> std::string {
+            if (v.size() > max)
+                return std::string("the ") + what + " is longer than " + std::to_string(max) + " bytes: not sent";
+            if (!auth::valid_utf8(v)) return std::string("the ") + what + " is not valid UTF-8: not sent";
+            return {};
+        };
+        if (m == static_cast<uint8_t>(proto::AuthMethod::Ed25519)) {
+            uint8_t consumer_nonce[32];
+            if (auth::random_bytes(consumer_nonce, sizeof(consumer_nonce)) != auth::Rng::Ok) {
+                key_unusable_ = true;  // (and the next candidate is taken)
+                auth_order_.erase(std::find(auth_order_.begin(), auth_order_.end(), m));
+                std::lock_guard lk(mu_);
+                log(endpoint() + ": no random source for the key method: not used");
+                continue;
+            }
+            const std::array<uint8_t, 84> sm = auth::signed_message(auth_nonce_, consumer_nonce);
+            auth::Sig64 sig{};
+            auth::ed25519_sign(key_->seed, sm.data(), sm.size(), sig);
+            w.bytes(key_->public_key.data(), key_->public_key.size());
+            w.bytes(consumer_nonce, sizeof(consumer_nonce));
+            w.bytes(sig.data(), sig.size());
+        } else if (m == static_cast<uint8_t>(proto::AuthMethod::Token)) {
+            if (std::string e = check(a.token, proto::kMaxAuthTokenBytes, "token"); !e.empty())
+                return fail_locally(e, true);
+            w.str(a.token);
+        } else {
+            if (std::string e = check(a.username, proto::kMaxAuthUserBytes, "user name"); !e.empty())
+                return fail_locally(e, true);
+            if (std::string e = check(a.password, proto::kMaxAuthPasswordBytes, "password"); !e.empty())
+                return fail_locally(e, true);
+            w.str(a.username);
+            w.str(a.password);
+        }
+        w.end_message(tok);
+        auth_tried_ |= 1u << m;
+        auth_sent_ = true;
+        {
+            std::lock_guard lk(mu_);
+            AuthStatus& st = status_.auth;
+            st.outcome = AuthOutcome::Sent;
+            st.used = m;
+            st.tried = auth_tried_;
+            st.automatic = m == static_cast<uint8_t>(proto::AuthMethod::Ed25519) && key_automatic_;
+            st.cleartext_blocked = cleartext_blocked;
+        }
+        if (!net::send_all(sock_of(socket_), msg.data(), msg.size(), opt_.send_timeout_ms)) {
+            set_failed("send failed: " + net::error_string(net::last_error()));
+            return false;
+        }
+        return true;
+    }
 }
 
 Alignment compute_live_alignment(const ConnectionStatus& st) {

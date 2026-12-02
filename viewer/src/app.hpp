@@ -8,6 +8,7 @@
 // per-frame time budget (time-sliced ingestion), so frame time stays bounded regardless of the event rate.
 #pragma once
 
+#include "auth_prompt.hpp"
 #include "file_dialog.hpp"
 #include "jobs.hpp"
 #include "synth.hpp"
@@ -20,7 +21,9 @@
 
 #include <cstdint>
 #include <deque>
+#include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -31,11 +34,19 @@ namespace svkt::viewer {
 struct AppOptions {
     bool discovery = true;  // registry scanning (+ multicast listener if `multicast`)
     bool multicast = true;
+    std::string registry_dir;  // the registry directory discovery scans ("": the default; tests)
     // List the producers of the remote hosts (TimelineSettings::remote_hosts): one ssh login per host while the
     // viewer runs. Off: the hosts are shown without their producers (tests).
     bool remote_listing = true;
     double ingest_budget_ms = 6.0;     // time-sliced ingestion per frame
     uint64_t memory_budget_bytes = 0;  // model memory budget (0 = unlimited), enforced while live
+    // Credentials from the command line (--auth-user, --auth-key); the App adds the SVKT_AUTH_* environment variables
+    // (reader::auth_from_environment). Sent only to endpoints named on the command line (connect(.., true)); for any
+    // other endpoint they only prefill the authentication prompt.
+    reader::AuthOptions command_line_auth;
+    // Ask for credentials when a producer requires them (AuthPrompt). Off in automated runs (--selftest,
+    // --screenshot): such a session just shows its error.
+    bool auth_prompt = true;
 };
 
 // Loads the embedded UI font at the given scale into the current ImGui context's atlas and applies the style.
@@ -54,8 +65,12 @@ public:
     // ---- sources ----
     bool open_file(const std::string& path);
     // "host[:port]", or through an ssh tunnel "ssh://[user@]host[:port]" (reader::parse_endpoint); the latter also
-    // remembers the host (add_remote_host).
-    bool connect(const std::string& endpoint);
+    // remembers the host (add_remote_host). Credentials for a producer that requires authentication: those entered in
+    // the prompt for this endpoint in this run, else (command_line: an endpoint named on the command line) the
+    // command line's and the environment's, then the settings' key file and the default key file. A stored password
+    // or token is not sent by itself when the discovery rows of the endpoint show another producer than the one that
+    // accepted it (auth_for): the prompt asks.
+    bool connect(const std::string& endpoint, bool command_line = false);
     // A machine whose producers the Sources panel lists over ssh: "ssh://[user@]host" (a producer's port after it
     // is dropped). Kept in the settings (TimelineSettings::remote_hosts), so it is there again at the next start.
     // False if not such a text.
@@ -76,6 +91,7 @@ public:
 
     // ---- access for drivers (selftest, screenshot, tests) ----
     reader::TraceModel& model() { return model_; }
+    const reader::Discovery* discovery() const { return discovery_.get(); }  // (null: AppOptions::discovery off)
     Timeline& timeline() { return timeline_; }
     void show_tab(Tab t) {
         pending_tab_ = t;
@@ -108,6 +124,20 @@ public:
     void set_ingest_paused(bool p) { ingest_paused_ = p; }
     void set_ingest_budget_ms(double ms) { timeline_.settings.ingest_budget_ms = float(ms); }
     bool dialog_open() const { return dialog_.is_open(); }
+    // The live session of an endpoint (as Connection::endpoint(); the latest one): its status (none: no session),
+    // and what its Disconnect / Reconnect buttons do (false: it is not running / still running).
+    std::optional<reader::ConnectionStatus> session_status(const std::string& endpoint) const;
+    bool disconnect(const std::string& endpoint);
+    bool reconnect(const std::string& endpoint);
+    const std::deque<std::string>& log_lines() const { return log_; }
+    // The authentication prompt (drawn from frame(); tests fill and press it).
+    AuthPrompt& auth_prompt() { return auth_prompt_; }
+    // Credentials entered in the prompt for an endpoint (as Connection::endpoint()) in this run; null if none.
+    const reader::AuthOptions* stored_auth(const std::string& endpoint) const;
+    // Opens the prompt for the live session of this endpoint (the latest one), as its row's context menu does.
+    // False when there is none, it is still running, its producer did not ask for authentication, or a prompt is
+    // already open.
+    bool prompt_credentials(const std::string& endpoint);
     // Saves everything loaded into path (chrome: as Chrome JSON) at the start of the frame after next (the save
     // dialog's result). False, with the reason in *why, for a file that is still being loaded: writing it would cut
     // off what is not read yet (on Windows the open file only makes the save fail).
@@ -134,6 +164,24 @@ private:
         int format = 0;
         int level = 0;
         std::vector<std::string> responses;
+        bool command_line = false;  // the endpoint was named on the command line (connect(.., true))
+        bool from_prompt = false;   // connected with credentials just entered in the prompt
+        bool prompted = false;      // the prompt was shown for this session (it does not come back by itself)
+        bool auth_done = false;     // its authentication outcome was taken into the stored entry
+    };
+    // An entry of the credential store: what was entered in the prompt for an endpoint, and the producer its password
+    // and token belong to: the discovery row the prompt showed when it was confirmed, then the producer whose Hello
+    // accepted them (instance id and pid).
+    struct AuthEntry {
+        reader::AuthOptions auth;
+        bool bound = false;  // instance_id and pid name that producer
+        uint64_t instance_id = 0;
+        uint32_t pid = 0;
+        bool discovered = false;  // a discovery or remote-listing row has shown that instance on the endpoint
+        // Its password or token went to the prompt's connection while bound was false (no row, not accepted yet):
+        // they go by themselves to no other connection until a Hello accepts them (else the next process on that
+        // address, which may be another one, would get them without a prompt).
+        bool handed_out = false;
     };
     struct RemoteHostUi {
         std::string url;  // as in TimelineSettings::remote_hosts
@@ -149,6 +197,11 @@ private:
     };
 
     void pump_sources();
+    // The session's Disconnect button; its Reconnect button (the session is replaced by a new one).
+    void disconnect_session(SessionUi& s);
+    void reconnect_session(size_t i);
+    // Index of the latest session of the endpoint, else SIZE_MAX.
+    size_t session_index(const std::string& endpoint) const;
     // Brings remote_hosts_ in step with the settings' list (a listing starts for a new host, ends for a removed one).
     void sync_remote_hosts();
     // One producer of the Sources panel's lists: a connect button, its name, pid and endpoint. via: how it was
@@ -183,6 +236,21 @@ private:
     std::vector<uint32_t> find_skip_streams() const;
     void draw_log_panel();
     void draw_dialogs();
+    // Authentication: the credentials connect() gives a connection to `endpoint`; takes a session's outcome into the
+    // stored entry (pump_sources); the prompt's request for a session; the prompt itself (one at a time, sessions
+    // that need it wait their turn).
+    reader::AuthOptions auth_for(const std::string& endpoint, bool command_line) const;
+    // The instance ids and pids of the endpoint's rows in discovery and the remote hosts' listings.
+    std::vector<std::pair<uint64_t, uint32_t>> discovered_instances(const std::string& endpoint) const;
+    // The stored entry is bound to another producer than the one the endpoint's rows show now (or a row showed it and
+    // none does now): its password and token are not sent without asking.
+    bool other_producer(const AuthEntry& e, const std::string& endpoint) const;
+    // Its password and token are not sent without asking: other_producer, or handed out while not bound.
+    bool hold_secrets(const AuthEntry& e, const std::string& endpoint) const;
+    void take_auth_outcome(SessionUi& s, const reader::ConnectionStatus& st);
+    AuthPrompt::Request auth_request(const SessionUi& s, const reader::ConnectionStatus& st) const;
+    void open_auth_prompt(SessionUi& s, const reader::ConnectionStatus& st);
+    void update_auth_prompt();
     void do_pending_save();
     // Why path must not be saved to (empty: it may): a file source still loading.
     std::string save_target_problem(const std::string& path) const;
@@ -301,7 +369,18 @@ private:
     int pending_save_frames_ = 0;
     std::deque<std::string> log_;
     uint64_t start_ns_ = 0;
-    float memory_budget_mb_ = 0;          // the settings field (may be mid-edit)
+    // Authentication credentials, kept in memory for the life of the viewer, never written out:
+    // per endpoint, what was entered in the prompt (authoritative for that endpoint: no merge with other sources;
+    // after a refusal without its password and token) and the producer that accepted it; the last values entered in
+    // any prompt (prefill for the next); the command line's and environment's (AppOptions::command_line_auth).
+    std::map<std::string, AuthEntry> auth_by_endpoint_;
+    reader::AuthOptions auth_last_entered_;
+    bool auth_entered_ = false;  // auth_last_entered_ holds a prompt's values
+    reader::AuthOptions cli_auth_;
+    AuthPrompt auth_prompt_;
+    reader::SourceId auth_prompt_source_ = reader::kNone;  // the session the prompt is open for
+    char auth_key_buf_[1024] = "";                         // View > Settings: the key file field
+    float memory_budget_mb_ = 0;                           // the settings field (may be mid-edit)
     float memory_budget_applied_mb_ = 0;  // the budget last given to the model (TimelineSettings::memory_budget_mib)
 };
 

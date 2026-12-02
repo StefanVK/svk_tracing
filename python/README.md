@@ -61,7 +61,7 @@ can still save its retained data after `shutdown()`.)
 
 | Function | Notes |
 |---|---|
-| `init(process_name=None, port=47474, **options)` | Starts recording + the `svkt-server` thread. Options: `bind_address` ("127.0.0.1": this machine only; "0.0.0.0" or an interface address to listen on the network, see ["Remote access"](https://github.com/StefanVK/svk_tracing/blob/master/docs/USER_GUIDE.md#remote-access) in the user guide; "" is refused like an address that cannot be bound: recording without a server, one stderr line), `port_range` (16), `port=0` (ephemeral), `enable_server`, `enable_discovery` (local registry file), `discovery_multicast` (True), `tiers`, `min_level`, `stream_interval_ms`, `max_live_records` (per consumer), `max_consumers` (4; 1..64), `allow_remote_save`, `allow_remote_save_from_network`, `save_directory`, `save_max_files`, `save_max_bytes`. Returns False if already active. |
+| `init(process_name=None, port=47474, **options)` | Starts recording + the `svkt-server` thread. Options: `bind_address` ("127.0.0.1": this machine only; "0.0.0.0" or an interface address to listen on the network, see ["Remote access"](https://github.com/StefanVK/svk_tracing/blob/master/docs/USER_GUIDE.md#remote-access) in the user guide; "" is refused like an address that cannot be bound: recording without a server, one stderr line), `port_range` (16), `port=0` (ephemeral), `enable_server`, `enable_discovery` (local registry file), `discovery_multicast` (True), `tiers`, `min_level`, `stream_interval_ms`, `max_live_records` (per consumer), `max_consumers` (4; 1..64), `allow_remote_save`, `allow_remote_save_from_network`, `save_directory`, `save_max_files`, `save_max_bytes`; authentication of consumers (see "Authentication" below): `auth_username` + `auth_password` or `auth_password_check`, `auth_token` or `auth_token_check`, `auth_allowed_keys`, `auth_allowed_keys_file`, `auth_required`. Returns False if already active; raises `ValueError` / `TypeError` on invalid options. |
 | `shutdown()` | Sends remaining live data + Goodbye, stops the server, removes the registry file. Also registered with `atexit`. |
 | `zone(name, level=NORMAL, color=0, severity=INFO, **args)` | Context manager (`with` / `async with`). Methods: `arg(k, v)`, `set_name(n)`, `severity(s)` (marks the zone `WARNING` / `ERROR` like the `severity` keyword, keeps its level; the last call wins), `flow_begin/step/end(fid)` (all chainable). Exceptions escaping the block are recorded as arg `exception` (`"ValueError: msg"`) and re-raised. |
 | `traced` / `traced("name", level=..., color=...)` | Decorator for sync and `async def` functions (generator functions are returned unchanged). |
@@ -72,7 +72,7 @@ can still save its retained data after `shutdown()`.)
 | `save(path=None)`, `export_chrome_json(path)` | Snapshots of all tiers + open zones + clock log; run on the calling thread. Return the path written; raise `RuntimeError` before `init()` and after `shutdown()`. |
 | `wsgi_middleware(app)` | One zone per request (method, path, query, status, remote_addr). Flask: `app.wsgi_app = svkt.wsgi_middleware(app.wsgi_app)`. Header `X-SVKT-Flow: <id>` ends that flow in the request zone. |
 | `set_system_info(key, value)` | Adds a line to the SystemInfo (PROTOCOL 4), e.g. `set_system_info("version", "2.3.1")` or the configuration in use: shown with the machine in the viewer and `svkt info`, kept in saves and Chrome exports. Works before `init()`, from any thread, and across `shutdown()` / `init()`. An existing key keeps its place and takes the new value; an empty value (or `None`) removes the key; a connected viewer gets the change at once. Returns False for an empty key, a machine key (`os`, `arch`, `cpu`, `logical_cpus`, `ram_bytes`, `page_size`) or a new key beyond 128 application keys. Non-`str` keys / values are converted with `str()`. |
-| `set_thread_name`, `set_min_level`, `stats()`, `port()`, `is_active()` | |
+| `set_thread_name`, `set_min_level`, `stats()`, `port()`, `is_active()` | `stats()["auth_failures"]`: connections refused with a wrong credential since `init()`. |
 
 Levels: `DETAIL` (0), `NORMAL` (1, default), `IMPORTANT` (2), `CRITICAL` (3).
 Severities: `INFO` (0, default), `WARNING` (1), `ERROR` (2): what a record is,
@@ -211,10 +211,46 @@ record bodies never exceed 65535 bytes (excess args are dropped, flagged).
   interface for any other IPv4 address (nothing is sent if it cannot be
   selected; never the default route) and none for a specific IPv6 address.
 * **Network exposure.** As the C++ client: the server listens on 127.0.0.1
-  unless `bind_address` says otherwise, because the stream is neither
-  authenticated nor encrypted. For a viewer on another machine use an SSH
-  tunnel (["Remote access"](https://github.com/StefanVK/svk_tracing/blob/master/docs/USER_GUIDE.md#remote-access)
+  unless `bind_address` says otherwise, because the stream is not encrypted
+  and, unless authentication is set (below), not authenticated. For a viewer
+  on another machine use an SSH tunnel (["Remote access"](https://github.com/StefanVK/svk_tracing/blob/master/docs/USER_GUIDE.md#remote-access)
   in the user guide).
+* **Authentication (optional, PROTOCOL 3.3).** Off unless a method is set;
+  every method that is set is offered and a consumer needs one of them:
+
+  ```python
+  svkt.init("inspection", auth_token=os.environ["SVKT_TOKEN"], auth_required=True)
+  svkt.init("inspection", auth_username="viewer", auth_password=pw)           # fixed pair
+  svkt.init("inspection", auth_password_check=lambda user, pw: check(user, pw))
+  svkt.init("inspection", auth_allowed_keys_file="/home/app/.ssh/authorized_keys")
+  svkt.init("inspection", auth_allowed_keys=["ssh-ed25519 AAAAC3Nza... viewer@desk"])
+  ```
+
+  A consumer that connects gets the stream header and an `AuthRequest`,
+  nothing else (no Hello, no history snapshot, no consumer slot) until its
+  one `AuthResponse` is accepted; every refusal is the same
+  `Error{AuthFailed, "authentication failed"}`. Keys: OpenSSH `ssh-ed25519`
+  lines; the consumer proves it holds the private key (an Ed25519 signature
+  over a fresh nonce, verified in pure Python, about 4-5 ms per attempt). The
+  keys file is read at each attempt whose key is not in `auth_allowed_keys`
+  (so it can change while the application runs) and only its unrestricted
+  `ssh-ed25519` lines count (a line with options such as `restrict` or
+  `command=` is skipped). Fixed credentials are kept as SHA-512 digests only and compared
+  in constant time; Python strings cannot be wiped. `auth_required=True`
+  makes `init()` raise `ValueError` when no method is set: use it whenever a
+  credential comes from a file or the environment, so an empty value cannot
+  silently turn authentication off; `""` for a credential or path raises
+  too. Checks run on the daemon thread `svkt-auth`, one at a time, so a slow
+  callback or a key check never delays streaming to connected consumers.
+  Callbacks are called for every attempt of any peer that reaches the port
+  (5 failed checks at once per method, then 1 per second; an exception
+  counts as "no"); do not check accounts that lock after failed attempts, and
+  do not check directory passwords unless consumers connect through an ssh
+  tunnel. It is not encryption: password and token travel in clear unless
+  tunnelled, and the producer does not prove its identity to the consumer.
+  Connections that have not authenticated: at most 8 (a newcomer closes the
+  one with the least progress), 10 s to finish, at most 2 per source address
+  on a non-loopback bind; they never get Busy and never replace a consumer.
 
 ## Interop: viewing Python and C++ processes together
 

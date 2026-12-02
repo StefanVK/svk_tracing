@@ -161,5 +161,45 @@ class MutationTests(TracerTestCase):
                 pass
 
 
+class AuthMessageTests(unittest.TestCase):
+    """AuthRequest / AuthResponse (revision 4, PROTOCOL 3.3) in the reference decoder."""
+
+    NONCE = bytes(range(32))
+
+    def test_auth_request_decoded_and_not_part_of_the_trace(self):
+        m = D.Model()
+        got = m.apply(D.AUTH_REQUEST, self.NONCE + b"\x03\x01\x02\x03")
+        self.assertEqual((got["type"], got["nonce"], got["methods"]), ("AuthRequest", self.NONCE, [1, 2, 3]))
+        self.assertIs(m.auth_request, got)
+        self.assertEqual(m.messages, [])
+        # Only a first message counts (consumer rule 3); a later one is ignored.
+        m.apply(0x0D, b"")
+        m.apply(D.AUTH_REQUEST, bytes(32) + b"\x01\x02")
+        self.assertIs(m.auth_request, got)
+        self.assertEqual((m.auth_requests, [x["type"] for x in m.messages]), (2, ["Goodbye"]))
+
+    def test_malformed_auth_request_is_a_decode_error(self):
+        for payload in (b"", self.NONCE[:31], self.NONCE, self.NONCE + b"\x03\x01\x02",
+                        self.NONCE + b"\x00", self.NONCE + b"\x02\x02\x01", self.NONCE + b"\x02\x01\x01",
+                        self.NONCE + b"\x01\x01\x00"):
+            with self.assertRaises(D.DecodeError, msg=payload[32:]):
+                D.Model().apply(D.AUTH_REQUEST, payload)
+
+    def test_auth_response_payloads(self):
+        p = D.auth_response_payload(D.AUTH_PASSWORD, username="ü", password=b"pw")
+        self.assertEqual(p, b"\x01\x02\x00\xc3\xbc\x02\x00pw")
+        self.assertEqual(D.decode_auth_response(p),
+                         {"type": "AuthResponse", "method": 1, "username": "ü".encode("utf-8"),
+                          "password": b"pw", "trailing": 0})
+        p = D.auth_response_payload(D.AUTH_TOKEN, token="t") + b"xyz"
+        self.assertEqual(D.decode_auth_response(p)["trailing"], 3)
+        p = D.auth_response_payload(D.AUTH_ED25519, public_key=bytes(32), consumer_nonce=self.NONCE,
+                                    signature=bytes(range(64)))
+        self.assertEqual(len(p), 129)
+        self.assertEqual(D.decode_auth_response(p)["signature"], bytes(range(64)))
+        with self.assertRaises(D.DecodeError):
+            D.decode_auth_response(p[:-1])
+
+
 if __name__ == "__main__":
     unittest.main()

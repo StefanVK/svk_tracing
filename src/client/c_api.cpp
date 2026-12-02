@@ -6,10 +6,14 @@
 
 #include "core.hpp"
 
+#include <svkt/auth.hpp>
+
 #include <algorithm>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
 #include <new>
+#include <string>
 #include <string_view>
 
 using namespace svkt;
@@ -26,8 +30,11 @@ static_assert(alignof(CZone) <= alignof(svkt_zone_ctx), "svkt_zone_ctx alignment
 static_assert(sizeof(Payload) <= sizeof(svkt_args), "svkt_args too small");
 static_assert(alignof(Payload) <= alignof(svkt_args), "svkt_args alignment");
 // svkt_config ends without tail padding (versioning rule in svkt_c.h): its last member ends at sizeof.
-static_assert(sizeof(svkt_config) == offsetof(svkt_config, reserved0) + sizeof(uint32_t),
+static_assert(sizeof(svkt_config) == offsetof(svkt_config, auth_allowed_keys_file) + sizeof(const char*),
               "svkt_config must not end in implicit padding: append a reserved field");
+// The C API 5 fields start at the end of the version 4 layout (which ended with reserved0 and no padding).
+static_assert(offsetof(svkt_config, auth_required) == offsetof(svkt_config, reserved0) + sizeof(uint32_t),
+              "svkt_config: the auth fields must follow reserved0 without a gap");
 
 inline CZone* zc(svkt_zone_ctx* z) noexcept { return reinterpret_cast<CZone*>(z); }
 inline const CZone* zc(const svkt_zone_ctx* z) noexcept { return reinterpret_cast<const CZone*>(z); }
@@ -59,6 +66,59 @@ struct LocRef {
 };
 
 Level to_level(uint8_t l) noexcept { return static_cast<Level>(l > 3 ? 3 : l); }
+
+// The auth_* fields of the C struct into cfg.auth. Returns "" or the configuration error the C API adds to those
+// of svkt::AuthConfig: a non-NULL empty string, or a key list without any key line (the caller clearly tried to set
+// one). Credentials cannot contain NUL (PROTOCOL 3.3), so NUL-terminated strings lose nothing.
+std::string auth_from_c(const svkt_config& c, AuthConfig& a) {
+    std::string err;
+    auto take = [&](const char* s, std::string& out, const char* field) {
+        if (!s) return;
+        if (!*s && err.empty()) err = std::string(field) + " is an empty string";
+        out = s;
+    };
+    a.required = c.auth_required != 0;
+    take(c.auth_username, a.username, "auth_username");
+    take(c.auth_password, a.password, "auth_password");
+    take(c.auth_token, a.token, "auth_token");
+    take(c.auth_allowed_keys_file, a.allowed_keys_file, "auth_allowed_keys_file");
+    if (c.auth_password_fn) {
+        const svkt_auth_password_fn fn = c.auth_password_fn;
+        void* const ud = c.auth_user_data;
+        a.password_check = [fn, ud](std::string_view user, std::string_view password) {
+            std::string u(user), p(password);
+            const bool ok = fn(ud, u.c_str(), p.c_str()) != 0;
+            auth::wipe(u);
+            auth::wipe(p);
+            return ok;
+        };
+    }
+    if (c.auth_token_fn) {
+        const svkt_auth_token_fn fn = c.auth_token_fn;
+        void* const ud = c.auth_user_data;
+        a.token_check = [fn, ud](std::string_view token) {
+            std::string t(token);
+            const bool ok = fn(ud, t.c_str()) != 0;
+            auth::wipe(t);
+            return ok;
+        };
+    }
+    if (c.auth_allowed_keys) {
+        // lines separated by '\n'; '\r' and empty lines ignored
+        std::string_view rest(c.auth_allowed_keys);
+        while (!rest.empty()) {
+            const size_t nl = rest.find('\n');
+            std::string_view line = rest.substr(0, nl);
+            rest = nl == std::string_view::npos ? std::string_view() : rest.substr(nl + 1);
+            std::string l;
+            for (const char ch : line)
+                if (ch != '\r') l.push_back(ch);
+            if (l.find_first_not_of(" \t") != std::string::npos) a.allowed_keys.push_back(std::move(l));
+        }
+        if (a.allowed_keys.empty() && err.empty()) err = "auth_allowed_keys holds no key line";
+    }
+    return err;
+}
 
 }  // namespace
 
@@ -143,6 +203,20 @@ int svkt_init(const svkt_config* in) {
         cfg.metrics_important_ms = c.metrics_important_ms;
         cfg.discovery_multicast = c.discovery_multicast != 0;
         cfg.max_consumers = c.max_consumers;
+        struct Wipe {
+            AuthConfig& a;
+            ~Wipe() { wipe_fixed_credentials(a); }
+        } wiper{cfg.auth};
+        const std::string auth_err = auth_from_c(c, cfg.auth);
+        if (!auth_err.empty()) {
+            // Fail closed like a C++ configuration error: init() records, but no server is started (only the first
+            // init()'s configuration counts; a later one is ignored anyway).
+            if (cfg.enable_server && !G())
+                std::fprintf(stderr, "svkt: streaming server not started: auth: %s\n", auth_err.c_str());
+            cfg.enable_server = false;
+            wipe_fixed_credentials(cfg.auth);
+            cfg.auth = AuthConfig{};
+        }
         return svkt::init(cfg) ? 1 : 0;
     } catch (...) {
         return 0;
@@ -345,6 +419,7 @@ void svkt_get_stats(svkt_stats* out) {
     r.client_connected = s.client_connected ? 1 : 0;
     r.port = s.port;
     r.memory_locked = s.memory_locked ? 1 : 0;
+    r.auth_failures = s.auth_failures;
     r.struct_size = static_cast<uint32_t>(std::min<size_t>(out->struct_size, sizeof r));
     std::memcpy(out, &r, r.struct_size);
 }

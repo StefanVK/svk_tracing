@@ -6,6 +6,7 @@
 
 #include <imgui.h>
 #include <imgui_internal.h>  // RenderTextEllipsis
+#include <svkt/auth.hpp>
 #include <svkt/reader/platform.hpp>
 
 #include <algorithm>
@@ -28,6 +29,11 @@ constexpr const char* kAlignmentHelp =
     "manual: a fixed offset stored in the loaded file\n"
     "The offset field adds your own correction on top.";
 
+// Not ended yet (Idle: started, its thread has not begun).
+bool session_running(const ConnectionStatus& st) {
+    return st.state != ConnState::Closed && st.state != ConnState::Failed;
+}
+
 }  // namespace
 
 bool App::open_file(const std::string& path) {
@@ -41,7 +47,7 @@ bool App::open_file(const std::string& path) {
     return true;
 }
 
-bool App::connect(const std::string& endpoint) {
+bool App::connect(const std::string& endpoint, bool command_line) {
     ConnectionOptions o;
     std::string err;
     if (!parse_endpoint(endpoint, o, &err)) {
@@ -49,7 +55,21 @@ bool App::connect(const std::string& endpoint) {
         return false;
     }
     if (o.via_ssh) add_remote_host(o.ssh.url());
+    // (The key the credentials are stored under: the endpoint as Connection::endpoint() writes it.)
+    const std::string key = (o.via_ssh ? o.ssh.url() : o.host) + ":" + std::to_string(o.port);
+    o.auth = auth_for(key, command_line);
+    if (const auto it = auth_by_endpoint_.find(key); it != auth_by_endpoint_.end()) {
+        if (other_producer(it->second, key))
+            log(key + ": not the producer the stored credentials were given to (pid " + std::to_string(it->second.pid) +
+                "): their password or token is sent only after asking");
+        else if (hold_secrets(it->second, key))
+            log(key +
+                ": the stored credentials were not accepted yet: their password or token is sent only after "
+                "asking");
+    }
     auto conn = std::make_shared<Connection>(o);
+    auth::wipe(o.auth.password);  // (the connection has its own copy)
+    auth::wipe(o.auth.token);
     if (!conn->start()) {
         log("cannot start connection to " + endpoint);
         return false;
@@ -57,11 +77,285 @@ bool App::connect(const std::string& endpoint) {
     SessionUi s;
     s.conn = conn;
     s.endpoint = conn->endpoint();
+    s.command_line = command_line;
     s.source = model_.add_connection(conn);
     s.last_ns = monotonic_ns();
     sessions_.push_back(std::move(s));
     log("connecting to " + conn->endpoint());
     if (!timeline_.user_navigated()) timeline_.follow_live = true;
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Authentication: credentials per endpoint, the prompt
+// ---------------------------------------------------------------------------------------------------------------
+const AuthOptions* App::stored_auth(const std::string& endpoint) const {
+    const auto it = auth_by_endpoint_.find(endpoint);
+    return it == auth_by_endpoint_.end() ? nullptr : &it->second.auth;
+}
+
+std::vector<std::pair<uint64_t, uint32_t>> App::discovered_instances(const std::string& endpoint) const {
+    std::vector<std::pair<uint64_t, uint32_t>> out;
+    if (discovery_) {
+        for (const ProducerInfo& p : discovery_->producers())
+            if (p.endpoint() == endpoint) out.emplace_back(p.ann.instance_id, p.ann.pid);
+    }
+    for (const RemoteHostUi& h : remote_hosts_) {
+        if (!h.listing) continue;
+        for (const Announcement& a : h.listing->producers())
+            if (h.listing->endpoint(a) == endpoint) out.emplace_back(a.instance_id, a.pid);
+    }
+    return out;
+}
+
+bool App::other_producer(const AuthEntry& e, const std::string& endpoint) const {
+    if (!e.bound) return false;  // (see hold_secrets)
+    const auto rows = discovered_instances(endpoint);
+    // No row now: the producer that had one when it accepted is gone, and what listens there now is not known. (One
+    // that never had a row, e.g. a typed-in network address, is not checked: there is nothing to check against.)
+    if (rows.empty()) return e.discovered;
+    for (const auto& [instance, pid] : rows)
+        if (instance != e.instance_id) return true;
+    return false;
+}
+
+bool App::hold_secrets(const AuthEntry& e, const std::string& endpoint) const {
+    return e.bound ? other_producer(e, endpoint) : e.handed_out;
+}
+
+AuthOptions App::auth_for(const std::string& endpoint, bool command_line) const {
+    // What was entered for this endpoint is all that counts for it.
+    if (const auto it = auth_by_endpoint_.find(endpoint); it != auth_by_endpoint_.end()) {
+        AuthOptions a = it->second.auth;
+        // A password or token goes by itself only to the producer it belongs to (as far as discovery tells): the
+        // port may be another process's now. (A key is not a secret the producer learns.) Without them the session
+        // ends with NoCredentials, and the prompt, prefilled, asks.
+        if (hold_secrets(it->second, endpoint)) {
+            auth::wipe(a.password);
+            auth::wipe(a.token);
+        }
+        return a;
+    }
+    AuthOptions a;
+    // The command line's and the environment's credentials go only to the endpoints named on the command line,
+    // never by themselves to a discovered or typed-in one (which may be a fake producer): those prompt.
+    if (command_line) a = cli_auth_;
+    if (a.key_file.empty()) a.key_file = timeline_.settings.auth_key_file;
+    a.use_default_keys = true;
+    return a;
+}
+
+void App::take_auth_outcome(SessionUi& s, const ConnectionStatus& st) {
+    if (st.auth.outcome == AuthOutcome::Accepted) {
+        s.auth_done = true;
+        const auto it = auth_by_endpoint_.find(s.endpoint);
+        if (it == auth_by_endpoint_.end()) return;
+        AuthEntry& entry = it->second;
+        AuthOptions& e = entry.auth;
+        // From now on only the method that worked (Reconnect does not try a key that is refused first, every time).
+        if (e.method == 0) e.method = st.auth.used;
+        // The producer that accepted the password or token: they go by themselves only to it. (Not after a key alone
+        // worked: the password and token were not sent there, and stay with the row the prompt showed, or held. Nor
+        // after Busy, which ends the session without a Hello.)
+        if (st.have_hello && st.auth.used != uint8_t(proto::AuthMethod::Ed25519)) {
+            entry.bound = true;
+            entry.instance_id = st.hello.instance_id;
+            entry.pid = st.hello.pid;
+            entry.discovered = false;
+            for (const auto& [instance, pid] : discovered_instances(s.endpoint))
+                entry.discovered = entry.discovered || instance == entry.instance_id;
+        }
+        // A key file entered in the prompt that worked is remembered in the settings: the one credential that is.
+        if (st.auth.used == uint8_t(proto::AuthMethod::Ed25519) && !st.auth.automatic && !e.key_file.empty())
+            timeline_.settings.auth_key_file = e.key_file;
+        return;
+    }
+    if (st.auth.outcome == AuthOutcome::Refused && !session_running(st)) {
+        s.auth_done = true;
+        // A refused password or token is not sent again: the entry and the prompt's last values lose them (the user
+        // name and the key file stay). (One that was not sent, e.g. held back for another producer, stays.)
+        const auto it = auth_by_endpoint_.find(s.endpoint);
+        if (it == auth_by_endpoint_.end()) return;
+        AuthOptions& e = it->second.auth;
+        const bool pw = st.auth.tried & (1u << unsigned(proto::AuthMethod::Password));
+        const bool tok = st.auth.tried & (1u << unsigned(proto::AuthMethod::Token));
+        if (pw && auth_entered_ && !e.password.empty() && e.password == auth_last_entered_.password)
+            auth::wipe(auth_last_entered_.password);
+        if (tok && auth_entered_ && !e.token.empty() && e.token == auth_last_entered_.token)
+            auth::wipe(auth_last_entered_.token);
+        if (pw) auth::wipe(e.password);
+        if (tok) auth::wipe(e.token);
+        e.method = 0;
+    }
+}
+
+AuthPrompt::Request App::auth_request(const SessionUi& s, const ConnectionStatus& st) const {
+    AuthPrompt::Request r;
+    r.endpoint = s.endpoint;
+    r.offered = st.auth.offered;
+    r.outcome = st.auth.outcome;
+    r.automatic = st.auth.automatic;
+    r.network = st.auth.cleartext_blocked || endpoint_is_network(s.endpoint);
+    // Why a credential that was set could not be used (a key file that does not load, ...): else the prompt would
+    // come back with the same values and no hint.
+    if (st.auth.outcome == AuthOutcome::NoCredentials && st.auth.credential_unusable) r.error = st.error;
+    // Which process it is, from its discovery row (on this machine, the network or a remote host's listing).
+    if (discovery_) {
+        for (const ProducerInfo& p : discovery_->producers())
+            if (p.endpoint() == s.endpoint) {
+                r.process = p.ann.process_name;
+                r.pid = p.ann.pid;
+                r.row = true;
+                r.instance_id = p.ann.instance_id;
+            }
+    }
+    for (const RemoteHostUi& h : remote_hosts_) {
+        if (!h.listing) continue;
+        for (const Announcement& a : h.listing->producers())
+            if (h.listing->endpoint(a) == s.endpoint) {
+                r.process = a.process_name;
+                r.pid = a.pid;
+                r.row = true;
+                r.instance_id = a.instance_id;
+            }
+    }
+    // Prefilled: what was entered for this endpoint, else in the last prompt, else the command line's and the
+    // environment's (for any endpoint: shown here, sent only when the user confirms). Sending in clear is allowed per
+    // endpoint, never carried over.
+    const AuthOptions* stored = stored_auth(s.endpoint);
+    if (stored) {
+        const AuthEntry& e = auth_by_endpoint_.find(s.endpoint)->second;
+        r.other_process = other_producer(e, s.endpoint);
+        r.accepted_pid = e.pid;
+        r.not_accepted = !e.bound && e.handed_out;
+    }
+    r.values = stored ? *stored : auth_entered_ ? auth_last_entered_ : cli_auth_;
+    if (!stored) r.values.allow_cleartext_network = false;
+    if (r.values.key_file.empty()) r.values.key_file = timeline_.settings.auth_key_file;
+    // A password or token that was just refused is not offered again.
+    if (st.auth.outcome == AuthOutcome::Refused) {
+        if (st.auth.tried & (1u << unsigned(proto::AuthMethod::Password))) auth::wipe(r.values.password);
+        if (st.auth.tried & (1u << unsigned(proto::AuthMethod::Token))) auth::wipe(r.values.token);
+    }
+    return r;
+}
+
+void App::open_auth_prompt(SessionUi& s, const ConnectionStatus& st) {
+    s.prompted = true;
+    auth_prompt_source_ = s.source;
+    auth_prompt_.open(auth_request(s, st));
+}
+
+bool App::prompt_credentials(const std::string& endpoint) {
+    if (!opt_.auth_prompt || auth_prompt_.is_open()) return false;
+    for (size_t i = sessions_.size(); i-- > 0;) {
+        SessionUi& s = sessions_[i];
+        if (s.endpoint != endpoint) continue;
+        const ConnectionStatus st = s.conn->status();
+        if (session_running(st) || st.auth.offered == 0) return false;
+        open_auth_prompt(s, st);
+        return true;
+    }
+    return false;
+}
+
+void App::update_auth_prompt() {
+    // (Not on top of the file dialog: opening a second modal at the same level would close it.)
+    if (opt_.auth_prompt && !auth_prompt_.is_open() && !dialog_.is_open()) {
+        // The first session that ended for want of credentials, or with refused ones, and was not prompted for yet;
+        // after a prompt also one the producer could not check in time (throttled: try again).
+        for (SessionUi& s : sessions_) {
+            if (s.prompted) continue;
+            const ConnectionStatus st = s.conn->status();
+            if (session_running(st)) continue;
+            const AuthOutcome o = st.auth.outcome;
+            if (o == AuthOutcome::NoCredentials || o == AuthOutcome::Refused ||
+                (o == AuthOutcome::Unavailable && s.from_prompt)) {
+                open_auth_prompt(s, st);
+                break;
+            }
+        }
+    }
+    if (auth_prompt_.draw() != AuthPrompt::Result::Connect) return;
+    AuthOptions v = auth_prompt_.take_values();
+    const std::string endpoint = auth_prompt_.request().endpoint;
+    // The values prefill the next prompt (without the permission to send in clear: that is per endpoint).
+    auth::wipe(auth_last_entered_.password);
+    auth::wipe(auth_last_entered_.token);
+    auth_last_entered_ = v;
+    auth_last_entered_.allow_cleartext_network = false;
+    auth_entered_ = true;
+    AuthEntry& entry = auth_by_endpoint_[endpoint];
+    auth::wipe(entry.auth.password);
+    auth::wipe(entry.auth.token);
+    entry = AuthEntry{};
+    entry.auth = std::move(v);
+    // Confirmed for the producer the prompt showed (its discovery row; a Hello that accepts the password or token
+    // overrides it), when the endpoint's rows now all show that instance. Without a row, or with rows of different
+    // instances (a restarted producer's stale row next to the new one, until it expires; or the shown one replaced
+    // while the prompt was open), for the connection made now only, until a Hello accepts them: bound to the shown
+    // row next to another one, the confirm would send nothing (other_producer) and the prompt would come back.
+    const AuthPrompt::Request& shown = auth_prompt_.request();
+    bool one_instance = shown.row;
+    if (one_instance) {
+        const auto rows = discovered_instances(endpoint);
+        one_instance = !rows.empty();
+        for (const auto& [instance, pid] : rows) one_instance = one_instance && instance == shown.instance_id;
+    }
+    if (one_instance) {
+        entry.bound = true;
+        entry.instance_id = shown.instance_id;
+        entry.pid = shown.pid;
+        entry.discovered = true;
+    }
+    // The session is replaced by a new connection, as Reconnect does (its data stays; new data joins the process).
+    bool command_line = false;
+    for (size_t i = 0; i < sessions_.size(); ++i)
+        if (sessions_[i].source == auth_prompt_source_) {
+            command_line = sessions_[i].command_line;
+            sessions_.erase(sessions_.begin() + static_cast<ptrdiff_t>(i));
+            break;
+        }
+    auth_prompt_source_ = kNone;
+    if (connect(endpoint, command_line)) sessions_.back().from_prompt = true;
+    entry.handed_out = !entry.bound;  // (after connect(): its connection has them; no other until a Hello binds them)
+}
+
+size_t App::session_index(const std::string& endpoint) const {
+    for (size_t i = sessions_.size(); i-- > 0;)
+        if (sessions_[i].endpoint == endpoint) return i;
+    return SIZE_MAX;
+}
+
+std::optional<ConnectionStatus> App::session_status(const std::string& endpoint) const {
+    const size_t i = session_index(endpoint);
+    if (i == SIZE_MAX) return std::nullopt;
+    return sessions_[i].conn->status();
+}
+
+void App::disconnect_session(SessionUi& s) {
+    model_.close_source(s.source);
+    log("disconnected " + s.endpoint);
+}
+
+void App::reconnect_session(size_t i) {
+    const std::string ep = sessions_[i].endpoint;
+    const bool command_line = sessions_[i].command_line;
+    sessions_.erase(sessions_.begin() + static_cast<ptrdiff_t>(i));
+    connect(ep, command_line);
+}
+
+bool App::disconnect(const std::string& endpoint) {
+    const size_t i = session_index(endpoint);
+    if (i == SIZE_MAX || !session_running(sessions_[i].conn->status())) return false;
+    disconnect_session(sessions_[i]);
+    return true;
+}
+
+bool App::reconnect(const std::string& endpoint) {
+    const size_t i = session_index(endpoint);
+    if (i == SIZE_MAX || session_running(sessions_[i].conn->status())) return false;
+    reconnect_session(i);
     return true;
 }
 
@@ -186,8 +480,16 @@ void App::pump_sources() {
             log("synthetic data complete: " + format_count(s.gen->zones()) + " zones");
         }
     }
+    // A row that shows the instance an entry is bound to, also one that appears only after the Hello (a producer's
+    // announcement can come later): from then on, no row means that producer is gone (other_producer).
+    for (auto& [endpoint, e] : auth_by_endpoint_) {
+        if (!e.bound || e.discovered) continue;
+        for (const auto& [instance, pid] : discovered_instances(endpoint))
+            e.discovered = e.discovered || instance == e.instance_id;
+    }
     // Connection responses and rates.
     for (SessionUi& s : sessions_) {
+        if (!s.auth_done) take_auth_outcome(s, s.conn->status());
         for (auto& r : s.conn->take_responses()) {
             const char* st = r.status == proto::ResponseStatus::Ok        ? "ok"
                              : r.status == proto::ResponseStatus::Refused ? "refused"
@@ -352,16 +654,30 @@ void App::draw_sources_panel() {
             SessionUi& s = sessions_[i];
             ImGui::PushID(static_cast<int>(i) + 1000);
             const ConnectionStatus st = s.conn->status();
-            const bool active = st.state == ConnState::Connecting || st.state == ConnState::Handshake ||
-                                st.state == ConnState::Streaming;
+            const bool active = session_running(st);
             const ImVec4 sc = st.state == ConnState::Streaming ? ImVec4(0.4f, 0.9f, 0.4f, 1)
                               : st.state == ConnState::Failed  ? ImVec4(1, 0.4f, 0.4f, 1)
                                                                : ImVec4(0.9f, 0.8f, 0.4f, 1);
+            ImGui::BeginGroup();
             ImGui::TextColored(sc, "%s", conn_state_name(st.state));
+            if (st.auth.outcome == AuthOutcome::Accepted)
+                ImGui::SetItemTooltip("authenticated (%s)", auth_method_name(st.auth.used));
             ImGui::SameLine();
             text_tip(nullptr, "%s", st.have_hello ? st.hello.process_name.c_str() : "?");
             ImGui::SameLine();
             text_disabled_tip(nullptr, "%s", s.endpoint.c_str());
+            ImGui::EndGroup();
+            if (ImGui::BeginPopupContextItem("##session_ctx")) {
+                // Credentials: for a session that ended, of a producer that asked for them.
+                const bool can = !active && st.auth.offered != 0 && opt_.auth_prompt && !auth_prompt_.is_open();
+                if (ImGui::MenuItem("Credentials...", nullptr, false, can)) open_auth_prompt(s, st);
+                ImGui::SetItemTooltip("%s", can      ? "Enter the credentials for this producer and connect again."
+                                            : active ? "The session is still running."
+                                            : st.auth.offered == 0
+                                                ? "This producer did not ask for authentication."
+                                                : "Not now (another prompt is open, or an automated run).");
+                ImGui::EndPopup();
+            }
             if (!st.error.empty()) text_colored_tip(ImVec4(1, 0.5f, 0.5f, 1), nullptr, "%s", st.error.c_str());
             if (st.goodbye) ImGui::TextDisabled("producer shut down (Goodbye)");
             ImGui::Text("%s ev/s  %s/s", format_count(uint64_t(s.events_per_s)).c_str(),
@@ -409,10 +725,7 @@ void App::draw_sources_panel() {
                 }
             }
             if (active) {
-                if (ImGui::SmallButton("Disconnect")) {
-                    model_.close_source(s.source);
-                    log("disconnected " + s.endpoint);
-                }
+                if (ImGui::SmallButton("Disconnect")) disconnect_session(s);
                 ImGui::SetItemTooltip("Stop streaming. The data received so far stays loaded.");
                 const bool can_save = st.have_hello && (st.hello.capabilities & proto::caps::SaveRequest);
                 const bool can_level = st.have_hello && (st.hello.capabilities & proto::caps::SetStreamLevel);
@@ -464,9 +777,7 @@ void App::draw_sources_panel() {
     // A finished session is replaced by its reconnection (the model merges the new data into the same process
     // because the producer's instance id is unchanged) or removed from the list (its data stays in the model).
     if (reconnect != SIZE_MAX) {
-        const std::string ep = sessions_[reconnect].endpoint;
-        sessions_.erase(sessions_.begin() + static_cast<ptrdiff_t>(reconnect));
-        connect(ep);
+        reconnect_session(reconnect);
     } else if (remove != SIZE_MAX) {
         sessions_.erase(sessions_.begin() + static_cast<ptrdiff_t>(remove));
     }

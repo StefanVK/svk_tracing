@@ -54,7 +54,8 @@ built from source with your application, as below.
 ### Build
 
 Requirements: CMake ≥ 3.21 (4.x for Visual Studio 2026), a C++20 compiler, Python ≥ 3.8.
-Third-party code (GoogleTest, Dear ImGui, GLFW) is fetched by CMake at pinned versions.
+Third-party code (GoogleTest, Dear ImGui, GLFW) is fetched by CMake at pinned versions;
+Monocypher (for the optional key authentication) is in the tree (`third_party/`).
 
 ```bash
 # Windows (Visual Studio 2026; for VS 2022: -G "Visual Studio 17 2022")
@@ -197,7 +198,9 @@ svkt convert session.svkt -o session.json      # Chrome Trace Event JSON
 
 Timeline: wheel = zoom, drag = pan, right-drag = select a range (statistics), double-click = zoom
 to a zone, Ctrl+F = find. Everything else about the viewer, remote access and the CLI:
-[docs/USER_GUIDE.md](docs/USER_GUIDE.md#viewer).
+[docs/USER_GUIDE.md](docs/USER_GUIDE.md#viewer). A producer can require viewers to authenticate
+with a password, a token or an Ed25519 key (off by default;
+[docs/USER_GUIDE.md](docs/USER_GUIDE.md#authentication-optional)).
 
 ## Performance
 
@@ -224,9 +227,11 @@ measured, and the slow paths: [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 
 ## Security
 
-A producer's stream has no authentication and no encryption: whoever can connect reads the whole
-retained trace, and a loopback peer can ask it to save a snapshot (`allow_remote_save`). By
-default a producer therefore listens on `127.0.0.1` only; listening on the network
+A producer's stream has no encryption, and no authentication unless the application turns it on
+(password, token or Ed25519 key; it is not encryption and the producer does not prove its own
+identity): without it whoever can connect reads the whole retained trace, and a loopback peer can
+ask it to save a snapshot (`allow_remote_save`). By default a producer therefore listens on
+`127.0.0.1` only; listening on the network
 (`bind_address`) is opt-in, multicast discovery (on by default) follows the bind address, so a
 producer with the default bind announces on loopback only, and the way to a
 viewer on another machine is an SSH tunnel

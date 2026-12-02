@@ -6,6 +6,8 @@
 #include "platform.hpp"
 #include "server_hook.hpp"
 
+#include <svkt/auth.hpp>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdarg>
@@ -2426,6 +2428,8 @@ bool stop_lib_threads(Global* g, int timeout_ms) {
 // Frees the pool, the tables and g itself (any of them may still be null). Only for a Global that
 // no other thread can reach: never published (a failed first init()), or released (below).
 void free_global(Global* g) noexcept {
+    // A failed init() frees g before the server could take the fixed credentials out of its Config.
+    wipe_fixed_credentials(g->cfg.auth);
     os::free_pages(g->pool, g->pool_bytes);
     delete[] g->chunks;
     delete[] g->slots;
@@ -2581,6 +2585,12 @@ void reset_slow_path_stats() noexcept {
     }
 }
 
+void wipe_fixed_credentials(AuthConfig& a) noexcept {
+    auth::wipe(a.username);
+    auth::wipe(a.password);
+    auth::wipe(a.token);
+}
+
 void service_pause(bool paused) noexcept {
     if (Global* g = G()) g->svc_paused.store(paused, std::memory_order_relaxed);
 }
@@ -2628,6 +2638,12 @@ bool init(const Config& cfg_in) {
     }
 
     Config cfg = cfg_in;
+    // This temporary copy holds the fixed credentials too (the ones in g->cfg: server_prepare(), or free_global() if
+    // init() fails before).
+    struct WipeCredentials {
+        AuthConfig& a;
+        ~WipeCredentials() { wipe_fixed_credentials(a); }
+    } wipe_credentials{cfg.auth};
     cfg.chunk_size = std::clamp<uint32_t>(cfg.chunk_size, 4096u, 1u << 20) & ~63u;
     if (cfg.tiers.empty()) cfg.tiers.push_back({64ull << 20, Level::Detail});
     if (cfg.tiers.size() > kMaxTiers) cfg.tiers.resize(kMaxTiers);
@@ -2644,6 +2660,7 @@ bool init(const Config& cfg_in) {
     if (!g) return false;
     try {
         g->cfg = cfg;
+        if (!cfg.enable_server) wipe_fixed_credentials(g->cfg.auth);  // (auth is ignored then)
         g->min_level_pub.store(static_cast<uint8_t>(cfg.min_level), std::memory_order_relaxed);
         g->chunk_size = cfg.chunk_size;
         g->ntiers = static_cast<uint32_t>(cfg.tiers.size());
@@ -2771,6 +2788,9 @@ bool init(const Config& cfg_in) {
         pthread_atfork(&atfork_prepare, &atfork_parent, &atfork_child);
 #endif
     }
+    // The authentication setup now, so the fixed credentials leave g->cfg before init() returns, also when the
+    // service thread does not start below (a later init() then starts the server with the setup built here).
+    if (cfg.enable_server) server_prepare(*g);
     if (!start_service(g)) return false;
     g_gate.store(gate_for(*g, cfg.min_level), std::memory_order_release);
     start_metrics(g);
@@ -2911,6 +2931,7 @@ Stats stats() {
     s.port = ss.port;
     s.events_streamed = ss.events_streamed;
     s.events_dropped_stream = ss.events_dropped_stream;
+    s.auth_failures = ss.auth_failures;
     s.memory_locked = g->memory_locked;
     return s;
 }

@@ -83,6 +83,9 @@ struct TimelineSettings {
     // model's memory budget in MiB (0 = none), as applied (App::draw_dialogs), not the field while it is typed in.
     float ingest_budget_ms = 6.0f;
     float memory_budget_mib = 0;
+    // Nor this (App::auth_for): the private key file for producers that require authentication ("" = the default key
+    // file). The only credential kept between runs; passwords and tokens never are.
+    std::string auth_key_file;
 
     // (Persisted between runs by prefs.cpp: a new field needs its entry there.)
     bool operator==(const TimelineSettings&) const = default;

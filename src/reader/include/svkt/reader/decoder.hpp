@@ -91,6 +91,20 @@ struct SaveRequestMsg {
     uint8_t format = 0;
     std::string_view tag;
 };
+// AuthRequest (minor revision 4, PROTOCOL 3.3): the producer's nonce and the method ids it accepts.
+struct AuthRequestMsg {
+    const uint8_t* nonce = nullptr;    // proto::kAuthNonceSize bytes
+    std::span<const uint8_t> methods;  // as sent (unknown ids included)
+    uint32_t offered = 0;              // bit m set = method id m was listed, 1 <= m <= 31 (other ids are ignored)
+};
+// AuthResponse (consumer -> producer). Only the fields of `method` are set; an unknown method has none.
+struct AuthResponseMsg {
+    uint8_t method = 0;                                                                    // proto::AuthMethod id
+    std::string_view username, password;                                                   // Password
+    std::string_view token;                                                                // Token
+    const uint8_t *public_key = nullptr, *consumer_nonce = nullptr, *signature = nullptr;  // Ed25519 (32, 32, 64)
+    std::span<const uint8_t> rest;  // the bytes after the method's fields (after the method byte if it is unknown)
+};
 
 // ---------------------------------------------------------------------------------------------------------------
 // Flow and arg blocks: lazily iterated views.  Iteration stops at the first malformed entry (valid() == false).
@@ -271,6 +285,7 @@ public:
     virtual void on_goodbye() {}
     virtual void on_error(const ErrorMsg&) {}
     virtual void on_tier_coverage(const TierCoverageMsg&) {}
+    virtual void on_auth_request(const AuthRequestMsg&) {}
     // file only
     virtual void on_time_offset(int64_t /*offset_ns*/) {}
     virtual void on_stream_alignment(const StreamAlignmentMsg&) {}
@@ -279,6 +294,7 @@ public:
     virtual void on_save_request(const SaveRequestMsg&) {}
     virtual void on_set_stream_level(uint8_t /*level*/) {}
     virtual void on_bye() {}
+    virtual void on_auth_response(const AuthResponseMsg&) {}  // (mock producers and tests)
     // diagnostics
     virtual void on_unknown_message(uint8_t /*type*/, std::span<const uint8_t> /*payload*/) {}
     // A message or record was too short / internally inconsistent and was (partially) skipped.

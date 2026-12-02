@@ -26,6 +26,8 @@ A new value of an existing enum (e.g. `TrackKind`) is also spelled out as a stri
 
 Bumping `minor_revision` (`kMinorRevision`, `P.MINOR_REVISION`): the expected Hello line in `tests/reader/test_decoder.cpp` (`kExpected`) hard-codes it, and `python/tests/test_protocol.py` (`test_track_kinds_and_minor_revision_match_cpp`) compares the Python constants with `protocol.hpp`; extend that test when adding constants that both sides define.
 
+Authentication (PROTOCOL 3.3, minor revision 4): its constants (`Msg::AuthRequest` / `AuthResponse`, `ErrorCode` 4-6, `AuthMethod`, the nonce / key / signature sizes, the credential limits, `kMaxAuthResponseSize`, `kAuthContext` with its 0x00, `kAuthSignedMessageSize`) are defined in both `protocol.hpp` and `python/svkt/_proto.py`, and `test_protocol.py` compares them. The signature rule is implemented twice (Monocypher via `src/common/svkt/auth.cpp`, pure Python in `python/svkt/_ed25519.py`): both must give the verdicts of `tests/common/ed25519_vectors.txt` (regenerate with `tests/common/gen_ed25519_vectors.py`; a verdict is never edited to make one side pass). The handshake also lives in the test consumers (`tests/client/svkt_test_consumer.hpp`, `python/tests/svkt_decoder.py` `Consumer(auth=...)`), the reader's `MockProducer` (`tests/reader/mock_producer.hpp`) and the producers' error texts, which the C++ and Python producers keep identical.
+
 ## Verify
 
 - Full ctest (includes `reader_tests`, `reader_cli_smoke`, and the integration tests `integration_mixed_capture` (C++ and Python on one clock domain), `integration_saves`, `integration_multi_process`).

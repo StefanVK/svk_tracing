@@ -782,6 +782,9 @@ extern std::atomic<bool> g_process_exiting;
 
 inline Global* G() noexcept { return g_global.load(std::memory_order_acquire); }
 
+// Wipes (auth::wipe) the fixed user name, password and token of an authentication configuration.
+void wipe_fixed_credentials(AuthConfig& a) noexcept;
+
 // Application entries of the SystemInfo message (svkt::set_system_info, PROTOCOL 4). Process-global, set before or
 // after init() from any thread, read by the server thread and saves; never destroyed (like Global).
 struct AppInfo {

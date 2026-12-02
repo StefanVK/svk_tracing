@@ -25,7 +25,9 @@ what it protects and what it does not. They hold for the C++ library and the Pyt
 ### The traced process
 
 * With the default `Config::enable_server = true`, the traced process runs a TCP server inside the
-  application (in the C++ library the thread `svkt-server`). The stream has **no authentication and no encryption**.
+  application (in the C++ library the thread `svkt-server`). The stream has **no encryption**, and
+  **no authentication** unless the application turns on the optional consumer authentication
+  (`Config::auth`, C `auth_*`, Python `auth_*` options; "Authentication" below).
 * The server listens on `127.0.0.1` by default (`Config::bind_address`). Listening on the network
   (`"0.0.0.0"` or one interface's address) is an explicit choice of the application. The C++
   library listens on IPv4 only; the Python client also accepts an IPv6 address (`"::"` listens on
@@ -49,7 +51,8 @@ what it protects and what it does not. They hold for the C++ library and the Pyt
   A saved `.svkt` file carries all of this too, a Chrome JSON export the names, arguments,
   messages, counters, system information and clock domain id: check before you share one.
   Do not trace secrets, or do not run the server (`enable_server = false`) where other users must
-  not see them.
+  not see them. Authentication keeps users without a credential from reading the stream, but
+  does not encrypt it (see below).
 * On Linux the registry directory is `/tmp/svkt-registry`. A producer that creates it makes it
   world-writable and sticky, so producers of all users can register there; a directory that
   already exists is used whoever owns it and whatever its mode (the C++ library only refuses one
@@ -62,8 +65,12 @@ what it protects and what it does not. They hold for the C++ library and the Pyt
 
 ### What a connected peer can make the process do
 
-A peer that connects and sends a valid stream header gets the whole retained trace (a snapshot of
-all tiers) and then the live stream. The only requests it can send are:
+Without authentication, a peer that connects and sends a valid stream header gets the whole
+retained trace (a snapshot of all tiers) and then the live stream. With authentication, a peer
+gets only the producer's stream header and an `AuthRequest` (32 random bytes and the accepted
+methods) until it presents a valid credential, and its only request is that one `AuthResponse`;
+after a successful login the rest of this section applies to it. The only requests a connected
+peer can send are:
 
 * `Ping`: answered with `Pong` (used for clock alignment).
 * `SetStreamLevel`: changes the minimum level of **its own** stream only. It does not change what
@@ -95,9 +102,11 @@ Resource use a peer can cause:
 * Each connection costs a copy of the retained data while its history is sent (up to the pool
   size) and streaming work on the server thread. At most `max_consumers` (default 4) are served at
   once; one more gets `Busy`, unless a consumer has been silent for more than 5 s, which the new
-  connection then replaces. A local user can therefore occupy all consumer slots.
+  connection then replaces. Without authentication a local user can therefore occupy all
+  consumer slots; with it, only after a successful login.
 * There is no rate limit on connections: a peer that connects again and again makes the server
-  copy the retained data each time (open decision 14 in [docs/STATUS.md](docs/STATUS.md)). The
+  copy the retained data each time (open decision 14 in [docs/STATUS.md](docs/STATUS.md)); with
+  authentication only an authenticated one does. The
   copy competes with the application for CPU and memory bandwidth. In the C++ library,
   application threads still do not wait for it beyond the short per-chunk critical sections.
 * Each allowed save copies the retained data once more and encodes it in the process, then
@@ -117,7 +126,19 @@ The tunnel's local end listens on `127.0.0.1` of the consumer machine (a free lo
 long as the tunnel runs, and it does not authenticate who connects to it. Every local user of the
 consumer machine can use it in that time to read the trace and, with `allow_remote_save`, to
 request saves. The same holds for a tunnel set up by hand with `ssh -L`. On a shared consumer
-machine, set `allow_remote_save = false` in the producer or do not tunnel from there.
+machine, turn on authentication in the producer (then such a user needs a credential too), set
+`allow_remote_save = false` in the producer, or do not tunnel from there.
+
+Before a password or token goes through an `ssh://` tunnel, the consumer checks that the process
+answering on the tunnel's local port belongs to its own user. While ssh logs in, that port (chosen
+free, and visible on ssh's command line) is not ssh's yet, and another local user could listen on
+it. Linux: the uid of the connection in `/proc/net/tcp` (once it is accepted); Windows: the owning
+process of the TCP table row and its user. A process of another user fails the connection ("the
+ssh tunnel's local port N is answered by a process of another user, not by ssh"); where the check
+is not available, a password or token goes through the tunnel only when allowed explicitly. A
+connection that sends no password or token (no authentication, the key method) is not checked:
+such a process could then feed it a fake trace, or relay the key challenge to the real producer
+(see "The producer does not authenticate itself"), as any producer that is not the real one could.
 
 The consumer side (`svkt` CLI, viewer) runs the system's `ssh` client for `ssh://` addresses,
 `svkt discover --ssh` and the viewer's remote hosts:
@@ -134,7 +155,67 @@ The consumer side (`svkt` CLI, viewer) runs the system's `ssh` client for `ssh:/
 
 Without SSH, a producer that binds a network address can be read by everybody on that network,
 and a multicast announcement can be sent by any host on the local network segment. Use that only
-on a network where everybody may read the trace.
+on a network where everybody may read the trace (or with authentication, keeping in mind that it
+does not encrypt).
+
+### Authentication (optional)
+
+A producer can require consumers to authenticate (PROTOCOL 3.3; how to set it up:
+[docs/USER_GUIDE.md](docs/USER_GUIDE.md#authentication-optional)) with a password, a token or an
+Ed25519 key (the consumer signs a fresh challenge with a private key whose OpenSSH public key the
+producer allows). It is a hurdle against casual and unauthorised viewing on top of the loopback
+default and the SSH tunnel, not a replacement for the tunnel.
+
+What it covers: a peer without a valid credential, local or on the far side of a tunnel or a
+network, gets the producer's stream header and the accepted methods, and nothing else: no
+process name, pid or host, no system information, no history, no live data, no saves. It does
+not make the producer copy its retained data, takes no consumer slot and cannot replace a
+consumer. Guessing is limited per method to 5 failed attempts at once and then one per second.
+Every refusal gets the same answer, which does not say what was wrong. The producer keeps only
+SHA-512 digests of fixed credentials and compares them in constant time; the C++ library and
+the consumers also wipe their copies of credentials after use (Python strings cannot be wiped).
+
+What it does not cover:
+
+* **No encryption.** After a login the trace travels in clear, and with the password and token
+  methods the credential does too: anybody who can read the traffic (a sniffer on an untunnelled
+  network, root on either machine) gets them. The SVKT consumers send a password or token only
+  to a loopback address or through `ssh://` unless the user allows it for that connection.
+* **The producer does not authenticate itself.** Because a local user can plant a registry file,
+  take a port of the default range or spoof an announcement (below), a fake producer that a user
+  connects to obtains the password or token the user types for it, or relays the key challenge
+  to the real producer and gets one authenticated session there (it also learns the consumer's
+  public key). The signature does not cover the producer's port, so such a relay on the same
+  machine is not prevented. Mitigations: the viewer and the CLI send credentials from the command
+  line or the environment only to endpoints named on the command line (the viewer asks for
+  discovered producers and shows endpoint, process and pid; a password or token entered for an
+address is sent again without asking only while the address's discovery rows show the producer
+it was entered for or that accepted it: when they show another process, or none any more, the
+viewer asks again, prefilled. For an address without a discovery row, such as a typed-in network
+address, it is sent again without asking only after a producer there accepted it, and then
+whatever answers on that address gets it); the key method is preferred whenever
+  a key is available; an ssh identity key is used only when named. Do not check directory
+  passwords (LDAP, operating system accounts) in a password check unless every consumer connects
+  through a tunnel to a producer it trusts.
+* **Availability of logins.** A local peer that opens connections in a loop keeps the table of
+  connections that are logging in (8) full, and one wrong password a second keeps the password
+  method's budget empty; others then cannot log in for that time (connected consumers keep
+  streaming). On a network bind at most 2 such connections per source address are kept.
+* **Check functions** are called for every attempt of any peer that reaches the port (up to 5 at
+  once per method, then 1 per second): a check against accounts that lock after failed attempts
+  lets anybody who knows a user name lock it.
+* **Timing.** The Python client's Ed25519 code and the application's check functions are not
+  constant-time; whether a public key is in the allowed set can be told from the response time
+  (public keys are not secret).
+* **Configuration files.** A keys file (`allowed_keys_file`) and its directory must be writable
+  only by the application's user; this is not checked. Key files on the consumer side are not
+  checked for permissions either, and must have no passphrase (not supported yet).
+* **Vendored cryptography.** Ed25519 and SHA-512 come from Monocypher 4.0.2, vendored unmodified
+  in `third_party/monocypher` and compiled into the libraries. Its 3.1 version was audited
+  (Cure53, 2020); the signature verification was rewritten in 4.0, so the verification code used
+  here is not the audited code.
+* Saved files and discovery are unchanged: a saved file is protected by its file permissions
+  only, and announcements still tell process name, pid, host and port to whoever can read them.
 
 ### Consumers: untrusted input
 
@@ -154,7 +235,10 @@ the output of an ssh listing.
 * Any local user can add a registry file that names any live pid and any port (the reader checks
   only the file name, the contents and that the pid is alive), or take a port of the default range
   (47474 and up) before the real producer, which then moves to the next one. A local entry in the
-  list, or `127.0.0.1:<port>`, is therefore no proof of whose process it is.
+  list, or `127.0.0.1:<port>`, is therefore no proof of whose process it is. With authentication
+  such a fake producer can collect credentials (see "Authentication" above).
+* Private key files (OpenSSH format) are parsed with every length checked; a malformed file is
+  refused with a message, never a crash.
 * A spoofed multicast announcement can make a producer appear in the viewer's list; connecting to
   it connects to the address and port it names. An announcement that carries the consumer
   machine's own clock domain id is shown as a local producer at `127.0.0.1:<port>`.

@@ -3,9 +3,12 @@
 #include <svkt/coro.hpp>
 #include <svkt/svkt.hpp>
 
+#include <winsock2.h>
 #include <windows.h>
 
+#include <cstring>
 #include <memory>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -47,6 +50,14 @@ extern "C" __declspec(dllexport) int svkt_test_plugin_init() {
     cfg.port = 0;
     cfg.enable_discovery = false;
     cfg.tiers = {{4ull << 20, svkt::Level::Detail}};
+    // Authentication on: the library runs its "svkt-auth" thread too. The token "slow" keeps the check busy for 5 s
+    // (a job at the worker when the process exits), "short" for 1 s (shutdown() waits for it before FreeLibrary);
+    // svkt_test_plugin_auth_job.
+    cfg.auth.token_check = [](std::string_view token) {
+        if (token == "slow") Sleep(5000);
+        if (token == "short") Sleep(1000);
+        return token == "dll-token";
+    };
     if (!svkt::init(cfg)) return -1;
     for (int i = 0; i < 8; ++i) {
         g_fibers.push_back(std::make_unique<svkt::Fiber>("job"));
@@ -64,3 +75,37 @@ extern "C" __declspec(dllexport) void svkt_test_plugin_work(int n) {
 }
 
 extern "C" __declspec(dllexport) void svkt_test_plugin_shutdown() { svkt::shutdown(); }
+
+// Connects to the plugin's own server and sends a token of 4 or 5 bytes, "slow" or "short" (PROTOCOL 3.3: header,
+// wait for the producer's header + AuthRequest, AuthResponse): the auth worker is then inside the callback. The socket
+// stays open (the job is not cancelled). Returns 1 once the AuthResponse was sent.
+extern "C" __declspec(dllexport) int svkt_test_plugin_auth_job(int port, const char* token) {
+    const size_t n = std::strlen(token);
+    if (n < 4 || n > 5) return 0;
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 0;
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return 0;
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = htons(static_cast<u_short>(port));
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (connect(s, reinterpret_cast<const sockaddr*>(&a), sizeof a) != 0) return 0;
+    const unsigned char header[8] = {'S', 'V', 'K', 'T', 1, 0, 1, 0};  // consumer role
+    if (send(s, reinterpret_cast<const char*>(header), 8, 0) != 8) return 0;
+    // producer header (8) + AuthRequest (4 + 1 + 32 + 1 + 1: the token method only)
+    char in[64];
+    int got = 0;
+    while (got < 8 + 39) {
+        const int r = recv(s, in + got, static_cast<int>(sizeof in) - got, 0);
+        if (r <= 0) return 0;
+        got += r;
+    }
+    // frame: u32 length (type + payload), u8 AuthResponse, u8 method token, str (u16 length + bytes)
+    unsigned char response[13] = {static_cast<unsigned char>(4 + n), 0, 0, 0, 0x85, 2,
+                                  static_cast<unsigned char>(n),     0};
+    std::memcpy(response + 8, token, n);
+    const int len = static_cast<int>(8 + n);
+    if (send(s, reinterpret_cast<const char*>(response), len, 0) != len) return 0;
+    return 1;  // (s is left open on purpose)
+}

@@ -140,6 +140,24 @@ struct Recorder : DecodeHandler {
     }
     void on_set_stream_level(uint8_t l) override { add("level %u", l); }
     void on_bye() override { add("bye"); }
+    static std::string hex(const uint8_t* p, size_t n) {
+        std::string s;
+        char b[3];
+        for (size_t i = 0; i < n; ++i) {
+            std::snprintf(b, sizeof(b), "%02x", p[i]);
+            s += b;
+        }
+        return s;
+    }
+    void on_auth_request(const AuthRequestMsg& m) override {
+        add("authreq %s %s %x", hex(m.nonce, 32).c_str(), hex(m.methods.data(), m.methods.size()).c_str(), m.offered);
+    }
+    void on_auth_response(const AuthResponseMsg& m) override {
+        add("authresp %u [%s] [%s] [%s] %s %s %s rest=%zu", m.method, sv(m.username).c_str(), sv(m.password).c_str(),
+            sv(m.token).c_str(), m.public_key ? hex(m.public_key, 32).c_str() : "-",
+            m.consumer_nonce ? hex(m.consumer_nonce, 32).c_str() : "-",
+            m.signature ? hex(m.signature, 64).c_str() : "-", m.rest.size());
+    }
     void on_unknown_message(uint8_t t, std::span<const uint8_t> p) override {
         ++unknown_msgs;
         add("unknown_msg %u %zu", t, p.size());
@@ -187,7 +205,7 @@ Builder full_sample() {
 }
 
 const std::vector<std::string> kExpected = {
-    "hello 1 3 15 77 11259375 0.5 procname host dom svkt-test 1.0",  // version 1, minor revision 3
+    "hello 1 4 15 77 11259375 0.5 procname host dom svkt-test 1.0",  // version 1, minor revision 4
     "sysinfo os=TestOS 1 ram_bytes=1024 =",
     "clock 100 200 300",
     "str 1 name",
@@ -405,6 +423,96 @@ TEST(Decoder, FramingErrorsAreStickyAndBadHeadersDetected) {
     StreamDecoder d4(true);
     EXPECT_FALSE(d4.feed(v2.data(), v2.size(), r));
     EXPECT_EQ(d4.framer().state(), MessageFramer::State::VersionMismatch);
+}
+
+// decoder: AuthRequest and AuthResponse (PROTOCOL 3.3) decode; trailing bytes are ignored
+TEST(Decoder, AuthRequestAndAuthResponseDecode) {
+    uint8_t nonce[32], pk[32], cn[32], sig[64];
+    for (int i = 0; i < 32; ++i) {
+        nonce[i] = uint8_t(i);
+        pk[i] = uint8_t(0x40 + i);
+        cn[i] = uint8_t(0x80 + i);
+    }
+    for (int i = 0; i < 64; ++i) sig[i] = uint8_t(0xC0 + i / 2);
+    Builder b;
+    b.auth_request(nonce, {1, 2, 3});
+    b.auth_password("op", "pw\xC3\xA9");
+    b.auth_token("t0k");
+    b.auth_key(pk, cn, sig);
+    b.unknown_message(uint8_t(P::Msg::AuthResponse), {9, 1, 2});  // an unknown method: no fields, the rest kept
+    b.unknown_message(uint8_t(P::Msg::AuthResponse), {2, 1, 0, 'x', 0xEE, 0xEE});  // a token with trailing bytes
+    Recorder r;
+    StreamDecoder d(false);
+    EXPECT_TRUE(d.feed(b.out.data(), b.out.size(), r));
+    EXPECT_EQ(r.malformed, 0);
+    EXPECT_EQ(r.unknown_msgs, 0);
+    const std::string n = Recorder::hex(nonce, 32), k = Recorder::hex(pk, 32), c = Recorder::hex(cn, 32),
+                      s = Recorder::hex(sig, 64);
+    const std::vector<std::string> expected = {
+        "authreq " + n + " 010203 e",          "authresp 1 [op] [pw\xC3\xA9] [] - - - rest=0",
+        "authresp 2 [] [] [t0k] - - - rest=0", "authresp 3 [] [] [] " + k + " " + c + " " + s + " rest=0",
+        "authresp 9 [] [] [] - - - rest=2",    "authresp 2 [] [] [x] - - - rest=2",
+    };
+    EXPECT_EQ(r.log, expected);
+}
+
+// decoder: offered method bits only for ids 1..31 (no shift by 32 or more)
+TEST(Decoder, AuthRequestOfferedBitsOnlyForIds1To31) {
+    uint8_t nonce[32] = {};
+    Builder b;
+    b.auth_request(nonce, {0, 31, 32, 255});
+    b.auth_request(nonce, {});  // no method at all: still well-formed
+    Recorder r;
+    StreamDecoder d(false);
+    EXPECT_TRUE(d.feed(b.out.data(), b.out.size(), r));
+    EXPECT_EQ(r.malformed, 0);
+    ASSERT_EQ(r.log.size(), 2);
+    EXPECT_EQ(r.log[0], "authreq " + std::string(64, '0') + " 001f20ff 80000000");
+    EXPECT_EQ(r.log[1], "authreq " + std::string(64, '0') + "  0");
+}
+
+// decoder: truncated AuthRequest / AuthResponse messages are malformed, not delivered
+TEST(Decoder, TruncatedAuthMessagesAreMalformedNotDelivered) {
+    uint8_t nonce[32] = {}, pk[32] = {}, cn[32] = {}, sig[64] = {};
+    std::vector<std::vector<uint8_t>> msgs;
+    {
+        Builder b;
+        b.auth_request(nonce, {1, 2, 3});
+        msgs.push_back(b.out);
+    }
+    {
+        Builder b;
+        b.auth_password("user", "password");
+        msgs.push_back(b.out);
+    }
+    {
+        Builder b;
+        b.auth_token("token");
+        msgs.push_back(b.out);
+    }
+    {
+        Builder b;
+        b.auth_key(pk, cn, sig);
+        msgs.push_back(b.out);
+    }
+    for (const std::vector<uint8_t>& whole : msgs) {
+        // Every shorter payload (the size field patched): malformed, nothing delivered.
+        for (size_t len = 0; len + 5 < whole.size(); ++len) {
+            SCOPED_TRACE(::testing::Message() << "type " << int(whole[4]) << " payload " << len);
+            Recorder r;
+            EXPECT_FALSE(decode_message(whole[4], whole.data() + 5, len, r));
+            EXPECT_EQ(r.malformed, 1);
+            EXPECT_TRUE(r.log.empty());
+        }
+    }
+    // method_count beyond the payload: truncated.
+    std::vector<uint8_t> p(nonce, nonce + 32);
+    p.push_back(5);
+    p.push_back(1);
+    Recorder r;
+    EXPECT_FALSE(decode_message(uint8_t(P::Msg::AuthRequest), p.data(), p.size(), r));
+    EXPECT_EQ(r.malformed, 1);
+    EXPECT_TRUE(r.log.empty());
 }
 
 // decoder + model: random mutation fuzzing never crashes or hangs

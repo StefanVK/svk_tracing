@@ -120,14 +120,33 @@ def main():
     ap.add_argument("--no-discovery", action="store_true")
     ap.add_argument("--selftest", action="store_true",
                     help="serve on an ephemeral port, send requests, save a trace and exit")
+    # Authentication of consumers (USER_GUIDE "Remote access"). Secrets on the command line show in the
+    # process list: fine for a demo, not for production (use a file or the environment there).
+    ap.add_argument("--auth-token", metavar="T", help="SVKT consumers must send this token")
+    ap.add_argument("--auth-password", metavar="USER:PASS",
+                    help="SVKT consumers must send this user and password")
+    ap.add_argument("--auth-keys", metavar="FILE",
+                    help="authorized_keys-style file: consumers prove they hold one of its ssh-ed25519 keys")
     args = ap.parse_args()
+    auth = {}
+    if args.auth_token is not None:
+        auth["auth_token"] = args.auth_token
+    if args.auth_password is not None:
+        user, sep, pw = args.auth_password.partition(":")
+        if not sep:
+            ap.error("--auth-password needs USER:PASS")
+        auth.update(auth_username=user, auth_password=pw)
+    if args.auth_keys is not None:
+        auth["auth_allowed_keys_file"] = args.auth_keys
+    if auth:
+        auth["auth_required"] = True
 
     if args.selftest:
         QuietHandler.quiet_errors = True
-        svkt.init("wsgi_example", port=0, bind_address="127.0.0.1", enable_discovery=False)
+        svkt.init("wsgi_example", port=0, bind_address="127.0.0.1", enable_discovery=False, **auth)
         http_port = 0
     else:
-        svkt.init("wsgi_example", port=args.svkt_port, enable_discovery=not args.no_discovery)
+        svkt.init("wsgi_example", port=args.svkt_port, enable_discovery=not args.no_discovery, **auth)
         http_port = args.http_port
     traced_app = svkt.wsgi_middleware(app)
     httpd = make_server("127.0.0.1", http_port, traced_app, handler_class=QuietHandler)

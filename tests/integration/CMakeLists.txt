@@ -10,6 +10,21 @@ if(WIN32)
 endif()
 svkt_set_warnings(svkt_integration_check)
 
+# Both libraries in one program: they contain the same objects (src/common/svkt/auth.cpp, vendored Monocypher); the
+# linker takes them from one archive. Once with each library first on the link line.
+add_executable(svkt_link_both_client_first link_both.cpp)
+target_link_libraries(svkt_link_both_client_first PRIVATE svkt::svkt svkt::reader)
+add_executable(svkt_link_both_reader_first link_both.cpp)
+target_link_libraries(svkt_link_both_reader_first PRIVATE svkt::reader svkt::svkt)
+foreach(t svkt_link_both_client_first svkt_link_both_reader_first)
+  if(WIN32)
+    target_compile_definitions(${t} PRIVATE NOMINMAX)
+  endif()
+  svkt_set_warnings(${t})
+  add_test(NAME ${t} COMMAND ${t})
+  set_tests_properties(${t} PROPERTIES TIMEOUT 60 LABELS integration)
+endforeach()
+
 # Embedding (docs/USER_GUIDE.md "Using SVKT in your project"): add_subdirectory builds only the libraries, downloads
 # nothing and leaves the parent's build type, output directories and compile_commands.json alone;
 # a C and a C++ program then build and link against svkt::svkt (same compilers and compiler launcher
@@ -58,6 +73,18 @@ if(TARGET svkt_viewer)
 endif()
 
 foreach(s cpp_capture mixed_capture saves multi_process viewer)
+  add_test(NAME integration_${s}
+           COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/run_integration.py ${s} ${_args})
+  set_tests_properties(integration_${s} PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77 LABELS integration
+                       ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1;PYTHONUNBUFFERED=1")
+endforeach()
+# Authentication scenarios (C++ / Python producers with each method, wrong credentials, fallback): every
+# `def scenario_auth...(a)` of run_integration.py is registered as integration_<name>; CMake re-runs when the script
+# changes, so a scenario added there is picked up by the next build.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/run_integration.py)
+file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/run_integration.py _auth_defs REGEX "^def scenario_auth[a-z0-9_]*\\(")
+foreach(line IN LISTS _auth_defs)
+  string(REGEX REPLACE "^def scenario_(auth[a-z0-9_]*)\\(.*" "\\1" s "${line}")
   add_test(NAME integration_${s}
            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/run_integration.py ${s} ${_args})
   set_tests_properties(integration_${s} PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77 LABELS integration

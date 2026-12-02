@@ -30,7 +30,8 @@ them is in `docs/USER_GUIDE.md`.
    svkt-server thread ── TCP (4 consumers, up to 64) ──► svkt_viewer / svkt capture
         │  history snapshot + live chunk tailing,                  (svkt_reader library:
         │  Dropped/recovery, ClockSync 10/s, OpenZone sets           decoder, connection,
-        └─ svkt-save thread: save()/SaveRequest → .svkt / JSON       model, LOD, export)
+        ├─ svkt-save thread: save()/SaveRequest → .svkt / JSON       model, LOD, export)
+        └─ svkt-auth thread (only with authentication): consumer credential / key checks
 ```
 
 * **Library** (`src/client`, target `svkt::svkt`): shared chunk pool with per-tier FIFOs,
@@ -53,6 +54,8 @@ docs/PROTOCOL.md            normative wire/file format
 docs/DESIGN.md              this file
 src/common/svkt/protocol.hpp  wire constants + Writer/Reader + flow id fn (shared, header-only)
 src/common/svkt/func_name.hpp short function name of a signature (client coroutine names, viewer fiber groups)
+src/common/svkt/auth.hpp    consumer authentication helpers (CSPRNG, SHA-512, Ed25519, OpenSSH key lines), in both libraries
+third_party/monocypher/     vendored Monocypher 4.0.2 (Ed25519 + SHA-512), compiled as C++ in namespace svkt_mc
 include/svkt/svkt.hpp       public C++ instrumentation API (macros + classes)
 include/svkt/coro.hpp       C++20 coroutine helpers (fiber tracks)
 include/svkt/svkt_c.h       C API for bindings
@@ -70,9 +73,12 @@ docker/                     Linux build/test container + CI script
 ```
 
 C++20 everywhere. Third-party via FetchContent, release archives pinned by SHA-256:
-GoogleTest 1.18.0 (gtest and gtest_main, no gMock), imgui v1.91.5, glfw 3.4. The instrumentation library has **no** dependencies
-beyond the OS (ws2_32 on Windows, pthread on Linux) and is built as a **static**
-library by default (avoids general-dynamic TLS costs).
+GoogleTest 1.18.0 (gtest and gtest_main, no gMock), imgui v1.91.5, glfw 3.4. One library is
+vendored instead, because both libraries need it and an embedded build must not download
+anything: Monocypher 4.0.2 in `third_party/monocypher` (Ed25519 and SHA-512 for the optional
+consumer authentication, 1.7 "Authentication"). The instrumentation library has **no** dependencies
+beyond the OS (ws2_32 on Windows, pthread on Linux; the Monocypher objects are compiled into it)
+and is built as a **static** library by default (avoids general-dynamic TLS costs).
 
 ---
 
@@ -376,7 +382,8 @@ Memory model (similar to Perfetto's shared-memory buffer / LTTng sub-buffers):
   slot-release epoch), so the normal case stays O(1).
 * Global state is allocated once and **never destroyed** while the library is
   loaded (no static destructor races with detached threads at exit). `shutdown()` /
-  an `atexit` handler stop the server thread. `shutdown()` and the atexit handler
+  an `atexit` handler stop the server thread (with its save worker and, when
+  authentication is on, its auth worker: 1.7 "Authentication", *Lifecycle*). `shutdown()` and the atexit handler
   may race; exactly one of them joins or detaches the service thread. Exception:
   when the library lives in a DLL / shared object, the atexit handler (run at module
   unload) frees the FLS index / pthread key so the OS never calls into the unloaded
@@ -838,7 +845,8 @@ clamp nor the lost case.)
 ### 1.7 Streaming server
 
 One background thread (`svkt-server`); a second worker thread executes saves /
-exports so they never stall streaming.
+exports so they never stall streaming; a third (`svkt-auth`) exists only when
+authentication is configured and checks consumers' credentials ("Authentication" below).
 
 * Binds TCP (Windows `SO_EXCLUSIVEADDRUSE`; port probing over `port_range`;
   `port = 0` → ephemeral for tests; an empty `bind_address` is refused, not taken as
@@ -848,7 +856,8 @@ exports so they never stall streaming.
   announces on loopback only, another loopback address such as 127.0.0.2 not at all)
   (PROTOCOL §7), keeps the free-chunk reserve filled (background demotion), records clock
   samples.
-* Network exposure: the stream has no authentication and no encryption, and a peer
+* Network exposure: the stream has no encryption and, unless the application configures
+  authentication (`Config::auth`, "Authentication" below), no authentication: a peer
   that can connect gets the whole retained history, holds a consumer slot and
   makes the server thread copy the pool for its handshake. The defaults therefore
   keep a producer off the network: it listens on 127.0.0.1 and is announced only on
@@ -857,14 +866,24 @@ exports so they never stall streaming.
   follow it there unless `discovery_multicast` is turned off. Remote viewing is meant to go through an SSH tunnel to the loopback
   port (USER_GUIDE "Remote access"): authentication and encryption are then SSH's, at no
   cost in the library; the tunnelled consumer is a loopback peer to the producer
-  (`allow_remote_save` applies to it).
+  (`allow_remote_save` applies to it). Loopback is not private, though: another user of
+  the producer's machine, and every local user of a consumer machine while a tunnel's
+  local end is open, reach the port too. Authentication closes that: a peer without a
+  credential gets the producer's stream header and an `AuthRequest`, nothing else (no
+  Hello with process name, pid and host, no history, no live data), takes no snapshot,
+  no consumer slot and replaces nobody. What it does not close: logins (not streams) can
+  still be blocked by a local peer that keeps the pending table full or a method's
+  throttle bucket empty, a fake producer can collect a password or token typed for it
+  or relay a key challenge (the producer does not authenticate itself), and the stream,
+  and with password / token the credential, still travel in clear (SECURITY.md).
 * Accepts up to `max_consumers` consumers (default 4; busy/replace rules, heartbeat
   timeout, non-blocking sends with progress deadline, keepalive — PROTOCOL §3). One
   slot per consumer, each with its own `Streamer`: everything below (history
   snapshot, cursors, gap recovery, intern table, output buffer, stream level) is per
   connection, and the Streamers only read shared state (pins are counts), so a slow
-  or stalled consumer only loses its own records. A connection holds its slot from
-  accept; the snapshot is taken at its handshake, after a valid consumer header.
+  or stalled consumer only loses its own records. Without authentication a connection
+  holds its slot from accept (with it, only from its successful verdict, below); the
+  snapshot is taken at its handshake, after a valid consumer header.
   Each server pass accepts after it has read every connection's socket, so the
   replace rule measures silence up to that read: Pings that arrived during a long
   handshake snapshot in the previous pass count. Cost model: a free slot costs nothing; each connected consumer costs one copy of
@@ -1010,8 +1029,173 @@ exports so they never stall streaming.
   then opens an existing path with plain "wb"). A path that existed before (a file to
   overwrite, a symlink, a device such as `/dev/null`) is never removed; an overwritten
   file is left truncated, as on a write error.
+* **Authentication** (optional, PROTOCOL 3.3; `Config::auth`, C `svkt_config.auth_*`). Off
+  unless a method is set; every method that is set is offered: password (a fixed pair or
+  `password_check`), token (fixed or `token_check`), Ed25519 key (`allowed_keys` lines and / or
+  an `authorized_keys`-style `allowed_keys_file`). With it off, every byte the server sends is as
+  before (Hello says minor revision 4), and no thread or table is added.
+  * *Configuration, fail closed.* In the first `init()` with the server enabled
+    (`server_prepare()`, else at the first server start) `build_auth_setup` validates
+    `Config::auth` once per process (`validate_auth`): `required` without a method, a callback
+    together with the fixed value of its method, only one of user name / password, a fixed
+    credential over its size limit (256 / 1024 / 4096 bytes), not UTF-8 or with U+0000, an
+    `allowed_keys` line that is not exactly a usable `ssh-ed25519` line (named by its index);
+    the C API adds "set but empty" strings and a key text without a key line. An error starts
+    no server, ever, in that process: `init()` still returns true and records, and stderr gets
+    `svkt: streaming server not started: auth: <reason>` (never a credential). So a
+    misconfiguration never opens an unauthenticated port. The setup keeps SHA-512 digests of the
+    fixed user name, password and token, and the strings in the library's copy of `Config` are
+    wiped before `init()` returns (`auth::wipe`; `server_prepare()` runs right after the Global
+    is published, before the service thread starts; a failed `init()` wipes them
+    when it frees the Global; `init()` wipes its own temporaries, the C API its copies). An
+    allocation failure while the setup is built is kept as an error like a configuration error
+    ("the setup could not be built (out of memory)"): the strings are wiped by then, so a retry
+    would see a configuration without them (fail closed). Every
+    server start probes the OS random source and refuses to start without one ("no random
+    source yet" while Linux's pool is not initialised).
+  * *Pending connections.* A new connection goes into a table of 8 entries instead of a slot,
+    in state `Header` (no consumer header yet), `Response` (header + `AuthRequest` sent) or
+    `Queued` (its `AuthResponse` is at the worker). Pending entries hold no slot, never get
+    `Busy`, never replace a consumer and do not set the discovery `busy` flag. A newcomer that
+    finds the table full closes the entry with the least progress: the oldest `Header`, else the
+    oldest `Response`; a `Queued` entry (it holds a throttle token) is never evicted, and if all
+    8 are `Queued` the newcomer is closed (`auth_evicted`). An exception while a newcomer enters
+    the table (its 16 KiB input buffer is allocated before any eviction) closes that newcomer
+    only (`exceptions`), as one while an entry is serviced closes that entry. On a bind address that is not
+    loopback at most 2 entries per source address (a third is closed at accept); on loopback
+    there is no such limit, since every tunnelled or local peer is 127.0.0.1. What this buys: a
+    plain connect loop or a port scan no longer evicts consumers that sent their header or
+    cancels a check in progress, and taking a slot needs a credential (without authentication 4
+    idle pinging connections keep everybody out of the slots); a local peer that completes
+    headers in a loop can still keep others from logging in, never from streaming once
+    admitted.
+  * *Handshake.* Header checks as without authentication (bad magic: closed silently; wrong
+    version / role: header + Error). Then 32 nonce bytes from the OS CSPRNG (none: the connection
+    is closed without a message, `auth_rng_failures`; a zero or reused nonce is never sent), and
+    the stream header + `AuthRequest` with the offered methods. The first consumer message is
+    judged as soon as its size and type are known, without buffering its body: anything but an
+    `AuthResponse` of size 1 .. 8192 gets `Error{AuthRequired, "authentication required
+    (<methods>): this consumer is too old to authenticate ..."}` (a consumer before revision 4
+    pings at once, so it learns this within milliseconds). Input is read into a buffer reserved
+    once at 16 KiB + 1 and never reallocated, so no copy of a credential is left in freed memory;
+    more than 16 KiB before the verdict closes the connection silently. The only deadline before
+    the verdict is 10 s from accept (no heartbeat or send deadline): in state `Header` the
+    connection is closed without a message, in `Response` it gets `Error{AuthRequired,
+    "authentication timed out"}`, in `Queued` `Error{AuthUnavailable, "the credentials could not
+    be checked in time"}` and its job is cancelled. Error replies go through the linger list
+    without a second stream header.
+  * *Checks on the server thread* (no secret involved, no budget used): method offered, payload
+    long enough, length limits, strict UTF-8 without U+0000, non-empty password / token. A
+    refusal here, like every other, is `Error{AuthFailed, "authentication failed"}`: the answer
+    never says which part was wrong. Bytes after the method's fields are ignored (PROTOCOL 3.2).
+  * *Throttle, one bucket per method* (`Bucket{tokens, t_refill}` on the server thread, never a
+    sleep): budget 5, refilled by 1 per second. A response that passed the format checks takes a
+    token when its job is queued; with no token left it is answered `Error{AuthUnavailable, "too
+    many failed authentication attempts; try again in a few seconds"}` unchecked
+    (`auth_throttled`). The token is given back when the verdict is "ok" (correct attempts never
+    use the budget) and when the key is not in the allowed set (membership is checked before any
+    verification, so such an attempt guesses nothing; a stale default key costs nothing). Such an
+    attempt costs a read of the keys file, if one is set, and a string comparison per line
+    (`auth::file_has_key`, Python `file_has_key`: the curve check `key_usable` runs only for a
+    line that holds the presented key), never a curve operation; parsing every key there
+    (`parse_public_keys`, a curve check per `ssh-ed25519` line, about 39 ms for an 800-key
+    64 KiB file) would make the unthrottled not-member path a CPU sink (perf gate
+    `AuthPerf.NonMemberKeyAttemptsAgainstALargeKeysFileAreCheap`). A "no", an expired or
+    cancelled job and a connection that went away keep their
+    token, so at most 5 + (seconds elapsed) failed checks per method can ever have been started.
+    Separate buckets: somebody guessing passwords does not lock out token or key users. Per-peer
+    buckets were rejected: behind a tunnel and on one machine every peer is 127.0.0.1. No delay
+    before a failure answer: success is visible at once anyway, and the rate is bounded by the
+    budget. Test hooks (`auth_budget`, `auth_refill_ms`) refill every bucket when they change.
+  * *The auth worker `svkt-auth`.* The server thread runs every consumer's stream once per
+    `stream_interval_ms`; whatever runs on it delays all of them, and at 15 s consumers drop the
+    connection. An application callback may do a network lookup, and the check is triggered by
+    unauthenticated peers, so it runs neither inline (the library cannot enforce "return
+    quickly") nor on the save worker (one job at a time by design, a save takes seconds: a login
+    would wait behind a save). Its mailbox: `AuthJob{conn_id, method, deadline, credentials}` in a
+    FIFO `std::deque` under `auth_mu_` with `auth_cv_`, verdicts `AuthDone{conn_id, verdict}`
+    (`Ok`, `Refused`, `NotMember`, `Exception`, `Expired`) in a vector under the same mutex,
+    collected by the server thread every pass (its poll timeout is the stream interval while
+    anything is pending) and matched by connection id to an entry still `Queued`; a verdict
+    for a connection that is gone is dropped. When a `Queued` entry closes for any reason
+    (deadline, eviction, peer close, shutdown) the server thread removes its job from the queue
+    if the worker has not taken it (`auth_jobs_cancelled`; the job's credentials are wiped by
+    its move assignment when `std::deque::erase` moves a neighbour over it, else by its
+    destructor), so the queue never holds more than the 8 pending entries (asserted;
+    `auth_queue_max`). The worker skips a job whose deadline has passed without calling
+    anything, and wipes every job's credentials after the check. Checks: the fixed pair
+    compares both digests and combines them with `&` (both always evaluated; hashing first hides
+    the lengths; `crypto_verify64` is constant-time); a callback's exception is a "no"
+    (`auth_callback_exceptions`); the key method checks membership in the configured keys,
+    then (only for a key not among them) reads the keys file with `read_small_regular_file(path,
+    64 KiB)`, which never blocks on a FIFO or device (an error gives no keys from the file,
+    `auth_keys_file_errors`), and verifies the signature of a member only. The server thread
+    never waits for the worker; nothing here touches application threads.
+  * *Admission.* An "ok" verdict runs `admit()`, the free slot / replace the stalest consumer
+    (silent > 5 s) / `Busy` logic that `accept_all` uses without authentication, after every
+    connection's socket was read in that pass, so the replace rule sees current Pings. `Busy`
+    comes without a second stream header. The pending entry is released (socket, peer and the
+    input that followed the `AuthResponse` moved out) before `begin_stream`, so a throw cannot
+    leave the socket in both tables; `cur_` is the new slot meanwhile, so an exception (a failed
+    snapshot allocation) drops only that connection. The last-receive time is the admission
+    time: a slow verdict must not make the newcomer the next replace victim or a heartbeat
+    timeout. Bytes the consumer sent after its response are parsed as normal messages once the
+    stream started.
+  * *Counters.* `Stats::auth_failures` (C `svkt_stats.auth_failures`): connections answered
+    `AuthFailed`, one process-global atomic that keeps counting across server restarts.
+    `ServerDetails` (tests, diagnostics): `pending`, `auth_ok`, `auth_failed`,
+    `auth_not_member` (part of `auth_failed`), `auth_not_attempted`, `auth_throttled`,
+    `auth_timeouts`, `auth_evicted`, `auth_per_source_refused`, `auth_callback_exceptions`,
+    `auth_jobs_cancelled`, `auth_keys_file_errors`, `auth_rng_failures`, `auth_queue_max`,
+    `snapshots` (handshake snapshots taken).
+  * *Lifecycle* (global state, 1.2). `auth_` and `auth_running_` (the thread's last store) join
+    `exiting()` and `releasable()`. `start()` resets the mailbox like the save mailbox and
+    starts `svkt-auth` only when authentication is on; its start-failure path sets every stop
+    flag, joins every joinable thread of the three and only then clears the running flags.
+    `stop()` takes `auth_mu_` only if the thread still exists (`thread_gone`: in
+    DLL_PROCESS_DETACH a terminated worker may have held it), then joins with a bound of 3 s
+    (200 ms at process exit) and detaches on timeout: a hung callback must not hang
+    `shutdown()`, and the `Server` and its setup are never destroyed, so the detached thread
+    stays safe. A restart after such a timeout runs a fresh `Server` with its own worker; the
+    old callback may still be running then (the callback contract in `svkt.hpp` says so, and
+    that callbacks must not live in a DLL that is unloaded while the library lives).
+  * *Hot path:* unchanged. All new code runs at `init()`, on `svkt-server` or on `svkt-auth`;
+    no lock taken by recording code, no trace memory, no new `thread_local`.
+  * *Crypto* (`src/common/svkt/auth.{hpp,cpp}`, compiled into `svkt` and `svkt_reader`):
+    Ed25519 (RFC 8032, SHA-512) from Monocypher 4.0.2, vendored unmodified in
+    `third_party/monocypher` (about 3500 lines, no allocation, no dependencies). Nothing in the
+    standard library or the OS APIs we may link offers Ed25519 on both platforms, an embedded
+    build must not download at configure time, and the release binaries may not gain a linked
+    library (libsodium, OpenSSL); TweetNaCl was about ten times slower. The two `.c` files are
+    compiled as C++ in an OBJECT library with `MONOCYPHER_CPP_NAMESPACE=svkt_mc` (warnings off),
+    so every symbol is `svkt_mc::crypto_*`: an application that links its own Monocypher (perhaps
+    3.x, other ABI, same names) does not clash; `docker/ci.sh` checks with `nm` that
+    `libsvkt.a` and `libsvkt_reader.a` define no unmangled `crypto_` symbol. Both archives
+    contain the same objects; a linker takes an archive member only for an undefined symbol, so a
+    program linking both takes them once (tests `svkt_link_both_*`, both link orders); only
+    `--whole-archive` / `/WHOLEARCHIVE` on both would duplicate them. The ctest
+    `svkt_third_party_hashes` compares the files with the SHA-256 table of
+    `third_party/monocypher/README.md`, and `.gitattributes` keeps them byte-identical
+    (`-text`). Verification is cofactored (`[8]([S]B - [k]A - R)` is the identity), refuses
+    `S >= L` and an `R` or `A` that does not decode, and accepts non-canonical encodings (PROTOCOL
+    3.3 pins the decoding, so the C++ and Python producers judge every input alike; the shared
+    vectors `tests/common/ed25519_vectors.txt` check both). The allowed set never holds a key that
+    does not decode, is not canonical or has small order (`ed25519_key_usable`: a byte test plus
+    two probes of `crypto_eddsa_check_equation` with `R` = identity, `S` = 0), so no key verifies
+    every message. Audit: Cure53 audited Monocypher 3.1 (2020); the EdDSA verification was
+    rewritten in 4.0, so the code used here is not the audited code. One verification costs
+    128-129 us (MSVC 19.52 Release, Ryzen 5 3600, best of 3 x 200 over the 84-byte message;
+    test `AuthCrypto.VerifyCost` prints it); the Python client's pure-Python one 4.1-4.2 ms
+    (section 5). Random bytes: `RtlGenRandom` on Windows (advapi32, already linked;
+    `BCryptGenRandom` would add `bcrypt.lib` to every application's link line),
+    `getrandom(GRND_NONBLOCK)` on Linux (`EAGAIN` = not ready yet, `ENOSYS` → `/dev/urandom`);
+    `detail::random_u64()` (instance ids) is not a CSPRNG and is not used for this.
+  * `AuthConfig` holds two `std::function`s, so `svkt.hpp` includes `<functional>`: a
+    translation unit that includes only `svkt.hpp` compiles about 65-75 ms slower with MSVC 19.52
+    (12-14 %) and 70-78 ms with g++ 13.3 (about 20 %), measured 2026-12-02 (HISTORY). The
+    alternative, a function pointer + `void*` as in the C API, was not taken.
 * Implementation: `src/client/server.cpp` (listener, connection, save worker
-  "svkt-save"), `streamer.cpp` (socket-independent history/live/recovery algorithm,
+  "svkt-save", auth worker "svkt-auth"), `streamer.cpp` (socket-independent history/live/recovery algorithm,
   documented in `streamer.hpp`), `discovery.cpp`, `net.cpp` (Winsock / BSD sockets,
   IPv4 only).
 
@@ -1400,8 +1584,18 @@ library's header, so a binding must use the struct layouts of the same header ve
 too, which the caller sets: `svkt_get_stats` writes at most that many bytes (nothing if it is
 0) and returns the number written in it, so a counter added later never overruns an older
 caller. `svkt_c_api_version()` returns the `SVKT_C_API_VERSION` the library was built with
-(3 since these two, 4 since `reserved0`), for a binding that loads a library it was not
-compiled against. The
+(3 since these two, 4 since `reserved0`, 5 since the authentication fields), for a binding
+that loads a library it was not compiled against. Version 5 appends two 32-bit fields
+(`auth_required`, `reserved1`) and eight pointer-sized ones (user name, password, password
+callback, token, token callback, `auth_user_data`, the key lines separated by `'\n'`, the keys
+file) after `reserved0`, so the struct still ends without tail padding on 32- and 64-bit ABIs
+(the `static_assert`s check the last field), and `svkt_stats.auth_failures`. `svkt_init`
+copies the strings, wraps the callbacks (`int (*)(void* user_data, const char*...)`, non-zero =
+allow) into `std::function`s (a credential cannot contain NUL, so `const char*` loses nothing)
+and splits the key text into lines (empty lines and `\r` ignored); a non-NULL empty string, or
+key text without a key line, is a configuration error in addition to those of `AuthConfig`
+(the caller clearly tried to set something), and starts no server like those. A caller with an
+older `struct_size` gets 0 / NULL for all of them. The
 library version is in `include/svkt/version.h` (`SVKT_VERSION_MAJOR` / `_MINOR` / `_PATCH`,
 `SVKT_VERSION_STRING`, `SVKT_VERSION` = major * 1000000 + minor * 1000 + patch), included by
 `svkt.hpp` and `svkt_c.h`; the `client_library` string of Hello and the Chrome export's
@@ -1497,7 +1691,10 @@ Used by the viewer and CLI; no GUI dependency.
 * `FileReader` / `FileWriter` — multi-stream `.svkt` container.
 * `Connection` — TCP client: connect, handshake, receive thread → decoder; sends
   Ping every 1 s (heartbeat + offset estimation, min-RTT), SaveRequest,
-  SetStreamLevel, Bye. Hands decoded batches to the model through a **bounded**
+  SetStreamLevel, Bye. It sends nothing after its stream header before the producer's
+  first message, and the state `Streaming` and the first Ping wait for `Hello`, not for
+  the producer's stream header (PROTOCOL 3.1 rule 4: that is how a producer that requires
+  authentication tells a consumer of revision 4 from an older one, which pings at once). Hands decoded batches to the model through a **bounded**
   queue: when full, the network thread stops reading the socket, so TCP backpressure
   makes the producer lap and report `Dropped` (the correct overload path).
   Responses not taken are bounded too (1024, each message text cut to 4 KiB at a
@@ -1506,6 +1703,104 @@ Used by the viewer and CLI; no GUI dependency.
   result, so a stop or a closing viewer does not wait for a name service that does
   not answer (`getaddrinfo` cannot be interrupted; glibc retries 5 s per server,
   Windows takes about 10-15 s); a dotted quad needs no helper.
+* Authentication (`auth.hpp`, `keys.cpp`, `connection.cpp`; PROTOCOL 3.3). `ConnectionOptions::auth`
+  (`AuthOptions`: user name + password, token, `key_file`, `use_default_keys`, `method`,
+  `allow_cleartext_network`) answers an `AuthRequest` that is the producer's first message with
+  exactly one `AuthResponse`; a later `AuthRequest` is ignored, none goes into a batch (so the
+  model and capture files never see it), and a malformed one fails the connection.
+  * Method order (automatic, `method == 0`): key (`key_file`, else the default key file when
+    `use_default_keys` is set and it loads), token, password, each only if offered and set;
+    `method != 0` allows only that one. The key is loaded lazily, once per connection: an
+    explicit `key_file` that does not load fails the connection with the loader's message
+    (`NoCredentials`), a default key that does not load is skipped with a log line. The
+    consumer nonce comes from the OS CSPRNG; the signature is over the 84-byte `M` of PROTOCOL
+    3.3. Lengths and UTF-8 are checked before sending: a credential the producer would refuse is
+    never sent.
+  * Cleartext rule (consumer rule 5): a password or token goes only to a loopback peer (127.x)
+    or through an `ssh://` tunnel whose local port is served by a process of this user
+    (`Connection::check_tunnel_peer`, `net::local_peer_owner`: Linux the uid of the
+    /proc/net/tcp row with a non-zero inode (a row with inode 0 is still in the listener's
+    accept queue and shows uid 0 before Linux 6.17: tried again for up to about 50 ms, then
+    unknown), Windows `GetExtendedTcpTable` owning pid and token user SID; checked once per TCP
+    connection, right before a password or token would go through the tunnel, so a connection
+    that sends neither (no authentication, the key method) is never delayed or failed by it;
+    another user's process fails the connection with "the ssh tunnel's local port N is
+    answered by a process of another user, not by ssh", an owner that cannot be found out counts
+    as a network peer), unless `allow_cleartext_network` is set; otherwise it is not sent,
+    `auth.cleartext_blocked` is set and, if nothing else is left, the connection fails with "not
+    sending a <token|password> unencrypted to <host>: use an ssh:// endpoint, or allow it
+    explicitly" (through a tunnel whose owner cannot be checked: "not sending a <token|password>
+    through the ssh tunnel: which process serves its local port cannot be checked on this system
+    (allow it explicitly)"). While ssh logs in, the tunnel's local port (chosen free, and visible
+    on ssh's command line) is not ssh's yet, and another local user could listen on it. Such a
+    process, on a connection that is not checked, could feed the consumer a fake trace, or relay
+    the key challenge to the real producer (SECURITY.md "The producer does not authenticate
+    itself"), as any producer that is not the real one could. Tests play the owner with
+    `net::peer_owner_hook` (internal `net.hpp`), as `net::resolve_hook` plays name lookups.
+  * Fallback by reconnect: `Error{AuthFailed}` for one method opens a new TCP connection to the
+    same address (through the same tunnel's local port) and sends the next untried candidate,
+    at most once per remaining method, with the log line "authentication with <method> was
+    refused; trying <next>"; the refusal that triggered it is not put into a batch. A producer
+    allows one response per connection (PROTOCOL 3.3), so another attempt needs another
+    connection. `AuthUnavailable`, `Busy` and other errors end the attempt without fallback.
+  * `ConnectionStatus::auth` (`AuthStatus`): `outcome` (`None`, `Sent`, `Accepted` = Hello after
+    our response, `NoCredentials` = nothing usable for any offered method (nothing sent),
+    `Refused` = `AuthFailed` for the last candidate, `Unavailable`), `offered` (bit set of the
+    offered ids 1 .. 31; ids 0 and >= 32 are ignored), `used`, `tried`, `automatic` (the last
+    response used the default key, not a credential the user set), `cleartext_blocked` and
+    `credential_unusable` (`NoCredentials` because a credential that was set cannot be used: an
+    explicit key file that does not load, or a value over a limit or not UTF-8; the error says
+    which). `outcome` is per connection: a leftover `Sent` is reset to `None` when a fallback
+    connection starts. UIs
+    decide by it, never by the error text, and `ConnState` has no new state (the exchange takes
+    milliseconds inside `Handshake`). Errors: `AuthFailed` → `Failed`, "authentication failed
+    (<method>)"; `AuthUnavailable` → `Failed`, "producer could not check the credentials:
+    <text>"; `AuthRequired` → `Closed`, "producer requires authentication: <text>" (outcome
+    stays as it was); `Busy` after an accepted response keeps its text and counts as `Accepted`;
+    a close while `Sent` without Hello or Error (the producer's reply may have been dropped from
+    its linger list) → `Failed`, "the connection was closed during authentication". Hello
+    without an `AuthRequest` while credentials were set explicitly logs "the producer did not
+    ask for authentication". `AuthFailed` / `AuthUnavailable` (and `Busy` counting as
+    `Accepted`) are a verdict only before Hello on a connection that sent a response; after
+    Hello they are ordinary errors, with no fallback. An `AuthRequest` read together with an
+    Error is not answered, and queued requests go out only after Hello. An exception on the
+    network thread fails the connection ("internal error: ..."; one from the key loader: "key
+    file <path> cannot be read (...)", `credential_unusable`) instead of ending the process.
+  * Locking: the decoder callbacks run under `mu_` and only record (nonce, offered ids, the
+    error); `run()` chooses the method, loads the key, signs and sends (`net::send_all`, inline,
+    not through the outgoing queue) outside `mu_`, so `status()` from the UI thread never waits
+    for a key load or a send. Secrets never go into the endpoint string, a log line or a status
+    text; the response buffer is wiped after sending and `KeyPair` wipes its seed. The network
+    thread wipes the password and token in its options and drops the key (wiping the seed) when
+    the session ends, whichever way, not only in `~Connection` (a viewer keeps ended sessions).
+  * Private keys (`load_private_key`, `parse_private_key` for fuzzing): unencrypted OpenSSH
+    `openssh-key-v1` files of type `ssh-ed25519` (what `ssh-keygen -t ed25519 -N ""` writes),
+    read with `read_small_regular_file(path, 16 KiB)`, LF or CRLF, base64 lines of any length;
+    cipher and KDF `none`, one key, equal check values, and the public key in the public blob,
+    in the private section, in the second half of the 64-byte private value and derived from
+    the seed all equal; padding `01 02 03 ...` of any length (as OpenSSH reads it: ssh-keygen
+    writes less than a block, other writers a whole block more), the section a multiple of 8;
+    every length bounds-checked. Messages start with `key file <path>`: "is protected by a
+    passphrase, which is not supported: create a key without one for svkt: ssh-keygen -t ed25519
+    -N "" -f <default key path>" (`-f` names `default_key_path()`, never the file the user named,
+    which may be their ssh identity, also when the named file is the default one: ssh-keygen asks
+    before overwriting it, and without `-f` it would offer `~/.ssh/id_ed25519`; no `-f` only
+    without a default path), "is
+    not an Ed25519 key" (also a legacy PEM file), "is not a regular file of at most 16 KiB", "does
+    not exist", "cannot be read (...)" (on Windows also "(not a valid UTF-8 path)": the loader
+    never throws), "is not an OpenSSH private key". No ssh-agent and no passphrase-protected files: each needs its own
+    code (the agent protocol over a socket / named pipe; bcrypt-pbkdf + AES-CTR), and an agent
+    signs plain Ed25519, so it can be added without a wire change (STATUS item 34). No permission
+    check on the key file.
+  * Where keys and credentials come from: `default_key_path()` is `config_directory()` +
+    `id_ed25519`, the directory of the viewer's settings (`%APPDATA%\svkt`, `$XDG_CONFIG_HOME/svkt`
+    if that is absolute, else `~/.config/svkt`); only CLI and viewer set `use_default_keys`, the
+    library default is off. `~/.ssh/id_ed25519` is never used unless named: as a default the
+    consumer would show that public key to, and sign challenges for, any endpoint that asks,
+    including a fake producer (a relay into every producer that trusts that key), and tests would
+    depend on the developer's `~/.ssh`. `auth_from_environment` fills unset fields from
+    `SVKT_AUTH_USER`, `SVKT_AUTH_PASSWORD`, `SVKT_AUTH_TOKEN` and `SVKT_AUTH_KEY`
+    (`environment_utf8`: the wide API on Windows).
 * `Discovery` — multicast listener + local registry scanner; dedupe by instance_id.
   The address listed is 127.0.0.1 once the producer was seen on loopback (registry,
   127.x source), else the source of its datagrams (PROTOCOL 7.1): forcing loopback
@@ -1520,8 +1815,9 @@ Used by the viewer and CLI; no GUI dependency.
   owner = euid) and at least 60 s old: pids are per PID namespace, so a root consumer
   in a container sharing the directory deleted every host producer's file. Leftovers
   of another user's crashed producers stay until that user's consumers remove them.
-* Producers on another machine (`ssh.hpp`): the stream has no authentication or encryption and
-  producers listen on loopback (1.7), so the consumer goes through the system's `ssh` client,
+* Producers on another machine (`ssh.hpp`): the stream has no encryption (and authentication
+  only if the producer requires it) and producers listen on loopback (1.7), so the consumer
+  goes through the system's `ssh` client,
   run as a child process. A library (libssh2) was not used: the user's `~/.ssh/config`, keys,
   agent, known hosts and jump hosts work as they do in a terminal, and the consumer gets no
   cryptography of its own. The price: `ssh` runs without a terminal (`BatchMode`), so a login
@@ -1536,7 +1832,7 @@ Used by the viewer and CLI; no GUI dependency.
     ssh's command line, where anything else could become an option (`-oProxyCommand=...`).
   * `-o ControlPath=none`: with connection sharing configured (`ControlMaster`), `ssh -N -L`
     would only ask the master to forward, the listener would live in the master, and ending
-    our ssh would leave an open forward to the producer's unauthenticated port behind. The
+    our ssh would leave an open forward to the producer's port behind. The
     cost: a login of its own each time, so authentication must work unattended even where a
     master is up.
   * Tunnel: a `Connection` with `via_ssh` starts `ssh -N -L 127.0.0.1:<free local
@@ -1550,6 +1846,10 @@ Used by the viewer and CLI; no GUI dependency.
     cause ("open failed": nothing listens on that port there). Known gap: the local port is
     chosen, released and bound by ssh only after the login, so another local program can take
     it in between; that is noticed when ssh then fails to bind and ends, not before.
+    SVKT authentication happens inside the stream after the tunnel is up, so both hurdles apply
+    to a tunnelled consumer (the ssh login, then the producer's credentials), and a password or
+    token is encrypted on the wire by ssh; a fallback reconnect (above) goes through the same
+    tunnel.
   * Listing (`SshDiscovery`, one thread and one login per host): a shell command prints the
     registry directory of that machine (PROTOCOL 7.2) between marker lines, 150 times 2 s apart,
     then the login ends and is started again. Linux: a `sh -c` loop with `od` for the bytes and
@@ -1941,6 +2241,8 @@ svkt discover [--seconds N] [--no-multicast] [--registry-dir DIR]   list produce
               [--ssh [USER@]HOST]...               the producers of those machines instead (over ssh)
 svkt capture ENDPOINT... -o out.svkt [--seconds N] [--queue-mb M]   multi-producer capture (Ctrl+C stops)
               ENDPOINT: HOST[:PORT], or through an ssh tunnel ssh://[USER@]HOST[:PORT]
+              [--auth-user NAME] [--auth-password-stdin | --auth-token-stdin] [--auth-key FILE]
+              [--auth-method password|token|key] [--auth-allow-cleartext]
 svkt convert in.svkt -o out.json|out.svkt          Chrome Trace Event JSON, or re-save as .svkt
 svkt info in.svkt [--tracks] [--bench] [--budget-mb M] [--severity warning|error [--limit N]]
                                                    streams, tracks, counts, time span, alignment
@@ -1954,6 +2256,17 @@ per stream and `warnings N errors M` per track (`--tracks`) only where there are
 any, so the output for Info-only traces is unchanged; `info --severity warning|error`
 lists the items of at least that severity in time order (marker `W` / `E`, time from
 the trace start, stream, track, kind, name or text), at most `--limit` (default 100).
+`capture` authenticates to producers that require it (section 2 "Authentication"): every
+endpoint is named on the command line, so the options and the `SVKT_AUTH_*` variables apply to
+all of them, and `use_default_keys` is set. No option takes a secret as its argument (arguments
+show in the process list): `--auth-password-stdin` / `--auth-token-stdin` (exclusive) read the
+first line of stdin and refuse a terminal ("pipe the secret or set $SVKT_AUTH_PASSWORD /
+$SVKT_AUTH_TOKEN": there is no echo-free prompt). A stream that fails is reported on the
+existing line (`no data (<error>)`, exit 1); for `NoCredentials`, and for `Refused` with the
+default key, the line names the options and variables to set. Batches are dropped until
+`status().have_hello` (set before the batch holding `Hello` is queued), so a refused or busy
+producer never truncates an existing output file; a new path gets an empty capture (header only),
+as when no producer answers. The secrets are wiped after use.
 `gen` marks about one zone in a thousand as Error and its cache-miss instants and
 every 1000th message as Warning. `capture` writes one stream per producer plus a
 `StreamAlignment` record each and stops when every producer has said Goodbye (or
@@ -2000,6 +2313,52 @@ Dear ImGui v1.91.5 + GLFW 3.4 + OpenGL 3 backend (imgui's own GL loader).
   connected sessions (status, events/s, drops, queue fill, alignment method/offset,
   disconnect, "save on producer"), open one or several `.svkt` files (each stream
   becomes a process group), save session (all streams + StreamAlignment → one .svkt).
+* **Authentication** (`auth_prompt.{hpp,cpp}`, `app_sources.cpp`): credentials are kept per
+  endpoint (the key `Connection::endpoint()` gives) in memory for the life of the viewer
+  (`App::auth_by_endpoint_`), so Reconnect and a second connect reuse them; an entry is also
+  bound to a producer (`AuthEntry::bound`, instance id and pid): when the prompt is confirmed,
+  to the discovery or remote-listing row it showed if the endpoint's rows all show that
+  instance then (rows of two instances, e.g. a restarted producer's stale row next to the new
+  one until it expires, count as no row: bound to one of them, the other would hold the
+  password back and the confirm would only bring the prompt back), then to the producer whose Hello accepts
+  the password or token (not after a key alone, nor after `Busy`, which has no Hello);
+  `discovered` is set once a row shows that instance, also a row that appears later. While the
+  endpoint's rows show another instance, or none after one did, `App::auth_for` leaves out the
+  password and token (a key still goes): the session then ends with `NoCredentials` and the
+  prompt opens prefilled with "Not the process these credentials were given to (pid N): ...";
+  confirming stores the entry anew. Confirmed without a row, the password and token go to that
+  connection only (`AuthEntry::handed_out`) until a Hello accepts them: a session that ends
+  otherwise (`Unavailable`, a timeout, `Busy`, a dropped connection) leaves them held, so the
+  next connection to that address asks first (it may be another process), with "Not accepted
+  yet: the stored password or token is sent only if you connect here." An endpoint that
+  never had a row (a typed-in network address) is otherwise not checked. An entry is all that counts for its endpoint (no
+  merge with other sources). Without one, `App::connect` sends the
+  command line's `--auth-user` / `--auth-key` and the `SVKT_AUTH_*` variables only to endpoints
+  named with `--connect`, never by themselves to a discovered or typed-in endpoint, which may
+  be a fake producer (SECURITY.md); every endpoint gets the settings' key file and the default
+  key (`use_default_keys`). When a session ends with `NoCredentials` or `Refused` (or
+  `Unavailable` for a session started from the prompt), a modal "Authentication: <endpoint>"
+  opens once per session (one at a time, never over the file dialog, shortcuts off meanwhile)
+  with the process name and pid of the discovery row or remote listing if known, a red reason
+  line ("The producer requires authentication." also for a refused default key, "Authentication
+  failed.", "The producer could not check the credentials; try again."; under it, in red, the
+  error when a credential that was set cannot be used, `AuthStatus::credential_unusable`, e.g.
+  "key file X does not exist"), only the fields of the
+  offered methods (prefilled from the stored entry, else the last prompt, else the command line
+  and environment: shown, sent only when the user confirms), and for a network peer with password
+  or token offered the checkbox "Send over an unencrypted network connection" (never carried over
+  to another endpoint). On `Refused` the entry loses the password / token that was tried; on `Accepted` it
+  keeps the method that worked (Reconnect does not try a refused key first), and a key file
+  entered in the prompt that worked becomes the setting `auth_key_file`, the only credential
+  written to disk (passwords and tokens are never stored: plain-text settings file, and the OS
+  credential stores would be two more platform APIs). After *Cancel* the prompt comes back only
+  through the session row's right-click item *Credentials...* (enabled when the session has
+  ended and the producer asked). The secret fields use `NoUndoRedo` (ImGui's undo buffer cannot
+  be wiped); the prompt's buffers and ImGui's copies of the edited text are wiped when it
+  closes, and the App's destructor wipes the stored secrets. Automated runs (`--selftest`,
+  `--screenshot`) never prompt unless `--auth-prompt` is given. An accepted session's state
+  tooltip says "authenticated (<method>)". The settings path now comes from
+  `reader::config_directory()` (same directory as before).
 * **Timeline**: shared time axis (consumer monotonic). Process groups stacked
   vertically (collapsible, reorderable), each with frame-set rows, thread tracks,
   fiber tracks, counter plots (the application's counters, then the `sys.*` process
@@ -2648,7 +3007,9 @@ Pure Python ≥ 3.8, standard library only. Producer side of the protocol: serve
 thread (TCP, heartbeat handling, Ping/Pong, SaveRequest, SetStreamLevel), multicast
 announce + registry file, tiers as `collections.deque(maxlen)` with demotion on
 eviction, clock log, `ticks = time.perf_counter_ns()` (`ns_per_tick = 1`; see the end of
-this section for Windows with Python 3.8 / 3.9). API:
+this section for Windows with Python 3.8 / 3.9). Optional consumer authentication as in the C++
+client (1.7, PROTOCOL 3.3; `python/svkt/_auth.py`, `_ed25519.py`), described at the end of this
+section. API:
 
 ```python
 svkt.init(process_name=None, port=47474, ...)
@@ -2727,6 +3088,44 @@ exact (bound in `_clock._windows_qpc_offset`). Since those ticks are not the mon
 log then samples (and streams ClockSync) every 100 ms instead of every second, as PROTOCOL
 2.2 asks of such producers: a live consumer holds Python events back until the next
 sample, so this bounds the wait to about 100 ms (the reader's own bound is 250 ms).
+
+Authentication (options `auth_username` + `auth_password` or `auth_password_check`,
+`auth_token` or `auth_token_check`, `auth_allowed_keys`, `auth_allowed_keys_file`,
+`auth_required`; python/README.md) follows the C++ structure: a connection in state
+`"handshake"` / `"auth"` stays in `_pending` (at most 8, eviction by least progress, a
+connection whose response is being checked never evicted, at most 2 per source address on a
+non-loopback bind), gets the stream header + `AuthRequest`, and its one `AuthResponse` goes
+through the same format checks, per-method throttle (5, refilled 1/s, refunded for "ok" and
+for a key not in the set) and 10 s deadline; checks run on the daemon thread `svkt-auth`
+(`AuthWorker`: a `deque` and a `threading.Condition`, cancellation by removing the job under
+the condition's lock, results polled by the server loop after all reads of a pass), and an
+accepted connection is admitted through the existing slot / replace / Busy logic
+(`_start_consumer(..., send_header=False)`, `last_rx` set at admission). Differences from C++:
+
+* Ed25519 verification is pure Python (`_ed25519.py`, written from RFC 8032 5.1, extended
+  coordinates, the decoding and cofactored rule of PROTOCOL 3.3, never raises): 4.1 ms per
+  verification on Python 3.11 and 3.10, 4.2 ms on 3.8 (this PC, best of 3 x 20). It is not
+  constant-time (it sees public data only) and runs only for keys in the allowed set, once per
+  connection and bounded by the key bucket; under the GIL it can delay one stream tick by a few
+  ms. The shared edge vectors give the same verdict as Monocypher on every line. Signing exists
+  only in the tests (`tests/ed25519_ref.py`).
+* Fixed credentials: only `hashlib.sha512` digests are kept (the attributes are set to `None`),
+  compared with `hmac.compare_digest`, both fields always; Python strings cannot be wiped.
+* Configuration errors raise `ValueError` / `TypeError` from `init()` (the Python convention;
+  C++ records without a server); a random source that is not ready raises `RuntimeError`.
+* The phase before the consumer header keeps `handshake_timeout_s` (5 s); C++ uses the 10 s
+  authentication deadline there too. As in C++, the keys file is read only for a key that is not
+  among the configured ones. Membership is a byte compare (`file_has_key`): strict base64 is
+  canonical, so a line holds the key exactly when its base64 field equals the encoding of the
+  presented key's blob. The curve check runs once, for a matching line, so a key that is not
+  allowed costs a read and a scan of the file, not a parse of every key in it (that is what lets
+  the not-member refund cost no budget; C++ does the same with `auth::file_has_key`).
+  A callback allows when its result is truthy; any exception (`SystemExit` and other
+  `BaseException`s included) counts as "no" and the worker keeps running. A verdict collected
+  after the connection's deadline is dropped (`Error{AuthUnavailable}`), as in C++.
+* Refused connections that flush their Error are capped at 16 (`MAX_AUTH_CLOSING`, the oldest is
+  closed), mirroring the C++ linger cap; the shutdown join of the worker is bounded to 3 s.
+* Internal counters: `Server.auth_details()`; public `stats()["auth_failures"]`.
 
 ## 6. Performance targets
 

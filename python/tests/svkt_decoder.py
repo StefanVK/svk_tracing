@@ -19,9 +19,12 @@ MSG_NAMES = {
     0x01: "Hello", 0x02: "ClockSync", 0x03: "StringDef", 0x04: "SourceLocDef",
     0x05: "TrackDef", 0x06: "Events", 0x07: "Dropped", 0x08: "HistoryBegin",
     0x09: "HistoryEnd", 0x0A: "TrackEnd", 0x0B: "Pong", 0x0C: "Response",
-    0x0D: "Goodbye", 0x0E: "Error", 0x0F: "TierCoverage", 0x10: "SystemInfo", 0x20: "TimeOffset",
-    0x21: "StreamAlignment",
+    0x0D: "Goodbye", 0x0E: "Error", 0x0F: "TierCoverage", 0x10: "SystemInfo", 0x11: "AuthRequest",
+    0x20: "TimeOffset", 0x21: "StreamAlignment",
 }
+AUTH_REQUEST, AUTH_RESPONSE = 0x11, 0x85      # revision 4 (PROTOCOL 3.3)
+AUTH_PASSWORD, AUTH_TOKEN, AUTH_ED25519 = 1, 2, 3
+AUTH_CONTEXT = b"SVKT-AUTH-ED25519-1\x00"     # 20 bytes, with the 0x00
 REC_NAMES = {1: "Zone", 2: "Instant", 3: "Counter", 4: "Message", 5: "Frame", 6: "Flow",
              7: "FiberSlice", 8: "OpenZone"}
 
@@ -258,10 +261,55 @@ def decode_message(mtype, payload):
                 raise DecodeError("SystemInfo string > 4096 bytes")
             entries.append((key, value))
         m["entries"] = entries
+    elif mtype == AUTH_REQUEST:
+        # Strict for the producers under test: exactly nonce · count · methods
+        # (ascending, no duplicates, count >= 1); consumers in general ignore
+        # trailing bytes and unknown ids (PROTOCOL 3.3).
+        m["nonce"] = r.take(32)
+        count = r.u8()
+        m["methods"] = list(r.take(count))
+        if count < 1 or m["methods"] != sorted(set(m["methods"])):
+            raise DecodeError("AuthRequest methods %r" % (m["methods"],))
     else:
         m["raw_type"] = mtype
         return m
     r.done()
+    return m
+
+
+def _wire_str(b):
+    if isinstance(b, str):
+        b = b.encode("utf-8")
+    return struct.pack("<H", len(b)) + b
+
+
+def auth_response_payload(method, username=b"", password=b"", token=b"", public_key=None,
+                          consumer_nonce=None, signature=None):
+    """The payload of an AuthResponse (PROTOCOL 3.3) for ``method`` (1 password,
+    2 token, 3 Ed25519); str credentials are UTF-8 encoded."""
+    if method == AUTH_PASSWORD:
+        return bytes((method,)) + _wire_str(username) + _wire_str(password)
+    if method == AUTH_TOKEN:
+        return bytes((method,)) + _wire_str(token)
+    if method == AUTH_ED25519:
+        return bytes((method,)) + bytes(public_key) + bytes(consumer_nonce) + bytes(signature)
+    return bytes((method,))
+
+
+def decode_auth_response(payload):
+    """AuthResponse payload -> dict (strict lengths, trailing bytes reported)."""
+    r = R(payload, "AuthResponse")
+    m = {"type": "AuthResponse", "method": r.u8()}
+    if m["method"] == AUTH_PASSWORD:
+        m["username"] = r.take(r.u16())
+        m["password"] = r.take(r.u16())
+    elif m["method"] == AUTH_TOKEN:
+        m["token"] = r.take(r.u16())
+    elif m["method"] == AUTH_ED25519:
+        m["public_key"] = r.take(32)
+        m["consumer_nonce"] = r.take(32)
+        m["signature"] = r.take(64)
+    m["trailing"] = r.remaining()
     return m
 
 
@@ -270,6 +318,8 @@ class Model:
 
     def __init__(self):
         self.messages = []
+        self.auth_request = None     # the first AuthRequest (not part of the trace: not in messages)
+        self.auth_requests = 0       # AuthRequests received
         self.hello = None
         self.system_info = None  # {key: value} of the latest SystemInfo (last value of a key wins)
         self.clock = []
@@ -306,8 +356,14 @@ class Model:
 
     def apply(self, mtype, payload):
         m = decode_message(mtype, payload)
-        self.messages.append(m)
         t = m["type"]
+        if t == "AuthRequest":
+            # Consumer rule 3: only a first message counts; never part of the trace.
+            self.auth_requests += 1
+            if self.auth_request is None and not self.messages:
+                self.auth_request = m
+            return m
+        self.messages.append(m)
         if t == "Hello":
             self.hello = m
         elif t == "SystemInfo":
@@ -411,7 +467,17 @@ class Consumer:
     """Minimal blocking TCP consumer used by the tests."""
 
     def __init__(self, port, host="127.0.0.1", timeout=5.0, version=1, role=1, send_header=True,
-                 rcvbuf=None):
+                 rcvbuf=None, auth=None, keep_raw=False):
+        """``auth``: None, or a dict that answers the producer's AuthRequest
+        (PROTOCOL 3.3) once it arrived: "method" (1 password, 2 token, 3 key)
+        with "username" / "password", "token", or "public_key" and "sign"
+        (callable(M) -> 64-byte signature; "consumer_nonce" optional); "payload"
+        sends that raw payload instead; "trailing" is appended to the payload,
+        "extra" sent after the frame. ``keep_raw``: every received byte is kept
+        in ``raw``."""
+        self.auth = auth
+        self.auth_sent = None        # the AuthResponse payload sent
+        self.raw = bytearray() if keep_raw else None
         if rcvbuf:
             # A small receive buffer (set before connecting): a consumer that stops
             # reading backpressures the producer after little data.
@@ -453,6 +519,25 @@ class Consumer:
     def bye(self):
         self.send(0x84)
 
+    def send_auth_response(self, payload, extra=b""):
+        self.auth_sent = bytes(payload)
+        self.sock.sendall(struct.pack("<IB", len(payload) + 1, AUTH_RESPONSE) + bytes(payload) + extra)
+
+    def _answer_auth(self):
+        a = self.auth
+        req = self.model.auth_request
+        if "payload" in a:
+            payload = a["payload"]
+        elif a["method"] == AUTH_ED25519:
+            cn = a.get("consumer_nonce") or bytes(range(100, 132))
+            sig = a["sign"](AUTH_CONTEXT + req["nonce"] + cn)
+            payload = auth_response_payload(AUTH_ED25519, public_key=a["public_key"], consumer_nonce=cn,
+                                            signature=sig)
+        else:
+            payload = auth_response_payload(a["method"], username=a.get("username", b""),
+                                            password=a.get("password", b""), token=a.get("token", b""))
+        self.send_auth_response(payload + a.get("trailing", b""), a.get("extra", b""))
+
     def pump(self, timeout=0.2):
         """Reads whatever arrives within timeout and applies it. Returns False on EOF."""
         if self.closed:
@@ -468,6 +553,8 @@ class Consumer:
         if not data:
             self.closed = True
             return False
+        if self.raw is not None:
+            self.raw += data
         self.buf += data
         if self.header is None:
             if len(self.buf) < 8:
@@ -479,6 +566,11 @@ class Consumer:
         del self.buf[:used]
         for mtype, payload in frames:
             self.model.apply(mtype, payload)
+        if self.auth is not None and self.auth_sent is None and self.model.auth_request is not None:
+            try:
+                self._answer_auth()
+            except OSError:
+                pass
         return True
 
     def wait_for(self, pred, timeout=5.0, ping_every=None):
@@ -487,7 +579,8 @@ class Consumer:
         while time.monotonic() < deadline:
             if pred(self.model):
                 return True
-            if ping_every is not None and time.monotonic() >= next_ping:
+            if ping_every is not None and time.monotonic() >= next_ping and \
+                    (self.auth is None or self.model.hello is not None):   # consumer rule 2: pings after Hello
                 try:
                     self.ping()
                 except OSError:

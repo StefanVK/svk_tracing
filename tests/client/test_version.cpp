@@ -69,5 +69,6 @@ TEST(Version, TheLibraryWritesItsVersionIntoSavesAndChromeExports) {
     std::filesystem::remove(json_path, ec);
 
     EXPECT_EQ(svkt_c_api_version(), SVKT_C_API_VERSION);
+    EXPECT_EQ(SVKT_C_API_VERSION, 5);  // 5: authentication of consumers (svkt_config.auth_*)
     svkt::shutdown();
 }

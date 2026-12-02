@@ -12,6 +12,7 @@
 //
 //   cv_pipeline [--seconds N] [--port P] [--bind ADDR] [--name NAME] [--save FILE]
 //               [--cameras K] [--workers W] [--no-discovery] [--no-server]
+//               [--auth-token T] [--auth-password USER:PASS] [--auth-keys FILE]
 #include <svkt/svkt.hpp>
 
 #include "example_common.hpp"
@@ -266,6 +267,8 @@ int main(int argc, char** argv) {
     SVKT_MESSAGE(svkt::Level::Important, "pipeline stopped");
 
     example::print_stats();
+    // consumers answered "authentication failed" (the integration test checks the count)
+    std::printf("cv_pipeline: auth_failures %llu\n", static_cast<unsigned long long>(svkt::stats().auth_failures));
     example::save_and_report(o.save);
     svkt::shutdown();
     return 0;

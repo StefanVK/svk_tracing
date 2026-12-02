@@ -1,4 +1,4 @@
-# SVKT status (updated 2026-12-01)
+# SVKT status (updated 2026-12-02)
 
 Current state, known open items and open decisions. Version 0.1.1: the source API may still change
 between 0.x versions (see the decisions below). History (change log, review rounds, old baselines,
@@ -9,6 +9,18 @@ here and keeps its number, and its closing note goes into the HISTORY change log
 
 ## State
 
+* 2026-12-02 (branch `consumer-auth`, HISTORY 6 "optional consumer authentication"): producers
+  (C++, C API 5, Python) can require consumers to authenticate with a password, a token or an
+  Ed25519 key (PROTOCOL 3.3, minor revision 4; Monocypher 4.0.2 vendored); reader, `svkt
+  capture` and viewer authenticate. Off by default. Final tree verified (2026-12-02): Windows
+  MSVC 19.52 full tree warning-clean, ctest 46/46 (incl. the cross-implementation
+  `integration_auth_cpp` / `_python` / `_cli_mixed`), perf ctest 6/6 on an idle machine;
+  Docker g++ 13 (cppcheck 0), 14, 15 and clang 18 (clang-tidy 18 0) each ctest 46/46 and
+  Python 226 (3.12), `PERF=1` g++ 13 6/6, ASan + UBSan `integration_auth*` 45/45 repeated;
+  Python 226 tests on 3.10 and 3.8 (Windows); `svkt-ssh-e2e` through a real sshd without
+  authentication, with a token, with a key, and a wrong token refused. Not run: MSVC 19.38
+  (VS 2022), the release build check (`tools/release`), the Windows non-loopback cleartext test
+  (`SVKT_TEST_NONLOOPBACK=1`; it runs on Linux). Open points: item 34.
 * The tree of 2026-11-29 has six review rounds and the pre-release review with its fixes (HISTORY 1
   and 6: 52 confirmed findings, 14 major, all fixed except the failed-save half of one, decision
   25), the features since (severity, async
@@ -200,7 +212,10 @@ here and keeps its number, and its closing note goes into the HISTORY change log
     passed on 2026-12-01 (Windows and Docker g++ 13, each alone on a quiet machine); the changed
     tests ran in parallel Docker runs without a failure. Seen once under parallel load, not repeated: one
     `svkt_client_pool_tests` run in 38, one `svkt_viewer_tests` run in 16 (probably the layout rate
-    limits fixed above; not shown).
+    limits fixed above; not shown); 2026-12-02 one `svkt_client_metrics_tests` run (Windows, ctest
+    `-j 8`): the plain check `important * 2 <= all` of `MetricsPerf.ProcessMetrics...`
+    (`test_metrics.cpp`) failed with 10 > 8, passed alone and in the next full run. If it repeats:
+    make it a perf gate like the counts next to it.
 23. **Viewer at a 10 GB budget: what is left after sliced eviction (2026-11-25, HISTORY).**
     Eviction now costs only what it evicts and runs in ~4 ms slices; at 1.5M events/s the worst
     frame was 32-66 ms from 200 MiB to 10 GB (was up to 8.4 s). Left: (a) at 7-10 GB under that
@@ -306,6 +321,21 @@ here and keeps its number, and its closing note goes into the HISTORY change log
     frees the console it was started with (with Windows Terminal as the default terminal the tab
     may stay open), and a TestPyPI upload. Next: the 0.1.1 release run, then (d) on a Windows
     10 machine.
+34. **Consumer authentication: follow-ups and residuals (2026-12-02, HISTORY).** Possible
+    follow-ups, not done (design decisions D3, D5, D11, D12, decision 45): (a) ssh-agent
+    support (signs plain Ed25519, no wire change; about 300 lines per platform path: Unix socket,
+    Windows OpenSSH named pipe) and passphrase-protected key files (bcrypt-pbkdf + AES-CTR); (b)
+    the signature does not cover the producer's port, so a relay on the same machine is not
+    prevented (adding it needs a new method id or context string, and breaks every port
+    translation: `ssh -L` with another local port, container mappings, NAT); (c) `svkt keygen`
+    (about 150 lines; `ssh-keygen -t ed25519 -N ""` does the same today); (d) a mark
+    "authentication required" in discovery (announcement, registry file, ssh listing, both test
+    decoders, PROTOCOL 7) for a lock icon in the producer list. Residuals: ((e), the integration
+    pass, done 2026-12-02); (f) C++ / Python differences, by choice of each package (DESIGN
+    5): the no-header phase ends after 10 s in C++ and 5 s in Python; ((g), `multi_process`
+    forwarding the `--auth-*` options, fixed 2026-12-02); ((h), the 16 KiB bound before the
+    verdict, now stated in PROTOCOL 3.3 producer rule 7, 2026-12-02); ((i), the C++ keys-file lookup by `auth::file_has_key`, fixed
+    2026-12-02). Next: the maintainer's choice among (a) - (d).
 
 ## 2. Open decisions
 
@@ -346,7 +376,8 @@ full text of each as of 2026-11-23 is in HISTORY 3.
     written only for 0.0.0.0 and 127.0.0.1, where consumers connect, item 29; an empty address is
     refused). Confirm.
 14. **Handshake snapshot rate limit (LC-5):** none, a peer can keep the server copying / limit per
-    peer per second.
+    peer per second. With authentication on (2026-12-02) only an authenticated consumer causes a
+    snapshot; the question remains for producers without it.
 15. **TracedPromise layout (API-1):** TUs sharing a promise type must agree on `SVKT_ENABLED` and the
     `SVKT_MIN_COMPILE_LEVEL` side (documented; a mix corrupts memory silently: on g++ 13 x86-64 a
     promise is 200 bytes enabled, 8 disabled) / pad the compiled-out promise (+192 B per frame) /
@@ -428,9 +459,21 @@ full text of each as of 2026-11-23 is in HISTORY 3.
     `svkt` on `PATH`) / the CLI in a PyPI project of its own (a second trusted publisher). The
     Python client `svkt` defines no `svkt` command, so the two do not collide; a future one must
     not either.
+45. **Consumer authentication (2026-12-02):** built as the design recommended (D1-D13; rationale
+    in DESIGN 1.7 and 2, HISTORY); to confirm: Monocypher 4.0.2 vendored (the first third-party
+    source in the tree; its 4.x verification is not the audited code) / TweetNaCl or no key method;
+    checks on a third thread `svkt-auth` / inline on the server thread; one throttle bucket per
+    method (5, then 1/s), no per-peer budget, keys that are not allowed cost nothing; at most 8
+    pending connections, 2 per source on a network bind; no loopback exemption; `~/.ssh` keys
+    only when named; the viewer keeps passwords and tokens in memory only; password / token not
+    sent to a non-loopback peer without the user's consent; a fixed `token` besides the callback;
+    `RtlGenRandom` rather than `BCryptGenRandom`; `#include <functional>` in `svkt.hpp` (+65-78 ms
+    per translation unit) / function pointer + `void*`. Not done (item 34): agent and passphrase
+    keys, `svkt keygen`, a discovery mark, the producer port in the signature.
 
 Decided, nothing left open: 9 (network exposure: loopback default, multicast opt-out since
-2026-11-29 and only where the server listens, ssh tunnels),
+2026-11-29 and only where the server listens, ssh tunnels; optional authentication on top since
+2026-12-02, decision 45),
 30 (`TracedPromise` creation / await flows on by default).
 
 ## 3. How to run things
@@ -465,9 +508,11 @@ Decided, nothing left open: 9 (network exposure: loopback default, multicast opt
 ## 4. What exists
 
 * `src/client` (`svkt`): C++20 library: shared chunk pool with 3 tiers (demotion by level),
-  lock-free chunk hand-off, streaming server (TCP, loopback by default, several consumers),
-  snapshots / saves (`.svkt`, Chrome JSON), fibers / coroutines (`svkt/coro.hpp`), process metrics,
-  C API (static library only).
+  lock-free chunk hand-off, streaming server (TCP, loopback by default, several consumers,
+  optional consumer authentication), snapshots / saves (`.svkt`, Chrome JSON), fibers /
+  coroutines (`svkt/coro.hpp`), process metrics, C API (static library only).
+* `third_party/monocypher`: vendored Monocypher 4.0.2 (Ed25519, SHA-512), compiled into both
+  libraries in namespace `svkt_mc`.
 * `src/reader` (`svkt_reader`), `tools/cli` (`svkt` CLI, incl. ssh discovery), `viewer` (Dear ImGui
   timeline), `python/svkt` (pure-Python client, same protocol).
 * Contract: `docs/DESIGN.md`, `docs/PROTOCOL.md` (normative), `docs/USER_GUIDE.md` (usage, platforms,

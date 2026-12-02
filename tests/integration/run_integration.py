@@ -14,6 +14,16 @@ Scenarios
                  flow chains (begin in the parent -> step in a child -> end in the parent) resolved by the model
                  and causally ordered on the shared timeline. Also the per-process snapshot files loaded together.
   viewer         svkt_viewer --open <multi_process capture> --screenshot (Linux: under xvfb-run without DISPLAY).
+  auth_cpp       Authentication (PROTOCOL 3.3) against the C++ producer (cv_pipeline offering password, token and
+                 key): the C++ reader (svkt_integration_check auth) captures completely with each method, is refused
+                 with a wrong token, a wrong password, an unknown user and a key not in the set, and falls back
+                 from a refused key to the right password. The key pairs come from the Python test helper, so the
+                 reader's key loader and Monocypher's signature are checked against the producer's verifier.
+                 Also the producer's auth_failures count.
+  auth_python    The same against the Python producer (pure-Python Ed25519 verifier).
+  auth_cli_mixed `svkt capture` with SVKT_AUTH_TOKEN and SVKT_AUTH_KEY (configuration directory isolated) of a
+                 C++ producer that offers only the token and a Python producer that offers only the key, into one
+                 file.
 
 Everything binds 127.0.0.1 with ephemeral ports and discovery disabled. Exit code 0 = pass, 1 = fail,
 77 = skipped (ctest SKIP_RETURN_CODE).
@@ -397,12 +407,137 @@ def scenario_viewer(a):
     check_png(png)
 
 
+# ---------------------------------------------------------------------------------------------------------------
+# Authentication (PROTOCOL 3.3). CMakeLists.txt registers every `def scenario_auth...(a)` as integration_<name>; the
+# SCENARIOS key is the function name without "scenario_".
+# ---------------------------------------------------------------------------------------------------------------
+AUTH_USER = "integ_user"
+AUTH_PASSWORD = "integ pw:42"  # a space and a colon: the producers split USER:PASS at the first colon
+AUTH_TOKEN = "integ-token-0123456789"
+AUTH_ENV = ("SVKT_AUTH_USER", "SVKT_AUTH_PASSWORD", "SVKT_AUTH_TOKEN", "SVKT_AUTH_KEY")
+
+
+def write_keys(a):
+    """Fresh key pairs written by python/tests/helpers.py (the OpenSSH writer the Python tests use): an allowed one,
+    whose .pub file is the producers' keys file, and a stranger's that no producer allows. Returns
+    (allowed private key, keys file, stranger private key)."""
+    if not a.python_src:
+        raise Failure("--python-src not given")
+    for d in (os.path.join(a.python_src, "tests"), a.python_src):
+        d = os.path.abspath(d)
+        if d not in sys.path:
+            sys.path.insert(0, d)
+    import helpers  # noqa: E402  (python/tests; imports svkt from the source tree)
+    d = os.path.join(a.work, "keys")
+    os.makedirs(d, exist_ok=True)
+    allowed = helpers.write_key_pair(d, os.urandom(32), name="id_allowed", comment="integration allowed")
+    stranger = helpers.write_key_pair(d, os.urandom(32), name="id_stranger", comment="integration stranger")
+    return allowed, allowed + ".pub", stranger
+
+
+def auth_cmd(a, port, *opts):
+    return [a.check, "auth", "127.0.0.1:%d" % port] + list(opts)
+
+
+def auth_producer_scenario(a, kind):
+    """One producer of `kind` ("cpp" / "python") offering all three methods, and the C++ reader against it."""
+    allowed, keys_file, stranger = write_keys(a)
+    name = "integ_auth_" + kind
+    extra = ["--auth-token", AUTH_TOKEN, "--auth-password", AUTH_USER + ":" + AUTH_PASSWORD, "--auth-keys", keys_file]
+    prod, port = (start_cv if kind == "cpp" else start_py)(a, name, 6, extra)
+    offered = ["--expect-offered", "password,token,key"]
+    good = [("key", ["--auth-key", allowed]),
+            ("token", ["--auth-token", AUTH_TOKEN]),
+            ("password", ["--auth-user", AUTH_USER, "--auth-password", AUTH_PASSWORD])]
+    procs = [prod]
+    try:
+        # A complete capture with each method, side by side (3 of the producer's 4 consumer slots), until Goodbye.
+        # Automatic method choice: each run has only the one credential.
+        for m, cred in good:
+            procs.append(Proc("auth-" + m, auth_cmd(a, port, *cred) + offered + [
+                "--expect", "accepted", "--expect-used", m, "--expect-tried", m, "--process", name,
+                "--min-zones", "1000" if kind == "cpp" else "100"]))
+        # Refusals take no slot. Each is one connection (one method set, so no fallback).
+        refusals = [("wrong-token", ["--auth-token", "wrong-token"], "token"),
+                    ("wrong-password", ["--auth-user", AUTH_USER, "--auth-password", "wrong password"], "password"),
+                    ("unknown-user", ["--auth-user", "intruder", "--auth-password", AUTH_PASSWORD], "password"),
+                    ("stranger-key", ["--auth-key", stranger], "key")]
+        for label, cred, m in refusals:
+            run(auth_cmd(a, port, *cred) + offered + ["--expect", "refused", "--expect-used", m,
+                                                      "--expect-tried", m], timeout=60, name="auth-" + label)
+        # Fallback: the stranger's key is refused, a second connection with the password is accepted (4th slot).
+        run(auth_cmd(a, port, "--auth-key", stranger, "--auth-user", AUTH_USER, "--auth-password", AUTH_PASSWORD)
+            + offered + ["--expect", "accepted", "--expect-used", "password", "--expect-tried", "key,password",
+                         "--until", "history", "--process", name], timeout=60, name="auth-fallback")
+        # The same through a forced method: only the key is tried, so it is refused although a password is set.
+        run(auth_cmd(a, port, "--auth-key", stranger, "--auth-user", AUTH_USER, "--auth-password", AUTH_PASSWORD,
+                     "--auth-method", "key") + offered + ["--expect", "refused", "--expect-used", "key",
+                                                          "--expect-tried", "key"], timeout=60, name="auth-only-key")
+        prod_out = prod.finish(timeout=60)
+        for p in procs[1:]:
+            p.finish(timeout=60)
+    finally:
+        # After a failed step: the captures before the producer. Killing the producer first lets a capture still
+        # running report "connection closed by producer" and a short stream, which reads like a second failure.
+        for p in reversed(procs):
+            p.kill()
+    log("  ok: 3 complete captures (key, token, password), 5 refusals, 1 fallback")
+    # AuthFailed answers: 4 refusals, the fallback's key, the forced key (a key not in the set is still refused with
+    # AuthFailed and counted; it only costs no budget).
+    label = "py_producer" if kind == "python" else "cv_pipeline"
+    m = re.search(label + r": auth_failures (\d+)", prod_out)
+    need(m is not None and int(m.group(1)) == 6,
+         "%s producer counted 6 refused attempts (%s)" % ("Python" if kind == "python" else "C++",
+                                                        m.group(1) if m else "?"))
+
+
+def scenario_auth_cpp(a):
+    auth_producer_scenario(a, "cpp")
+
+
+def scenario_auth_python(a):
+    auth_producer_scenario(a, "python")
+
+
+def scenario_auth_cli_mixed(a):
+    allowed, keys_file, _ = write_keys(a)
+    cv, cv_port = start_cv(a, "integ_auth_cli_cv", 5, ["--auth-token", AUTH_TOKEN])
+    py, py_port = start_py(a, "integ_auth_cli_py", 5, ["--auth-keys", keys_file])
+    out = os.path.join(a.work, "auth_cli_mixed.svkt")
+    # The CLI also tries the default key (<config>/svkt/id_ed25519): point the configuration directory at an empty
+    # one, so a developer's own key never takes part.
+    cfg = os.path.join(a.work, "config")
+    os.makedirs(cfg)
+    env = {k: v for k, v in os.environ.items() if k not in AUTH_ENV}
+    for k in ("APPDATA", "XDG_CONFIG_HOME", "HOME"):
+        env[k] = cfg
+    env["SVKT_AUTH_TOKEN"] = AUTH_TOKEN
+    env["SVKT_AUTH_KEY"] = allowed
+    cap = Proc("capture", [a.svkt, "capture", "127.0.0.1:%d" % cv_port, "127.0.0.1:%d" % py_port, "-o", out,
+                           "--seconds", "90"], env=env)
+    try:
+        cv.finish(timeout=60)
+        py_out = py.finish(timeout=60)
+        cap.finish(timeout=60)
+    finally:
+        for p in (cap, cv, py):  # the capture first (see auth_producer_scenario)
+            p.kill()
+    need("py_producer: auth_failures 0" in py_out, "Python producer refused nothing")
+    info = svkt_info(a, out)
+    need("integ_auth_cli_cv" in info and "integ_auth_cli_py" in info, "info lists both producers")
+    check_model(a, [out], "--streams", "2", "--process", "integ_auth_cli_cv", "--process", "integ_auth_cli_py",
+                "--library", "svkt-cpp", "--library", "svkt-python", "--min-zones", "100", "--same-domain")
+
+
 SCENARIOS = {
     "cpp_capture": scenario_cpp_capture,
     "mixed_capture": scenario_mixed_capture,
     "saves": scenario_saves,
     "multi_process": scenario_multi_process,
     "viewer": scenario_viewer,
+    "auth_cpp": scenario_auth_cpp,
+    "auth_python": scenario_auth_python,
+    "auth_cli_mixed": scenario_auth_cli_mixed,
 }
 
 

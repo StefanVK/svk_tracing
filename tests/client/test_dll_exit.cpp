@@ -11,6 +11,10 @@
 // The test runs itself as a child process ("child exit" / "child free": load the plugin, start the server, record,
 // return from main) and checks the child's exit code; in "exit" mode it also measures the time from the child's
 // return until its process has exited.
+//
+// The plugin enables authentication (a token callback), so the "svkt-auth" thread exists in every mode. "exitjob"
+// is "exit" with a job at that thread at the moment of exit: the callback is inside a 5 s sleep. "freejob" is "free"
+// with a 1 s callback in progress at shutdown(): shutdown waits for it, so FreeLibrary unmaps no running code.
 #include <windows.h>
 
 #include <cstdio>
@@ -23,6 +27,7 @@ namespace {
 using InitFn = int (*)();
 using WorkFn = void (*)(int);
 using ShutdownFn = void (*)();
+using AuthJobFn = int (*)(int, const char*);
 
 HMODULE g_plugin = nullptr;
 WorkFn g_work = nullptr;
@@ -31,7 +36,7 @@ DWORD WINAPI work_thread(LPVOID) {
     for (;;) g_work(100);
 }
 
-int child(bool free_mode) {
+int child(bool free_mode, bool auth_job_mode) {
     std::string path = SVKT_TEST_PLUGIN;
     for (char& c : path)
         if (c == '/') c = '\\';  // LoadLibrary wants backslashes
@@ -41,10 +46,17 @@ int child(bool free_mode) {
     g_work = reinterpret_cast<WorkFn>(reinterpret_cast<void*>(GetProcAddress(g_plugin, "svkt_test_plugin_work")));
     auto shutdown =
         reinterpret_cast<ShutdownFn>(reinterpret_cast<void*>(GetProcAddress(g_plugin, "svkt_test_plugin_shutdown")));
-    if (!init || !g_work || !shutdown || init() <= 0) return 4;
+    auto auth_job =
+        reinterpret_cast<AuthJobFn>(reinterpret_cast<void*>(GetProcAddress(g_plugin, "svkt_test_plugin_auth_job")));
+    const int port = init ? init() : 0;
+    if (!init || !g_work || !shutdown || !auth_job || port <= 0) return 4;
+    if (auth_job_mode) {
+        if (auth_job(port, free_mode ? "short" : "slow") != 1) return 7;
+        Sleep(100);  // the worker took the job
+    }
     if (free_mode) {
         g_work(10000);
-        shutdown();
+        shutdown();                            // (waits for a callback in progress, up to 3 s)
         if (!FreeLibrary(g_plugin)) return 6;  // DLL_PROCESS_DETACH: static Fibers / Zone destroyed now
         g_plugin = nullptr;
         Sleep(50);
@@ -107,7 +119,8 @@ int run_child(const char* self, const char* mode) {
     std::printf("%s: process exit with the library in a DLL took %.0f ms\n", mode, ms);
     // Without waiting for terminated threads this is a few hundred ms at most (the server's bounded joins alone
     // used to add 1.2 s).
-    if (std::strcmp(mode, "exit") == 0 && ms > 1000.0) {
+    // "exitjob": the callback is inside a 5 s sleep when the process exits; ExitProcess ends that thread too.
+    if ((std::strcmp(mode, "exit") == 0 || std::strcmp(mode, "exitjob") == 0) && ms > 1000.0) {
         std::printf("FAIL: exit took longer than 1000 ms\n");
         return 1;
     }
@@ -117,8 +130,11 @@ int run_child(const char* self, const char* mode) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc > 2 && std::strcmp(argv[1], "child") == 0) return child(std::strcmp(argv[2], "free") == 0);
+    if (argc > 2 && std::strcmp(argv[1], "child") == 0)
+        return child(std::strncmp(argv[2], "free", 4) == 0, std::strstr(argv[2], "job") != nullptr);
     int rc = run_child(argv[0], "exit");
     if (run_child(argv[0], "free") != 0) rc = 1;
+    if (run_child(argv[0], "exitjob") != 0) rc = 1;
+    if (run_child(argv[0], "freejob") != 0) rc = 1;
     return rc;
 }
