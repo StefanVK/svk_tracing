@@ -1359,7 +1359,8 @@ TEST(Viewer, SettingsFilePathIsInTheConfigurationDirectoryAsBefore) {
     }
     EXPECT_EQ(default_prefs_path().parent_path().string(), config_directory());
     {
-        svkt::test::EnvOverride none("HOME", "");
+        // (XDG_CONFIG_HOME too: GitHub's Ubuntu runners set it, and it is looked at before HOME.)
+        svkt::test::EnvOverride xdg("XDG_CONFIG_HOME", ""), none("HOME", "");
         EXPECT_TRUE(default_prefs_path().empty());
     }
 #endif
