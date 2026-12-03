@@ -93,6 +93,8 @@ struct Options {
     bool settings_file = true;  // --no-settings: neither read nor write the settings file
     double wait_s = -1;         // screenshot: extra seconds to render before capturing (default 3 with live sources)
     bool frame_stats = false;   // screenshot: print frame / ingest / eviction times during the --wait loop
+    svkt::reader::AuthOptions auth;  // --auth-user, --auth-key
+    bool auth_prompt = false;        // screenshot: --auth-prompt (automated runs show no prompt otherwise)
 };
 
 void usage() {
@@ -105,6 +107,11 @@ void usage() {
         "                            ssh://[USER@]HOST[:PORT] (PORT: the producer's port there)\n"
         "  --remote-host [USER@]HOST list that machine's producers over ssh in the Sources panel\n"
         "                            (repeatable; remembered like a host added there)\n"
+        "  --auth-user NAME          user name for producers that require a password (else $SVKT_AUTH_USER)\n"
+        "  --auth-key FILE           private key file for producers that require a key (else $SVKT_AUTH_KEY,\n"
+        "                            else the settings' key file, else the default key file)\n"
+        "                            These, $SVKT_AUTH_PASSWORD and $SVKT_AUTH_TOKEN go to the --connect endpoints\n"
+        "                            only; any other producer that requires authentication asks for it\n"
         "  --synth N                 generate N synthetic zones in memory\n"
         "  --demo                    endless realtime synthetic data (exercises follow-live / open zones)\n"
         "     --streams/--threads/--fibers N   synthetic data for --synth, --demo and --selftest: processes,\n"
@@ -158,6 +165,8 @@ void usage() {
         "     --problem N            go to the next warning or error N times (E; negative: previous, Shift+E),\n"
         "                            from the start (end) of the view or the --focus zone\n"
         "     --errors-only          --problem goes to errors only\n"
+        "     --auth-prompt          ask for credentials when a --connect producer requires them, as the\n"
+        "                            interactive viewer does (a screenshot run otherwise shows the error only)\n"
         "  --max-depth N             show at most N depth rows per track (0 = all)\n"
         "  --time-axis seconds|local|utc  time ruler: seconds from the origin (default) or wall clock\n"
         "  --no-settings             neither read nor write the settings file (View menu and View > Settings,\n"
@@ -204,7 +213,12 @@ bool parse_args(int argc, char** argv, Options& o) {
             return true;
         };
         uint64_t u = 0;
-        if (a == "--help" || a == "-h") {
+        if (const int r = parse_auth_arg(argc, argv, i, o.auth); r != 0) {
+            if (r < 0) {
+                std::fprintf(stderr, "missing value for %s\n", a.c_str());
+                return false;
+            }
+        } else if (a == "--help" || a == "-h") {
             usage();
             std::exit(0);
         } else if (a == "--version") {
@@ -255,6 +269,7 @@ bool parse_args(int argc, char** argv, Options& o) {
                 return false;
             }
         } else if (a == "--no-settings") o.settings_file = false;
+        else if (a == "--auth-prompt") o.auth_prompt = true;
         else if (a == "--no-discovery") o.discovery = false;
         else if (a == "--no-multicast") o.multicast = false;
         else if (a == "--zones") {
@@ -1020,6 +1035,8 @@ int main(int argc, char** argv) {
         ao.multicast = o.multicast;
         ao.ingest_budget_ms = o.ingest_budget_ms;
         ao.memory_budget_bytes = o.memory_budget_bytes;
+        ao.command_line_auth = o.auth;
+        ao.auth_prompt = !automated || o.auth_prompt;
         App app(ao);
         g_app = &app;
         TimelineSettings& ts = app.timeline().settings;
@@ -1048,7 +1065,7 @@ int main(int argc, char** argv) {
         glfwSetWindowContentScaleCallback(window, scale_callback);
         for (const auto& f : o.open) app.open_file(f);
         for (const auto& h : o.remote_hosts) app.add_remote_host(h);
-        for (const auto& c : o.connect) app.connect(c);
+        for (const auto& c : o.connect) app.connect(c, /*command_line=*/true);
         if (o.synth) {
             SynthOptions so;
             so.zones = o.synth;

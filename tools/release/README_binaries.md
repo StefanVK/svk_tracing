@@ -52,4 +52,5 @@ application: the C++ library is built from source (CMake), the Python client is
 ## Licence
 
 SVKT is under the MIT licence (`LICENSE`). The viewer contains Dear ImGui (MIT), GLFW (zlib) and
-the Roboto font (Apache 2.0); their notices are in `THIRD_PARTY_NOTICES.md`.
+the Roboto font (Apache 2.0); the viewer and `svkt` both contain Monocypher (BSD 2-Clause), used
+for the optional authentication. Their notices are in `THIRD_PARTY_NOTICES.md`.

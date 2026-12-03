@@ -221,6 +221,39 @@ public:
     void bye() {
         simple(P::Msg::Bye, [] {});
     }
+    // AuthRequest: the nonce (32 bytes) and the method ids; raw (not empty) replaces that payload as it is.
+    void auth_request(const uint8_t* nonce, const std::vector<uint8_t>& methods, const std::vector<uint8_t>& raw = {}) {
+        simple(P::Msg::AuthRequest, [&] {
+            if (!raw.empty()) {
+                w.bytes(raw.data(), raw.size());
+                return;
+            }
+            w.bytes(nonce, P::kAuthNonceSize);
+            w.u8(static_cast<uint8_t>(methods.size()));
+            w.bytes(methods.data(), methods.size());
+        });
+    }
+    void auth_password(std::string_view user, std::string_view password) {
+        simple(P::Msg::AuthResponse, [&] {
+            w.u8(static_cast<uint8_t>(P::AuthMethod::Password));
+            w.str(user);
+            w.str(password);
+        });
+    }
+    void auth_token(std::string_view token) {
+        simple(P::Msg::AuthResponse, [&] {
+            w.u8(static_cast<uint8_t>(P::AuthMethod::Token));
+            w.str(token);
+        });
+    }
+    void auth_key(const uint8_t* public_key, const uint8_t* consumer_nonce, const uint8_t* signature) {
+        simple(P::Msg::AuthResponse, [&] {
+            w.u8(static_cast<uint8_t>(P::AuthMethod::Ed25519));
+            w.bytes(public_key, P::kAuthPublicKeySize);
+            w.bytes(consumer_nonce, P::kAuthNonceSize);
+            w.bytes(signature, P::kAuthSignatureSize);
+        });
+    }
     void unknown_message(uint8_t type, std::vector<uint8_t> payload) {
         size_t t = w.begin_message(static_cast<P::Msg>(type));
         w.bytes(payload.data(), payload.size());

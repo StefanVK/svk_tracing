@@ -10,7 +10,7 @@ Contents: [What SVKT does](#what-svkt-does) · [Prebuilt viewer and CLI](#prebui
 [Build](#build) ·
 [Using SVKT in your project](#using-svkt-in-your-project) ·
 [Instrument a C++ application](#instrument-a-c-application) · [Python](#python) ·
-[Viewer](#viewer) · [Remote access](#remote-access) ·
+[Viewer](#viewer) · [Remote access](#remote-access) ([authentication](#authentication-optional)) ·
 [Capture, inspect, convert (CLI)](#capture-inspect-convert-cli) ·
 [Recording contract](#recording-contract) · [Status and stability](#status-and-stability) ·
 [Platforms and toolchains](#platforms-and-toolchains) · [Platform notes](#platform-notes) ·
@@ -87,7 +87,9 @@ released: [CONTRIBUTING.md](../CONTRIBUTING.md#releasing).
 
 Requirements: CMake ≥ 3.21, a C++20 compiler (what is tested: [Platforms and
 toolchains](#platforms-and-toolchains)), Python ≥ 3.8 for the integration tests and the Python
-client. Third-party code (GoogleTest, Dear ImGui, GLFW) is fetched by CMake at pinned versions.
+client. Third-party code (GoogleTest, Dear ImGui, GLFW) is fetched by CMake at pinned versions;
+Monocypher (Ed25519 for the optional key authentication) is part of the source tree
+(`third_party/monocypher`), so an embedded build downloads nothing.
 
 ```bash
 # Windows (Visual Studio 2026; needs CMake 4.x. For VS 2022: -G "Visual Studio 17 2022")
@@ -204,7 +206,8 @@ The producer listens on `127.0.0.1:47474` by default (the next 15 ports are trie
 taken): only this machine can connect; `cfg.bind_address` changes that ([Remote
 access](#remote-access)). Every field with its default and meaning is in `svkt::Config` in
 [include/svkt/svkt.hpp](../include/svkt/svkt.hpp); the memory is set with `cfg.tiers`
-([Tiers](#tiers)).
+([Tiers](#tiers)). `cfg.auth` makes consumers authenticate with a password, a token or an
+Ed25519 key ([Authentication](#authentication-optional)).
 
 ### Zones
 
@@ -530,9 +533,10 @@ For C code linked against the static library: [include/svkt/svkt_c.h](../include
 locations once at startup, not lazily from several threads. The caller sets `struct_size` in
 `svkt_config` (`svkt_config_init()` does) and in `svkt_stats` before `svkt_get_stats()`, so a
 binding built against an older header keeps working; `svkt_c_api_version()` returns the C API
-version of the library actually loaded (`SVKT_C_API_VERSION` is the header's, now 4). A
-`svkt_config` filled by hand is zeroed first (its last field, `reserved0`, must be 0);
-`svkt_init()` fails for a `struct_size` that does not reach `process_name`, 0 included.
+version of the library actually loaded (`SVKT_C_API_VERSION` is the header's, now 5). A
+`svkt_config` filled by hand is zeroed first (`reserved0` and `reserved1` must be 0);
+`svkt_init()` fails for a `struct_size` that does not reach `process_name`, 0 included. The
+`auth_*` fields (C API 5) configure [authentication](#authentication-optional).
 
 ## Python
 
@@ -554,7 +558,8 @@ svkt.save("run.svkt"); svkt.export_chrome_json("run.json")
 ```
 
 Python and C++ processes appear side by side on the same timeline (same clock domain on
-one host). Details: [python/README.md](../python/README.md).
+one host). Details: [python/README.md](../python/README.md). The `auth_*` options of `init()`
+configure [authentication](#authentication-optional).
 
 ## Viewer
 
@@ -644,13 +649,39 @@ svkt_viewer --demo               # realtime synthetic data, no producer needed
   `~/.config/svkt/viewer.ini` when it is not set); `--no-settings` starts from the defaults
   without touching it. A memory budget typed there applies on Enter or when the field loses
   focus, not while it is being typed.
+* A producer that requires authentication ([Authentication](#authentication-optional)) makes the
+  viewer ask: a window "Authentication: <endpoint>" (with the process name and pid when the
+  producer is listed) shows the fields of the methods the producer accepts (user and password,
+  token, key file) and why it asks; Enter connects, Escape cancels. What you enter is kept in
+  memory for that address until the viewer exits, and Reconnect reuses it; a password or token
+  goes again without asking only to the process you entered it for (the one the window showed)
+  or that accepted it, as far as the discovery list shows (when another process, or none, is
+  listed there, the window asks again, prefilled). For an address without a listed process, or
+  with two (a restarted producer's old entry until it expires), it goes again without asking
+  only after the producer accepted it. A key
+  file that cannot be used (moved, mistyped) is named in red in the window. Nothing you enter is
+  written to disk, except a key file that worked, which becomes the setting *key file (authentication)* in
+  *View > Settings*. After *Cancel*, right-click the session's status line in the Sources panel
+  and choose *Credentials...* to try again. Hovering the state of an accepted session shows
+  "authenticated (<method>)". For a producer reached directly over the network (not
+  `localhost`, `127.x` or `ssh://`) the window has a checkbox "Send over an unencrypted network
+  connection": without it a password or token is not sent there. `--auth-user NAME`,
+  `--auth-key FILE` and the variables `SVKT_AUTH_USER`, `SVKT_AUTH_PASSWORD`, `SVKT_AUTH_TOKEN`,
+  `SVKT_AUTH_KEY` are sent only to the producers named with `--connect`; for any other producer
+  they only fill in the window, and nothing is sent until you confirm. Every producer gets the
+  key file of the settings and the default key file (below) without asking. `--selftest` and
+  `--screenshot` runs never ask (`--auth-prompt` makes a screenshot run ask as the interactive
+  viewer does).
 
 ## Remote access
 
-The stream has no authentication and no encryption: whoever can connect to a producer's port
-reads the whole retained trace and takes one of its consumer slots. So by default a producer listens
-on `127.0.0.1` only and makes itself known only on its own machine (a registry file, multicast on
-loopback); nothing is reachable or announced on the network unless the application asks for it.
+The stream has no encryption and, unless the application turns on
+[authentication](#authentication-optional), no authentication: whoever can connect to a producer's
+port reads the whole retained trace and takes one of its consumer slots. So by default a producer
+listens on `127.0.0.1` only and makes itself known only on its own machine (a registry file,
+multicast on loopback); nothing is reachable or announced on the network unless the application
+asks for it. `127.0.0.1` is not private on a machine with other users, nor on a consumer machine
+while a tunnel (below) is open: authentication is the hurdle for those.
 
 The way to a process on another machine is an SSH tunnel to its loopback port. SSH then does the
 authentication (your keys) and the encryption, and the producer keeps its defaults. The viewer
@@ -718,6 +749,193 @@ connect to that address. An empty `bind_address` is refused like any address tha
 bound (the producer records without a server and says so on stderr): every interface is
 `"0.0.0.0"`.
 
+### Authentication (optional)
+
+A producer can require consumers to authenticate before it shows them anything. It is off by
+default; every method the application sets is accepted, and a consumer needs one of them:
+
+* **password**: one fixed user name and password, or a check function of the application's own;
+* **token**: one fixed token, or a check function;
+* **key**: OpenSSH `ssh-ed25519` public keys; the consumer proves that it holds one of the private
+  keys by signing a fresh challenge, so nothing reusable goes over the wire.
+
+A consumer without a valid credential gets the producer's stream header and the list of accepted
+methods, nothing else: no process name, pid or host, no history, no live data, no save. It costs
+the producer no history snapshot, takes no consumer slot and replaces nobody.
+
+What it is not:
+
+* **Not encryption.** After the login the trace travels in clear, and so do a password and a
+  token. Through an SSH tunnel ssh encrypts both; directly over the network anybody who can read
+  the traffic gets them. The viewer and the CLI therefore send a password or token only to a
+  loopback address or through `ssh://`, unless you allow it for that connection (viewer
+  checkbox, `svkt capture --auth-allow-cleartext`). Use the key method or a tunnel on a network.
+* **The producer does not prove who it is.** A local user who plants a registry file, takes a
+  port of the default range before the real producer, or spoofs a multicast announcement (all
+  possible without authentication too, [SECURITY.md](../SECURITY.md)) and gets you to connect
+  to it obtains the password or token you type for it, or, with the key method, can pass the
+  challenge on to the real producer and get one session there. Therefore credentials from the
+  command line or the environment go only to endpoints named on the command line; a producer
+  picked from the list makes the viewer ask, showing endpoint, process and pid; and a key is
+  preferred whenever the producer accepts one. Do not check directory passwords (LDAP, operating
+  system accounts) in a callback unless every consumer connects through an SSH tunnel to a
+  producer it trusts.
+* **Not a guarantee of access.** Somebody on the producer's machine who opens connections in a
+  loop, or who sends a wrong password every second, can keep others from *logging in* for that
+  long (not from streaming once they are in).
+
+C++ (the fields of `svkt::AuthConfig` in [svkt.hpp](../include/svkt/svkt.hpp)):
+
+```cpp
+svkt::Config cfg;
+cfg.auth.token = token_from_secret_store();          // token method, one fixed token
+cfg.auth.required = true;                            // no server at all if the token came out empty
+svkt::init(cfg);
+```
+
+The other fields; methods combine freely, but each method takes either its fixed value or its
+check, not both:
+
+```cpp
+cfg.auth.username = "viewer";                          // password method: a fixed pair
+cfg.auth.password = password_from_secret_store();
+cfg.auth.password_check = [](std::string_view user, std::string_view password) {   // or a check
+    return accounts.check(user, password);
+};
+cfg.auth.token_check = [](std::string_view token) { return tokens.valid(token); };  // or cfg.auth.token
+cfg.auth.allowed_keys = {"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... alice@desk"};      // key method
+cfg.auth.allowed_keys_file = "/home/app/.ssh/authorized_keys";                     // and / or a file
+```
+
+C (C API 5):
+
+```c
+static int check_password(void* user_data, const char* user, const char* password) {
+    return accounts_check((struct accounts*)user_data, user, password);   /* non-zero: allowed */
+}
+svkt_config cfg; svkt_config_init(&cfg);
+cfg.auth_token = token;                     /* copied by svkt_init */
+cfg.auth_required = 1;
+cfg.auth_password_fn = check_password;      /* or auth_username + auth_password */
+cfg.auth_user_data = &accounts;             /* must stay valid for the life of the process */
+cfg.auth_allowed_keys = "ssh-ed25519 AAAA... alice@desk\nssh-ed25519 AAAA... bob@lab";
+svkt_init(&cfg);
+```
+
+Python:
+
+```python
+svkt.init("inspection", auth_token=os.environ["SVKT_TOKEN"], auth_required=True)
+svkt.init("inspection", auth_username="viewer", auth_password=pw)        # or auth_password_check=fn
+svkt.init("inspection", auth_allowed_keys_file="/home/app/.ssh/authorized_keys")
+```
+
+Rules for the configuration:
+
+* Set `required` (`auth_required`) whenever a credential comes from a file, the environment or a
+  configuration list: then an empty value starts no server instead of silently turning
+  authentication off.
+* A configuration error never opens an unauthenticated port. C++ and C: `init()` still returns
+  true and records, but no server is started, and stderr says `svkt: streaming server not
+  started: auth: <reason>` (the reason never contains a credential). Python: `init()` raises
+  `ValueError` / `TypeError`. Errors: `required` with no method; a check function together with
+  the fixed value of its method; only one of user name and password; a fixed user name, password
+  or token longer than 256, 1024 or 4096 bytes, not valid UTF-8 or containing U+0000; an
+  `allowed_keys` entry that is not exactly a usable `ssh-ed25519 <base64> [comment]` line; no
+  random source from the operating system (Python: `RuntimeError`). In C and Python also an empty string where a
+  credential or path was given, and key text without a key line.
+* The library keeps only SHA-512 digests of a fixed user name, password and token (C++: its
+  copies of the strings are wiped before `init()` returns). Like the other server settings, the configuration of the
+  first successful `init()` stays for the life of the process.
+* The keys file is read at each key attempt whose key is not one of the configured keys, so keys can be added or removed while the
+  application runs. A missing file is not an error (nobody gets in with a key until it exists).
+  Only **unrestricted** `ssh-ed25519` lines count: a line with options (`restrict`, `from=`,
+  `command=`, `cert-authority`, ...) is skipped as a whole, because sshd would restrict that key
+  and SVKT cannot. So `allowed_keys_file = "/home/app/.ssh/authorized_keys"` means "every
+  unrestricted `ssh-ed25519` key in that file", a convenient choice when viewers come through an
+  SSH tunnel to that account anyway. The file and its directory must be writable only by the
+  application's user (not checked). Other key types are skipped; the file may have at most 64 KiB.
+* Check functions (`password_check`, `token_check`, the C callbacks, Python callables):
+  * run on the library thread `svkt-auth`, one call at a time, never on an application thread
+    or on the streaming thread; they may block (a database lookup): connected consumers keep
+    streaming, only other logins wait; one that never returns blocks every later login;
+  * are called for every attempt of **any peer that reaches the port**: up to 5 failed
+    attempts at once per method, then one per second. Do not check accounts that lock after
+    failed attempts (anybody who knows a user name could lock it);
+  * return true (non-zero) to allow; an exception counts as "no"; empty passwords and tokens
+    never reach them, an empty user name can; the strings are valid during the call only;
+  * must not call `init()` / `shutdown()` (recording trace events is fine). After a `shutdown()`
+    that waited its 3 s for a hung check, that check may still be running. A check function in
+    a DLL that is unloaded while the library lives is not allowed.
+* `Stats::auth_failures` (`svkt_stats.auth_failures`, Python `stats()["auth_failures"]`)
+  counts the connections refused with a wrong credential since the first `init()`: something
+  to alarm on.
+* Limits: 5 failed attempts at once per method, then one per second (correct attempts and keys
+  that are not in the allowed set cost nothing); a consumer has 10 s from connecting to log
+  in; at most 8 consumers can be logging in at once (a newcomer closes the one that got least
+  far), at most 2 from one address when the producer listens on the network. Consumers that
+  are logging in never get *Busy* and never replace a consumer.
+
+On the consumer side, the viewer and `svkt capture` take credentials from:
+
+| | viewer | `svkt capture` |
+|---|---|---|
+| user name | `--auth-user NAME`, `SVKT_AUTH_USER`, the window | `--auth-user NAME`, `SVKT_AUTH_USER` |
+| password | `SVKT_AUTH_PASSWORD`, the window | `--auth-password-stdin`, `SVKT_AUTH_PASSWORD` |
+| token | `SVKT_AUTH_TOKEN`, the window | `--auth-token-stdin`, `SVKT_AUTH_TOKEN` |
+| key file | `--auth-key FILE`, `SVKT_AUTH_KEY`, the window, *View > Settings*, then the default key file | `--auth-key FILE`, `SVKT_AUTH_KEY`, then the default key file |
+
+No option takes a password or token itself (command lines show in the process list). The
+command line and the environment go to every endpoint of `svkt capture` and to the viewer's
+`--connect` endpoints only ([Sources and settings](#sources-and-settings)). When the producer
+accepts several methods the key is tried first, then the token, then the password; a refused one
+leads to one new connection per remaining method (`svkt capture --auth-method
+password|token|key` uses only that one).
+
+The default key file is `id_ed25519` in SVKT's configuration directory, next to the viewer's
+settings: `%APPDATA%\svkt\id_ed25519` (Windows), `$XDG_CONFIG_HOME/svkt/id_ed25519` or
+`~/.config/svkt/id_ed25519` (Linux). If it is missing or cannot be used it is skipped. Your ssh
+key `~/.ssh/id_ed25519` is used only when you name it (`--auth-key`, `SVKT_AUTH_KEY`, the
+settings): as a default it would be shown to, and sign challenges for, any producer that asks,
+a fake one included. Key files must be OpenSSH Ed25519 keys **without a passphrase**; ssh-agent
+is not used. Create one with `ssh-keygen`, which comes with OpenSSH (also with Windows):
+
+```bash
+mkdir -p ~/.config/svkt && ssh-keygen -t ed25519 -N "" -C "svkt viewer" -f ~/.config/svkt/id_ed25519
+```
+
+```bat
+rem Windows, cmd.exe
+mkdir "%APPDATA%\svkt" & ssh-keygen -t ed25519 -N "" -C "svkt viewer" -f "%APPDATA%\svkt\id_ed25519"
+```
+
+(Without `-N ""`, press Enter twice at the passphrase question.) Then add the line of
+`id_ed25519.pub` to the producer's `allowed_keys` or keys file. A key file that cannot be used
+is reported with the reason: protected by a passphrase (with the `ssh-keygen` command for a new
+key at the default path above, never over another file you named; ssh-keygen asks before it
+overwrites a file), not an Ed25519 key, not an OpenSSH
+private key, not a regular file of at most 16 KiB, does not exist.
+
+Examples:
+
+```bash
+SVKT_AUTH_TOKEN=... svkt capture 127.0.0.1:47474 -o run.svkt
+cat ~/.svkt-token | svkt capture ssh://user@machine:47474 -o run.svkt --auth-token-stdin
+svkt_viewer --connect ssh://user@machine:47474 --auth-key ~/.ssh/id_ed25519_svkt
+```
+
+When a capture fails it says why (`no data (authentication failed (token))`, or which options
+and variables to set when it had no credential) and exits 1 without touching an existing output
+file. To try it out, the example programs take `--auth-token T`, `--auth-password USER:PASS`
+and `--auth-keys FILE` (the C++ examples that use `examples/example_common.hpp`, such as
+`svkt_example_cv_pipeline` and `svkt_example_commands`, and `python/examples/asyncio_example.py`
+and `wsgi_server.py`; `svkt_example_multi_process` passes them on to the processes it starts); a password or token on a command line is for demos only.
+
+Versions: authentication is protocol minor revision 4. A consumer from before it (SVKT 0.1.x)
+connecting to a producer that requires authentication gets `producer error: authentication
+required (...): this consumer is too old to authenticate ...` and no data. New consumers work
+with old producers as before.
+
 ## Capture, inspect, convert (CLI)
 
 ```bash
@@ -738,7 +956,11 @@ queued is written and the file is closed complete; a second stop request skips t
 the new file is complete (a symlink or device is written in place). `discover`
 also takes `--no-multicast` (local registry only, for hosts where multicast is blocked),
 `--registry-dir DIR` and `--ssh user@machine` (the producers of another machine; `capture` takes
-`ssh://` addresses: see [Remote access](#remote-access)). `gen` further accepts `--threads`, `--fibers`, `--seed`, `--same-domain`
+`ssh://` addresses: see [Remote access](#remote-access)). For producers that require
+authentication `capture` takes `--auth-user NAME`, `--auth-password-stdin`,
+`--auth-token-stdin`, `--auth-key FILE`, `--auth-method password|token|key` and
+`--auth-allow-cleartext`, and the `SVKT_AUTH_*` variables ([Authentication](#authentication-optional));
+a producer that refuses it, or is busy, leaves an existing output file untouched. `gen` further accepts `--threads`, `--fibers`, `--seed`, `--same-domain`
 and `--quiet`; `svkt` without arguments prints the full usage. Text that a producer supplies
 (process and host names, track, zone and counter names, message text, SystemInfo, error text) is
 printed to the terminal with control characters replaced: tab, CR and LF by a space, other C0
@@ -892,6 +1114,13 @@ Only what is listed as tested has been built and run; nothing else is claimed.
 * One tracer per module that links `svkt` (Plugins under [Platform notes](#platform-notes)).
 * A producer serves `max_consumers` consumers at once (default 4, up to 64; one more gets
   *Busy*), e.g. two viewers and `svkt capture` on the same process.
+* Authentication ([Authentication](#authentication-optional)): no encryption (password and token
+  travel in clear unless tunnelled), the producer does not prove its identity, logins (not
+  streams) can be blocked by a local peer, key files must have no passphrase and ssh-agent is not
+  used, the signature is not bound to the producer's port (a relay on the same machine is not
+  prevented), there is no `svkt keygen` (use `ssh-keygen`), and the producer list does not show
+  which producers require authentication. Consumers of SVKT 0.1.x cannot connect to a producer
+  that requires it.
 * History on connect copies all retained data (up to the pool size) on the producer's
   server thread before sending it, once per connecting consumer (consumers that connect at
   the same moment hold their copies at the same time); saves also copy it to the heap first.

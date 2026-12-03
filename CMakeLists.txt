@@ -82,6 +82,10 @@ macro(svkt_add_component dir)
   endif()
 endmacro()
 
+# Vendored Monocypher (Ed25519 / SHA-512 for the optional consumer authentication): an OBJECT library whose objects
+# both libraries put into their archives. Always added, also under SVKT_ONLY: svkt and svkt_reader both need it.
+add_subdirectory(third_party/monocypher)
+
 svkt_add_component(src/client)      # target svkt (alias svkt::svkt)
 svkt_add_component(src/reader)      # target svkt_reader (alias svkt::reader)
 

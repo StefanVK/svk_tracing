@@ -1,20 +1,21 @@
 # Third-party notices
 
-SVKT itself is under the MIT licence ([LICENSE](LICENSE)). The repository contains no third-party
-source code. CMake fetches the components below at configure time, at the versions and hashes
-pinned in [CMakeLists.txt](CMakeLists.txt) and [viewer/CMakeLists.txt](viewer/CMakeLists.txt).
-This file lists them with their licences, for anyone who distributes binaries built from this
-repository.
+SVKT itself is under the MIT licence ([LICENSE](LICENSE)). The only third-party source code in
+the repository is Monocypher, vendored unmodified in [third_party/monocypher](third_party/monocypher)
+(its README lists the version, origin and hashes). CMake fetches the other components below at
+configure time, at the versions and hashes pinned in [CMakeLists.txt](CMakeLists.txt) and
+[viewer/CMakeLists.txt](viewer/CMakeLists.txt). This file lists them with their licences, for
+anyone who distributes binaries built from this repository.
 
 ## Which binary contains what
 
 | Binary | Third-party code in it |
 |---|---|
-| `svkt` library (`svkt::svkt`, linked into your application) | none |
-| `svkt_reader` library (`svkt::reader`) | none |
-| `svkt` CLI | none |
-| `svkt_viewer` | Dear ImGui (with the parts listed under it below), GLFW, Roboto Medium font |
-| test executables | GoogleTest (plus, for `svkt_viewer_tests`, Dear ImGui and Roboto as in the viewer) |
+| `svkt` library (`svkt::svkt`, linked into your application) | Monocypher |
+| `svkt_reader` library (`svkt::reader`) | Monocypher |
+| `svkt` CLI | Monocypher (through `svkt_reader`) |
+| `svkt_viewer` | Dear ImGui (with the parts listed under it below), GLFW, Roboto Medium font, Monocypher (through `svkt_reader`) |
+| test executables | GoogleTest (plus, for `svkt_viewer_tests`, Dear ImGui and Roboto as in the viewer), Monocypher (through the libraries) |
 | Python package `svkt` | none |
 | Release archives and the PyPI package `svkt-viewer` (prebuilt `svkt_viewer` and `svkt`) | as `svkt_viewer` and the CLI; this file and [LICENSE](LICENSE) are included |
 
@@ -35,6 +36,52 @@ terms), on Linux the parts of libstdc++ that gcc-toolset links statically on top
 | GLFW | 3.4 | https://github.com/glfw/glfw | zlib/libpng | `svkt_viewer` |
 | Roboto Medium (font) | 2.001152 (2014), as shipped with Dear ImGui 1.91.5 | `misc/fonts` in the Dear ImGui 1.91.5 archive | Apache-2.0 | `svkt_viewer` |
 | GoogleTest (gtest, gtest_main) | 1.18.0 | https://github.com/google/googletest | BSD-3-Clause | tests only |
+| Monocypher (`monocypher.c/.h`, `monocypher-ed25519.c/.h`) | 4.0.2 | https://monocypher.org, vendored in `third_party/monocypher` | BSD-2-Clause (dual-licensed BSD-2-Clause or CC0-1.0; used under BSD-2-Clause) | `svkt`, `svkt_reader`, the CLI, `svkt_viewer`, the release archives |
+
+## Monocypher
+
+Version 4.0.2, from https://monocypher.org (release archive `download/monocypher-4.0.2.tar.gz`),
+vendored unmodified in `third_party/monocypher`: `src/monocypher.c`, `src/monocypher.h`,
+`src/optional/monocypher-ed25519.c` and `src/optional/monocypher-ed25519.h`. Both libraries compile
+them (as C++, in the namespace `svkt_mc`) for the optional consumer authentication: Ed25519
+signatures with SHA-512, SHA-512 digests and constant-time comparison. Monocypher is dual-licensed
+(BSD-2-Clause or CC0-1.0, see `third_party/monocypher/LICENCE.md`); SVKT uses it under the
+BSD-2-Clause licence below.
+
+Audit note: Cure53 audited Monocypher 3.1 (June 2020). The EdDSA signature verification was
+rewritten in Monocypher 4.0 (cofactored verification), so the verification code SVKT uses is not
+the audited code.
+
+```
+Copyright (c) 2017-2023, Loup Vaillant
+Copyright (c) 2017-2019, Michael Savage
+Copyright (c) 2017-2023, Fabio Scotoni
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the
+   distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
 
 ## Dear ImGui
 

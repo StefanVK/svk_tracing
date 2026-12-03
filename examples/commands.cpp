@@ -6,6 +6,7 @@
 // are in flight.
 //
 //   svkt_example_commands [--seconds N] [--port P] [--bind ADDR] [--save FILE] [--no-discovery] [--no-server]
+//                         [--auth-token T] [--auth-password USER:PASS] [--auth-keys FILE]
 #include <svkt/coro.hpp>  // svkt::FiberScope
 #include <svkt/svkt.hpp>
 

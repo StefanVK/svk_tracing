@@ -1,11 +1,15 @@
 // Robustness of the reader against adversarial / unusual input (review round 2): algorithmic complexity of the
 // out-of-order paths, memory amplification, saturating time arithmetic and duplicate detection rules.
 #include "builder.hpp"
+#include "key_files.hpp"
 #include "temp_path.hpp"
 #include "../client/perf_gate.hpp"  // svkt_test::kUnoptimized, kSanitized
 
 #include <gtest/gtest.h>
+#include <svkt/auth.hpp>
+#include <svkt/reader/auth.hpp>
 #include <svkt/reader/clock.hpp>
+#include <svkt/reader/decoder.hpp>
 #include <svkt/reader/export.hpp>
 #include <svkt/reader/model.hpp>
 #include <svkt/reader/series.hpp>
@@ -1138,5 +1142,134 @@ TEST(Hardening, ZoneLaneMergeWithTheIndexedDuplicateLookupEqualsTheBruteForceRul
         EXPECT_EQ(dups.size(), ref_dups);
         EXPECT_EQ(conflicts, ref_conflicts);
         EXPECT_EQ(lane_zones(lane), expect);
+    }
+}
+
+// Authentication input from the network or from files (PROTOCOL 3.3): random and truncated AuthRequest /
+// AuthResponse messages, random authorized_keys text, base64 and private key files never crash the decoder or the
+// parsers, and never make a parser accept what it must not.
+TEST(Hardening, AuthMessagesKeyTextBase64AndPrivateKeysFromRandomInputNeverCrash) {
+    std::mt19937_64 rng(4711);
+    const auto random_bytes = [&](size_t n) {
+        std::vector<uint8_t> v(n);
+        for (uint8_t& b : v) b = uint8_t(rng());
+        return v;
+    };
+    struct Count : DecodeHandler {
+        int requests = 0, responses = 0, malformed = 0;
+        void on_auth_request(const AuthRequestMsg& m) override {
+            ++requests;
+            EXPECT_EQ(m.offered & 1u, 0u);  // id 0 never sets a bit
+        }
+        void on_auth_response(const AuthResponseMsg&) override { ++responses; }
+        void on_malformed(uint8_t, const char*) override { ++malformed; }
+    } h;
+    const uint8_t types[] = {uint8_t(P::Msg::AuthRequest), uint8_t(P::Msg::AuthResponse)};
+    for (int i = 0; i < 20000; ++i) {
+        const std::vector<uint8_t> p = random_bytes(size_t(rng() % 200));
+        decode_message(types[i & 1], p.data(), p.size(), h);
+    }
+    EXPECT_GT(h.requests + h.responses, 0);
+    EXPECT_GT(h.malformed, 0);
+    // Valid messages cut at every length and mutated at random: no crash.
+    {
+        uint8_t n[32] = {}, k[32] = {}, s[64] = {};
+        Builder b;
+        b.auth_request(n, {1, 2, 3});
+        b.auth_password("user", "pass");
+        b.auth_token("token");
+        b.auth_key(k, n, s);
+        for (int i = 0; i < 3000; ++i) {
+            std::vector<uint8_t> v = b.out;
+            for (int m = 0; m < 4; ++m) v[rng() % v.size()] = uint8_t(rng());
+            v.resize(rng() % (v.size() + 1));
+            StreamDecoder d(false);
+            d.feed(v.data(), v.size(), h);
+        }
+    }
+    // authorized_keys text: random lines built from the grammar's pieces; every key returned is usable.
+    {
+        const svkt::auth::Key32 seed = svkt::test::test_seed();
+        svkt::auth::Key32 pk{};
+        svkt::auth::ed25519_public_key(seed, pk);
+        const std::string good = svkt::auth::format_public_key_line(pk, "c");
+        const std::string pieces[] = {good,
+                                      "ssh-ed25519 ",
+                                      "ssh-rsa AAAA",
+                                      "restrict ",
+                                      "command=\"x y\" ",
+                                      "#",
+                                      "\r",
+                                      "\n",
+                                      " ",
+                                      "\t",
+                                      "AAAA",
+                                      "=",
+                                      "ssh-ed25519-cert-v01@openssh.com ",
+                                      "\x01",
+                                      "\xff"};
+        size_t found = 0;
+        for (int i = 0; i < 3000; ++i) {
+            std::string text;
+            const int parts = int(rng() % 12);
+            for (int k = 0; k < parts; ++k) text += pieces[rng() % std::size(pieces)];
+            if (rng() % 4 == 0) {
+                const std::vector<uint8_t> r = random_bytes(size_t(rng() % 64));
+                text.append(reinterpret_cast<const char*>(r.data()), r.size());
+            }
+            std::vector<svkt::auth::Key32> keys;
+            svkt::auth::KeyFileCounts counts;
+            svkt::auth::parse_public_keys(text, keys, &counts);
+            for (const svkt::auth::Key32& key : keys) EXPECT_EQ(key, pk);  // the only key in any of the pieces
+            found += keys.size();
+        }
+        EXPECT_GT(found, 0u);
+    }
+    // base64: random text decodes or not, never crashes; what decodes encodes back to the same text (strict).
+    {
+        const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/= \n-_";
+        for (int i = 0; i < 20000; ++i) {
+            std::string s(size_t(rng() % 24), ' ');
+            for (char& c : s) c = alphabet[rng() % (sizeof(alphabet) - 1)];
+            std::vector<uint8_t> out;
+            if (svkt::auth::base64_decode(s, out)) EXPECT_EQ(svkt::auth::base64_encode(out.data(), out.size()), s);
+            else EXPECT_TRUE(out.empty());
+        }
+    }
+    // Private key files: random text, random base64 inside the armour, a valid key's binary mutated at random.
+    {
+        const svkt::auth::Key32 seed = svkt::test::test_seed();
+        const std::vector<uint8_t> valid = svkt::test::openssh_key_binary(seed);
+        KeyPair expect;
+        std::string err;
+        ASSERT_TRUE(parse_private_key(svkt::test::openssh_key_text(valid), "k", expect, &err)) << err;
+        for (int i = 0; i < 5000; ++i) {
+            std::string text;
+            switch (i % 3) {
+                case 0: {
+                    const std::vector<uint8_t> r = random_bytes(size_t(rng() % 300));
+                    text.assign(reinterpret_cast<const char*>(r.data()), r.size());
+                    break;
+                }
+                case 1: text = svkt::test::openssh_key_text(random_bytes(size_t(rng() % 300))); break;
+                default: {
+                    std::vector<uint8_t> v = valid;
+                    const int muts = 1 + int(rng() % 4);
+                    for (int m = 0; m < muts; ++m) v[rng() % v.size()] = uint8_t(rng());
+                    if (rng() % 3 == 0) v.resize(rng() % v.size());
+                    text = svkt::test::openssh_key_text(v);
+                    break;
+                }
+            }
+            KeyPair k;
+            err.clear();
+            if (parse_private_key(text, "k", k, &err)) {
+                // Only a change of what is not the key (the comment) may still load, and then it is the same key.
+                EXPECT_EQ(k.seed, expect.seed);
+                EXPECT_EQ(k.public_key, expect.public_key);
+            } else {
+                EXPECT_EQ(err.rfind("key file k ", 0), 0u) << err;
+            }
+        }
     }
 }

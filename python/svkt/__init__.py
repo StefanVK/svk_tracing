@@ -24,6 +24,7 @@ import atexit
 import os
 import time
 
+from . import _auth
 from . import _core
 from . import _proto as P
 from ._core import (  # noqa: F401 - public re-exports
@@ -59,9 +60,9 @@ def init(process_name=None, port=P.DEFAULT_PORT, **options):
     Options (keyword arguments, see :class:`svkt.Config`):
 
     * ``bind_address`` ("127.0.0.1": only consumers on this machine can connect; the
-      stream is neither authenticated nor encrypted, so "0.0.0.0" or an interface
-      address is an explicit choice; for a remote viewer prefer an SSH tunnel; "" is
-      refused: no server, a line on stderr),
+      stream is not encrypted and, unless ``auth_*`` is set, not authenticated, so
+      "0.0.0.0" or an interface address is an explicit choice; for a remote viewer
+      prefer an SSH tunnel; "" is refused: no server, a line on stderr),
       ``port`` (47474; 0 = ephemeral), ``port_range`` (16)
     * ``enable_server`` (True), ``enable_discovery`` (True: the local registry file),
       ``discovery_multicast`` (True: also announces by multicast, only on the
@@ -76,10 +77,30 @@ def init(process_name=None, port=P.DEFAULT_PORT, **options):
       ``allow_remote_save_from_network`` (False), ``save_directory`` (Windows %TEMP%/svkt;
       POSIX <TMPDIR or /tmp>/svkt-<euid>, private),
       ``save_max_files`` (50), ``save_max_bytes`` (2 GiB)
+    * Authentication of consumers (PROTOCOL 3.3; off unless a method is set; every
+      method that is set is offered and a consumer needs one of them; not
+      encryption: a password or token travels in clear unless tunnelled):
+      ``auth_username`` + ``auth_password`` (a fixed pair) or
+      ``auth_password_check`` (``callable(username, password) -> bool``);
+      ``auth_token`` (fixed) or ``auth_token_check`` (``callable(token) -> bool``);
+      ``auth_allowed_keys`` ("ssh-ed25519 AAAA... comment" lines, a single str is
+      one line; the consumer proves it holds the private key) and / or
+      ``auth_allowed_keys_file`` (an authorized_keys-style file, read at each
+      attempt; only its unrestricted ssh-ed25519 lines count);
+      ``auth_required`` (False; True: ValueError unless a method is set: use it
+      when a credential comes from a file or the environment). ``""`` for a
+      credential or path and a key list without a key line raise ValueError.
+      Callbacks run on the daemon thread ``svkt-auth``, one call at a time, for
+      every attempt of any peer that reaches the port (5 failed checks at once
+      per method, then 1 per second); an exception counts as "no"; they may
+      block (streaming is not affected, other logins wait) and must not call
+      init() / shutdown(). Do not check accounts that lock after failed attempts.
 
     Returns True if started, False if already active (also when called from a
     signal handler while this thread is inside init() or shutdown()). Raises
-    ValueError / TypeError on invalid options.
+    ValueError / TypeError on invalid options, RuntimeError("auth: no random
+    source yet") when authentication is set and the OS random source is not
+    ready (early boot).
     """
     try:
         return _init_lock.run(_init_locked, process_name, port, options)
@@ -92,6 +113,12 @@ def _init_locked(process_name, port, options):
     if _core._tracer is not None:
         return False
     cfg = Config(process_name=process_name, port=port, **options)
+    if cfg.enable_server and cfg.auth is not None:
+        # Fail closed: no server that cannot draw nonces (PROTOCOL 3.3 rule 2).
+        try:
+            _auth.random_nonce()
+        except OSError:
+            raise RuntimeError("auth: no random source yet") from None
     tr = _core.Tracer(cfg)
     listener, bound_port = None, 0
     if cfg.enable_server:

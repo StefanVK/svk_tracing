@@ -10,6 +10,15 @@ closes the others.
 
 Only this thread does socket I/O. Application threads never wait on it: the
 records they hand to the tracer reach the consumers' bounded live queues.
+
+With authentication (PROTOCOL 3.3, ``cfg.auth``) a connection with a valid
+header gets the stream header and ``AuthRequest`` and stays pending (state
+``"auth"``, in ``_pending``) until its one ``AuthResponse`` was checked by the
+``svkt-auth`` worker (``_auth.py``): no Hello, no snapshot and no consumer
+slot before that. Pending connections never get Busy at accept and never
+replace a consumer; at most 8 are pending, a newcomer evicts the one with the
+least progress. The verdict is collected after all reads of a pass, then the
+connection is admitted like a new one (slot, replace rule, Busy).
 """
 
 import collections
@@ -22,9 +31,11 @@ import sys
 import threading
 import time
 
+from . import _auth
 from . import _proto as P
 from ._clock import sample as clock_sample
-from ._encode import Encoder, error as error_msg, pong as pong_msg, response as response_msg
+from ._encode import Encoder, auth_request as auth_request_msg, error as error_msg, pong as pong_msg, \
+    response as response_msg
 from ._save import SaveManager
 from ._sysinfo import app_version as app_info_version
 
@@ -40,6 +51,7 @@ _SAVE = struct.Struct("<IB")
 OUT_HIGH_WATER = 8 << 20
 COALESCE_BYTES = 64 << 10         # small messages are merged into chunks of this size
 MAX_PENDING_CONNS = 8
+MAX_AUTH_CLOSING = 16             # auth on: refused connections flushing their Error (oldest closed)
 OPEN_ZONE_INTERVAL_S = 0.1
 ANNOUNCE_INTERVAL_S = 1.0
 CLOSE_LINGER_S = 1.0              # time given to flush Error/Goodbye before closing
@@ -103,7 +115,10 @@ class _Conn:
         self.created = now
         self.last_rx = now
         self.last_progress = now
-        self.state = "handshake"        # handshake | consumer | closing
+        self.state = "handshake"        # handshake | auth | consumer | closing
+        self.nonce = None               # AuthRequest nonce (state "auth")
+        self.auth_queued = False        # its AuthResponse is with the auth worker
+        self.auth_method = 0
         self.close_at = None
         self.half_closed = False
         self.encoder = None
@@ -157,12 +172,49 @@ class Server(threading.Thread):
         self.replies_dropped = 0
         self._sel = None
         self._next_announce = 0.0
+        # Authentication (PROTOCOL 3.3): None when off (or nothing listens).
+        self.auth = cfg.auth if listener is not None else None
+        self._worker = None
+        self._throttle = _auth.Throttle()
+        self._per_source = 0
+        if self.auth is not None:
+            self._worker = _auth.AuthWorker(self.auth, float(cfg.auth_check_delay_s))
+            self._per_source = int(cfg.auth_pending_per_source)
+            if self._per_source <= 0:
+                try:
+                    bound = listener.getsockname()[0]
+                except OSError:
+                    bound = cfg.bind_address
+                self._per_source = 0 if _is_loopback(bound) else _auth.PENDING_PER_SOURCE
+        self.auth_failures = 0          # answered with Error{AuthFailed} (stats()["auth_failures"])
+        self._ad = dict.fromkeys(("ok", "failed", "not_member", "not_attempted", "throttled", "timeouts",
+                                  "evicted", "per_source_refused", "jobs_cancelled", "rng_failures"), 0)
+        self.snapshots = 0              # handshake snapshots taken
+
+    def auth_details(self):
+        """Internal authentication counters (tests, diagnostics); the C++
+        ServerDetails names without the auth_ prefix."""
+        d = dict(self._ad)
+        w = self._worker
+        d["callback_exceptions"] = w.callback_exceptions if w else 0
+        d["keys_file_errors"] = w.keys_file_errors if w else 0
+        d["queue_max"] = w.queue_max if w else 0
+        d["checks"] = w.checks if w else 0
+        d["pending"] = sum(1 for c in list(self._pending) if c.state in ("handshake", "auth"))
+        d["snapshots"] = self.snapshots
+        return d
 
     # ------------------------------------------------------------------ lifecycle
     def stop(self, timeout=5.0):
         self._stop_evt.set()
         if self.is_alive() and threading.current_thread() is not self:
             self.join(timeout)
+        w = self._worker
+        if w is not None:
+            # A hung callback must not hang shutdown(): the worker is a daemon
+            # thread and the join is bounded.
+            w.stop()
+            w.join(min(3.0, max(0.0, timeout)))
 
     def close_fds_after_fork(self):
         """Child side of fork(): closes the child's copies of the parent's
@@ -194,9 +246,13 @@ class Server(threading.Thread):
 
     def run(self):
         try:
+            if self._worker is not None:
+                self._worker.start()
             self._run()
         finally:
             self._shutdown_sockets()
+            if self._worker is not None:
+                self._worker.stop()
 
     def _run(self):
         self._sel = selectors.DefaultSelector()
@@ -231,6 +287,10 @@ class Server(threading.Thread):
                         self._write(conn, now)
                 except Exception:  # noqa: BLE001 - one bad connection must not stop the server
                     self._close(conn)
+            if self._worker is not None:
+                # After every read of this pass, like accept: the replace rule
+                # of an admission sees current Pings.
+                self._deliver_auth_results(now)
             try:
                 self._periodic(time.monotonic())
             except Exception:  # noqa: BLE001 - the server thread must never die
@@ -296,7 +356,11 @@ class Server(threading.Thread):
                 return
             except OSError:
                 return
-            if len(self._pending) >= MAX_PENDING_CONNS:
+            if self.auth is not None:
+                if not self._auth_make_room(peer):
+                    sock.close()
+                    continue
+            elif len(self._pending) >= MAX_PENDING_CONNS:
                 sock.close()
                 continue
             try:
@@ -312,10 +376,39 @@ class Server(threading.Thread):
             except (KeyError, ValueError, OSError):
                 self._close(conn)
                 continue
+            if self.auth is not None:
+                continue   # no slot and no Busy before authentication (PROTOCOL 3.3 rule 9)
             if not self._admit(now)[0]:
                 # PROTOCOL 3: Busy right after accept, without waiting for the
                 # newcomer's stream header.
                 self._reply_error(conn, now, P.ERR_BUSY, BUSY_TEXT)
+
+    def _auth_make_room(self, peer):
+        """Authentication on: whether a newcomer from ``peer`` may become pending.
+        At most _auth.PENDING_PER_SOURCE pending connections per source address
+        on a non-loopback bind; at most MAX_PENDING_CONNS in all: a newcomer that
+        finds the table full evicts the oldest without a header, else the oldest
+        waiting for its AuthResponse, never one whose response is being checked
+        (if all are, the newcomer is refused). Connections flushing an Error do
+        not count; above MAX_AUTH_CLOSING of them the oldest is closed."""
+        pend = [c for c in self._pending if c.sock is not None and c.state in ("handshake", "auth")]
+        if self._per_source and peer:
+            same = sum(1 for c in pend if c.peer and c.peer[0] == peer[0])
+            if same >= self._per_source:
+                self._ad["per_source_refused"] += 1
+                return False
+        if len(pend) >= MAX_PENDING_CONNS:
+            victim = next((c for c in pend if c.state == "handshake"), None)
+            if victim is None:
+                victim = next((c for c in pend if c.state == "auth" and not c.auth_queued), None)
+            self._ad["evicted"] += 1
+            if victim is None:
+                return False
+            self._close(victim)
+        closing = [c for c in self._pending if c.state == "closing"]
+        for c in closing[:max(0, len(closing) + 1 - MAX_AUTH_CLOSING)]:
+            self._close(c)
+        return True
 
     def _n_consumers(self):
         """Connections that count toward max_consumers (state "consumer")."""
@@ -340,9 +433,24 @@ class Server(threading.Thread):
         conn.push(P.stream_header(P.ROLE_PRODUCER) + error_msg(code, text), now)
         self._close_after_flush(conn, now)
 
+    def _auth_cancel(self, conn):
+        """The connection stops waiting for a verdict: its job leaves the
+        worker's queue if the worker has not taken it yet (a verdict that comes
+        later is dropped), and its buffered input (it may hold credentials) is
+        overwritten."""
+        if conn.auth_queued:
+            conn.auth_queued = False
+            if self._worker is not None and self._worker.cancel(conn.id):
+                self._ad["jobs_cancelled"] += 1
+        if conn.inbuf and conn.state != "consumer":
+            conn.inbuf[:] = bytes(len(conn.inbuf))
+            del conn.inbuf[:]
+
     def _close(self, conn):
         if conn.sock is None:
             return
+        if self.auth is not None:
+            self._auth_cancel(conn)
         try:
             self._sel.unregister(conn.sock)
         except (KeyError, ValueError, OSError):
@@ -449,8 +557,11 @@ class Server(threading.Thread):
             if len(conn.inbuf) < P.STREAM_HEADER_SIZE:
                 return
             self._handshake(conn, now)
-            if conn.state != "consumer":
-                return
+        if conn.state == "auth":
+            self._auth_input(conn, now)
+            return
+        if conn.state != "consumer":
+            return
         self._process(conn, now)
 
     # ------------------------------------------------------------------ protocol
@@ -468,6 +579,16 @@ class Server(threading.Thread):
                       now)
             self._close_after_flush(conn, now)
             return
+        if self.auth is not None:
+            self._begin_auth(conn, now, hdr)
+            return
+        self._start_consumer(conn, now, hdr)
+
+    def _start_consumer(self, conn, now, hdr):
+        """Admits ``conn`` (a free slot, else the slot of a consumer silent
+        longer than consumer_stale_s, else Busy) and starts its stream: ``hdr``
+        (the stream header, or b"" after authentication, which sent it), Hello,
+        history and its live stream."""
         admit, victim = self._admit(now)
         if not admit:
             conn.push(hdr + error_msg(P.ERR_BUSY, BUSY_TEXT), now)
@@ -477,9 +598,11 @@ class Server(threading.Thread):
             self._close(victim)   # silent > stale limit: replaced by the new connection
         self._pending.remove(conn)
         conn.state = "consumer"
+        conn.last_rx = now        # after a slow verdict: not the next replace victim
         self._consumers.append(conn)
         self.connected = True
         self._next_announce = 0.0
+        self.snapshots += 1
         tr = self.tr
         enc = conn.encoder = Encoder(tr)
         enc.out += hdr
@@ -499,6 +622,116 @@ class Server(threading.Thread):
         conn.push(enc.take(), now)
         conn.next_open = now + OPEN_ZONE_INTERVAL_S
         self._write(conn, now)
+
+    # ------------------------------------------------------------------ authentication (PROTOCOL 3.3)
+    def _auth_params(self):
+        cfg = self.cfg
+        return int(cfg.auth_budget), float(cfg.auth_refill_s)
+
+    def _begin_auth(self, conn, now, hdr):
+        """Valid consumer header, authentication on: stream header + AuthRequest
+        with a fresh nonce; nothing else until the verdict. No nonce available:
+        closed without a message (a zero or reused nonce is never sent)."""
+        try:
+            nonce = _auth.random_nonce()
+        except OSError:
+            self._ad["rng_failures"] += 1
+            self._close(conn)
+            return
+        conn.nonce = nonce
+        conn.state = "auth"
+        conn.push(hdr + auth_request_msg(nonce, self.auth.methods), now)
+        self._write(conn, now)
+
+    def _auth_reply(self, conn, now, code, text):
+        """Refuses a pending connection: Error (no second stream header), then
+        close after flushing."""
+        self._auth_cancel(conn)
+        conn.push(error_msg(code, text), now)
+        self._close_after_flush(conn, now)
+
+    def _auth_refuse(self, conn, now):
+        self._ad["failed"] += 1
+        self.auth_failures += 1
+        self._auth_reply(conn, now, P.ERR_AUTH_FAILED, _auth.AUTH_FAILED_TEXT)
+
+    def _auth_input(self, conn, now):
+        """Input of a connection in state "auth": its first message must be an
+        AuthResponse (else Error{AuthRequired}); exactly one is framed, checked
+        for format (no budget), throttled per method and queued for the worker.
+        Later input is kept for the stream (at most PENDING_INPUT_MAX bytes)."""
+        buf = conn.inbuf
+        if conn.auth_queued:
+            if len(buf) > _auth.PENDING_INPUT_MAX:
+                self._close(conn)
+            return
+        if len(buf) < 4:
+            return
+        size = P.S_U32.unpack_from(buf, 0)[0]
+        if size < 1 or size > P.MAX_AUTH_RESPONSE_SIZE or (len(buf) >= 5 and buf[4] != P.MSG_AUTH_RESPONSE):
+            self._ad["not_attempted"] += 1
+            self._auth_reply(conn, now, P.ERR_AUTH_REQUIRED, _auth.too_old_text(self.auth.methods))
+            return
+        if len(buf) < 4 + size:
+            return
+        payload = bytes(buf[5:4 + size])
+        buf[:4 + size] = bytes(4 + size)   # the credentials do not stay in the buffer
+        del buf[:4 + size]
+        parsed = _auth.parse_response(payload, self.auth.methods)
+        del payload
+        if parsed is None:
+            self._auth_refuse(conn, now)    # format refusal: no budget used
+            return
+        method, creds = parsed
+        budget, refill = self._auth_params()
+        if not self._throttle.take(method, now, budget, refill):
+            self._ad["throttled"] += 1
+            self._auth_reply(conn, now, P.ERR_AUTH_UNAVAILABLE, _auth.THROTTLED_TEXT)
+            return
+        conn.auth_queued = True
+        conn.auth_method = method
+        self._worker.submit(conn.id, method, conn.created + float(self.cfg.auth_timeout_s), creds, conn.nonce)
+        if len(buf) > _auth.PENDING_INPUT_MAX:
+            self._close(conn)
+
+    def _deliver_auth_results(self, now):
+        """Verdicts of the worker, matched by connection id; a verdict for a
+        connection that is gone (closed, timed out, evicted) is dropped, and so
+        is one collected after the connection's deadline: _periodic answers it
+        AuthUnavailable as if the verdict had not come (PROTOCOL 3.3 rule 6;
+        the C++ server times out before it delivers). Budget refunds: a
+        successful check, and a key that is not in the allowed set (nothing was
+        verified)."""
+        results = self._worker.take_results()
+        if not results:
+            return
+        collected = time.monotonic()
+        timeout = float(self.cfg.auth_timeout_s)
+        by_id = {c.id: c for c in self._pending
+                 if c.sock is not None and c.state == "auth" and c.auth_queued}
+        for conn_id, method, verdict in results:
+            conn = by_id.pop(conn_id, None)
+            if conn is None:
+                continue
+            if collected - conn.created > timeout:
+                continue   # too late: left (auth_queued) for the deadline check of _periodic
+            try:
+                conn.auth_queued = False
+                if verdict == _auth.OK:
+                    budget, refill = self._auth_params()
+                    self._throttle.refund(method, now, budget, refill)
+                    self._ad["ok"] += 1
+                    self._start_consumer(conn, now, b"")
+                    if conn.state == "consumer" and conn.sock is not None and conn.inbuf:
+                        self._process(conn, now)   # sent after the AuthResponse: kept
+                else:
+                    if verdict == _auth.NOT_MEMBER:
+                        budget, refill = self._auth_params()
+                        self._throttle.refund(method, now, budget, refill)
+                        self._ad["not_member"] += 1
+                    self._auth_refuse(conn, now)
+            except Exception:  # noqa: BLE001 - only this connection is affected
+                self._close(conn)
 
     def _process(self, conn, now):
         buf = conn.inbuf
@@ -648,12 +881,29 @@ class Server(threading.Thread):
                 self._close(c)
         self._reap_orphan_lives()
         for p in list(self._pending):
-            if p.state == "closing":
-                if p.close_at is not None and now >= p.close_at:
+            if p.sock is None:
+                continue
+            try:
+                if p.state == "closing":
+                    if p.close_at is not None and now >= p.close_at:
+                        self._close(p)
+                    elif p.out:
+                        self._write(p, now)
+                elif p.state == "auth":
+                    # Only this deadline applies before the verdict (no heartbeat,
+                    # no send deadline: PROTOCOL 3.3 rules 6 and 8).
+                    if now - p.created > cfg.auth_timeout_s:
+                        self._ad["timeouts"] += 1
+                        if p.auth_queued:
+                            self._auth_reply(p, now, P.ERR_AUTH_UNAVAILABLE, _auth.NOT_IN_TIME_TEXT)
+                        else:
+                            self._ad["not_attempted"] += 1
+                            self._auth_reply(p, now, P.ERR_AUTH_REQUIRED, _auth.TIMED_OUT_TEXT)
+                    elif p.out:
+                        self._write(p, now)
+                elif now - p.created > self.cfg.handshake_timeout_s:
                     self._close(p)
-                elif p.out:
-                    self._write(p, now)
-            elif now - p.created > self.cfg.handshake_timeout_s:
+            except Exception:  # noqa: BLE001 - one bad connection must not affect the others
                 self._close(p)
         if self.announcer is not None and now >= self._next_announce:
             self._next_announce = now + ANNOUNCE_INTERVAL_S

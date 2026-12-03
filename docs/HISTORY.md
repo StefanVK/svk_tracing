@@ -572,6 +572,210 @@ pre-release review (section 1). Each fix commit was built and tested on Windows 
 Linux compilers, g++ 13 Debug, ASan + UBSan and the perf gates on the merged tree are the verification of the final
 tree (STATUS "State").
 
+### 2026-12-02: optional consumer authentication (PROTOCOL 3.3, minor revision 4, C API 5; STATUS item 34, decision 45)
+
+- Why: loopback is not private (other users of the producer's machine, every local user of a consumer machine
+  while a tunnel's local end is open), and any peer that sent 8 valid bytes got Hello, the whole history, a
+  consumer slot and a pool snapshot. A producer can now require a password (fixed pair or callback), a token
+  (fixed or callback) or an Ed25519 key (OpenSSH public keys; the consumer signs `"SVKT-AUTH-ED25519-1\0" ·
+  producer nonce · consumer nonce`). Off by default: then every byte is as before except `Hello.minor_revision
+  = 4`. Designed in one document (threat model, wire format, crypto, API, tests, work packages), revised after a
+  security / protocol review and an integration / API review, then built in parallel packages (shared crypto and
+  protocol; C++ producer; Python; reader and CLI; viewer; docs; integration).
+- Protocol: `AuthRequest` (0x11: 32-byte nonce, offered method ids), `AuthResponse` (0x85: method, then user +
+  password / token / public key + consumer nonce + signature), Error codes 4 `AuthRequired`, 5 `AuthFailed`, 6
+  `AuthUnavailable`; consumer rule "nothing before the producer's first message" (old consumers ping at once,
+  which is how a producer recognises them and answers `AuthRequired` "this consumer is too old ..."). PROTOCOL
+  3, 3.1, new 3.3, 4, 6, 10; `protocol.hpp` / `_proto.py` also define `kAuthContext` (20 bytes with the 0x00),
+  `kAuthContextSize` and `kAuthSignedMessageSize` = 84.
+- Crypto: Monocypher 4.0.2 vendored unmodified in `third_party/monocypher`, compiled as C++ in namespace
+  `svkt_mc` into both libraries; `src/common/svkt/auth.{hpp,cpp}` (CSPRNG, SHA-512 digests, constant-time
+  compare, wipe, strict UTF-8, Ed25519 verify / sign / key check, OpenSSH key lines, `authorized_keys` grammar,
+  non-blocking small-file reader, strict base64). The archive's SHA-512 and BLAKE2b equal the checksums published
+  next to it, and the four sources equal GitHub's tag `4.0.2` except the version line the release script fills in;
+  the facts the design relies on (cofactored verification, `S >= L` refused, non-canonical encodings accepted,
+  `crypto_ed25519_key_pair` wipes its seed, the namespace macro) were checked in the vendored source
+  (`third_party/monocypher/README.md`). Shared edge vectors `tests/common/ed25519_vectors.txt` (67 cases: 35
+  verify, 25 key checks, 6 signatures, the golden 84-byte message; RFC 8032 7.1 vectors, bit flips, `S + L`, high bits, small-order `R`, identity `R` canonical and not, `R` and `A` with x = 0 and the sign bit set (PROTOCOL 3.3 decoding rule), undecodable
+  points, the all-zero key, the 8 small-order points and their other encodings) from a stdlib-only generator
+  written from RFC 8032 5.1 that reproduces the five RFC vectors; Monocypher gives every expected verdict, and the
+  pure-Python verifier agrees on every line. New ctests `svkt_third_party_hashes`, `svkt_client_auth_crypto_tests`
+  (19), `svkt_link_both_client_first` / `_reader_first`; `docker/ci.sh` checks that `libsvkt.a` and
+  `libsvkt_reader.a` define no unmangled `crypto_` symbol (60 `svkt_mc` symbols each; on Windows `dumpbin` showed
+  the same). Release: licence expression `MIT AND Zlib AND Apache-2.0 AND BSD-2-Clause`, README_binaries and
+  THIRD_PARTY_NOTICES list Monocypher; the binaries workflow also runs for `third_party/**` and `src/common/**`.
+- C++ producer (`server.cpp`): pending table (8; eviction by least progress, never a `Queued` entry), 2 per source
+  on a non-loopback bind, 16 KiB input cap, 10 s deadline, per-method throttle buckets, the `svkt-auth` worker
+  with a cancellable FIFO, admission through the slot / replace / Busy logic after the verdict, digests instead of
+  fixed credentials, fail-closed configuration (`validate_auth`), lifecycle of the third thread, `ServerDetails`
+  counters and test hooks (DESIGN 1.7 "Authentication"). Public: `svkt::AuthConfig` (`Config::auth`),
+  `Stats::auth_failures`; C API 5 (`svkt_config.auth_*` after `reserved0` without tail padding, callback typedefs,
+  `svkt_stats.auth_failures`). Examples: `--auth-token T`, `--auth-password USER:PASS`, `--auth-keys FILE` in
+  `example_common.hpp`. New binaries `svkt_client_auth_tests` (21), `_callback_tests` (6), `_config_tests` (4);
+  `test_dll_exit.cpp` gained the modes `exitjob` / `freejob` (a check running at process exit / at shutdown before
+  `FreeLibrary`), because the DLL plugin now enables a token callback.
+- Python (`_auth.py`, `_ed25519.py`, `_server.py`): the same state machine, worker and throttle; pure-Python
+  verification; options `auth_*` of `init()`; `stats()["auth_failures"]`; test consumer `Consumer(auth=...)` and
+  an OpenSSH key writer in `tests/helpers.py`; 53 new tests (`test_ed25519.py`, `test_auth.py`, decoder and
+  protocol constants). Example flags in `asyncio_example.py` and `wsgi_server.py`.
+- Reader and CLI: decoder messages and handlers, `AuthOptions` / `AuthStatus`, method order key > token > password
+  with one reconnect per remaining method (also through an ssh tunnel), the cleartext rule, pings only after
+  Hello, the OpenSSH private key loader (`keys.cpp`), `config_directory()`, `SVKT_AUTH_*`; `svkt capture`
+  options `--auth-user`, `--auth-password-stdin`, `--auth-token-stdin`, `--auth-key`, `--auth-method`,
+  `--auth-allow-cleartext`, batches dropped until Hello (a refused capture leaves an existing output file alone). The
+  former `MockProducer` of `test_connection.cpp` moved to `tests/reader/mock_producer.hpp` with authentication
+  modes (also used by the viewer tests); new `test_connection_auth.cpp` (12), `test_keys.cpp` (5, including keys
+  written by the real `ssh-keygen`), key file writer `key_files.hpp`, decoder (3), hardening (1) and CLI (3) tests.
+- Viewer: the credentials window (`auth_prompt.{hpp,cpp}`), credentials per endpoint in memory, the setting
+  `auth_key_file`, `--auth-user`, `--auth-key`, `--auth-prompt`, the session row's *Credentials...* item and the
+  "authenticated (<method>)" tooltip; the settings path through `reader::config_directory()` (unchanged path,
+  test). 8 new or changed tests, run against the reader's `MockProducer` with real authentication.
+- Decisions (design 10, taken as recommended; STATUS decision 45): D1 vendor Monocypher 4.0.2 in its own namespace
+  (TweetNaCl: about ten times slower; libsodium / OpenSSL: a linked library, not allowed for the release binaries;
+  an own implementation; or no key method); D2 checks on a thread of their own (inline: the application's
+  callback on the streaming path; on the save worker: a login would wait behind a save); D3 no discovery mark; D4
+  `~/.ssh/id_ed25519` only when named (a default would sign for any producer that asks, a fake one included); D5
+  no ssh-agent, no passphrase-protected key files; D6 the viewer keeps passwords and tokens in memory only; D7 no
+  exemption for loopback peers (tunnelled consumers and other local users are loopback peers too); D8 one bucket
+  per method (5, then 1/s), no per-peer budget (behind a tunnel every peer is 127.0.0.1), keys that are not
+  allowed cost nothing, 2 pending per source on a network bind; D9 a fixed `token` besides the callback; D10
+  `RtlGenRandom` (advapi32, already linked) rather than `BCryptGenRandom` (`bcrypt.lib` on every link line); D11
+  no `svkt keygen`; D12 the producer port is not in the signed message (it would break `ssh -L` with another local
+  port, container mappings and NAT); D13 password / token not sent to a non-loopback peer without the user's
+  consent.
+- Deviations from the design, kept (the code is described in DESIGN): both producers read the keys file only for a
+  key that is not among the configured ones (Python read it at every attempt until the review fixes); input
+  above 16 KiB before the verdict closes silently, like a bad magic; a verdict that arrives after its deadline is
+  counted in `auth_timeouts` and answered `AuthUnavailable`; `Stats::auth_failures` is process-global (keeps
+  counting across server restarts); a C-only configuration error drops the auth settings and starts no server,
+  with the same stderr line; the C API tests that need a process of their own re-run the test executable as a
+  child (no CMake change); `svkt_test::Consumer` gained `ping_before_hello` (default true; the auth tests turn it
+  off). Python: at most 16 refused connections flush their Error at once (`MAX_AUTH_CLOSING`, as the C++ linger
+  cap); test settings `auth_pending_per_source` and `auth_check_delay_s`; a callback allows on a truthy result;
+  the no-header phase keeps the 5 s handshake timeout (C++: the 10 s auth deadline); the test decoder is strict
+  about `AuthRequest`. Reader: `parse_private_key` (the loader on text, for fuzzing) and `environment_utf8` are
+  public; the extra loader message "does not exist"; `Busy` after an accepted response counts as `Accepted`,
+  `AuthFailed` / `AuthUnavailable` after our response end in `Failed`, `AuthRequired` leaves the outcome as it
+  was and ends `Closed`; a malformed `AuthRequest` fails the connection. Viewer: environment and command-line
+  credentials go to `--connect` endpoints only and prefill the window elsewhere (design 5.6 and 7.6 read
+  together); on `Unavailable` the window opens by itself only for a session started from the window; the
+  secret fields have no undo (ImGui's undo buffer cannot be wiped); *Credentials...* only for a session that
+  has ended; `--auth-prompt` for screenshot runs; a key-file field in *View > Settings*. `base64_decode` also
+  refuses non-zero padding bits; `parse_public_key_line` ignores blanks and CR/LF around the line.
+- Measurements (this PC, Ryzen 5 3600, Windows 11): one Ed25519 verification in C++ (Monocypher,
+  `crypto_ed25519_check` over the 84-byte message, MSVC 19.52 Release, best of 3 x 200) 128-129 us in two runs
+  (design estimate 0.1-0.3 ms; `AuthCrypto.VerifyCost` prints it); in Python (best of 3 x 20) 4.1 ms (3.11.5),
+  4.2 ms (3.8.10), 4.1 ms (3.10, WSL). Compile time of a translation unit that includes only `svkt.hpp`, with and
+  without `#include <functional>` (15 runs alternating, the machine not idle): MSVC 19.52 `/O2` min / median
+  540 / 549 ms without, 603 / 625 ms with (+65-75 ms, 12-14 %; the real new header 614 / 635 ms); g++ 13.3 `-O2`
+  373 / 386 ms without, 451 / 456 ms with (+70-78 ms, about 20 %); `<functional>` alone 424 ms (MSVC), 251 ms
+  (g++). Binary size, MSVC 19.52 Release, the standing master build of 2026-12-01 against the component builds of
+  this change (all authentication code, not Monocypher alone): `svkt.exe` 801 792 -> 873 472 bytes (+70.0 KiB),
+  `svkt_example_cv_pipeline.exe` 539 648 -> 616 960 (+75.5 KiB), `svkt_viewer.exe` 2 485 760 -> 2 575 360
+  (+87.5 KiB).
+- Old consumer against a new producer, by hand: the 0.1.1 `svkt.exe capture` against a Python producer with a
+  token exited 1 after 0.03 s with `no data (producer error: authentication required (token): this consumer is
+  too old to authenticate ...)`; the C++ example `svkt_example_cv_pipeline --auth-token` answered a raw-socket
+  client with the right token with `AuthRequest` (methods 2, 3) then Hello, a wrong one with Error 5. Viewer
+  screenshots of the window against `svkt_example_commands` with all three methods (first prompt, refused token,
+  accepted tooltip, key-file tooltip).
+- Verified, per component build (Windows MSVC 19.52 Release, warning-clean outside `_deps`): shared crypto, full
+  tree ctest 39/39; producer 29/29 (one load-sensitive metrics check failed once under `-j 8`, passed alone and in
+  the next run, STATUS 19); reader 3/3 ctest entries, `svkt_reader_tests` 215 passed + 1 skipped (the
+  non-loopback cleartext test, which raises a Windows Firewall prompt) with 6 shuffle seeds; viewer 4/4, 94 tests
+  with 3 seeds; each new test alone. Docker g++ 13 and clang 18: the shared crypto tree in full (`docker/ci.sh`,
+  cppcheck 0, clang-tidy 18 0 findings in 126 s, ctest 39/39, Python 166; the run first stopped on two
+  `-Wswitch` warnings in the reader's decoder for the new message types, which the reader changes handle since;
+  not yet compiled with g++ / clang) and the producer
+  components with examples (ctest 28/28 each; g++ found one `-Wdangling-else` in a new test, fixed). Python 219
+  tests: 3.11 and 3.8 (Windows, skipped 6 / 7), 3.10 (WSL, skipped 4). Mutation checks: removing the admission
+  `last_rx` reset, the refund for a non-member key, the eviction order, the ImGui text wipe, or the "command-line
+  endpoints only" rule each made a test fail. Not run: STATUS "State" (the integration pass).
+- Review fixes (2026-12-02, per component; each new test failed against the code before its fix):
+  - C++ producer: a job cancelled from the middle of the queue no longer leaves credentials in freed memory
+    (`AuthJob` move assignment wipes its own strings before taking the other's, for `deque::erase`); an exception
+    while a newcomer enters the pending table closes only the newcomer (`accept_all` catches around
+    `accept_pending`, which allocates the 16 KiB input buffer before any eviction; test
+    `AuthTest.AcceptExceptionClosesOnlyTheNewcomer`, hook `throw_in_auth_accept`; before, every consumer was
+    dropped); the fixed credentials are wiped before `init()` returns, also when it fails (`server_prepare()` builds
+    the setup right after the Global is published, `free_global()` calls `wipe_fixed_credentials`), and an
+    allocation failure while the setup is built is kept as an error, so a retry cannot start a server without
+    authentication (new binary `svkt_client_auth_setup_tests`, hook `throw_in_auth_setup`); `g_auth_error` is a
+    `char[256]` (no static destructor). `AuthCallback.ErrorTextsWithTwoMethods` checks that the too-old text names
+    only the offered methods. STATUS 34 (g) closed: `svkt_example_multi_process` passes `--auth-token`,
+    `--auth-password` and `--auth-keys` on to its child processes (smoke run: `svkt capture` of a child without
+    the token got "the producer requires authentication (token)"). `cv_pipeline` prints `auth_failures N` at exit,
+    and the integration scenario `auth_cpp` checks the 6 refusals as `auth_python` does.
+  - Shared code: `auth::file_has_key` (the C++ counterpart of Python's lookup: a string compare per line, one
+    usability check on a match; equivalence with `parse_public_keys` on 2000 generated texts, and a cost test: one
+    scan of an 800-key 64 KiB file 32-80 us against about 39 ms for the parse). STATUS 34 (i) closed: the C++
+    producer's `check_job` looks a key up in the keys file with it instead of parsing every key at each attempt
+    that is not a configured key (such attempts are refunded, so the parse was an unthrottled CPU sink); test
+    `AuthTest.LargeKeysFileNonMemberIsRefundedAndRefused` (700 valid keys, 6 non-member attempts on a budget of 2:
+    all `AuthFailed`, none throttled, the last key of the file still gets in), which passes with the full parse
+    too, so the cost has a perf gate of its own: `AuthPerf.NonMemberKeyAttemptsAgainstALargeKeysFileAreCheap`
+    (entry `svkt_client_auth_tests_perf`) compares the median time from the AuthResponse to the refusal against the
+    usual and the 700-key file, alternately (the verdict is polled at the stream interval, which Windows rounds up
+    to its 15.6 ms tick), and needs the difference under 5 ms: -0.4 to +0.1 ms on the Windows PC, 31-32 ms with
+    the full parse put back for one scratch build. Seven new verify vectors pin that x = 0 with the sign bit set decodes as x = 0 (a mutated
+    verifier that refuses them now fails 6 lines).
+  - Python producer: membership in the keys file by `file_has_key` (698-line 64 KiB file: 212 ms per not-member
+    attempt before, well under 5 ms after), and the file is not read for a configured key; a callback raising a
+    `BaseException` (`SystemExit`, `KeyboardInterrupt`) no longer ends the worker; a verdict collected after the
+    deadline is dropped (answered `AuthUnavailable` by the deadline check, as in C++); the tests compare with
+    literal Error texts and check that each occurs in `server.cpp`.
+  - Reader: a key file path that is not UTF-8 no longer throws on the network thread (Windows: "key file <path>
+    cannot be read (...)"); any exception there fails the connection ("internal error: ..."); `AuthFailed` /
+    `AuthUnavailable` count as a verdict only before Hello on a connection that sent a response, an `AuthRequest`
+    that comes with an Error is not answered, queued requests go out only after Hello; the password, token and
+    key seed are wiped when the session ends; `AuthStatus::credential_unusable`. Before a password or token goes
+    through an `ssh://` tunnel, the process serving its local port must belong to this user
+    (`net::local_peer_owner`: Linux /proc/net/tcp uid, Windows `GetExtendedTcpTable` pid and token SID): during
+    the ssh login another local user could listen on that port. It is checked only right before a password or
+    token would go through the tunnel, never for a connection that sends neither; on Linux only a row with a
+    non-zero inode decides (a connection still in the listener's accept queue shows uid 0 and inode 0 before
+    Linux 6.17: a non-root user got "another user" and root "own" for any listener). The key loader accepts
+    padding of any length as OpenSSH does (a whole extra block was refused), its passphrase advice names the
+    default key path instead of the user's file (which could be their ssh identity), also when that file is the
+    default one (without `-f`, ssh-keygen would offer `~/.ssh/id_ed25519`), and it does not throw for a path that
+    is not UTF-8. Tests play the tunnel's owner (another user's, unknown) through `net::peer_owner_hook`.
+  - Viewer: a stored password or token goes by itself only to the producer instance it was entered for (the
+    prompt's discovery row, bound when confirmed) or that accepted it, as far as the discovery and remote-listing
+    rows show (else the prompt asks, prefilled, "Not the process these credentials were given to"); confirmed
+    without a row, it goes to no further connection until a Hello accepted it (before, a session that ended
+    `Unavailable`, timed out or `Busy` left the entry unbound, and the next process on that address got it
+    without a prompt), and the prompt then says "Not accepted yet"; with rows of two instances on the endpoint (a
+    restarted producer's stale row next to the new one) a confirm binds to neither, as without a row (bound to
+    the prompt's row, the other row held the token back: the confirm sent nothing and the prompt came back); a
+    row that appears after the Hello binds it too; the prompt shows in red why a credential that was set cannot be used; on
+    `Refused` only the tried secret is dropped.
+  - Checked: Windows MSVC 19.52 Release, warning-clean; producer ctest 30/30, reader and viewer ctest green (viewer
+    96 tests), crypto 21, new tests shuffled (3 seeds) and alone; clang-tidy 22 on the producer files (one new
+    finding, a `NOLINT` with its reason); Python 226 tests (6 skipped). The reader's Linux tunnel-owner code was
+    syntax-checked with g++ 11 and probed in WSL (own listener: Own; root's: Other). Not run: cppcheck, clang-tidy
+    18, the Docker compilers.
+- Integration pass of the final tree (2026-12-02, STATUS 34 (e) closed):
+  - Windows MSVC 19.52, full tree in one build: warning-clean, ctest 46/46 (with `integration_auth_cpp`,
+    `integration_auth_python`, `integration_auth_cli_mixed`: the C++ reader against both producers per method, a
+    refused key followed by the password, wrong credentials, and `svkt capture` with the `SVKT_AUTH_*` variables),
+    new gtest binaries shuffled; perf ctest 6/6 (incl. the new `AuthPerf` gate: a non-member key against a
+    700-key file costs < 5 ms more than against a 2-line one; the old full parse cost 31-32 ms) on an idle
+    machine. Python 226 tests on 3.10 and 3.8.
+  - Docker g++ 13 (cppcheck: one `uninitvar` on the `AuthRequest` methods array, a false positive, fixed by
+    zero-initialising it; then 0), g++ 14, g++ 15, clang 18 (clang-tidy 18: 0): warning-clean, ctest 46/46,
+    Python 226 (3.12), vendored-crypto symbol check; `PERF=1` g++ 13: perf entries 6/6. The reader tests had not
+    been compiled with g++ before the second fix round: `MockProducer`'s `Auth auth = {}` default argument hits
+    GCC bug 96645 (a delegating constructor instead).
+  - ASan + UBSan: a signed overflow in the integration checker's summary of an empty model (a refused
+    authentication; `print_summary`, now guarded) failed `integration_auth_cpp` / `_python`; the driver then
+    killed the producer before the still-running captures, so one capture reported "closed by producer" with a
+    short stream (the cleanup now ends the captures first). After the fix `-R integration_auth` 45/45 serial and
+    the auth unit and integration tests 40/40 in parallel, repeated; Windows 20 rounds green.
+  - `svkt-ssh-e2e` through a real sshd (WSL, Windows OpenSSH client): no authentication, a token through
+    `ssh://` without `--auth-allow-cleartext`, a key, and a wrong token refused (`authentication failed (token)`,
+    exit 1).
+  - Not run: MSVC 19.38, the release build check, the non-loopback cleartext test on Windows (it runs on Linux).
+
 ### 2026-12-01: version 0.1.1 (first release with binaries; STATUS item 33)
 
 - Version 0.1.1 in `CMakeLists.txt`, `include/svkt/version.h`, `python/pyproject.toml`, `python/svkt/_core.py` and

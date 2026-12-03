@@ -54,8 +54,9 @@ PLATFORMS = {
 }
 LICENSE_FILES = ("LICENSE", "THIRD_PARTY_NOTICES.md")
 SUMMARY = "SVKT trace viewer (svkt_viewer) and command-line tool (svkt), prebuilt for Windows and Linux"
-# The wheel contains SVKT (MIT), Dear ImGui (MIT), GLFW (zlib) and the Roboto font (Apache-2.0).
-LICENSE_EXPRESSION = "MIT AND Zlib AND Apache-2.0"
+# The wheel contains SVKT (MIT), Dear ImGui (MIT), GLFW (zlib), the Roboto font (Apache-2.0) and Monocypher
+# (dual BSD-2-Clause / CC0-1.0, used under BSD-2-Clause; third_party/monocypher, in both programs).
+LICENSE_EXPRESSION = "MIT AND Zlib AND Apache-2.0 AND BSD-2-Clause"
 CLASSIFIERS = (
     "Development Status :: 3 - Alpha",
     "Environment :: Win32 (MS Windows)",

@@ -1,7 +1,7 @@
 // svkt - command line tool (DESIGN section 3).
 //
 //   svkt discover [--seconds N] [--no-multicast] [--registry-dir DIR] [--ssh [USER@]HOST]...
-//   svkt capture ENDPOINT... -o out.svkt [--seconds N] [--queue-mb M]
+//   svkt capture ENDPOINT... -o out.svkt [--seconds N] [--queue-mb M] [--auth-* ...]
 //       ENDPOINT: HOST[:PORT], or through an ssh tunnel ssh://[USER@]HOST[:PORT]
 //   svkt convert in.svkt -o out.json|out.svkt
 //   svkt info in.svkt [--tracks] [--bench] [--budget-mb M] [--severity warning|error [--limit N]]
@@ -44,8 +44,10 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <io.h>  // _isatty
 #else
 #include <signal.h>  // sigaction
+#include <unistd.h>  // isatty
 #endif
 
 using namespace svkt::reader;
@@ -99,18 +101,29 @@ void install_stop_handlers() {
 
 // Prints the usage to `f` (stdout for an explicit --help) and returns the exit code of a usage error.
 int usage(std::FILE* f = stderr) {
-    std::fprintf(f,
-                 "usage:\n"
-                 "  svkt discover [--seconds N] [--no-multicast] [--registry-dir DIR]\n"
-                 "                [--ssh [USER@]HOST]...   (the producers of those machines instead, over ssh)\n"
-                 "  svkt capture ENDPOINT... -o out.svkt [--seconds N] [--queue-mb M]\n"
-                 "                ENDPOINT: HOST[:PORT], or through an ssh tunnel ssh://[USER@]HOST[:PORT]\n"
-                 "                          (PORT: the producer's port on that machine, default 47474)\n"
-                 "  svkt convert in.svkt -o out.json|out.svkt\n"
-                 "  svkt info in.svkt [--tracks] [--bench] [--budget-mb M] [--severity warning|error [--limit N]]\n"
-                 "  svkt gen -o big.svkt [--zones N] [--streams S] [--threads T] [--fibers F] [--seed X]\n"
-                 "                       [--same-domain] [--quiet]\n"
-                 "  svkt --version\n");
+    std::fprintf(
+        f,
+        "usage:\n"
+        "  svkt discover [--seconds N] [--no-multicast] [--registry-dir DIR]\n"
+        "                [--ssh [USER@]HOST]...   (the producers of those machines instead, over ssh)\n"
+        "  svkt capture ENDPOINT... -o out.svkt [--seconds N] [--queue-mb M]\n"
+        "                ENDPOINT: HOST[:PORT], or through an ssh tunnel ssh://[USER@]HOST[:PORT]\n"
+        "                          (PORT: the producer's port on that machine, default 47474)\n"
+        "                authentication, for producers that require it (applies to every ENDPOINT):\n"
+        "                --auth-user NAME        user name of the password method (else $SVKT_AUTH_USER)\n"
+        "                --auth-password-stdin   the password from the first line of stdin\n"
+        "                                        (else $SVKT_AUTH_PASSWORD)\n"
+        "                --auth-token-stdin      the token from the first line of stdin (else $SVKT_AUTH_TOKEN)\n"
+        "                --auth-key FILE         private key file (else $SVKT_AUTH_KEY, else the default key\n"
+        "                                        file id_ed25519 in svkt's configuration directory)\n"
+        "                --auth-method NAME      password | token | key: only this method (default: automatic)\n"
+        "                --auth-allow-cleartext  send a password / token to an address that is not loopback\n"
+        "                                        (not tunnelled: it travels unencrypted)\n"
+        "  svkt convert in.svkt -o out.json|out.svkt\n"
+        "  svkt info in.svkt [--tracks] [--bench] [--budget-mb M] [--severity warning|error [--limit N]]\n"
+        "  svkt gen -o big.svkt [--zones N] [--streams S] [--threads T] [--fibers F] [--seed X]\n"
+        "                       [--same-domain] [--quiet]\n"
+        "  svkt --version\n");
     return 2;
 }
 
@@ -284,21 +297,98 @@ int cmd_discover(int argc, char** argv) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+bool stdin_is_terminal() {
+#ifdef _WIN32
+    return _isatty(_fileno(stdin)) != 0;
+#else
+    return isatty(STDIN_FILENO) != 0;
+#endif
+}
+
+// The first line of stdin without its line end (a secret piped in: --auth-password-stdin / --auth-token-stdin).
+// False when nothing could be read. Reads at most a little more than the largest credential the protocol allows.
+bool read_stdin_line(std::string& out) {
+    out.clear();
+    constexpr size_t kMax = P::kMaxAuthTokenBytes + 2;
+    for (int c = std::fgetc(stdin); c != EOF && c != '\n'; c = std::fgetc(stdin)) {
+        if (out.size() > kMax) continue;  // (too long: refused later as longer than the limit)
+        out += static_cast<char>(c);
+    }
+    if (!out.empty() && out.back() == '\r') out.pop_back();
+    return !std::ferror(stdin);
+}
+
+// What to set when a producer asked for credentials and none fit (NoCredentials), or refused the default key.
+std::string auth_hint(const AuthStatus& a) {
+    std::string h;
+    const auto add = [&](const char* s) { h += h.empty() ? std::string("; set ") + s : std::string(", or ") + s; };
+    if (a.offered & (1u << uint8_t(P::AuthMethod::Ed25519))) add("--auth-key FILE / $SVKT_AUTH_KEY");
+    if (a.offered & (1u << uint8_t(P::AuthMethod::Token))) add("$SVKT_AUTH_TOKEN / --auth-token-stdin");
+    if (a.offered & (1u << uint8_t(P::AuthMethod::Password)))
+        add("--auth-user NAME / $SVKT_AUTH_USER with $SVKT_AUTH_PASSWORD / --auth-password-stdin");
+    if (a.cleartext_blocked) h += "; --auth-allow-cleartext to send a password / token unencrypted";
+    return h;
+}
+
 int cmd_capture(int argc, char** argv) {
     std::vector<std::string> endpoints;
     std::string out;
     double seconds = 0;  // 0 = until Ctrl+C
     uint64_t queue_mb = 256;
+    AuthOptions auth;
+    auth.use_default_keys = true;
+    bool password_stdin = false, token_stdin = false;
+    // (Secrets are wiped when the capture ends, whichever way.)
+    struct WipeAuth {
+        AuthOptions& a;
+        ~WipeAuth() {
+            svkt::auth::wipe(a.password);
+            svkt::auth::wipe(a.token);
+        }
+    } wipe_auth{auth};
     for (int i = 0; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "-o" && i + 1 < argc) out = argv[++i];
         else if (a == "--seconds" && i + 1 < argc && parse_seconds(argv[i + 1], seconds)) ++i;
         else if (a == "--queue-mb" && i + 1 < argc && parse_u64(argv[i + 1], queue_mb)) ++i;
-        else if (!a.empty() && a[0] == '-') return usage();
+        else if (a == "--auth-user" && i + 1 < argc) auth.username = argv[++i];
+        else if (a == "--auth-key" && i + 1 < argc) auth.key_file = argv[++i];
+        else if (a == "--auth-password-stdin") password_stdin = true;
+        else if (a == "--auth-token-stdin") token_stdin = true;
+        else if (a == "--auth-allow-cleartext") auth.allow_cleartext_network = true;
+        else if (a == "--auth-method" && i + 1 < argc) {
+            const std::string m = argv[++i];
+            if (m == "password") auth.method = uint8_t(P::AuthMethod::Password);
+            else if (m == "token") auth.method = uint8_t(P::AuthMethod::Token);
+            else if (m == "key") auth.method = uint8_t(P::AuthMethod::Ed25519);
+            else {
+                std::fprintf(stderr, "error: --auth-method takes password, token or key\n");
+                return 2;
+            }
+        } else if (!a.empty() && a[0] == '-') return usage();
         else endpoints.push_back(a);
     }
     if (endpoints.empty() || out.empty()) return usage();
     if (queue_mb > (SIZE_MAX >> 20)) return usage();  // shifted into bytes it would wrap
+    if (password_stdin && token_stdin) {
+        std::fprintf(stderr, "error: --auth-password-stdin and --auth-token-stdin exclude each other\n");
+        return 2;
+    }
+    if (password_stdin || token_stdin) {
+        // No prompt without echo in this version: a secret typed at a terminal would be shown.
+        if (stdin_is_terminal()) {
+            std::fprintf(stderr,
+                         "error: %s reads stdin: pipe the secret or set $SVKT_AUTH_PASSWORD / $SVKT_AUTH_TOKEN\n",
+                         password_stdin ? "--auth-password-stdin" : "--auth-token-stdin");
+            return 2;
+        }
+        std::string& field = password_stdin ? auth.password : auth.token;
+        if (!read_stdin_line(field) || field.empty()) {
+            std::fprintf(stderr, "error: no %s on stdin\n", password_stdin ? "password" : "token");
+            return 2;
+        }
+    }
+    auth_from_environment(auth);  // (what the options set is kept)
     // Everything is validated before the output file is touched.
     std::vector<ConnectionOptions> opts;
     for (const std::string& ep : endpoints) {
@@ -309,6 +399,7 @@ int cmd_capture(int argc, char** argv) {
             return 2;
         }
         co.max_queue_bytes = static_cast<size_t>(std::max<uint64_t>(queue_mb, 4)) << 20;
+        co.auth = auth;  // (every endpoint is named on the command line)
         opts.push_back(std::move(co));
     }
     // The output is created (truncated) when the first data arrives, so a capture that receives nothing (no
@@ -343,8 +434,10 @@ int cmd_capture(int argc, char** argv) {
         return opened;
     };
     std::vector<std::shared_ptr<Connection>> conns;
-    for (const ConnectionOptions& co : opts) {
+    for (ConnectionOptions& co : opts) {
         auto c = std::make_shared<Connection>(co);
+        svkt::auth::wipe(co.auth.password);  // (the connection has its own copy)
+        svkt::auth::wipe(co.auth.token);
         c->start();
         conns.push_back(std::move(c));
     }
@@ -359,7 +452,15 @@ int cmd_capture(int argc, char** argv) {
     constexpr size_t kShareBytes = size_t(8) << 20;
     constexpr auto kShareTime = std::chrono::milliseconds(50);
     auto pop = [&](size_t i, Batch& b) { return conns[i]->pop(b); };
+    // Batches before a stream's Hello (an Error of a busy or refusing producer) are dropped, so a producer that never
+    // streams does not truncate an existing output (a new path still gets an empty capture at the end, as when no
+    // producer answers). The connection sets have_hello before it queues the batch that holds the Hello.
+    std::vector<char> streaming(conns.size(), 0);
     auto write = [&](size_t i, const Batch& b) {
+        if (!streaming[i]) {
+            streaming[i] = conns[i]->status().have_hello ? 1 : 0;
+            if (!streaming[i]) return true;
+        }
         if (!ensure_open()) return false;
         fw.write_framed_sequence(static_cast<uint32_t>(i), b.data);
         bytes[i] += b.data.size();
@@ -423,11 +524,15 @@ int cmd_capture(int argc, char** argv) {
                          align_method_name(a.method), fmt_ns(a.offset_ns).c_str(), a.approximate ? " (approx)" : "");
         } else {
             // (st.error may quote the producer's Error message or ssh's output)
-            const std::string why = !st.error.empty()                   ? tty(st.error)
-                                    : st.state == ConnState::Connecting ? "still connecting when the capture ended"
-                                    : st.state == ConnState::Handshake
-                                        ? "connected, but no Hello before the capture ended"
-                                        : conn_state_name(st.state);
+            std::string why = !st.error.empty()                   ? tty(st.error)
+                              : st.state == ConnState::Connecting ? "still connecting when the capture ended"
+                              : st.state == ConnState::Handshake  ? "connected, but no Hello before the capture ended"
+                                                                  : conn_state_name(st.state);
+            // Which options / variables would answer the producer's request for credentials.
+            const ConnectionStatus fin = conns[i]->status();
+            if (fin.auth.outcome == AuthOutcome::NoCredentials ||
+                (fin.auth.outcome == AuthOutcome::Refused && fin.auth.automatic))
+                why += auth_hint(fin.auth);
             std::fprintf(stderr, "stream %zu: %s: no data (%s)\n", i, conns[i]->endpoint().c_str(), why.c_str());
             rc = 1;
         }

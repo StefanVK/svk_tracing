@@ -23,8 +23,8 @@ inline constexpr uint16_t kDefaultPort = 47474;
 inline constexpr uint16_t kPortRange = 16;
 inline constexpr uint16_t kDiscoveryPort = 47473;
 inline constexpr char kDiscoveryGroup[] = "239.255.47.73";
-// 1: TrackKind::Async, 2: severity flag bits, 3: SystemInfo message (PROTOCOL 10)
-inline constexpr uint32_t kMinorRevision = 3;
+// 1: TrackKind::Async, 2: severity flag bits, 3: SystemInfo message, 4: authentication (PROTOCOL 10)
+inline constexpr uint32_t kMinorRevision = 4;
 inline constexpr size_t kMaxRecordBody = 0xFFFF;
 inline constexpr size_t kMaxTextBytes = 4096;
 inline constexpr size_t kEventsSplitSize = 256 * 1024;
@@ -52,7 +52,8 @@ enum class Msg : uint8_t {
     Goodbye = 0x0D,
     Error = 0x0E,
     TierCoverage = 0x0F,
-    SystemInfo = 0x10,  // minor revision 3
+    SystemInfo = 0x10,   // minor revision 3
+    AuthRequest = 0x11,  // minor revision 4 (PROTOCOL 3.3); never stored in files
     // file only
     TimeOffset = 0x20,
     StreamAlignment = 0x21,
@@ -61,6 +62,7 @@ enum class Msg : uint8_t {
     SaveRequest = 0x82,
     SetStreamLevel = 0x83,
     Bye = 0x84,
+    AuthResponse = 0x85,  // minor revision 4 (PROTOCOL 3.3)
 };
 
 enum class Rec : uint8_t {
@@ -80,9 +82,34 @@ enum class TrackKind : uint8_t { Thread = 0, Fiber = 1, Custom = 2, Async = 3 };
 enum class FlowPhase : uint8_t { Begin = 1, Step = 2, End = 3 };
 enum class ArgType : uint8_t { I64 = 1, U64 = 2, F64 = 3, Bool = 4, StrInline = 5, StrId = 6 };
 enum class SaveFormat : uint8_t { Native = 0, ChromeJson = 1 };
-enum class ErrorCode : uint32_t { Busy = 1, VersionMismatch = 2, Protocol = 3 };
+// AuthRequired: the consumer did not authenticate (or not in time); AuthFailed: an AuthResponse was refused;
+// AuthUnavailable: the AuthResponse was not checked (throttled, or no verdict in time). Minor revision 4.
+enum class ErrorCode : uint32_t {
+    Busy = 1,
+    VersionMismatch = 2,
+    Protocol = 3,
+    AuthRequired = 4,
+    AuthFailed = 5,
+    AuthUnavailable = 6,
+};
 enum class ResponseStatus : uint8_t { Ok = 0, Refused = 1, Failed = 2 };
 enum class AlignMethod : uint8_t { SameDomain = 0, Ping = 1, Realtime = 2, Manual = 3 };
+
+// Authentication (minor revision 4, PROTOCOL 3.3): method ids of AuthRequest / AuthResponse.
+enum class AuthMethod : uint8_t { Password = 1, Token = 2, Ed25519 = 3 };
+inline constexpr size_t kAuthNonceSize = 32;
+inline constexpr size_t kAuthPublicKeySize = 32;
+inline constexpr size_t kAuthSignatureSize = 64;
+inline constexpr size_t kMaxAuthUserBytes = 256;
+inline constexpr size_t kMaxAuthPasswordBytes = 1024;
+inline constexpr size_t kMaxAuthTokenBytes = 4096;
+inline constexpr uint32_t kMaxAuthResponseSize = 8192;  // largest value of the size field of an AuthResponse
+// Domain separation of the signed message M = kAuthContext (all 20 bytes, including the terminating 0x00) +
+// producer nonce (32) + consumer nonce (32).
+inline constexpr char kAuthContext[] = "SVKT-AUTH-ED25519-1";
+inline constexpr size_t kAuthContextSize = sizeof(kAuthContext);
+static_assert(kAuthContextSize == 20, "the context string is 19 characters and one 0x00 byte");
+inline constexpr size_t kAuthSignedMessageSize = kAuthContextSize + 2 * kAuthNonceSize;  // 84
 
 namespace caps {
 inline constexpr uint64_t SaveRequest = 1ull << 0;

@@ -41,6 +41,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <new>
 #include <string>
 #include <string_view>
@@ -80,6 +81,58 @@ struct TierConfig {
     Level min_level;
 };
 
+// Optional authentication of consumers (PROTOCOL 3.3). Nothing set = none (the default). Every method that is set is
+// offered; a consumer needs one of them. Not encryption: password and token travel in clear unless the consumer comes
+// through an ssh tunnel, and the producer does not prove its own identity (USER_GUIDE "Remote access").
+//
+// A configuration error (below) starts no server: init() still returns true and records, and the library writes
+// "svkt: streaming server not started: auth: <reason>" to stderr (the reason never contains a credential). So a
+// misconfigured authentication never opens an unauthenticated port. Errors: `required` with no method set;
+// password_check together with username / password; only one of username / password; token_check together with
+// token; an allowed_keys entry that is not exactly a usable "ssh-ed25519 <base64> [comment]" line; a fixed credential
+// above its size limit (user name 256, password 1024, token 4096 bytes), not valid UTF-8 or containing U+0000; no OS
+// random source.
+//
+// The library keeps only SHA-512 digests of the fixed user name, password and token; the strings in its own copies of
+// the Config are wiped before init() returns (also when it fails). Like the other server settings, the configuration of the first
+// successful init() is kept for the life of the process.
+//
+// Callbacks (password_check, token_check):
+//  * They run on the library thread "svkt-auth", one call at a time per server, never on an application thread or
+//    on the streaming thread; they must be safe to call from there. A callback may block (a database lookup):
+//    streaming to connected consumers goes on, only other logins wait. One that never returns blocks every later
+//    login.
+//  * They are called for every attempt of ANY peer that reaches the port: up to 5 at once per method, then 1 per
+//    second. Do not check against accounts that lock after failed attempts (an attacker who knows a user name could
+//    lock it), and never check directory passwords (LDAP, OS accounts) unless every consumer connects through an
+//    ssh tunnel to a producer it trusts.
+//  * Returning true allows the consumer. An exception counts as false. The string_views are valid during the call
+//    only (the library wipes its copies afterwards). Empty passwords and tokens never reach a callback; an empty user
+//    name can.
+//  * They must not call svkt::init() or svkt::shutdown(); recording trace events is fine. After a shutdown() that
+//    timed out (3 s, a hung callback) a callback may still be running, also while calls from the next init()'s server
+//    start. Code in a DLL that is unloaded while the library lives must not be a callback.
+struct AuthConfig {
+    // true: no server is started unless at least one method below is set. Set it whenever a credential comes from a
+    // file, the environment or a configuration list, so an empty value cannot silently turn authentication off.
+    bool required = false;
+    // Password method: either one fixed pair (both non-empty) ...
+    std::string username;
+    std::string password;
+    // ... or a check of your own (do not set both).
+    std::function<bool(std::string_view username, std::string_view password)> password_check;
+    // Token method: one fixed token, or a check of your own (do not set both).
+    std::string token;
+    std::function<bool(std::string_view token)> token_check;
+    // Key method: OpenSSH public key lines ("ssh-ed25519 AAAA... comment", no options); the consumer proves that it
+    // holds the private key of one of them. allowed_keys_file: an authorized_keys-style file (UTF-8 path), read at
+    // each attempt, so keys can be added or removed while the application runs; only unrestricted ssh-ed25519 lines
+    // count (lines with options such as from= or command= are skipped). A missing file is not an error (nobody gets
+    // in with a key until it exists). The file and its directory must be writable only by the application's user.
+    std::vector<std::string> allowed_keys;
+    std::string allowed_keys_file;
+};
+
 struct Config {
     std::string process_name;             // default: executable name
     uint32_t chunk_size = 32 * 1024;      // all trace memory is one pool of chunks of this size (4 KiB .. 1 MiB)
@@ -102,8 +155,8 @@ struct Config {
     bool lock_memory = false;
     bool enable_server = true;
     // IPv4 address the server listens on. The default is loopback: only consumers on this machine can
-    // connect. The stream is neither authenticated nor encrypted, so listening on the network is an
-    // explicit choice: "0.0.0.0" (every interface) or one interface's address. For a remote viewer
+    // connect. The stream is not encrypted and, unless `auth` is set, not authenticated, so listening on the network
+    // is an explicit choice: "0.0.0.0" (every interface) or one interface's address. For a remote viewer
     // prefer an SSH tunnel to the loopback port (USER_GUIDE "Remote access"). An empty string is refused
     // (no server; it would otherwise listen on every interface). The local registry file is written
     // only for "127.0.0.1" and "0.0.0.0", where a local consumer can reach the port on 127.0.0.1.
@@ -141,6 +194,8 @@ struct Config {
     // tier keeps it; its rates (CPU %, faults/s, ...) are averaged since the previous such sample.
     uint32_t metrics_interval_ms = 100;
     uint32_t metrics_important_ms = 1000;
+    // Authentication of consumers (see AuthConfig); default: none. Ignored when enable_server is false.
+    AuthConfig auth;
 };
 
 // Initializes the library (allocates and pre-faults the chunk pool, calibrates clocks,
@@ -215,6 +270,9 @@ struct Stats {
     bool client_connected;  // at least one consumer is connected
     uint16_t port;          // port the streaming server listens on; 0 = no server
     bool memory_locked;     // Config::lock_memory succeeded
+    // connections refused with "authentication failed" (Config::auth) since the first init(); an application can
+    // alarm on it
+    uint64_t auth_failures;
 };
 Stats stats();
 

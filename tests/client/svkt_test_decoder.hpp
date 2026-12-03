@@ -136,6 +136,10 @@ struct ErrorMsg {
     uint32_t code;
     std::string message;
 };
+struct AuthRequestMsg {  // PROTOCOL 3.3 (producer -> consumer, live streams only)
+    uint8_t nonce[32] = {};
+    std::vector<uint8_t> methods;
+};
 
 struct File {
     std::vector<std::string> errors;
@@ -172,6 +176,7 @@ struct File {
     std::vector<PongMsg> pongs;
     std::vector<ResponseMsg> responses;
     std::vector<ErrorMsg> error_msgs;
+    std::vector<AuthRequestMsg> auth_requests;
     std::vector<uint8_t> msg_types;  // first 100000 message types in arrival order
     size_t message_count = 0;
     size_t trackdefs_received = 0;  // TrackDef messages (incl. re-sends)
@@ -532,6 +537,19 @@ inline void decode_message(File& f, Reader& m, uint32_t size) {
             break;
         }
         case svkt::proto::Msg::Goodbye: f.goodbye = true; break;
+        case svkt::proto::Msg::AuthRequest: {
+            // nonce[32], u8 method_count, u8 methods[method_count]; trailing bytes ignored
+            AuthRequestMsg a;
+            for (uint8_t& b : a.nonce) b = m.u8();
+            const uint8_t n = m.u8();
+            if (m.ok() && m.remaining() < n) {
+                f.errors.push_back("truncated AuthRequest (method_count beyond the payload)");
+                break;
+            }
+            for (uint8_t i = 0; i < n && m.ok(); ++i) a.methods.push_back(m.u8());
+            if (m.ok()) f.auth_requests.push_back(std::move(a));
+            break;
+        }
         default: break;  // unknown/other types are skipped
     }
     if (!m.ok()) f.errors.push_back("malformed message type " + std::to_string(type));

@@ -61,6 +61,7 @@ add_library(svkt_viewer_lib STATIC
   src/app.cpp
   src/app_panels.cpp
   src/app_sources.cpp
+  src/auth_prompt.cpp
   src/file_dialog.cpp
   src/format.cpp
   src/histogram_plot.cpp

@@ -6,6 +6,7 @@
 
 #include <imgui.h>
 #include <imgui_internal.h>  // ClosePopupsExceptModals
+#include <svkt/auth.hpp>
 #include <svkt/reader/export.hpp>
 #include <svkt/reader/platform.hpp>
 
@@ -177,9 +178,13 @@ App::App(const AppOptions& opt) : opt_(opt), model_(ModelOptions{}), timeline_(m
     timeline_.settings.ingest_budget_ms = float(opt_.ingest_budget_ms);
     timeline_.settings.memory_budget_mib = memory_budget_mb_ = memory_budget_applied_mb_ =
         float(double(opt_.memory_budget_bytes) / 1048576.0);
+    cli_auth_ = opt_.command_line_auth;
+    auth_from_environment(cli_auth_);  // (fills only what the command line left unset)
+    cli_auth_.use_default_keys = true;
     if (opt_.discovery) {
         DiscoveryOptions d;
         d.multicast = opt_.multicast;
+        d.registry_dir = opt_.registry_dir;
         discovery_ = std::make_unique<Discovery>(d);
         if (!discovery_->start() && opt_.multicast)
             log("discovery: multicast unavailable (" + discovery_->multicast_error() +
@@ -189,6 +194,14 @@ App::App(const AppOptions& opt) : opt_(opt), model_(ModelOptions{}), timeline_(m
 
 App::~App() {
     if (discovery_) discovery_->stop();
+    for (auto& [endpoint, e] : auth_by_endpoint_) {
+        auth::wipe(e.auth.password);
+        auth::wipe(e.auth.token);
+    }
+    for (AuthOptions* a : {&auth_last_entered_, &cli_auth_}) {
+        auth::wipe(a->password);
+        auth::wipe(a->token);
+    }
 }
 
 void App::log(std::string line) {
@@ -341,7 +354,7 @@ void App::frame() {
 
 void App::handle_shortcuts() {
     ImGuiIO& io = ImGui::GetIO();
-    if (dialog_.is_open()) return;
+    if (dialog_.is_open() || auth_prompt_.is_open()) return;
     const bool popup = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
     // The mouse's back / forward buttons (X1 / X2; ImGui buttons 3 / 4), also while typing in a text field.
     if (!popup && ImGui::IsMouseClicked(3)) go_back_forward(false);
@@ -884,6 +897,7 @@ void App::draw_dialogs() {
         }
         if (!again) dialog_purpose_ = DialogPurpose::None;
     }
+    update_auth_prompt();
     if (pending_save_frames_ > 0) {
         const ImGuiViewport* vp = ImGui::GetMainViewport();
         ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f, vp->WorkPos.y + vp->WorkSize.y * 0.5f),
@@ -996,6 +1010,20 @@ void App::draw_dialogs() {
                 "is evicted first, at the same time on every track (the last second always stays).\n"
                 "Below Important it goes earlier: the older half of what is kept may hold\n"
                 "Important+ only. The timeline shades both ranges.");
+            // The key file for producers that require authentication. The field follows the setting (a key file
+            // that worked in the prompt is put there too); each edit goes to the setting at once.
+            std::string& key_file = tl.settings.auth_key_file;
+            if (key_file != auth_key_buf_) FileDialog::copy_utf8(auth_key_buf_, sizeof(auth_key_buf_), key_file);
+            ImGui::SetNextItemWidth(ImGui::GetFontSize() * 22);
+            if (ImGui::InputTextWithHint("key file (authentication)", "the default key file", auth_key_buf_,
+                                         sizeof(auth_key_buf_)))
+                key_file = auth_key_buf_;
+            const std::string def = default_key_path();
+            ImGui::SetItemTooltip(
+                "Private key file for producers that require authentication with a key: OpenSSH Ed25519\n"
+                "without a passphrase (ssh-keygen -t ed25519 -N \"\"). Used for every producer; empty: the\n"
+                "default key file, if it exists:\n%s",
+                def.empty() ? "(none: no configuration directory)" : def.c_str());
         }
         ImGui::End();
     }

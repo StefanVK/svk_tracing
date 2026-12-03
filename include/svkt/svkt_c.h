@@ -46,8 +46,9 @@ extern "C" {
 
 /* 2: severities (svkt_instant_sev, svkt_message_sev, svkt_zone_severity)
  * 3: svkt_stats.struct_size (set by the caller), svkt_c_api_version()
- * 4: svkt_config.reserved0 (no tail padding), svkt_init() fails for struct_size 0 */
-#define SVKT_C_API_VERSION 4
+ * 4: svkt_config.reserved0 (no tail padding), svkt_init() fails for struct_size 0
+ * 5: svkt_config.auth_* (authentication of consumers), svkt_stats.auth_failures */
+#define SVKT_C_API_VERSION 5
 
 #define SVKT_LEVEL_DETAIL 0
 #define SVKT_LEVEL_NORMAL 1
@@ -72,6 +73,14 @@ typedef struct svkt_tier_config {
     uint8_t min_level; /* SVKT_LEVEL_* */
 } svkt_tier_config;
 
+/* Authentication callbacks (svkt_config.auth_password_fn / auth_token_fn). Return non-zero to allow. Called on the
+ * library thread "svkt-auth", one call at a time, for every attempt of ANY peer that reaches the port (up to 5 at once
+ * per method, then 1 per second); may block; must not call svkt_init / svkt_shutdown. Strings are NUL-terminated
+ * UTF-8, valid during the call only; empty passwords and tokens never reach a callback. See svkt.hpp AuthConfig for
+ * the full contract (account lockout, directory passwords, DLL unload). */
+typedef int (*svkt_auth_password_fn)(void* user_data, const char* username, const char* password);
+typedef int (*svkt_auth_token_fn)(void* user_data, const char* token);
+
 /* Configuration; initialize with svkt_config_init() (defaults of svkt::Config), then modify. A caller that fills
  * it by hand zeroes the whole struct first and sets struct_size = sizeof(svkt_config).
  *
@@ -93,7 +102,8 @@ typedef struct svkt_config {
     int32_t lock_memory;
     int32_t enable_server;
     const char* bind_address; /* NULL = "127.0.0.1" (this machine only); "0.0.0.0" = every interface;
-                                 "" is refused (no server), see svkt::Config::bind_address */
+                                 "" is refused (no server), see svkt::Config::bind_address. The stream is not
+                                 encrypted and, unless auth_* below is set, not authenticated. */
     uint16_t port;            /* 0 = ephemeral */
     uint16_t port_range;
     int32_t enable_discovery; /* local registry file */
@@ -110,7 +120,22 @@ typedef struct svkt_config {
     uint32_t metrics_important_ms; /* one sample this often at SVKT_LEVEL_IMPORTANT; 0 = none */
     int32_t discovery_multicast;   /* also announce by multicast (needs enable_discovery); default 1 */
     uint32_t max_consumers;        /* consumers served at the same time (1 .. 64); default 4 */
-    uint32_t reserved0;            /* must be 0 (svkt_config_init sets it); ends the struct without padding */
+    uint32_t reserved0;            /* must be 0 (svkt_config_init sets it) */
+    /* Since C API 5: authentication of consumers (svkt::AuthConfig, PROTOCOL 3.3); all 0 / NULL = none. Every
+     * method that is set is offered. Strings are copied by svkt_init; the function pointers and auth_user_data must
+     * stay valid for the life of the process. A configuration error starts no server (svkt_init still returns 1;
+     * one line on stderr): the errors of svkt::AuthConfig, and a non-NULL empty string for auth_username,
+     * auth_password, auth_token or auth_allowed_keys_file, or a non-NULL auth_allowed_keys without any key line. */
+    int32_t auth_required;     /* non-zero: no server unless a method below is set */
+    uint32_t reserved1;        /* must be 0 */
+    const char* auth_username; /* fixed pair: set both ... */
+    const char* auth_password;
+    svkt_auth_password_fn auth_password_fn; /* ... or a check (not both) */
+    const char* auth_token;                 /* fixed token, or a check (not both) */
+    svkt_auth_token_fn auth_token_fn;
+    void* auth_user_data;               /* passed to both callbacks */
+    const char* auth_allowed_keys;      /* "ssh-ed25519 AAAA... comment" lines separated by '\n' */
+    const char* auth_allowed_keys_file; /* authorized_keys-style file (UTF-8 path), read at each attempt */
 } svkt_config;
 
 /* Library counters, filled by svkt_get_stats(); the fields are those of svkt::Stats (documented in svkt.hpp). */
@@ -124,6 +149,7 @@ typedef struct svkt_stats {
     int32_t client_connected;
     uint16_t port;
     int32_t memory_locked;
+    uint64_t auth_failures; /* since C API 5 */
 } svkt_stats;
 
 /* Caller-held zone state (runtime name, args and flows are stored inline, 256 bytes max). */

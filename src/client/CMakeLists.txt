@@ -15,8 +15,13 @@ add_library(svkt STATIC
   coro.cpp         # fiber wake flows for include/svkt/coro.hpp
   metrics.cpp      # process metrics thread ("sys.*" counters)
   c_api.cpp        # include/svkt/svkt_c.h
+  # Shared with svkt_reader: authentication helpers and the vendored Monocypher objects (third_party/monocypher)
+  ${PROJECT_SOURCE_DIR}/src/common/svkt/auth.cpp
+  $<TARGET_OBJECTS:svkt_monocypher>
 )
 add_library(svkt::svkt ALIAS svkt)
+# monocypher.h for auth.cpp (SYSTEM: its declarations are not ours to warn about)
+target_include_directories(svkt SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/third_party/monocypher)
 
 # GCC 11's SLP vectorizer packs general-purpose values of the inlined hot path (zone begin/end,
 # record header words, chunk bookkeeping) into XMM vector stores in core.cpp, which made a named

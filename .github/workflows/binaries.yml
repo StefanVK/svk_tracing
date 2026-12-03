@@ -30,6 +30,11 @@ on:
       - "CMakeLists.txt"
       - "viewer/CMakeLists.txt"
       - "tools/cli/CMakeLists.txt"
+      # Vendored code that ships in both binaries (Monocypher) and the shared sources that compile it
+      - "third_party/**"
+      - "src/common/**"
+      - "src/reader/CMakeLists.txt"
+      - "src/client/CMakeLists.txt"
 
 permissions:
   contents: read

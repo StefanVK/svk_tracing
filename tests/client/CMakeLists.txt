@@ -55,6 +55,23 @@ else()
   set_source_files_properties(test_c_api.c PROPERTIES COMPILE_OPTIONS "-std=c99")
 endif()
 
+# Optional consumer authentication. Shared helpers (src/common/svkt/auth.cpp, vendored Monocypher) against the edge
+# vectors that python/tests/test_ed25519.py reads too; no server.
+svkt_client_test(svkt_client_auth_crypto_tests test_auth_crypto.cpp)
+target_compile_definitions(svkt_client_auth_crypto_tests PRIVATE
+  SVKT_TEST_ED25519_VECTORS="${PROJECT_SOURCE_DIR}/tests/common/ed25519_vectors.txt")
+# The producer tests, one process per configuration (init() runs once per process): registered once their source
+# exists (re-run CMake after adding one).
+foreach(t auth auth_callback auth_config auth_setup)
+  if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/test_${t}.cpp)
+    svkt_client_test(svkt_client_${t}_tests test_${t}.cpp)
+  endif()
+endforeach()
+# AuthPerf: a non-member key attempt against a large keys file costs no curve operation per line
+if(TARGET svkt_client_auth_tests)
+  svkt_client_perf_test(svkt_client_auth_tests)
+endif()
+
 # Streaming throughput / overhead benchmark with a live consumer (not run by ctest).
 add_executable(svkt_stream_bench stream_bench.cpp)
 target_link_libraries(svkt_stream_bench PRIVATE svkt::internal)

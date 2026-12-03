@@ -89,6 +89,11 @@ def error(code, msg):
     return P.frame(P.MSG_ERROR, _ERROR.pack(code) + P.pack_str(msg)[0])
 
 
+def auth_request(nonce, methods):
+    """AuthRequest (PROTOCOL 3.3): nonce[32] · u8 method_count · methods (ascending)."""
+    return P.frame(P.MSG_AUTH_REQUEST, bytes(nonce) + bytes((len(methods),)) + bytes(methods))
+
+
 def int_text(v):
     """Decimal text of an int of any size. Python refuses str() of ints with
     more than ~4300 digits (ValueError); those are written in hex instead.

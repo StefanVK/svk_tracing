@@ -1,7 +1,10 @@
 // svkt CLI: producer-supplied text (announcements in the registry directory, names and strings in a file) reaches the
 // terminal without control bytes (DESIGN section 3); capture's bounded drain passes and its orderly stop on other
-// signals than Ctrl+C; convert replacing a file only once the new one is complete; info on extreme offsets.
+// signals than Ctrl+C; convert replacing a file only once the new one is complete; info on extreme offsets; capture
+// from producers that require authentication.
 #include "builder.hpp"
+#include "key_files.hpp"
+#include "mock_producer.hpp"
 #include "temp_path.hpp"
 #include "net.hpp"
 #include "../../tools/cli/capture_drain.hpp"
@@ -520,5 +523,141 @@ TEST(CliOutput, CliInfoOnStreamsWithExtremeOffsetsPrintsSaturatedSpansNotWrapped
     EXPECT_NE(text.find(" +9223372036.855 s  stream 2"), std::string::npos);  // saturated (was negative: wrapped)
     EXPECT_EQ(text.find("+-"), std::string::npos);
     EXPECT_NE(text.find("LOD sweep"), std::string::npos);
+}
+
+namespace {
+// The CLI's environment for the authentication tests: no SVKT_AUTH_* variable, and a configuration directory (the
+// default key file's) in an empty temporary directory.
+struct CliAuthEnv {
+    svkt::test::TempPath config{"test_cli_auth_config"};
+    svkt::test::EnvOverride user{"SVKT_AUTH_USER", ""}, password{"SVKT_AUTH_PASSWORD", ""},
+        token{"SVKT_AUTH_TOKEN", ""}, key{"SVKT_AUTH_KEY", ""};
+#ifdef _WIN32
+    svkt::test::EnvOverride appdata{"APPDATA", config.str()};
+#else
+    svkt::test::EnvOverride xdg{"XDG_CONFIG_HOME", config.str()}, home{"HOME", config.str()};
+#endif
+};
+
+svkt::test::MockProducer::Auth token_auth() {
+    svkt::test::MockProducer::Auth a;
+    a.require = true;
+    a.methods = {uint8_t(P::AuthMethod::Token)};
+    a.token = "s3cret";
+    return a;
+}
+
+std::string capture_args(const svkt::test::MockProducer& mock, const svkt::test::TempPath& out) {
+    return "capture 127.0.0.1:" + std::to_string(mock.port) + " -o \"" + out.str() + "\" --seconds 1.5";
+}
+
+size_t zones_in(const svkt::test::TempPath& file) {
+    svkt::reader::TraceModel m;
+    std::string err;
+    if (!m.load_file(file.str(), &err) || m.streams().size() != 1) return 0;
+    return m.stream(0).zone_count();
+}
+}  // namespace
+
+// cli: the usage lists the authentication options
+TEST(CliOutput, CliUsageListsTheAuthenticationOptions) {
+    const svkt::test::TempPath tmp_log("test_cli_auth_usage.log");
+    EXPECT_EQ(run_cli("--help", tmp_log), 0);
+    const std::string text = svkt::test::read_file(tmp_log.path());
+    for (const char* o : {"--auth-user NAME", "--auth-password-stdin", "--auth-token-stdin", "--auth-key FILE",
+                          "--auth-method NAME", "--auth-allow-cleartext"})
+        EXPECT_NE(text.find(o), std::string::npos) << o;
+}
+
+// cli: capture from a producer that requires a token: from the environment or stdin it captures; without it the
+// stream line says what to set; a wrong token and a busy producer leave an existing output file unchanged
+TEST(CliOutput, CliCaptureFromAProducerThatRequiresAToken) {
+    const CliAuthEnv env;
+    svkt::test::MockProducer mock(svkt::test::MockProducer::Mode::Normal, 0, token_auth());
+    const svkt::test::TempPath out("test_cli_auth_token.svkt"), log("test_cli_auth_token.log");
+    {
+        const int rc = run_cli(capture_args(mock, out), log);
+        const std::string text = svkt::test::read_file(log.path());
+        SCOPED_TRACE(text);
+        EXPECT_NE(rc, 0);
+        EXPECT_NE(text.find("the producer requires authentication (token); no credentials for it are set; set "
+                            "$SVKT_AUTH_TOKEN / --auth-token-stdin"),
+                  std::string::npos);
+        EXPECT_EQ(mock.auth_responses.load(), 0);
+    }
+    {
+        const svkt::test::EnvOverride token("SVKT_AUTH_TOKEN", "s3cret");
+        const int rc = run_cli(capture_args(mock, out), log);
+        const std::string text = svkt::test::read_file(log.path());
+        SCOPED_TRACE(text);
+        EXPECT_EQ(rc, 0);
+        EXPECT_EQ(text.find("s3cret"), std::string::npos);  // never printed
+        EXPECT_EQ(zones_in(out), 10u);
+    }
+    {
+        const svkt::test::TempPath secret("test_cli_auth_token_stdin.txt");
+        {
+            std::ofstream f(secret.path(), std::ios::binary);
+            f << "s3cret\n";
+        }
+        std::filesystem::remove(out.path());
+        const int rc = run_cli(capture_args(mock, out) + " --auth-token-stdin < \"" + secret.str() + "\"", log);
+        SCOPED_TRACE(svkt::test::read_file(log.path()));
+        EXPECT_EQ(rc, 0);
+        EXPECT_EQ(zones_in(out), 10u);
+    }
+    // A wrong token: the existing output stays as it was.
+    {
+        const std::string before = svkt::test::read_file(out.path());
+        const svkt::test::EnvOverride token("SVKT_AUTH_TOKEN", "wrong");
+        const int rc = run_cli(capture_args(mock, out), log);
+        const std::string text = svkt::test::read_file(log.path());
+        SCOPED_TRACE(text);
+        EXPECT_NE(rc, 0);
+        EXPECT_NE(text.find("no data (authentication failed (token))"), std::string::npos);
+        EXPECT_NE(text.find("left unchanged"), std::string::npos);
+        EXPECT_EQ(svkt::test::read_file(out.path()), before);
+    }
+    // A producer that is busy after the authentication: the same.
+    {
+        svkt::test::MockProducer busy(svkt::test::MockProducer::Mode::Busy, 0, token_auth());
+        const std::string before = svkt::test::read_file(out.path());
+        const svkt::test::EnvOverride token("SVKT_AUTH_TOKEN", "s3cret");
+        const int rc = run_cli(capture_args(busy, out), log);
+        const std::string text = svkt::test::read_file(log.path());
+        SCOPED_TRACE(text);
+        EXPECT_NE(rc, 0);
+        EXPECT_NE(text.find("producer busy"), std::string::npos);
+        EXPECT_EQ(svkt::test::read_file(out.path()), before);
+    }
+}
+
+// cli: a refused key falls back to the password (SVKT_AUTH_KEY, SVKT_AUTH_USER, SVKT_AUTH_PASSWORD), and the capture
+// has the data
+TEST(CliOutput, CliCaptureKeyRefusedThenPasswordAccepted) {
+    const CliAuthEnv env;
+    const svkt::test::TempPath key_file("test_cli_auth_key");
+    {
+        const std::string text = svkt::test::openssh_key_file(svkt::test::test_seed(0x31));
+        std::ofstream f(key_file.path(), std::ios::binary);
+        f.write(text.data(), std::streamsize(text.size()));
+    }
+    svkt::auth::Key32 other{};
+    svkt::auth::ed25519_public_key(svkt::test::test_seed(0x32), other);
+    svkt::test::MockProducer::Auth a;
+    a.require = true;
+    a.methods = {uint8_t(P::AuthMethod::Password), uint8_t(P::AuthMethod::Ed25519)};
+    a.user = "op";
+    a.password = "pw";
+    a.keys = {other};
+    svkt::test::MockProducer mock(svkt::test::MockProducer::Mode::Normal, 0, a);
+    const svkt::test::TempPath out("test_cli_auth_fallback.svkt"), log("test_cli_auth_fallback.log");
+    const svkt::test::EnvOverride k("SVKT_AUTH_KEY", key_file.str()), u("SVKT_AUTH_USER", "op"),
+        p("SVKT_AUTH_PASSWORD", "pw");
+    const int rc = run_cli(capture_args(mock, out), log);
+    SCOPED_TRACE(svkt::test::read_file(log.path()));
+    EXPECT_EQ(rc, 0);
+    EXPECT_EQ(mock.connections.load(), 2);
+    EXPECT_EQ(zones_in(out), 10u);
 }
 #endif

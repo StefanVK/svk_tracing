@@ -12,8 +12,8 @@
 
 namespace svkt::viewer {
 
-// %APPDATA%\svkt\viewer.ini on Windows; $XDG_CONFIG_HOME/svkt/viewer.ini or ~/.config/svkt/viewer.ini elsewhere.
-// Empty when the variables are unset.
+// viewer.ini in reader::config_directory(): %APPDATA%\svkt\viewer.ini on Windows; $XDG_CONFIG_HOME/svkt/viewer.ini
+// or ~/.config/svkt/viewer.ini elsewhere. Empty when the variables are unset.
 std::filesystem::path default_prefs_path();
 
 // The settings as file text (every key, in a fixed order).

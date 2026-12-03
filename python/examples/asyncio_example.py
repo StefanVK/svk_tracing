@@ -95,9 +95,27 @@ if __name__ == "__main__":
     ap.add_argument("--no-discovery", action="store_true")
     ap.add_argument("--out", help="save a .svkt snapshot at the end")
     ap.add_argument("--json", help="export Chrome Trace Event JSON at the end")
+    # Authentication of consumers (USER_GUIDE "Remote access"). Secrets on the command line show in the
+    # process list: fine for a demo, not for production (use a file or the environment there).
+    ap.add_argument("--auth-token", metavar="T", help="consumers must send this token")
+    ap.add_argument("--auth-password", metavar="USER:PASS", help="consumers must send this user and password")
+    ap.add_argument("--auth-keys", metavar="FILE",
+                    help="authorized_keys-style file: consumers prove they hold one of its ssh-ed25519 keys")
     a = ap.parse_args()
+    auth = {}
+    if a.auth_token is not None:
+        auth["auth_token"] = a.auth_token
+    if a.auth_password is not None:
+        user, sep, pw = a.auth_password.partition(":")
+        if not sep:
+            ap.error("--auth-password needs USER:PASS")
+        auth.update(auth_username=user, auth_password=pw)
+    if a.auth_keys is not None:
+        auth["auth_allowed_keys_file"] = a.auth_keys
+    if auth:
+        auth["auth_required"] = True
     svkt.init("asyncio_example", port=a.port, enable_server=not a.no_server,
-              enable_discovery=not a.no_discovery)
+              enable_discovery=not a.no_discovery, **auth)
     if not a.no_server:
         print("SVKT producer listening on port %d" % svkt.port())
     svkt.set_thread_name("event loop")

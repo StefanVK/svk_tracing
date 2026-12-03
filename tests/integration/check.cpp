@@ -9,6 +9,15 @@
 //   svkt_integration_check save-request HOST:PORT [--format native|json] [--tag TAG] [--timeout S]
 //       Connects with the reader's Connection, waits for the history to complete, sends a SaveRequest and waits
 //       for the Response. Prints "saved: <path>" and exits 0 when the producer reports success.
+//   svkt_integration_check auth HOST:PORT [--auth-user U] [--auth-password P] [--auth-token T] [--auth-key FILE]
+//                                        [--auth-method password|token|key] [--expect accepted|refused|...]
+//                                        [--expect-used M] [--expect-tried M,M] [--expect-offered M,M]
+//                                        [--until goodbye|history] [--process NAME] [--min-zones N] [--timeout S]
+//       Connects with the reader's Connection and these credentials (PROTOCOL 3.3; never the default key) into a
+//       TraceModel and checks how the authentication ended (ConnectionStatus::auth). accepted: streams until the
+//       producer's Goodbye (or, --until history, until the history is complete) and checks the capture: Hello,
+//       history, zones, no malformed messages. Any other outcome: no Hello and no data. Exit 0 = all checks hold.
+//       Secrets on the command line are for tests only.
 //
 // Loading several files into one model exercises the multi-stream merge (streams keyed by instance_id) and the
 // file alignment rules (same clock domain as the consumer / as each other).
@@ -19,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <set>
 #include <string>
 #include <thread>
@@ -117,9 +127,11 @@ bool load(R::TraceModel& m, const std::vector<std::string>& files) {
 }
 
 void print_summary(const R::TraceModel& m, const FlowSummary& fs) {
+    // An empty model (a refused authentication) has no time range: its first / last are the sentinels.
+    const bool has_range = m.timeline_last() >= m.timeline_first();
     std::printf("%zu stream(s), %llu zones, %llu events, timeline span %s\n", m.streams().size(),
                 static_cast<unsigned long long>(m.total_zones()), static_cast<unsigned long long>(m.total_events()),
-                fmt_ms(m.timeline_last() - m.timeline_first()).c_str());
+                has_range ? fmt_ms(m.timeline_last() - m.timeline_first()).c_str() : "-");
     for (const auto& sp : m.streams()) {
         const R::Stream& s = *sp;
         std::printf(
@@ -303,22 +315,207 @@ int cmd_save_request(int argc, char** argv) {
     return 1;
 }
 
+const char* outcome_name(R::AuthOutcome o) {
+    switch (o) {
+        case R::AuthOutcome::None: return "none";
+        case R::AuthOutcome::Sent: return "sent";
+        case R::AuthOutcome::Accepted: return "accepted";
+        case R::AuthOutcome::NoCredentials: return "nocredentials";
+        case R::AuthOutcome::Refused: return "refused";
+        case R::AuthOutcome::Unavailable: return "unavailable";
+    }
+    return "?";
+}
+
+// "password" / "token" / "key" -> AuthMethod id, 0 for anything else.
+uint8_t method_id(const std::string& s) {
+    if (s == "password") return uint8_t(P::AuthMethod::Password);
+    if (s == "token") return uint8_t(P::AuthMethod::Token);
+    if (s == "key") return uint8_t(P::AuthMethod::Ed25519);
+    return 0;
+}
+
+// "key,password" -> bit set (bit m = method id m). False for an unknown name.
+bool method_bits(const std::string& list, uint32_t& bits) {
+    bits = 0;
+    size_t i = 0;
+    while (i <= list.size()) {
+        const size_t comma = std::min(list.find(',', i), list.size());
+        const uint8_t m = method_id(list.substr(i, comma - i));
+        if (!m) return false;
+        bits |= 1u << m;
+        i = comma + 1;
+    }
+    return true;
+}
+
+std::string bits_text(uint32_t bits) { return bits ? R::auth_methods_text(bits) : std::string("(none)"); }
+
+int cmd_auth(int argc, char** argv) {
+    std::string endpoint, expect = "accepted", until = "goodbye", process, used_name;
+    std::string tried_list, offered_list;
+    long long min_zones = 1;
+    double timeout = 60;
+    R::ConnectionOptions co;
+    for (int i = 0; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto next = [&]() -> std::string {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "missing value for %s\n", a.c_str());
+                std::exit(2);
+            }
+            return argv[++i];
+        };
+        if (a == "--auth-user") co.auth.username = next();
+        else if (a == "--auth-password") co.auth.password = next();
+        else if (a == "--auth-token") co.auth.token = next();
+        else if (a == "--auth-key") co.auth.key_file = next();
+        else if (a == "--auth-method") {
+            const std::string m = next();
+            co.auth.method = method_id(m);
+            if (!co.auth.method) {
+                std::fprintf(stderr, "unknown method %s\n", m.c_str());
+                return 2;
+            }
+        } else if (a == "--expect") expect = next();
+        else if (a == "--expect-used") used_name = next();
+        else if (a == "--expect-tried") tried_list = next();
+        else if (a == "--expect-offered") offered_list = next();
+        else if (a == "--until") until = next();
+        else if (a == "--process") process = next();
+        else if (a == "--min-zones") min_zones = std::atoll(next().c_str());
+        else if (a == "--timeout") timeout = std::atof(next().c_str());
+        else if (!a.empty() && a[0] == '-') {
+            std::fprintf(stderr, "unknown option %s\n", a.c_str());
+            return 2;
+        } else endpoint = a;
+    }
+    uint32_t want_tried = 0, want_offered = 0;
+    const uint8_t want_used = used_name.empty() ? 0 : method_id(used_name);
+    if (endpoint.empty() || !R::parse_host_port(endpoint, co.host, co.port)) {
+        std::fprintf(stderr, "bad endpoint '%s'\n", endpoint.c_str());
+        return 2;
+    }
+    if ((!used_name.empty() && !want_used) || (!tried_list.empty() && !method_bits(tried_list, want_tried)) ||
+        (!offered_list.empty() && !method_bits(offered_list, want_offered)) ||
+        (until != "goodbye" && until != "history")) {
+        std::fprintf(stderr, "bad --expect-used / --expect-tried / --expect-offered / --until value\n");
+        return 2;
+    }
+    const bool accepted = expect == "accepted";
+
+    auto conn = std::make_shared<R::Connection>(co);
+    R::TraceModel m;
+    m.add_connection(conn);
+    if (!conn->start()) {
+        std::printf("[FAIL] connection did not start\n");
+        return 1;
+    }
+    const double t0 = now_s(), deadline = t0 + timeout;
+    bool timed_out = true;
+    auto print_log = [&] {  // the model's ingest() collects the connection's log lines
+        for (const std::string& l : m.take_log()) std::printf("  log: %s\n", l.c_str());
+    };
+    while (now_s() < deadline) {
+        m.ingest();
+        print_log();
+        if (conn->finished()) {  // network thread ended (Goodbye, close or failure) and every batch was ingested
+            timed_out = false;
+            break;
+        }
+        const R::ConnectionStatus st = conn->status();
+        if (accepted && until == "history" && st.history_done && !m.streams().empty() &&
+            m.streams().front()->history_complete) {
+            timed_out = false;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    const R::ConnectionStatus st = conn->status();
+    conn->stop(true);
+    m.ingest();
+    print_log();
+    m.flush_pending();
+    std::printf(
+        "%s: state %s after %.2f s, auth %s (offered %s, used %s, tried %s%s%s), hello %d, history %d, goodbye "
+        "%d%s%s\n",
+        endpoint.c_str(), R::conn_state_name(st.state), now_s() - t0, outcome_name(st.auth.outcome),
+        bits_text(st.auth.offered).c_str(), st.auth.used ? R::auth_method_name(st.auth.used) : "(none)",
+        bits_text(st.auth.tried).c_str(), st.auth.automatic ? ", automatic" : "",
+        st.auth.cleartext_blocked ? ", cleartext blocked" : "", st.have_hello ? 1 : 0, st.history_done ? 1 : 0,
+        st.goodbye ? 1 : 0, st.error.empty() ? "" : ", error: ", st.error.c_str());
+    const FlowSummary fs = analyse_flows(m);
+    print_summary(m, fs);
+
+    check(!timed_out, "connection reached the expected end in time", until + ", " + std::to_string(timeout) + " s");
+    check(std::string(outcome_name(st.auth.outcome)) == expect, "authentication outcome",
+          std::string(outcome_name(st.auth.outcome)) + " (expected " + expect + ")");
+    check(!st.auth.automatic, "no automatic (default) key was used");
+    if (want_used)
+        check(
+            st.auth.used == want_used, "method of the last response",
+            std::string(st.auth.used ? R::auth_method_name(st.auth.used) : "(none)") + " (expected " + used_name + ")");
+    if (!tried_list.empty())
+        check(st.auth.tried == want_tried, "methods tried",
+              bits_text(st.auth.tried) + " (expected " + bits_text(want_tried) + ")");
+    if (!offered_list.empty())
+        check(st.auth.offered == want_offered, "methods offered by the producer",
+              bits_text(st.auth.offered) + " (expected " + bits_text(want_offered) + ")");
+    if (accepted) {
+        check(st.have_hello, "Hello received");
+        check(st.history_done, "history complete");
+        if (until == "goodbye") {
+            check(st.goodbye, "producer said Goodbye (complete capture)");
+            check(st.state == R::ConnState::Closed, "connection closed normally", R::conn_state_name(st.state));
+        }
+        check(m.streams().size() == 1, "stream count", std::to_string(m.streams().size()) + " (expected 1)");
+        for (const auto& sp : m.streams()) {
+            const R::Stream& s = *sp;
+            check(s.have_hello && s.history_complete, "stream has Hello and complete history", s.info.process_name);
+            check(s.malformed_count() == 0, "no malformed messages", s.info.process_name);
+            check(process.empty() || s.info.process_name == process, "process name",
+                  s.info.process_name + " (expected " + process + ")");
+            check(static_cast<long long>(s.zone_count()) >= min_zones, "stream has enough zones",
+                  std::to_string(s.zone_count()) + " >= " + std::to_string(min_zones));
+        }
+    } else {
+        // Refused / no credentials / unavailable: nothing of the trace may have arrived.
+        check(!st.have_hello, "no Hello");
+        check(st.state == R::ConnState::Failed, "connection failed", R::conn_state_name(st.state));
+        check(m.total_zones() == 0 && m.total_events() == 0, "no trace data",
+              std::to_string(m.total_zones()) + " zones, " + std::to_string(m.total_events()) + " events");
+        bool any_hello = false;
+        for (const auto& sp : m.streams()) any_hello |= sp->have_hello;
+        check(!any_hello, "no stream with a Hello in the model");
+        if (expect == "refused")
+            check(st.error.find("authentication failed") != std::string::npos, "error names the refusal", st.error);
+    }
+    std::printf("%s (%d failed check(s))\n", g_failures ? "FAILED" : "PASSED", g_failures);
+    return g_failures ? 1 : 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr,
-                     "usage: svkt_integration_check summary FILE...\n"
-                     "       svkt_integration_check expect FILE... [--streams N] [--process NAME]... [--library P]...\n"
-                     "              [--min-zones N] [--same-domain] [--mutually-aligned] [--overlap-ms MS]\n"
-                     "              [--cross-flows N] [--causal-tolerance-us US]\n"
-                     "       svkt_integration_check save-request HOST:PORT [--format native|json] [--tag T]\n");
+        std::fprintf(
+            stderr,
+            "usage: svkt_integration_check summary FILE...\n"
+            "       svkt_integration_check expect FILE... [--streams N] [--process NAME]... [--library P]...\n"
+            "              [--min-zones N] [--same-domain] [--mutually-aligned] [--overlap-ms MS]\n"
+            "              [--cross-flows N] [--causal-tolerance-us US]\n"
+            "       svkt_integration_check save-request HOST:PORT [--format native|json] [--tag T]\n"
+            "       svkt_integration_check auth HOST:PORT [--auth-user U] [--auth-password P] [--auth-token T]\n"
+            "              [--auth-key FILE] [--auth-method M] [--expect OUTCOME] [--expect-used M]\n"
+            "              [--expect-tried M,M] [--expect-offered M,M] [--until goodbye|history]\n"
+            "              [--process NAME] [--min-zones N] [--timeout S]\n");
         return 2;
     }
     const std::string cmd = argv[1];
     if (cmd == "summary") return cmd_expect(argc - 2, argv + 2, true);
     if (cmd == "expect") return cmd_expect(argc - 2, argv + 2, false);
     if (cmd == "save-request") return cmd_save_request(argc - 2, argv + 2);
+    if (cmd == "auth") return cmd_auth(argc - 2, argv + 2);
     std::fprintf(stderr, "unknown command %s\n", cmd.c_str());
     return 2;
 }

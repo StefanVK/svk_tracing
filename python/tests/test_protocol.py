@@ -55,6 +55,27 @@ class PrimitiveTests(unittest.TestCase):
                                 "Error": P.SEVERITY_ERROR})
         self.assertEqual((svkt.INFO, svkt.WARNING, svkt.ERROR),
                          (P.SEVERITY_INFO, P.SEVERITY_WARNING, P.SEVERITY_ERROR))
+        # Error codes and authentication (revision 4, PROTOCOL 3.3).
+        body = re.search(r"enum class ErrorCode : uint32_t \{([^}]*)\}", text).group(1)
+        self.assertEqual({k: int(v) for k, v in re.findall(r"(\w+) = (\d+)", body)},
+                         {"Busy": P.ERR_BUSY, "VersionMismatch": P.ERR_VERSION_MISMATCH,
+                          "Protocol": P.ERR_PROTOCOL, "AuthRequired": P.ERR_AUTH_REQUIRED,
+                          "AuthFailed": P.ERR_AUTH_FAILED, "AuthUnavailable": P.ERR_AUTH_UNAVAILABLE})
+        body = re.search(r"enum class AuthMethod : uint8_t \{([^}]*)\}", text).group(1)
+        self.assertEqual({k: int(v) for k, v in re.findall(r"(\w+) = (\d+)", body)},
+                         {"Password": P.AUTH_PASSWORD, "Token": P.AUTH_TOKEN, "Ed25519": P.AUTH_ED25519})
+        sizes = {k: int(v) for k, v in
+                 re.findall(r"inline constexpr \w+ (k(?:Max)?Auth\w+) = (\d+);", text)}
+        self.assertEqual(sizes, {"kAuthNonceSize": P.AUTH_NONCE_SIZE,
+                                 "kAuthPublicKeySize": P.AUTH_PUBLIC_KEY_SIZE,
+                                 "kAuthSignatureSize": P.AUTH_SIGNATURE_SIZE,
+                                 "kMaxAuthUserBytes": P.MAX_AUTH_USER_BYTES,
+                                 "kMaxAuthPasswordBytes": P.MAX_AUTH_PASSWORD_BYTES,
+                                 "kMaxAuthTokenBytes": P.MAX_AUTH_TOKEN_BYTES,
+                                 "kMaxAuthResponseSize": P.MAX_AUTH_RESPONSE_SIZE})
+        ctx = re.search(r'inline constexpr char kAuthContext\[\] = "([^"]*)";', text).group(1)
+        self.assertEqual(ctx.encode("ascii") + b"\x00", P.AUTH_CONTEXT)
+        self.assertEqual(P.AUTH_SIGNED_MESSAGE_SIZE, 84)
 
     def test_flow_id_formula(self):
         inst = 0x0123456789ABCDEF

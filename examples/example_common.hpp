@@ -24,6 +24,11 @@ struct Options {
     bool discovery = true;  // local registry file
     bool multicast = true;  // also announce by multicast
     bool server = true;
+    // consumer authentication (any one set: required); for tests and demos: a password or token on the command
+    // line is visible to other users of the machine in the process list
+    std::string auth_token;     // --auth-token T
+    std::string auth_password;  // --auth-password USER:PASS
+    std::string auth_keys;      // --auth-keys FILE (authorized_keys style, read at each attempt)
     int cameras = 3, workers = 4, children = 3;
     // multi_process (internal)
     int child_index = -1;
@@ -33,15 +38,22 @@ struct Options {
 inline void usage(const char* prog, const char* extra) {
     std::printf(
         "usage: %s [--seconds N] [--port P] [--bind ADDR] [--name NAME] [--save FILE]\n"
-        "          [--save-dir DIR] [--no-multicast] [--no-discovery] [--no-server]%s\n"
+        "          [--save-dir DIR] [--no-multicast] [--no-discovery] [--no-server]\n"
+        "          [--auth-token T] [--auth-password USER:PASS] [--auth-keys FILE]%s\n"
         "  --seconds N     run time (0 = until Ctrl+C), default 10\n"
         "  --port P        svkt server base port (0 = ephemeral), default 47474\n"
         "  --bind ADDR     svkt server bind address, default 127.0.0.1 (this machine only);\n"
-        "                  0.0.0.0 = every interface (the stream is not authenticated)\n"
+        "                  0.0.0.0 = every interface (not encrypted; not authenticated unless\n"
+        "                  an --auth-* option is given)\n"
         "  --no-multicast  local registry file only: no multicast announcements (sent by default\n"
         "                  where the server listens; --no-discovery turns off both)\n"
         "  --save FILE     save the retained trace at exit (.json = Chrome Trace Event JSON)\n"
-        "  --save-dir DIR  directory for consumer-requested saves (SaveRequest), default <temp>/svkt\n",
+        "  --save-dir DIR  directory for consumer-requested saves (SaveRequest), default <temp>/svkt\n"
+        "  --auth-token T, --auth-password USER:PASS, --auth-keys FILE\n"
+        "                  consumers must authenticate with this token, user name and password, or\n"
+        "                  an Ed25519 key listed in FILE (\"ssh-ed25519 <base64> [comment]\" lines);\n"
+        "                  several may be given. For tests and demos: a token or password on the\n"
+        "                  command line is visible to other users of this machine\n",
         prog, extra);
 }
 
@@ -64,6 +76,15 @@ inline bool parse(int argc, char** argv, Options& o, const char* extra_usage = "
         else if (!std::strcmp(a, "--no-discovery")) o.discovery = false;
         else if (!std::strcmp(a, "--no-multicast")) o.multicast = false;
         else if (!std::strcmp(a, "--no-server")) o.server = false;
+        else if (!std::strcmp(a, "--auth-token")) o.auth_token = next(a);
+        else if (!std::strcmp(a, "--auth-password")) {
+            o.auth_password = next(a);
+            const size_t colon = o.auth_password.find(':');
+            if (colon == std::string::npos || colon == 0 || colon + 1 == o.auth_password.size()) {
+                std::fprintf(stderr, "--auth-password wants USER:PASS\n");
+                std::exit(2);
+            }
+        } else if (!std::strcmp(a, "--auth-keys")) o.auth_keys = next(a);
         else if (!std::strcmp(a, "--cameras")) o.cameras = std::atoi(next(a));
         else if (!std::strcmp(a, "--workers")) o.workers = std::atoi(next(a));
         else if (!std::strcmp(a, "--children")) o.children = std::atoi(next(a));
@@ -91,6 +112,14 @@ inline svkt::Config make_config(const Options& o, const std::string& default_nam
     c.port = static_cast<uint16_t>(o.port);
     c.bind_address = o.bind;
     if (!o.save_dir.empty()) c.save_directory = o.save_dir;
+    c.auth.token = o.auth_token;
+    if (!o.auth_password.empty()) {
+        const size_t colon = o.auth_password.find(':');  // (parse() checked the form)
+        c.auth.username = o.auth_password.substr(0, colon);
+        c.auth.password = o.auth_password.substr(colon + 1);
+    }
+    c.auth.allowed_keys_file = o.auth_keys;
+    c.auth.required = !o.auth_token.empty() || !o.auth_password.empty() || !o.auth_keys.empty();
     return c;
 }
 

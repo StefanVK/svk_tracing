@@ -64,6 +64,7 @@ import threading
 import weakref
 from contextvars import ContextVar
 
+from . import _auth
 from . import _proto as P
 from ._clock import ClockLog, clock_domain_id, now
 from ._lock import _RLockBase, _Reentrant, _TracerLock, _noop, _undo_acquire  # noqa: F401
@@ -402,8 +403,9 @@ class Config:
         self.process_name = None
         self.port = P.DEFAULT_PORT
         self.port_range = P.PORT_RANGE
-        # Loopback: only consumers on this machine can connect (the stream is neither
-        # authenticated nor encrypted). "0.0.0.0" or an interface address opts in to the network.
+        # Loopback: only consumers on this machine can connect (the stream is not encrypted and,
+        # unless auth_* is set, not authenticated). "0.0.0.0" or an interface address opts in to
+        # the network.
         self.bind_address = "127.0.0.1"
         self.enable_server = True
         self.enable_discovery = True         # local registry file (PROTOCOL 7.2)
@@ -433,6 +435,22 @@ class Config:
         # Multicast interfaces: None = the listener's (PROTOCOL 7.1: all for 0.0.0.0)
         self.discovery_interfaces = None
         self.install_atexit = True
+        # Authentication of consumers (PROTOCOL 3.3). None = not set; every method
+        # that is set is offered. Not encryption (USER_GUIDE "Remote access").
+        self.auth_required = False           # True: ValueError unless a method is set
+        self.auth_username = None            # fixed pair (str, both non-empty) ...
+        self.auth_password = None
+        self.auth_password_check = None      # ... or callable(username, password) -> bool
+        self.auth_token = None               # fixed token (str) ...
+        self.auth_token_check = None         # ... or callable(token) -> bool
+        self.auth_allowed_keys = None        # "ssh-ed25519 AAAA..." line(s)
+        self.auth_allowed_keys_file = None   # authorized_keys-style file, read at each attempt
+        # Exposed so tests can shorten / change them (like heartbeat_timeout_s).
+        self.auth_timeout_s = 10.0           # accept -> verdict
+        self.auth_budget = 5                 # failed checks per method before throttling ...
+        self.auth_refill_s = 1.0             # ... refilled by one per this interval
+        self.auth_pending_per_source = 0     # 0: automatic (2 on a non-loopback bind, else none)
+        self.auth_check_delay_s = 0.0        # the auth worker sleeps this long before each check
         for k, v in kw.items():
             if not hasattr(self, k):
                 raise TypeError("unknown svkt config option %r" % k)
@@ -458,6 +476,15 @@ class Config:
         self.port_range = max(1, int(self.port_range))
         self.max_live_records = max(1, int(self.max_live_records))
         self.max_consumers = min(MAX_CONSUMERS, max(1, int(self.max_consumers)))
+        # AuthSettings, or None when no method is set; the fixed credentials are
+        # kept as digests only (the auth_username / _password / _token
+        # attributes become None).
+        self.auth = _auth.settings_from_config(self)
+        self.auth_timeout_s = float(self.auth_timeout_s)
+        self.auth_budget = max(0, int(self.auth_budget))
+        self.auth_refill_s = float(self.auth_refill_s)
+        self.auth_pending_per_source = int(self.auth_pending_per_source)
+        self.auth_check_delay_s = float(self.auth_check_delay_s)
         if self.process_name is None:
             self.process_name = _default_process_name()
 
@@ -1295,6 +1322,8 @@ class Tracer:
         srv = self.server
         st["client_connected"] = bool(srv and srv.connected)
         st["port"] = srv.port if srv else 0
+        # Connections answered with Error{AuthFailed} since init (PROTOCOL 3.3).
+        st["auth_failures"] = srv.auth_failures if srv else 0
         return st
 
     def _stats_locked(self):

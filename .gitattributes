@@ -2,3 +2,5 @@
 *.sh text eol=lf
 Dockerfile text eol=lf
 *.py text eol=lf
+# Vendored third-party source: checked out byte-identical to upstream (third_party/*/README.md lists the hashes)
+third_party/** -text

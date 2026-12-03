@@ -376,6 +376,46 @@ bool decode_message(uint8_t type, const uint8_t* payload, size_t size, DecodeHan
             return true;
         }
         case proto::Msg::Bye: h.on_bye(); return true;
+        case proto::Msg::AuthRequest: {
+            AuthRequestMsg m;
+            if (r.remaining() < proto::kAuthNonceSize) return bad("truncated AuthRequest");
+            m.nonce = r.data();
+            r.skip(proto::kAuthNonceSize);
+            const uint8_t count = r.u8();
+            if (!r.ok() || r.remaining() < count) return bad("truncated AuthRequest");
+            m.methods = std::span<const uint8_t>(r.data(), count);
+            for (const uint8_t id : m.methods)
+                if (id >= 1 && id <= 31) m.offered |= 1u << id;
+            h.on_auth_request(m);  // (trailing bytes ignored)
+            return true;
+        }
+        case proto::Msg::AuthResponse: {
+            AuthResponseMsg m;
+            m.method = r.u8();
+            if (!r.ok()) return bad("truncated AuthResponse");
+            switch (static_cast<proto::AuthMethod>(m.method)) {
+                case proto::AuthMethod::Password:
+                    m.username = r.str();
+                    m.password = r.str();
+                    break;
+                case proto::AuthMethod::Token: m.token = r.str(); break;
+                case proto::AuthMethod::Ed25519: {
+                    constexpr size_t kKeyFields =
+                        proto::kAuthPublicKeySize + proto::kAuthNonceSize + proto::kAuthSignatureSize;
+                    if (r.remaining() < kKeyFields) return bad("truncated AuthResponse");
+                    m.public_key = r.data();
+                    m.consumer_nonce = m.public_key + proto::kAuthPublicKeySize;
+                    m.signature = m.consumer_nonce + proto::kAuthNonceSize;
+                    r.skip(kKeyFields);
+                    break;
+                }
+                default: break;
+            }
+            if (!r.ok()) return bad("truncated AuthResponse");
+            m.rest = std::span<const uint8_t>(r.data(), r.remaining());
+            h.on_auth_response(m);
+            return true;
+        }
         default: h.on_unknown_message(type, std::span<const uint8_t>(payload, size)); return true;
     }
 }
@@ -482,6 +522,8 @@ const char* msg_type_name(uint8_t type) {
         case proto::Msg::SaveRequest: return "SaveRequest";
         case proto::Msg::SetStreamLevel: return "SetStreamLevel";
         case proto::Msg::Bye: return "Bye";
+        case proto::Msg::AuthRequest: return "AuthRequest";
+        case proto::Msg::AuthResponse: return "AuthResponse";
     }
     return "Unknown";
 }

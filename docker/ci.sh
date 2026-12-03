@@ -132,6 +132,19 @@ if grep -E "warning:" "$BUILD/build.log" | grep -v "/_deps/" ; then
   fi
 fi
 
+section "vendored crypto symbols"
+# Monocypher is compiled as C++ in namespace svkt_mc (third_party/monocypher/README.md): neither library may define an
+# unmangled crypto_* symbol, which could clash with a Monocypher the application links itself.
+for lib in "$BUILD/lib/libsvkt.a" "$BUILD/lib/libsvkt_reader.a"; do
+  if [ ! -f "$lib" ]; then echo "error: $lib not found"; exit 1; fi
+  if nm -g --defined-only "$lib" | awk 'NF >= 3 {print $3}' | grep -E '^crypto_'; then
+    echo "error: $lib defines unmangled crypto_ symbols (see above)"; exit 1
+  fi
+  n=$(nm -g --defined-only "$lib" | grep -c '7svkt_mc' || true)
+  if [ "$n" -eq 0 ]; then echo "error: $lib holds no svkt_mc:: symbols (Monocypher objects missing?)"; exit 1; fi
+  echo "$(basename "$lib"): $n svkt_mc:: symbols, no unmangled crypto_"
+done
+
 if [ "$TIDY" = "1" ]; then
   section "clang-tidy"
   python3 tools/clang_tidy.py -p "$BUILD" --clang-tidy clang-tidy-18 -j"$JOBS"

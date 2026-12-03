@@ -7,7 +7,6 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
-#include <cstdlib>
 #include <fstream>
 #include <iterator>
 #include <system_error>
@@ -25,14 +24,15 @@ struct Field {
     bool (*set)(TimelineSettings&, std::string_view);
 };
 
+int hex_digit(char c) {
+    return c >= '0' && c <= '9'   ? c - '0'
+           : c >= 'A' && c <= 'F' ? c - 'A' + 10
+           : c >= 'a' && c <= 'f' ? c - 'a' + 10
+                                  : -1;
+}
+
 // A list of names as one value (list_field): false if malformed.
 bool parse_list(std::string_view v, std::vector<std::string>& names) {
-    auto hex = [](char c) {
-        return c >= '0' && c <= '9'   ? c - '0'
-               : c >= 'A' && c <= 'F' ? c - 'A' + 10
-               : c >= 'a' && c <= 'f' ? c - 'a' + 10
-                                      : -1;
-    };
     names.clear();
     std::string cur;
     for (size_t i = 0; i <= v.size(); ++i) {
@@ -41,8 +41,8 @@ bool parse_list(std::string_view v, std::vector<std::string>& names) {
             if (!cur.empty() && std::find(names.begin(), names.end(), cur) == names.end()) names.push_back(cur);
             cur.clear();
         } else if (v[i] == '%') {
-            if (i + 2 >= v.size() || hex(v[i + 1]) < 0 || hex(v[i + 2]) < 0) return false;
-            cur += static_cast<char>(hex(v[i + 1]) * 16 + hex(v[i + 2]));
+            if (i + 2 >= v.size() || hex_digit(v[i + 1]) < 0 || hex_digit(v[i + 2]) < 0) return false;
+            cur += static_cast<char>(hex_digit(v[i + 1]) * 16 + hex_digit(v[i + 2]));
             i += 2;
         } else {
             cur += v[i];
@@ -102,6 +102,44 @@ constexpr Field list_field(const char* key) {
                 std::vector<std::string> names;
                 if (!parse_list(v, names)) return false;
                 s.*M = std::move(names);
+                return true;
+            }};
+}
+
+// One text as a value (a file path): '%', control characters and spaces at either end as %XX (the line is trimmed),
+// any other byte as it is. A '%' without two hex digits makes it malformed.
+template <std::string TimelineSettings::* M>
+constexpr Field text_field(const char* key) {
+    return {key,
+            [](const TimelineSettings& s) {
+                static constexpr char kHex[] = "0123456789ABCDEF";
+                const std::string& v = s.*M;
+                std::string out;
+                for (size_t i = 0; i < v.size(); ++i) {
+                    const auto u = static_cast<unsigned char>(v[i]);
+                    if (u < 0x20 || u == 0x7f || u == '%' || (u == ' ' && (i == 0 || i + 1 == v.size()))) {
+                        out += '%';
+                        out += kHex[u >> 4];
+                        out += kHex[u & 15];
+                    } else {
+                        out += v[i];
+                    }
+                }
+                return out;
+            },
+            [](TimelineSettings& s, std::string_view v) {
+                std::string out;
+                for (size_t i = 0; i < v.size(); ++i) {
+                    if (v[i] != '%') {
+                        out += v[i];
+                    } else if (i + 2 >= v.size() || hex_digit(v[i + 1]) < 0 || hex_digit(v[i + 2]) < 0) {
+                        return false;
+                    } else {
+                        out += static_cast<char>(hex_digit(v[i + 1]) * 16 + hex_digit(v[i + 2]));
+                        i += 2;
+                    }
+                }
+                s.*M = std::move(out);
                 return true;
             }};
 }
@@ -208,6 +246,7 @@ const Field kFields[] = {
          s.memory_budget_mib = std::clamp(f, 0.0f, float(SIZE_MAX >> 20));
          return true;
      }},
+    text_field<&TimelineSettings::auth_key_file>("auth_key_file"),
     // Read only: counter plots pinned in all processes, from before threads and fiber groups could be pinned too.
     // Taken over into "pinned" (after its entries, unless there already); the next write has only "pinned".
     {"pinned_counters", nullptr,
@@ -232,17 +271,10 @@ std::string_view trim(std::string_view s) {
 }  // namespace
 
 std::filesystem::path default_prefs_path() {
-#ifdef _WIN32
-    const wchar_t* appdata = _wgetenv(L"APPDATA");
-    if (!appdata || !*appdata) return {};
-    return std::filesystem::path(appdata) / L"svkt" / L"viewer.ini";
-#else
-    if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && *xdg == '/')
-        return std::filesystem::path(xdg) / "svkt" / "viewer.ini";
-    const char* home = std::getenv("HOME");
-    if (!home || !*home) return {};
-    return std::filesystem::path(home) / ".config" / "svkt" / "viewer.ini";
-#endif
+    // (The directory of the CLI's and the viewer's default key file too: reader::default_key_path.)
+    const std::string dir = reader::config_directory();
+    if (dir.empty()) return {};
+    return FileDialog::from_utf8(dir) / "viewer.ini";
 }
 
 std::string format_prefs(const TimelineSettings& s) {

@@ -8,7 +8,8 @@
 //
 //   multi_process [--children K] [--seconds N] [--port P] [--bind ADDR] [--name NAME]
 //                 [--save PREFIX] [--no-discovery] [--no-server]
-// With --save PREFIX every process saves PREFIX_<role>.svkt at exit.
+//                 [--auth-token T] [--auth-password USER:PASS] [--auth-keys FILE]
+// With --save PREFIX every process saves PREFIX_<role>.svkt at exit. The --auth-* options apply to every process.
 #include <svkt/svkt.hpp>
 
 #include "example_common.hpp"
@@ -159,6 +160,15 @@ int run_parent(const example::Options& o) {
             args.push_back("--save");
             args.push_back(o.save);
         }
+        // The children's ports need the same authentication as the parent's (demo options: on the command line).
+        const auto forward = [&](const char* flag, const std::string& value) {
+            if (value.empty()) return;
+            args.push_back(flag);
+            args.push_back(value);
+        };
+        forward("--auth-token", o.auth_token);
+        forward("--auth-password", o.auth_password);
+        forward("--auth-keys", o.auth_keys);
         SVKT_ZONE("spawn child").arg("index", i);
         if (!xn::spawn(exe, args, children[static_cast<size_t>(i)])) {
             std::fprintf(stderr, "failed to spawn child %d\n", i);

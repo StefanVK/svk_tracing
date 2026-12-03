@@ -3,12 +3,14 @@ add_executable(svkt_reader_tests
   test_cli_output.cpp
   test_clock_lod.cpp
   test_connection.cpp
+  test_connection_auth.cpp
   test_decoder.cpp
   test_discovery.cpp
   test_export.cpp
   test_flow_eviction.cpp
   test_hardening.cpp
   test_histogram.cpp
+  test_keys.cpp
   test_main.cpp
   test_model.cpp
   test_model_r3.cpp

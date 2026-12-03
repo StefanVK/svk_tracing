@@ -3,6 +3,8 @@
 // reference implementations.
 #include <gtest/gtest.h>
 
+#include "auth_prompt.hpp"
+#include "file_dialog.hpp"
 #include "format.hpp"
 #include "histogram_plot.hpp"
 #include "jobs.hpp"
@@ -12,8 +14,10 @@
 #include "timeline.hpp"
 #include "timeline_util.hpp"
 
-#include "../../tests/reader/builder.hpp"  // wire message builder (header-only)
+#include "../../tests/reader/builder.hpp"    // wire message builder (header-only)
+#include "../../tests/reader/key_files.hpp"  // EnvOverride
 
+#include <svkt/reader/auth.hpp>
 #include <svkt/reader/model.hpp>
 #include <svkt/reader/platform.hpp>
 
@@ -1252,9 +1256,20 @@ TEST(Viewer, SettingsFileFormatParseMalformedLinesUnknownKeys) {
     s.remote_hosts = {"ssh://op@line3", "ssh://cell-7"};
     s.ingest_budget_ms = 12.5f;
     s.memory_budget_mib = 2048.5f;
+    // A path with the escape character, spaces at both ends and inside, a comma, a control character and UTF-8.
+    s.auth_key_file = " C:\\keys 100%\\a,b\tc\xe6\xb8\xac ";
     TimelineSettings r;
-    EXPECT_EQ(parse_prefs(format_prefs(s), r), 21);  // every field
+    EXPECT_EQ(parse_prefs(format_prefs(s), r), 22);  // every field
     EXPECT_EQ(r, s);
+    EXPECT_NE(format_prefs(s).find("auth_key_file=%20C:\\keys 100%25\\a,b%09c\xe6\xb8\xac%20\n"), std::string::npos);
+    // The key file: as it is written by hand (spaces inside, no escapes); a bad escape keeps the value; empty.
+    TimelineSettings k;
+    EXPECT_EQ(parse_prefs("auth_key_file= /home/op/my keys/id_ed25519 ", k), 1);
+    EXPECT_EQ(k.auth_key_file, "/home/op/my keys/id_ed25519");
+    EXPECT_EQ(parse_prefs("auth_key_file=a%4\nauth_key_file=b%zz", k), 0);
+    EXPECT_EQ(k.auth_key_file, "/home/op/my keys/id_ed25519");
+    EXPECT_EQ(parse_prefs("auth_key_file=", k), 1);
+    EXPECT_TRUE(k.auth_key_file.empty());
     EXPECT_NE(format_prefs(s).find("remote_hosts=ssh://op@line3,ssh://cell-7\n"), std::string::npos);
     EXPECT_NE(format_prefs(s).find("pinned=counter:sys.cpu,thread:a%2Cb,fibers:100%25,counter:%20queue%20depth%20,"
                                    "thread:tab%09here,"),
@@ -1316,6 +1331,78 @@ TEST(Viewer, SettingsFileFormatParseMalformedLinesUnknownKeys) {
     EXPECT_EQ(b.memory_budget_mib, float(SIZE_MAX >> 20));
     EXPECT_EQ(parse_prefs("ingest_budget_ms=inf\nmemory_budget_mib=nan", b), 0);
     EXPECT_EQ(b.memory_budget_mib, float(SIZE_MAX >> 20));
+}
+
+// settings file: its path is the configuration directory's (as before it came from there), with the environment of
+// the call
+TEST(Viewer, SettingsFilePathIsInTheConfigurationDirectoryAsBefore) {
+    namespace fs = std::filesystem;
+#ifdef _WIN32
+    const std::string appdata = "C:\\Users\\op\\AppData\\Roaming\\\xe6\xb8\xac";
+    svkt::test::EnvOverride a("APPDATA", appdata);
+    // (The old code: path(_wgetenv(L"APPDATA")) / L"svkt" / L"viewer.ini".)
+    EXPECT_EQ(default_prefs_path(), fs::path(svkt::test::EnvOverride::wide(appdata)) / L"svkt" / L"viewer.ini");
+    EXPECT_EQ(FileDialog::to_utf8(default_prefs_path().parent_path()), config_directory());
+    {
+        svkt::test::EnvOverride none("APPDATA", "");
+        EXPECT_TRUE(default_prefs_path().empty());
+    }
+#else
+    svkt::test::EnvOverride home("HOME", "/home/op");
+    {
+        svkt::test::EnvOverride xdg("XDG_CONFIG_HOME", "/etc/xdg-op");
+        EXPECT_EQ(default_prefs_path(), fs::path("/etc/xdg-op/svkt/viewer.ini"));
+    }
+    {
+        svkt::test::EnvOverride xdg("XDG_CONFIG_HOME", "relative/dir");  // (not absolute: ignored, as before)
+        EXPECT_EQ(default_prefs_path(), fs::path("/home/op/.config/svkt/viewer.ini"));
+    }
+    EXPECT_EQ(default_prefs_path().parent_path().string(), config_directory());
+    {
+        // (XDG_CONFIG_HOME too: GitHub's Ubuntu runners set it, and it is looked at before HOME.)
+        svkt::test::EnvOverride xdg("XDG_CONFIG_HOME", ""), none("HOME", "");
+        EXPECT_TRUE(default_prefs_path().empty());
+    }
+#endif
+    // The default key file of the viewer (and the CLI) is next to it.
+    EXPECT_EQ(FileDialog::from_utf8(default_key_path()), default_prefs_path().parent_path() / "id_ed25519");
+}
+
+// command line: --auth-user and --auth-key; which endpoints count as network peers (cleartext checkbox)
+TEST(Viewer, CommandLineAuthUserAndAuthKeyAndNetworkEndpoints) {
+    std::vector<std::string> args = {"svkt_viewer", "--auth-user",       "op",        "--connect", "h:1",
+                                     "--auth-key",  "C:\\k\\id_ed25519", "--auth-key"};
+    std::vector<char*> argv;
+    for (std::string& a : args) argv.push_back(a.data());
+    const int argc = static_cast<int>(argv.size());
+    AuthOptions o;
+    int i = 1;
+    EXPECT_EQ(parse_auth_arg(argc, argv.data(), i, o), 1);
+    EXPECT_EQ(i, 2);  // (at its value: the caller's loop goes on after it)
+    EXPECT_EQ(o.username, "op");
+    i = 3;
+    EXPECT_EQ(parse_auth_arg(argc, argv.data(), i, o), 0);  // --connect: not one of them
+    EXPECT_EQ(i, 3);
+    i = 5;
+    EXPECT_EQ(parse_auth_arg(argc, argv.data(), i, o), 1);
+    EXPECT_EQ(o.key_file, "C:\\k\\id_ed25519");
+    i = 7;
+    EXPECT_EQ(parse_auth_arg(argc, argv.data(), i, o), -1);  // the value is missing
+    EXPECT_EQ(o.key_file, "C:\\k\\id_ed25519");
+    // No option takes a password or token (they would show in the process list).
+    for (const char* opt : {"--auth-password", "--auth-token"}) {
+        std::string s = opt, v = "x";
+        char* av[] = {args[0].data(), s.data(), v.data()};
+        int k = 1;
+        EXPECT_EQ(parse_auth_arg(3, av, k, o), 0);
+    }
+    EXPECT_TRUE(o.password.empty() && o.token.empty());
+
+    for (const char* local : {"127.0.0.1:47474", "127.5.6.7", "localhost:1", "ssh://op@line3:47474", "ssh://10.0.0.5"})
+        EXPECT_FALSE(endpoint_is_network(local)) << local;
+    for (const char* net : {"10.0.0.5:47474", "192.168.1.20", "line3:47474", "0.0.0.0:1"})
+        EXPECT_TRUE(endpoint_is_network(net)) << net;
+    EXPECT_FALSE(endpoint_is_network("not an endpoint:x"));
 }
 
 // settings file: saves what the user changes, not the command line's values; keeps unknown keys
