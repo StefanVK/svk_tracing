@@ -82,6 +82,15 @@ enum class AcceptResult {
 };
 AcceptResult accept_conn(const Socket& listener, Socket& out, Addr4* peer) noexcept;
 
+#if !defined(_WIN32)
+// Child side of fork() (CLOEXEC works only at exec): closes the child's copies of every socket that listen_tcp(),
+// accept_conn() and open_multicast_sender() returned and that is still open, so the child does not keep the
+// producer's port listening and its connections open after the parent closed them. Only close(): no shutdown(), which
+// would end the parent's connections. Async-signal-safe. The Socket objects in the child keep their stale numbers:
+// they must not be used or destroyed there.
+void close_producer_sockets_after_fork() noexcept;
+#endif
+
 bool set_nonblocking(sock_t s, bool on) noexcept;
 // TCP_NODELAY, SO_KEEPALIVE (+ short keepalive timers where supported), larger send buffer.
 void tune_stream(sock_t s, int sndbuf_bytes) noexcept;

@@ -452,6 +452,32 @@ TEST(Chain, BracedRuntimeNamesStatementMacrosAsTheBodyOfAnUnbracedIfWithoutElse)
     EXPECT_EQ(plots, 1);
 }
 
+// chain: a null C string as the runtime name is no runtime name (it crashed, but only while recording)
+TEST(Chain, ANullCStringAsTheRuntimeNameKeepsTheStaticName) {
+    ensure_init();
+    const char* volatile null_src = nullptr;  // volatile: the compiler cannot fold or warn about the null
+    const char* const none = null_src;
+    char* const none_mutable = const_cast<char*>(none);
+    {
+        SVKT_ZONE("nx_null_chained").name(none).arg("k", 1);
+        SVKT_ZONE("nx_null_mutable").name(none_mutable);
+        SVKT_ZONE("nx_null_lazy").name([&] { return none; });
+        SVKT_ZONE_NAMED(z, "nx_null_named");
+        z.name(none).name([&] { return none; });
+    }
+    SVKT_INSTANT("nx_null_inst").name(none);
+    svkt::AsyncZone az;
+    SVKT_ASYNC_BEGIN(az, "nx_null_async").name(none).name([&] { return none; });
+    EXPECT_TRUE(az.active());
+    az.end();
+    File f = save_and_load("chain_null_name.svkt");
+    check_clean(f);
+    for (const char* n : {"nx_null_chained", "nx_null_mutable", "nx_null_lazy", "nx_null_named", "nx_null_async"})
+        EXPECT_EQ(zones_named(f, n).size(), 1) << n;
+    EXPECT_EQ(f.arg(one_zone(f, "nx_null_chained").args, "k")->u, 1);
+    EXPECT_EQ(instants_named(f, "nx_null_inst").size(), 1);
+}
+
 // test_chain_levels.cpp / test_chain_disabled.cpp
 void chain_levels_tu(int (*eval)(int));
 void chain_disabled_tu(int (*eval)(int));

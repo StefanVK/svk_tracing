@@ -402,7 +402,13 @@ Memory model (similar to Perfetto's shared-memory buffer / LTTng sub-buffers):
   lock-free, and in a forked child they report no server (port 0, not connected),
   because the child has no server thread.
   Tracing is disabled for good in the child: no service/server thread, the parent's
-  instance id; `init()` returns false and instrumentation is a no-op.
+  instance id; `init()` returns false and instrumentation is a no-op. The child handler also
+  closes the child's copies of the listener, consumer and announcer sockets (`close()` only:
+  `SOCK_CLOEXEC` acts at exec, and a `shutdown()` would end the parent's connections); else the
+  port would stay in LISTEN, answered by nobody, while the child outlives the parent. They are
+  mirrored in a fixed array of atomics (`net.cpp`), because the server thread may be changing its
+  own containers at the moment of `fork()`; an entry is removed before its `close()`, so the child
+  never closes a file of the application that got the same number.
 
 ### 1.3 Chunks and records
 

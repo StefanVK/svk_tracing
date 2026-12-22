@@ -463,27 +463,25 @@ class ReentrancyTests(TracerTestCase):
             frame.f_trace_opcodes = True
             return local
 
-        def inject(name, op, setup=None):
-            # Warm-up: one traced run that never injects. Python 3.12 delivers no opcode events during the first
-            # traced call of a code path, which the loop below would mistake for "op completed before bytecode 1".
-            if setup is not None:
-                setup()
-            st["n"], st["at"] = 0, 0
-            sys.settrace(glob)
-            try:
-                op()
-            finally:
-                sys.settrace(None)
+        def inject(name, op, setup=None, warm_up=None):
             at = 0
             raised = 0
             while True:
                 at += 1
                 self.assertLess(at, 50000, name)
-                if setup is not None:
-                    setup()
-                st["n"], st["at"] = 0, at
+                # Warm-up in the same traced region: one run that never injects (warm_up: op without its lasting
+                # effect), and setup() traced too. Python 3.13 and later deliver no opcode events during the first
+                # traced call of a code object after an untraced run of it; the loop would mistake that for "op
+                # completed before reaching the injection point" and end early.
+                st["at"] = 0
                 sys.settrace(glob)
                 try:
+                    if setup is not None:
+                        setup()
+                    (warm_up or op)()
+                    if setup is not None:
+                        setup()
+                    st["n"], st["at"] = 0, at
                     op()
                 except Boom:
                     raised += 1
@@ -515,6 +513,13 @@ class ReentrancyTests(TracerTestCase):
             th.join()
             scan_due()
 
+        # Python 3.12 delivers opcode events only from the sys.settrace() call after the first frame that asked for
+        # them: one traced region before all others.
+        sys.settrace(glob)
+        try:
+            record()
+        finally:
+            sys.settrace(None)
         inject("drain", tr.drain, record)
         inject("assist_drain", tr.assist_drain, record)
         inject("stats", svkt.stats, record)
@@ -522,7 +527,8 @@ class ReentrancyTests(TracerTestCase):
         # from ending them meanwhile (inject("stop_live") ends them all).
         tr.server._reap_orphan_lives = lambda: None
         self.addCleanup(vars(tr.server).pop, "_reap_orphan_lives", None)
-        inject("snapshot", lambda: tr.snapshot(start_live=True), record)
+        inject("snapshot", lambda: tr.snapshot(start_live=True), record,
+               warm_up=lambda: tr.stop_live(tr.snapshot(start_live=True)[2]))
         live = tr.snapshot(start_live=True)[2]
         other = tr.snapshot(start_live=True)[2]
         inject("take_live", lambda: tr.take_live(live), record)
@@ -588,6 +594,13 @@ class ReentrancyTests(TracerTestCase):
         old_chunk = _core.REC_CHUNK
         _core.REC_CHUNK = 4
         faults = 0
+        # Python 3.12 delivers opcode events only from the sys.settrace() call
+        # after the first frame that asked for them.
+        sys.settrace(glob)
+        try:
+            _core._RecQueue().append(0)
+        finally:
+            sys.settrace(None)
         try:
             for i, op in enumerate(ops):
                 at = 0
@@ -606,9 +619,15 @@ class ReentrancyTests(TracerTestCase):
                     if op == "p" and not model:
                         break
                     v = next(nxt)
-                    st["n"], st["at"] = 0, at
+                    st["at"] = 0
+                    scratch = _core._RecQueue()
                     sys.settrace(glob)
                     try:
+                        # Warm-up: Python 3.13 and later deliver no opcode events
+                        # during the first traced call after an untraced one.
+                        scratch.append(0)
+                        scratch.popleft()
+                        st["n"], st["at"] = 0, at
                         if op == "a":
                             q.append(v)
                         else:
