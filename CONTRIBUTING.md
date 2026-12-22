@@ -364,11 +364,12 @@ file format raises the minor version, anything else the patch version.
    * `python/pyproject.toml`: `version = "0.2.0"`
    * `python/svkt/_core.py`: `__version__ = "0.2.0"`
 
-   the version in the first line of `docs/STATUS.md`, and a section `## 0.2.0 (<release date>)`
-   at the top of [CHANGELOG.md](CHANGELOG.md): only the main changes since the previous release
-   (`git log --oneline v0.1.1..` lists them), one line each, and a change of the source API,
-   the wire protocol or the file format if there is one; no minor fixes (they stay in
-   `docs/HISTORY.md`). The tests (`test_version`) check
+   the version in the first line of `docs/STATUS.md`, and in [CHANGELOG.md](CHANGELOG.md) the
+   heading `## Unreleased` renamed to `## 0.2.0 (<release date>)`. That section holds only the
+   main changes, one line each, and a change of the source API, the wire protocol or the file
+   format if there is one; no minor fixes (they stay in `docs/HISTORY.md`). A change worth a
+   line adds it under `## Unreleased` in its own commit; `git log --oneline v0.1.1..` shows
+   what a release would contain. The tests (`test_version`) check
    that the four agree with each other, not that they were raised. Check before tagging:
    `git grep -nE "^project\(svkt VERSION|VERSION_(MAJOR|MINOR|PATCH) |^version =|^__version__" -- CMakeLists.txt include/svkt/version.h python/pyproject.toml python/svkt/_core.py`
    shows the new number in each of the four files.

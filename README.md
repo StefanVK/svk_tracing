@@ -42,7 +42,7 @@ has not been measured against either tool; its own measurements are in
 ### Viewer and CLI without building
 
 ```bash
-pip install svkt-viewer        # svkt_viewer and svkt, prebuilt for Windows x64 and Linux x86_64
+pip install svkt-viewer        # svkt_viewer (also as svkt-viewer) and svkt, prebuilt for Windows x64 and Linux x86_64
 ```
 
 The same binaries are attached to each [GitHub release](https://github.com/StefanVK/svk_tracing/releases)

@@ -1,4 +1,6 @@
-"""python -m svkt_viewer [options]: runs the viewer (python -m svkt_viewer --help lists the options)."""
+"""python -m svkt_viewer [options]: runs the viewer (python -m svkt_viewer --help lists the options).
+
+main() is also the command svkt-viewer that pip generates from the wheel's entry_points.txt."""
 
 import os
 import subprocess

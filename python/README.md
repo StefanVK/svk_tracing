@@ -10,6 +10,11 @@ wire format: [docs/PROTOCOL.md](https://github.com/StefanVK/svk_tracing/blob/mas
 component design: [docs/DESIGN.md](https://github.com/StefanVK/svk_tracing/blob/master/docs/DESIGN.md)
 section 5.
 
+![The SVKT viewer: three processes on one timeline; a selected zone with its tooltip, its arguments and the zones connected to it](https://raw.githubusercontent.com/StefanVK/svk_tracing/master/docs/images/viewer.png)
+
+The viewer and the CLI, prebuilt for Windows and Linux: `pip install svkt-viewer`
+([pypi.org/project/svkt-viewer](https://pypi.org/project/svkt-viewer/)).
+
 Install: `pip install svkt`. The only official package is
 [pypi.org/project/svkt](https://pypi.org/project/svkt/), released from this repository's version
 tags (CONTRIBUTING.md, "Releasing").

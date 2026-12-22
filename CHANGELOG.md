@@ -2,6 +2,11 @@
 
 The main changes of each release; every change in detail: [docs/HISTORY.md](docs/HISTORY.md).
 
+## Unreleased
+
+* `svkt-viewer` (the PyPI package's name) also works as the command that starts the viewer.
+* The PyPI pages of `svkt` and `svkt-viewer` show the viewer.
+
 ## 0.1.1 (2026-12-01)
 
 * Prebuilt viewer and CLI for Windows x64 and Linux x86_64: `pip install svkt-viewer`, or the
