@@ -137,7 +137,7 @@ GitHub Actions ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs for e
 `master` and every pull request: the full tree on Linux (g++ 13, g++ 14, g++ 15 and clang 18 in
 Release, g++ 13 in Debug; Ninja) and Windows (MSVC, Release), failing on compiler warnings; ctest
 without the `integration` and `perf` labels (on Windows also without `viewer_selftest`, which
-needs OpenGL), a failed test rerun once; the Python tests with Python 3.8 and 3.12 on Linux and
+needs OpenGL), a failed test rerun once; the Python tests with Python 3.8, 3.12 and 3.15 on Linux and
 Windows; clang-tidy 18; cppcheck; and the ASCII check of the public headers. It does not run the
 perf gates or the integration tests; run those locally. Which platforms and compilers are tested
 where: [docs/USER_GUIDE.md](docs/USER_GUIDE.md#platforms-and-toolchains).

@@ -47,7 +47,9 @@
 #include <csignal>
 #include <fcntl.h>
 #include <locale.h>
+#include <netinet/in.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -3713,6 +3715,40 @@ TEST(Server, AForkedChildNeverBlocksInStatsWhileParentThreadsAreInsideIt) {
     EXPECT_EQ(hung, 0);
     EXPECT_EQ(bad, 0);
     EXPECT_NE(svkt::stats().port, 0);  // the parent's server is untouched
+}
+
+// a fork()ed child holds none of the producer's sockets (else the port stays in LISTEN, answered by nobody, for as
+// long as the child lives after the parent), and closing them there leaves the parent's connections alone
+TEST(Server, AForkedChildHoldsNoneOfTheProducersSockets) {
+    ASSERT_TRUE(env().ok);
+    const uint16_t port = svkt::stats().port;
+    ASSERT_NE(port, 0);
+    Consumer a;
+    ASSERT_TRUE(connect_history(a));
+    // Open sockets whose local port is the producer's: the listener and the accepted connections.
+    const auto open_on_port = [port] {
+        int n = 0;
+        for (int fd = 0; fd < 1024; ++fd) {
+            sockaddr_in sa{};
+            socklen_t len = sizeof sa;
+            if (::getsockname(fd, reinterpret_cast<sockaddr*>(&sa), &len) != 0) continue;
+            n += sa.sin_family == AF_INET && ntohs(sa.sin_port) == port;
+        }
+        return n;
+    };
+    EXPECT_GE(open_on_port(), 2);  // (the count finds them in the parent)
+    const pid_t p = ::fork();
+    if (p == 0) ::_exit(open_on_port());
+    ASSERT_GT(p, 0);
+    int st = 0;
+    ASSERT_EQ(::waitpid(p, &st, 0), p);
+    ASSERT_TRUE(WIFEXITED(st));
+    EXPECT_EQ(WEXITSTATUS(st), 0) << "producer sockets open in the child";
+    EXPECT_GE(open_on_port(), 2);
+    a.pump_for(300);
+    EXPECT_FALSE(a.closed());
+    Consumer b;  // the parent still accepts
+    EXPECT_TRUE(connect_history(b));
 }
 #endif
 

@@ -572,6 +572,36 @@ pre-release review (section 1). Each fix commit was built and tested on Windows 
 Linux compilers, g++ 13 Debug, ASan + UBSan and the perf gates on the merged tree are the verification of the final
 tree (STATUS "State").
 
+### 2026-12-22: review of 0.1.1 (bd64b74): sockets in a forked child, null runtime names, Python 3.13+ tests
+
+One reviewer over the changes since the pre-release review (5c5e49c..bd64b74), that review's fixes and the client's
+concurrency code; mutated files and hostile peers against reader, CLI, viewer and both servers (no crash or hang).
+Six findings, none major. Not covered: `snapshot.cpp`, most of `streamer.cpp`, `encoder.cpp`, `core.cpp` attach /
+exit / emit, the viewer UI code beyond its diff; no TSan, stress or soak run.
+
+- **A `fork()`ed child kept the producer's sockets** (C++, POSIX; the Python client already closed them): after the
+  parent's `shutdown()` or exit the port stayed in LISTEN in the child, connects were accepted by the kernel and
+  answered by nobody, and a restarted producer moved to the next port. The child handler now closes them, from a fixed
+  array of atomics in `net.cpp` (DESIGN 1.2). Test `Server.AForkedChildHoldsNoneOfTheProducersSockets`.
+- **`.name(p)` with a null `const char*` crashed**, but only while the zone was recorded, so lowering the level for a
+  debugging session could crash the application. Now no runtime name: the static one stays (zones, named zones,
+  instants, async zones, also from an invocable). Test `Chain.ANullCStringAsTheRuntimeNameKeepsTheStaticName`.
+- **Python 3.13 and later: a fault-injection test failed** (test only, 0 faults injected) and its neighbour reached
+  about half of its injection points. From 3.13 on the first traced call of a code object after an untraced run of it
+  delivers no opcode events; 3.12 delivers them only from the `sys.settrace()` after the first frame that asked. Both
+  tests now warm up inside each traced region: 7200-8700 injection points on 3.8, 3.12, 3.13 and 3.15 (3.13 before:
+  3738). CI runs 3.15 next to 3.8 and 3.12; classifiers up to 3.15.
+- `pypi.yml` uses the PyPI upload action twice in one job, which its README advises against. Kept (it worked for
+  0.1.1; one job per upload needs a second approval per release), noted in the workflow.
+- Docs: SECURITY described an address rule for spoofed announcements that the reader no longer has; USER_GUIDE said
+  that no Linux measurement came from hardware without virtualization.
+- Verified: Docker g++ 13 (cppcheck 0 findings), 14, 15 and clang 18 (clang-tidy 0 findings), each warning-clean,
+  ctest 35/35, Python 166; Windows MSVC 19.52, client and its tests only, warning-clean, ctest 15/15; Python 166 on
+  3.8, 3.12, 3.14 (Linux) and 3.11 (Windows), 3.10, 3.13 and 3.15 before the last change of the two bytecode tests
+  (those two alone passed on 3.13 and 3.15 after it). With the fixes removed the fork test finds 2 open sockets in
+  the child and the null-name test crashes. **Not run:** the perf gates (the machine was in use; `.name()` gained one
+  null check for C strings), the full Windows tree, sanitizers, MSVC 19.38.
+
 ### 2026-12-01: `svkt-viewer` command; the viewer image on the PyPI pages
 
 - After installing 0.1.1 the maintainer typed the package's name, `svkt-viewer`, and got "not recognized": the

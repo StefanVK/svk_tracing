@@ -742,6 +742,29 @@ inline void name(Sink& s, uint32_t lim, std::string_view n) noexcept {
     s.put(&l16, 2);
     if (l) s.put(n.data(), l);
 }
+// The argument of a .name() call as a view; a null C string gives an empty one (std::string_view(nullptr) would crash,
+// and only while the zone is recorded).
+template <class S>
+SVKT_INL_FN_ std::string_view name_view(S&& n) noexcept {
+    using V = std::remove_cvref_t<S>;
+    if constexpr (std::is_same_v<V, const char*> || std::is_same_v<V, char*>) {
+        const char* p = n;
+        return p ? std::string_view(p) : std::string_view();
+    } else {
+        return std::string_view(n);
+    }
+}
+// .name(n) on a zone or an instant: a null C string is no runtime name (the static one stays).
+template <class S>
+SVKT_INL_FN_ void name_arg(Sink& s, uint32_t lim, S&& n) noexcept {
+    using V = std::remove_cvref_t<S>;
+    if constexpr (std::is_same_v<V, const char*> || std::is_same_v<V, char*>) {
+        const char* p = n;
+        if (p) name(s, lim, std::string_view(p));
+    } else {
+        name(s, lim, std::string_view(n));
+    }
+}
 SVKT_INL_FN_ void flow_exact(Sink& s, uint8_t phase, uint64_t id) noexcept {
     if (!id) return;
     const uint8_t h[2] = {kPlTagFlow, phase};
@@ -819,8 +842,8 @@ struct Name {
     static constexpr uint32_t kEnd = End;
     S&& n;
     SVKT_INL_ void fill(enc::Sink& s) noexcept {
-        if constexpr (std::is_invocable_v<S&>) enc::name(s, End, std::string_view(n()));  // only when active
-        else enc::name(s, End, std::string_view(n));
+        if constexpr (std::is_invocable_v<S&>) enc::name_arg(s, End, n());  // only when active
+        else enc::name_arg(s, End, n);
     }
 };
 template <uint32_t End>
@@ -954,8 +977,8 @@ public:
     {
         if (s_.ctx) {
             if constexpr (std::is_invocable_v<S&>)
-                fill_([&](enc::Sink& s) SVKT_LAMBDA_INL_ { enc::name(s, N, std::string_view(n())); });
-            else fill_([&](enc::Sink& s) SVKT_LAMBDA_INL_ { enc::name(s, N, std::string_view(n)); });
+                fill_([&](enc::Sink& s) SVKT_LAMBDA_INL_ { enc::name_arg(s, N, n()); });
+            else fill_([&](enc::Sink& s) SVKT_LAMBDA_INL_ { enc::name_arg(s, N, n); });
         }
         return *this;
     }
@@ -1192,11 +1215,10 @@ public:
         if (!open_) return *this;
         if constexpr (std::is_invocable_v<S&>) {
             const auto v = n();
-            if (!std::string_view(v).empty()) zone()->name(std::string_view(v));
-        } else if (!std::string_view(n).empty()) {
-            zone()->name(std::string_view(n));
+            return name(detail::enc::name_view(v));
+        } else {
+            return name(detail::enc::name_view(n));
         }
-        return *this;
     }
     AsyncZone& name(std::string_view n) noexcept {  // a braced list: name({buf})
         if (open_ && !n.empty()) zone()->name(n);

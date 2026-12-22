@@ -1,4 +1,4 @@
-# SVKT status (updated 2026-12-01)
+# SVKT status (updated 2026-12-22)
 
 Current state, known open items and open decisions. Version 0.1.1: the source API may still change
 between 0.x versions (see the decisions below). History (change log, review rounds, old baselines,
@@ -9,6 +9,11 @@ here and keeps its number, and its closing note goes into the HISTORY change log
 
 ## State
 
+* 2026-12-22 (HISTORY 6 "review of 0.1.1"): six findings, none major: a forked child no longer keeps
+  the producer's port, null runtime names, tests on Python 3.13 and later, docs. Verified:
+  Docker g++ 13, 14, 15 and clang 18 warning-clean, ctest 35/35, cppcheck and clang-tidy 0; Windows
+  MSVC 19.52 (client only) ctest 15/15; Python 166 on 3.8 to 3.15. **Not run:** the perf gates,
+  the full Windows tree, sanitizers, MSVC 19.38.
 * The tree of 2026-11-29 has six review rounds and the pre-release review with its fixes (HISTORY 1
   and 6: 52 confirmed findings, 14 major, all fixed except the failed-save half of one, decision
   25), the features since (severity, async
@@ -455,8 +460,8 @@ Decided, nothing left open: 9 (network exposure: loopback default, multicast opt
   images"); reproducible, rewritten only when its bytes change.
 * Hosted CI (`.github/workflows/ci.yml`, 2-core runners, actions pinned by commit SHA): Linux
   g++ 13 / g++ 14 / g++ 15 (PPA) / clang 18 Release and g++ 13 Debug, Windows MSVC, all Ninja +
-  ccache, `ctest -LE "integration|perf"` in parallel, a failed test rerun once; Python 3.8 and 3.12 on
-  Linux and Windows; a "Source checks" job (public headers ASCII); a "clang-tidy 18" job (configure
+  ccache, `ctest -LE "integration|perf"` in parallel, a failed test rerun once; Python 3.8, 3.12
+  and 3.15 (since 2026-12-22) on Linux and Windows; a "Source checks" job (public headers ASCII); a "clang-tidy 18" job (configure
   only); a cppcheck job (`tools/cppcheck.py`, configure only, cppcheck built from source by
   `docker/build_cppcheck.sh` and cached); `viewer_selftest` excluded on
   Windows. Warm cache ~2 min, cold ~11 min before the Debug job was added (timing history:

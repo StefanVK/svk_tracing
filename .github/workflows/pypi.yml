@@ -127,6 +127,9 @@ jobs:
           ls -l viewer-dist dist
           if [ "$(find viewer-dist -type f | wc -l)" -ne 2 ]; then echo "::error::expected two svkt-viewer wheels"; exit 1; fi
 
+      # Two uploads in one job: the action's README advises against it ("not considered supported"), it worked for
+      # 0.1.1. The supported way, a job per upload, needs a second approval of the environment for each release. If
+      # it breaks one day: split the job, svkt-viewer first.
       - name: Upload svkt-viewer
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:

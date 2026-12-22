@@ -222,7 +222,9 @@ jobs:
         # 3.8: the declared minimum (python/pyproject.toml); setup-python still serves it for these images
         # (actions/python-versions manifest: 3.8.18 for ubuntu 24.04 x64, 3.8.10 for win32 x64). On Windows it also
         # covers the clock offset svkt/_clock.py applies before 3.10 (process-relative perf_counter_ns()).
-        python: ["3.8", "3.12"]
+        # 3.15: the newest release (from 3.13 on, sys.settrace delivers opcode events differently, which the
+        # fault-injection tests of test_robustness.py depend on).
+        python: ["3.8", "3.12", "3.15"]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 

@@ -1066,7 +1066,10 @@ std::atomic<bool> g_server_forked{false};
 Server* g_server_retired = nullptr;
 
 #if !defined(_WIN32)
-void server_atfork_child() noexcept { g_server_forked.store(true, std::memory_order_relaxed); }
+void server_atfork_child() noexcept {
+    g_server_forked.store(true, std::memory_order_relaxed);
+    net::close_producer_sockets_after_fork();  // the parent's port and connections are the parent's alone
+}
 #endif
 
 }  // namespace
@@ -1221,7 +1224,7 @@ bool server_start(Global& g) {
 #if !defined(_WIN32)
     static bool atfork_registered = false;
     if (!atfork_registered) {
-        // Child handler only (an atomic store): no lock ordering against the core's handlers.
+        // Child handler only (atomics and close(), no lock): no lock ordering against the core's handlers.
         atfork_registered = pthread_atfork(nullptr, nullptr, &server_atfork_child) == 0;
     }
 #endif

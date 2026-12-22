@@ -1,5 +1,6 @@
 #include "net.hpp"
 
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -67,7 +68,34 @@ sockaddr_in make_sockaddr(uint32_t ip, uint16_t port) noexcept {
     return a;
 }
 
+#if defined(_WIN32)
+void track_for_fork(sock_t) noexcept {}
+void untrack_for_fork(sock_t) noexcept {}
+#else
+// The open sockets of the producer (listener, consumers, announcer) as fd + 1, 0 = free slot: what
+// close_producer_sockets_after_fork() closes in a child. The Server's own containers cannot be walked there: the
+// server thread may be changing them at the moment of fork(). At most 64 consumers + 16 lingering + listener +
+// announcer are open at a time; a socket that finds no slot is only not closed in a child.
+constexpr size_t kForkFds = 128;
+std::atomic<int> g_fork_fds[kForkFds];
+
+void track_for_fork(sock_t s) noexcept {
+    for (std::atomic<int>& f : g_fork_fds) {
+        int free_slot = 0;
+        if (f.compare_exchange_strong(free_slot, s + 1)) return;
+    }
+}
+// Before the close(), never after it: the number may belong to a file of the application right after.
+void untrack_for_fork(sock_t s) noexcept {
+    for (std::atomic<int>& f : g_fork_fds) {
+        int mine = s + 1;
+        if (f.compare_exchange_strong(mine, 0)) return;
+    }
+}
+#endif
+
 void close_raw(sock_t s) noexcept {
+    untrack_for_fork(s);
 #if defined(_WIN32)
     ::closesocket(static_cast<SOCKET>(s));
 #else
@@ -76,6 +104,15 @@ void close_raw(sock_t s) noexcept {
 }
 
 }  // namespace
+
+#if !defined(_WIN32)
+void close_producer_sockets_after_fork() noexcept {
+    for (std::atomic<int>& f : g_fork_fds) {
+        const int v = f.exchange(0);
+        if (v != 0) ::close(v - 1);
+    }
+}
+#endif
 
 bool startup() noexcept {
 #if defined(_WIN32)
@@ -169,6 +206,7 @@ bool listen_tcp(const std::string& addr, uint16_t port, uint16_t range, Socket& 
         socklen_t len = sizeof got;
         if (::getsockname(s.get(), reinterpret_cast<sockaddr*>(&got), &len) != 0) continue;
         if (bound_port) *bound_port = ntohs(got.sin_port);
+        track_for_fork(s.get());
         out = std::move(s);
         return true;
     }
@@ -209,6 +247,7 @@ AcceptResult accept_conn(const Socket& listener, Socket& out, Addr4* peer) noexc
         peer->ip = sa.sin_family == AF_INET ? ntohl(sa.sin_addr.s_addr) : 0;
         peer->port = sa.sin_family == AF_INET ? ntohs(sa.sin_port) : 0;
     }
+    track_for_fork(r.get());
     out = std::move(r);
     return AcceptResult::Accepted;
 }
@@ -390,6 +429,7 @@ bool open_multicast_sender(Socket& out) noexcept {
         return false;
     setsockopt(s.get(), IPPROTO_IP, IP_MULTICAST_LOOP, reinterpret_cast<const char*>(&loop), sizeof loop);
     set_nonblocking(s.get(), true);
+    track_for_fork(s.get());
     out = std::move(s);
     return true;
 }

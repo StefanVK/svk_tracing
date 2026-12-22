@@ -156,5 +156,6 @@ the output of an ssh listing.
   (47474 and up) before the real producer, which then moves to the next one. A local entry in the
   list, or `127.0.0.1:<port>`, is therefore no proof of whose process it is.
 * A spoofed multicast announcement can make a producer appear in the viewer's list; connecting to
-  it connects to the address and port it names. An announcement that carries the consumer
-  machine's own clock domain id is shown as a local producer at `127.0.0.1:<port>`.
+  it connects to the address the announcement came from and the port it names. An announcement that
+  carries the consumer machine's own clock domain id is listed as local, still with the address it
+  came from.

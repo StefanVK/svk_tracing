@@ -244,7 +244,7 @@ SVKT_ZONE("").name(stage);   // the zone is named stage, e.g. "classify/odd"
 ```
 
 `.name()` also takes an invocable (`.name([&] { return std::format(...); })`), called only for an
-active zone.
+active zone. A null `const char*` is no runtime name: the static one stays.
 
 ### Arguments known later
 
@@ -791,7 +791,7 @@ Only what is listed as tested has been built and run; nothing else is claimed.
 
 * **Hosted CI** (every push to `master` and every pull request): Ubuntu 24.04 x86-64 with g++ 13 (Release and
   Debug), g++ 14, g++ 15 and clang 18 (with libstdc++, not libc++), Release; Windows (GitHub's
-  `windows-latest`) with MSVC, Release; the Python client with Python 3.8 and 3.12 on both.
+  `windows-latest`) with MSVC, Release; the Python client with Python 3.8, 3.12 and 3.15 on both.
 * **Docker image** (`docker/ci.sh`): Ubuntu 24.04 with g++ 13, g++ 14, g++ 15 and clang 18,
   including the integration tests and the viewer self-test under Xvfb.
 * g++ 15 is not part of Ubuntu 24.04: both environments install 15.2 from the
@@ -804,8 +804,8 @@ Only what is listed as tested has been built and run; nothing else is claimed.
 * **Not tested**: macOS (there is no macOS-specific platform code), clang with libc++, clang
   versions before 18 (the macro header was compiled by hand with clang 14 / 15 only), and every
   architecture other than x86-64 (on other CPUs timestamps come from the OS clock instead of
-  `rdtsc`; that path has not been built). Every Linux measurement comes from WSL2 or Docker,
-  not from native Linux hardware.
+  `rdtsc`; that path has not been built). Which machines the performance numbers come from, one
+  Linux PC without virtualization among them: [PERFORMANCE.md](PERFORMANCE.md).
 * The C++ headers need C++20 (`svkt.hpp` stops with an `#error` below it). The viewer on Linux is
   built for X11 (XWayland works).
 
@@ -864,7 +864,8 @@ Only what is listed as tested has been built and run; nothing else is claimed.
   nothing, and every one of its events is counted in `events_dropped_no_chunk`; it starts
   recording once another thread has exited and released its slot.
 * **fork()** (POSIX): tracing is disabled in the child (no locks are inherited held; the
-  child gets no server thread and `init()` returns false there).
+  child gets no server thread and `init()` returns false there). The child closes its copies of
+  the producer's sockets, so the port is free once the parent has shut down or exited.
 * **Save directory** for `SaveRequest`s (and Python `svkt.save()` without a path): `%TEMP%\svkt` (Windows),
   `<TMPDIR or /tmp>/svkt-<euid>` (POSIX: created 0700, refused unless it is a real directory
   owned by the user). `Config::save_directory` overrides it.
